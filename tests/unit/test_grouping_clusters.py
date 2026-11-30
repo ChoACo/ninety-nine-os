@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from nnos.intelligence.grouping import group_images_by_capture_time
+
+
+def _write_garment_photo(path: Path, product_index: int, shot_index: int) -> Path:
+    colors = (
+        (180, 35, 45),
+        (35, 90, 175),
+        (45, 145, 75),
+        (160, 110, 30),
+        (120, 55, 150),
+    )
+    color = colors[product_index % len(colors)]
+    image = Image.new("RGB", (120, 160), (220, 218, 210))
+    draw = ImageDraw.Draw(image)
+    if shot_index % 5 == 4:
+        # Close label/detail view: it differs in composition but remains part
+        # of the same product burst.
+        draw.rectangle((26, 34, 94, 126), fill=color)
+        draw.rectangle((42, 55, 78, 92), fill=(245, 240, 220))
+    else:
+        draw.polygon(
+            ((35, 24), (85, 24), (108, 142), (12, 142)),
+            fill=color,
+        )
+        draw.rectangle((47, 45, 73, 58), fill=(235, 230, 215))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+    return path
+
+
+def _dated_path(folder: Path, captured_at: datetime) -> Path:
+    return folder / f"{captured_at:%Y%m%d_%H%M%S}.jpg"
+
+
+def test_splits_fast_consecutive_garment_shoots_using_time_and_visuals(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 11, 30, 17, 46, 58)
+    product_shots = (6, 7, 6, 7)
+    within_product_intervals = (7, 11, 5, 9)
+    change_intervals = (29, 33, 27)
+    paths: list[Path] = []
+    captured_at = start
+
+    for product_index, shot_count in enumerate(product_shots):
+        for shot_index in range(shot_count):
+            paths.append(
+                _write_garment_photo(
+                    _dated_path(tmp_path, captured_at), product_index, shot_index
+                )
+            )
+            if shot_index + 1 < shot_count:
+                captured_at += timedelta(
+                    seconds=within_product_intervals[
+                        (shot_index + product_index) % len(within_product_intervals)
+                    ]
+                )
+        if product_index + 1 < len(product_shots):
+            captured_at += timedelta(seconds=change_intervals[product_index])
+
+    groups = group_images_by_capture_time(reversed(paths))
+
+    assert [len(group) for group in groups] == list(product_shots)
+    assert [group[0].name for group in groups] == [
+        paths[0].name,
+        paths[6].name,
+        paths[13].name,
+        paths[19].name,
+    ]
+
+
+def test_single_shot_fragment_merges_to_nearer_neighbor(tmp_path: Path) -> None:
+    start = datetime(2026, 11, 30, 18, 0, 0)
+    elapsed_seconds = (0, 8, 35, 66, 74)
+    paths: list[Path] = []
+    for index, elapsed in enumerate(elapsed_seconds):
+        captured_at = start + timedelta(seconds=elapsed)
+        product_index = 0 if index < 2 else 1 if index == 2 else 2
+        paths.append(
+            _write_garment_photo(
+                _dated_path(tmp_path, captured_at), product_index, index
+            )
+        )
+
+    groups = group_images_by_capture_time(paths)
+
+    assert [len(group) for group in groups] == [3, 2]
+    assert groups[0][-1] == paths[2]

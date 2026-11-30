@@ -1,4 +1,4 @@
-"""Timestamp and EXIF based photo grouping for studio-folder intake."""
+"""Timestamp and visual-change based photo grouping for studio-folder intake."""
 
 from __future__ import annotations
 
@@ -6,10 +6,16 @@ import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
+from typing import cast
 
 from PIL import Image, UnidentifiedImageError
 
 FORCED_TIME_GAP_SECONDS = 180.0
+MIN_PRODUCT_IMAGES = 2
+MIN_ADAPTIVE_GAP_SECONDS = 20.0
+MAX_ADAPTIVE_GAP_SECONDS = 25.0
+MIN_VISUAL_DISTANCE = 0.09
 _FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
 
 
@@ -57,6 +63,11 @@ def _capture_time(path: Path) -> datetime | None:
         return None
 
 
+def _reliable_capture_time(path: Path) -> datetime | None:
+    """Return camera capture metadata, excluding filesystem modification time."""
+    return _exif_capture_time(path) or _filename_capture_time(path)
+
+
 def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
     return tuple(
         (0, int(part)) if part.isdigit() else (1, part.casefold())
@@ -65,13 +76,132 @@ def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
     )
 
 
+def _visual_signature(path: Path) -> tuple[tuple[float, ...], ...] | None:
+    """Build a compact color, brightness, and spatial-layout thumbnail signature."""
+    try:
+        with Image.open(path) as image:
+            thumbnail = image.convert("RGB")
+            thumbnail.thumbnail((32, 32), Image.Resampling.BILINEAR)
+            # Use a fixed canvas so comparisons also capture framing/layout changes.
+            canvas = Image.new("RGB", (32, 32), (0, 0, 0))
+            canvas.paste(
+                thumbnail,
+                ((32 - thumbnail.width) // 2, (32 - thumbnail.height) // 2),
+            )
+
+        pixels = cast(
+            list[tuple[int, int, int]],
+            list(
+                canvas.resize((16, 16), Image.Resampling.BILINEAR).get_flattened_data()
+            ),
+        )
+        channel_histograms: list[list[int]] = [[0] * 8 for _ in range(3)]
+        brightness_total = 0.0
+        for pixel in pixels:
+            for channel, value in enumerate(pixel):
+                channel_histograms[channel][min(value // 32, 7)] += 1
+            brightness_total += (
+                0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]
+            ) / 255.0
+        pixel_count = float(len(pixels))
+        color_histogram = tuple(
+            count / pixel_count for histogram in channel_histograms for count in histogram
+        )
+        brightness = brightness_total / pixel_count
+        layout_image = canvas.convert("L").resize((8, 8), Image.Resampling.BILINEAR)
+        raw_layout = cast(list[int], list(layout_image.get_flattened_data()))
+        layout = tuple(value / 255.0 for value in raw_layout)
+        return color_histogram, (brightness,), layout
+    except (OSError, UnidentifiedImageError):
+        return None
+
+
+def _visual_distance(
+    first: tuple[tuple[float, ...], ...] | None,
+    second: tuple[tuple[float, ...], ...] | None,
+) -> float | None:
+    if first is None or second is None:
+        return None
+    first_histogram, first_brightness, first_layout = first
+    second_histogram, second_brightness, second_layout = second
+    histogram_distance = sum(
+        abs(left - right)
+        for left, right in zip(first_histogram, second_histogram, strict=True)
+    ) / 6.0
+    brightness_distance = abs(first_brightness[0] - second_brightness[0])
+    layout_distance = sum(
+        abs(left - right) for left, right in zip(first_layout, second_layout, strict=True)
+    ) / len(first_layout)
+    return (
+        0.4 * histogram_distance
+        + 0.15 * brightness_distance
+        + 0.45 * layout_distance
+    )
+
+
+def _elapsed_seconds(previous: Path, current: Path) -> float | None:
+    previous_time = _reliable_capture_time(previous)
+    current_time = _reliable_capture_time(current)
+    if previous_time is None or current_time is None:
+        return None
+    return max(0.0, (current_time - previous_time).total_seconds())
+
+
+def _adaptive_gap_threshold(deltas: Iterable[float]) -> float:
+    regular_intervals = [delta for delta in deltas if 0 < delta < FORCED_TIME_GAP_SECONDS]
+    if not regular_intervals:
+        return MIN_ADAPTIVE_GAP_SECONDS
+    # Twice the typical interval separates 3-15s photo bursts from fast changes.
+    return max(
+        MIN_ADAPTIVE_GAP_SECONDS,
+        min(MAX_ADAPTIVE_GAP_SECONDS, median(regular_intervals) * 2.0),
+    )
+
+
+def _merge_small_groups(
+    groups: list[list[Path]], boundaries: list[float | None]
+) -> list[list[Path]]:
+    """Merge undersized fragments into the temporally closest adjacent group."""
+    while len(groups) > 1:
+        small_index = next(
+            (
+                index
+                for index, group in enumerate(groups)
+                if len(group) < MIN_PRODUCT_IMAGES
+            ),
+            None,
+        )
+        if small_index is None:
+            break
+
+        candidate_boundaries: list[int] = []
+        if small_index > 0:
+            candidate_boundaries.append(small_index - 1)
+        if small_index < len(groups) - 1:
+            candidate_boundaries.append(small_index)
+
+        def temporal_distance(index: int) -> float:
+            boundary = boundaries[index]
+            return boundary if boundary is not None else float("inf")
+
+        removed_boundary = min(
+            candidate_boundaries,
+            key=temporal_distance,
+        )
+        groups[removed_boundary].extend(groups[removed_boundary + 1])
+        del groups[removed_boundary + 1]
+        del boundaries[removed_boundary]
+    return groups
+
+
 def group_images_by_capture_time(
     paths: Iterable[str | Path],
 ) -> list[list[Path]]:
-    """Sort captures chronologically and split at 180s+ capture-time gaps.
+    """Sort captures and split fast garment-change bursts using time and visuals.
 
-    EXIF ``DateTimeOriginal`` takes precedence over filename timestamps, followed
-    by file modification time when neither capture timestamp is available.
+    EXIF capture time and ``YYYYMMDD_HHMMSS`` filenames establish chronology.
+    Gaps around 20-25 seconds are considered boundaries only when adjacent
+    thumbnail color, brightness, or composition also changes substantially.
     """
     candidates = [Path(path) for path in paths]
     if not candidates:
@@ -86,20 +216,43 @@ def group_images_by_capture_time(
             str(path.resolve()).casefold(),
         ),
     )
+
+    signatures = {path: _visual_signature(path) for path in ordered}
+    deltas = [
+        delta
+        for previous, current in zip(ordered, ordered[1:], strict=False)
+        if (delta := _elapsed_seconds(previous, current)) is not None
+    ]
+    threshold = _adaptive_gap_threshold(deltas)
+
     groups: list[list[Path]] = [[ordered[0]]]
-    for path in ordered[1:]:
-        previous = groups[-1][-1]
-        previous_time = captured[previous]
-        current_time = captured[path]
-        if (
-            previous_time is not None
-            and current_time is not None
-            and max(0.0, (current_time - previous_time).total_seconds())
-            >= FORCED_TIME_GAP_SECONDS
-        ):
-            groups.append([])
-        groups[-1].append(path)
-    return groups
+    boundaries: list[float | None] = []
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        delta = _elapsed_seconds(previous, current)
+        distance = _visual_distance(signatures[previous], signatures[current])
+        is_boundary = (
+            delta is not None
+            and delta >= threshold
+            and (
+                distance is None
+                or distance >= MIN_VISUAL_DISTANCE
+                or delta >= FORCED_TIME_GAP_SECONDS
+            )
+        )
+        if is_boundary:
+            groups.append([current])
+            boundaries.append(delta)
+        else:
+            groups[-1].append(current)
+
+    return _merge_small_groups(groups, boundaries)
 
 
-__all__ = ["FORCED_TIME_GAP_SECONDS", "group_images_by_capture_time"]
+__all__ = [
+    "FORCED_TIME_GAP_SECONDS",
+    "MAX_ADAPTIVE_GAP_SECONDS",
+    "MIN_ADAPTIVE_GAP_SECONDS",
+    "MIN_PRODUCT_IMAGES",
+    "MIN_VISUAL_DISTANCE",
+    "group_images_by_capture_time",
+]
