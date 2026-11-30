@@ -138,7 +138,7 @@ def test_sold_on_band_locks_sku_records_highest_bid_and_queues_all_other_channel
         assert result.sku.sold_channel == ChannelCode.BAND
         assert result.sku.sold_account_id == "default"
 
-        # 2. Winning listing is SOLD_HERE; all 3 other active/reserved listings are DELIST_QUEUED
+        # 2. Winning BAND listing is SOLD_HERE; the other BAND reservation is retained.
         listings_by_id = {
             item.listing_id: item for item in uow.list_channel_listings(sku_id)
         }
@@ -153,16 +153,15 @@ def test_sold_on_band_locks_sku_records_highest_bid_and_queues_all_other_channel
         )
         assert (
             listings_by_id[listing_ids["band_slot2"]].listing_status
-            == ListingStatus.DELIST_QUEUED
+            == ListingStatus.RESERVED
         )
 
-        # 3. Outbox has 3 urgent DELIST jobs (bunjang, fruits, band:slot2)
+        # 3. Only the Bunjang and Fruits listings receive urgent DELIST jobs.
         jobs = uow.list_pending_outbox_jobs(sku_id=sku_id)
-        assert len(jobs) == 3
+        assert len(jobs) == 2
         assert {job.listing_id for job in jobs} == {
             listing_ids["bunjang"],
             listing_ids["fruits"],
-            listing_ids["band_slot2"],
         }
         for job in jobs:
             assert job.job_type == OutboxJobType.DELIST

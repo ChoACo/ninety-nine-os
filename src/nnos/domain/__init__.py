@@ -1,5 +1,9 @@
 """Pure domain layer exports."""
 
+from nnos.domain.band_eligibility import (
+    BandEligibilityDecision,
+    evaluate_band_transfer_eligibility,
+)
 from nnos.domain.categories import (
     ACCESSORY_RULES,
     BAG_IDS,
@@ -86,6 +90,7 @@ __all__ = [
     "BUNJANG_LEAVES_BY_ID",
     "BandRotation",
     "BandRotationStatus",
+    "BandEligibilityDecision",
     "BudgetBucket",
     "BudgetMode",
     "BunjangCategoryLeaf",
@@ -130,6 +135,7 @@ __all__ = [
     "canonical_brand",
     "compute_item_uid",
     "enforce_audience_guardrail",
+    "evaluate_band_transfer_eligibility",
     "generate_id",
     "is_luxury_brand",
     "is_size_exempt_category",

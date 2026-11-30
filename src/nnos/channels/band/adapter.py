@@ -88,6 +88,9 @@ _EDIT_ACTION_RE = re.compile(r"수정하기|글\s*수정|수정")
 _CONFIRM_DELETE_RE = re.compile(r"확인|삭제")
 # Editing an already-published post must save via 완료/확인 only; "게시" would republish!
 _CONFIRM_EDIT_NAMES: tuple[str, ...] = ("완료", "확인")
+_COMMENT_INPUT_RE = re.compile(r"댓글")
+_COMMENT_SUBMIT_RE = re.compile(r"등록|게시")
+_SOLD_OUT_COMMENT = "판매완료"
 
 
 @runtime_checkable
@@ -1605,6 +1608,79 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
             },
         )
 
+    @staticmethod
+    def _comment_collection_text(card_locator: BandLocatorProtocol) -> str:
+        soup = BeautifulSoup(card_locator.inner_html(), "html.parser")
+        collection = soup.select_one(COMMENT_COLLECTION_SELECTOR)
+        return collection.get_text(" ", strip=True) if collection is not None else ""
+
+    def _comment_sold_out_and_verify(
+        self,
+        page: BandPageProtocol,
+        *,
+        target_card: MyPostCard,
+        card_locator: BandLocatorProtocol,
+        resolved_id: str,
+        reason: str,
+    ) -> MutationOutcome:
+        """Preserve a commented post and add exactly one seller sold-out comment."""
+        toggle = card_locator.locator(COMMENT_TOGGLE_BTN_SELECTOR)
+        if toggle.count() == 0:
+            raise RuntimeError(f"댓글 존재 확인용 토글이 없습니다: {target_card.post_url}")
+        if (toggle.get_attribute("aria-expanded") or "").strip().lower() != "true":
+            toggle.click()
+            self._poll_until(
+                page,
+                lambda: (toggle.get_attribute("aria-expanded") or "").strip().lower() == "true",
+                timeout_ms=self._comment_expand_timeout_ms,
+                error_message=f"댓글을 펼치지 못했습니다: {target_card.post_url}",
+            )
+
+        already_commented = _normalize_line(_SOLD_OUT_COMMENT) in _normalize_line(
+            self._comment_collection_text(card_locator)
+        )
+        if not already_commented:
+            textbox = card_locator.get_by_role("textbox", name=_COMMENT_INPUT_RE)
+            if textbox.count() == 0:
+                textbox = card_locator.locator(
+                    "textarea._commentInput, textarea[placeholder*='댓글'], "
+                    "[contenteditable='true'][data-placeholder*='댓글']"
+                )
+            if textbox.count() == 0:
+                raise RuntimeError(
+                    f"판매완료 댓글 입력창을 찾지 못했습니다: {target_card.post_url}"
+                )
+            textbox.fill(_SOLD_OUT_COMMENT)
+            submit = card_locator.get_by_role("button", name=_COMMENT_SUBMIT_RE)
+            if submit.count() == 0:
+                submit = card_locator.locator("button._btnSubmit, button[type='submit']")
+            if submit.count() == 0:
+                raise RuntimeError(
+                    f"판매완료 댓글 등록 버튼을 찾지 못했습니다: {target_card.post_url}"
+                )
+            submit.first.click()
+            self._poll_until(
+                page,
+                lambda: _normalize_line(_SOLD_OUT_COMMENT)
+                in _normalize_line(self._comment_collection_text(card_locator)),
+                timeout_ms=self._verify_timeout_ms,
+                error_message=f"판매완료 댓글 등록을 검증하지 못했습니다: {target_card.post_url}",
+            )
+
+        return MutationOutcome.verified_ok(
+            remote_listing_id=resolved_id,
+            detail="commented_sold_out",
+            metadata={
+                "reason": reason,
+                "action": (
+                    "SOLD_OUT_COMMENT_EXISTS"
+                    if already_commented
+                    else "SOLD_OUT_COMMENTED"
+                ),
+                "remote_url": target_card.post_url,
+            },
+        )
+
     @overload
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome: ...
 
@@ -1624,7 +1700,7 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
         *,
         reason: str = "",
     ) -> MutationOutcome:
-        """Delete an own BAND post or scheduled reservation and verify server-side removal."""
+        """Delist a BAND post, preserving public posts that already have comments."""
         resolved_id, canonical_url, expected_lines, is_reserved = self._resolve_mutation_target(
             listing,
             remote_url,
@@ -1669,6 +1745,18 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                     )
 
                 target_card, card_locator = located
+                if (
+                    reason.upper().find("SOLD_ON_BUNJANG") >= 0
+                    or reason.upper().find("SOLD_ON_FRUITS") >= 0
+                ) and target_card.comment_count > 0:
+                    return self._comment_sold_out_and_verify(
+                        page,
+                        target_card=target_card,
+                        card_locator=card_locator,
+                        resolved_id=resolved_id,
+                        reason=reason,
+                    )
+
                 more_btn = card_locator.locator(POST_MORE_BTN_SELECTOR)
                 if more_btn.count() == 0:
                     more_btn = card_locator.get_by_role("button", name="글 옵션", exact=True)

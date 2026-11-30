@@ -181,6 +181,7 @@ class MutationOutcome:
     remote_listing_id: str | None = None
     updated_price_krw: int | None = None
     mutated_at: str = field(default_factory=kst_now_iso)
+    detail: str = ""
     error_detail: str = ""
     forensic_bundle: ForensicBundle | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -204,6 +205,7 @@ class MutationOutcome:
         *,
         remote_listing_id: str | None = None,
         updated_price_krw: int | None = None,
+        detail: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> MutationOutcome:
         """Construct a server-verified ``update_price`` or ``delist`` success outcome."""
@@ -213,6 +215,7 @@ class MutationOutcome:
             reconcile_required=False,
             remote_listing_id=remote_listing_id,
             updated_price_krw=updated_price_krw,
+            detail=detail,
             metadata=dict(metadata) if metadata is not None else {},
         )
 

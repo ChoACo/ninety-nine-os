@@ -201,6 +201,7 @@ class MockBandServerState:
         self.cancel_clicks: int = 0
         self.toggle_clicks_by_post_id: dict[str, int] = {}
         self.delete_clicks: int = 0
+        self.comment_submit_clicks: int = 0
         self.screenshots_saved: list[Path] = []
 
         # Fault-injection knobs
@@ -585,6 +586,8 @@ class MockBandPage:
         )
 
     def _build_my_post_card_locator(self, entry: MockMyPostEntry) -> _MockLocator:
+        pending_comment = {"text": ""}
+
         def _click_toggle() -> None:
             self.state.toggle_clicks_by_post_id[entry.post_id] = (
                 self.state.toggle_clicks_by_post_id.get(entry.post_id, 0) + 1
@@ -620,6 +623,12 @@ class MockBandPage:
             self._editor_open = True
             self._editor_text = entry.body_text
 
+        def _submit_comment() -> None:
+            self.state.comment_submit_clicks += 1
+            entry.comments.append(MockCommentEntry(author="다미네", body=pending_comment["text"]))
+            entry.comment_count += 1
+            pending_comment["text"] = ""
+
         def _card_css(selector: str) -> _MockLocator:
             if selector == COMMENT_TOGGLE_BTN_SELECTOR:
                 return _MockLocator(
@@ -640,6 +649,19 @@ class MockBandPage:
             return _MockLocator.empty(f"card_css:{selector}")
 
         def _card_role(role: Any, name: Any, exact: bool) -> _MockLocator:
+            if role == "textbox" and _name_matches("댓글을 입력하세요", name, exact):
+                return _MockLocator(
+                    count_fn=lambda: 1 if entry.expanded else 0,
+                    fill_fn=lambda value: pending_comment.__setitem__("text", value),
+                    tag=f"comment_input:{entry.post_id}",
+                )
+            if role == "button" and _name_matches("등록", name, exact):
+                return _MockLocator(
+                    count_fn=lambda: 1 if entry.expanded else 0,
+                    click_fn=_submit_comment,
+                    text_fn=lambda: "등록",
+                    tag=f"comment_submit:{entry.post_id}",
+                )
             if role == "button" and _name_matches("글 옵션", name, exact):
                 return _MockLocator(click_fn=_click_more, text_fn=lambda: "글 옵션")
             if role in {"button", "menuitem"} and _name_matches("삭제하기", name, exact):
@@ -1625,3 +1647,88 @@ def test_delist_and_update_price_verified_vs_unverified_reconcile_quarantine(
     health_map = registry.health_check_all()
     assert health_map[(ChannelCode.BAND, "default")].target_ready is True
     assert health_map[(ChannelCode.BAND, "slot2")].target_ready is True
+
+
+@pytest.mark.parametrize("comment_count", [0, 1])
+@pytest.mark.parametrize("sold_channel", ["BUNJANG", "FRUITS"])
+def test_cross_market_sale_deletes_empty_band_post_or_comments_sold_out(
+    tmp_path: Path, comment_count: int, sold_channel: str
+) -> None:
+    harness = MockBandCdpHarness(tmp_path)
+    adapter = BandAdapter(
+        transport=harness.transport,
+        account_id="default",
+        verify_timeout_ms=250.0,
+        poll_interval_ms=25.0,
+    )
+    entry = MockMyPostEntry(
+        post_id=f"sale-{comment_count}",
+        band_id="72376285",
+        author="다미네",
+        body_text="L 나이키\n20.000",
+        comment_count=comment_count,
+        comments=(
+            [MockCommentEntry(author="구매자", body="구매할게요")]
+            if comment_count
+            else []
+        ),
+    )
+    harness.state.my_posts.append(entry)
+    listing = ChannelListing(
+        listing_id=f"listing-{comment_count}",
+        sku_id=f"sku-{comment_count}",
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELIST_QUEUED,
+        remote_listing_id=entry.post_id,
+        remote_url=entry.canonical_url,
+    )
+
+    result = adapter.delist(listing, reason=f"SOLD_ON_{sold_channel}")
+    assert result.succeeded and result.verified
+    if comment_count == 0:
+        assert harness.state.my_posts == []
+        assert harness.state.delete_clicks == 1
+        assert harness.state.comment_submit_clicks == 0
+    else:
+        assert len(harness.state.my_posts) == 1
+        assert harness.state.delete_clicks == 0
+        assert harness.state.comment_submit_clicks == 1
+        assert entry.comments[-1].body == "판매완료"
+        assert result.detail == "commented_sold_out"
+
+
+def test_cross_market_sale_does_not_duplicate_existing_sold_out_comment(tmp_path: Path) -> None:
+    harness = MockBandCdpHarness(tmp_path)
+    adapter = BandAdapter(
+        transport=harness.transport,
+        account_id="default",
+        verify_timeout_ms=250.0,
+        poll_interval_ms=25.0,
+    )
+    entry = MockMyPostEntry(
+        post_id="already-sold-out",
+        band_id="72376285",
+        author="다미네",
+        body_text="L 나이키\n20.000",
+        comment_count=1,
+        comments=[MockCommentEntry(author="다미네", body="판매완료")],
+    )
+    harness.state.my_posts.append(entry)
+    listing = ChannelListing(
+        listing_id="listing-existing-comment",
+        sku_id="sku-existing-comment",
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELIST_QUEUED,
+        remote_listing_id=entry.post_id,
+        remote_url=entry.canonical_url,
+    )
+
+    result = adapter.delist(listing, reason="SOLD_ON_FRUITS")
+    assert result.succeeded and result.verified
+    assert result.detail == "commented_sold_out"
+    assert harness.state.comment_submit_clicks == 0
+    assert len(entry.comments) == 1

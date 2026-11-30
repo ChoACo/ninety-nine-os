@@ -347,7 +347,7 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
             for item in uow.list_channel_listings(markdown_sku.sku_id)
             if item.listing_id == markdown_listing.listing_id
         )
-        assert updated_markdown.listed_price_krw == 26_400
+        assert updated_markdown.listed_price_krw == 25_000
         assert sold_sku.sku_id not in bunjang.published_sku_ids
         assert sold_sku.sku_id not in band.published_sku_ids
 
@@ -381,6 +381,6 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
 def test_markdown_rounding_and_minimum_price_floor() -> None:
     from nnos.orchestrator import MarkdownRule
 
-    rule = MarkdownRule(after_days=4, markdown_percent=5, minimum_price_krw=1_000)
-    assert rule.price_after_markdown(29_000) == 27_600
+    rule = MarkdownRule(after_days=3, markdown_amount_krw=2_000, minimum_price_krw=1_000)
+    assert rule.price_after_markdown(29_000) == 27_000
     assert rule.price_after_markdown(10_000, cost_floor_krw=9_500) == 9_500

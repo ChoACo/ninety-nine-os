@@ -262,3 +262,55 @@ def test_ambiguous_delist_is_quarantined_without_automatic_retry(tmp_path: Path)
         assert second.claimed == ()
         assert calls == [(ChannelCode.BUNJANG.value, target.listing_id)]
         assert outbox.get_job(quarantined.job_id).status == OutboxJobStatus.RECONCILE_REQUIRED
+
+
+def test_sold_channel_controls_band_delist_queue_membership(tmp_path: Path) -> None:
+    channels = (ChannelCode.BAND, ChannelCode.BUNJANG, ChannelCode.FRUITS)
+    for sold_channel in channels:
+        calls: list[tuple[str, str]] = []
+        with LedgerDatabase(tmp_path / f"sale-{sold_channel.value}.sqlite3") as db:
+            uow = LedgerUnitOfWork(db)
+            outbox = OutboxRepository(db)
+            sku, listings = _listed_sku(
+                uow,
+                suffix=f"sale-{sold_channel.value}",
+                channels=channels,
+            )
+            lock = CrossChannelLock(uow)
+            outcome = lock.handle_sold_signal(
+                SoldSignal(
+                    channel_code=sold_channel,
+                    account_id="default",
+                    remote_listing_id=listings[sold_channel].remote_listing_id or "",
+                    final_sold_price_krw=20_000,
+                    sku_id=sku.sku_id,
+                    detected_at=FIXED_NOW.isoformat(),
+                )
+            )
+            assert outcome.result is not None
+            pending = outbox.list_jobs(status=OutboxJobStatus.PENDING, sku_id=sku.sku_id)
+            queued_channels = {job.channel_code for job in pending}
+            if sold_channel == ChannelCode.BAND:
+                assert queued_channels == {ChannelCode.BUNJANG, ChannelCode.FRUITS}
+                assert all(
+                    job.listing_id != listings[ChannelCode.BAND].listing_id
+                    for job in pending
+                )
+            else:
+                assert ChannelCode.BAND in queued_channels
+                assert sold_channel not in queued_channels
+                assert len(pending) == 2
+
+            dispatcher = _dispatcher(
+                uow,
+                outbox,
+                tuple(MockAdapter(channel, calls) for channel in channels),
+                FIXED_NOW,
+            )
+            report = dispatcher.drain()
+            assert len(report.completed) == len(pending)
+            called_channels = {channel for channel, _listing_id in calls}
+            if sold_channel == ChannelCode.BAND:
+                assert ChannelCode.BAND.value not in called_channels
+            else:
+                assert ChannelCode.BAND.value in called_channels

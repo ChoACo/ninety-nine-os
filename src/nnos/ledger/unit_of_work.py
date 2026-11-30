@@ -469,6 +469,14 @@ class LedgerUnitOfWork:
                     )
                     continue
 
+                # A BAND sale is itself the durable transaction record.  Keep all
+                # BAND posts visible; only sibling marketplace listings are removed.
+                if (
+                    validated_channel == ChannelCode.BAND
+                    and str(row["channel_code"]) == ChannelCode.BAND.value
+                ):
+                    continue
+
                 if status in ACTIVE_LISTING_STATUSES:
                     conn.execute(
                         """

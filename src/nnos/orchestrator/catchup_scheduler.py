@@ -10,6 +10,7 @@ from typing import Any
 from nnos.channels.band.planner import next_weekdays, select_rotation_batch
 from nnos.channels.base import SoldSignal
 from nnos.channels.registry import ChannelRegistry
+from nnos.domain.band_eligibility import evaluate_band_transfer_eligibility
 from nnos.domain.entities import (
     KST,
     PRIORITY_PUBLISH,
@@ -44,32 +45,49 @@ from nnos.transports.sleep_guard import PowerEvent
 
 @dataclass(frozen=True, slots=True)
 class MarkdownRule:
-    """Age-based markdown expressed in whole percentage points and KRW."""
+    """Age-based fixed KRW markdown, cumulative from the original listing price."""
 
     after_days: int
-    markdown_percent: int
-    minimum_price_krw: int = 100
+    markdown_amount_krw: int
+    minimum_price_krw: int | None = None
 
     def __post_init__(self) -> None:
         if self.after_days < 0:
             raise ValueError("after_days must be >= 0")
-        if not 0 <= self.markdown_percent <= 100:
-            raise ValueError("markdown_percent must be between 0 and 100")
-        if self.minimum_price_krw < 0:
+        if self.markdown_amount_krw < 0:
+            raise ValueError("markdown_amount_krw must be >= 0")
+        if self.minimum_price_krw is not None and self.minimum_price_krw < 0:
             raise ValueError("minimum_price_krw must be >= 0")
 
-    def price_after_markdown(self, base_price_krw: int, *, cost_floor_krw: int = 0) -> int:
-        """Discount the original price, round to nearest 100 KRW, and protect the floor."""
+    def price_after_markdown(
+        self,
+        base_price_krw: int,
+        *,
+        cost_floor_krw: int = 0,
+        minimum_price_krw: int | None = None,
+    ) -> int:
+        """Subtract a fixed amount from the original price while preserving the floor."""
         if base_price_krw < 0 or cost_floor_krw < 0:
             raise ValueError("prices must be >= 0")
-        discounted = base_price_krw * (100 - self.markdown_percent)
-        rounded = ((discounted + 5_000) // 10_000) * 100
-        return max(self.minimum_price_krw, cost_floor_krw, rounded)
+        minimum = (
+            minimum_price_krw
+            if minimum_price_krw is not None
+            else self.minimum_price_krw
+            if self.minimum_price_krw is not None
+            else 10_000
+        )
+        if minimum < 0:
+            raise ValueError("minimum_price_krw must be >= 0")
+        return max(
+            minimum,
+            cost_floor_krw,
+            base_price_krw - self.markdown_amount_krw,
+        )
 
 
 DEFAULT_MARKDOWN_RULES: tuple[MarkdownRule, ...] = (
-    MarkdownRule(after_days=4, markdown_percent=5),
-    MarkdownRule(after_days=10, markdown_percent=12),
+    MarkdownRule(after_days=3, markdown_amount_krw=2_000),
+    MarkdownRule(after_days=6, markdown_amount_krw=5_000),
 )
 
 
@@ -121,6 +139,7 @@ class WakeCatchUpScheduler:
         clock: Callable[[], datetime] = kst_now,
         archive_hook: Callable[[], object] | None = None,
         markdown_rules: tuple[MarkdownRule, ...] = DEFAULT_MARKDOWN_RULES,
+        minimum_sale_price_krw: int = 10_000,
         reserve_buffer_days: int = 1,
         rotation_batch_size: int = 10,
     ) -> None:
@@ -128,6 +147,12 @@ class WakeCatchUpScheduler:
             raise ValueError("reserve_buffer_days must be >= 1")
         if rotation_batch_size < 1:
             raise ValueError("rotation_batch_size must be >= 1")
+        if (
+            isinstance(minimum_sale_price_krw, bool)
+            or not isinstance(minimum_sale_price_krw, int)
+            or minimum_sale_price_krw < 0
+        ):
+            raise ValueError("minimum_sale_price_krw must be a non-negative integer KRW amount")
         self._uow = unit_of_work
         self._outbox = outbox_repo
         self._checkpoints = checkpoint_repo
@@ -138,6 +163,7 @@ class WakeCatchUpScheduler:
         self._clock = clock
         self._archive_hook = archive_hook
         self._markdown_rules = tuple(sorted(markdown_rules, key=lambda rule: rule.after_days))
+        self._minimum_sale_price_krw = minimum_sale_price_krw
         self._reserve_buffer_days = reserve_buffer_days
         self._rotation_batch_size = rotation_batch_size
         self._listings = ListingRepository(unit_of_work.db)
@@ -297,6 +323,8 @@ class WakeCatchUpScheduler:
             for listing in self._listings.list_for_sku(sku.sku_id):
                 if listing.listing_status not in ACTIVE_LISTING_STATUSES:
                     continue
+                if listing.channel_code not in {ChannelCode.BUNJANG, ChannelCode.FRUITS}:
+                    continue
                 base_price = (
                     sku.band_list_price_krw
                     if listing.channel_code == ChannelCode.BAND
@@ -305,6 +333,9 @@ class WakeCatchUpScheduler:
                 target_price = rule.price_after_markdown(
                     base_price,
                     cost_floor_krw=sku.sourcing_cost_krw,
+                    minimum_price_krw=max(
+                        self._minimum_sale_price_krw, rule.minimum_price_krw or 0
+                    ),
                 )
                 if target_price >= listing.listed_price_krw:
                     continue
@@ -322,7 +353,7 @@ class WakeCatchUpScheduler:
                     payload={
                         "new_price_krw": target_price,
                         "markdown_after_days": rule.after_days,
-                        "markdown_percent": rule.markdown_percent,
+                        "markdown_amount_krw": rule.markdown_amount_krw,
                     },
                     now=now_iso,
                 )
@@ -345,7 +376,12 @@ class WakeCatchUpScheduler:
         candidates = [
             rotation
             for rotation in self._rotations.list_rotation_candidates(now=now_iso)
-            if self._uow.get_sku(rotation.sku_id).state not in {SkuState.SOLD, SkuState.LIQUIDATED}
+            if self._uow.get_sku(rotation.sku_id).state
+            not in {SkuState.SOLD, SkuState.LIQUIDATED}
+            and evaluate_band_transfer_eligibility(
+                self._uow.get_sku(rotation.sku_id),
+                now_kst=_now,
+            ).eligible
         ]
         start_dt = datetime.combine(target_date, time(hour=10), tzinfo=KST)
         plan = select_rotation_batch(
