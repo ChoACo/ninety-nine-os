@@ -121,6 +121,36 @@ class LedgerUnitOfWork:
             ).fetchall()
         return [_row_to_event(row) for row in rows]
 
+    def record_sku_media_change(
+        self,
+        sku_id: str,
+        *,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any],
+    ) -> SkuEvent:
+        """Append an immutable audit event for a media-only SKU operation."""
+        correlation_id = generate_id("cor")
+        with self.db.write_transaction() as conn:
+            current = self._fetch_sku_or_raise(conn, sku_id)
+            self._append_event(
+                conn,
+                sku_id=sku_id,
+                from_state=current.state,
+                to_state=current.state,
+                event_type=event_type,
+                actor=actor,
+                correlation_id=correlation_id,
+                payload=payload,
+            )
+            row = conn.execute(
+                "SELECT * FROM sku_events WHERE correlation_id = ? "
+                "AND sku_id = ? ORDER BY event_seq DESC LIMIT 1;",
+                (correlation_id, sku_id),
+            ).fetchone()
+            assert row is not None
+            return _row_to_event(row)
+
     def list_channel_listings(self, sku_id: str) -> list[ChannelListing]:
         with self.db.read_connection() as conn:
             rows = conn.execute(

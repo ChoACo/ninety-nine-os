@@ -30,6 +30,7 @@ from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
 from nnos.gpu.worker import LocalGPUWorker
+from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
@@ -117,19 +118,40 @@ class NnosRuntime:
         if not directory.is_dir():
             raise ValueError(f"촬영 폴더를 찾을 수 없습니다: {directory}")
         supported = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+        ignored_markers = ("원본사진", "확인요망", "확인 요망 상품", ".ninety-nine-studio")
+        derived_suffixes = ("_studio.jpg", "_studio.png", "_studio_tmp.jpg", "_clean.jpg")
 
-        def image_files(folder: Path) -> list[Path]:
+        def image_files(folder: Path, *, recursive: bool = True) -> list[Path]:
+            candidates = folder.rglob("*") if recursive else folder.iterdir()
             return sorted(
-                path for path in folder.iterdir()
-                if path.is_file() and path.suffix.casefold() in supported
+                path
+                for path in candidates
+                if (
+                    path.is_file()
+                    and path.suffix.casefold() in supported
+                    and not path.name.casefold().endswith(derived_suffixes)
+                    and not any(
+                        marker.casefold() in part.casefold()
+                        for part in path.relative_to(folder).parts[:-1]
+                        for marker in ignored_markers
+                    )
+                )
             )
 
         subfolders = sorted(path for path in directory.iterdir() if path.is_dir())
-        groups = [files for folder in subfolders if (files := image_files(folder))]
+        groups = [
+            group
+            for folder in subfolders
+            if (files := image_files(folder))
+            for group in group_images_by_capture_time(files)
+        ]
+        root_files = image_files(directory, recursive=False)
+        if root_files:
+            groups.extend(group_images_by_capture_time(root_files))
         if not groups:
             files = image_files(directory)
             if files:
-                groups = [files]
+                groups = group_images_by_capture_time(files)
         if not groups:
             raise ValueError("촬영 폴더에 지원되는 이미지가 없습니다.")
 

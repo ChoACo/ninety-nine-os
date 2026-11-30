@@ -418,6 +418,91 @@ class SkuRepository:
             )
             return cursor.rowcount == 1
 
+    def transfer_media(
+        self,
+        source_sku_id: str,
+        target_sku_id: str,
+        *,
+        media_ids: tuple[str, ...] | None = None,
+    ) -> tuple[SkuMedia, ...]:
+        """Move existing media rows to another SKU without changing their identity."""
+        if source_sku_id == target_sku_id:
+            raise ValueError("원본과 대상 SKU가 같을 수 없습니다.")
+
+        with self.db.write_transaction() as conn:
+            self._fetch_sku_row(conn, source_sku_id)
+            self._fetch_sku_row(conn, target_sku_id)
+            if media_ids is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sku_media
+                    WHERE sku_id = ?
+                    ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                    """,
+                    (source_sku_id,),
+                ).fetchall()
+            else:
+                if not media_ids:
+                    raise ValueError("이동할 사진을 선택하세요.")
+                placeholders = ", ".join("?" for _ in media_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sku_media
+                    WHERE sku_id = ? AND media_id IN ({placeholders})
+                    ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                    """,
+                    (source_sku_id, *media_ids),
+                ).fetchall()
+                if len(rows) != len(set(media_ids)):
+                    raise ValueError("선택한 사진 중 원본 SKU에 없는 사진이 있습니다.")
+            if not rows:
+                raise ValueError("이동할 사진이 없습니다.")
+
+            target_rows = conn.execute(
+                "SELECT * FROM sku_media WHERE sku_id = ?;", (target_sku_id,)
+            ).fetchall()
+            existing_keys = {
+                (str(row["media_role"]), str(row["original_sha256"]))
+                for row in target_rows
+            }
+            sort_order = max(
+                (int(row["sort_order"]) for row in target_rows), default=-1
+            ) + 1
+            has_primary = any(bool(row["is_primary"]) for row in target_rows)
+            moved: list[SkuMedia] = []
+
+            for row in rows:
+                key = (str(row["media_role"]), str(row["original_sha256"]))
+                if key in existing_keys:
+                    conn.execute(
+                        "DELETE FROM sku_media WHERE media_id = ?;",
+                        (str(row["media_id"]),),
+                    )
+                    continue
+                make_primary = not has_primary and not moved
+                conn.execute(
+                    """
+                    UPDATE sku_media
+                    SET sku_id = ?, sort_order = ?, is_primary = ?
+                    WHERE media_id = ?;
+                    """,
+                    (target_sku_id, sort_order, int(make_primary), str(row["media_id"])),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM sku_media WHERE media_id = ?;",
+                    (str(row["media_id"]),),
+                ).fetchone()
+                assert updated is not None
+                moved.append(row_to_sku_media(updated))
+                existing_keys.add(key)
+                sort_order += 1
+
+            if not moved and media_ids is not None:
+                # All selected assets already existed on the target; the source
+                # duplicates were safely deduplicated above.
+                return ()
+            return tuple(moved)
+
 
 def _build_sku_assignments(fields: Mapping[str, object]) -> tuple[list[str], list[object]]:
     assignments: list[str] = []

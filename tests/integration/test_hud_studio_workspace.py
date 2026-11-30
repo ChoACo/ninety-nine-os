@@ -1,10 +1,21 @@
 from __future__ import annotations
 
-from PyQt6.QtGui import QPixmap
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 
-from nnos.domain.enums import GenderTarget
+from PIL import Image
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QPixmap
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QMessageBox
+
+from nnos.bootstrap import NnosRuntime
+from nnos.domain.enums import GenderTarget, ShotType, SkuState
 from nnos.hud.views.studio_workspace import StudioWorkspace
-from nnos.hud.widgets.image_canvas import AspectImageCanvas
+from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
+from nnos.intelligence.grouping import group_images_by_capture_time
+from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -33,6 +44,9 @@ def test_studio_lists_transferred_inventory_and_saves_edits(
         ),
     )
     assert workspace.inventory_list.count() == 43
+    first_item = workspace.inventory_list.item(0)
+    assert first_item.text().startswith("Transferred garment 000\n20,000원 · 사진 0장")
+    assert "NN-TRANSFER-000" not in first_item.text()
     target_row = next(
         row
         for row in range(workspace.inventory_list.count())
@@ -65,3 +79,210 @@ def test_aspect_canvas_retains_original_size_when_resized(qapp: object) -> None:
         assert canvas.source_pixmap.size() == original.size()
     canvas.close()
     _ = qapp
+
+
+def _create_photographed_sku(
+    db: object,
+    suffix: str,
+    photo_paths: tuple[Path, ...] = (),
+) -> str:
+    uow = LedgerUnitOfWork(db)  # type: ignore[arg-type]
+    repository = SkuRepository(db)  # type: ignore[arg-type]
+    sku = uow.register_sku(
+        sku_code=f"NN-STUDIO-{suffix}",
+        content_uid=f"studio-content-{suffix}",
+        title=f"Studio item {suffix}",
+        brand="Test Brand",
+        size="M",
+        base_list_price_krw=25_000,
+    )
+    for index, path in enumerate(photo_paths):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        repository.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(path),
+            original_sha256=digest,
+            shot_type=ShotType.FRONT if index == 0 else ShotType.DETAIL,
+            sort_order=index,
+            is_primary=index == 0,
+        )
+    uow.transition_sku_state(
+        sku.sku_id,
+        SkuState.PHOTOGRAPHED,
+        event_type="SKU_PHOTOGRAPHED",
+        actor="studio_test",
+    )
+    return sku.sku_id
+
+
+def _write_photo(
+    path: Path,
+    *,
+    orientation: int | None = None,
+    captured_at: str | None = None,
+) -> Path:
+    color = tuple(hashlib.sha256(path.name.encode()).digest()[:3])
+    image = Image.new("RGB", (80, 40), color)
+    exif = Image.Exif()
+    if orientation is not None:
+        exif[274] = orientation
+    if captured_at is not None:
+        exif[36867] = captured_at
+    image.save(path, format="JPEG", exif=exif)
+    return path
+
+
+def _select_inventory_rows(workspace: StudioWorkspace, rows: tuple[int, ...]) -> None:
+    workspace.inventory_list.clearSelection()
+    workspace.inventory_list.setCurrentRow(rows[0])
+    for row in rows:
+        workspace.inventory_list.item(row).setSelected(True)
+
+
+def test_delete_liquidates_and_hides_sku_by_default(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "DELETE")
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+
+    workspace.inventory_list.setFocus()
+    QTest.keyClick(workspace.inventory_list, Qt.Key.Key_Delete)
+
+    assert workspace.inventory_list.count() == 0
+    assert SkuRepository(ledger_db).get_sku(sku_id).state == SkuState.LIQUIDATED  # type: ignore[union-attr]
+    assert LedgerUnitOfWork(ledger_db).list_events(sku_id)[-1].event_type == "SKU_LIQUIDATED"  # type: ignore[arg-type]
+    disposed_index = workspace.state_filter.findData(SkuState.LIQUIDATED.value)
+    workspace.state_filter.setCurrentIndex(disposed_index)
+    assert workspace.inventory_list.count() == 1
+    workspace.close()
+    _ = qapp
+
+
+def test_merge_moves_media_and_liquidates_source_sku(
+    qapp: object, ledger_db: object, tmp_path: Path
+) -> None:
+    target_path = _write_photo(tmp_path / "target.jpg")
+    source_path = _write_photo(tmp_path / "source.jpg")
+    target_id = _create_photographed_sku(
+        ledger_db, "MERGE-A", (target_path,)
+    )
+    source_id = _create_photographed_sku(
+        ledger_db, "MERGE-B", (source_path,)
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    target_row = next(
+        row
+        for row in range(workspace.inventory_list.count())
+        if workspace.inventory_list.item(row).data(256) == target_id
+    )
+    source_row = next(
+        row
+        for row in range(workspace.inventory_list.count())
+        if workspace.inventory_list.item(row).data(256) == source_id
+    )
+    _select_inventory_rows(workspace, (target_row, source_row))
+
+    workspace.merge_selected_skus()
+
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    assert len(repository.list_media(target_id)) == 2
+    assert repository.list_media(source_id) == []
+    assert repository.get_sku(source_id).state == SkuState.LIQUIDATED  # type: ignore[union-attr]
+    assert all(
+        item.data(256) != source_id
+        for row in range(workspace.inventory_list.count())
+        for item in (workspace.inventory_list.item(row),)
+    )
+    workspace.close()
+    _ = qapp
+
+
+def test_split_selected_photos_creates_photographed_sku(
+    qapp: object, ledger_db: object, tmp_path: Path
+) -> None:
+    paths = tuple(_write_photo(tmp_path / f"split-{index}.jpg") for index in range(3))
+    source_id = _create_photographed_sku(ledger_db, "SPLIT", paths)
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    filmstrip = workspace.filmstrip
+    filmstrip.clearSelection()
+    filmstrip.item(1).setSelected(True)
+    filmstrip.item(2).setSelected(True)
+
+    workspace.split_selected_media()
+
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    remaining = repository.list_media(source_id)
+    created_skus = [
+        sku
+        for sku in workspace._skus
+        if sku.sku_id != source_id
+    ]
+    assert len(remaining) == 1
+    assert len(created_skus) == 1
+    assert created_skus[0].state == SkuState.PHOTOGRAPHED
+    assert len(repository.list_media(created_skus[0].sku_id)) == 2
+    assert any(
+        event.event_type == "SKU_MEDIA_SPLIT"
+        for event in LedgerUnitOfWork(ledger_db).list_events(source_id)  # type: ignore[arg-type]
+    )
+    workspace.close()
+    _ = qapp
+
+
+def test_exif_orientation_is_applied_when_loading_image(
+    qapp: object, tmp_path: Path
+) -> None:
+    oriented_path = _write_photo(tmp_path / "portrait.jpg", orientation=6)
+
+    pixmap = load_image_pixmap(oriented_path)
+
+    assert not pixmap.isNull()
+    assert pixmap.width() == 40
+    assert pixmap.height() == 80
+    canvas = AspectImageCanvas()
+    canvas.load_path(oriented_path)
+    assert canvas.source_pixmap.size() == pixmap.size()
+    canvas.close()
+    _ = qapp
+
+
+def test_import_studio_folder_splits_groups_at_capture_time_gap(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    captures = (
+        "capture_20260101_120000_a.jpg",
+        "capture_20260101_120100_b.jpg",
+        "capture_20260101_120400_c.jpg",
+        "capture_20260101_120500_d.jpg",
+    )
+    for filename in captures:
+        _write_photo(tmp_path / filename)
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+
+    created = runtime.import_studio_folder(tmp_path)
+
+    assert len(created) == 2
+    assert [len(SkuRepository(ledger_db).list_media(sku_id)) for sku_id in created] == [2, 2]
+
+
+def test_grouping_uses_exif_capture_time_gap(tmp_path: Path) -> None:
+    times = ("12:00:00", "12:01:00", "12:04:00", "12:05:00")
+    paths = tuple(
+        _write_photo(
+            tmp_path / f"photo-{index}.jpg",
+            captured_at=f"2026:01:01 {capture_time}",
+        )
+        for index, capture_time in enumerate(times)
+    )
+
+    groups = group_images_by_capture_time(paths)
+
+    assert [len(group) for group in groups] == [2, 2]

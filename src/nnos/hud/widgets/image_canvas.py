@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QColor, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import QSizePolicy, QWidget
+
+
+def load_image_pixmap(path: str | Path) -> QPixmap:
+    """Load an image while honoring EXIF orientation metadata."""
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    image = reader.read()
+    return QPixmap.fromImage(image) if not image.isNull() else QPixmap()
 
 
 class AspectImageCanvas(QWidget):
@@ -26,6 +36,10 @@ class AspectImageCanvas(QWidget):
         """Replace the source image without scaling or mutating it."""
         self._source = QPixmap(pixmap) if pixmap is not None else QPixmap()
         self.update()
+
+    def load_path(self, path: str | Path) -> None:
+        """Load a source image with EXIF auto-rotation enabled."""
+        self.set_pixmap(load_image_pixmap(path))
 
     def clear(self) -> None:
         """Clear the current image."""

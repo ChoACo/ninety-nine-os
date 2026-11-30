@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtGui import QIcon, QKeyEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -27,10 +28,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from nnos.domain.entities import Sku, SkuMedia
+from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import GenderTarget, ShotType, SkuState
-from nnos.hud.widgets.image_canvas import AspectImageCanvas
+from nnos.domain.uid import compute_item_uid
+from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 FolderImport = Callable[[Path], object]
 AnalyzeCommand = Callable[[tuple[str, ...]], object]
@@ -38,7 +41,23 @@ StudioCommand = Callable[[str, str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 
+
+class _InventoryList(QListWidget):
+    delete_pressed = pyqtSignal(arguments=())
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:
+        if event is None:
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Delete:
+            self.delete_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 _STATE_FILTERS = (
+    ("활성 재고", "ACTIVE"),
     ("전체", ""),
     ("촬영", SkuState.PHOTOGRAPHED.value),
     ("분석", SkuState.ANALYZED.value),
@@ -55,6 +74,15 @@ _SHOT_LABELS = {
     ShotType.DEFECT: "하자",
     ShotType.TAG: "목택",
     ShotType.CARE_LABEL: "케어택",
+}
+_STATE_LABELS = {
+    SkuState.SOURCED: "입고",
+    SkuState.PHOTOGRAPHED: "촬영",
+    SkuState.ANALYZED: "분석",
+    SkuState.LISTED: "등록",
+    SkuState.ROTATING: "순환",
+    SkuState.SOLD: "판매",
+    SkuState.LIQUIDATED: "폐기",
 }
 
 
@@ -127,6 +155,7 @@ class StudioWorkspace(QWidget):
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
+        self._uow = LedgerUnitOfWork(db)  # type: ignore[arg-type]
         self._folder_import = folder_import
         self._analyze_command = analyze_command
         self._studio_command = studio_command
@@ -187,18 +216,23 @@ class StudioWorkspace(QWidget):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.addWidget(QLabel("재고 · 상품"))
-        self.inventory_list = QListWidget()
+        self.inventory_list = _InventoryList()
+        self.inventory_list.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection
+        )
         self.inventory_list.currentItemChanged.connect(self._select_sku)
+        self.inventory_list.delete_pressed.connect(self.delete_selected_skus)
         layout.addWidget(self.inventory_list, 1)
         actions = QHBoxLayout()
-        for title in ("그룹 병합", "사진 분할", "삭제"):
-            button = QPushButton(title)
-            button.clicked.connect(
-                lambda _checked=False, action=title: self.status_message.emit(
-                    f"{action}: 이 작업은 별도 승인/정책 연결이 필요합니다."
-                )
-            )
-            actions.addWidget(button)
+        self.merge_button = QPushButton("그룹 병합")
+        self.merge_button.clicked.connect(self.merge_selected_skus)
+        actions.addWidget(self.merge_button)
+        self.split_button = QPushButton("사진 분할")
+        self.split_button.clicked.connect(self.split_selected_media)
+        actions.addWidget(self.split_button)
+        self.delete_button = QPushButton("삭제")
+        self.delete_button.clicked.connect(self.delete_selected_skus)
+        actions.addWidget(self.delete_button)
         layout.addLayout(actions)
         return panel
 
@@ -329,7 +363,12 @@ class StudioWorkspace(QWidget):
         current_id = self._current_sku.sku_id if self._current_sku else None
         state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
         with self._repository.db.read_connection() as conn:
-            if state:
+            if state == "ACTIVE":
+                rows = conn.execute(
+                    "SELECT * FROM skus WHERE state != ? ORDER BY sku_code;",
+                    (SkuState.LIQUIDATED.value,),
+                ).fetchall()
+            elif state:
                 rows = conn.execute(
                     "SELECT * FROM skus WHERE state = ? ORDER BY sku_code;", (state,)
                 ).fetchall()
@@ -342,14 +381,20 @@ class StudioWorkspace(QWidget):
         self.inventory_list.clear()
         selected_item: QListWidgetItem | None = None
         for sku in self._skus:
-            item = QListWidgetItem(f"{sku.sku_code}\n{sku.title or sku.state.value}")
-            item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
             media = self._repository.list_media(sku.sku_id)
+            identity = sku.title.strip() or " · ".join(
+                part for part in (sku.brand.strip(), sku.size.strip()) if part
+            ) or "상품명 미입력"
+            item = QListWidgetItem(
+                f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(media)}장 · "
+                f"{_STATE_LABELS[sku.state]}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
             primary = next((entry for entry in media if entry.is_primary), None)
             if primary is not None:
                 thumbnail_path = primary.studio_path if self._show_studio else None
                 thumbnail_path = thumbnail_path or primary.original_path
-                thumbnail = QPixmap(thumbnail_path)
+                thumbnail = load_image_pixmap(thumbnail_path)
                 if not thumbnail.isNull():
                     item.setIcon(
                         QIcon(thumbnail.scaled(
@@ -385,8 +430,163 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _selected_ids(self) -> tuple[str, ...]:
-        selected = self.inventory_list.currentItem()
-        return (str(selected.data(Qt.ItemDataRole.UserRole)),) if selected else ()
+        selected = sorted(
+            self.inventory_list.selectedItems(),
+            key=self.inventory_list.row,
+        )
+        current = self.inventory_list.currentItem()
+        if not selected and current is not None:
+            selected = [current]
+        return tuple(
+            str(item.data(Qt.ItemDataRole.UserRole))
+            for item in selected
+        )
+
+    def delete_selected_skus(self, *_args: object) -> None:
+        sku_ids = self._selected_ids()
+        if not sku_ids:
+            self.status_message.emit("삭제할 상품을 선택하세요.")
+            return
+        names = [
+            sku.title or sku.sku_code
+            for sku in self._skus
+            if sku.sku_id in sku_ids
+        ]
+        answer = QMessageBox.question(
+            self,
+            "상품 폐기",
+            f"{', '.join(names)} 상품을 폐기 처리할까요?\n"
+            "연결된 활성 채널 등록도 내림 대기 처리됩니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            with self._uow.db.write_transaction():
+                for sku_id in sku_ids:
+                    sku = self._repository.get_sku(sku_id)
+                    if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                        raise ValueError("판매/폐기된 상품은 다시 폐기할 수 없습니다.")
+                    self._uow.liquidate_sku_and_delist_all(
+                        LiquidateTransitionCommand(
+                            sku_id=sku_id,
+                            actor="studio_workspace",
+                            reason="studio_delete",
+                        )
+                    )
+            self.status_message.emit(f"상품 {len(sku_ids)}개를 폐기했습니다.")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def merge_selected_skus(self, *_args: object) -> None:
+        sku_ids = self._selected_ids()
+        if len(sku_ids) < 2:
+            self.status_message.emit("그룹 병합은 상품을 2개 이상 선택하세요.")
+            return
+        target_id, *source_ids = sku_ids
+        try:
+            target = self._repository.get_sku(target_id)
+            if target is None or target.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                raise ValueError("판매/폐기된 상품은 병합 대상으로 사용할 수 없습니다.")
+            with self._uow.db.write_transaction():
+                moved_ids: list[str] = []
+                for source_id in source_ids:
+                    source = self._repository.get_sku(source_id)
+                    if source is None or source.state in {
+                        SkuState.SOLD,
+                        SkuState.LIQUIDATED,
+                    }:
+                        raise ValueError("판매/폐기된 상품은 병합할 수 없습니다.")
+                    moved = self._repository.transfer_media(source_id, target_id)
+                    moved_ids.extend(item.media_id for item in moved)
+                    self._uow.liquidate_sku_and_delist_all(
+                        LiquidateTransitionCommand(
+                            sku_id=source_id,
+                            actor="studio_workspace",
+                            reason=f"merged_into:{target_id}",
+                        )
+                    )
+                self._uow.record_sku_media_change(
+                    target_id,
+                    event_type="SKU_MEDIA_MERGED",
+                    actor="studio_workspace",
+                    payload={
+                        "source_sku_ids": source_ids,
+                        "media_ids": moved_ids,
+                    },
+                )
+            self.status_message.emit(f"상품 {len(source_ids) + 1}개 그룹을 병합했습니다.")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def split_selected_media(self, *_args: object) -> None:
+        source = self._current_sku
+        selected_items = sorted(
+            self.filmstrip.selectedItems(), key=self.filmstrip.row
+        )
+        media_ids = tuple(
+            str(item.data(Qt.ItemDataRole.UserRole)) for item in selected_items
+        )
+        if source is None or not media_ids:
+            self.status_message.emit("분리할 상품과 사진을 선택하세요.")
+            return
+        if source.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+            self.status_message.emit("판매/폐기된 상품에서는 사진을 분리할 수 없습니다.")
+            return
+        current_media = self._repository.list_media(source.sku_id)
+        if len(media_ids) >= len(current_media):
+            self.status_message.emit("원본 상품에 사진을 한 장 이상 남겨야 합니다.")
+            return
+        selected_media = [item for item in current_media if item.media_id in media_ids]
+        if len(selected_media) != len(media_ids):
+            self.status_message.emit("선택한 사진을 원장에 찾을 수 없습니다.")
+            return
+        try:
+            content_uid = compute_item_uid(
+                item.original_path for item in selected_media
+            )
+            if self._repository.content_uid_exists(content_uid):
+                raise ValueError("같은 사진으로 등록된 상품이 이미 있습니다.")
+            sku_code = f"NN-{content_uid.upper()}"
+            with self._uow.db.write_transaction():
+                created = self._uow.register_sku(
+                    sku_code=sku_code,
+                    content_uid=content_uid,
+                    title=source.title,
+                    brand=source.brand,
+                    size=source.size,
+                    category=source.category,
+                    gender_target=source.gender_target,
+                    base_list_price_krw=source.base_list_price_krw,
+                    band_list_price_krw=source.band_list_price_krw,
+                    actor="studio_workspace",
+                )
+                moved = self._repository.transfer_media(
+                    source.sku_id, created.sku_id, media_ids=media_ids
+                )
+                self._uow.transition_sku_state(
+                    created.sku_id,
+                    SkuState.PHOTOGRAPHED,
+                    event_type="SKU_PHOTOGRAPHED",
+                    actor="studio_workspace",
+                    payload={"photo_count": len(moved), "content_uid": content_uid},
+                )
+                self._uow.record_sku_media_change(
+                    source.sku_id,
+                    event_type="SKU_MEDIA_SPLIT",
+                    actor="studio_workspace",
+                    payload={
+                        "new_sku_id": created.sku_id,
+                        "media_ids": list(media_ids),
+                    },
+                )
+            self.status_message.emit(f"사진을 새 상품 {created.sku_code}으로 분리했습니다.")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _analyze_selected(self) -> None:
         self._run_analysis(self._selected_ids())
@@ -484,10 +684,13 @@ class StudioWorkspace(QWidget):
     def _render_media(self) -> None:
         self.filmstrip.blockSignals(True)
         self.filmstrip.clear()
+        self.filmstrip.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection
+        )
         for media in self._media:
             thumb_path = media.studio_path if self._show_studio else None
             thumb_path = thumb_path or media.original_path
-            pixmap = QPixmap(thumb_path)
+            pixmap = load_image_pixmap(thumb_path)
             label = _SHOT_LABELS.get(media.shot_type, media.shot_type.value)
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, media.media_id)
@@ -529,7 +732,7 @@ class StudioWorkspace(QWidget):
             return
         path = media.studio_path if self._show_studio else None
         path = path or media.original_path
-        self.image_canvas.set_pixmap(QPixmap(path))
+        self.image_canvas.load_path(path)
 
     def _toggle_studio_preview(self, enabled: bool) -> None:
         self._show_studio = enabled
