@@ -1,0 +1,339 @@
+"""Mocked Bunjang WebCDP workflows and measured selector contracts."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+from nnos.channels.base import PublishRequest
+from nnos.channels.bunjang.adapter import (
+    CDP_FILE_TRANSFER_MAX_BYTES,
+    IMAGE_BATCH_MAX_BYTES,
+    BunjangAdapter,
+    image_chunks,
+)
+from nnos.channels.bunjang.selectors import (
+    DEFAULT_BUNJANG_URL,
+    GRID_IMAGE_CELL_SELECTOR,
+    GRID_ROWS_SELECTOR,
+    GRID_STATUS_CELL_SELECTOR,
+    GRID_TITLE_CELL_SELECTOR,
+    IMAGE_UPLOAD_INPUT_SELECTOR,
+    MASS_UPLOAD_HEADING,
+)
+from nnos.domain.entities import Sku
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
+from nnos.transports.base import TransportHealth, TransportKind
+from nnos.transports.web_cdp import CdpPageHandle
+
+
+class _Locator:
+    def __init__(
+        self, page: _Page, selector: str = "", *, role: str = "", name: str = "", index: int = 0
+    ):
+        self.page = page
+        self.selector = selector
+        self.role = role
+        self.name = name
+        self.index = index
+
+    def count(self) -> int:
+        if self.role == "heading":
+            return int(
+                self.name
+                in ({MASS_UPLOAD_HEADING} if self.page.is_main else {"이미지 통합 업로드"})
+            )
+        if self.role == "button":
+            return 1
+        if self.selector == GRID_ROWS_SELECTOR:
+            return self.page.total
+        if self.selector == "button":
+            return 0
+        if self.selector == GRID_STATUS_CELL_SELECTOR or self.selector in {
+            GRID_IMAGE_CELL_SELECTOR,
+            GRID_TITLE_CELL_SELECTOR,
+        }:
+            return 1
+        return 0
+
+    def nth(self, index: int) -> _Locator:
+        return _Locator(
+            self.page,
+            self.selector,
+            role=self.role,
+            name=self.name,
+            index=index,
+        )
+
+    def locator(self, selector: str) -> _Locator:
+        return _Locator(self.page, selector)
+
+    def filter(self, *, has_text: str | None = None, has: Any = None) -> _Locator:
+        _ = has_text, has
+        return self
+
+    def inner_text(self) -> str:
+        if self.selector == GRID_STATUS_CELL_SELECTOR:
+            return self.page.row_status
+        if self.selector == GRID_TITLE_CELL_SELECTOR:
+            return f"테스트 상품 {self.index + 1}"
+        return ""
+
+    def get_attribute(self, name: str) -> str | None:
+        return "error-highlighted" if name == "class" and self.page.error_row else ""
+
+    def set_input_files(self, files: Any) -> None:
+        values = [files] if isinstance(files, str) else list(files)
+        if self.page.is_main:
+            self.page.total = self.page.expected_rows
+        else:
+            self.page.closed = True
+        _ = values
+
+    def is_disabled(self) -> bool:
+        return False
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def click(self) -> None:
+        if self.role == "button" and self.name == "전체 상품 등록":
+            if self.page.transport.submit_empties_queue:
+                self.page.total = 0
+
+
+class _PopupInfo:
+    value: _Page
+
+
+class _Page:
+    def __init__(
+        self,
+        *,
+        transport: _FakeTransport,
+        is_main: bool = True,
+        total: int = 0,
+        row_status: str = "가능",
+        error_row: bool = False,
+    ) -> None:
+        self.transport = transport
+        self.is_main = is_main
+        self.total = total
+        self.row_status = row_status
+        self.error_row = error_row
+        self.expected_rows = 1
+        self.url = (
+            DEFAULT_BUNJANG_URL
+            if is_main
+            else "https://seller.bunjang.co.kr/image-upload?from=after-excel"
+        )
+        self.closed = False
+        self.context = self
+        self.pages: list[_Page] = [self] if is_main else []
+
+    def content(self) -> str:
+        return f"<p>총 {self.total}개</p>"
+
+    def locator(self, selector: str) -> _Locator:
+        return _Locator(self, selector)
+
+    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _Locator:
+        _ = exact
+        return _Locator(self, role=role, name=name)
+
+    @contextmanager
+    def expect_popup(self, *, timeout: int):
+        _ = timeout
+        popup = _Page(transport=self.transport, is_main=False)
+        self.pages.append(popup)
+        info = _PopupInfo()
+        info.value = popup
+        yield info
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def wait_for_timeout(self, timeout: float) -> None:
+        _ = timeout
+
+    def screenshot(self, *, path: str, full_page: bool = True) -> bytes:
+        _ = full_page
+        Path(path).write_bytes(b"preview")
+        return b"preview"
+
+    def set_default_timeout(self, timeout: float) -> None:
+        _ = timeout
+
+
+class _FakeTransport:
+    kind = TransportKind.WEB_CDP
+    transport_id = "web_cdp:bunjang:test"
+
+    def __init__(
+        self,
+        *,
+        total: int = 0,
+        row_status: str = "가능",
+        error_row: bool = False,
+        submit_empties_queue: bool = True,
+    ) -> None:
+        self.submit_empties_queue = submit_empties_queue
+        self.page = _Page(
+            transport=self,
+            total=total,
+            row_status=row_status,
+            error_row=error_row,
+        )
+
+    @contextmanager
+    def acquire_session(self, purpose: str):
+        _ = purpose
+        yield object()
+
+    def ensure_single_tab(self) -> None:
+        return None
+
+    def acquire_primary_page(self) -> CdpPageHandle:
+        return self.page  # type: ignore[return-value]
+
+    def check_transport(self) -> TransportHealth:
+        return TransportHealth(
+            kind=TransportKind.WEB_CDP,
+            transport_id=self.transport_id,
+            connected=True,
+            target_ready=True,
+            endpoint="http://127.0.0.1:9222",
+        )
+
+    def capture_forensics(self, label: str) -> None:
+        _ = label
+        return None
+
+
+def _request(image: Path) -> PublishRequest:
+    sku = Sku(
+        sku_id="sku-integration",
+        sku_code="NN-TEST-002",
+        content_uid="content-integration",
+        state=SkuState.ANALYZED,
+        title="통합 테스트 맨투맨",
+        category="남성의류 맨투맨",
+        gender_target=GenderTarget.MEN,
+        size="M",
+        description="검증을 위한 상품 설명입니다.",
+        base_list_price_krw=12000,
+    )
+    return PublishRequest(
+        sku=sku,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        price_krw=12000,
+        media_paths=(image,),
+        idempotency_key="integration-key",
+    )
+
+
+def _adapter(tmp_path: Path, transport: _FakeTransport) -> BunjangAdapter:
+    return BunjangAdapter(
+        transport=transport,  # type: ignore[arg-type]
+        output_root=tmp_path / "staged",
+        verify_timeout_ms=100,
+        poll_interval_ms=10,
+    )
+
+
+def _fixture(name: str) -> BeautifulSoup:
+    path = Path(__file__).parents[1] / "fixtures" / "dom" / name
+    return BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
+
+
+def test_measured_selectors_match_bunjang_dom_fixtures() -> None:
+    bulk = _fixture("bunjang_bulk_dom.html")
+    popup = _fixture("bunjang_image_popup_dom.html")
+    assert DEFAULT_BUNJANG_URL == "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+    assert bulk.select(GRID_ROWS_SELECTOR)
+    cells = bulk.select(GRID_ROWS_SELECTOR)[0]
+    assert cells.select_one(GRID_STATUS_CELL_SELECTOR) is not None
+    assert cells.select_one(GRID_IMAGE_CELL_SELECTOR) is not None
+    assert cells.select_one(GRID_TITLE_CELL_SELECTOR) is not None
+    assert any("엑셀 업로드" in label.get_text() for label in bulk.select("label"))
+    assert bulk.find(string="이미지 통합 업로드") is not None
+    assert bulk.find(string="전체 상품 등록") is not None
+    assert popup.find(string="사진추가") is not None
+    assert (
+        popup.select_one(IMAGE_UPLOAD_INPUT_SELECTOR.replace('label:has-text("사진추가") ', ""))
+        is not None
+    )
+
+
+def test_image_chunks_obey_35mb_and_500_file_limits(tmp_path: Path) -> None:
+    paths: list[Path] = []
+    for index in range(6):
+        path = tmp_path / f"{index}.jpg"
+        with path.open("wb") as handle:
+            handle.truncate(10 * 1024 * 1024)
+        paths.append(path)
+    chunks = image_chunks(paths)
+    assert len(chunks) == 2
+    assert all(len(chunk) <= 500 for chunk in chunks)
+    assert all(
+        sum(item.stat().st_size for item in chunk) <= IMAGE_BATCH_MAX_BYTES for chunk in chunks
+    )
+    assert IMAGE_BATCH_MAX_BYTES < CDP_FILE_TRANSFER_MAX_BYTES
+
+
+def test_existing_queue_blocks_before_excel_upload(tmp_path: Path) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport(total=2)
+    outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=True)
+    assert not outcome.succeeded
+    assert outcome.listing_status == ListingStatus.DRAFT
+    assert "기존 등록 대기" in outcome.error_detail
+    assert transport.page.total == 2
+
+
+def test_impossible_grid_row_fails_closed(tmp_path: Path) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport(row_status="불가능")
+    outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=True)
+    assert not outcome.succeeded
+    assert outcome.listing_status == ListingStatus.DRAFT
+    assert "검수 실패" in outcome.error_detail
+
+
+def test_dry_run_never_clicks_register_button(tmp_path: Path) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=True)
+    assert not outcome.succeeded
+    assert outcome.verified
+    assert outcome.listing_status == ListingStatus.DRAFT
+    assert outcome.channel_payload["dry_run"] is True
+    assert transport.page.total == 1
+
+
+def test_submit_is_active_only_after_queue_is_verified_empty(tmp_path: Path) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport(submit_empties_queue=True)
+    outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=False)
+    assert outcome.succeeded
+    assert outcome.verified
+    assert outcome.listing_status == ListingStatus.ACTIVE
+    assert transport.page.total == 0
+
+
+def test_uncertain_post_submit_is_quarantined(tmp_path: Path) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport(submit_empties_queue=False)
+    outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=False)
+    assert not outcome.succeeded
+    assert outcome.reconcile_required
+    assert outcome.listing_status == ListingStatus.RECONCILE_REQUIRED
