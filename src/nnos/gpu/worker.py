@@ -16,11 +16,19 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from nnos.domain.enums import GenderTarget, MediaRole, ShotType
+from nnos.gpu._studio_types import (
+    StudioAssetBundle,
+    StudioPipelineSpec,
+    StudioPlugin,
+    StudioRenderResult,
+    StudioRenderSpec,
+    VtonRenderOutcome,
+)
 from nnos.gpu.label_ocr import (
     LabelOcrReading,
     LocalLabelFacts,
@@ -28,56 +36,27 @@ from nnos.gpu.label_ocr import (
     extract_label_facts,
 )
 from nnos.gpu.shot_and_rag import SiglipShotAndRagEngine, VisualRAGMatch
+from nnos.gpu.studio.shadow_compositor import StudioShadowCompositor
+from nnos.gpu.studio.vton_catvton import CatVTONPlugin, build_vton_output_filename
 from nnos.gpu.vram_orchestrator import (
     CudaBackend,
     GpuError,
     GpuModelHandle,
     GpuOomError,
     GPUTier,
-    VramInsufficientError,
     VRAMOrchestrator,
     VramSnapshot,
+    is_cuda_oom_error,
 )
 
 logger = logging.getLogger(__name__)
 
 _VALID_ROTATION_DEGREES: frozenset[int] = frozenset({0, 90, 180, 270})
+_STUDIO_STEM_SUFFIX: str = "_studio"
 
 
 class GpuWorkerShutdownError(GpuError):
     """Raised when a job is submitted to a ``LocalGPUWorker`` that has already shut down."""
-
-
-def is_cuda_oom_error(exc: BaseException) -> bool:
-    """Detect PyTorch/CUDA Out-Of-Memory exceptions without importing ``torch``."""
-    if isinstance(exc, VramInsufficientError):
-        return False
-    if isinstance(exc, GpuOomError):
-        return True
-
-    cls_name = type(exc).__name__.casefold()
-    if "outofmemory" in cls_name or "cudaoom" in cls_name:
-        return True
-
-    if isinstance(exc, RuntimeError | MemoryError):
-        msg = str(exc).casefold()
-        if any(
-            phrase in msg
-            for phrase in (
-                "cuda out of memory",
-                "cuda error: out of memory",
-                "vram out of memory",
-                "gpu out of memory",
-                "cublas_status_alloc_failed",
-                "cudnn_status_alloc_failed",
-            )
-        ):
-            return True
-        if "out of memory" in msg and any(
-            token in msg for token in ("cuda", "gpu", "vram", "torch", "cublas", "cudnn", "alloc")
-        ):
-            return True
-    return False
 
 
 # ``VisualRAGMatch`` is defined in ``shot_and_rag`` and re-exported here so existing
@@ -122,70 +101,6 @@ class LocalPerceptionResult:
                 f"rotation_degrees must be one of {sorted(_VALID_ROTATION_DEGREES)}, "
                 f"got {self.rotation_degrees}"
             )
-
-
-@dataclass(frozen=True, slots=True)
-class StudioRenderSpec:
-    """Input specification for Tier-B (BiRefNet shadow) and Tier-C (CatVTON) studio plugins."""
-
-    sku_id: str
-    source_image_path: Path
-    output_image_path: Path
-    media_role: MediaRole = MediaRole.STUDIO_SHADOW
-    canvas_width: int = 1_200
-    canvas_height: int = 1_200
-    background_rgb: tuple[int, int, int] = (255, 255, 255)
-    padding_ratio: float = 0.08
-    enable_natural_shadow: bool = True
-    shadow_opacity: float = 0.22
-    garment_category: str = ""
-    person_reference_path: Path | None = None
-    seed: int = 42
-    extra_options: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.sku_id.strip():
-            raise ValueError("StudioRenderSpec.sku_id must be non-empty")
-        if self.media_role == MediaRole.ORIGINAL:
-            raise ValueError(
-                "StudioRenderSpec.media_role must be STUDIO_SHADOW or STUDIO_VTON, not ORIGINAL"
-            )
-        if self.canvas_width < 64 or self.canvas_height < 64:
-            raise ValueError(
-                f"Canvas dimensions must be >= 64x64, got {self.canvas_width}x{self.canvas_height}"
-            )
-        if len(self.background_rgb) != 3 or any(not (0 <= ch <= 255) for ch in self.background_rgb):
-            raise ValueError(f"background_rgb must be 3 ints in 0..255, got {self.background_rgb}")
-        if not (0.0 <= self.padding_ratio < 0.5):
-            raise ValueError(f"padding_ratio must be in [0.0, 0.5), got {self.padding_ratio}")
-        if not (0.0 <= self.shadow_opacity <= 1.0):
-            raise ValueError(f"shadow_opacity must be in [0.0, 1.0], got {self.shadow_opacity}")
-
-
-@dataclass(frozen=True, slots=True)
-class StudioRenderResult:
-    """Output artifact metadata returned by a ``StudioPlugin`` render pass."""
-
-    output_image_path: Path
-    output_sha256: str
-    media_role: MediaRole
-    plugin_id: str
-    tier: GPUTier
-    elapsed_ms: int = 0
-
-
-@runtime_checkable
-class StudioPlugin(GpuModelHandle, Protocol):
-    """Pluggable GPU studio renderer contract (PR-2.3 BiRefNet / PR-2.4 CatVTON)."""
-
-    @property
-    def media_role(self) -> MediaRole:
-        """Derivative media role produced by this plugin (``STUDIO_SHADOW`` or ``STUDIO_VTON``)."""
-        ...
-
-    def render(self, spec: StudioRenderSpec) -> StudioRenderResult:
-        """Execute studio rendering on a loaded plugin and write ``spec.output_image_path``."""
-        ...
 
 
 @runtime_checkable
@@ -237,6 +152,25 @@ def _coerce_image_paths(
     return paths
 
 
+def _build_tier_b_output_path(
+    output_dir: Path,
+    source_path: Path,
+    *,
+    sku_id: str,
+    used_names: set[str],
+) -> Path:
+    stem = source_path.stem.strip() or sku_id
+    if stem.casefold().endswith(_STUDIO_STEM_SUFFIX):
+        stem = stem[: -len(_STUDIO_STEM_SUFFIX)].rstrip(" _-") or sku_id
+    candidate = f"{stem}.jpg"
+    suffix_idx = 2
+    while candidate.casefold() in used_names:
+        candidate = f"{stem}_{suffix_idx}.jpg"
+        suffix_idx += 1
+    used_names.add(candidate.casefold())
+    return output_dir / candidate
+
+
 class LocalGPUWorker:
     """Single-thread FIFO GPU worker guaranteeing exclusive ``VRAMOrchestrator`` control.
 
@@ -256,6 +190,8 @@ class LocalGPUWorker:
         thread_name: str = "nnos-local-gpu-worker",
         perception_engine: SiglipShotAndRagEngine | None = None,
         label_ocr_engine: PaddleLabelOcrEngine | None = None,
+        studio_compositor: StudioShadowCompositor | None = None,
+        vton_plugin: CatVTONPlugin | None = None,
     ) -> None:
         if idle_poll_interval_sec is not None and idle_poll_interval_sec <= 0:
             raise ValueError(
@@ -272,7 +208,9 @@ class LocalGPUWorker:
 
         self._perception_engine = perception_engine
         self._label_ocr_engine = label_ocr_engine
-        for handle in (perception_engine, label_ocr_engine):
+        self._studio_compositor = studio_compositor
+        self._vton_plugin = vton_plugin
+        for handle in (perception_engine, label_ocr_engine, studio_compositor, vton_plugin):
             if handle is not None:
                 self._orchestrator.register_model(handle)
 
@@ -299,6 +237,16 @@ class LocalGPUWorker:
         """Return the configured Tier-A PaddleOCR engine, if any."""
         return self._label_ocr_engine
 
+    @property
+    def studio_compositor(self) -> StudioShadowCompositor | None:
+        """Return the configured Tier-B ``StudioShadowCompositor`` plugin, if any."""
+        return self._studio_compositor
+
+    @property
+    def vton_plugin(self) -> CatVTONPlugin | None:
+        """Return the configured Tier-C ``CatVTONPlugin`` plugin, if any."""
+        return self._vton_plugin
+
     def configure_perception_engines(
         self,
         *,
@@ -312,6 +260,29 @@ class LocalGPUWorker:
         def _register() -> None:
             self._orchestrator.register_model(perception_engine)
             self._orchestrator.register_model(label_ocr_engine)
+
+        if self._on_worker_thread():
+            _register()
+            return
+        self._enqueue(GPUTier.NONE, _register, switch_before_run=False).result()
+
+    def configure_studio_plugins(
+        self,
+        *,
+        studio_compositor: StudioShadowCompositor | None = None,
+        vton_plugin: CatVTONPlugin | None = None,
+    ) -> None:
+        """Attach and register Tier-B shadow and/or Tier-C VTON plugins on the GPU worker thread."""
+        if studio_compositor is not None:
+            self._studio_compositor = studio_compositor
+        if vton_plugin is not None:
+            self._vton_plugin = vton_plugin
+
+        def _register() -> None:
+            if studio_compositor is not None:
+                self._orchestrator.register_model(studio_compositor)
+            if vton_plugin is not None:
+                self._orchestrator.register_model(vton_plugin)
 
         if self._on_worker_thread():
             _register()
@@ -373,15 +344,20 @@ class LocalGPUWorker:
                 self._orchestrator.touch_tier(task.tier)
         except BaseException as exc:
             if is_cuda_oom_error(exc):
+                failed_tier = (
+                    task.tier
+                    if task.tier != GPUTier.NONE
+                    else self._orchestrator.current_tier
+                )
                 unloaded: tuple[str, ...] = ()
                 try:
                     unloaded = self._orchestrator.unload_all()
                 except Exception:
                     logger.exception("Secondary error during OOM emergency unload_all()")
                 oom_err = GpuOomError(
-                    f"CUDA OOM during {task.tier.value} execution; "
+                    f"CUDA OOM during {failed_tier.value} execution; "
                     f"emergency unload_all() freed models={list(unloaded)}: {exc}",
-                    failed_tier=task.tier,
+                    failed_tier=failed_tier,
                     unloaded_models=unloaded,
                 )
                 oom_err.__cause__ = exc
@@ -413,6 +389,29 @@ class LocalGPUWorker:
                 )
             )
             return fut
+
+    def _run_on_worker[T](
+        self,
+        tier: GPUTier,
+        fn: Callable[[], T],
+        *,
+        switch_before_run: bool = False,
+        timeout_sec: float | None = None,
+    ) -> T:
+        if self._on_worker_thread():
+            fut: Future[T] = Future()
+            self._execute_task(
+                _WorkerTask(
+                    tier=tier,
+                    fn=fn,
+                    future=fut,
+                    switch_before_run=switch_before_run,
+                )
+            )
+            return fut.result()
+        return self._enqueue(tier, fn, switch_before_run=switch_before_run).result(
+            timeout=timeout_sec
+        )
 
     def submit_async[T](self, tier: GPUTier, fn: Callable[[], T]) -> Future[T]:
         """Enqueue ``fn`` onto the serial GPU worker queue and return its ``Future``."""
@@ -491,7 +490,222 @@ class LocalGPUWorker:
                 elapsed_ms=elapsed_ms,
             )
 
-        return self.submit(plugin.tier, _job, timeout_sec=timeout_sec)
+        return self._run_on_worker(
+            plugin.tier,
+            _job,
+            switch_before_run=False,
+            timeout_sec=timeout_sec,
+        )
+
+    def run_virtual_tryon(
+        self,
+        spec: StudioRenderSpec,
+        *,
+        plugin: CatVTONPlugin | None = None,
+        release_after_batch: bool | None = None,
+        protected_paths: Sequence[Path] = (),
+        timeout_sec: float | None = None,
+    ) -> VtonRenderOutcome:
+        """Run optional Tier-C ``CatVTONPlugin`` serially with exclusive VRAM lease & isolation."""
+
+        def _job() -> VtonRenderOutcome:
+            if not spec.enable_virtual_tryon:
+                existing_paths = tuple(
+                    p for p in (spec.source_image_path, *protected_paths) if p.exists()
+                )
+                intact = all(p.is_file() and p.stat().st_size > 0 for p in existing_paths)
+                return VtonRenderOutcome(
+                    succeeded=False,
+                    skipped=True,
+                    fallback_preserved=intact,
+                )
+
+            active_vton = plugin if plugin is not None else self._vton_plugin
+            if active_vton is None:
+                active_vton = CatVTONPlugin(
+                    output_dir=spec.output_dir,
+                    release_after_batch=(
+                        spec.release_after_batch
+                        if release_after_batch is None
+                        else release_after_batch
+                    ),
+                )
+                self._vton_plugin = active_vton
+
+            return active_vton.execute_tryon(
+                spec,
+                orchestrator=self._orchestrator,
+                release_after_batch=release_after_batch,
+                protected_paths=protected_paths,
+            )
+
+        return self._run_on_worker(
+            GPUTier.NONE,
+            _job,
+            switch_before_run=False,
+            timeout_sec=timeout_sec,
+        )
+
+    def render_studio_assets(
+        self,
+        sku_id: str,
+        front_back_paths: Sequence[str | Path] | str | Path,
+        spec: StudioPipelineSpec | StudioRenderSpec,
+        *,
+        studio_compositor: StudioShadowCompositor | None = None,
+        vton_plugin: CatVTONPlugin | None = None,
+        timeout_sec: float | None = None,
+    ) -> StudioAssetBundle:
+        """Run Tier-B ``StudioShadowCompositor`` and optional Tier-C ``CatVTONPlugin`` for a SKU.
+
+        Execution sequence on the dedicated GPU worker thread:
+        1. Load/reuse ``StudioShadowCompositor`` (``TIER_B_STUDIO``, coexisting with ``TIER_A``)
+           and render clean natural-shadow JPEGs for all ``front_back_paths``.
+        2. When ``spec.enable_virtual_tryon`` is ``False``, skip ``TIER_C_VTON`` completely.
+        3. When ``spec.enable_virtual_tryon`` is ``True``, acquire exclusive ``TIER_C_VTON`` lease
+           (unloading Tier A & Tier B -> ``gc.collect() -> synchronize() -> empty_cache()`` ->
+           ``free_mb >= 11_000`` check), generate ``vton_<stem>.jpg`` without overwriting Tier-B
+           cuts, and release Tier-C VRAM in ``finally`` (``release_after_batch=True``).
+        """
+        normalized_sku_id = sku_id.strip()
+        if not normalized_sku_id:
+            raise ValueError("sku_id must be non-empty")
+        coerced_paths = tuple(Path(raw) for raw in _coerce_image_paths(front_back_paths))
+
+        if isinstance(spec, StudioPipelineSpec):
+            output_dir = spec.output_dir
+        else:
+            output_dir = (
+                spec.output_dir if spec.output_dir is not None else spec.output_image_path.parent
+            )
+
+        def _job() -> StudioAssetBundle:
+            compositor = (
+                studio_compositor if studio_compositor is not None else self._studio_compositor
+            )
+            if compositor is None:
+                compositor = StudioShadowCompositor(output_dir=output_dir)
+                self._studio_compositor = compositor
+
+            self._orchestrator.load_model(compositor)
+            used_names: set[str] = set()
+            studio_results: list[StudioRenderResult] = []
+
+            for source_path in coerced_paths:
+                tier_b_out = _build_tier_b_output_path(
+                    output_dir,
+                    source_path,
+                    sku_id=normalized_sku_id,
+                    used_names=used_names,
+                )
+                tier_b_spec = StudioRenderSpec(
+                    sku_id=normalized_sku_id,
+                    source_image_path=source_path,
+                    output_image_path=tier_b_out,
+                    media_role=MediaRole.STUDIO_SHADOW,
+                    canvas_width=spec.canvas_width,
+                    canvas_height=spec.canvas_height,
+                    background_rgb=spec.background_rgb,
+                    padding_ratio=spec.padding_ratio,
+                    enable_natural_shadow=spec.enable_natural_shadow,
+                    shadow_opacity=spec.shadow_opacity,
+                    garment_category=spec.garment_category,
+                    seed=spec.seed,
+                    extra_options=dict(spec.extra_options),
+                )
+                started_ns = time.perf_counter_ns()
+                rendered = compositor.render(tier_b_spec)
+                self._orchestrator.touch_model(compositor.model_id)
+                if rendered.elapsed_ms <= 0:
+                    elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+                    rendered = StudioRenderResult(
+                        output_image_path=rendered.output_image_path,
+                        output_sha256=rendered.output_sha256,
+                        media_role=rendered.media_role,
+                        plugin_id=rendered.plugin_id,
+                        tier=rendered.tier,
+                        elapsed_ms=elapsed_ms,
+                    )
+                studio_results.append(rendered)
+
+            studio_tuple = tuple(studio_results)
+            studio_paths = tuple(item.output_image_path for item in studio_tuple)
+            protected = (*coerced_paths, *studio_paths)
+
+            primary_front = coerced_paths[0]
+            vton_out_path = output_dir / build_vton_output_filename(
+                primary_front,
+                fallback_stem=normalized_sku_id,
+            )
+            vton_spec = StudioRenderSpec(
+                sku_id=normalized_sku_id,
+                source_image_path=primary_front,
+                output_image_path=vton_out_path,
+                media_role=MediaRole.STUDIO_VTON,
+                canvas_width=spec.canvas_width,
+                canvas_height=spec.canvas_height,
+                background_rgb=spec.background_rgb,
+                padding_ratio=spec.padding_ratio,
+                enable_natural_shadow=spec.enable_natural_shadow,
+                shadow_opacity=spec.shadow_opacity,
+                garment_category=spec.garment_category,
+                person_reference_path=spec.person_reference_path,
+                seed=spec.seed,
+                extra_options=dict(spec.extra_options),
+                enable_virtual_tryon=spec.enable_virtual_tryon,
+                model_template_id=spec.model_template_id,
+                garment_part=spec.garment_part,
+                release_after_batch=spec.release_after_batch,
+                output_dir=output_dir,
+            )
+
+            active_vton = vton_plugin if vton_plugin is not None else self._vton_plugin
+            if not spec.enable_virtual_tryon:
+                if active_vton is not None:
+                    vton_outcome = active_vton.execute_tryon(
+                        vton_spec,
+                        orchestrator=self._orchestrator,
+                        release_after_batch=spec.release_after_batch,
+                        protected_paths=protected,
+                    )
+                else:
+                    intact = all(p.is_file() and p.stat().st_size > 0 for p in protected)
+                    vton_outcome = VtonRenderOutcome(
+                        succeeded=False,
+                        skipped=True,
+                        fallback_preserved=intact,
+                    )
+                return StudioAssetBundle(
+                    sku_id=normalized_sku_id,
+                    studio_results=studio_tuple,
+                    vton_outcome=vton_outcome,
+                )
+
+            if active_vton is None:
+                active_vton = CatVTONPlugin(
+                    output_dir=output_dir,
+                    release_after_batch=spec.release_after_batch,
+                )
+                self._vton_plugin = active_vton
+
+            vton_outcome = active_vton.execute_tryon(
+                vton_spec,
+                orchestrator=self._orchestrator,
+                release_after_batch=spec.release_after_batch,
+                protected_paths=protected,
+            )
+            return StudioAssetBundle(
+                sku_id=normalized_sku_id,
+                studio_results=studio_tuple,
+                vton_outcome=vton_outcome,
+            )
+
+        return self._run_on_worker(
+            GPUTier.NONE,
+            _job,
+            switch_before_run=False,
+            timeout_sec=timeout_sec,
+        )
 
     def perceive_product(
         self,
@@ -670,3 +884,19 @@ class LocalGPUWorker:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.shutdown(wait=True, unload_models=True)
+
+
+__all__ = [
+    "GPUWorkerProtocol",
+    "GpuWorkerShutdownError",
+    "LocalGPUWorker",
+    "LocalPerceptionResult",
+    "StudioAssetBundle",
+    "StudioPipelineSpec",
+    "StudioPlugin",
+    "StudioRenderResult",
+    "StudioRenderSpec",
+    "VisualRAGMatch",
+    "VtonRenderOutcome",
+    "is_cuda_oom_error",
+]

@@ -104,6 +104,38 @@ class GpuOomError(GpuError):
         super().__init__(message)
 
 
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Detect PyTorch/CUDA Out-Of-Memory exceptions without importing ``torch``."""
+    if isinstance(exc, VramInsufficientError):
+        return False
+    if isinstance(exc, GpuOomError):
+        return True
+
+    cls_name = type(exc).__name__.casefold()
+    if "outofmemory" in cls_name or "cudaoom" in cls_name:
+        return True
+
+    if isinstance(exc, RuntimeError | MemoryError):
+        msg = str(exc).casefold()
+        if any(
+            phrase in msg
+            for phrase in (
+                "cuda out of memory",
+                "cuda error: out of memory",
+                "vram out of memory",
+                "gpu out of memory",
+                "cublas_status_alloc_failed",
+                "cudnn_status_alloc_failed",
+            )
+        ):
+            return True
+        if "out of memory" in msg and any(
+            token in msg for token in ("cuda", "gpu", "vram", "torch", "cublas", "cudnn", "alloc")
+        ):
+            return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class CudaDeviceInfo:
     """Hardware and runtime descriptor for a CUDA device or CPU fallback."""

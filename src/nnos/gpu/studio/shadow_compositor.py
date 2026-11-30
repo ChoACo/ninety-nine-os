@@ -16,6 +16,7 @@ from typing import Final
 from PIL import Image, ImageFilter
 
 from nnos.domain.enums import MediaRole, ShotType
+from nnos.gpu._studio_types import StudioRenderResult, StudioRenderSpec
 from nnos.gpu.studio.segmenter_birefnet import (
     BiRefNetSegmenter,
     LoadableSegmentationBackend,
@@ -23,7 +24,6 @@ from nnos.gpu.studio.segmenter_birefnet import (
     compute_sha256,
 )
 from nnos.gpu.vram_orchestrator import GPUTier
-from nnos.gpu.worker import StudioRenderResult, StudioRenderSpec
 
 logger = logging.getLogger(__name__)
 
