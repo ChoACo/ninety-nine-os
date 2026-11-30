@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,15 +16,27 @@ from nnos.channels.bunjang.adapter import BunjangAdapter
 from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
-from nnos.domain.enums import ChannelCode
+from nnos.config.secure_store import SecureStore, default_secure_store_path
+from nnos.domain.entities import Sku, SkuMedia
+from nnos.domain.enums import (
+    BudgetBucket,
+    ChannelCode,
+    ListingStatus,
+    MediaRole,
+    ShotType,
+    SkuState,
+)
+from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
 from nnos.gpu.worker import LocalGPUWorker
-from nnos.intelligence.openrouter_client import OpenRouterClient
+from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
 from nnos.orchestrator.catchup_scheduler import WakeCatchUpScheduler
@@ -35,6 +49,14 @@ from nnos.transports.web_cdp import (
     DEFAULT_FRUITS_URL,
     WebCDPTransport,
 )
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @dataclass(slots=True)
@@ -53,6 +75,7 @@ class NnosRuntime:
     storage_lifecycle: StorageLifecycleManager
     catchup_scheduler: WakeCatchUpScheduler
     intake_pipeline: IntakePipeline
+    openrouter_client: OpenRouterClient | None
 
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
@@ -87,6 +110,300 @@ class NnosRuntime:
             target_channels=channels,
             enable_studio=bool(payload.get("enable_studio", True)),
             enable_vton=bool(payload.get("enable_vton", False)),
+        )
+
+    def import_studio_folder(self, directory: Path) -> tuple[str, ...]:
+        """Group and register photos as PHOTOGRAPHED SKUs without publishing them."""
+        if not directory.is_dir():
+            raise ValueError(f"촬영 폴더를 찾을 수 없습니다: {directory}")
+        supported = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+        def image_files(folder: Path) -> list[Path]:
+            return sorted(
+                path for path in folder.iterdir()
+                if path.is_file() and path.suffix.casefold() in supported
+            )
+
+        subfolders = sorted(path for path in directory.iterdir() if path.is_dir())
+        groups = [files for folder in subfolders if (files := image_files(folder))]
+        if not groups:
+            files = image_files(directory)
+            if files:
+                groups = [files]
+        if not groups:
+            raise ValueError("촬영 폴더에 지원되는 이미지가 없습니다.")
+
+        repository = SkuRepository(self.db)
+        created: list[str] = []
+        for photos in groups:
+            uid = compute_item_uid(photos)
+            if repository.content_uid_exists(uid):
+                continue
+            sku_code = f"NN-{uid.upper()}"
+            sku = self.unit_of_work.register_sku(
+                sku_code=sku_code,
+                content_uid=uid,
+                title=(photos[0].parent.name if photos[0].parent != directory else ""),
+                actor="studio_folder_import",
+            )
+            product_dir = self.storage.hot_media_root / sku_code / "originals"
+            product_dir.mkdir(parents=True, exist_ok=True)
+            for index, source in enumerate(photos):
+                destination = product_dir / f"{index:03d}_{source.name}"
+                shutil.copy2(source, destination)
+                digest = _sha256_path(destination)
+                repository.add_media(
+                    sku_id=sku.sku_id,
+                    original_path=str(destination),
+                    original_sha256=digest,
+                    shot_type=ShotType.ETC,
+                    media_role=MediaRole.ORIGINAL,
+                    sort_order=index,
+                    is_primary=index == 0,
+                )
+            self.unit_of_work.transition_sku_state(
+                sku.sku_id,
+                SkuState.PHOTOGRAPHED,
+                event_type="SKU_PHOTOGRAPHED",
+                actor="studio_folder_import",
+                payload={"photo_count": len(photos), "content_uid": uid},
+            )
+            created.append(sku.sku_id)
+        return tuple(created)
+
+    def analyze_studio_skus(self, sku_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Run local shot classification and budget-governed product analysis."""
+        if self.openrouter_client is None:
+            raise RuntimeError("OpenRouter API 키를 설정한 뒤 분석을 실행하세요.")
+        repository = SkuRepository(self.db)
+        updated_ids: list[str] = []
+        for sku_id in sku_ids:
+            sku = repository.get_sku(sku_id)
+            if sku is None:
+                continue
+            media = repository.list_media(sku_id)
+            originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
+            if not originals:
+                raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
+            paths = [Path(item.original_path) for item in originals]
+            local_results = self.gpu_worker.perceive_product(paths)
+            result_by_path = {str(Path(item.image_path)): item for item in local_results}
+            primary_result = next(
+                (result for result in local_results if result.shot_type == ShotType.FRONT),
+                None,
+            )
+            primary_path = (
+                Path(primary_result.image_path)
+                if primary_result is not None
+                else Path(
+                    next(
+                        (
+                            item.original_path
+                            for item in originals
+                            if item.is_primary
+                        ),
+                        originals[0].original_path,
+                    )
+                )
+            )
+            for item in originals:
+                local = result_by_path.get(str(Path(item.original_path)))
+                if local is not None:
+                    repository.update_media(
+                        item.media_id,
+                        shot_type=local.shot_type,
+                        local_ocr_text=local.ocr_text,
+                        rotation_degrees=local.rotation_degrees,
+                        phash_hex=local.phash_hex,
+                        is_primary=Path(local.image_path) == primary_path,
+                    )
+
+            payloads = [
+                ImagePayload.from_bytes(
+                    path.read_bytes(),
+                    mime_type=(
+                        "image/png" if path.suffix.casefold() == ".png"
+                        else "image/webp" if path.suffix.casefold() == ".webp"
+                        else "image/jpeg"
+                    ),
+                )
+                for path in paths
+            ]
+            facts = [
+                {
+                    "shot_type": result.shot_type.value,
+                    "brand_hint": result.detected_brand_hint,
+                    "size_hint": result.detected_size_hint,
+                    "category_hint": result.detected_category_hint,
+                    "material_hint": result.detected_material_hint,
+                    "ocr": result.ocr_text,
+                }
+                for result in local_results
+            ]
+            response = self.openrouter_client.call_role(
+                "writing",
+                "Analyze this secondhand clothing item using image evidence and the local "
+                "classification facts. Return a Korean title, brand, category, size, "
+                "gender_target, condition, color, material, description and ai_suggested_price.\n"
+                + str(facts),
+                bucket=BudgetBucket.OPS,
+                images=payloads,
+                sku_id=sku_id,
+                extra_cache_context={"studio_review": True},
+            )
+            data = response.data
+            current = repository.get_sku(sku_id)
+            if current is None:
+                continue
+            price = data.get("ai_suggested_price")
+            fields: dict[str, object] = {
+                "title": str(data.get("seo_title") or current.title),
+                "seo_title": str(data.get("seo_title") or current.seo_title),
+                "brand": str(data.get("brand") or current.brand),
+                "category": str(data.get("category") or current.category),
+                "size": str(data.get("size") or current.size),
+                "gender_target": str(data.get("gender_target") or current.gender_target.value),
+                "condition_grade": str(data.get("condition") or current.condition_grade),
+                "color": str(data.get("color") or current.color),
+                "material": str(data.get("material") or current.material),
+                "description": str(data.get("description") or current.description),
+            }
+            if isinstance(price, int) and not isinstance(price, bool) and price >= 0:
+                fields["base_list_price_krw"] = price
+                fields["band_list_price_krw"] = price
+            repository.update_sku(
+                sku_id, expected_lock_version=current.lock_version, **fields
+            )
+            current = repository.get_sku(sku_id)
+            if current is not None and current.state == SkuState.PHOTOGRAPHED:
+                self.unit_of_work.transition_sku_state(
+                    sku_id,
+                    SkuState.ANALYZED,
+                    event_type="SKU_ANALYZED",
+                    actor="studio_workspace",
+                    payload={"bucket": BudgetBucket.OPS.value, "usage_id": response.usage_id},
+                )
+            updated_ids.append(sku_id)
+        return tuple(updated_ids)
+
+    def save_studio_sku(
+        self, sku_id: str, expected_lock_version: int, fields: dict[str, object]
+    ) -> Sku:
+        """Persist a reviewed catalog edit using repository optimistic locking."""
+        return SkuRepository(self.db).update_sku(
+            sku_id,
+            expected_lock_version=expected_lock_version,
+            **fields,
+        )
+
+    def update_studio_shot_type(self, media_id: str, shot_type: ShotType) -> SkuMedia:
+        """Persist a manually reviewed media shot classification."""
+        return SkuRepository(self.db).update_media(media_id, shot_type=shot_type)
+
+    def render_studio_sku(self, sku_id: str, mode: str) -> tuple[str, ...]:
+        """Create studio cutout and optional CatVTON media through the serialized GPU worker."""
+        from nnos.gpu._studio_types import StudioPipelineSpec
+
+        repository = SkuRepository(self.db)
+        sku = repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        media = repository.list_media(sku_id)
+        primary = next((item for item in media if item.is_primary), None)
+        if primary is None:
+            raise ValueError("스튜디오 처리할 대표 사진이 없습니다.")
+        source = Path(primary.original_path)
+        output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
+        bundle = self.gpu_worker.render_studio_assets(
+            sku_id,
+            [source],
+            StudioPipelineSpec(
+                output_dir=output_dir,
+                enable_virtual_tryon=mode == "vton",
+                garment_category=sku.category,
+            ),
+        )
+        results = list(bundle.studio_results)
+        if bundle.vton_result is not None:
+            results.append(bundle.vton_result)
+        created: list[str] = []
+        for order, result in enumerate(results):
+            output_path = result.output_image_path
+            digest = result.output_sha256 or _sha256_path(output_path)
+            existing = next(
+                (
+                    item for item in repository.list_media(sku_id)
+                    if item.media_role == result.media_role
+                    and item.original_sha256 == digest
+                ),
+                None,
+            )
+            if existing is not None:
+                repository.update_media(
+                    existing.media_id,
+                    original_path=str(output_path),
+                    studio_path=str(output_path),
+                    studio_sha256=digest,
+                )
+                created.append(str(output_path))
+                continue
+            repository.add_media(
+                sku_id=sku_id,
+                original_path=str(output_path),
+                original_sha256=digest,
+                media_role=result.media_role,
+                shot_type=primary.shot_type,
+                sort_order=len(media) + order,
+                studio_path=str(output_path),
+                studio_sha256=digest,
+            )
+            created.append(str(output_path))
+        return tuple(created)
+
+    def open_channel_login(self, channel: str, account: str) -> str:
+        """Open or inspect the dedicated Chrome profile for a marketplace account."""
+        status_only = account.startswith("status:")
+        account_id = account.removeprefix("status:")
+        adapter = self.channel_registry.get(ChannelCode(channel), account_id)
+        transport = adapter.transport
+        health = transport.check_transport()
+        if status_only:
+            return "로그인됨 · 전용 Chrome 연결" if health.connected else "로그인 필요"
+        if not isinstance(transport, WebCDPTransport):
+            raise RuntimeError("이 채널은 전용 WebCDP Chrome 로그인을 지원하지 않습니다.")
+        opened = transport.open(background=False)
+        return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
+
+    def prepare_channel_listing(self, sku_id: str, channel: str) -> str:
+        """Create/update a marketplace draft listing without submitting it."""
+        repository = SkuRepository(self.db)
+        sku = repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        listing = ListingRepository(self.db).create_listing(
+            sku_id=sku_id,
+            channel_code=ChannelCode(channel),
+            listed_price_krw=sku.base_list_price_krw,
+            listing_status=ListingStatus.DRAFT,
+            channel_payload={
+                "sku_id": sku_id,
+                "title": sku.title,
+                "brand": sku.brand,
+                "description": sku.description,
+                "price_krw": sku.base_list_price_krw,
+                "media_paths": [
+                    item.original_path for item in repository.list_media(sku_id)
+                ],
+            },
+        )
+        return f"{channel} 초안 준비 완료 ({listing.listing_id})"
+
+    def set_openrouter_api_key(self, api_key: str) -> None:
+        """Replace the optional governed OpenRouter client after secure settings change."""
+        self.openrouter_client = (
+            OpenRouterClient(api_key=api_key, governor=self.budget_governor)
+            if api_key.strip()
+            else None
         )
 
     def shutdown(self) -> None:
@@ -179,7 +496,11 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             lambda: scheduler.run_catchup_cycle(PowerEvent.RESUMED_FROM_SLEEP),
             name="wake_catchup_scheduler",
         )
-        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        secure_store = SecureStore(default_secure_store_path(storage))
+        api_key = (
+            os.environ.get("OPENROUTER_API_KEY", "").strip()
+            or secure_store.get("openrouter_api_key")
+        )
         openrouter = (
             OpenRouterClient(api_key=api_key, governor=budget) if api_key else None
         )
@@ -204,6 +525,7 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             storage_lifecycle=lifecycle,
             catchup_scheduler=scheduler,
             intake_pipeline=intake,
+            openrouter_client=openrouter,
         )
     except BaseException:
         if gpu is not None:

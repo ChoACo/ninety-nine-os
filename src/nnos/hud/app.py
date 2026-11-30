@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.bootstrap import NnosRuntime, build_runtime
 from nnos.config.paths import StorageConfig
+from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.entities import SoldTransitionCommand
 from nnos.domain.enums import ChannelCode
 from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, SUCCESS, WARNING, HealthSignal
@@ -37,6 +38,8 @@ from nnos.hud.viewmodels.mission_control_vm import (
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.hud.views.intake_review import IntakeReviewView
+from nnos.hud.views.settings_view import SettingsView
+from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -59,10 +62,13 @@ class MissionControlWindow(QMainWindow):
         catchup_command: CatchupCommand | None = None,
         intake_command: IntakeCommand | None = None,
         shutdown_command: Callable[[], None] | None = None,
+        runtime: NnosRuntime | None = None,
+        storage: StorageConfig | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
-        self.resize(1280, 820)
+        self.resize(1440, 900)
+        self._runtime = runtime
         self._db = db
         self._uow = LedgerUnitOfWork(db)
         self._outbox = OutboxRepository(db)
@@ -81,16 +87,41 @@ class MissionControlWindow(QMainWindow):
         outer.addWidget(self._build_master_bar())
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
+        self.studio = StudioWorkspace(
+            db,
+            folder_import=runtime.import_studio_folder if runtime is not None else None,
+            analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
+            studio_command=runtime.render_studio_sku if runtime is not None else None,
+            save_command=runtime.save_studio_sku if runtime is not None else None,
+            shot_type_command=(
+                runtime.update_studio_shot_type if runtime is not None else None
+            ),
+        )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
+        effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
+        self.settings = SettingsView(
+            effective_storage,
+            SecureStore(default_secure_store_path(effective_storage)),
+            login_command=runtime.open_channel_login if runtime is not None else None,
+        )
         self.stack.addWidget(self.dashboard)
+        self.stack.addWidget(self.studio)
         self.stack.addWidget(self.exceptions)
         self.stack.addWidget(self.intake)
+        self.stack.addWidget(self.settings)
         outer.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self.dashboard.catchup_requested.connect(self._run_catchup)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
+        self.studio.status_message.connect(self._show_error)
+        self.studio.channel_action_requested.connect(self._prepare_channel_listing)
+        self.settings.status_message.connect(self._show_error)
+        if runtime is not None:
+            self.settings.api_key_saved.connect(
+                lambda api_key: runtime.set_openrouter_api_key(api_key)
+            )
         self._select_view(0)
 
         self._refresh_timer = QTimer(self)
@@ -135,7 +166,13 @@ class MissionControlWindow(QMainWindow):
 
         self.nav_buttons: list[QPushButton] = []
         for index, text in enumerate(
-            ("관제 대시보드", "예외 승인함 (0)", "신규 사입 출고")
+            (
+                "관제 대시보드",
+                "상품 작업실",
+                "예외 승인함 (0)",
+                "신규 사입 출고",
+                "⚙ 설정 · 로그인",
+            )
         ):
             button = QPushButton(text)
             button.setFixedHeight(36)
@@ -143,6 +180,15 @@ class MissionControlWindow(QMainWindow):
             self.nav_buttons.append(button)
             layout.addWidget(button)
         return bar
+
+    def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
+        if self._runtime is None:
+            self._show_error("채널 준비 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            self._show_error(self._runtime.prepare_channel_listing(sku_id, channel))
+        except Exception as exc:
+            self._show_error(f"{type(exc).__name__}: {exc}")
 
     def _select_view(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -182,7 +228,7 @@ class MissionControlWindow(QMainWindow):
         health = ERROR if snapshot.exceptions else SUCCESS
         for signal in self.health_signals:
             signal.set_color(health)
-        self.nav_buttons[1].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
+        self.nav_buttons[2].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
 
     def _handle_exception_action(
         self, item_id: str, action: str, payload: object
@@ -315,6 +361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
         intake_command=runtime.run_intake,
         shutdown_command=runtime.shutdown,
+        runtime=runtime,
+        storage=storage,
     )
     window.show()
     if args.smoke_test:

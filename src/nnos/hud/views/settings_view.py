@@ -1,0 +1,185 @@
+"""Channel login, API credential, and storage settings for the HUD."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.config.paths import StorageConfig
+from nnos.config.secure_store import SecureStore
+
+LoginCommand = Callable[[str, str], str]
+
+_CHANNELS = (
+    ("bunjang", "default", "번개장터 로그인"),
+    ("fruits", "default", "후루츠패밀리 로그인"),
+    ("band", "default", "네이버밴드 계정 1 로그인"),
+    ("band", "slot2", "네이버밴드 계정 2 로그인"),
+)
+
+
+class SettingsView(QWidget):
+    """DPAPI-backed API key and dedicated channel-login controls."""
+
+    status_message = pyqtSignal(str, arguments=())
+    api_key_saved = pyqtSignal(str, arguments=())
+
+    def __init__(
+        self,
+        storage: StorageConfig,
+        secure_store: SecureStore,
+        parent: QWidget | None = None,
+        *,
+        login_command: LoginCommand | None = None,
+    ) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._storage = storage
+        self._secure_store = secure_store
+        self._login_command = login_command
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(14)
+
+        key_card = QFrame()
+        key_card.setObjectName("card")
+        key_layout = QVBoxLayout(key_card)
+        key_layout.addWidget(QLabel("OpenRouter API 키"))
+        key_row = QHBoxLayout()
+        self.api_key_input = QLineEdit()
+        self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_input.setPlaceholderText("sk-or-v1-…")
+        key_row.addWidget(self.api_key_input, 1)
+        save_key = QPushButton("🔒 암호화 저장")
+        save_key.clicked.connect(self._save_api_key)
+        key_row.addWidget(save_key)
+        verify_key = QPushButton("키 확인")
+        verify_key.clicked.connect(self._verify_api_key)
+        key_row.addWidget(verify_key)
+        key_layout.addLayout(key_row)
+        self.key_status = QLabel("저장된 키 상태를 확인하세요.")
+        key_layout.addWidget(self.key_status)
+        root.addWidget(key_card)
+
+        login_card = QFrame()
+        login_card.setObjectName("card")
+        login_layout = QVBoxLayout(login_card)
+        login_layout.addWidget(QLabel("채널별 전용 Chrome 로그인"))
+        self.login_status: dict[tuple[str, str], QLabel] = {}
+        for channel, account, label in _CHANNELS:
+            row = QHBoxLayout()
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, code=channel, slot=account: self._login(code, slot)
+            )
+            row.addWidget(button)
+            status = QLabel(self._initial_login_status(channel, account))
+            self.login_status[(channel, account)] = status
+            row.addWidget(status, 1)
+            login_layout.addLayout(row)
+        root.addWidget(login_card)
+
+        config_card = QFrame()
+        config_card.setObjectName("card")
+        config_layout = QVBoxLayout(config_card)
+        config_layout.addWidget(QLabel("네이버밴드 가격표 · 명품 브랜드"))
+        form = QFormLayout()
+        self.band_price_table = QPlainTextEdit()
+        self.band_price_table.setPlaceholderText("밴드 고정 가격표를 줄마다 입력")
+        self.band_price_table.setMaximumHeight(90)
+        form.addRow("고정 가격표", self.band_price_table)
+        self.luxury_brands = QLineEdit()
+        self.luxury_brands.setPlaceholderText("예: Chanel, Gucci, Prada")
+        form.addRow("명품 브랜드", self.luxury_brands)
+        config_layout.addLayout(form)
+        save_catalog = QPushButton("가격표 · 브랜드 저장")
+        save_catalog.clicked.connect(self._save_catalog_settings)
+        config_layout.addWidget(save_catalog)
+        self.band_price_table.setPlainText(
+            self._secure_store.get("band_price_table")
+        )
+        self.luxury_brands.setText(self._secure_store.get("luxury_brands"))
+        root.addWidget(config_card)
+
+        storage_card = QFrame()
+        storage_card.setObjectName("card")
+        storage_layout = QFormLayout(storage_card)
+        self.model_cache_path = QLabel(str(storage.model_cache_root))
+        self.cold_archive_path = QLabel(str(storage.cold_archive_root))
+        self.model_cache_path.setTextInteractionFlags(
+            self.model_cache_path.textInteractionFlags()
+            | Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.cold_archive_path.setTextInteractionFlags(
+            self.cold_archive_path.textInteractionFlags()
+            | Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        storage_layout.addRow("model_cache_root", self.model_cache_path)
+        storage_layout.addRow("cold_archive_root", self.cold_archive_path)
+        root.addWidget(storage_card)
+        root.addStretch(1)
+
+    def _save_api_key(self) -> None:
+        value = self.api_key_input.text().strip()
+        try:
+            self._secure_store.set("openrouter_api_key", value)
+            self.api_key_input.clear()
+            self.key_status.setText(
+                "DPAPI 암호화 저장 완료." if value else "저장된 키를 삭제했습니다."
+            )
+            self.api_key_saved.emit(value)
+            self.status_message.emit("OpenRouter API 키 설정이 업데이트되었습니다.")
+        except Exception as exc:
+            self.key_status.setText(f"{type(exc).__name__}: {exc}")
+
+    def _verify_api_key(self) -> None:
+        try:
+            configured = bool(self._secure_store.get("openrouter_api_key"))
+            self.key_status.setText(
+                "키 저장 확인됨 · 값은 표시하지 않습니다."
+                if configured
+                else "저장된 키가 없습니다."
+            )
+        except Exception as exc:
+            self.key_status.setText(f"{type(exc).__name__}: {exc}")
+
+    def _save_catalog_settings(self) -> None:
+        try:
+            self._secure_store.set("band_price_table", self.band_price_table.toPlainText())
+            self._secure_store.set("luxury_brands", self.luxury_brands.text().strip())
+            self.status_message.emit("밴드 가격표와 명품 브랜드 목록을 저장했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _initial_login_status(self, channel: str, account: str) -> str:
+        if self._login_command is None:
+            return "로그인 상태 확인 대기"
+        try:
+            return self._login_command(channel, f"status:{account}")
+        except Exception:
+            return "연결 안 됨"
+
+    def _login(self, channel: str, account: str) -> None:
+        status = self.login_status[(channel, account)]
+        status.setText("Chrome 로그인 창 여는 중…")
+        if self._login_command is None:
+            status.setText("로그인 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            result = self._login_command(channel, account)
+            status.setText(result)
+            self.status_message.emit(f"{channel}/{account}: {result}")
+        except Exception as exc:
+            status.setText(f"{type(exc).__name__}: {exc}")
+            self.status_message.emit(status.text())

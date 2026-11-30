@@ -1,0 +1,558 @@
+"""Layer-5 product photo review, catalog editing, and analysis workspace."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.domain.entities import Sku, SkuMedia
+from nnos.domain.enums import GenderTarget, ShotType, SkuState
+from nnos.hud.widgets.image_canvas import AspectImageCanvas
+from nnos.ledger.sku_repo import SkuRepository
+
+FolderImport = Callable[[Path], object]
+AnalyzeCommand = Callable[[tuple[str, ...]], object]
+StudioCommand = Callable[[str, str], object]
+SaveCommand = Callable[[str, int, dict[str, object]], Sku]
+ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
+
+_STATE_FILTERS = (
+    ("전체", ""),
+    ("촬영", SkuState.PHOTOGRAPHED.value),
+    ("분석", SkuState.ANALYZED.value),
+    ("등록", SkuState.LISTED.value),
+    ("순환", SkuState.ROTATING.value),
+    ("판매", SkuState.SOLD.value),
+    ("폐기", SkuState.LIQUIDATED.value),
+)
+_SHOT_LABELS = {
+    ShotType.FRONT: "정면",
+    ShotType.BACK: "후면",
+    ShotType.UPPER: "상반신",
+    ShotType.DETAIL: "디테일",
+    ShotType.DEFECT: "하자",
+    ShotType.TAG: "목택",
+    ShotType.CARE_LABEL: "케어택",
+}
+
+
+class _ChipGroup(QWidget):
+    """Compact exclusive set of pill-shaped options."""
+
+    def __init__(
+        self,
+        entries: tuple[tuple[str, str], ...],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons: dict[str, QPushButton] = {}
+        for label, value in entries:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setStyleSheet(
+                "QPushButton { padding: 5px 8px; border-radius: 12px; }"
+                "QPushButton:checked { background: #45454d; border-color: #9b9ba3; }"
+            )
+            self._group.addButton(button)
+            self._buttons[value] = button
+            row.addWidget(button)
+        if self._buttons:
+            next(iter(self._buttons.values())).setChecked(True)
+
+    @property
+    def selected_value(self) -> str | None:
+        button = self._group.checkedButton()
+        return next(
+            (value for value, candidate in self._buttons.items() if candidate is button),
+            None,
+        )
+
+    def set_selected(self, value: str) -> bool:
+        button = self._buttons.get(value)
+        if button is None:
+            return False
+        button.setChecked(True)
+        return True
+
+    def clear_selection(self) -> None:
+        self._group.setExclusive(False)
+        for button in self._buttons.values():
+            button.setChecked(False)
+        self._group.setExclusive(True)
+
+
+class StudioWorkspace(QWidget):
+    """Three-column inventory, media, and product-review workspace."""
+
+    status_message = pyqtSignal(str, arguments=())
+    channel_action_requested = pyqtSignal(str, str, arguments=())
+
+    def __init__(
+        self,
+        db: object,
+        parent: QWidget | None = None,
+        *,
+        folder_import: FolderImport | None = None,
+        analyze_command: AnalyzeCommand | None = None,
+        studio_command: StudioCommand | None = None,
+        save_command: SaveCommand | None = None,
+        shot_type_command: ShotTypeCommand | None = None,
+    ) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._repository = SkuRepository(db)  # type: ignore[arg-type]
+        self._folder_import = folder_import
+        self._analyze_command = analyze_command
+        self._studio_command = studio_command
+        self._save_command = save_command
+        self._shot_type_command = shot_type_command
+        self._skus: list[Sku] = []
+        self._media: list[SkuMedia] = []
+        self._current_sku: Sku | None = None
+        self._selected_media: SkuMedia | None = None
+        self._show_studio = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+        root.addWidget(self._build_toolbar())
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_inventory_panel())
+        splitter.addWidget(self._build_media_panel())
+        splitter.addWidget(self._build_review_panel())
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 6)
+        splitter.setStretchFactor(2, 3)
+        root.addWidget(splitter, 1)
+        self.refresh()
+
+    def _build_toolbar(self) -> QWidget:
+        toolbar = QHBoxLayout()
+        self.import_button = QPushButton("📁 촬영 폴더 불러오기")
+        self.import_button.clicked.connect(self._choose_folder)
+        toolbar.addWidget(self.import_button)
+        self.analyze_selected_button = QPushButton("✨ 선택 AI 분석")
+        self.analyze_selected_button.clicked.connect(self._analyze_selected)
+        toolbar.addWidget(self.analyze_selected_button)
+        self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
+        self.analyze_all_button.clicked.connect(self._analyze_all)
+        toolbar.addWidget(self.analyze_all_button)
+        cutout = QPushButton("🎨 스튜디오 누끼")
+        cutout.clicked.connect(lambda: self._run_studio("shadow"))
+        toolbar.addWidget(cutout)
+        vton = QPushButton("👗 CatVTON 착샷")
+        vton.clicked.connect(lambda: self._run_studio("vton"))
+        toolbar.addWidget(vton)
+        toolbar.addStretch(1)
+        self.state_filter = QComboBox()
+        for label, state in _STATE_FILTERS:
+            self.state_filter.addItem(label, state)
+        self.state_filter.currentIndexChanged.connect(self.refresh)
+        toolbar.addWidget(QLabel("상태"))
+        toolbar.addWidget(self.state_filter)
+        container = QWidget()
+        container.setLayout(toolbar)
+        return container
+
+    def _build_inventory_panel(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("card")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(QLabel("재고 · 상품"))
+        self.inventory_list = QListWidget()
+        self.inventory_list.currentItemChanged.connect(self._select_sku)
+        layout.addWidget(self.inventory_list, 1)
+        actions = QHBoxLayout()
+        for title in ("그룹 병합", "사진 분할", "삭제"):
+            button = QPushButton(title)
+            button.clicked.connect(
+                lambda _checked=False, action=title: self.status_message.emit(
+                    f"{action}: 이 작업은 별도 승인/정책 연결이 필요합니다."
+                )
+            )
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        return panel
+
+    def _build_media_panel(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("card")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 10, 10, 10)
+        header = QHBoxLayout()
+        self.preview_title = QLabel("대표 사진")
+        header.addWidget(self.preview_title)
+        header.addStretch(1)
+        self.compare_button = QPushButton("원본 ↔ 스튜디오")
+        self.compare_button.setCheckable(True)
+        self.compare_button.toggled.connect(self._toggle_studio_preview)
+        header.addWidget(self.compare_button)
+        layout.addLayout(header)
+        self.image_canvas = AspectImageCanvas()
+        layout.addWidget(self.image_canvas, 1)
+        self.filmstrip = QListWidget()
+        self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
+        self.filmstrip.setMaximumHeight(96)
+        self.filmstrip.currentItemChanged.connect(self._select_media)
+        layout.addWidget(self.filmstrip)
+        shot_row = QHBoxLayout()
+        shot_row.addWidget(QLabel("샷타입"))
+        self.shot_buttons: dict[str, QPushButton] = {}
+        for shot_type, label in _SHOT_LABELS.items():
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.clicked.connect(
+                lambda _checked=False, shot=shot_type: self._set_shot_type(shot)
+            )
+            self.shot_buttons[label] = button
+            shot_row.addWidget(button)
+        layout.addLayout(shot_row)
+        return panel
+
+    def _build_review_panel(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("card")
+        root = QVBoxLayout(panel)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.addWidget(QLabel("상품 검수"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(2, 2, 2, 2)
+
+        price_row = QHBoxLayout()
+        self.price_input = QSpinBox()
+        self.price_input.setRange(0, 100_000_000)
+        self.price_input.setSingleStep(1_000)
+        self.price_input.setSuffix("원")
+        price_row.addWidget(self.price_input, 1)
+        for amount, label in ((-5_000, "-5천"), (-1_000, "-1천"), (1_000, "+1천"), (5_000, "+5천")):
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, delta=amount: self.price_input.setValue(
+                    max(0, self.price_input.value() + delta)
+                )
+            )
+            price_row.addWidget(button)
+        form.addRow("가격", price_row)
+
+        self.title_input = QLineEdit()
+        self.brand_input = QLineEdit()
+        self.category_input = QLineEdit()
+        form.addRow("상품명", self.title_input)
+        form.addRow("브랜드", self.brand_input)
+        form.addRow("카테고리", self.category_input)
+        self.gender_input = _ChipGroup(
+            (("남성", GenderTarget.MEN.value), ("여성", GenderTarget.WOMEN.value),
+             ("아동", GenderTarget.KIDS.value), ("공용", GenderTarget.UNISEX.value)),
+        )
+        form.addRow("성별", self.gender_input)
+        size_row = QHBoxLayout()
+        self.size_input = _ChipGroup(
+            tuple((size, size) for size in ("XS", "S", "M", "L", "XL", "2XL", "Free"))
+        )
+        size_row.addWidget(self.size_input)
+        self.size_custom_input = QLineEdit()
+        self.size_custom_input.setPlaceholderText("직접 입력")
+        self.size_custom_input.setMaximumWidth(86)
+        self.size_custom_input.textEdited.connect(self._size_text_changed)
+        for button in self.size_input.findChildren(QPushButton):
+            button.clicked.connect(
+                lambda _checked=False, chip=button: self.size_custom_input.setText(chip.text())
+            )
+        size_row.addWidget(self.size_custom_input)
+        form.addRow("사이즈", size_row)
+        self.condition_input = _ChipGroup(
+            tuple(
+                (condition, condition)
+                for condition in ("새상품", "사용감 없음", "사용감 적음", "사용감 많음")
+            )
+        )
+        form.addRow("상태", self.condition_input)
+        self.color_input = QLineEdit()
+        form.addRow("색상", self.color_input)
+        self.description_input = QTextEdit()
+        self.description_input.setMaximumHeight(94)
+        form.addRow("상세 설명", self.description_input)
+        scroll.setWidget(form_widget)
+        root.addWidget(scroll, 1)
+
+        self.save_button = QPushButton("💾 수정 저장")
+        self.save_button.clicked.connect(self.save_current)
+        root.addWidget(self.save_button)
+        channels = QVBoxLayout()
+        for channel, label in (
+            ("bunjang", "⚡ 번개 준비/등록"),
+            ("fruits", "🍒 후루츠 준비/등록"),
+            ("band", "📢 밴드 예약 추가"),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(
+                lambda _checked=False, code=channel: self._request_channel_action(code)
+            )
+            channels.addWidget(button)
+        root.addLayout(channels)
+        self.review_scroll = scroll
+        return panel
+
+    def refresh(self, *_args: object) -> None:
+        current_id = self._current_sku.sku_id if self._current_sku else None
+        state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
+        with self._repository.db.read_connection() as conn:
+            if state:
+                rows = conn.execute(
+                    "SELECT * FROM skus WHERE state = ? ORDER BY sku_code;", (state,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM skus ORDER BY sku_code;").fetchall()
+        from nnos.ledger.mappers import row_to_sku
+
+        self._skus = [row_to_sku(row) for row in rows]
+        self.inventory_list.blockSignals(True)
+        self.inventory_list.clear()
+        selected_item: QListWidgetItem | None = None
+        for sku in self._skus:
+            item = QListWidgetItem(f"{sku.sku_code}\n{sku.title or sku.state.value}")
+            item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
+            media = self._repository.list_media(sku.sku_id)
+            primary = next((entry for entry in media if entry.is_primary), None)
+            if primary is not None:
+                thumbnail_path = primary.studio_path if self._show_studio else None
+                thumbnail_path = thumbnail_path or primary.original_path
+                thumbnail = QPixmap(thumbnail_path)
+                if not thumbnail.isNull():
+                    item.setIcon(
+                        QIcon(thumbnail.scaled(
+                            54, 54, Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        ))
+                    )
+            self.inventory_list.addItem(item)
+            if sku.sku_id == current_id:
+                selected_item = item
+        self.inventory_list.blockSignals(False)
+        if selected_item is not None:
+            self.inventory_list.setCurrentItem(selected_item)
+        elif self.inventory_list.count():
+            self.inventory_list.setCurrentRow(0)
+        else:
+            self._current_sku = None
+            self._media = []
+            self._render_media()
+
+    def _choose_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 불러오기")
+        if not folder:
+            return
+        if self._folder_import is None:
+            self.status_message.emit("폴더 등록 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            result = self._folder_import(Path(folder))
+            self.status_message.emit(f"촬영 폴더 등록 완료: {result}")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _selected_ids(self) -> tuple[str, ...]:
+        selected = self.inventory_list.currentItem()
+        return (str(selected.data(Qt.ItemDataRole.UserRole)),) if selected else ()
+
+    def _analyze_selected(self) -> None:
+        self._run_analysis(self._selected_ids())
+
+    def _analyze_all(self) -> None:
+        self._run_analysis(tuple(sku.sku_id for sku in self._skus))
+
+    def _run_analysis(self, sku_ids: tuple[str, ...]) -> None:
+        if not sku_ids:
+            self.status_message.emit("분석할 상품을 선택하세요.")
+            return
+        if self._analyze_command is None:
+            self.status_message.emit("AI 분석 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            result = self._analyze_command(sku_ids)
+            self.status_message.emit(f"AI 분석 완료: {result}")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _run_studio(self, mode: str) -> None:
+        if self._current_sku is None or self._studio_command is None:
+            self.status_message.emit("상품 또는 스튜디오 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            result = self._studio_command(self._current_sku.sku_id, mode)
+            self.status_message.emit(f"스튜디오 처리 완료: {result}")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _select_sku(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if current is None:
+            return
+        sku_id = str(current.data(Qt.ItemDataRole.UserRole))
+        self._current_sku = next((sku for sku in self._skus if sku.sku_id == sku_id), None)
+        if self._current_sku is None:
+            return
+        self._media = self._repository.list_media(sku_id)
+        self._bind_sku(self._current_sku)
+        self._render_media()
+
+    def _bind_sku(self, sku: Sku) -> None:
+        self.price_input.setValue(sku.base_list_price_krw)
+        self.title_input.setText(sku.title)
+        self.brand_input.setText(sku.brand)
+        self.category_input.setText(sku.category)
+        self.gender_input.set_selected(sku.gender_target.value)
+        if self.size_input.set_selected(sku.size):
+            self.size_custom_input.setText(sku.size)
+        else:
+            self.size_input.clear_selection()
+            self.size_custom_input.setText(sku.size)
+        self.condition_input.set_selected(sku.condition_grade)
+        self.color_input.setText(sku.color)
+        self.description_input.setPlainText(sku.description)
+
+    def save_current(self) -> None:
+        sku = self._current_sku
+        if sku is None:
+            self.status_message.emit("저장할 상품이 선택되지 않았습니다.")
+            return
+        if self._save_command is None:
+            self.status_message.emit("상품 저장 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            fields: dict[str, object] = {
+                "title": self.title_input.text().strip(),
+                "brand": self.brand_input.text().strip(),
+                "category": self.category_input.text().strip(),
+                "size": self.size_custom_input.text().strip() or "Free",
+                "gender_target": GenderTarget(
+                    self.gender_input.selected_value or GenderTarget.UNISEX.value
+                ),
+                "condition_grade": self.condition_input.selected_value or "사용감 없음",
+                "color": self.color_input.text().strip(),
+                "description": self.description_input.toPlainText().strip(),
+                "base_list_price_krw": self.price_input.value(),
+                "band_list_price_krw": self.price_input.value(),
+            }
+            updated = self._save_command(
+                sku.sku_id,
+                sku.lock_version,
+                fields,
+            )
+            self._current_sku = updated
+            self.status_message.emit(f"{updated.sku_code} 수정 내용을 저장했습니다.")
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _render_media(self) -> None:
+        self.filmstrip.blockSignals(True)
+        self.filmstrip.clear()
+        for media in self._media:
+            thumb_path = media.studio_path if self._show_studio else None
+            thumb_path = thumb_path or media.original_path
+            pixmap = QPixmap(thumb_path)
+            label = _SHOT_LABELS.get(media.shot_type, media.shot_type.value)
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, media.media_id)
+            if not pixmap.isNull():
+                item.setIcon(
+                    QIcon(pixmap.scaled(
+                        64, 64, Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    ))
+                )
+            self.filmstrip.addItem(item)
+            if self._selected_media and media.media_id == self._selected_media.media_id:
+                self.filmstrip.setCurrentItem(item)
+        self.filmstrip.blockSignals(False)
+        if self._media:
+            if self.filmstrip.currentItem() is None:
+                self.filmstrip.setCurrentRow(0)
+                self._selected_media = self._media[0]
+            self._show_current_image()
+        else:
+            self._selected_media = None
+            self.image_canvas.clear()
+
+    def _select_media(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if current is None:
+            return
+        media_id = str(current.data(Qt.ItemDataRole.UserRole))
+        self._selected_media = next(
+            (media for media in self._media if media.media_id == media_id), None
+        )
+        self._show_current_image()
+
+    def _show_current_image(self) -> None:
+        media = self._selected_media
+        if media is None:
+            self.image_canvas.clear()
+            return
+        path = media.studio_path if self._show_studio else None
+        path = path or media.original_path
+        self.image_canvas.set_pixmap(QPixmap(path))
+
+    def _toggle_studio_preview(self, enabled: bool) -> None:
+        self._show_studio = enabled
+        self._show_current_image()
+        self._render_media()
+
+    def _set_shot_type(self, shot_type: ShotType) -> None:
+        if self._selected_media is None or self._shot_type_command is None:
+            return
+        try:
+            updated = self._shot_type_command(self._selected_media.media_id, shot_type)
+            self._selected_media = updated
+            self._media = self._repository.list_media(updated.sku_id)
+            self._render_media()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _request_channel_action(self, channel: str) -> None:
+        if self._current_sku is None:
+            self.status_message.emit("먼저 상품을 선택하세요.")
+            return
+        self.channel_action_requested.emit(self._current_sku.sku_id, channel)
+
+    def _size_text_changed(self, value: str) -> None:
+        if not self.size_input.set_selected(value):
+            self.size_input.clear_selection()
