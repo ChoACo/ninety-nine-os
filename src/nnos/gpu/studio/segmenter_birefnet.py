@@ -97,11 +97,60 @@ def verify_sha256(path: str | Path, expected_sha256: str) -> str:
 
 
 def default_u2net_model_path() -> Path:
-    """Resolve the default local ``u2net.onnx`` path honoring ``U2NET_HOME``."""
-
+    """Find the local U2Net model in the configured cache or project asset folders."""
+    model_cache = os.environ.get("NNOS_MODEL_CACHE_ROOT", "").strip()
     configured_home = os.environ.get("U2NET_HOME", "").strip()
-    model_home = Path(configured_home) if configured_home else Path.home() / ".u2net"
-    return model_home / DEFAULT_U2NET_FILENAME
+    return resolve_u2net_model_path(
+        model_cache_root=Path(model_cache) if model_cache else None,
+        configured_home=Path(configured_home) if configured_home else None,
+    )
+
+
+def resolve_u2net_model_path(
+    *,
+    model_cache_root: str | Path | None = None,
+    project_root: str | Path | None = None,
+    shell_root: str | Path | None = None,
+    configured_home: str | Path | None = None,
+) -> Path:
+    """Resolve a U2Net candidate, preferring cache then project and sibling assets."""
+    root = (
+        Path(project_root)
+        if project_root is not None
+        else Path(__file__).resolve().parents[3]
+    )
+    cache_root = (
+        Path(model_cache_root)
+        if model_cache_root is not None
+        else Path(os.environ["NNOS_MODEL_CACHE_ROOT"])
+        if os.environ.get("NNOS_MODEL_CACHE_ROOT", "").strip()
+        else None
+    )
+    home = (
+        Path(configured_home)
+        if configured_home is not None
+        else Path(os.environ["U2NET_HOME"])
+        if os.environ.get("U2NET_HOME", "").strip()
+        else None
+    )
+    primary = (
+        home / DEFAULT_U2NET_FILENAME
+        if home is not None
+        else cache_root / "rembg" / "models" / "u2net" / DEFAULT_U2NET_FILENAME
+        if cache_root is not None
+        else Path.home() / ".u2net" / DEFAULT_U2NET_FILENAME
+    )
+    sibling_shell = (
+        Path(shell_root)
+        if shell_root is not None
+        else root.parent / "ninety-nine-shell"
+    )
+    candidates = (
+        primary,
+        root / "assets" / "rembg" / "models" / "u2net" / DEFAULT_U2NET_FILENAME,
+        sibling_shell / "assets" / "rembg" / "models" / "u2net" / DEFAULT_U2NET_FILENAME,
+    )
+    return next((candidate for candidate in candidates if candidate.is_file()), primary)
 
 
 @runtime_checkable
@@ -518,5 +567,6 @@ __all__ = [
     "SegmentationBackend",
     "compute_sha256",
     "default_u2net_model_path",
+    "resolve_u2net_model_path",
     "verify_sha256",
 ]

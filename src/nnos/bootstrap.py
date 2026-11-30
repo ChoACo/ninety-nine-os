@@ -32,8 +32,16 @@ from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
 from nnos.gpu.vram_orchestrator import GpuError
 from nnos.gpu.worker import LocalGPUWorker
-from nnos.intelligence.grouping import group_images_by_capture_time
-from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
+from nnos.intelligence.grouping import (
+    capture_time_for_path,
+    group_images_by_capture_time,
+)
+from nnos.intelligence.openrouter_client import (
+    KOREAN_COPY_REQUIREMENT,
+    ImagePayload,
+    OpenRouterClient,
+    ensure_korean_catalog_copy,
+)
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
@@ -127,6 +135,48 @@ class NnosRuntime:
             enable_vton=bool(payload.get("enable_vton", False)),
         )
 
+    def _classify_studio_shots(
+        self, paths: list[Path]
+    ) -> dict[str, str] | None:
+        """Prefer local SigLIP, then governed low-cost OpenRouter batch classification."""
+        worker = getattr(self, "gpu_worker", None)
+        classifier = getattr(worker, "classify_shots", None)
+        if callable(classifier):
+            try:
+                local_results = classifier(paths)
+                return {str(Path(path)): shot_type.value for path, shot_type, _ in local_results}
+            except Exception as exc:
+                logger.warning(
+                    "Local SigLIP shot classification unavailable; trying OpenRouter: %s",
+                    exc,
+                )
+        client = getattr(self, "openrouter_client", None)
+        remote_classifier = getattr(client, "classify_shots", None)
+        if callable(remote_classifier):
+            try:
+                remote_results = remote_classifier(paths, bucket=BudgetBucket.INTAKE)
+                return {
+                    str(Path(path)): str(shot_type)
+                    for path, shot_type in remote_results.items()
+                }
+            except Exception as exc:
+                logger.warning("OpenRouter shot classification unavailable: %s", exc)
+        return None
+
+    def _group_studio_photos(
+        self,
+        paths: list[Path],
+        *,
+        fallback_shot_types: dict[str, str] | None = None,
+    ) -> tuple[list[list[Path]], dict[str, str] | None]:
+        shot_types = self._classify_studio_shots(paths) or fallback_shot_types
+        return (
+            group_images_by_capture_time(paths, shot_types=shot_types)
+            if shot_types is not None
+            else group_images_by_capture_time(paths),
+            shot_types,
+        )
+
     def import_studio_folder(self, directory: Path) -> StudioFolderImportResult:
         """Group and register photos as PHOTOGRAPHED SKUs without publishing them."""
         if not directory.is_dir():
@@ -152,20 +202,28 @@ class NnosRuntime:
                 )
             )
 
+        groups: list[list[Path]] = []
+        classified_shots: dict[str, str] = {}
         subfolders = sorted(path for path in directory.iterdir() if path.is_dir())
-        groups = [
-            group
-            for folder in subfolders
-            if (files := image_files(folder))
-            for group in group_images_by_capture_time(files)
-        ]
+        for folder in subfolders:
+            files = image_files(folder)
+            if files:
+                folder_groups, shot_types = self._group_studio_photos(files)
+                groups.extend(folder_groups)
+                if shot_types is not None:
+                    classified_shots.update(shot_types)
         root_files = image_files(directory, recursive=False)
         if root_files:
-            groups.extend(group_images_by_capture_time(root_files))
+            root_groups, shot_types = self._group_studio_photos(root_files)
+            groups.extend(root_groups)
+            if shot_types is not None:
+                classified_shots.update(shot_types)
         if not groups:
             files = image_files(directory)
             if files:
-                groups = group_images_by_capture_time(files)
+                groups, shot_types = self._group_studio_photos(files)
+                if shot_types is not None:
+                    classified_shots.update(shot_types)
         if not groups:
             raise ValueError("촬영 폴더에 지원되는 이미지가 없습니다.")
 
@@ -201,14 +259,26 @@ class NnosRuntime:
                         destination = product_dir / f"{index:03d}_{source.name}"
                         shutil.copy2(source, destination)
                         digest = _sha256_path(destination)
+                        shot_type = ShotType(
+                            classified_shots.get(str(source), ShotType.ETC.value)
+                        )
+                        first_front_index = next(
+                            (
+                                shot_index
+                                for shot_index, photo in enumerate(photos)
+                                if classified_shots.get(str(photo)) == ShotType.FRONT.value
+                            ),
+                            0,
+                        )
                         repository.add_media(
                             sku_id=sku.sku_id,
                             original_path=str(destination),
                             original_sha256=digest,
-                            shot_type=ShotType.ETC,
+                            shot_type=shot_type,
                             media_role=MediaRole.ORIGINAL,
                             sort_order=index,
-                            is_primary=index == 0,
+                            is_primary=index == first_front_index,
+                            captured_at=capture_time_for_path(source),
                         )
                     self.unit_of_work.transition_sku_state(
                         sku.sku_id,
@@ -314,22 +384,23 @@ class NnosRuntime:
             )
             response = self.openrouter_client.call_role(
                 "writing",
-                "Analyze this secondhand clothing item using image evidence and the local "
-                "classification facts. Return a Korean title, brand, category, size, "
-                "gender_target, condition, color, material, description and ai_suggested_price.\n"
+                "사진 근거와 로컬 분류 정보를 사용해 중고 의류 상품을 분석하세요. "
+                + KOREAN_COPY_REQUIREMENT
+                + " "
+                "브랜드, 사이즈, 성별, 상태, 색상, 소재, 가격도 반환하세요.\n"
                 + str(facts),
                 bucket=analysis_bucket,
                 images=payloads,
                 sku_id=sku_id,
                 extra_cache_context={"studio_review": True},
             )
-            data = response.data
+            data = ensure_korean_catalog_copy(response.data)
             current = repository.get_sku(sku_id)
             if current is None:
                 continue
             price = data.get("ai_suggested_price")
             fields: dict[str, object] = {
-                "title": str(data.get("seo_title") or current.title),
+                "title": str(data.get("title") or data.get("seo_title") or current.title),
                 "seo_title": str(data.get("seo_title") or current.seo_title),
                 "brand": str(data.get("brand") or current.brand),
                 "category": str(data.get("category") or current.category),
@@ -390,7 +461,20 @@ class NnosRuntime:
         if len(originals) < 2:
             raise ValueError("자동 재분할에는 원본 사진이 2장 이상 필요합니다.")
         by_path = {str(Path(item.original_path)): item for item in originals}
-        groups = group_images_by_capture_time(by_path)
+        paths = [Path(item.original_path) for item in originals]
+        existing_shot_types = {
+            str(Path(item.original_path)): item.shot_type.value
+            for item in originals
+        }
+        if all(
+            value in {ShotType.ETC.value, ShotType.UNKNOWN.value}
+            for value in existing_shot_types.values()
+        ):
+            existing_shot_types = {}
+        groups, shot_types = self._group_studio_photos(
+            paths,
+            fallback_shot_types=existing_shot_types or None,
+        )
         if len(groups) < 2:
             raise ValueError(
                 "촬영 시각 간격을 찾지 못해 여러 상품으로 나누지 않았습니다."
@@ -418,20 +502,35 @@ class NnosRuntime:
                     band_list_price_krw=source.band_list_price_krw,
                     actor="studio_auto_regroup",
                 )
+                first_front_index = next(
+                    (
+                        photo_index
+                        for photo_index, photo in enumerate(photos)
+                        if shot_types is not None
+                        and shot_types.get(str(photo)) == ShotType.FRONT.value
+                    ),
+                    0,
+                )
                 for index, path in enumerate(photos):
                     media = by_path[str(path)]
+                    shot_type_value = (
+                        shot_types.get(str(path))
+                        if shot_types is not None
+                        else media.shot_type.value
+                    )
+                    shot_type = ShotType(shot_type_value or media.shot_type.value)
                     repository.add_media(
                         sku_id=created.sku_id,
                         original_path=media.original_path,
                         original_sha256=media.original_sha256,
-                        shot_type=media.shot_type,
+                        shot_type=shot_type,
                         media_role=MediaRole.ORIGINAL,
                         sort_order=index,
                         phash_hex=media.phash_hex,
                         local_ocr_text=media.local_ocr_text,
                         rotation_degrees=media.rotation_degrees,
-                        is_primary=index == 0,
-                        captured_at=media.captured_at,
+                        is_primary=index == first_front_index,
+                        captured_at=media.captured_at or capture_time_for_path(path),
                     )
                 self.unit_of_work.transition_sku_state(
                     created.sku_id,

@@ -68,6 +68,21 @@ def test_studio_lists_transferred_inventory_and_saves_edits(
     _ = qapp
 
 
+def test_studio_inventory_is_ordered_by_first_capture_time(
+    qapp: object, ledger_db: object, tmp_path: Path
+) -> None:
+    later = _write_photo(tmp_path / "capture_20261201_120500_later.jpg")
+    earlier = _write_photo(tmp_path / "capture_20261201_115900_earlier.jpg")
+    _create_photographed_sku(ledger_db, "A-LATER", (later,))
+    earlier_id = _create_photographed_sku(ledger_db, "Z-EARLIER", (earlier,))
+
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert workspace.inventory_list.item(0).data(256) == earlier_id
+    workspace.close()
+    _ = qapp
+
+
 def test_aspect_canvas_retains_original_size_when_resized(qapp: object) -> None:
     canvas = AspectImageCanvas()
     original = QPixmap(320, 240)

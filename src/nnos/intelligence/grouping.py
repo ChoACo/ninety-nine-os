@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
@@ -16,6 +16,17 @@ MIN_PRODUCT_IMAGES = 2
 MIN_ADAPTIVE_GAP_SECONDS = 20.0
 MAX_ADAPTIVE_GAP_SECONDS = 25.0
 MIN_VISUAL_DISTANCE = 0.09
+FRONT_BURST_MAX_SECONDS = 5.0
+SHOT_TYPE_PRIORITY: dict[str, int] = {
+    "FRONT": 0,
+    "BACK": 1,
+    "UPPER": 2,
+    "DETAIL": 3,
+    "DEFECT": 4,
+    "TAG": 5,
+    "CARE_LABEL": 6,
+    "ETC": 7,
+}
 _FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
 
 
@@ -66,6 +77,12 @@ def _capture_time(path: Path) -> datetime | None:
 def _reliable_capture_time(path: Path) -> datetime | None:
     """Return camera capture metadata, excluding filesystem modification time."""
     return _exif_capture_time(path) or _filename_capture_time(path)
+
+
+def capture_time_for_path(path: str | Path) -> str | None:
+    """Return reliable EXIF/filename capture time as ISO text for media storage."""
+    captured = _reliable_capture_time(Path(path))
+    return captured.isoformat() if captured is not None else None
 
 
 def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
@@ -196,6 +213,8 @@ def _merge_small_groups(
 
 def group_images_by_capture_time(
     paths: Iterable[str | Path],
+    *,
+    shot_types: Mapping[str, object] | None = None,
 ) -> list[list[Path]]:
     """Sort captures and split fast garment-change bursts using time and visuals.
 
@@ -216,6 +235,52 @@ def group_images_by_capture_time(
             str(path.resolve()).casefold(),
         ),
     )
+
+    if shot_types is not None:
+        type_by_path: dict[Path, str] = {}
+        for path in ordered:
+            raw_type = shot_types.get(str(path))
+            if raw_type is None:
+                raw_type = shot_types.get(str(path.resolve()))
+            type_by_path[path] = str(getattr(raw_type, "value", raw_type or "ETC"))
+
+        classified_groups: list[list[Path]] = [[ordered[0]]]
+        for previous, current in zip(ordered, ordered[1:], strict=False):
+            delta = _elapsed_seconds(previous, current)
+            previous_type = type_by_path[previous]
+            current_type = type_by_path[current]
+            front_burst = (
+                previous_type == "FRONT"
+                and current_type == "FRONT"
+                and delta is not None
+                and delta <= FRONT_BURST_MAX_SECONDS
+            )
+            current_group_has_front = any(
+                type_by_path[path] == "FRONT" for path in classified_groups[-1]
+            )
+            tag_types = {"TAG", "CARE_LABEL"}
+            boundary = (
+                (delta is not None and delta >= FORCED_TIME_GAP_SECONDS)
+                or (
+                    current_type == "FRONT"
+                    and current_group_has_front
+                    and not front_burst
+                )
+                or (previous_type in tag_types and current_type not in tag_types)
+            )
+            if boundary:
+                classified_groups.append([current])
+            else:
+                classified_groups[-1].append(current)
+        for group in classified_groups:
+            group.sort(
+                key=lambda path: (
+                    SHOT_TYPE_PRIORITY.get(type_by_path[path], 99),
+                    _capture_time(path) or datetime.max.replace(tzinfo=UTC),
+                    _natural_key(path),
+                )
+            )
+        return classified_groups
 
     signatures = {path: _visual_signature(path) for path in ordered}
     deltas = [
@@ -249,10 +314,13 @@ def group_images_by_capture_time(
 
 
 __all__ = [
+    "FRONT_BURST_MAX_SECONDS",
     "FORCED_TIME_GAP_SECONDS",
     "MAX_ADAPTIVE_GAP_SECONDS",
     "MIN_ADAPTIVE_GAP_SECONDS",
     "MIN_PRODUCT_IMAGES",
     "MIN_VISUAL_DISTANCE",
+    "SHOT_TYPE_PRIORITY",
+    "capture_time_for_path",
     "group_images_by_capture_time",
 ]

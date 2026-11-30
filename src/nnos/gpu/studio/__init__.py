@@ -14,6 +14,7 @@ from nnos.gpu.studio.segmenter_birefnet import (
     SegmentationBackend,
     compute_sha256,
     default_u2net_model_path,
+    resolve_u2net_model_path,
     verify_sha256,
 )
 from nnos.gpu.studio.shadow_compositor import (
@@ -90,6 +91,7 @@ __all__ = [
     "build_vton_output_filename",
     "compute_sha256",
     "default_u2net_model_path",
+    "resolve_u2net_model_path",
     "default_vton_templates_dir",
     "infer_garment_part",
     "is_studio_eligible_shot",

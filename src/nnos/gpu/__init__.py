@@ -71,6 +71,7 @@ from nnos.gpu.studio import (
     infer_garment_part,
     is_studio_eligible_shot,
     normalize_garment_part,
+    resolve_u2net_model_path,
     validate_template_path,
     verify_sha256,
 )
@@ -195,6 +196,7 @@ __all__ = [
     "create_cuda_backend",
     "decode_f16_vector",
     "default_u2net_model_path",
+    "resolve_u2net_model_path",
     "default_vton_templates_dir",
     "encode_f16_vector",
     "extract_label_facts",

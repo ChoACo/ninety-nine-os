@@ -15,6 +15,10 @@ from nnos.budget import (
 )
 from nnos.domain.enums import BudgetMode
 from nnos.intelligence import role_schema, validate_against_schema
+from nnos.intelligence.openrouter_client import (
+    KOREAN_COPY_REQUIREMENT,
+    ensure_korean_catalog_copy,
+)
 
 
 def test_all_curated_roles_step_down_to_strictly_cheaper_degraded_models() -> None:
@@ -97,3 +101,24 @@ def test_all_seven_role_schemas_are_strict_and_valid() -> None:
             },
             role_schema("condition"),
         )
+
+
+def test_english_catalog_copy_uses_safe_korean_fallbacks() -> None:
+    data = ensure_korean_catalog_copy(
+        {
+            "brand": "Acme",
+            "size": "XL",
+            "title": "Vintage oversized cotton jacket for everyday wear",
+            "seo_title": "Classic Acme jacket",
+            "category": "Jacket",
+            "condition_notes": "Looks good with light signs of wear",
+            "description": "A versatile jacket made from premium cotton.",
+        }
+    )
+
+    assert data["title"] == "Acme XL 중고 의류"
+    assert data["seo_title"] == "Acme XL 중고 의류"
+    assert data["category"] == "의류"
+    assert "사진에서 확인되는" in data["condition_notes"]
+    assert "중고 상품입니다" in data["description"]
+    assert "영문 문장 출력은 절대 금지한다" in KOREAN_COPY_REQUIREMENT

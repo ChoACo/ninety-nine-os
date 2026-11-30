@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -85,6 +87,39 @@ _STATE_LABELS = {
     SkuState.SOLD: "판매",
     SkuState.LIQUIDATED: "폐기",
 }
+_FILENAME_CAPTURE_TIME = re.compile(r"(?<!\d)(\d{8})_(\d{6})(?!\d)")
+
+
+def _capture_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        captured = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return captured.replace(tzinfo=UTC) if captured.tzinfo is None else captured.astimezone(UTC)
+
+
+def _sku_capture_sort_key(
+    sku_code: str, media: list[SkuMedia]
+) -> tuple[int, datetime, str]:
+    capture_times: list[datetime] = []
+    for item in media:
+        captured = _capture_datetime(item.captured_at)
+        if captured is None:
+            match = _FILENAME_CAPTURE_TIME.search(Path(item.original_path).stem)
+            if match is not None:
+                try:
+                    captured = datetime.strptime(
+                        "".join(match.groups()), "%Y%m%d%H%M%S"
+                    ).replace(tzinfo=UTC)
+                except ValueError:
+                    captured = None
+        if captured is not None:
+            capture_times.append(captured)
+    if capture_times:
+        return (0, min(capture_times), sku_code)
+    return (1, datetime.max.replace(tzinfo=UTC), sku_code)
 
 
 class _ChipGroup(QWidget):
@@ -376,23 +411,31 @@ class StudioWorkspace(QWidget):
         with self._repository.db.read_connection() as conn:
             if state == "ACTIVE":
                 rows = conn.execute(
-                    "SELECT * FROM skus WHERE state != ? ORDER BY sku_code;",
+                    "SELECT * FROM skus WHERE state != ?;",
                     (SkuState.LIQUIDATED.value,),
                 ).fetchall()
             elif state:
                 rows = conn.execute(
-                    "SELECT * FROM skus WHERE state = ? ORDER BY sku_code;", (state,)
+                    "SELECT * FROM skus WHERE state = ?;", (state,)
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM skus ORDER BY sku_code;").fetchall()
+                rows = conn.execute("SELECT * FROM skus;").fetchall()
         from nnos.ledger.mappers import row_to_sku
 
         self._skus = [row_to_sku(row) for row in rows]
+        media_by_sku = {
+            sku.sku_id: self._repository.list_media(sku.sku_id) for sku in self._skus
+        }
+        self._skus.sort(
+            key=lambda sku: _sku_capture_sort_key(
+                sku.sku_code, media_by_sku[sku.sku_id]
+            )
+        )
         self.inventory_list.blockSignals(True)
         self.inventory_list.clear()
         selected_item: QListWidgetItem | None = None
         for sku in self._skus:
-            media = self._repository.list_media(sku.sku_id)
+            media = media_by_sku[sku.sku_id]
             identity = sku.title.strip() or " · ".join(
                 part for part in (sku.brand.strip(), sku.size.strip()) if part
             ) or "상품명 미입력"

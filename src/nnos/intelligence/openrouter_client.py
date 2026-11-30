@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -33,6 +34,17 @@ from nnos.domain.enums import BudgetBucket, BudgetMode
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
 ROUTING_SCHEMA_VERSION = "nnos-roles-v2.1"
+KOREAN_COPY_REQUIREMENT = (
+    "상품명(title, seo_title), 카테고리(category), 상태 메모(condition_notes), "
+    "상세설명(description)은 반드시 자연스러운 한국어 중고 의류 판매 문체로 작성하라. "
+    "브랜드 고유명사와 사이즈 표기(XL, 50 등)를 제외한 영문 문장 출력은 절대 금지한다."
+)
+_KOREAN_COPY_SYSTEM_PROMPT = (
+    "당신은 한국 중고 의류 판매를 위한 상품 정보를 작성하는 도우미다. "
+    + KOREAN_COPY_REQUIREMENT
+    + " 사진에서 확인되지 않은 소재, 하자, 기능은 추측하거나 단정하지 말고, "
+    "모르는 항목은 안전한 한국어 표현으로 작성하라."
+)
 
 MEASUREMENT_KEYS: tuple[str, ...] = (
     "shoulder_cm",
@@ -63,6 +75,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
             "enum": ["MEN", "WOMEN", "KIDS", "UNISEX"],
         },
         "category": {"type": "string"},
+        "title": {"type": "string", "maxLength": 80},
         "size": {"type": "string"},
         "vintage_era": {"type": "string"},
         "material": {"type": "string"},
@@ -111,6 +124,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "brand",
         "gender_target",
         "category",
+        "title",
         "size",
         "vintage_era",
         "material",
@@ -532,12 +546,52 @@ def _parse_strict_completion(
         raise ValueError("nonempty JSON object required")
 
     validate_against_schema(parsed, role_schema(role))
+    if role in {"vision", "anchor", "writing"}:
+        parsed = ensure_korean_catalog_copy(parsed)
 
     raw_annotations = message.get("annotations")
     annotations: tuple[dict[str, Any], ...] = ()
     if isinstance(raw_annotations, Sequence) and not isinstance(raw_annotations, str):
         annotations = tuple(dict(item) for item in raw_annotations if isinstance(item, Mapping))
     return parsed, annotations
+
+
+def _is_korean_dominant(value: str) -> bool:
+    """Reject English prose while tolerating brand and size tokens."""
+    hangul_count = sum("\uac00" <= char <= "\ud7a3" for char in value)
+    latin_count = sum(("a" <= char.casefold() <= "z") for char in value)
+    letter_count = hangul_count + latin_count
+    return hangul_count >= 2 and letter_count > 0 and hangul_count / letter_count >= 0.25
+
+
+def ensure_korean_catalog_copy(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace English-dominant catalog copy with conservative Korean fallbacks."""
+    normalized = dict(data)
+    brand = str(normalized.get("brand") or "").strip()
+    size = str(normalized.get("size") or "").strip()
+    identity = " ".join(part for part in (brand, size) if part)
+    safe_title = f"{identity} 중고 의류".strip()
+
+    if "category" in normalized and not _is_korean_dominant(str(normalized["category"])):
+        normalized["category"] = "의류"
+    if "condition_notes" in normalized and not _is_korean_dominant(
+        str(normalized["condition_notes"])
+    ):
+        normalized["condition_notes"] = (
+            "사진에서 확인되는 범위의 상태입니다. 세부 상태는 등록된 사진을 참고해 주세요."
+        )
+    for key in ("title", "seo_title"):
+        if key in normalized and not _is_korean_dominant(str(normalized[key])):
+            normalized[key] = safe_title
+    if "description" in normalized and not _is_korean_dominant(
+        str(normalized["description"])
+    ):
+        normalized["description"] = (
+            f"{normalized.get('category') or '의류'} 중고 상품입니다. "
+            "사진에서 확인되는 디자인과 색감을 참고해 주세요. "
+            "실측 및 세부 상태는 등록된 사진과 정보를 확인해 주세요."
+        )
+    return normalized
 
 
 def _estimate_prompt_tokens(prompt: str, reference_count: int = 0) -> int:
@@ -653,6 +707,9 @@ class OpenRouterClient:
     ) -> OpenRouterCallResult:
         """Execute a role call enforcing ``cache -> acquire_lease -> HTTP -> settle/release``."""
         validated_role = validate_role(role)
+        effective_prompt = prompt
+        if validated_role in {"vision", "anchor", "writing"}:
+            effective_prompt = f"{_KOREAN_COPY_SYSTEM_PROMPT}\n\n{prompt}"
         resolved_bucket = (
             BudgetBucket(bucket) if bucket is not None else resolve_default_bucket(validated_role)
         )
@@ -673,7 +730,7 @@ class OpenRouterClient:
 
         cache_key = compute_cache_key(
             role=validated_role,
-            prompt=prompt,
+            prompt=effective_prompt,
             image_sha256s=image_sha256s,
             extra_context=combined_extra,
         )
@@ -684,17 +741,22 @@ class OpenRouterClient:
             role=validated_role,
             bucket=resolved_bucket,
             phash=phash_values or None,
-            prompt=prompt,
+            prompt=effective_prompt,
             extra_context=combined_extra,
             sku_id=sku_id,
         )
         if hit is not None:
+            cached_data = (
+                ensure_korean_catalog_copy(hit.response)
+                if validated_role in {"vision", "anchor", "writing"}
+                else hit.response
+            )
             return OpenRouterCallResult(
                 role=validated_role,
                 bucket=resolved_bucket,
                 mode=BudgetMode.CACHE_HIT,
                 model=hit.model_id,
-                data=hit.response,
+                data=cached_data,
                 annotations=(),
                 from_cache=True,
                 cache_key=hit.cache_key,
@@ -703,7 +765,9 @@ class OpenRouterClient:
             )
 
         # Build base multimodal content outside any DB transaction
-        base_content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        base_content: list[dict[str, Any]] = [
+            {"type": "text", "text": effective_prompt}
+        ]
         base_content.extend(
             {"type": "image_url", "image_url": {"url": image.data_url}} for image in images
         )
@@ -715,7 +779,9 @@ class OpenRouterClient:
                 {"type": "image_url", "image_url": {"url": reference.image_url}}
             )
 
-        prompt_tokens_est = _estimate_prompt_tokens(prompt, reference_count=len(references))
+        prompt_tokens_est = _estimate_prompt_tokens(
+            effective_prompt, reference_count=len(references)
+        )
         total_images = len(images) + len(references)
 
         force_fallback = False
@@ -765,7 +831,14 @@ class OpenRouterClient:
             )
             payload: dict[str, Any] = {
                 "model": selected_model,
-                "messages": [{"role": "user", "content": messages_content}],
+                "messages": [
+                    *(
+                        [{"role": "system", "content": _KOREAN_COPY_SYSTEM_PROMPT}]
+                        if validated_role in {"vision", "anchor", "writing"}
+                        else []
+                    ),
+                    {"role": "user", "content": messages_content},
+                ],
                 "temperature": 0.0,
                 "max_tokens": lease.max_tokens,
                 "response_format": {
@@ -852,7 +925,7 @@ class OpenRouterClient:
                 response_payload=parsed_json,
                 cache_key=cache_key,
                 phash=phash_values or None,
-                prompt_for_phash=prompt,
+                prompt_for_phash=effective_prompt,
                 extra_cache_context=combined_extra,
             )
             return OpenRouterCallResult(
@@ -930,3 +1003,66 @@ class OpenRouterClient:
             "condition": worst_condition,
             "condition_notes": merged_notes,
         }
+
+    def classify_shots(
+        self,
+        paths: Sequence[str | Path],
+        *,
+        bucket: BudgetBucket | str = BudgetBucket.INTAKE,
+    ) -> dict[str, str]:
+        """Classify folder captures in low-cost batches for FRONT-based grouping."""
+        if not paths:
+            return {}
+        classified: dict[str, str] = {}
+        for offset in range(0, len(paths), 6):
+            chunk = [Path(path) for path in paths[offset : offset + 6]]
+            payloads = [
+                ImagePayload.from_bytes(
+                    path.read_bytes(),
+                    mime_type=(
+                        "image/png"
+                        if path.suffix.casefold() == ".png"
+                        else "image/webp"
+                        if path.suffix.casefold() == ".webp"
+                        else "image/jpeg"
+                    ),
+                )
+                for path in chunk
+            ]
+            result = self.call_role(
+                "grouping",
+                (
+                    f"입력 사진 {len(chunk)}장을 각각 독립적으로 분류하세요. "
+                    "각 index를 정확히 한 번씩 사용해 results에 반환하세요. "
+                    "FRONT는 모든 종류의 의류 전체 정면, BACK은 전체 후면, "
+                    "UPPER는 상반신/넥라인, DETAIL은 로고/원단 접사, "
+                    "DEFECT는 명확한 손상, TAG는 브랜드 택, CARE_LABEL은 세탁 라벨, "
+                    "ETC는 의류와 무관한 사진입니다. "
+                    "전체 의류가 보이면 FRONT 또는 BACK으로 분류하고 ETC로 미루지 마세요. "
+                    "다른 항목은 defect_kind=NONE, defect_evidence는 빈 문자열, "
+                    "rotation_degrees와 rotation_confidence는 0으로 반환하세요."
+                ),
+                bucket=bucket,
+                images=payloads,
+                max_tokens=900,
+                extra_cache_context={
+                    "batch_offset": offset,
+                    "paths": [str(path.resolve()) for path in chunk],
+                },
+            )
+            entries = result.data.get("results")
+            if not isinstance(entries, list):
+                raise OpenRouterSchemaError("사진 샷 분류 결과가 올바르지 않습니다.")
+            by_index = {
+                int(entry["index"]): str(entry["shot_type"])
+                for entry in entries
+                if isinstance(entry, Mapping)
+                and isinstance(entry.get("index"), int)
+                and isinstance(entry.get("shot_type"), str)
+            }
+            if set(by_index) != set(range(len(chunk))):
+                raise OpenRouterSchemaError("사진 샷 분류 결과의 index가 누락되었습니다.")
+            classified.update(
+                (str(path), by_index[index]) for index, path in enumerate(chunk)
+            )
+        return classified

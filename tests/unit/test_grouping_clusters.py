@@ -93,3 +93,36 @@ def test_single_shot_fragment_merges_to_nearer_neighbor(tmp_path: Path) -> None:
 
     assert [len(group) for group in groups] == [3, 2]
     assert groups[0][-1] == paths[2]
+
+
+def test_front_shot_starts_a_product_and_media_order_uses_shot_priority(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 12, 1, 10, 0, 0)
+    types = (
+        "DETAIL",
+        "FRONT",
+        "BACK",
+        "UPPER",
+        "DEFECT",
+        "ETC",
+        "TAG",
+        "CARE_LABEL",
+        "FRONT",
+    )
+    paths = [
+        _write_garment_photo(
+            _dated_path(tmp_path, start + timedelta(seconds=index * 2)),
+            product_index=0 if index < 8 else 1,
+            shot_index=index,
+        )
+        for index in range(len(types))
+    ]
+    shot_types = {str(path): shot_type for path, shot_type in zip(paths, types, strict=True)}
+
+    groups = group_images_by_capture_time(paths, shot_types=shot_types)
+
+    assert [[path.name for path in group] for group in groups] == [
+        [paths[index].name for index in (1, 2, 3, 0, 4, 6, 7, 5)],
+        [paths[8].name],
+    ]

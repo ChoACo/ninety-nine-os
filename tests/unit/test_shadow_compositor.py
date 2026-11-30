@@ -25,6 +25,7 @@ from nnos.gpu import (
     VRAMOrchestrator,
     compute_sha256,
     is_studio_eligible_shot,
+    resolve_u2net_model_path,
     verify_sha256,
 )
 
@@ -317,3 +318,33 @@ def test_sha256_integrity_helper_rejects_tampered_u2net_model(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="64-character"):
         verify_sha256(model_path, "not-a-sha256-digest")
+
+
+def test_u2net_model_lookup_falls_back_to_project_and_sibling_assets(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "ninety-nine-os"
+    cache = tmp_path / "model-cache"
+    cached_model = cache / "rembg" / "models" / "u2net" / "u2net.onnx"
+    project_assets = project / "assets" / "rembg" / "models" / "u2net" / "u2net.onnx"
+    shell_root = tmp_path / "ninety-nine-shell"
+    shell_assets = shell_root / "assets" / "rembg" / "models" / "u2net" / "u2net.onnx"
+    cached_model.parent.mkdir(parents=True)
+    project_assets.parent.mkdir(parents=True)
+    shell_assets.parent.mkdir(parents=True)
+    cached_model.touch()
+    project_assets.touch()
+    shell_assets.touch()
+
+    assert resolve_u2net_model_path(
+        model_cache_root=cache, project_root=project, shell_root=shell_root
+    ) == cached_model
+
+    cached_model.unlink()
+    assert resolve_u2net_model_path(
+        model_cache_root=cache, project_root=project, shell_root=shell_root
+    ) == project_assets
+    project_assets.unlink()
+    assert resolve_u2net_model_path(
+        model_cache_root=cache, project_root=project, shell_root=shell_root
+    ) == shell_assets

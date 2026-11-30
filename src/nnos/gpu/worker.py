@@ -803,6 +803,28 @@ class LocalGPUWorker:
 
         return self.submit(GPUTier.TIER_A_PERCEPTION, _job, timeout_sec=timeout_sec)
 
+    def classify_shots(
+        self,
+        image_paths: Sequence[str | Path],
+        *,
+        timeout_sec: float | None = None,
+    ) -> tuple[tuple[str, ShotType, float], ...]:
+        """Batch classify folder photos locally without running OCR or visual RAG."""
+        paths = _coerce_image_paths(image_paths)
+        perception_engine = self._perception_engine
+        if perception_engine is None:
+            raise GpuError("classify_shots requires a configured SigLIP perception engine")
+
+        def _job() -> tuple[tuple[str, ShotType, float], ...]:
+            self._orchestrator.load_model(perception_engine)
+            classified: list[tuple[str, ShotType, float]] = []
+            for path in paths:
+                shot_type, confidence = perception_engine.classify_shot(path)
+                classified.append((path, shot_type, confidence))
+            return tuple(classified)
+
+        return self.submit(GPUTier.TIER_A_PERCEPTION, _job, timeout_sec=timeout_sec)
+
     def perceive_image(
         self,
         image_path: str | Path,
