@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from PIL import Image
+
+from nnos.config.paths import StorageConfig
+from nnos.domain.enums import (
+    BudgetBucket,
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    MediaRole,
+    ShotType,
+    SkuState,
+)
+from nnos.gpu._studio_types import (
+    StudioAssetBundle,
+    StudioPipelineSpec,
+    StudioRenderResult,
+    VtonRenderOutcome,
+)
+from nnos.gpu.label_ocr import LocalLabelFacts
+from nnos.gpu.shot_and_rag import encode_f16_vector
+from nnos.gpu.vram_orchestrator import GPUTier
+from nnos.gpu.worker import LocalPerceptionResult
+from nnos.ledger import LedgerDatabase, ListingRepository, OutboxRepository, SkuRepository
+from nnos.orchestrator.intake_pipeline import IntakePipeline
+
+
+class FakeGpuWorker:
+    def __init__(self) -> None:
+        self.perception_calls = 0
+        self.studio_calls = 0
+
+    def perceive_product(
+        self,
+        image_paths: Sequence[str | Path],
+        *,
+        top_k: int = 3,
+        min_similarity: float = 0.8,
+        timeout_sec: float | None = None,
+    ) -> tuple[LocalPerceptionResult, ...]:
+        self.perception_calls += 1
+        values: list[LocalPerceptionResult] = []
+        facts = LocalLabelFacts(
+            brand="BARBOUR",
+            size="L",
+            category="자켓",
+            gender_target=GenderTarget.MEN,
+            material="면",
+            confidence=0.99,
+        )
+        for index, path in enumerate(image_paths):
+            shot = ShotType.FRONT if index == 0 else ShotType.BACK
+            values.append(
+                LocalPerceptionResult(
+                    image_path=str(path),
+                    shot_type=shot,
+                    shot_confidence=0.99,
+                    detected_brand_hint="BARBOUR",
+                    detected_size_hint="L",
+                    detected_category_hint="자켓",
+                    detected_gender_hint=GenderTarget.MEN,
+                    detected_material_hint="면",
+                    can_skip_paid_ai_for_band=True,
+                    label_facts=facts,
+                    embedding_model_id="test-siglip" if index == 0 else None,
+                    embedding_f16=(
+                        encode_f16_vector((1.0, 0.0, 0.0, 0.0)) if index == 0 else None
+                    ),
+                )
+            )
+        return tuple(values)
+
+    def render_studio_assets(
+        self,
+        sku_id: str,
+        front_back_paths: Sequence[str | Path] | str | Path,
+        spec: StudioPipelineSpec,
+        *,
+        timeout_sec: float | None = None,
+    ) -> StudioAssetBundle:
+        self.studio_calls += 1
+        paths = (
+            [front_back_paths]
+            if isinstance(front_back_paths, str | Path)
+            else list(front_back_paths)
+        )
+        results: list[StudioRenderResult] = []
+        for path in paths:
+            output = spec.output_dir / f"{Path(path).stem}_studio.jpg"
+            Image.new("RGB", (128, 128), (200, 200, 200)).save(output, format="JPEG")
+            results.append(
+                StudioRenderResult(
+                    output_image_path=output,
+                    output_sha256="b" * 64,
+                    media_role=MediaRole.STUDIO_SHADOW,
+                    plugin_id="fake-studio",
+                    tier=GPUTier.TIER_B_STUDIO,
+                )
+            )
+        return StudioAssetBundle(
+            sku_id=sku_id,
+            studio_results=tuple(results),
+            vton_outcome=VtonRenderOutcome(succeeded=False, skipped=True),
+        )
+
+
+class FakeOpenRouter:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def call_role(self, role: str, prompt: str, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append({"role": role, "prompt": prompt, **kwargs})
+        return SimpleNamespace(
+            data={
+                "brand": "BARBOUR",
+                "gender_target": "MEN",
+                "category": "자켓",
+                "size": "L",
+                "material": "면",
+                "condition": "사용감 적음",
+                "condition_notes": "양호",
+                "seo_title": "바버 자켓 L",
+                "description": "바버 브랜드의 상태 좋은 자켓입니다.",
+                "ai_suggested_price": 55_000,
+                "estimated_measurements": {},
+            }
+        )
+
+
+def _photos(root: Path) -> list[Path]:
+    root.mkdir(parents=True, exist_ok=True)
+    paths = [root / "front.jpg", root / "back.jpg"]
+    Image.new("RGB", (320, 240), (120, 80, 50)).save(paths[0], format="JPEG")
+    Image.new("RGB", (320, 240), (50, 80, 120)).save(paths[1], format="JPEG")
+    return paths
+
+
+def _storage(root: Path) -> StorageConfig:
+    return StorageConfig.load(
+        app_root=root / "app",
+        ledger_db_path=root / "ledger.sqlite3",
+        hot_media_root=root / "hot",
+        cold_archive_root=root / "cold",
+        model_cache_root=root / "models",
+        forensics_root=root / "forensics",
+    )
+
+
+def test_intake_runs_local_then_intake_bucket_and_enqueues_all_channels(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "intake.sqlite3") as db:
+        gpu = FakeGpuWorker()
+        openrouter = FakeOpenRouter()
+        pipeline = IntakePipeline(
+            db,
+            _storage(tmp_path),
+            gpu,
+            openrouter,  # type: ignore[arg-type]
+        )
+        result = pipeline.ingest_garment_groups(
+            [_photos(tmp_path / "incoming")],
+            sourcing_cost_krw=12_000,
+        )
+
+        assert len(result.created_sku_ids) == 1
+        assert result.errors == ()
+        assert gpu.perception_calls == 1
+        assert gpu.studio_calls == 1
+        assert result.local_perception_count == 2
+        assert result.paid_ai_calls == 1
+        assert len(openrouter.calls) == 1
+        assert openrouter.calls[0]["role"] == "writing"
+        assert openrouter.calls[0]["bucket"] == BudgetBucket.INTAKE
+
+        sku_id = result.created_sku_ids[0]
+        sku = SkuRepository(db).get_sku(sku_id)
+        assert sku is not None
+        assert sku.state == SkuState.ANALYZED
+        assert sku.base_list_price_krw == 55_000
+        listings = ListingRepository(db).list_for_sku(sku_id)
+        assert {item.channel_code for item in listings} == {
+            ChannelCode.BUNJANG,
+            ChannelCode.FRUITS,
+            ChannelCode.BAND,
+        }
+        assert all(item.listing_status == ListingStatus.DRAFT for item in listings)
+        jobs = OutboxRepository(db).list_jobs(sku_id=sku_id)
+        assert len(jobs) == 3
+        assert all(job.priority == 100 for job in jobs)
+        assert all(job.job_type.value == "PUBLISH" for job in jobs)
+
+        duplicate = pipeline.ingest_garment_groups([_photos(tmp_path / "incoming")])
+        assert duplicate.created_sku_ids == ()
+        assert len(duplicate.skipped_duplicate_uids) == 1
+        assert duplicate.paid_ai_calls == 0
+        assert gpu.perception_calls == 1
+        assert len(openrouter.calls) == 1
+        assert len(SkuRepository(db).list_by_state(SkuState.ANALYZED)) == 1
+
+
+def test_band_with_complete_local_facts_skips_paid_ai(tmp_path: Path) -> None:
+    with LedgerDatabase(tmp_path / "band-intake.sqlite3") as db:
+        gpu = FakeGpuWorker()
+        result = IntakePipeline(
+            db,
+            _storage(tmp_path),
+            gpu,
+            None,
+        ).ingest_garment_groups(
+            [_photos(tmp_path / "band-incoming")],
+            target_channels=(ChannelCode.BAND,),
+        )
+
+        assert result.errors == ()
+        assert len(result.created_sku_ids) == 1
+        assert result.paid_ai_calls == 0
+        assert gpu.perception_calls == 1
+        assert gpu.studio_calls == 1
+        sku_id = result.created_sku_ids[0]
+        assert len(ListingRepository(db).list_for_sku(sku_id)) == 1
+        assert len(OutboxRepository(db).list_jobs(sku_id=sku_id)) == 1

@@ -12,6 +12,11 @@ from nnos.orchestrator.cross_channel_lock import (
     LockOutcome,
     OutboxDispatcher,
 )
+from nnos.orchestrator.intake_pipeline import (
+    IntakeOptions,
+    IntakePipeline,
+    IntakeResult,
+)
 
 __all__ = [
     "CatchUpReport",
@@ -19,6 +24,9 @@ __all__ = [
     "DEFAULT_MARKDOWN_RULES",
     "DispatchReport",
     "LockOutcome",
+    "IntakeOptions",
+    "IntakePipeline",
+    "IntakeResult",
     "MarkdownRule",
     "OutboxDispatcher",
     "WakeCatchUpScheduler",

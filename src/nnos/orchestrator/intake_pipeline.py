@@ -1,0 +1,552 @@
+"""Idempotent garment intake orchestration (local-first, budget governed)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from PIL import Image
+
+from nnos.config.paths import StorageConfig
+from nnos.domain.entities import PRIORITY_PUBLISH
+from nnos.domain.enums import (
+    BudgetBucket,
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    MediaRole,
+    OutboxJobType,
+    ShotType,
+    SkuState,
+)
+from nnos.domain.uid import compute_item_uid
+from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
+from nnos.gpu.shot_and_rag import EmbeddingRepository
+from nnos.gpu.worker import LocalPerceptionResult
+from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+class IntakeGPUWorker(Protocol):
+    """GPU operations needed by the intake application service."""
+
+    def perceive_product(
+        self,
+        image_paths: Sequence[str | Path],
+        *,
+        top_k: int = 3,
+        min_similarity: float = 0.80,
+        timeout_sec: float | None = None,
+    ) -> tuple[LocalPerceptionResult, ...]: ...
+
+    def render_studio_assets(
+        self,
+        sku_id: str,
+        front_back_paths: Sequence[str | Path] | str | Path,
+        spec: StudioPipelineSpec,
+        *,
+        timeout_sec: float | None = None,
+    ) -> StudioAssetBundle: ...
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeOptions:
+    """Runtime tuning for the local perception stage."""
+
+    perception_top_k: int = 3
+    min_visual_similarity: float = 0.80
+    sku_code_prefix: str = "NN"
+
+    def __post_init__(self) -> None:
+        if self.perception_top_k < 0:
+            raise ValueError("perception_top_k must be >= 0")
+        if not -1.0 <= self.min_visual_similarity <= 1.0:
+            raise ValueError("min_visual_similarity must be within [-1.0, 1.0]")
+        if not self.sku_code_prefix.strip():
+            raise ValueError("sku_code_prefix must not be empty")
+
+
+@dataclass(frozen=True, slots=True)
+class IntakeResult:
+    """Observable outcome of an intake batch."""
+
+    created_sku_ids: tuple[str, ...] = ()
+    skipped_duplicate_uids: tuple[str, ...] = ()
+    errors: tuple[tuple[str, str], ...] = ()
+    paid_ai_calls: int = 0
+    local_perception_count: int = 0
+    listing_ids: tuple[str, ...] = ()
+    outbox_job_ids: tuple[str, ...] = ()
+
+    @property
+    def duplicate_count(self) -> int:
+        return len(self.skipped_duplicate_uids)
+
+
+def _make_micro_thumbnail(path: Path) -> bytes:
+    with Image.open(path) as opened:
+        image = opened.convert("RGB")
+        image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (256, 256), (255, 255, 255))
+        canvas.paste(image, ((256 - image.width) // 2, (256 - image.height) // 2))
+        output = io.BytesIO()
+        canvas.save(output, format="WEBP", quality=82, method=4)
+    return output.getvalue()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _gender_target(value: object, fallback: GenderTarget) -> GenderTarget:
+    try:
+        return GenderTarget(str(value))
+    except ValueError:
+        return fallback
+
+
+def _nonempty(value: object, fallback: str) -> str:
+    rendered = str(value or "").strip()
+    return rendered or fallback
+
+
+class IntakePipeline:
+    """Create SKU records and channel publish jobs using a strict cost cascade."""
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        storage: StorageConfig,
+        gpu_worker: IntakeGPUWorker,
+        openrouter_client: OpenRouterClient | None,
+        *,
+        embedding_repository: EmbeddingRepository | None = None,
+        sku_repository: SkuRepository | None = None,
+        listing_repository: ListingRepository | None = None,
+        outbox_repository: OutboxRepository | None = None,
+        unit_of_work: LedgerUnitOfWork | None = None,
+        options: IntakeOptions | None = None,
+    ) -> None:
+        self._db = db
+        self._storage = storage
+        self._gpu = gpu_worker
+        self._openrouter = openrouter_client
+        self._embeddings = embedding_repository or EmbeddingRepository(db)
+        self._skus = sku_repository or SkuRepository(db)
+        self._listings = listing_repository or ListingRepository(db)
+        self._outbox = outbox_repository or OutboxRepository(db)
+        self._uow = unit_of_work or LedgerUnitOfWork(db)
+        self._options = options or IntakeOptions()
+
+    def ingest_garment_groups(
+        self,
+        photo_groups: list[list[Path]],
+        *,
+        sourcing_cost_krw: int = 0,
+        target_channels: tuple[ChannelCode, ...] = (
+            ChannelCode.BUNJANG,
+            ChannelCode.FRUITS,
+            ChannelCode.BAND,
+        ),
+        enable_studio: bool = True,
+        enable_vton: bool = False,
+    ) -> IntakeResult:
+        """Ingest one or more products with UID idempotency and local-first AI."""
+        if (
+            isinstance(sourcing_cost_krw, bool)
+            or not isinstance(sourcing_cost_krw, int)
+            or sourcing_cost_krw < 0
+        ):
+            raise ValueError("sourcing_cost_krw must be a non-negative integer KRW")
+        if not target_channels:
+            raise ValueError("target_channels must contain at least one channel")
+        if len(set(target_channels)) != len(target_channels):
+            raise ValueError("target_channels must not contain duplicates")
+
+        created: list[str] = []
+        duplicates: list[str] = []
+        errors: list[tuple[str, str]] = []
+        listings: list[str] = []
+        outbox_jobs: list[str] = []
+        paid_calls = 0
+        perception_count = 0
+        for group in photo_groups:
+            try:
+                uid = compute_item_uid(group)
+                if self._skus.content_uid_exists(uid):
+                    duplicates.append(uid)
+                    continue
+                result = self._ingest_one(
+                    group,
+                    content_uid=uid,
+                    sourcing_cost_krw=sourcing_cost_krw,
+                    target_channels=target_channels,
+                    enable_studio=enable_studio,
+                    enable_vton=enable_vton,
+                )
+                if result is None:
+                    duplicates.append(uid)
+                    continue
+                sku_id, listing_ids, job_ids, was_paid, perception_total = result
+                created.append(sku_id)
+                listings.extend(listing_ids)
+                outbox_jobs.extend(job_ids)
+                paid_calls += int(was_paid)
+                perception_count += perception_total
+            except Exception as exc:
+                group_label = str(group[0]) if group else "<empty photo group>"
+                errors.append((group_label, f"{type(exc).__name__}: {exc}"))
+
+        return IntakeResult(
+            created_sku_ids=tuple(created),
+            skipped_duplicate_uids=tuple(duplicates),
+            errors=tuple(errors),
+            paid_ai_calls=paid_calls,
+            local_perception_count=perception_count,
+            listing_ids=tuple(listings),
+            outbox_job_ids=tuple(outbox_jobs),
+        )
+
+    def _ingest_one(
+        self,
+        photos: list[Path],
+        *,
+        content_uid: str,
+        sourcing_cost_krw: int,
+        target_channels: tuple[ChannelCode, ...],
+        enable_studio: bool,
+        enable_vton: bool,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], bool, int] | None:
+        if not photos:
+            raise ValueError("사진 묶음은 한 장 이상의 사진이 필요합니다.")
+        if any(not photo.is_file() for photo in photos):
+            missing = next(photo for photo in photos if not photo.is_file())
+            raise FileNotFoundError(f"사진 파일을 찾을 수 없습니다: {missing}")
+
+        sku_code = f"{self._options.sku_code_prefix}-{content_uid.upper()}"
+        try:
+            sku = self._uow.register_sku(
+                sku_code=sku_code,
+                content_uid=content_uid,
+                sourcing_cost_krw=sourcing_cost_krw,
+            )
+        except sqlite3.IntegrityError:
+            # A concurrent intake may win the UNIQUE(content_uid) insert after our preflight.
+            if self._skus.content_uid_exists(content_uid):
+                return None
+            raise
+
+        product_dir = self._storage.hot_media_root / sku_code
+        originals_dir = product_dir / "originals"
+        originals_dir.mkdir(parents=True, exist_ok=True)
+        stored_paths: list[Path] = []
+        media_ids: list[str] = []
+        for index, source in enumerate(photos):
+            safe_name = source.name or f"photo_{index + 1}.jpg"
+            destination = originals_dir / f"{index:03d}_{safe_name}"
+            shutil.copy2(source, destination)
+            stored_paths.append(destination)
+            media = self._skus.add_media(
+                sku_id=sku.sku_id,
+                original_path=str(destination),
+                original_sha256=_sha256_file(destination),
+                shot_type=ShotType.ETC,
+                media_role=MediaRole.ORIGINAL,
+                sort_order=index,
+                is_primary=index == 0,
+            )
+            media_ids.append(media.media_id)
+
+        self._uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="SKU_PHOTOGRAPHED",
+            actor="intake_pipeline",
+            payload={"photo_count": len(stored_paths), "content_uid": content_uid},
+        )
+
+        perception = self._gpu.perceive_product(
+            stored_paths,
+            top_k=self._options.perception_top_k,
+            min_similarity=self._options.min_visual_similarity,
+        )
+        if len(perception) != len(stored_paths):
+            raise RuntimeError(
+                f"GPU perception returned {len(perception)} results for "
+                f"{len(stored_paths)} photos"
+            )
+        result_by_path = {str(Path(item.image_path)): item for item in perception}
+        for index, path in enumerate(stored_paths):
+            result = result_by_path.get(str(path))
+            if result is None:
+                raise RuntimeError(f"GPU perception omitted input image: {path}")
+            self._skus.update_media(
+                media_ids[index],
+                shot_type=result.shot_type,
+                local_ocr_text=result.ocr_text,
+                rotation_degrees=result.rotation_degrees,
+                phash_hex=result.phash_hex,
+                is_primary=result.shot_type == ShotType.FRONT,
+            )
+
+        front_result = next(
+            (item for item in perception if item.shot_type == ShotType.FRONT),
+            perception[0],
+        )
+        if front_result.embedding_f16 is None or front_result.embedding_model_id is None:
+            raise RuntimeError("GPU perception did not produce the required front embedding.")
+        front_path = Path(front_result.image_path)
+        self._embeddings.save_embedding(
+            sku.sku_id,
+            model_id=front_result.embedding_model_id,
+            front_embedding_f16=front_result.embedding_f16,
+            micro_thumb_webp=_make_micro_thumbnail(front_path),
+        )
+
+        if enable_studio:
+            front_and_back: list[Path] = []
+            for shot in (ShotType.FRONT, ShotType.BACK):
+                match = next((item for item in perception if item.shot_type == shot), None)
+                if match is not None:
+                    candidate = Path(match.image_path)
+                    if candidate not in front_and_back:
+                        front_and_back.append(candidate)
+            if not front_and_back:
+                front_and_back.append(front_path)
+            studio_dir = product_dir / "studio"
+            studio_dir.mkdir(parents=True, exist_ok=True)
+            bundle = self._gpu.render_studio_assets(
+                sku.sku_id,
+                front_and_back,
+                StudioPipelineSpec(
+                    output_dir=studio_dir,
+                    enable_virtual_tryon=enable_vton,
+                ),
+            )
+            known_media_digests = {
+                item.original_sha256
+                for item in self._skus.list_media(sku.sku_id)
+                if item.media_role == MediaRole.STUDIO_SHADOW
+            }
+            for index, rendered in enumerate(bundle.studio_results):
+                media_digest = rendered.output_sha256 or _sha256_file(
+                    rendered.output_image_path
+                )
+                if media_digest in known_media_digests:
+                    continue
+                known_media_digests.add(media_digest)
+                shot_type = (
+                    ShotType.BACK
+                    if index < len(front_and_back)
+                    and Path(front_and_back[index]) != front_path
+                    else ShotType.FRONT
+                )
+                self._skus.add_media(
+                    sku_id=sku.sku_id,
+                    original_path=str(rendered.output_image_path),
+                    original_sha256=media_digest,
+                    shot_type=shot_type,
+                    media_role=rendered.media_role,
+                    sort_order=len(stored_paths) + index,
+                )
+            vton = bundle.vton_result
+            if vton is not None:
+                vton_digest = vton.output_sha256 or _sha256_file(vton.output_image_path)
+                self._skus.add_media(
+                    sku_id=sku.sku_id,
+                    original_path=str(vton.output_image_path),
+                    original_sha256=vton_digest,
+                    shot_type=ShotType.FRONT,
+                    media_role=MediaRole.STUDIO_VTON,
+                    sort_order=len(stored_paths) + len(bundle.studio_results),
+                )
+
+        local_facts = front_result.label_facts
+        band_only = target_channels == (ChannelCode.BAND,)
+        skip_paid = (
+            band_only
+            and front_result.can_skip_paid_ai_for_band
+            and local_facts is not None
+            and local_facts.can_skip_paid_ai_for_band
+        )
+        paid_call = False
+        ai_data: Mapping[str, Any] = {}
+        if not skip_paid:
+            if self._openrouter is None:
+                raise RuntimeError(
+                    "Paid product analysis is required but OpenRouterClient is absent."
+                )
+            payloads = [
+                ImagePayload.from_bytes(
+                    path.read_bytes(),
+                    mime_type=(
+                        "image/png"
+                        if path.suffix.casefold() == ".png"
+                        else "image/webp"
+                        if path.suffix.casefold() == ".webp"
+                        else "image/jpeg"
+                    ),
+                )
+                for path in stored_paths
+            ]
+            facts = {
+                "brand": front_result.detected_brand_hint,
+                "size": front_result.detected_size_hint,
+                "category": front_result.detected_category_hint,
+                "material": front_result.detected_material_hint,
+                "ocr": [item.ocr_text for item in perception if item.ocr_text],
+                "visual_rag_sold_comparables": [
+                    {
+                        "brand": match.brand,
+                        "category": match.category,
+                        "size": match.size,
+                        "sold_price_krw": match.final_sold_price_krw,
+                        "similarity": match.similarity,
+                    }
+                    for match in front_result.visual_rag_matches
+                ],
+            }
+            response = self._openrouter.call_role(
+                "writing",
+                "의류 상품 사진과 로컬 OCR/Visual RAG 근거를 바탕으로 상품 메타데이터, "
+                "판매 가격(ai_suggested_price), 한국어 설명을 확정하세요. 근거가 없으면 "
+                "임의로 브랜드나 소재를 만들지 마세요.\n"
+                + json.dumps(facts, ensure_ascii=False, sort_keys=True),
+                bucket=BudgetBucket.INTAKE,
+                images=payloads,
+                sku_id=sku.sku_id,
+                extra_cache_context={"content_uid": content_uid},
+            )
+            ai_data = response.data
+            paid_call = True
+
+        fallback_brand = front_result.detected_brand_hint
+        fallback_category = _nonempty(front_result.detected_category_hint, "기타")
+        fallback_size = _nonempty(front_result.detected_size_hint, "Free")
+        brand = _nonempty(ai_data.get("brand"), fallback_brand)
+        category = _nonempty(ai_data.get("category"), fallback_category)
+        size = _nonempty(ai_data.get("size"), fallback_size)
+        gender = _gender_target(
+            ai_data.get("gender_target"),
+            local_facts.gender_target if local_facts is not None else GenderTarget.MEN,
+        )
+        title = _nonempty(
+            ai_data.get("seo_title"),
+            " ".join(part for part in (brand, category, size) if part).strip(),
+        )
+        description = _nonempty(
+            ai_data.get("description"),
+            f"{brand} {category} 상품입니다. 사진과 라벨을 확인해 주세요.".strip(),
+        )
+        condition = _nonempty(ai_data.get("condition"), "사용감 적음")
+        condition_notes = _nonempty(ai_data.get("condition_notes"), "사진 기준 상태 확인")
+        material = _nonempty(
+            ai_data.get("material"),
+            front_result.detected_material_hint,
+        )
+        raw_price = ai_data.get("ai_suggested_price")
+        price = (
+            int(raw_price)
+            if isinstance(raw_price, int) and not isinstance(raw_price, bool) and raw_price >= 0
+            else sourcing_cost_krw
+        )
+        updated = self._skus.get_sku(sku.sku_id)
+        if updated is None:
+            raise RuntimeError(f"Created SKU disappeared: {sku.sku_id}")
+        self._skus.update_sku(
+            sku.sku_id,
+            expected_lock_version=updated.lock_version,
+            title=title,
+            seo_title=_nonempty(ai_data.get("seo_title"), title),
+            brand=brand,
+            size=size,
+            category=category,
+            gender_target=gender,
+            color=_nonempty(ai_data.get("color"), ""),
+            material=material,
+            condition_grade=condition,
+            condition_notes=condition_notes,
+            description=description,
+            measurements=(
+                ai_data.get("estimated_measurements", {})
+                if isinstance(ai_data.get("estimated_measurements", {}), Mapping)
+                else {}
+            ),
+            attributes={
+                "local_visual_rag_match_count": len(front_result.visual_rag_matches),
+                "intake_ai_skipped": skip_paid,
+            },
+            base_list_price_krw=price,
+            band_list_price_krw=price,
+        )
+        self._uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="SKU_ANALYZED",
+            actor="intake_pipeline",
+            payload={
+                "paid_ai_skipped": skip_paid,
+                "bucket": BudgetBucket.INTAKE.value if paid_call else None,
+                "base_list_price_krw": price,
+            },
+        )
+
+        listing_ids: list[str] = []
+        job_ids: list[str] = []
+        sku_payload = {
+            "sku_id": sku.sku_id,
+            "sku_code": sku_code,
+            "title": title,
+            "description": description,
+            "brand": brand,
+            "size": size,
+            "category": category,
+            "price_krw": price,
+            "media_paths": [str(path) for path in stored_paths],
+        }
+        for channel in target_channels:
+            listing = self._listings.create_listing(
+                sku_id=sku.sku_id,
+                channel_code=channel,
+                listed_price_krw=price,
+                listing_status=ListingStatus.DRAFT,
+                channel_payload=sku_payload,
+            )
+            listing_ids.append(listing.listing_id)
+            job, _created = self._outbox.enqueue(
+                idempotency_key=f"publish:{sku.sku_id}:{channel.value}:default",
+                job_type=OutboxJobType.PUBLISH,
+                sku_id=sku.sku_id,
+                channel_code=channel,
+                priority=PRIORITY_PUBLISH,
+                account_id="default",
+                listing_id=listing.listing_id,
+                payload=sku_payload,
+            )
+            job_ids.append(job.job_id)
+
+        return (
+            sku.sku_id,
+            tuple(listing_ids),
+            tuple(job_ids),
+            paid_call,
+            len(perception),
+        )
+
+
+__all__ = ["IntakeGPUWorker", "IntakeOptions", "IntakePipeline", "IntakeResult"]
