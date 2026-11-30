@@ -1,0 +1,252 @@
+"""SQLite WAL connection manager, migration runner, and sleep-safe checkpointing.
+
+Key concurrency design:
+- Every connection runs with ``isolation_level=None`` (explicit transaction control),
+  ``journal_mode=WAL``, ``synchronous=NORMAL``, ``foreign_keys=ON``, and
+  ``busy_timeout=10000``.
+- Readers use thread-local connections so concurrent HUD/scanner queries never block
+  each other or writers.
+- Writers serialize in-process via ``_write_lock`` and execute ``BEGIN IMMEDIATE``
+  with bounded jittered retries if another OS process briefly holds the WAL write lock.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import random
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Literal
+
+from nnos.domain.entities import kst_now_iso
+
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+CheckpointMode = Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"]
+
+
+class LedgerMigrationError(RuntimeError):
+    """Raised when schema migration integrity fails."""
+
+
+class LedgerDatabase:
+    """Thread-safe, sleep-resilient SQLite WAL database coordinator."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        auto_migrate: bool = True,
+        busy_timeout_ms: int = 10_000,
+    ) -> None:
+        self.db_path = Path(db_path).expanduser().resolve(strict=False)
+        self.busy_timeout_ms = max(1_000, int(busy_timeout_ms))
+        self._write_lock = threading.RLock()
+        self._registry_lock = threading.Lock()
+        self._local = threading.local()
+        self._open_connections: set[sqlite3.Connection] = set()
+        self._closed = False
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Initialize WAL mode on first connection and run migrations if requested.
+        conn = self._get_thread_connection()
+        mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        if mode != "wal":
+            raise LedgerMigrationError(
+                f"Expected SQLite WAL mode on {self.db_path}, got {mode!r}"
+            )
+        if auto_migrate:
+            self.migrate()
+
+    def __enter__(self) -> LedgerDatabase:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def _create_connection(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("LedgerDatabase is already closed")
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=self.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        with self._registry_lock:
+            self._open_connections.add(conn)
+        return conn
+
+    def _get_thread_connection(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._create_connection()
+            self._local.conn = conn
+        return conn
+
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Yield the current thread's WAL-enabled connection for lock-free reads."""
+        conn = self._get_thread_connection()
+        yield conn
+
+    @contextmanager
+    def write_transaction(self, *, max_retries: int = 8) -> Iterator[sqlite3.Connection]:
+        """Acquire serialized ``BEGIN IMMEDIATE`` write transaction."""
+        with self._write_lock:
+            conn = self._get_thread_connection()
+            if conn.in_transaction:
+                # Nested call within same thread's active write_transaction: use SAVEPOINT.
+                savepoint = f"sp_{ time.monotonic_ns() }"
+                conn.execute(f"SAVEPOINT {savepoint};")
+                try:
+                    yield conn
+                except BaseException:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                    raise
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                return
+
+            attempt = 0
+            while True:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if ("locked" not in msg and "busy" not in msg) or attempt >= max_retries:
+                        raise
+                    attempt += 1
+                    time.sleep(0.015 * attempt + random.uniform(0.0, 0.015))
+
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT;")
+
+    def migrate(self, migrations_dir: Path | None = None) -> list[str]:
+        """Apply pending versioned SQL migrations idempotently and verify checksums."""
+        source_dir = migrations_dir or MIGRATIONS_DIR
+        sql_files = sorted(source_dir.glob("*.sql"))
+        if not sql_files:
+            raise LedgerMigrationError(f"No migration SQL files found in {source_dir}")
+
+        applied_now: list[str] = []
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version     TEXT PRIMARY KEY,
+                    sha256      TEXT NOT NULL,
+                    applied_at  TEXT NOT NULL
+                );
+                """
+            )
+            existing = {
+                str(row["version"]): str(row["sha256"])
+                for row in conn.execute("SELECT version, sha256 FROM schema_migrations;")
+            }
+
+            for sql_file in sql_files:
+                version = sql_file.name
+                sql_text = sql_file.read_text(encoding="utf-8")
+                checksum = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
+
+                if version in existing:
+                    if existing[version] != checksum:
+                        raise LedgerMigrationError(
+                            f"Migration checksum mismatch for {version}: "
+                            f"expected {existing[version]}, got {checksum}"
+                        )
+                    continue
+
+                # Execute each statement inside the current BEGIN IMMEDIATE transaction.
+                self._execute_sql_script_in_tx(conn, sql_text)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?);",
+                    (version, checksum, kst_now_iso()),
+                )
+                applied_now.append(version)
+
+        return applied_now
+
+    @staticmethod
+    def _execute_sql_script_in_tx(conn: sqlite3.Connection, sql_text: str) -> None:
+        """Split and execute multi-statement DDL (including TRIGGER ... END;) in transaction."""
+        buffer: list[str] = []
+        for line in sql_text.splitlines():
+            stripped = line.strip()
+            if not buffer and (not stripped or stripped.startswith("--")):
+                continue
+            buffer.append(line)
+            candidate = "\n".join(buffer)
+            if sqlite3.complete_statement(candidate):
+                stmt = candidate.strip()
+                buffer.clear()
+                if stmt and not all(
+                    part.strip().startswith("--") or not part.strip()
+                    for part in stmt.splitlines()
+                ):
+                    conn.execute(stmt)
+        leftover = "\n".join(buffer).strip()
+        if leftover:
+            raise LedgerMigrationError(f"Incomplete SQL statement in migration: {leftover[:120]!r}")
+
+    def pragma_snapshot(self) -> dict[str, str | int]:
+        """Inspect active PRAGMA values for diagnostics and tests."""
+        with self.read_connection() as conn:
+            journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            foreign_keys = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+            synchronous = int(conn.execute("PRAGMA synchronous;").fetchone()[0])
+            busy_timeout = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+        return {
+            "journal_mode": journal_mode,
+            "foreign_keys": foreign_keys,
+            "synchronous": synchronous,
+            "busy_timeout": busy_timeout,
+        }
+
+    def wal_checkpoint(self, mode: CheckpointMode = "PASSIVE") -> tuple[int, int, int]:
+        """Run a WAL checkpoint (used before Windows sleep or during idle maintenance)."""
+        if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported checkpoint mode: {mode}")
+        with self._write_lock:
+            conn = self._get_thread_connection()
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode});").fetchone()
+            return int(row[0]), int(row[1]), int(row[2])
+
+    def close(self) -> None:
+        """Close all tracked SQLite connections across threads cleanly."""
+        with self._write_lock:
+            with self._registry_lock:
+                self._closed = True
+                conns = list(self._open_connections)
+                self._open_connections.clear()
+            for conn in conns:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if hasattr(self._local, "conn"):
+                delattr(self._local, "conn")

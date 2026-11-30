@@ -1,0 +1,52 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+.release-venv/
+ENV/
+
+# Testing & Static Analysis caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Packaging / Installer artifacts
+build/
+dist/
+*.egg-info/
+
+# SQLite runtime databases & WAL/SHM journals
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
+
+# Runtime storage, local AI model caches & cold archives
+.cache/
+runtime_data/
+model_cache/
+hot_media/
+cold_archive/
+forensics/
+*.tar.zst
+
+# Keep bundled official assets tracked, ignore ad-hoc downloaded weights outside assets/
+*.ckpt
+*.safetensors
+*.pt
+*.pth
+*.bin
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
