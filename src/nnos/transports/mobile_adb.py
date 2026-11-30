@@ -33,7 +33,7 @@ from nnos.transports.base import (
 
 KARROT_PACKAGE = "com.towneers.www"
 CHARAN_PACKAGE = "live.charan.app"
-JOONGNA_PACKAGE = "com.ennoble.joonggonara"
+JOONGNA_PACKAGE = "com.quisquic.joongna"
 
 
 @dataclass(frozen=True, slots=True)
