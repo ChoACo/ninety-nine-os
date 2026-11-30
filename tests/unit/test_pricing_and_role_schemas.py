@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from nnos.budget import (
+    DEGRADED_80_ROLE_MODELS,
+    NORMAL_ROLE_MODELS,
+    VALID_ROLES,
+    compute_token_cost_micro_usd,
+    get_model_pricing,
+    resolve_role_model,
+    usd_to_micro_usd,
+)
+from nnos.domain.enums import BudgetMode
+from nnos.intelligence import role_schema, validate_against_schema
+
+
+def test_all_curated_roles_step_down_to_strictly_cheaper_degraded_models() -> None:
+    assert len(VALID_ROLES) == 7
+    for role in VALID_ROLES:
+        normal_model = resolve_role_model(role, BudgetMode.NORMAL)
+        degraded_model = resolve_role_model(role, BudgetMode.DEGRADED_80)
+        assert normal_model == NORMAL_ROLE_MODELS[role]
+        assert degraded_model == DEGRADED_80_ROLE_MODELS[role]
+        assert normal_model != degraded_model
+
+        normal_pricing = get_model_pricing(normal_model)
+        degraded_pricing = get_model_pricing(degraded_model)
+        assert degraded_pricing.input_micro_usd_per_1m < normal_pricing.input_micro_usd_per_1m
+        assert degraded_pricing.output_micro_usd_per_1m < normal_pricing.output_micro_usd_per_1m
+
+
+def test_integer_micro_usd_cost_and_decimal_conversion() -> None:
+    assert compute_token_cost_micro_usd(
+        "openai/gpt-4o-mini",
+        prompt_tokens=0,
+        completion_tokens=0,
+    ) == 0
+    # 1 single input token must round up to 1 micro_usd, never 0
+    assert compute_token_cost_micro_usd(
+        "openai/gpt-4o-mini",
+        prompt_tokens=1,
+        completion_tokens=0,
+    ) == 1
+    # Snapshot-suffixed model IDs resolve to base pricing
+    assert compute_token_cost_micro_usd(
+        "openai/gpt-4o-mini-2024-07-18",
+        prompt_tokens=1_000_000,
+        completion_tokens=1_000_000,
+    ) == 750_000
+
+    assert usd_to_micro_usd("0.000125") == 125
+    assert usd_to_micro_usd(Decimal("5.00")) == 5_000_000
+    assert usd_to_micro_usd("0.0000001") == 1  # ceiling to 1 micro_usd
+    assert usd_to_micro_usd(0) == 0
+
+    with pytest.raises(ValueError):
+        usd_to_micro_usd("-0.01")
+
+
+def test_all_seven_role_schemas_are_strict_and_valid() -> None:
+    for role in VALID_ROLES:
+        schema = role_schema(role)
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert isinstance(schema["required"], list)
+        assert len(schema["required"]) >= 1
+
+    # Verify vision vs anchor distinction and band's size_evidence requirement
+    vision_props = role_schema("vision")["properties"]
+    anchor_props = role_schema("anchor")["properties"]
+    band_props = role_schema("band")["properties"]
+
+    assert "brand_candidate" in vision_props
+    assert "needs_anchor" in vision_props
+    assert "brand" in anchor_props
+    assert "brand_evidence" in anchor_props
+    assert set(band_props) == {"brand", "size", "size_evidence", "category"}
+
+    validate_against_schema(
+        {
+            "condition": "사용감 적음",
+            "condition_notes": "소매 끝 미세 보풀 외 양호",
+            "new_verified": False,
+        },
+        role_schema("condition"),
+    )
+    with pytest.raises(ValueError, match="unexpected properties"):
+        validate_against_schema(
+            {
+                "condition": "사용감 적음",
+                "condition_notes": "양호",
+                "new_verified": False,
+                "extra": 1,
+            },
+            role_schema("condition"),
+        )

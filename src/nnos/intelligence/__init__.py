@@ -1,0 +1,41 @@
+"""Layer 2 Intelligence package: cache-first, budget-governed OpenRouter routing."""
+
+from nnos.intelligence.openrouter_client import (
+    MEASUREMENT_KEYS,
+    OPENROUTER_CHAT_COMPLETIONS_URL,
+    PRODUCT_ANALYSIS_SCHEMA,
+    ROUTING_SCHEMA_VERSION,
+    STANDARD_SHOT_TYPES,
+    HttpTransport,
+    ImagePayload,
+    OpenRouterCallResult,
+    OpenRouterClient,
+    OpenRouterError,
+    OpenRouterHttpError,
+    OpenRouterSchemaError,
+    OpenRouterTransportError,
+    ReferenceImage,
+    UrllibHttpTransport,
+    role_schema,
+    validate_against_schema,
+)
+
+__all__ = [
+    "HttpTransport",
+    "ImagePayload",
+    "MEASUREMENT_KEYS",
+    "OPENROUTER_CHAT_COMPLETIONS_URL",
+    "OpenRouterCallResult",
+    "OpenRouterClient",
+    "OpenRouterError",
+    "OpenRouterHttpError",
+    "OpenRouterSchemaError",
+    "OpenRouterTransportError",
+    "PRODUCT_ANALYSIS_SCHEMA",
+    "ROUTING_SCHEMA_VERSION",
+    "ReferenceImage",
+    "STANDARD_SHOT_TYPES",
+    "UrllibHttpTransport",
+    "role_schema",
+    "validate_against_schema",
+]

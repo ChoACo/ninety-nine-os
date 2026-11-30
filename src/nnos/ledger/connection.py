@@ -99,6 +99,11 @@ class LedgerDatabase:
         conn = self._get_thread_connection()
         yield conn
 
+    def has_active_transaction(self) -> bool:
+        """Return True if the current thread's connection has an uncommitted transaction."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        return bool(conn is not None and conn.in_transaction)
+
     @contextmanager
     def write_transaction(self, *, max_retries: int = 8) -> Iterator[sqlite3.Connection]:
         """Acquire serialized ``BEGIN IMMEDIATE`` write transaction."""
