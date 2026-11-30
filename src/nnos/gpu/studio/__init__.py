@@ -1,0 +1,53 @@
+"""Tier-B studio GPU plug-ins: BiRefNet segmentation + natural shadow compositing."""
+
+from nnos.gpu.studio.segmenter_birefnet import (
+    BIREFNET_ESTIMATED_VRAM_MB,
+    DEFAULT_BIREFNET_MODEL_ID,
+    DEFAULT_RMBG_MODEL_NAME,
+    DEFAULT_U2NET_FILENAME,
+    U2NET_SHA256_ENV,
+    BiRefNetSegmenter,
+    LoadableSegmentationBackend,
+    ModelIntegrityError,
+    OnnxU2NetCpuBackend,
+    RmbgBiRefNetBackend,
+    SegmentationBackend,
+    compute_sha256,
+    default_u2net_model_path,
+    verify_sha256,
+)
+from nnos.gpu.studio.shadow_compositor import (
+    BACKGROUND_BOTTOM_RGB,
+    BACKGROUND_TOP_RGB,
+    DEFAULT_STUDIO_CANVAS_SIZE,
+    STUDIO_ELIGIBLE_SHOTS,
+    STUDIO_ESTIMATED_VRAM_MB,
+    STUDIO_PLUGIN_ID,
+    StudioShadowCompositor,
+    is_studio_eligible_shot,
+)
+
+__all__ = [
+    "BACKGROUND_BOTTOM_RGB",
+    "BACKGROUND_TOP_RGB",
+    "BIREFNET_ESTIMATED_VRAM_MB",
+    "DEFAULT_BIREFNET_MODEL_ID",
+    "DEFAULT_RMBG_MODEL_NAME",
+    "DEFAULT_STUDIO_CANVAS_SIZE",
+    "DEFAULT_U2NET_FILENAME",
+    "STUDIO_ELIGIBLE_SHOTS",
+    "STUDIO_ESTIMATED_VRAM_MB",
+    "STUDIO_PLUGIN_ID",
+    "U2NET_SHA256_ENV",
+    "BiRefNetSegmenter",
+    "LoadableSegmentationBackend",
+    "ModelIntegrityError",
+    "OnnxU2NetCpuBackend",
+    "RmbgBiRefNetBackend",
+    "SegmentationBackend",
+    "StudioShadowCompositor",
+    "compute_sha256",
+    "default_u2net_model_path",
+    "is_studio_eligible_shot",
+    "verify_sha256",
+]

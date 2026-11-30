@@ -8,7 +8,9 @@ version = "2.1.0"
 description = "Ninety-Nine OS v2.1: Multi-Channel Secondhand Commerce Control Tower (SQLite WAL SSOT, Local GPU Offload, Sleep-Resilient Catch-Up)"
 readme = "ARCHITECTURE.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pillow>=11.0,<13",
+]
 
 [project.optional-dependencies]
 dev = [
