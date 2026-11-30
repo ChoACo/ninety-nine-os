@@ -14,13 +14,20 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from nnos.domain.enums import ChannelCode, GenderTarget, MediaRole, ShotType
+from nnos.domain.enums import GenderTarget, MediaRole, ShotType
+from nnos.gpu.label_ocr import (
+    LabelOcrReading,
+    LocalLabelFacts,
+    PaddleLabelOcrEngine,
+    extract_label_facts,
+)
+from nnos.gpu.shot_and_rag import SiglipShotAndRagEngine, VisualRAGMatch
 from nnos.gpu.vram_orchestrator import (
     CudaBackend,
     GpuError,
@@ -73,41 +80,8 @@ def is_cuda_oom_error(exc: BaseException) -> bool:
     return False
 
 
-@dataclass(frozen=True, slots=True)
-class VisualRAGMatch:
-    """Historical SKU match retrieved via local SigLIP embedding cosine similarity."""
-
-    sku_id: str
-    similarity: float
-    brand: str = ""
-    category: str = ""
-    size: str = ""
-    gender_target: GenderTarget | None = None
-    final_sold_price_krw: int | None = None
-    base_list_price_krw: int | None = None
-    sold_channel: ChannelCode | None = None
-
-    def __post_init__(self) -> None:
-        if not self.sku_id.strip():
-            raise ValueError("VisualRAGMatch.sku_id must be non-empty")
-        if not (-1.000_1 <= self.similarity <= 1.000_1):
-            raise ValueError(
-                f"VisualRAGMatch.similarity must be within [-1.0, 1.0], got {self.similarity}"
-            )
-        if self.final_sold_price_krw is not None and (
-            isinstance(self.final_sold_price_krw, bool) or self.final_sold_price_krw < 0
-        ):
-            raise ValueError(
-                f"final_sold_price_krw must be a non-negative integer KRW, "
-                f"got {self.final_sold_price_krw!r}"
-            )
-        if self.base_list_price_krw is not None and (
-            isinstance(self.base_list_price_krw, bool) or self.base_list_price_krw < 0
-        ):
-            raise ValueError(
-                f"base_list_price_krw must be a non-negative integer KRW, "
-                f"got {self.base_list_price_krw!r}"
-            )
+# ``VisualRAGMatch`` is defined in ``shot_and_rag`` and re-exported here so existing
+# PR-2.1 imports (``from nnos.gpu.worker import VisualRAGMatch``) keep working.
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +97,10 @@ class LocalPerceptionResult:
     detected_brand_hint: str = ""
     detected_size_hint: str = ""
     detected_material_hint: str = ""
+    detected_category_hint: str = ""
+    detected_gender_hint: GenderTarget | None = None
+    can_skip_paid_ai_for_band: bool = False
+    label_facts: LocalLabelFacts | None = None
     phash_hex: str | None = None
     embedding_model_id: str | None = None
     embedding_f16: bytes | None = None
@@ -244,6 +222,21 @@ class _ShutdownSentinel:
         self.unload_models = unload_models
 
 
+def _coerce_image_paths(
+    image_paths: Sequence[str | Path] | str | Path,
+) -> tuple[str, ...]:
+    if isinstance(image_paths, str | Path):
+        items: Sequence[str | Path] = (image_paths,)
+    else:
+        items = image_paths
+    paths = tuple(str(item).strip() for item in items)
+    if not paths:
+        raise ValueError("image_paths must contain at least one image path")
+    if any(not path for path in paths):
+        raise ValueError("image_paths must not contain empty paths")
+    return paths
+
+
 class LocalGPUWorker:
     """Single-thread FIFO GPU worker guaranteeing exclusive ``VRAMOrchestrator`` control.
 
@@ -261,6 +254,8 @@ class LocalGPUWorker:
         backend: CudaBackend | None = None,
         idle_poll_interval_sec: float | None = 5.0,
         thread_name: str = "nnos-local-gpu-worker",
+        perception_engine: SiglipShotAndRagEngine | None = None,
+        label_ocr_engine: PaddleLabelOcrEngine | None = None,
     ) -> None:
         if idle_poll_interval_sec is not None and idle_poll_interval_sec <= 0:
             raise ValueError(
@@ -275,6 +270,12 @@ class LocalGPUWorker:
         # Worker loop owns idle eviction on the GPU thread; stop any external monitor thread.
         self._orchestrator.stop_idle_monitor()
 
+        self._perception_engine = perception_engine
+        self._label_ocr_engine = label_ocr_engine
+        for handle in (perception_engine, label_ocr_engine):
+            if handle is not None:
+                self._orchestrator.register_model(handle)
+
         self._idle_poll_interval_sec = idle_poll_interval_sec
         self._queue: queue.Queue[_WorkerTask | _ShutdownSentinel] = queue.Queue()
         self._state_lock = threading.Lock()
@@ -287,6 +288,35 @@ class LocalGPUWorker:
             daemon=True,
         )
         self._thread.start()
+
+    @property
+    def perception_engine(self) -> SiglipShotAndRagEngine | None:
+        """Return the configured Tier-A SigLIP/Visual RAG engine, if any."""
+        return self._perception_engine
+
+    @property
+    def label_ocr_engine(self) -> PaddleLabelOcrEngine | None:
+        """Return the configured Tier-A PaddleOCR engine, if any."""
+        return self._label_ocr_engine
+
+    def configure_perception_engines(
+        self,
+        *,
+        perception_engine: SiglipShotAndRagEngine,
+        label_ocr_engine: PaddleLabelOcrEngine,
+    ) -> None:
+        """Attach and register the Tier-A perception engines on the GPU worker thread."""
+        self._perception_engine = perception_engine
+        self._label_ocr_engine = label_ocr_engine
+
+        def _register() -> None:
+            self._orchestrator.register_model(perception_engine)
+            self._orchestrator.register_model(label_ocr_engine)
+
+        if self._on_worker_thread():
+            _register()
+            return
+        self._enqueue(GPUTier.NONE, _register, switch_before_run=False).result()
 
     @property
     def is_running(self) -> bool:
@@ -462,6 +492,119 @@ class LocalGPUWorker:
             )
 
         return self.submit(plugin.tier, _job, timeout_sec=timeout_sec)
+
+    def perceive_product(
+        self,
+        image_paths: Sequence[str | Path] | str | Path,
+        *,
+        top_k: int = 3,
+        min_similarity: float = 0.80,
+        timeout_sec: float | None = None,
+    ) -> tuple[LocalPerceptionResult, ...]:
+        """Run the complete Tier-A perception pipeline for one product.
+
+        Pipeline per product: SigLIP shot classification -> PaddleOCR for ``TAG`` and
+        ``CARE_LABEL`` shots -> front-image float16 embedding -> Visual RAG retrieval of
+        historical sold SKUs -> :class:`LocalPerceptionResult` per input image.
+        """
+
+        paths = _coerce_image_paths(image_paths)
+        perception_engine = self._perception_engine
+        label_ocr_engine = self._label_ocr_engine
+        if perception_engine is None or label_ocr_engine is None:
+            raise GpuError(
+                "perceive_product requires both 'perception_engine' and 'label_ocr_engine'"
+            )
+
+        def _job() -> tuple[LocalPerceptionResult, ...]:
+            self._orchestrator.load_model(perception_engine)
+            self._orchestrator.load_model(label_ocr_engine)
+
+            classifications: list[tuple[str, ShotType, float]] = []
+            for path in paths:
+                shot_type, confidence = perception_engine.classify_shot(path)
+                classifications.append((path, shot_type, confidence))
+
+            ocr_readings: dict[int, LabelOcrReading] = {}
+            for index, (_path, shot_type, _confidence) in enumerate(classifications):
+                if shot_type in {ShotType.TAG, ShotType.CARE_LABEL}:
+                    ocr_readings[index] = label_ocr_engine.read_label(_path)
+
+            front_index = next(
+                (
+                    index
+                    for index, (_path, shot_type, _confidence) in enumerate(classifications)
+                    if shot_type == ShotType.FRONT
+                ),
+                None,
+            )
+            front_embedding: bytes | None = None
+            visual_rag_matches: list[VisualRAGMatch] = []
+            if front_index is not None:
+                front_embedding = perception_engine.embed_image(classifications[front_index][0])
+                if perception_engine.has_visual_rag:
+                    visual_rag_matches = perception_engine.search_visual_rag(
+                        front_embedding,
+                        top_k=top_k,
+                        min_similarity=min_similarity,
+                    )
+
+            all_ocr_texts = tuple(
+                text
+                for reading in ocr_readings.values()
+                for text in reading.texts
+            )
+            product_facts = extract_label_facts(
+                all_ocr_texts,
+                rag_matches=visual_rag_matches,
+            )
+            rag_tuple = tuple(visual_rag_matches)
+
+            results: list[LocalPerceptionResult] = []
+            for index, (path, shot_type, confidence) in enumerate(classifications):
+                reading = ocr_readings.get(index)
+                is_front = index == front_index
+                results.append(
+                    LocalPerceptionResult(
+                        image_path=path,
+                        shot_type=shot_type,
+                        shot_confidence=confidence,
+                        ocr_text=reading.combined_text if reading is not None else "",
+                        ocr_confidence=reading.confidence if reading is not None else 0.0,
+                        detected_brand_hint=product_facts.brand,
+                        detected_size_hint=product_facts.size,
+                        detected_material_hint=product_facts.material,
+                        detected_category_hint=product_facts.category,
+                        detected_gender_hint=product_facts.gender_target,
+                        can_skip_paid_ai_for_band=product_facts.can_skip_paid_ai_for_band,
+                        label_facts=product_facts,
+                        embedding_model_id=(
+                            perception_engine.model_id if is_front else None
+                        ),
+                        embedding_f16=front_embedding if is_front else None,
+                        visual_rag_matches=rag_tuple if is_front else (),
+                    )
+                )
+            return tuple(results)
+
+        return self.submit(GPUTier.TIER_A_PERCEPTION, _job, timeout_sec=timeout_sec)
+
+    def perceive_image(
+        self,
+        image_path: str | Path,
+        *,
+        top_k: int = 3,
+        min_similarity: float = 0.80,
+        timeout_sec: float | None = None,
+    ) -> LocalPerceptionResult:
+        """Convenience wrapper around :meth:`perceive_product` for a single image."""
+
+        return self.perceive_product(
+            [image_path],
+            top_k=top_k,
+            min_similarity=min_similarity,
+            timeout_sec=timeout_sec,
+        )[0]
 
     def evict_idle(self, now_monotonic: float | None = None) -> tuple[str, ...]:
         """Trigger monotonic idle eviction serialized on the GPU worker thread."""
