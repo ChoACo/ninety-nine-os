@@ -200,6 +200,26 @@ class ListingRepository:
             ).fetchall()
         return [row_to_listing(row) for row in rows]
 
+    def find_by_remote_listing(
+        self,
+        *,
+        channel_code: ChannelCode,
+        account_id: str,
+        remote_listing_id: str,
+    ) -> ChannelListing | None:
+        """Resolve a marketplace signal to its ledger listing identity."""
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM channel_listings
+                WHERE channel_code = ? AND account_id = ? AND remote_listing_id = ?
+                ORDER BY listing_id ASC
+                LIMIT 1;
+                """,
+                (channel_code.value, account_id, remote_listing_id),
+            ).fetchone()
+        return row_to_listing(row) if row is not None else None
+
     def list_active_for_sku(self, sku_id: str) -> list[ChannelListing]:
         statuses = tuple(status.value for status in ACTIVE_LISTING_STATUSES)
         placeholders = ", ".join("?" for _ in statuses)
@@ -238,14 +258,16 @@ class ListingRepository:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [row_to_listing(row) for row in rows]
 
-    def update_listing(self, listing_id: str, **fields: object) -> ChannelListing:
+    def update_listing(
+        self, listing_id: str, *, now: str | None = None, **fields: object
+    ) -> ChannelListing:
         """Patch listing columns; status changes should use ``transition_listing``."""
         assignments, values = _build_listing_assignments(fields)
         with self.db.write_transaction() as conn:
             current = row_to_listing(self._fetch_listing_row(conn, listing_id))
             if not assignments:
                 return current
-            now_str = kst_now_iso()
+            now_str = kst_now_iso() if now is None else now
             columns_sql = ", ".join(f"{column} = ?" for column in assignments)
             conn.execute(
                 f"""
@@ -266,6 +288,7 @@ class ListingRepository:
         remote_listing_id: str | None = None,
         remote_url: str | None = None,
         error_detail: str | None = None,
+        now: str | None = None,
     ) -> ChannelListing:
         """Apply a guarded status transition with lifecycle timestamps."""
         with self.db.write_transaction() as conn:
@@ -282,7 +305,7 @@ class ListingRepository:
                     f"{to_status.value} for {listing_id}"
                 )
 
-            now_str = kst_now_iso()
+            now_str = kst_now_iso() if now is None else now
             published_at = current.published_at
             if published_at is None and to_status in ACTIVE_LISTING_STATUSES:
                 published_at = now_str

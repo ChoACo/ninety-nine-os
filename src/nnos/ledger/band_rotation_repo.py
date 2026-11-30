@@ -165,13 +165,15 @@ class BandRotationRepository:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [row_to_band_rotation(row) for row in rows]
 
-    def update_rotation(self, sku_id: str, **fields: object) -> BandRotation:
+    def update_rotation(
+        self, sku_id: str, *, now: str | None = None, **fields: object
+    ) -> BandRotation:
         assignments, values = _build_assignments(fields)
         with self.db.write_transaction() as conn:
             current = row_to_band_rotation(self._fetch_row(conn, sku_id))
             if not assignments:
                 return current
-            now_str = kst_now_iso()
+            now_str = kst_now_iso() if now is None else now
             columns_sql = ", ".join(f"{column} = ?" for column in assignments)
             conn.execute(
                 f"""

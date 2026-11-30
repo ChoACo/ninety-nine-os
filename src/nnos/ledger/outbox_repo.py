@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from nnos.domain.entities import (
@@ -38,6 +38,7 @@ class OutboxRepository:
         payload: Mapping[str, Any] | None = None,
         available_at: str | None = None,
         job_id: str | None = None,
+        now: str | None = None,
     ) -> tuple[OutboxJob, bool]:
         """Insert once by ``idempotency_key``; return ``(job, created)``.
 
@@ -49,8 +50,8 @@ class OutboxRepository:
         if isinstance(priority, bool) or not isinstance(priority, int):
             raise TypeError("priority must be an integer")
         assigned_id = job_id or generate_id("job")
-        now_str = kst_iso()
-        available_str = kst_iso(available_at)
+        now_str = kst_iso(now)
+        available_str = kst_iso(available_at or now_str)
 
         with self.db.write_transaction() as conn:
             cursor = conn.execute(
@@ -136,6 +137,7 @@ class OutboxRepository:
         worker_id: str,
         now: str | None = None,
         lease_seconds: int = 300,
+        job_types: Sequence[OutboxJobType] | None = None,
     ) -> OutboxJob | None:
         """Claim the most urgent PENDING job with an ``IN_FLIGHT`` lease."""
         if not worker_id:
@@ -145,15 +147,24 @@ class OutboxRepository:
         now_str = kst_iso(now)
         lease_str = kst_iso_after(now_str, seconds=lease_seconds)
 
+        type_clause = ""
+        params: list[object] = [now_str]
+        if job_types is not None:
+            if not job_types:
+                return None
+            type_clause = f" AND job_type IN ({', '.join('?' for _ in job_types)})"
+            params.extend(job_type.value for job_type in job_types)
+
         with self.db.write_transaction() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM outbox_jobs
                 WHERE status = 'PENDING' AND available_at <= ?
+                {type_clause}
                 ORDER BY priority ASC, available_at ASC, created_at ASC, job_id ASC
                 LIMIT 1;
                 """,
-                (now_str,),
+                tuple(params),
             ).fetchone()
             if row is None:
                 return None
@@ -246,6 +257,33 @@ class OutboxRepository:
                 WHERE job_id = ?;
                 """,
                 (target.value, error, now_str, job_id),
+            )
+            return row_to_outbox(self._fetch_row(conn, job_id))
+
+    def quarantine_job(
+        self,
+        job_id: str,
+        *,
+        error: str,
+        worker_id: str | None = None,
+        now: str | None = None,
+    ) -> OutboxJob:
+        """Immediately isolate an ambiguous external side effect without retrying it."""
+        now_str = kst_iso(now)
+        with self.db.write_transaction() as conn:
+            current = row_to_outbox(self._fetch_row(conn, job_id))
+            self._require_in_flight(current, worker_id)
+            conn.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'RECONCILE_REQUIRED',
+                    lease_expires_at = NULL,
+                    locked_by = NULL,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (error, now_str, job_id),
             )
             return row_to_outbox(self._fetch_row(conn, job_id))
 

@@ -230,11 +230,12 @@ class LedgerUnitOfWork:
         channel_payload: dict[str, Any] | None = None,
         actor: str = "channel_worker",
         correlation_id: str | None = None,
+        now: str | None = None,
     ) -> ChannelListing:
         """Register or update a marketplace listing row within an atomic write scope."""
         assigned_listing_id = listing_id or generate_id("lst")
         corr_id = correlation_id or generate_id("cor")
-        now_str = kst_now_iso()
+        now_str = now or kst_now_iso()
         published_at = (
             now_str
             if listing_status in {ListingStatus.RESERVED, ListingStatus.ACTIVE}
