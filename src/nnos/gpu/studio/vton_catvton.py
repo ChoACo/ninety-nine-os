@@ -431,6 +431,41 @@ def _resolve_companion_mask(
     return _build_region_inpaint_mask(size, garment_part)
 
 
+def _build_upper_template_garment_mask(rgb: Image.Image) -> Image.Image:
+    """Detect only bright shirt/arm pixels in the fixed template's upper-body window."""
+    import numpy as np
+
+    width, height = rgb.size
+    rgb_array = np.asarray(rgb, dtype=np.uint8)
+    # Sample the outer image border as the studio background. The mannequin's white
+    # shirt is brighter than the light-gray backdrop; limiting the color test to the
+    # upper-body window avoids accidentally selecting the pale background elsewhere.
+    border_samples = np.concatenate(
+        (rgb_array[0], rgb_array[-1], rgb_array[:, 0], rgb_array[:, -1]), axis=0
+    ).astype(np.float32)
+    background_level = float(np.median(border_samples.mean(axis=1)))
+    upper_pixels = rgb_array.astype(np.float32)
+    brightness = upper_pixels.mean(axis=2)
+    saturation = upper_pixels.max(axis=2) - upper_pixels.min(axis=2)
+    white_shirt = (brightness >= max(215.0, background_level + 8.0)) & (
+        saturation <= 38.0
+    )
+
+    left, right = round(width * 0.16), round(width * 0.84)
+    top, bottom = round(height * 0.14), round(height * 0.62)
+    detected = np.zeros((height, width), dtype=np.uint8)
+    detected[top:bottom, left:right] = white_shirt[top:bottom, left:right].astype(
+        np.uint8
+    ) * 255
+    # A small expansion covers antialiased shirt edges, while blur keeps the inpaint
+    # transition soft without growing the mask into large shoulder-wing polygons.
+    return (
+        Image.fromarray(detected, mode="L")
+        .filter(ImageFilter.MaxFilter(5))
+        .filter(ImageFilter.GaussianBlur(radius=2.0))
+    )
+
+
 def _build_template_garment_mask(person: Image.Image, garment_part: str) -> Image.Image:
     """Build a clean, binary clothing mask for the fixed studio mannequin templates.
 
@@ -460,6 +495,8 @@ def _build_template_garment_mask(person: Image.Image, garment_part: str) -> Imag
         ]
         bounds = (0.20, 0.14, 0.80, 0.98)
         wanted = "all"
+    elif garment_part == GarmentPart.UPPER.value:
+        return _build_upper_template_garment_mask(rgb)
     else:
         points = [
             (0.32, 0.15), (0.68, 0.15), (0.77, 0.23), (0.84, 0.43),
@@ -528,6 +565,14 @@ def _segment_garment_image(image: Image.Image) -> tuple[Image.Image, Image.Image
         mask = Image.new("L", rgb.size, 255)
         bbox = (0, 0, width, height)
     return rgb.crop(bbox), mask.crop(bbox)
+
+
+class SkipAttnProcessor:
+    """Identity processor used to disable text cross-attention in CatVTON's UNet."""
+
+    def __call__(self, _attn: Any, hidden_states: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return hidden_states
 
 
 class LazyCatVtonBackend:
@@ -600,15 +645,20 @@ class LazyCatVtonBackend:
         return None
 
     def _resolve_attention_weights(self, snapshot: Path) -> Path:
-        """Find an attention checkpoint in either a flat or dataset-nested HF snapshot."""
+        """Prefer CatVTON's mix checkpoint, then the official VITON-HD fallback."""
+        preferred_paths = (
+            snapshot / "mix-48k-1024" / "attention" / "model.safetensors",
+            snapshot / "vitonhd-16k-512" / "attention" / "model.safetensors",
+            snapshot / self._attention_subfolder / "attention" / "model.safetensors",
+            snapshot / "attention" / "model.safetensors",
+        )
+        for preferred in preferred_paths:
+            if preferred.is_file():
+                return preferred
+
         direct_candidates = sorted((snapshot / "attention").glob("*.safetensors"))
         if direct_candidates:
-            preferred = snapshot / "attention" / "model.safetensors"
-            return preferred if preferred.is_file() else direct_candidates[0]
-
-        preferred = snapshot / self._attention_subfolder / "attention" / "model.safetensors"
-        if preferred.is_file():
-            return preferred
+            return direct_candidates[0]
 
         candidates = sorted(
             path
@@ -622,6 +672,24 @@ class LazyCatVtonBackend:
             "CatVTON snapshot contains no attention/*.safetensors checkpoint "
             f"(including dataset subfolders): {snapshot}"
         )
+
+    @staticmethod
+    def _disable_cross_attention(unet: Any) -> None:
+        """Replace every text cross-attention processor with CatVTON's identity processor."""
+        processors = getattr(unet, "attn_processors", None)
+        set_attn_processor = getattr(unet, "set_attn_processor", None)
+        if not isinstance(processors, Mapping) or not callable(set_attn_processor):
+            raise GpuError("Loaded inpainting UNet cannot replace named attention processors")
+
+        updated = dict(processors)
+        cross_attention_names = [
+            name for name in updated if name.endswith(".attn2.processor")
+        ]
+        if not cross_attention_names:
+            raise GpuError("Loaded inpainting UNet exposes no attn2 cross-attention processors")
+        for name in cross_attention_names:
+            updated[name] = SkipAttnProcessor()
+        set_attn_processor(updated)
 
     @staticmethod
     def _load_attention_state_dict(unet: Any, attention_weights: Path) -> None:
@@ -776,6 +844,7 @@ class LazyCatVtonBackend:
                 if unet is None:
                     raise GpuError("Loaded inpainting pipeline does not contain a UNet")
                 self._load_attention_state_dict(unet, attention_weights)
+                self._disable_cross_attention(unet)
                 if hasattr(pipeline, "to"):
                     pipeline = pipeline.to(self._device)
         except Exception as exc:
@@ -925,39 +994,36 @@ class LazyCatVtonBackend:
         vae = pipeline.vae
         scheduler = pipeline.scheduler
         width, height = self._target_size
-        composite = Image.new("RGB", (width * 2, height), (255, 255, 255))
-        composite.paste(person_image, (0, 0))
-        composite.paste(garment_image, (width, 0))
-        composite_mask = Image.new("L", composite.size, 0)
-        composite_mask.paste(person_mask, (0, 0))
-
-        image_tensor = self._pil_to_tensor(composite, normalize=True)
-        mask_tensor = self._pil_to_tensor(composite_mask, normalize=False)
+        person_tensor = self._pil_to_tensor(person_image, normalize=True)
+        garment_tensor = self._pil_to_tensor(garment_image, normalize=True)
+        mask_tensor = self._pil_to_tensor(person_mask, normalize=False)
         dtype = self._dtype or getattr(torch_mod, "float16", None)
-        image_tensor = image_tensor.to(device=self._device, dtype=dtype)
+        person_tensor = person_tensor.to(device=self._device, dtype=dtype)
+        garment_tensor = garment_tensor.to(device=self._device, dtype=dtype)
         mask_tensor = mask_tensor.to(device=self._device, dtype=dtype)
-        masked_tensor = image_tensor * (1 - mask_tensor)
-        vae_scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 0.18215))
-        image_latents = self._sample_latents(vae.encode(image_tensor).latent_dist, generator)
-        image_latents = image_latents * vae_scaling
-        masked_latents = self._sample_latents(vae.encode(masked_tensor).latent_dist, generator)
-        masked_latents = masked_latents * vae_scaling
-        latent_mask = torch_mod.nn.functional.interpolate(
-            mask_tensor,
-            size=tuple(int(value) for value in image_latents.shape[-2:]),
-            mode="nearest",
+        masked_person = person_tensor * (1 - mask_tensor)
+        concat_image = torch_mod.cat((masked_person, garment_tensor), dim=-1)
+        concat_mask = torch_mod.cat((mask_tensor, torch_mod.zeros_like(mask_tensor)), dim=-1)
+        # A neutral-gray garment side maps to zero in the normalized image domain and
+        # provides unconditional CFG with the same person/mask but no garment evidence.
+        unconditional_image = torch_mod.cat(
+            (masked_person, torch_mod.zeros_like(garment_tensor)), dim=-1
         )
-
-        prompt_embeds = torch_mod.cat(
-            (
-                self._encode_prompt("low quality, blurry, malformed clothing"),
-                self._encode_prompt("a person wearing the provided garment"),
-            ),
-            dim=0,
+        vae_scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 0.18215))
+        masked_latents = self._sample_latents(
+            vae.encode(concat_image).latent_dist, generator
+        ) * vae_scaling
+        unconditional_masked_latents = self._sample_latents(
+            vae.encode(unconditional_image).latent_dist, generator
+        ) * vae_scaling
+        mask_latents = torch_mod.nn.functional.interpolate(
+            concat_mask,
+            size=tuple(int(value) for value in masked_latents.shape[-2:]),
+            mode="nearest",
         )
         scheduler.set_timesteps(self._num_inference_steps, device=self._device)
         latents = torch_mod.randn(
-            image_latents.shape,
+            masked_latents.shape,
             generator=generator,
             device=self._device,
             dtype=dtype,
@@ -966,13 +1032,15 @@ class LazyCatVtonBackend:
         for timestep in scheduler.timesteps:
             model_latents = torch_mod.cat((latents, latents), dim=0)
             model_latents = scheduler.scale_model_input(model_latents, timestep)
-            model_mask = torch_mod.cat((latent_mask, latent_mask), dim=0)
-            model_masked = torch_mod.cat((masked_latents, masked_latents), dim=0)
+            model_mask = torch_mod.cat((mask_latents, mask_latents), dim=0)
+            model_masked = torch_mod.cat(
+                (unconditional_masked_latents, masked_latents), dim=0
+            )
             model_input = torch_mod.cat((model_latents, model_mask, model_masked), dim=1)
             prediction = unet(
                 model_input,
                 timestep,
-                encoder_hidden_states=prompt_embeds,
+                encoder_hidden_states=None,
             ).sample
             unconditional, conditional = prediction.chunk(2)
             guided = unconditional + self._guidance_scale * (conditional - unconditional)

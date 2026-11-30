@@ -739,6 +739,38 @@ def test_catvton_nested_attention_checkpoint_and_numeric_state_dict(
 
     backend = LazyCatVtonBackend()
     assert backend._resolve_attention_weights(snapshot) == expected_checkpoint
+    preferred_checkpoint = snapshot / "mix-48k-1024" / "attention" / "model.safetensors"
+    preferred_checkpoint.parent.mkdir(parents=True)
+    preferred_checkpoint.touch()
+    assert backend._resolve_attention_weights(snapshot) == preferred_checkpoint
+
+    class ProcessorUNet:
+        attn_processors = {
+            "down_blocks.0.attentions.0.attn1.processor": object(),
+            "down_blocks.0.attentions.0.attn2.processor": object(),
+            "mid_block.attentions.0.attn2.processor": object(),
+        }
+
+        def set_attn_processor(self, processors: dict[str, Any]) -> None:
+            self.attn_processors = processors
+
+    processor_unet = ProcessorUNet()
+    self_attention_processor = processor_unet.attn_processors[
+        "down_blocks.0.attentions.0.attn1.processor"
+    ]
+    backend._disable_cross_attention(processor_unet)
+    assert (
+        processor_unet.attn_processors["down_blocks.0.attentions.0.attn1.processor"]
+        is self_attention_processor
+    )
+    for name in (
+        "down_blocks.0.attentions.0.attn2.processor",
+        "mid_block.attentions.0.attn2.processor",
+    ):
+        processor = processor_unet.attn_processors[name]
+        assert isinstance(processor, catvton_module.SkipAttnProcessor)
+        sentinel = object()
+        assert processor(None, sentinel, encoder_hidden_states=object()) is sentinel
 
     expected_shapes = {
         "to_q.weight": (4, 4),
@@ -788,6 +820,21 @@ def test_catvton_nested_attention_checkpoint_and_numeric_state_dict(
     assert all(loaded[key].value == key for key in expected_shapes)
 
 
+def test_upper_template_mask_tracks_white_shirt_pixels_without_shoulder_polygons() -> None:
+    template = Image.new("RGB", (100, 100), (220, 220, 220))
+    draw = ImageDraw.Draw(template)
+    draw.rectangle((40, 24, 60, 62), fill=(250, 250, 250))
+    draw.rectangle((30, 30, 40, 43), fill=(250, 250, 250))
+    draw.rectangle((60, 30, 70, 43), fill=(250, 250, 250))
+
+    mask = catvton_module._build_template_garment_mask(template, "upper")
+
+    assert mask.getpixel((50, 40)) > 240
+    assert mask.getpixel((32, 35)) > 240
+    assert mask.getpixel((20, 35)) == 0
+    assert mask.getpixel((50, 75)) == 0
+
+
 def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(
     tmp_path: Path,
 ) -> None:
@@ -823,7 +870,8 @@ def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(
         def __call__(self, model_input: Any, timestep: Any, *, encoder_hidden_states: Any) -> Any:
             del timestep
             captured["unet_input_shape"] = tuple(model_input.shape)
-            captured["prompt_batch"] = int(encoder_hidden_states.shape[0])
+            captured["encoder_hidden_states"] = encoder_hidden_states
+            captured["unet_input"] = model_input.detach().cpu()
             return SimpleNamespace(sample=torch.zeros_like(model_input[:, :4]))
 
     class FakeScheduler:
@@ -883,5 +931,10 @@ def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(
     assert captured["vae_input_shapes"][0] == (1, 3, 64, 128)
     assert captured["unet_input_shape"][1] == 9
     assert captured["unet_input_shape"][0] == 2
-    assert captured["prompt_batch"] == 2
+    assert captured["encoder_hidden_states"] is None
+    # The CFG unconditional row has a blank right-hand garment latent; the conditional
+    # row carries the actual garment, while both rows retain the same one-channel mask.
+    unet_input = captured["unet_input"]
+    assert torch.count_nonzero(unet_input[0, 5:, :, 8:]) == 0
+    assert torch.count_nonzero(unet_input[1, 5:, :, 8:]) > 0
     assert captured["decoded_latent_shape"] == (1, 4, 8, 8)
