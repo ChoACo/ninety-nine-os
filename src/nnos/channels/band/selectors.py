@@ -52,6 +52,9 @@ POST_AUTHOR_LINK_SELECTOR = (
 )
 POST_BODY_TEXT_SELECTOR = '[data-viewname="DPostTextView"] .postText._postText p.txtBody'
 POST_BODY_WRAP_SELECTOR = '[data-viewname="DPostTextView"] .postText._postText'
+POST_MORE_VIEW_SELECTOR = '[data-viewname="DPostMoreOptionListView"]'
+POST_MORE_BTN_SELECTOR = '[data-viewname="DPostMoreOptionListView"] button.postSet._btnPostMore'
+POST_MORE_MENU_SELECTOR = '[data-viewname="DPostMoreOptionListView"] ._postMoreMenu'
 POST_COUNT_VIEW_SELECTOR = '[data-viewname="DPostCountView"]'
 COMMENT_COUNT_BTN_SELECTOR = '[data-viewname="DPostCountView"] button.comment._commentCountBtn'
 COMMENT_COUNT_VALUE_SELECTOR = (
@@ -132,6 +135,23 @@ def canonicalize_post_url(url: str, *, base_url: str = "https://www.band.us") ->
     return f"https://www.band.us/band/{match.group(1)}/post/{match.group(2)}"
 
 
+def extract_band_id(url: str) -> str:
+    """Extract numeric ``band_id`` from a BAND URL, or return ``''``."""
+
+    match = re.search(r"/band/(\d+)", str(url or ""))
+    return match.group(1) if match else ""
+
+
+def extract_post_id(url: str) -> str:
+    """Extract ``post_id`` from a canonicalizable BAND post URL, or return ``''``."""
+
+    canonical = canonicalize_post_url(url)
+    if canonical is None:
+        return ""
+    match = re.fullmatch(r"https://www\.band\.us/band/\d+/post/([^/?#]+)", canonical)
+    return match.group(1) if match else ""
+
+
 __all__ = [
     "BAND_NAME_LINK_SELECTOR",
     "COMMENT_AUTHOR_SELECTORS",
@@ -157,6 +177,11 @@ __all__ = [
     "POST_BODY_TEXT_SELECTOR",
     "POST_BODY_WRAP_SELECTOR",
     "POST_COUNT_VIEW_SELECTOR",
+    "POST_MORE_BTN_SELECTOR",
+    "POST_MORE_MENU_SELECTOR",
+    "POST_MORE_VIEW_SELECTOR",
     "REQUIRED_MY_POSTS_BOUNDARIES",
     "canonicalize_post_url",
+    "extract_band_id",
+    "extract_post_id",
 ]
