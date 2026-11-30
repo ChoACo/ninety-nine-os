@@ -24,18 +24,31 @@ from nnos.channels.bunjang.exporter import (
     stage_upload_bundle,
 )
 from nnos.channels.bunjang.selectors import (
+    BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
+    EDIT_MODE_EXIT_LABEL,
+    EDIT_MODE_LABEL,
     EXCEL_UPLOAD_INPUT_SELECTOR,
     GRID_IMAGE_CELL_SELECTOR,
     GRID_ROWS_SELECTOR,
     GRID_STATUS_CELL_SELECTOR,
     GRID_TITLE_CELL_SELECTOR,
+    HIDE_PRODUCT_LABEL,
     IMAGE_UPLOAD_HEADING,
     IMAGE_UPLOAD_INPUT_SELECTOR,
     IMAGE_UPLOAD_POPUP_MARKER,
+    MANAGE_CELLS_SELECTOR,
+    MANAGE_HEADERS_SELECTOR,
+    MANAGE_NAME_INPUT_SELECTOR,
+    MANAGE_PRICE_INPUT_SELECTOR,
+    MANAGE_ROW_CHECKBOX_SELECTOR,
+    MANAGE_ROWS_SELECTOR,
+    MANAGE_TABLE_SELECTOR,
     MASS_UPLOAD_HEADING,
     NEXT_PAGE_SELECTOR,
     POSSIBLE_LABEL,
+    SAVE_SELECTED_LABEL,
+    SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
 )
 from nnos.config.paths import default_app_root
@@ -398,23 +411,243 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             return tuple(outcome for _ in requests)
 
     def update_price(self, listing: ChannelListing, new_price_krw: int) -> MutationOutcome:
-        _ = listing, new_price_krw
-        return MutationOutcome.quarantine_reconcile(
-            error_detail="번개장터 가격 변경 DOM 계약이 검증되지 않아 변경하지 않았습니다."
-        )
+        if (
+            isinstance(new_price_krw, bool)
+            or not isinstance(new_price_krw, int)
+            or new_price_krw < 0
+        ):
+            raise ValueError("new_price_krw must be a non-negative integer KRW amount")
+        remote_id = listing.remote_listing_id
+        if not remote_id:
+            return MutationOutcome.quarantine_reconcile(
+                error_detail="번개장터 원격 상품번호가 없어 가격을 변경하지 않았습니다.",
+            )
+
+        attempted = False
+        try:
+            with self.transport.acquire_session("bunjang_update_price"):
+                self.transport.ensure_single_tab()
+                page = self._acquire_page()
+                if not self._is_manage_url(page.url):
+                    page.goto(BUNJANG_MANAGE_URL)
+                columns = self._manage_columns(page)
+                edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+                exit_button = page.get_by_role("button", name=EDIT_MODE_EXIT_LABEL, exact=True)
+                if edit_button.count() == 1:
+                    edit_button.click()
+                elif exit_button.count() != 1:
+                    raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
+
+                row = self._find_manage_row(page, remote_id, columns)
+                if row is None:
+                    raise RuntimeError(f"상품번호 {remote_id} 행을 찾지 못했습니다.")
+                checkbox = row.locator(MANAGE_ROW_CHECKBOX_SELECTOR)
+                if checkbox.count() != 1:
+                    raise RuntimeError("대상 상품 행의 선택 체크박스를 확인하지 못했습니다.")
+                if not bool(checkbox.is_checked()):
+                    checkbox.click()
+                if not bool(checkbox.is_checked()):
+                    raise RuntimeError("대상 상품 행 체크박스 선택을 확인하지 못했습니다.")
+
+                price_input = row.locator(MANAGE_PRICE_INPUT_SELECTOR)
+                if price_input.count() != 1 or price_input.get_attribute("readonly") is not None:
+                    raise RuntimeError("편집 가능한 대상 행 가격 입력란을 확인하지 못했습니다.")
+                price_input.fill(str(new_price_krw))
+                if price_input.input_value() != str(new_price_krw):
+                    raise RuntimeError("대상 행 가격 입력값 검증에 실패했습니다.")
+
+                save_button = page.get_by_role("button", name=SAVE_SELECTED_LABEL, exact=True)
+                if save_button.count() != 1:
+                    raise RuntimeError("선택한 상품 저장하기 버튼을 확인하지 못했습니다.")
+                attempted = True
+                save_button.click()
+
+                # Reload the measured management route and verify the server-rendered value.
+                page.goto(BUNJANG_MANAGE_URL)
+                verified_columns = self._manage_columns(page)
+                saved_row = self._find_manage_row(page, remote_id, verified_columns)
+                if saved_row is None:
+                    raise RuntimeError("저장 후 대상 상품 행을 다시 확인하지 못했습니다.")
+                saved_price = self._row_input_value(saved_row, MANAGE_PRICE_INPUT_SELECTOR)
+                if self._parse_krw(saved_price) != new_price_krw:
+                    raise RuntimeError(
+                        f"저장 가격 불일치: 요청 {new_price_krw}원 / 화면 {saved_price!r}"
+                    )
+                return MutationOutcome.verified_ok(
+                    remote_listing_id=remote_id,
+                    updated_price_krw=new_price_krw,
+                    detail="번개장터 편집모드 저장 후 관리 목록에서 가격 반영을 확인했습니다.",
+                )
+        except Exception as exc:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail=(f"번개장터 가격 변경 {'후' if attempted else '전'} 검증 실패: {exc}"),
+                forensic_bundle=self._mutation_forensics("bunjang_update_price_failed"),
+                metadata={"requested_price_krw": new_price_krw},
+            )
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
-        _ = active_listings
-        raise RuntimeError(
-            "번개장터 판매완료 DOM 계약이 검증되지 않아 판매 신호를 추측하지 않았습니다."
-        )
+        with self.transport.acquire_session("bunjang_sync_sold"):
+            self.transport.ensure_single_tab()
+            page = self._acquire_page()
+            if not self._is_manage_url(page.url):
+                page.goto(BUNJANG_MANAGE_URL)
+            columns = self._manage_columns(page)
+            by_remote_id = {
+                item.remote_listing_id: item for item in active_listings if item.remote_listing_id
+            }
+            signals: list[SoldSignal] = []
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            for index in range(rows.count()):
+                row = rows.nth(index)
+                cells = row.locator(MANAGE_CELLS_SELECTOR)
+                status_cell = cells.nth(columns["판매상태"])
+                status_inputs = status_cell.locator("input")
+                status = (
+                    status_inputs.input_value().strip()
+                    if status_inputs.count() == 1
+                    else status_cell.inner_text().strip()
+                )
+                if status != SOLD_STATUS_LABEL:
+                    continue
+                remote_id = cells.nth(columns["상품번호"]).inner_text().strip()
+                title = self._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR).strip()
+                price_text = self._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR)
+                if not remote_id or not title:
+                    raise RuntimeError("판매완료 행의 상품번호/상품명을 읽지 못했습니다.")
+                matched = by_remote_id.get(remote_id)
+                signals.append(
+                    SoldSignal(
+                        channel_code=self.channel_code,
+                        account_id=self.account_id,
+                        remote_listing_id=remote_id,
+                        final_sold_price_krw=self._parse_krw(price_text),
+                        sku_id=matched.sku_id if matched else None,
+                        remote_url=matched.remote_url if matched else None,
+                        raw_metadata={
+                            "title": title,
+                            "status": status,
+                            "price_text": price_text,
+                        },
+                    )
+                )
+            return tuple(signals)
 
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome:
-        _ = reason
-        return MutationOutcome.quarantine_reconcile(
-            error_detail="번개장터 상품 수정/삭제 DOM 계약이 검증되지 않아 변경하지 않았습니다.",
-            remote_listing_id=listing.remote_listing_id,
+        remote_id = listing.remote_listing_id
+        if not remote_id:
+            return MutationOutcome.quarantine_reconcile(
+                error_detail="번개장터 원격 상품번호가 없어 상품숨김을 진행하지 않았습니다.",
+            )
+        listener: Any = None
+        dialog_accepted = False
+        attempted = False
+        page: Any = None
+        try:
+            with self.transport.acquire_session("bunjang_delist"):
+                self.transport.ensure_single_tab()
+                page = self._acquire_page()
+                if not self._is_manage_url(page.url):
+                    page.goto(BUNJANG_MANAGE_URL)
+                columns = self._manage_columns(page)
+                row = self._find_manage_row(page, remote_id, columns)
+                if row is None:
+                    raise RuntimeError(f"상품번호 {remote_id} 행을 찾지 못했습니다.")
+
+                hide_button = row.get_by_role("button", name=HIDE_PRODUCT_LABEL, exact=True)
+                if hide_button.count() != 1:
+                    raise RuntimeError("대상 행의 상품숨김 버튼을 정확히 하나 확인하지 못했습니다.")
+
+                if hasattr(page, "on"):
+
+                    def accept_hide_dialog(dialog: Any) -> None:
+                        nonlocal dialog_accepted
+                        dialog.accept()
+                        dialog_accepted = True
+
+                    listener = accept_hide_dialog
+                    page.on("dialog", listener)
+                attempted = True
+                # Only the row-scoped 상품숨김 action is permitted here. Never touch
+                # the 판매상태 filter/dropdown or the 판매상태변경 bulk action.
+                hide_button.click()
+                if listener is not None and hasattr(page, "remove_listener"):
+                    page.remove_listener("dialog", listener)
+                    listener = None
+
+                page.goto(BUNJANG_MANAGE_URL)
+                verified_columns = self._manage_columns(page)
+                if self._find_manage_row(page, remote_id, verified_columns) is not None:
+                    raise RuntimeError("상품숨김 후에도 대상 행이 목록에 남아 있습니다.")
+                return MutationOutcome.verified_ok(
+                    remote_listing_id=remote_id,
+                    detail="상품숨김 후 번개장터 관리 목록에서 대상 행 제거를 확인했습니다.",
+                    metadata={"reason": reason, "dialog_accepted": dialog_accepted},
+                )
+        except Exception as exc:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail=(f"번개장터 상품숨김 {'후' if attempted else '전'} 검증 실패: {exc}"),
+                forensic_bundle=self._mutation_forensics("bunjang_delist_failed"),
+                metadata={
+                    "reason": reason,
+                    "dialog_accepted": dialog_accepted,
+                },
+            )
+        finally:
+            if listener is not None and page is not None and hasattr(page, "remove_listener"):
+                page.remove_listener("dialog", listener)
+
+    @staticmethod
+    def _is_manage_url(url: str) -> bool:
+        actual = urlsplit(url)
+        target = urlsplit(BUNJANG_MANAGE_URL)
+        return (
+            actual.scheme == target.scheme
+            and actual.netloc.casefold() == target.netloc.casefold()
+            and actual.path.rstrip("/") == target.path.rstrip("/")
         )
+
+    @staticmethod
+    def _parse_krw(value: str) -> int:
+        digits = re.sub(r"\D", "", value)
+        if not digits:
+            raise ValueError(f"가격을 정수 원화로 읽지 못했습니다: {value!r}")
+        return int(digits)
+
+    @staticmethod
+    def _row_input_value(row: Any, selector: str) -> str:
+        locator = row.locator(selector)
+        if locator.count() != 1:
+            raise RuntimeError(f"대상 행에서 입력값을 정확히 하나 확인하지 못했습니다: {selector}")
+        return str(locator.input_value()).strip()
+
+    @staticmethod
+    def _manage_columns(page: Any) -> dict[str, int]:
+        if page.locator(MANAGE_TABLE_SELECTOR).count() != 1:
+            raise RuntimeError("번개장터 상품 관리 테이블을 정확히 하나 확인하지 못했습니다.")
+        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        labels = [headers.nth(index).inner_text().strip() for index in range(headers.count())]
+        required = ("상품번호", "상품명", "가격", "판매상태")
+        if any(labels.count(label) != 1 for label in required):
+            raise RuntimeError(f"번개장터 관리 테이블 열 제목이 DOM 계약과 다릅니다: {labels!r}")
+        return {label: labels.index(label) for label in required}
+
+    @staticmethod
+    def _find_manage_row(page: Any, remote_id: str, columns: Mapping[str, int]) -> Any | None:
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        for index in range(rows.count()):
+            row = rows.nth(index)
+            cells = row.locator(MANAGE_CELLS_SELECTOR)
+            if cells.nth(columns["상품번호"]).inner_text().strip() == remote_id:
+                return row
+        return None
+
+    def _mutation_forensics(self, label: str) -> Any:
+        try:
+            return self.transport.capture_forensics(label)
+        except Exception:
+            return None
 
 
 __all__ = [

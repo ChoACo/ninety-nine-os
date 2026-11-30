@@ -16,15 +16,27 @@ from nnos.channels.bunjang.adapter import (
     image_chunks,
 )
 from nnos.channels.bunjang.selectors import (
+    BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
+    EDIT_MODE_LABEL,
     GRID_IMAGE_CELL_SELECTOR,
     GRID_ROWS_SELECTOR,
     GRID_STATUS_CELL_SELECTOR,
     GRID_TITLE_CELL_SELECTOR,
+    HIDE_PRODUCT_LABEL,
     IMAGE_UPLOAD_INPUT_SELECTOR,
+    MANAGE_CELLS_SELECTOR,
+    MANAGE_HEADERS_SELECTOR,
+    MANAGE_NAME_INPUT_SELECTOR,
+    MANAGE_PRICE_INPUT_SELECTOR,
+    MANAGE_ROW_CHECKBOX_SELECTOR,
+    MANAGE_ROWS_SELECTOR,
+    MANAGE_TABLE_SELECTOR,
     MASS_UPLOAD_HEADING,
+    SAVE_SELECTED_LABEL,
+    SOLD_STATUS_LABEL,
 )
-from nnos.domain.entities import Sku
+from nnos.domain.entities import ChannelListing, Sku
 from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.transports.base import TransportHealth, TransportKind
 from nnos.transports.web_cdp import CdpPageHandle
@@ -337,3 +349,316 @@ def test_uncertain_post_submit_is_quarantined(tmp_path: Path) -> None:
     assert not outcome.succeeded
     assert outcome.reconcile_required
     assert outcome.listing_status == ListingStatus.RECONCILE_REQUIRED
+
+
+class _ManageDialog:
+    def __init__(self, page: _ManagePage) -> None:
+        self.page = page
+
+    def accept(self) -> None:
+        self.page.dialog_accepted = True
+
+
+class _ManageLocator:
+    def __init__(
+        self,
+        page: _ManagePage,
+        selector: str,
+        *,
+        row_index: int | None = None,
+        cell_index: int | None = None,
+        index: int = 0,
+        role: str = "",
+        name: str = "",
+    ) -> None:
+        self.page = page
+        self.selector = selector
+        self.row_index = row_index
+        self.cell_index = cell_index
+        self.index = index
+        self.role = role
+        self.name = name
+
+    def count(self) -> int:
+        if self.selector == MANAGE_TABLE_SELECTOR:
+            return 1
+        if self.selector == MANAGE_HEADERS_SELECTOR:
+            return len(self.page.headers)
+        if self.selector == MANAGE_ROWS_SELECTOR:
+            return len(self.page.rows)
+        if self.selector == MANAGE_CELLS_SELECTOR:
+            return len(self.page.headers) if self.row_index is not None else 0
+        if self.selector == MANAGE_ROW_CHECKBOX_SELECTOR:
+            return int(self.row_index is not None)
+        if self.selector in {MANAGE_NAME_INPUT_SELECTOR, MANAGE_PRICE_INPUT_SELECTOR}:
+            return int(self.row_index is not None)
+        if self.selector == "input" and self.cell_index == self.page.headers.index("판매상태"):
+            return 1
+        if self.role == "button":
+            if self.name == EDIT_MODE_LABEL:
+                return int(not self.page.edit_mode)
+            if self.name == SAVE_SELECTED_LABEL:
+                return int(self.page.edit_mode)
+            if self.name == HIDE_PRODUCT_LABEL and self.row_index is not None:
+                return 1
+        return 0
+
+    def nth(self, index: int) -> _ManageLocator:
+        return _ManageLocator(
+            self.page,
+            self.selector,
+            row_index=index if self.selector == MANAGE_ROWS_SELECTOR else self.row_index,
+            cell_index=self.cell_index,
+            index=index,
+            role=self.role,
+            name=self.name,
+        )
+
+    def locator(self, selector: str) -> _ManageLocator:
+        if self.row_index is not None and selector == MANAGE_CELLS_SELECTOR:
+            return _ManageLocator(self.page, selector, row_index=self.row_index)
+        if self.cell_index is not None and selector == "input":
+            return _ManageLocator(
+                self.page,
+                selector,
+                row_index=self.row_index,
+                cell_index=self.cell_index,
+            )
+        return _ManageLocator(
+            self.page,
+            selector,
+            row_index=self.row_index,
+            cell_index=self.cell_index,
+        )
+
+    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _ManageLocator:
+        _ = exact
+        return _ManageLocator(
+            self.page,
+            "",
+            row_index=self.row_index,
+            role=role,
+            name=name,
+        )
+
+    def inner_text(self) -> str:
+        if self.selector == MANAGE_HEADERS_SELECTOR:
+            return self.page.headers[self.index]
+        if self.selector == MANAGE_CELLS_SELECTOR and self.row_index is not None:
+            field = self.page.headers[self.index]
+            row = self.page.rows[self.row_index]
+            return str(row.get(field, ""))
+        return ""
+
+    def input_value(self) -> str:
+        if self.row_index is None:
+            return ""
+        row = self.page.rows[self.row_index]
+        if self.selector == MANAGE_NAME_INPUT_SELECTOR:
+            return str(row["상품명"])
+        if self.selector == MANAGE_PRICE_INPUT_SELECTOR:
+            amount = str(row["가격"])
+            return amount if self.page.edit_mode else f"{int(amount):,}원"
+        if self.selector == "input" and self.cell_index is not None:
+            return str(row["판매상태"])
+        return ""
+
+    def fill(self, value: str) -> None:
+        assert self.row_index is not None
+        assert self.selector == MANAGE_PRICE_INPUT_SELECTOR
+        assert self.page.edit_mode
+        self.page.rows[self.row_index]["가격"] = value
+
+    def get_attribute(self, name: str) -> str | None:
+        if name == "readonly" and self.selector in {
+            MANAGE_NAME_INPUT_SELECTOR,
+            MANAGE_PRICE_INPUT_SELECTOR,
+        }:
+            return None if self.page.edit_mode else "readonly"
+        return None
+
+    def is_checked(self) -> bool:
+        if self.row_index is None:
+            return False
+        return bool(self.page.rows[self.row_index]["selected"])
+
+    def is_disabled(self) -> bool:
+        return False
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def click(self) -> None:
+        if self.selector == MANAGE_ROW_CHECKBOX_SELECTOR and self.row_index is not None:
+            self.page.rows[self.row_index]["selected"] = True
+        elif self.role == "button" and self.name == EDIT_MODE_LABEL:
+            self.page.edit_mode = True
+            self.page.edit_clicks += 1
+        elif self.role == "button" and self.name == SAVE_SELECTED_LABEL:
+            self.page.save_clicks += 1
+            self.page.edit_mode = False
+        elif self.role == "button" and self.name == HIDE_PRODUCT_LABEL:
+            assert self.row_index is not None
+            self.page.hide_clicks += 1
+            for listener in tuple(self.page.dialog_listeners):
+                listener(_ManageDialog(self.page))
+            self.page.rows.pop(self.row_index)
+
+
+class _ManagePage:
+    def __init__(self, fixture: BeautifulSoup, *, sold_first: bool = False) -> None:
+        self.url = BUNJANG_MANAGE_URL
+        self.headers = [
+            header.get_text(" ", strip=True) for header in fixture.select(MANAGE_HEADERS_SELECTOR)
+        ]
+        self.rows: list[dict[str, Any]] = []
+        for index, element in enumerate(fixture.select(MANAGE_ROWS_SELECTOR)[:2]):
+            cells = element.select("td[role='cell']")
+            data = dict(
+                zip(
+                    self.headers,
+                    [cell.get_text(" ", strip=True) for cell in cells],
+                    strict=False,
+                )
+            )
+            data["상품명"] = element.select_one(MANAGE_NAME_INPUT_SELECTOR).get("value", "")
+            data["가격"] = (
+                element.select_one(MANAGE_PRICE_INPUT_SELECTOR)
+                .get("value", "")
+                .replace(",", "")
+                .replace("원", "")
+            )
+            data["판매상태"] = SOLD_STATUS_LABEL if sold_first and index == 0 else "판매중"
+            data["selected"] = False
+            self.rows.append(data)
+        self.edit_mode = False
+        self.edit_clicks = 0
+        self.save_clicks = 0
+        self.hide_clicks = 0
+        self.dialog_accepted = False
+        self.dialog_listeners: list[Any] = []
+        self.status_change_clicks = 0
+
+    def locator(self, selector: str) -> _ManageLocator:
+        return _ManageLocator(self, selector)
+
+    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _ManageLocator:
+        _ = exact
+        return _ManageLocator(self, "", role=role, name=name)
+
+    def on(self, event: str, listener: Any) -> None:
+        if event == "dialog":
+            self.dialog_listeners.append(listener)
+
+    def remove_listener(self, event: str, listener: Any) -> None:
+        if event == "dialog":
+            self.dialog_listeners.remove(listener)
+
+    def goto(self, url: str) -> None:
+        self.url = url
+
+
+class _ManageTransport:
+    kind = TransportKind.WEB_CDP
+    transport_id = "web_cdp:bunjang:manage-test"
+
+    def __init__(self, page: _ManagePage) -> None:
+        self.page = page
+
+    @contextmanager
+    def acquire_session(self, purpose: str):
+        _ = purpose
+        yield object()
+
+    def ensure_single_tab(self) -> None:
+        return None
+
+    def acquire_primary_page(self) -> CdpPageHandle:
+        return self.page  # type: ignore[return-value]
+
+    def capture_forensics(self, label: str) -> None:
+        _ = label
+        return None
+
+
+def _managed_listing(remote_id: str) -> ChannelListing:
+    return ChannelListing(
+        listing_id=f"listing-{remote_id}",
+        sku_id="sku-manage",
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=130_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id=remote_id,
+    )
+
+
+def test_manage_selectors_match_captured_read_and_edit_dom() -> None:
+    manage = _fixture("bunjang_manage_dom.html")
+    edit = _fixture("bunjang_manage_edit_dom.html")
+    assert BUNJANG_MANAGE_URL == "https://seller.bunjang.co.kr/proshop/feature/products"
+    for soup in (manage, edit):
+        headers = soup.select(MANAGE_HEADERS_SELECTOR)
+        labels = [header.get_text(" ", strip=True) for header in headers]
+        assert all(labels.count(label) == 1 for label in ("상품번호", "상품명", "가격", "판매상태"))
+        row = soup.select_one(MANAGE_ROWS_SELECTOR)
+        assert row is not None
+        assert row.select_one(MANAGE_ROW_CHECKBOX_SELECTOR) is not None
+        assert row.select_one(MANAGE_NAME_INPUT_SELECTOR) is not None
+        assert row.select_one(MANAGE_PRICE_INPUT_SELECTOR) is not None
+        assert any(
+            button.get_text(" ", strip=True) == HIDE_PRODUCT_LABEL
+            for button in row.select("button")
+        )
+    assert any(
+        button.get_text(" ", strip=True) == EDIT_MODE_LABEL for button in manage.select("button")
+    )
+    save_buttons = [
+        button
+        for button in edit.select("button[type='submit']")
+        if SAVE_SELECTED_LABEL in button.get_text(" ", strip=True)
+    ]
+    assert len(save_buttons) == 1
+    editable_price = edit.select_one(MANAGE_ROWS_SELECTOR).select_one(MANAGE_PRICE_INPUT_SELECTOR)
+    assert editable_price is not None and editable_price.get("readonly") is None
+
+
+def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
+    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+
+    signals = adapter.sync_sold()
+
+    assert len(signals) == 1
+    assert signals[0].remote_listing_id == page.rows[0]["상품번호"]
+    assert signals[0].final_sold_price_krw == int(page.rows[0]["가격"])
+    assert signals[0].raw_metadata["title"] == page.rows[0]["상품명"]
+
+
+def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
+    remote_id = str(page.rows[0]["상품번호"])
+    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+
+    outcome = adapter.delist(_managed_listing(remote_id), reason="다른 채널 판매완료")
+
+    assert outcome.succeeded and outcome.verified
+    assert page.hide_clicks == 1
+    assert page.dialog_accepted
+    assert page.status_change_clicks == 0
+    assert all(row["상품번호"] != remote_id for row in page.rows)
+
+
+def test_update_price_enters_edit_mode_selects_row_saves_and_verifies() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_edit_dom.html"))
+    remote_id = str(page.rows[0]["상품번호"])
+    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+
+    outcome = adapter.update_price(_managed_listing(remote_id), 42_000)
+
+    assert outcome.succeeded and outcome.verified
+    assert outcome.updated_price_krw == 42_000
+    assert page.edit_clicks == 1
+    assert page.save_clicks == 1
+    assert page.rows[0]["selected"]
+    assert page.rows[0]["가격"] == "42000"

@@ -11,10 +11,25 @@ from bs4 import BeautifulSoup
 from nnos.channels.base import PublishRequest
 from nnos.channels.fruits import FruitsAdapter
 from nnos.channels.fruits.selectors import (
+    BRAND_ID_SELECTOR,
+    BRAND_INPUT_SELECTOR,
+    BRAND_NAME_SELECTOR,
+    BRAND_SUGGESTION_HEADING_SELECTOR,
+    BRAND_SUGGESTION_LABEL_SELECTOR,
+    BRAND_SUGGESTION_OPTION_SELECTOR,
+    BRAND_SUGGESTION_SECTIONS_SELECTOR,
     COLOR_OPTION_SELECTOR,
     DEFAULT_FRUITS_URL,
     DESCRIPTION_SELECTOR,
     ERROR_SELECTOR,
+    FRUITS_EDIT_SUBMIT_LABEL,
+    FRUITS_EDIT_SUBMIT_SELECTOR,
+    FRUITS_MANAGE_CARDS_SELECTOR,
+    FRUITS_MANAGE_URL,
+    FRUITS_PRODUCT_LINK_SELECTOR,
+    FRUITS_PRODUCT_PRICE_SELECTOR,
+    FRUITS_PRODUCT_TITLE_SELECTOR,
+    FRUITS_SOLD_BADGE_SELECTOR,
     GENDER_OPTION_SELECTOR,
     IMAGE_UPLOAD_SELECTOR,
     ISLAND_SHIPPING_FEE_SELECTOR,
@@ -24,8 +39,8 @@ from nnos.channels.fruits.selectors import (
     SUBMIT_SELECTOR,
     TITLE_SELECTOR,
 )
-from nnos.domain.entities import Sku
-from nnos.domain.enums import ChannelCode, GenderTarget, SkuState
+from nnos.domain.entities import ChannelListing, Sku
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.transports.base import ForensicBundle, TransportHealth, TransportKind
 
 
@@ -58,7 +73,14 @@ class FakeLocator:
         return self
 
     def inner_text(self) -> str:
+        if self.selector == BRAND_SUGGESTION_HEADING_SELECTOR:
+            return "브랜드 추천"
+        if self.selector == BRAND_SUGGESTION_LABEL_SELECTOR:
+            return "Nike"
         return ""
+
+    def locator(self, selector: str) -> FakeLocator:
+        return FakeLocator(self.page, selector)
 
     def evaluate(self, expression: str) -> None:
         _ = expression
@@ -83,6 +105,10 @@ class FakeLocator:
         if self.selector == "brand-option":
             self.page.events.append("brand")
             self.page.values['input[name="brand_id"]'] = "brand-acme"
+        if self.selector == BRAND_SUGGESTION_OPTION_SELECTOR:
+            self.page.events.append("brand")
+            self.page.values[BRAND_ID_SELECTOR] = "brand-nike"
+            self.page.values[BRAND_NAME_SELECTOR] = "Nike"
 
     def is_visible(self) -> bool:
         return True
@@ -176,7 +202,7 @@ def _request(photo: Path, *, dry_run: bool = True) -> PublishRequest:
         content_uid="b" * 64,
         state=SkuState.ANALYZED,
         title="네이비 후드티",
-        brand="Acme",
+        brand="Nike",
         size="M",
         category="상의",
         gender_target=GenderTarget.MEN,
@@ -211,6 +237,353 @@ def test_fruits_selectors_match_captured_dom() -> None:
         ERROR_SELECTOR,
     ):
         assert soup.select_one(selector) is not None, selector
+
+
+def test_fruits_management_edit_and_brand_selectors_match_snapshots() -> None:
+    dom_root = Path("tests/fixtures/dom")
+    manage = BeautifulSoup(
+        (dom_root / "fruits_manage_dom.html").read_text(encoding="utf-8"),
+        "html.parser",
+    )
+    edit = BeautifulSoup(
+        (dom_root / "fruits_edit_dom.html").read_text(encoding="utf-8"),
+        "html.parser",
+    )
+    brand = BeautifulSoup(
+        (dom_root / "fruits_brand_dropdown_dom.html").read_text(encoding="utf-8"),
+        "html.parser",
+    )
+    assert FRUITS_MANAGE_URL == "https://fruitsfamily.com/my?sort=NEW"
+    assert manage.select(FRUITS_MANAGE_CARDS_SELECTOR)
+    sold_cards = [
+        card
+        for card in manage.select(FRUITS_MANAGE_CARDS_SELECTOR)
+        if card.select_one(FRUITS_SOLD_BADGE_SELECTOR) is not None
+    ]
+    assert sold_cards
+    assert sold_cards[0].select_one(FRUITS_PRODUCT_LINK_SELECTOR) is not None
+    assert sold_cards[0].select_one(FRUITS_PRODUCT_PRICE_SELECTOR) is not None
+    assert sold_cards[0].select_one(FRUITS_PRODUCT_TITLE_SELECTOR) is not None
+    assert edit.select_one(PRICE_SELECTOR) is not None
+    assert edit.select_one(FRUITS_EDIT_SUBMIT_SELECTOR).get_text(strip=True) == (
+        FRUITS_EDIT_SUBMIT_LABEL
+    )
+    assert brand.select_one(BRAND_INPUT_SELECTOR) is not None
+    brand_sections = brand.select(BRAND_SUGGESTION_SECTIONS_SELECTOR)
+    brand_suggestions = [
+        section
+        for section in brand_sections
+        if section.select_one(BRAND_SUGGESTION_HEADING_SELECTOR).get_text(strip=True)
+        == "브랜드 추천"
+    ]
+    assert len(brand_suggestions) == 1
+    assert brand_suggestions[0].select(BRAND_SUGGESTION_OPTION_SELECTOR)
+    assert brand.select_one(BRAND_ID_SELECTOR) is not None
+
+
+class _SoupLocator:
+    def __init__(self, page: _CapturedBrandPage, elements: list[Any]) -> None:
+        self.page = page
+        self.elements = elements
+
+    def count(self) -> int:
+        return len(self.elements)
+
+    def nth(self, index: int) -> _SoupLocator:
+        return _SoupLocator(self.page, [self.elements[index]])
+
+    def locator(self, selector: str) -> _SoupLocator:
+        return _SoupLocator(
+            self.page,
+            [element for parent in self.elements for element in parent.select(selector)],
+        )
+
+    def inner_text(self) -> str:
+        return self.elements[0].get_text(" ", strip=True) if self.elements else ""
+
+    def wait_for(self, *, state: str, timeout: int = 0) -> None:
+        _ = state, timeout
+
+    def fill(self, value: str, *, timeout: int = 0) -> None:
+        _ = timeout
+        self.page.filled_query = value
+        if self.elements:
+            self.elements[0]["value"] = value
+
+    def input_value(self, *, timeout: int = 0) -> str:
+        _ = timeout
+        if not self.elements:
+            return ""
+        element = self.elements[0]
+        name = element.get("name")
+        if name == "brand":
+            return self.page.selected_brand
+        if name == "brand_id":
+            return self.page.selected_brand_id
+        return str(element.get("value", ""))
+
+    def is_visible(self) -> bool:
+        return bool(self.elements)
+
+    def click(self, **kwargs: Any) -> None:
+        _ = kwargs
+        if not self.elements:
+            return
+        label = self.elements[0]
+        name = label.select_one(BRAND_SUGGESTION_LABEL_SELECTOR)
+        if name is not None:
+            self.page.clicked_labels.append(name.get_text(strip=True))
+            self.page.selected_brand = name.get_text(strip=True)
+            self.page.selected_brand_id = f"brand-{self.page.selected_brand}"
+
+
+class _CapturedBrandPage:
+    def __init__(self, fixture: BeautifulSoup) -> None:
+        self.soup = fixture
+        self.filled_query = ""
+        self.selected_brand = ""
+        self.selected_brand_id = ""
+        self.clicked_labels: list[str] = []
+
+    def locator(self, selector: str) -> _SoupLocator:
+        return _SoupLocator(self, list(self.soup.select(selector)))
+
+
+def test_brand_autocomplete_uses_measured_brand_suggestion_not_arbitrary_text() -> None:
+    page = _CapturedBrandPage(
+        BeautifulSoup(
+            Path("tests/fixtures/dom/fruits_brand_dropdown_dom.html").read_text(encoding="utf-8"),
+            "html.parser",
+        )
+    )
+
+    selected = FruitsAdapter._pick_brand(page, {"brand_search_query": "Nike"})  # type: ignore[arg-type]
+
+    assert selected
+    assert page.filled_query == "Nike"
+    assert page.clicked_labels == ["Nike"]
+    assert page.selected_brand_id == "brand-Nike"
+
+
+class _FruitsOperationLocator:
+    def __init__(
+        self,
+        page: _FruitsOperationPage,
+        selector: str,
+        *,
+        card_index: int | None = None,
+        index: int = 0,
+    ) -> None:
+        self.page = page
+        self.selector = selector
+        self.card_index = card_index
+        self.index = index
+
+    def count(self) -> int:
+        if self.selector == FRUITS_MANAGE_CARDS_SELECTOR:
+            return len(self.page.cards)
+        if self.card_index is not None:
+            card = self.page.cards[self.card_index]
+            if self.selector == FRUITS_SOLD_BADGE_SELECTOR:
+                return int(card["sold"])
+            if self.selector in {
+                FRUITS_PRODUCT_LINK_SELECTOR,
+                FRUITS_PRODUCT_PRICE_SELECTOR,
+                FRUITS_PRODUCT_TITLE_SELECTOR,
+            }:
+                return 1
+        if self.selector == PRICE_SELECTOR:
+            return int(self.page.edit_page)
+        if self.selector == FRUITS_EDIT_SUBMIT_SELECTOR:
+            return int(self.page.edit_page)
+        if self.selector == ERROR_SELECTOR:
+            return 0
+        return 0
+
+    def nth(self, index: int) -> _FruitsOperationLocator:
+        return _FruitsOperationLocator(
+            self.page,
+            self.selector,
+            card_index=index if self.selector == FRUITS_MANAGE_CARDS_SELECTOR else self.card_index,
+            index=index,
+        )
+
+    def locator(self, selector: str) -> _FruitsOperationLocator:
+        return _FruitsOperationLocator(self.page, selector, card_index=self.card_index)
+
+    def wait_for(self, *, state: str, timeout: int = 0) -> None:
+        _ = state, timeout
+
+    def inner_text(self) -> str:
+        if self.card_index is not None:
+            card = self.page.cards[self.card_index]
+            if self.selector == FRUITS_SOLD_BADGE_SELECTOR:
+                return "SOLD" if card["sold"] else ""
+            if self.selector == FRUITS_PRODUCT_PRICE_SELECTOR:
+                return str(card["price"])
+            if self.selector == FRUITS_PRODUCT_TITLE_SELECTOR:
+                return str(card["title"])
+        if self.selector == FRUITS_EDIT_SUBMIT_SELECTOR:
+            return FRUITS_EDIT_SUBMIT_LABEL
+        return ""
+
+    def get_attribute(self, name: str) -> str | None:
+        if (
+            self.card_index is not None
+            and name == "href"
+            and self.selector == FRUITS_PRODUCT_LINK_SELECTOR
+        ):
+            return str(self.page.cards[self.card_index]["href"])
+        return None
+
+    def input_value(self, *, timeout: int = 0) -> str:
+        _ = timeout
+        return self.page.current_price if self.selector == PRICE_SELECTOR else ""
+
+    def fill(self, value: str, *, timeout: int = 0) -> None:
+        _ = timeout
+        if self.selector == PRICE_SELECTOR:
+            self.page.current_price = value
+
+    def click(self, **kwargs: Any) -> None:
+        _ = kwargs
+        if self.selector == FRUITS_EDIT_SUBMIT_SELECTOR:
+            self.page.submit_clicks += 1
+            self.page.server_price = self.page.current_price
+
+    def is_visible(self) -> bool:
+        return self.count() > 0
+
+
+class _FruitsOperationPage:
+    def __init__(self, manage_fixture: BeautifulSoup) -> None:
+        self.url = DEFAULT_FRUITS_URL
+        self.cards: list[dict[str, Any]] = []
+        self.server_price = "24000"
+        self.current_price = self.server_price
+        self.edit_page = False
+        self.submit_clicks = 0
+        self.goto_history: list[str] = []
+        self.manage_fixture = manage_fixture
+        self._load_cards()
+
+    def _load_cards(self) -> None:
+        self.cards = []
+        for card in self.manage_fixture.select(FRUITS_MANAGE_CARDS_SELECTOR):
+            link = card.select_one(FRUITS_PRODUCT_LINK_SELECTOR)
+            price = card.select_one(FRUITS_PRODUCT_PRICE_SELECTOR)
+            title = card.select_one(FRUITS_PRODUCT_TITLE_SELECTOR)
+            if link is None or price is None:
+                continue
+            self.cards.append(
+                {
+                    "href": link.get("href"),
+                    "price": price.get_text(" ", strip=True),
+                    "title": title.get_text(" ", strip=True) if title else "",
+                    "sold": card.select_one(FRUITS_SOLD_BADGE_SELECTOR) is not None,
+                }
+            )
+
+    def goto(self, url: str) -> None:
+        self.url = url
+        self.goto_history.append(url)
+        self.edit_page = "/edit" in url
+        if self.edit_page:
+            self.current_price = self.server_price
+
+    def locator(self, selector: str) -> _FruitsOperationLocator:
+        return _FruitsOperationLocator(self, selector)
+
+    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _FruitsOperationLocator:
+        _ = role, name, exact
+        return _FruitsOperationLocator(self, "")
+
+    def get_by_text(self, text: str, *, exact: bool = False) -> _FruitsOperationLocator:
+        _ = text, exact
+        return _FruitsOperationLocator(self, "")
+
+    def wait_for_function(
+        self,
+        expression: str,
+        arg: Any = None,
+        *,
+        timeout: float = 30_000,
+    ) -> None:
+        _ = expression, arg, timeout
+
+    def screenshot(self, *, path: str, **kwargs: Any) -> None:
+        _ = path, kwargs
+
+
+def _fruits_listing(remote_id: str, remote_url: str | None = None) -> ChannelListing:
+    return ChannelListing(
+        listing_id=f"fruits-{remote_id}",
+        sku_id="sku-fruits-live",
+        channel_code=ChannelCode.FRUITS,
+        account_id="default",
+        listed_price_krw=24_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id=remote_id,
+        remote_url=remote_url,
+    )
+
+
+def _operation_page() -> _FruitsOperationPage:
+    fixture = BeautifulSoup(
+        Path("tests/fixtures/dom/fruits_manage_dom.html").read_text(encoding="utf-8"),
+        "html.parser",
+    )
+    return _FruitsOperationPage(fixture)
+
+
+def test_sync_sold_reads_sold_badges_links_and_prices_from_my_page() -> None:
+    page = _operation_page()
+    expected = [card for card in page.cards if card["sold"]]
+    adapter = FruitsAdapter(transport=FakeWebTransport(page))  # type: ignore[arg-type]
+
+    signals = adapter.sync_sold()
+
+    assert page.goto_history == [FRUITS_MANAGE_URL]
+    assert len(signals) == len(expected)
+    first_id = str(expected[0]["href"]).split("/")[2]
+    assert signals[0].remote_listing_id == first_id
+    assert signals[0].final_sold_price_krw == int(
+        str(expected[0]["price"]).replace(",", "").replace("원", "")
+    )
+    assert signals[0].raw_metadata["badge"] == "SOLD"
+    assert signals[0].raw_metadata["title"] == expected[0]["title"]
+
+
+def test_update_price_uses_product_edit_price_and_top_update_button() -> None:
+    page = _operation_page()
+    adapter = FruitsAdapter(transport=FakeWebTransport(page))  # type: ignore[arg-type]
+
+    outcome = adapter.update_price(
+        _fruits_listing("4th4d", "https://fruitsfamily.com/product/4th4d/product-title"),
+        22_000,
+    )
+
+    assert outcome.succeeded and outcome.verified
+    assert outcome.updated_price_krw == 22_000
+    assert page.goto_history == [
+        "https://fruitsfamily.com/product/4th4d/edit",
+        "https://fruitsfamily.com/product/4th4d/edit",
+    ]
+    assert page.submit_clicks == 1
+    assert page.server_price == "22000"
+
+
+def test_delist_is_quarantined_for_mobile_only_deletion() -> None:
+    page = _operation_page()
+    adapter = FruitsAdapter(transport=FakeWebTransport(page))  # type: ignore[arg-type]
+
+    outcome = adapter.delist(_fruits_listing("4th4d"), reason="다른 채널 판매완료")
+
+    assert not outcome.succeeded
+    assert not outcome.verified
+    assert outcome.reconcile_required
+    assert outcome.detail == "후루츠패밀리 삭제는 모바일 앱 전용 — 예외 승인함에서 처리"
+    assert page.goto_history == []
 
 
 def test_dry_run_fills_preview_without_clicking_submit(tmp_path: Path) -> None:
@@ -264,7 +637,7 @@ def test_form_fill_order_places_price_and_color_before_brand(tmp_path: Path) -> 
         page.events.index(f"fill:{PRICE_SELECTOR}"),
         option_index("fee_assigned"),
         option_index("isNegotiable"),
-        page.events.index("brand"),
+        page.events.index(f"fill:{BRAND_INPUT_SELECTOR}"),
     ]
     assert ordered_steps == sorted(ordered_steps)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 DEFAULT_BUNJANG_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
 IMAGE_UPLOAD_POPUP_MARKER = "image-upload?from=after-excel"
 GRID_ROWS_SELECTOR = '.ht_master table.htCore tbody tr[role="row"]'
 GRID_STATUS_CELL_SELECTOR = 'td[role="gridcell"][aria-colindex="2"]'
@@ -19,10 +20,26 @@ ADD_PHOTOS_LABEL = "사진추가"
 SUBMIT_LABEL = "전체 상품 등록"
 POSSIBLE_LABEL = "가능"
 IMPOSSIBLE_LABEL = "불가능"
+MANAGE_TABLE_SELECTOR = "table"
+MANAGE_HEADERS_SELECTOR = 'table thead th[role="columnheader"]'
+MANAGE_ROWS_SELECTOR = 'table tbody tr[role="row"]'
+MANAGE_CELLS_SELECTOR = 'td[role="cell"]'
+MANAGE_ROW_CHECKBOX_SELECTOR = 'input[type="checkbox"][title="Toggle Row Selected"]'
+MANAGE_PRODUCT_ID_BUTTON_SELECTOR = 'td[role="cell"]:nth-child(2) button'
+MANAGE_NAME_INPUT_SELECTOR = 'input[name="name"]'
+MANAGE_PRICE_INPUT_SELECTOR = 'input[name="price"]'
+EDIT_MODE_LABEL = "편집모드"
+EDIT_MODE_EXIT_LABEL = "편집모드 나가기"
+SAVE_SELECTED_LABEL = "선택한 상품 저장하기"
+HIDE_PRODUCT_LABEL = "상품숨김"
+SOLD_STATUS_LABEL = "판매완료"
 
 __all__ = [
     "ADD_PHOTOS_LABEL",
+    "BUNJANG_MANAGE_URL",
     "DEFAULT_BUNJANG_URL",
+    "EDIT_MODE_EXIT_LABEL",
+    "EDIT_MODE_LABEL",
     "EXCEL_UPLOAD_INPUT_SELECTOR",
     "EXCEL_UPLOAD_LABEL",
     "GRID_IMAGE_CELL_SELECTOR",
@@ -34,8 +51,19 @@ __all__ = [
     "IMAGE_UPLOAD_LABEL",
     "IMAGE_UPLOAD_POPUP_MARKER",
     "IMPOSSIBLE_LABEL",
+    "HIDE_PRODUCT_LABEL",
+    "MANAGE_CELLS_SELECTOR",
+    "MANAGE_HEADERS_SELECTOR",
+    "MANAGE_NAME_INPUT_SELECTOR",
+    "MANAGE_PRICE_INPUT_SELECTOR",
+    "MANAGE_PRODUCT_ID_BUTTON_SELECTOR",
+    "MANAGE_ROW_CHECKBOX_SELECTOR",
+    "MANAGE_ROWS_SELECTOR",
+    "MANAGE_TABLE_SELECTOR",
     "MASS_UPLOAD_HEADING",
     "NEXT_PAGE_SELECTOR",
     "POSSIBLE_LABEL",
     "SUBMIT_LABEL",
+    "SAVE_SELECTED_LABEL",
+    "SOLD_STATUS_LABEL",
 ]
