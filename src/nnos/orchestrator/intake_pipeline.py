@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,7 @@ from nnos.domain.enums import (
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
 from nnos.gpu.shot_and_rag import EmbeddingRepository
+from nnos.gpu.vram_orchestrator import GpuError
 from nnos.gpu.worker import LocalPerceptionResult
 from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
 from nnos.ledger.connection import LedgerDatabase
@@ -36,6 +38,8 @@ from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+logger = logging.getLogger(__name__)
 
 
 class IntakeGPUWorker(Protocol):
@@ -280,45 +284,67 @@ class IntakePipeline:
             payload={"photo_count": len(stored_paths), "content_uid": content_uid},
         )
 
-        perception = self._gpu.perceive_product(
-            stored_paths,
-            top_k=self._options.perception_top_k,
-            min_similarity=self._options.min_visual_similarity,
-        )
-        if len(perception) != len(stored_paths):
+        try:
+            perception = self._gpu.perceive_product(
+                stored_paths,
+                top_k=self._options.perception_top_k,
+                min_similarity=self._options.min_visual_similarity,
+            )
+        except GpuError as exc:
+            logger.warning(
+                "Local GPU perception unavailable for SKU %s; falling back to "
+                "OpenRouter INTAKE analysis: %s",
+                sku.sku_id,
+                exc,
+            )
+            perception = ()
+        if perception and len(perception) != len(stored_paths):
             raise RuntimeError(
                 f"GPU perception returned {len(perception)} results for "
                 f"{len(stored_paths)} photos"
             )
         result_by_path = {str(Path(item.image_path)): item for item in perception}
-        for index, path in enumerate(stored_paths):
-            result = result_by_path.get(str(path))
-            if result is None:
-                raise RuntimeError(f"GPU perception omitted input image: {path}")
-            self._skus.update_media(
-                media_ids[index],
-                shot_type=result.shot_type,
-                local_ocr_text=result.ocr_text,
-                rotation_degrees=result.rotation_degrees,
-                phash_hex=result.phash_hex,
-                is_primary=result.shot_type == ShotType.FRONT,
+        if perception:
+            for index, path in enumerate(stored_paths):
+                result = result_by_path.get(str(path))
+                if result is None:
+                    raise RuntimeError(f"GPU perception omitted input image: {path}")
+                self._skus.update_media(
+                    media_ids[index],
+                    shot_type=result.shot_type,
+                    local_ocr_text=result.ocr_text,
+                    rotation_degrees=result.rotation_degrees,
+                    phash_hex=result.phash_hex,
+                    is_primary=result.shot_type == ShotType.FRONT,
+                )
+
+        front_result = (
+            next(
+                (item for item in perception if item.shot_type == ShotType.FRONT),
+                perception[0],
+            )
+            if perception
+            else None
+        )
+        front_path = (
+            Path(front_result.image_path) if front_result is not None else stored_paths[0]
+        )
+        if front_result is not None:
+            if (
+                front_result.embedding_f16 is None
+                or front_result.embedding_model_id is None
+            ):
+                raise RuntimeError(
+                    "GPU perception did not produce the required front embedding."
+                )
+            self._embeddings.save_embedding(
+                sku.sku_id,
+                model_id=front_result.embedding_model_id,
+                front_embedding_f16=front_result.embedding_f16,
+                micro_thumb_webp=_make_micro_thumbnail(front_path),
             )
 
-        front_result = next(
-            (item for item in perception if item.shot_type == ShotType.FRONT),
-            perception[0],
-        )
-        if front_result.embedding_f16 is None or front_result.embedding_model_id is None:
-            raise RuntimeError("GPU perception did not produce the required front embedding.")
-        front_path = Path(front_result.image_path)
-        self._embeddings.save_embedding(
-            sku.sku_id,
-            model_id=front_result.embedding_model_id,
-            front_embedding_f16=front_result.embedding_f16,
-            micro_thumb_webp=_make_micro_thumbnail(front_path),
-        )
-
-        if enable_studio:
+        if enable_studio and perception:
             front_and_back: list[Path] = []
             for shot in (ShotType.FRONT, ShotType.BACK):
                 match = next((item for item in perception if item.shot_type == shot), None)
@@ -376,10 +402,11 @@ class IntakePipeline:
                     sort_order=len(stored_paths) + len(bundle.studio_results),
                 )
 
-        local_facts = front_result.label_facts
+        local_facts = front_result.label_facts if front_result is not None else None
         band_only = target_channels == (ChannelCode.BAND,)
         skip_paid = (
-            band_only
+            front_result is not None
+            and band_only
             and front_result.can_skip_paid_ai_for_band
             and local_facts is not None
             and local_facts.can_skip_paid_ai_for_band
@@ -404,23 +431,27 @@ class IntakePipeline:
                 )
                 for path in stored_paths
             ]
-            facts = {
-                "brand": front_result.detected_brand_hint,
-                "size": front_result.detected_size_hint,
-                "category": front_result.detected_category_hint,
-                "material": front_result.detected_material_hint,
-                "ocr": [item.ocr_text for item in perception if item.ocr_text],
-                "visual_rag_sold_comparables": [
-                    {
-                        "brand": match.brand,
-                        "category": match.category,
-                        "size": match.size,
-                        "sold_price_krw": match.final_sold_price_krw,
-                        "similarity": match.similarity,
-                    }
-                    for match in front_result.visual_rag_matches
-                ],
-            }
+            facts = (
+                {
+                    "brand": front_result.detected_brand_hint,
+                    "size": front_result.detected_size_hint,
+                    "category": front_result.detected_category_hint,
+                    "material": front_result.detected_material_hint,
+                    "ocr": [item.ocr_text for item in perception if item.ocr_text],
+                    "visual_rag_sold_comparables": [
+                        {
+                            "brand": match.brand,
+                            "category": match.category,
+                            "size": match.size,
+                            "sold_price_krw": match.final_sold_price_krw,
+                            "similarity": match.similarity,
+                        }
+                        for match in front_result.visual_rag_matches
+                    ],
+                }
+                if front_result is not None
+                else {"local_perception": "unavailable"}
+            )
             response = self._openrouter.call_role(
                 "writing",
                 "의류 상품 사진과 로컬 OCR/Visual RAG 근거를 바탕으로 상품 메타데이터, "
@@ -435,9 +466,13 @@ class IntakePipeline:
             ai_data = response.data
             paid_call = True
 
-        fallback_brand = front_result.detected_brand_hint
-        fallback_category = _nonempty(front_result.detected_category_hint, "기타")
-        fallback_size = _nonempty(front_result.detected_size_hint, "Free")
+        fallback_brand = front_result.detected_brand_hint if front_result else ""
+        fallback_category = _nonempty(
+            front_result.detected_category_hint if front_result else "", "기타"
+        )
+        fallback_size = _nonempty(
+            front_result.detected_size_hint if front_result else "", "Free"
+        )
         brand = _nonempty(ai_data.get("brand"), fallback_brand)
         category = _nonempty(ai_data.get("category"), fallback_category)
         size = _nonempty(ai_data.get("size"), fallback_size)
@@ -457,7 +492,7 @@ class IntakePipeline:
         condition_notes = _nonempty(ai_data.get("condition_notes"), "사진 기준 상태 확인")
         material = _nonempty(
             ai_data.get("material"),
-            front_result.detected_material_hint,
+            front_result.detected_material_hint if front_result else "",
         )
         raw_price = ai_data.get("ai_suggested_price")
         price = (
@@ -488,7 +523,9 @@ class IntakePipeline:
                 else {}
             ),
             attributes={
-                "local_visual_rag_match_count": len(front_result.visual_rag_matches),
+                "local_visual_rag_match_count": (
+                    len(front_result.visual_rag_matches) if front_result else 0
+                ),
                 "intake_ai_skipped": skip_paid,
             },
             base_list_price_krw=price,

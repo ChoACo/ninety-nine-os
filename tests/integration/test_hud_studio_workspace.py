@@ -12,7 +12,8 @@ from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.domain.entities import LiquidateTransitionCommand
-from nnos.domain.enums import GenderTarget, ShotType, SkuState
+from nnos.domain.enums import BudgetBucket, GenderTarget, ShotType, SkuState
+from nnos.gpu.vram_orchestrator import GpuError
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
@@ -389,3 +390,90 @@ def test_grouping_uses_exif_capture_time_gap(tmp_path: Path) -> None:
     groups = group_images_by_capture_time(paths)
 
     assert [len(group) for group in groups] == [2, 2]
+
+
+def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    photo = _write_photo(tmp_path / "studio-fallback.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "GPU-FALLBACK", (photo,))
+
+    class GpuWithoutOptionalDeps:
+        def perceive_product(self, _paths: object) -> object:
+            raise GpuError(
+                "SigLIP requires optional dependencies 'torch' and 'transformers'"
+            )
+
+    class OpenRouter:
+        calls: list[dict[str, object]] = []
+
+        def call_role(self, role: str, prompt: str, **kwargs: object) -> SimpleNamespace:
+            self.calls.append({"role": role, "prompt": prompt, **kwargs})
+            return SimpleNamespace(
+                data={
+                    "seo_title": "테스트 코트 M",
+                    "brand": "Fallback Brand",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "WOMEN",
+                    "condition": "사용감 적음",
+                    "color": "네이비",
+                    "material": "울",
+                    "description": "상태 좋은 테스트 코트입니다.",
+                    "ai_suggested_price": 42_000,
+                },
+                usage_id="usage-fallback",
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.gpu_worker = GpuWithoutOptionalDeps()
+    runtime.openrouter_client = OpenRouter()
+
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+
+    updated = SkuRepository(ledger_db).get_sku(sku_id)
+    assert updated is not None
+    assert updated.state == SkuState.ANALYZED
+    assert updated.brand == "Fallback Brand"
+    assert updated.category == "코트"
+    assert updated.size == "M"
+    assert updated.base_list_price_krw == 42_000
+    assert runtime.openrouter_client.calls[0]["bucket"] == BudgetBucket.INTAKE
+
+
+def test_auto_regroup_button_splits_filename_timestamp_groups_and_liquidates_source(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    capture_names = (
+        "photo_20261130_174658_a.jpg",
+        "photo_20261130_174740_b.jpg",
+        "photo_20261130_175100_c.jpg",
+        "photo_20261130_175140_d.jpg",
+    )
+    photos = tuple(_write_photo(tmp_path / name) for name in capture_names)
+    source_id = _create_photographed_sku(ledger_db, "REGROUP", photos)
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        regroup_command=runtime.regroup_studio_sku,
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+
+    workspace.regroup_button.click()
+
+    repository = SkuRepository(ledger_db)
+    regrouped = [
+        sku for sku in workspace._skus
+        if sku.sku_id != source_id and sku.state == SkuState.PHOTOGRAPHED
+    ]
+    assert len(regrouped) == 2
+    assert [len(repository.list_media(sku.sku_id)) for sku in regrouped] == [2, 2]
+    assert repository.get_sku(source_id).state == SkuState.LIQUIDATED  # type: ignore[union-attr]
+    assert messages[-1] == "자동 재분할 완료 · 2벌 생성, 기존 묶음 상품 폐기"
+    workspace.close()
+    _ = qapp

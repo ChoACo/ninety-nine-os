@@ -25,7 +25,7 @@ from nnos.gpu._studio_types import (
 )
 from nnos.gpu.label_ocr import LocalLabelFacts
 from nnos.gpu.shot_and_rag import encode_f16_vector
-from nnos.gpu.vram_orchestrator import GPUTier
+from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.gpu.worker import LocalPerceptionResult
 from nnos.ledger import LedgerDatabase, ListingRepository, OutboxRepository, SkuRepository
 from nnos.orchestrator.intake_pipeline import IntakePipeline
@@ -108,6 +108,19 @@ class FakeGpuWorker:
             studio_results=tuple(results),
             vton_outcome=VtonRenderOutcome(succeeded=False, skipped=True),
         )
+
+
+class MissingGpuDependenciesWorker(FakeGpuWorker):
+    def perceive_product(
+        self,
+        image_paths: Sequence[str | Path],
+        *,
+        top_k: int = 3,
+        min_similarity: float = 0.8,
+        timeout_sec: float | None = None,
+    ) -> tuple[LocalPerceptionResult, ...]:
+        self.perception_calls += 1
+        raise GpuError("SigLIP requires optional dependencies 'torch' and 'transformers'")
 
 
 class FakeOpenRouter:
@@ -226,3 +239,37 @@ def test_band_with_complete_local_facts_skips_paid_ai(tmp_path: Path) -> None:
         sku_id = result.created_sku_ids[0]
         assert len(ListingRepository(db).list_for_sku(sku_id)) == 1
         assert len(OutboxRepository(db).list_jobs(sku_id=sku_id)) == 1
+
+
+def test_gpu_dependency_error_falls_back_to_openrouter_intake(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "gpu-fallback.sqlite3") as db:
+        gpu = MissingGpuDependenciesWorker()
+        openrouter = FakeOpenRouter()
+        result = IntakePipeline(
+            db,
+            _storage(tmp_path),
+            gpu,
+            openrouter,  # type: ignore[arg-type]
+        ).ingest_garment_groups(
+            [_photos(tmp_path / "gpu-fallback-incoming")],
+            sourcing_cost_krw=12_000,
+            enable_studio=True,
+        )
+
+        assert result.errors == ()
+        assert len(result.created_sku_ids) == 1
+        assert result.paid_ai_calls == 1
+        assert result.local_perception_count == 0
+        assert gpu.studio_calls == 0
+        assert len(openrouter.calls) == 1
+        assert openrouter.calls[0]["bucket"] == BudgetBucket.INTAKE
+
+        sku = SkuRepository(db).get_sku(result.created_sku_ids[0])
+        assert sku is not None
+        assert sku.state == SkuState.ANALYZED
+        assert sku.brand == "BARBOUR"
+        assert sku.category == "자켓"
+        assert sku.size == "L"
+        assert sku.base_list_price_krw == 55_000

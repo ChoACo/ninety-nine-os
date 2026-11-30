@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
 from nnos.config.secure_store import SecureStore, default_secure_store_path
-from nnos.domain.entities import Sku, SkuMedia
+from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import (
     BudgetBucket,
     ChannelCode,
@@ -29,6 +30,7 @@ from nnos.domain.enums import (
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
+from nnos.gpu.vram_orchestrator import GpuError
 from nnos.gpu.worker import LocalGPUWorker
 from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
@@ -50,6 +52,8 @@ from nnos.transports.web_cdp import (
     DEFAULT_FRUITS_URL,
     WebCDPTransport,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _sha256_path(path: Path) -> str:
@@ -240,7 +244,18 @@ class NnosRuntime:
             if not originals:
                 raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
             paths = [Path(item.original_path) for item in originals]
-            local_results = self.gpu_worker.perceive_product(paths)
+            gpu_fallback = False
+            try:
+                local_results = self.gpu_worker.perceive_product(paths)
+            except GpuError as exc:
+                gpu_fallback = True
+                logger.warning(
+                    "Local GPU perception unavailable for studio SKU %s; "
+                    "falling back to OpenRouter INTAKE analysis: %s",
+                    sku_id,
+                    exc,
+                )
+                local_results = ()
             result_by_path = {str(Path(item.image_path)): item for item in local_results}
             primary_result = next(
                 (result for result in local_results if result.shot_type == ShotType.FRONT),
@@ -294,13 +309,16 @@ class NnosRuntime:
                 }
                 for result in local_results
             ]
+            analysis_bucket = (
+                BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
+            )
             response = self.openrouter_client.call_role(
                 "writing",
                 "Analyze this secondhand clothing item using image evidence and the local "
                 "classification facts. Return a Korean title, brand, category, size, "
                 "gender_target, condition, color, material, description and ai_suggested_price.\n"
                 + str(facts),
-                bucket=BudgetBucket.OPS,
+                bucket=analysis_bucket,
                 images=payloads,
                 sku_id=sku_id,
                 extra_cache_context={"studio_review": True},
@@ -335,7 +353,10 @@ class NnosRuntime:
                     SkuState.ANALYZED,
                     event_type="SKU_ANALYZED",
                     actor="studio_workspace",
-                    payload={"bucket": BudgetBucket.OPS.value, "usage_id": response.usage_id},
+                    payload={
+                        "bucket": analysis_bucket.value,
+                        "usage_id": response.usage_id,
+                    },
                 )
             updated_ids.append(sku_id)
         return tuple(updated_ids)
@@ -354,6 +375,85 @@ class NnosRuntime:
         """Persist a manually reviewed media shot classification."""
         return SkuRepository(self.db).update_media(media_id, shot_type=shot_type)
 
+    def regroup_studio_sku(self, sku_id: str) -> tuple[str, ...]:
+        """Rebuild a mistakenly merged SKU as multiple photographed products."""
+        repository = SkuRepository(self.db)
+        source = repository.get_sku(sku_id)
+        if source is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        if source.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+            raise ValueError("판매/폐기된 상품은 자동 재분할할 수 없습니다.")
+        originals = [
+            item for item in repository.list_media(sku_id)
+            if item.media_role == MediaRole.ORIGINAL
+        ]
+        if len(originals) < 2:
+            raise ValueError("자동 재분할에는 원본 사진이 2장 이상 필요합니다.")
+        by_path = {str(Path(item.original_path)): item for item in originals}
+        groups = group_images_by_capture_time(by_path)
+        if len(groups) < 2:
+            raise ValueError(
+                "촬영 시각 간격을 찾지 못해 여러 상품으로 나누지 않았습니다."
+            )
+
+        created_ids: list[str] = []
+        with self.db.write_transaction():
+            for photos in groups:
+                content_uid = compute_item_uid(photos)
+                existing = repository.get_by_content_uid(content_uid)
+                if existing is not None:
+                    raise ValueError(
+                        f"분할 대상 사진으로 이미 등록된 SKU가 있습니다: {existing.sku_code}"
+                    )
+                sku_code = f"NN-{content_uid.upper()}"
+                created = self.unit_of_work.register_sku(
+                    sku_code=sku_code,
+                    content_uid=content_uid,
+                    title=source.title,
+                    brand=source.brand,
+                    size=source.size,
+                    category=source.category,
+                    gender_target=source.gender_target,
+                    base_list_price_krw=source.base_list_price_krw,
+                    band_list_price_krw=source.band_list_price_krw,
+                    actor="studio_auto_regroup",
+                )
+                for index, path in enumerate(photos):
+                    media = by_path[str(path)]
+                    repository.add_media(
+                        sku_id=created.sku_id,
+                        original_path=media.original_path,
+                        original_sha256=media.original_sha256,
+                        shot_type=media.shot_type,
+                        media_role=MediaRole.ORIGINAL,
+                        sort_order=index,
+                        phash_hex=media.phash_hex,
+                        local_ocr_text=media.local_ocr_text,
+                        rotation_degrees=media.rotation_degrees,
+                        is_primary=index == 0,
+                        captured_at=media.captured_at,
+                    )
+                self.unit_of_work.transition_sku_state(
+                    created.sku_id,
+                    SkuState.PHOTOGRAPHED,
+                    event_type="SKU_PHOTOGRAPHED",
+                    actor="studio_auto_regroup",
+                    payload={
+                        "photo_count": len(photos),
+                        "content_uid": content_uid,
+                        "regrouped_from": sku_id,
+                    },
+                )
+                created_ids.append(created.sku_id)
+            self.unit_of_work.liquidate_sku_and_delist_all(
+                LiquidateTransitionCommand(
+                    sku_id=sku_id,
+                    actor="studio_auto_regroup",
+                    reason="automatic_capture_time_regroup",
+                )
+            )
+        return tuple(created_ids)
+
     def render_studio_sku(self, sku_id: str, mode: str) -> tuple[str, ...]:
         """Create studio cutout and optional CatVTON media through the serialized GPU worker."""
         from nnos.gpu._studio_types import StudioPipelineSpec
@@ -368,15 +468,26 @@ class NnosRuntime:
             raise ValueError("스튜디오 처리할 대표 사진이 없습니다.")
         source = Path(primary.original_path)
         output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
-        bundle = self.gpu_worker.render_studio_assets(
-            sku_id,
-            [source],
-            StudioPipelineSpec(
-                output_dir=output_dir,
-                enable_virtual_tryon=mode == "vton",
-                garment_category=sku.category,
-            ),
-        )
+        try:
+            bundle = self.gpu_worker.render_studio_assets(
+                sku_id,
+                [source],
+                StudioPipelineSpec(
+                    output_dir=output_dir,
+                    enable_virtual_tryon=mode == "vton",
+                    garment_category=sku.category,
+                ),
+            )
+        except GpuError as exc:
+            if mode != "shadow":
+                raise
+            logger.warning("Studio cutout failed; CPU fallback may be unavailable: %s", exc)
+            raise RuntimeError(
+                "CUDA 누끼를 사용할 수 없고 u2net.onnx CPU 폴백도 실패했습니다. "
+                "onnxruntime와 numpy를 설치하고 u2net.onnx 모델을 "
+                "~/.u2net/u2net.onnx에 두거나 U2NET_HOME을 설정하세요. "
+                f"상세 오류: {exc}"
+            ) from exc
         results = list(bundle.studio_results)
         if bundle.vton_result is not None:
             results.append(bundle.vton_result)

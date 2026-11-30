@@ -48,7 +48,13 @@ def _exif_capture_time(path: Path) -> datetime | None:
 
 
 def _capture_time(path: Path) -> datetime | None:
-    return _filename_capture_time(path) or _exif_capture_time(path)
+    captured = _exif_capture_time(path) or _filename_capture_time(path)
+    if captured is not None:
+        return captured
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    except OSError:
+        return None
 
 
 def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
@@ -62,11 +68,10 @@ def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
 def group_images_by_capture_time(
     paths: Iterable[str | Path],
 ) -> list[list[Path]]:
-    """Sort captures chronologically and split only at reliable 180s+ gaps.
+    """Sort captures chronologically and split at 180s+ capture-time gaps.
 
-    Filename timestamps take precedence over EXIF timestamps, matching the shell
-    grouping behavior. Images without either timestamp stay in one natural-order
-    sequence rather than being split using unstable file modification times.
+    EXIF ``DateTimeOriginal`` takes precedence over filename timestamps, followed
+    by file modification time when neither capture timestamp is available.
     """
     candidates = [Path(path) for path in paths]
     if not candidates:

@@ -40,6 +40,7 @@ AnalyzeCommand = Callable[[tuple[str, ...]], object]
 StudioCommand = Callable[[str, str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
+RegroupCommand = Callable[[str], tuple[str, ...]]
 
 
 class _InventoryList(QListWidget):
@@ -152,6 +153,7 @@ class StudioWorkspace(QWidget):
         studio_command: StudioCommand | None = None,
         save_command: SaveCommand | None = None,
         shot_type_command: ShotTypeCommand | None = None,
+        regroup_command: RegroupCommand | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
@@ -161,6 +163,7 @@ class StudioWorkspace(QWidget):
         self._studio_command = studio_command
         self._save_command = save_command
         self._shot_type_command = shot_type_command
+        self._regroup_command = regroup_command
         self._skus: list[Sku] = []
         self._media: list[SkuMedia] = []
         self._current_sku: Sku | None = None
@@ -239,6 +242,9 @@ class StudioWorkspace(QWidget):
         self.restore_button.clicked.connect(self.restore_selected_skus)
         actions.addWidget(self.restore_button)
         layout.addLayout(actions)
+        self.regroup_button = QPushButton("자동 재분할")
+        self.regroup_button.clicked.connect(self.regroup_current_sku)
+        layout.addWidget(self.regroup_button)
         return panel
 
     def _build_media_panel(self) -> QWidget:
@@ -660,6 +666,32 @@ class StudioWorkspace(QWidget):
                 )
             self.status_message.emit(f"사진을 새 상품 {created.sku_code}으로 분리했습니다.")
             self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def regroup_current_sku(self, *_args: object) -> None:
+        source = self._current_sku
+        if source is None:
+            self.status_message.emit("자동 재분할할 상품을 선택하세요.")
+            return
+        if self._regroup_command is None:
+            self.status_message.emit("자동 재분할 서비스가 연결되지 않았습니다.")
+            return
+        try:
+            created_ids = self._regroup_command(source.sku_id)
+            if not created_ids:
+                self.status_message.emit("촬영 시각 기준으로 분할된 상품이 없습니다.")
+                return
+            photographed_index = self.state_filter.findData(
+                SkuState.PHOTOGRAPHED.value
+            )
+            if photographed_index >= 0:
+                self.state_filter.setCurrentIndex(photographed_index)
+            self._current_sku = self._repository.get_sku(created_ids[0])
+            self.refresh()
+            self.status_message.emit(
+                f"자동 재분할 완료 · {len(created_ids)}벌 생성, 기존 묶음 상품 폐기"
+            )
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 

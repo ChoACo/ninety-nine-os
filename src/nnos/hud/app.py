@@ -96,6 +96,9 @@ class MissionControlWindow(QMainWindow):
             shot_type_command=(
                 runtime.update_studio_shot_type if runtime is not None else None
             ),
+            regroup_command=(
+                runtime.regroup_studio_sku if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
