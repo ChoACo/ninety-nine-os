@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.bootstrap import NnosRuntime, build_runtime
 from nnos.config.paths import StorageConfig
 from nnos.domain.entities import SoldTransitionCommand
 from nnos.domain.enums import ChannelCode
@@ -40,6 +41,7 @@ from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
 IntakeCommand = Callable[[dict[str, Any]], object]
@@ -56,6 +58,7 @@ class MissionControlWindow(QMainWindow):
         view_model: MissionControlViewModel | None = None,
         catchup_command: CatchupCommand | None = None,
         intake_command: IntakeCommand | None = None,
+        shutdown_command: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -65,6 +68,7 @@ class MissionControlWindow(QMainWindow):
         self._outbox = OutboxRepository(db)
         self._catchup_command = catchup_command
         self._intake_command = intake_command
+        self._shutdown_command = shutdown_command
         self._exception_items: dict[str, ExceptionItem] = {}
         self.view_model = view_model or MissionControlViewModel(db, self)
         self.view_model.snapshot_ready.connect(self._bind_snapshot)
@@ -279,7 +283,10 @@ class MissionControlWindow(QMainWindow):
     def closeEvent(self, event: object) -> None:
         self._refresh_timer.stop()
         self.view_model.close()
-        self._db.close()
+        if self._shutdown_command is not None:
+            self._shutdown_command()
+        else:
+            self._db.close()
         super().closeEvent(event)  # type: ignore[arg-type]
 
 
@@ -292,16 +299,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         temporary = tempfile.TemporaryDirectory(prefix="nnos-hud-smoke-")
         db_path = Path(temporary.name) / "smoke.sqlite3"
-        db = LedgerDatabase(db_path)
+        storage = StorageConfig.load(
+            app_root=temporary.name,
+            ledger_db_path=db_path,
+        )
     else:
         storage = StorageConfig.load()
-        storage.ensure_directories()
-        db = LedgerDatabase(storage.ledger_db_path)
         temporary = None
 
+    runtime: NnosRuntime = build_runtime(storage)
     application: QApplication = QApplication.instance() or QApplication(list(sys.argv[:1]))
     application.setStyleSheet(DARK_MONOCHROME_QSS)
-    window = MissionControlWindow(db)
+    window = MissionControlWindow(
+        runtime.db,
+        catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
+        intake_command=runtime.run_intake,
+        shutdown_command=runtime.shutdown,
+    )
     window.show()
     if args.smoke_test:
         application.processEvents()
