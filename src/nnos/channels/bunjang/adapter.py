@@ -487,11 +487,21 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             )
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
+        if not active_listings:
+            return ()
         with self.transport.acquire_session("bunjang_sync_sold"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()
             if not self._is_manage_url(page.url):
                 page.goto(BUNJANG_MANAGE_URL)
+            page.wait_for_selector(
+                MANAGE_ROWS_SELECTOR, state="attached", timeout=10_000
+            )
+            page.wait_for_selector(
+                f"{MANAGE_ROWS_SELECTOR} {MANAGE_CELLS_SELECTOR}",
+                state="attached",
+                timeout=10_000,
+            )
             columns = self._manage_columns(page)
             by_remote_id = {
                 item.remote_listing_id: item for item in active_listings if item.remote_listing_id

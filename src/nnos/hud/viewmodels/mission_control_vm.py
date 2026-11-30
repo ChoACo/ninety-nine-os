@@ -66,6 +66,7 @@ class CheckpointSnapshot:
     status: str
     succeeded: bool
     last_planned_for_date: str | None
+    detail: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +192,7 @@ class MissionControlViewModel(QObject):
             )
             checkpoint_rows = conn.execute(
                 """
-                SELECT task_key, status, last_planned_for_date
+                SELECT task_key, status, last_planned_for_date, detail_json
                 FROM scheduler_checkpoints;
                 """
             ).fetchall()
@@ -214,6 +215,7 @@ class MissionControlViewModel(QObject):
                         and checkpoint_by_key[key]["last_planned_for_date"] is not None
                         else None
                     ),
+                    detail=self._checkpoint_error_detail(checkpoint_by_key.get(key)),
                 )
                 for key in CHECKPOINT_KEYS
             )
@@ -241,6 +243,18 @@ class MissionControlViewModel(QObject):
             next_day_10am_reserved=next_day_reserved,
             exceptions=exceptions,
         )
+
+    @staticmethod
+    def _checkpoint_error_detail(row: sqlite3.Row | None) -> str:
+        if row is None or str(row["status"]) != "FAILED":
+            return ""
+        try:
+            detail = json.loads(str(row["detail_json"]))
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(detail, dict):
+            return ""
+        return str(detail.get("error") or detail.get("message") or "").strip()
 
     @staticmethod
     def _budget_snapshot(bucket: str, committed: int) -> BudgetBucketSnapshot:

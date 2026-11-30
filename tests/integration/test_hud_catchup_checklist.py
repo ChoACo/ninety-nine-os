@@ -5,7 +5,11 @@ from datetime import datetime
 from nnos.domain.entities import KST, kst_week_key
 from nnos.domain.enums import BudgetBucket, SchedulerTaskStatus
 from nnos.hud.app import MissionControlWindow
-from nnos.hud.viewmodels.mission_control_vm import CHECKPOINT_KEYS, MissionControlViewModel
+from nnos.hud.viewmodels.mission_control_vm import (
+    CHECKPOINT_KEYS,
+    MissionControlViewModel,
+)
+from nnos.hud.views.dashboard_view import DashboardView
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 
 
@@ -53,3 +57,28 @@ def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
         assert window.budget_labels["ops"].text() == "OPS $5.00/$5"
     finally:
         window.close()
+        vm.close()
+
+
+def test_failed_catchup_checkpoint_shows_actual_error(
+    qapp: object, ledger_db: object
+) -> None:
+    now = datetime(2026, 12, 1, 18, 0, tzinfo=KST)
+    error = "TimeoutError: 번개장터 관리 행을 10초 안에 불러오지 못했습니다."
+    CheckpointRepository(ledger_db).upsert_checkpoint(
+        "SYNC_SOLD_ALL",
+        status=SchedulerTaskStatus.FAILED,
+        detail={"error": error},
+    )
+    view = DashboardView()
+    vm = MissionControlViewModel(ledger_db, clock=lambda: now)
+
+    view.bind(vm.read_snapshot())
+
+    label, badge = view.checkpoint_rows["SYNC_SOLD_ALL"]
+    assert error in label.text()
+    assert label.toolTip() == error
+    assert badge.toolTip() == error
+    view.close()
+    vm.close()
+    _ = qapp

@@ -1263,6 +1263,8 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
             for item in source_listings
             if item.channel_code == ChannelCode.BAND and item.account_id == self.account_id
         ]
+        if not candidates_to_track:
+            return ()
 
         visited_urls: list[str] = []
         expanded_urls: list[str] = []

@@ -163,6 +163,7 @@ class FakeWebTransport:
 
     def __init__(self, page: FakePage) -> None:
         self.page = page
+        self.session_count = 0
         self.health = TransportHealth(
             kind=TransportKind.WEB_CDP,
             transport_id=self.transport_id,
@@ -174,6 +175,7 @@ class FakeWebTransport:
     @contextmanager
     def acquire_session(self, purpose: str) -> Any:
         _ = purpose
+        self.session_count += 1
         yield None
 
     def ensure_single_tab(self) -> None:
@@ -541,7 +543,7 @@ def test_sync_sold_reads_sold_badges_links_and_prices_from_my_page() -> None:
     expected = [card for card in page.cards if card["sold"]]
     adapter = FruitsAdapter(transport=FakeWebTransport(page))  # type: ignore[arg-type]
 
-    signals = adapter.sync_sold()
+    signals = adapter.sync_sold((_fruits_listing("tracked-live"),))
 
     assert page.goto_history == [FRUITS_MANAGE_URL]
     assert len(signals) == len(expected)
@@ -552,6 +554,16 @@ def test_sync_sold_reads_sold_badges_links_and_prices_from_my_page() -> None:
     )
     assert signals[0].raw_metadata["badge"] == "SOLD"
     assert signals[0].raw_metadata["title"] == expected[0]["title"]
+
+
+def test_sync_sold_empty_tracked_listings_returns_without_opening_browser() -> None:
+    page = _operation_page()
+    transport = FakeWebTransport(page)
+    adapter = FruitsAdapter(transport=transport)  # type: ignore[arg-type]
+
+    assert adapter.sync_sold() == ()
+    assert transport.session_count == 0
+    assert page.goto_history == []
 
 
 def test_update_price_uses_product_edit_price_and_top_update_button() -> None:

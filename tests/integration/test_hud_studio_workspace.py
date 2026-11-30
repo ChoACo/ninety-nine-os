@@ -8,9 +8,10 @@ from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QMessageBox
+from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
-from nnos.bootstrap import NnosRuntime
+from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
+from nnos.domain.entities import LiquidateTransitionCommand
 from nnos.domain.enums import GenderTarget, ShotType, SkuState
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
@@ -267,10 +268,112 @@ def test_import_studio_folder_splits_groups_at_capture_time_gap(
     runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
     runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
 
-    created = runtime.import_studio_folder(tmp_path)
+    result = runtime.import_studio_folder(tmp_path)
 
-    assert len(created) == 2
-    assert [len(SkuRepository(ledger_db).list_media(sku_id)) for sku_id in created] == [2, 2]
+    assert len(result.created_sku_ids) == 2
+    assert [
+        len(SkuRepository(ledger_db).list_media(sku_id))
+        for sku_id in result.created_sku_ids
+    ] == [2, 2]
+
+
+def test_folder_import_feedback_selects_first_item_and_restores_liquidated_duplicate(
+    qapp: object,
+    ledger_db: LedgerDatabase,
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    _write_photo(folder / "single-garment.jpg")
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        folder_import=runtime.import_studio_folder,
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QFileDialog, "getExistingDirectory", lambda *_args: str(folder)
+    )
+
+    workspace._choose_folder()
+
+    created_sku = next(sku for sku in workspace._skus if sku.state == SkuState.PHOTOGRAPHED)
+    assert workspace.inventory_list.currentItem().data(256) == created_sku.sku_id
+    assert messages[-1] == "불러오기 완료 · 신규 1벌, 기존 중복 0벌 스킵"
+
+    runtime.unit_of_work.liquidate_sku_and_delist_all(
+        LiquidateTransitionCommand(
+            sku_id=created_sku.sku_id,
+            actor="studio_test",
+            reason="restore-test",
+        )
+    )
+    workspace.refresh()
+    guidance: list[str] = []
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "information",
+        lambda _parent, _title, text: guidance.append(text),
+    )
+    workspace._choose_folder()
+
+    assert messages[-1] == "불러오기 완료 · 신규 0벌, 기존 중복 1벌(폐기 포함) 스킵"
+    assert guidance == [
+        (
+            "이미 폐기된 상품 1벌이 있습니다. 상단 필터를 '폐기'로 바꾸어 "
+            "복구하거나 새 폴더를 선택하세요."
+        )
+    ]
+    disposed_index = workspace.state_filter.findData(SkuState.LIQUIDATED.value)
+    workspace.state_filter.setCurrentIndex(disposed_index)
+    workspace.inventory_list.setCurrentRow(0)
+    assert workspace.restore_button.isEnabled()
+
+    workspace.restore_selected_skus()
+
+    restored = SkuRepository(ledger_db).get_sku(created_sku.sku_id)
+    assert restored is not None and restored.state == SkuState.PHOTOGRAPHED
+    photographed_index = workspace.state_filter.findData(SkuState.PHOTOGRAPHED.value)
+    workspace.state_filter.setCurrentIndex(photographed_index)
+    assert workspace.inventory_list.count() == 1
+    assert any(
+        event.event_type == "SKU_RESTORED_FROM_LIQUIDATED"
+        for event in LedgerUnitOfWork(ledger_db).list_events(created_sku.sku_id)
+    )
+    workspace.close()
+    _ = qapp
+
+
+def test_folder_import_feedback_includes_per_group_error_reason(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path, monkeypatch: object
+) -> None:
+    error = "bad.jpg: PermissionError: 파일을 읽을 수 없습니다."
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        folder_import=lambda _folder: StudioFolderImportResult(
+            created_sku_ids=(),
+            duplicate_count=0,
+            liquidated_duplicate_count=0,
+            errors=(error,),
+        ),
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QFileDialog, "getExistingDirectory", lambda *_args: str(tmp_path)
+    )
+
+    workspace._choose_folder()
+
+    assert messages[-1] == f"불러오기 완료 · 신규 0벌, 기존 중복 0벌 스킵 · 오류 1건: {error}"
+    workspace.close()
+    _ = qapp
 
 
 def test_grouping_uses_exif_capture_time_gap(tmp_path: Path) -> None:

@@ -538,6 +538,7 @@ class _ManagePage:
         self.dialog_accepted = False
         self.dialog_listeners: list[Any] = []
         self.status_change_clicks = 0
+        self.waits: list[tuple[str, int]] = []
 
     def locator(self, selector: str) -> _ManageLocator:
         return _ManageLocator(self, selector)
@@ -557,6 +558,12 @@ class _ManagePage:
     def goto(self, url: str) -> None:
         self.url = url
 
+    def wait_for_selector(
+        self, selector: str, *, state: str, timeout: int
+    ) -> None:
+        assert state == "attached"
+        self.waits.append((selector, timeout))
+
 
 class _ManageTransport:
     kind = TransportKind.WEB_CDP
@@ -564,10 +571,12 @@ class _ManageTransport:
 
     def __init__(self, page: _ManagePage) -> None:
         self.page = page
+        self.session_count = 0
 
     @contextmanager
     def acquire_session(self, purpose: str):
         _ = purpose
+        self.session_count += 1
         yield object()
 
     def ensure_single_tab(self) -> None:
@@ -625,14 +634,31 @@ def test_manage_selectors_match_captured_read_and_edit_dom() -> None:
 
 def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
-    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+    transport = _ManageTransport(page)
+    remote_id = str(page.rows[0]["상품번호"])
+    adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
 
-    signals = adapter.sync_sold()
+    signals = adapter.sync_sold((_managed_listing(remote_id),))
 
     assert len(signals) == 1
     assert signals[0].remote_listing_id == page.rows[0]["상품번호"]
     assert signals[0].final_sold_price_krw == int(page.rows[0]["가격"])
     assert signals[0].raw_metadata["title"] == page.rows[0]["상품명"]
+    assert page.waits == [
+        (MANAGE_ROWS_SELECTOR, 10_000),
+        (f"{MANAGE_ROWS_SELECTOR} {MANAGE_CELLS_SELECTOR}", 10_000),
+    ]
+    assert transport.session_count == 1
+
+
+def test_sync_sold_empty_tracked_listings_returns_without_opening_browser() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
+    transport = _ManageTransport(page)
+    adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
+
+    assert adapter.sync_sold() == ()
+    assert transport.session_count == 0
+    assert page.waits == []
 
 
 def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None:

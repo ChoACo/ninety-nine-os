@@ -60,6 +60,16 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class StudioFolderImportResult:
+    """Counts and diagnostics for one studio-folder import attempt."""
+
+    created_sku_ids: tuple[str, ...]
+    duplicate_count: int
+    liquidated_duplicate_count: int
+    errors: tuple[str, ...] = ()
+
+
 @dataclass(slots=True)
 class NnosRuntime:
     """Owned application services and their shared SSOT infrastructure."""
@@ -113,11 +123,11 @@ class NnosRuntime:
             enable_vton=bool(payload.get("enable_vton", False)),
         )
 
-    def import_studio_folder(self, directory: Path) -> tuple[str, ...]:
+    def import_studio_folder(self, directory: Path) -> StudioFolderImportResult:
         """Group and register photos as PHOTOGRAPHED SKUs without publishing them."""
         if not directory.is_dir():
             raise ValueError(f"촬영 폴더를 찾을 수 없습니다: {directory}")
-        supported = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+        supported = {".jpg", ".jpeg", ".png", ".webp"}
         ignored_markers = ("원본사진", "확인요망", "확인 요망 상품", ".ninety-nine-studio")
         derived_suffixes = ("_studio.jpg", "_studio.png", "_studio_tmp.jpg", "_clean.jpg")
 
@@ -157,41 +167,63 @@ class NnosRuntime:
 
         repository = SkuRepository(self.db)
         created: list[str] = []
+        duplicate_count = 0
+        liquidated_duplicate_count = 0
+        errors: list[str] = []
         for photos in groups:
-            uid = compute_item_uid(photos)
-            if repository.content_uid_exists(uid):
-                continue
-            sku_code = f"NN-{uid.upper()}"
-            sku = self.unit_of_work.register_sku(
-                sku_code=sku_code,
-                content_uid=uid,
-                title=(photos[0].parent.name if photos[0].parent != directory else ""),
-                actor="studio_folder_import",
-            )
-            product_dir = self.storage.hot_media_root / sku_code / "originals"
-            product_dir.mkdir(parents=True, exist_ok=True)
-            for index, source in enumerate(photos):
-                destination = product_dir / f"{index:03d}_{source.name}"
-                shutil.copy2(source, destination)
-                digest = _sha256_path(destination)
-                repository.add_media(
-                    sku_id=sku.sku_id,
-                    original_path=str(destination),
-                    original_sha256=digest,
-                    shot_type=ShotType.ETC,
-                    media_role=MediaRole.ORIGINAL,
-                    sort_order=index,
-                    is_primary=index == 0,
+            try:
+                uid = compute_item_uid(photos)
+                existing = repository.get_by_content_uid(uid)
+                if existing is not None:
+                    duplicate_count += 1
+                    if existing.state == SkuState.LIQUIDATED:
+                        liquidated_duplicate_count += 1
+                    continue
+                sku_code = f"NN-{uid.upper()}"
+                with self.db.write_transaction():
+                    sku = self.unit_of_work.register_sku(
+                        sku_code=sku_code,
+                        content_uid=uid,
+                        title=(
+                            photos[0].parent.name
+                            if photos[0].parent != directory
+                            else ""
+                        ),
+                        actor="studio_folder_import",
+                    )
+                    product_dir = self.storage.hot_media_root / sku_code / "originals"
+                    product_dir.mkdir(parents=True, exist_ok=True)
+                    for index, source in enumerate(photos):
+                        destination = product_dir / f"{index:03d}_{source.name}"
+                        shutil.copy2(source, destination)
+                        digest = _sha256_path(destination)
+                        repository.add_media(
+                            sku_id=sku.sku_id,
+                            original_path=str(destination),
+                            original_sha256=digest,
+                            shot_type=ShotType.ETC,
+                            media_role=MediaRole.ORIGINAL,
+                            sort_order=index,
+                            is_primary=index == 0,
+                        )
+                    self.unit_of_work.transition_sku_state(
+                        sku.sku_id,
+                        SkuState.PHOTOGRAPHED,
+                        event_type="SKU_PHOTOGRAPHED",
+                        actor="studio_folder_import",
+                        payload={"photo_count": len(photos), "content_uid": uid},
+                    )
+                created.append(sku.sku_id)
+            except Exception as exc:
+                errors.append(
+                    f"{photos[0].parent.name}/{photos[0].name}: {type(exc).__name__}: {exc}"
                 )
-            self.unit_of_work.transition_sku_state(
-                sku.sku_id,
-                SkuState.PHOTOGRAPHED,
-                event_type="SKU_PHOTOGRAPHED",
-                actor="studio_folder_import",
-                payload={"photo_count": len(photos), "content_uid": uid},
-            )
-            created.append(sku.sku_id)
-        return tuple(created)
+        return StudioFolderImportResult(
+            created_sku_ids=tuple(created),
+            duplicate_count=duplicate_count,
+            liquidated_duplicate_count=liquidated_duplicate_count,
+            errors=tuple(errors),
+        )
 
     def analyze_studio_skus(self, sku_ids: tuple[str, ...]) -> tuple[str, ...]:
         """Run local shot classification and budget-governed product analysis."""

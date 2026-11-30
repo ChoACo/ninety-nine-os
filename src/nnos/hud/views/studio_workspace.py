@@ -221,6 +221,7 @@ class StudioWorkspace(QWidget):
             QListWidget.SelectionMode.ExtendedSelection
         )
         self.inventory_list.currentItemChanged.connect(self._select_sku)
+        self.inventory_list.itemSelectionChanged.connect(self._update_restore_button)
         self.inventory_list.delete_pressed.connect(self.delete_selected_skus)
         layout.addWidget(self.inventory_list, 1)
         actions = QHBoxLayout()
@@ -233,6 +234,10 @@ class StudioWorkspace(QWidget):
         self.delete_button = QPushButton("삭제")
         self.delete_button.clicked.connect(self.delete_selected_skus)
         actions.addWidget(self.delete_button)
+        self.restore_button = QPushButton("복구")
+        self.restore_button.setEnabled(False)
+        self.restore_button.clicked.connect(self.restore_selected_skus)
+        actions.addWidget(self.restore_button)
         layout.addLayout(actions)
         return panel
 
@@ -414,6 +419,7 @@ class StudioWorkspace(QWidget):
             self._current_sku = None
             self._media = []
             self._render_media()
+        self._update_restore_button()
 
     def _choose_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 불러오기")
@@ -424,7 +430,76 @@ class StudioWorkspace(QWidget):
             return
         try:
             result = self._folder_import(Path(folder))
-            self.status_message.emit(f"촬영 폴더 등록 완료: {result}")
+            created_ids = getattr(result, "created_sku_ids", result)
+            if not isinstance(created_ids, (tuple, list)):
+                created_ids = ()
+            created = tuple(str(sku_id) for sku_id in created_ids)
+            duplicate_count = int(getattr(result, "duplicate_count", 0))
+            liquidated_duplicate_count = int(
+                getattr(result, "liquidated_duplicate_count", 0)
+            )
+            errors = tuple(str(error) for error in getattr(result, "errors", ()))
+            message = f"불러오기 완료 · 신규 {len(created)}벌"
+            if liquidated_duplicate_count:
+                message += f", 기존 중복 {duplicate_count}벌(폐기 포함) 스킵"
+            else:
+                message += f", 기존 중복 {duplicate_count}벌 스킵"
+            if errors:
+                message += f" · 오류 {len(errors)}건: {'; '.join(errors[:2])}"
+                if len(errors) > 2:
+                    message += f" 외 {len(errors) - 2}건"
+            if created:
+                filter_data = self.state_filter.currentData()
+                if filter_data not in ("", "ACTIVE", SkuState.PHOTOGRAPHED.value):
+                    photographed_index = self.state_filter.findData(
+                        SkuState.PHOTOGRAPHED.value
+                    )
+                    if photographed_index >= 0:
+                        self.state_filter.setCurrentIndex(photographed_index)
+                self._current_sku = self._repository.get_sku(created[0])
+            self.refresh()
+            self.status_message.emit(message)
+            if not created and liquidated_duplicate_count:
+                guidance = (
+                    f"이미 폐기된 상품 {liquidated_duplicate_count}벌이 있습니다. "
+                    "상단 필터를 '폐기'로 바꾸어 복구하거나 새 폴더를 선택하세요."
+                )
+                QMessageBox.information(self, "이미 폐기된 상품", guidance)
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _update_restore_button(self, *_args: object) -> None:
+        if not hasattr(self, "restore_button"):
+            return
+        state_filter = str(self.state_filter.currentData() or "")
+        eligible_filter = state_filter in {"", SkuState.LIQUIDATED.value}
+        selected_ids = self._selected_ids()
+        selected_skus = [
+            self._repository.get_sku(sku_id) for sku_id in selected_ids
+        ]
+        self.restore_button.setEnabled(
+            eligible_filter
+            and bool(selected_skus)
+            and all(
+                sku is not None and sku.state == SkuState.LIQUIDATED
+                for sku in selected_skus
+            )
+        )
+
+    def restore_selected_skus(self, *_args: object) -> None:
+        sku_ids = self._selected_ids()
+        if not self.restore_button.isEnabled() or not sku_ids:
+            self.status_message.emit("복구할 폐기 상품을 선택하세요.")
+            return
+        try:
+            restored: list[str] = []
+            with self._uow.db.write_transaction():
+                for sku_id in sku_ids:
+                    sku = self._uow.restore_liquidated_sku(
+                        sku_id, actor="studio_workspace"
+                    )
+                    restored.append(sku.sku_code)
+            self.status_message.emit(f"폐기 상품 {len(restored)}개를 촬영 상태로 복구했습니다.")
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")

@@ -120,14 +120,21 @@ class DashboardView(QWidget):
         for key, (label, badge) in self.checkpoint_rows.items():
             checkpoint = checkpoints[key]
             status = checkpoint.status
+            detail = checkpoint.detail.strip() if status == "FAILED" else ""
             if key == "BAND_NEXT_DAY_10AM_RESERVE" and checkpoint.succeeded:
                 date_suffix = (
                     f" · {checkpoint.last_planned_for_date}"
                     if checkpoint.last_planned_for_date
                     else ""
                 )
-                label.setText(f"{_CHECKPOINT_LABELS[key]}{date_suffix}")
+                label_text = f"{_CHECKPOINT_LABELS[key]}{date_suffix}"
             else:
-                label.setText(_CHECKPOINT_LABELS[key])
+                label_text = _CHECKPOINT_LABELS[key]
+            if detail:
+                short_detail = detail if len(detail) <= 90 else f"{detail[:87]}…"
+                label_text = f"{label_text} · {short_detail}"
+            label.setText(label_text)
+            label.setToolTip(detail)
+            badge.setToolTip(detail)
             badge.set_status(status)
         self.catchup_button.setEnabled(True)

@@ -460,6 +460,8 @@ class FruitsAdapter(ChannelAdapter[WebCDPTransport]):
         self,
         active_listings: Sequence[ChannelListing] = (),
     ) -> tuple[SoldSignal, ...]:
+        if not active_listings:
+            return ()
         with self.transport.acquire_session("fruits_sync_sold"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()

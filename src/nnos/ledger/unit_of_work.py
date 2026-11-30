@@ -411,6 +411,64 @@ class LedgerUnitOfWork:
             )
             return self._fetch_sku_or_raise(conn, sku_id)
 
+    def restore_liquidated_sku(self, sku_id: str, *, actor: str) -> Sku:
+        """Audited operator override that restores a liquidated SKU for studio reuse.
+
+        SOLD remains immutable. This explicit recovery path deliberately does not
+        widen the normal lifecycle graph and requires retained original media.
+        """
+        now_str = kst_now_iso()
+        correlation_id = generate_id("cor")
+        with self.db.write_transaction() as conn:
+            current = self._fetch_sku_or_raise(conn, sku_id)
+            if current.state != SkuState.LIQUIDATED:
+                raise InventoryAlreadyLockedError(
+                    f"SKU {sku_id} is not restorable from {current.state.value}"
+                )
+            media_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM sku_media
+                    WHERE sku_id = ? AND media_role = 'ORIGINAL';
+                    """,
+                    (sku_id,),
+                ).fetchone()[0]
+            )
+            if media_count == 0:
+                raise ValueError(f"SKU {sku_id} has no retained original photos to restore")
+            cursor = conn.execute(
+                """
+                UPDATE skus
+                SET state = ?, liquidated_at = NULL,
+                    lock_version = lock_version + 1, updated_at = ?
+                WHERE sku_id = ? AND lock_version = ? AND state = ?;
+                """,
+                (
+                    SkuState.PHOTOGRAPHED.value,
+                    now_str,
+                    sku_id,
+                    current.lock_version,
+                    SkuState.LIQUIDATED.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise OptimisticLockError(f"Concurrent modification detected on {sku_id}")
+            self._append_event(
+                conn,
+                sku_id=sku_id,
+                from_state=SkuState.LIQUIDATED,
+                to_state=SkuState.PHOTOGRAPHED,
+                event_type="SKU_RESTORED_FROM_LIQUIDATED",
+                actor=actor,
+                correlation_id=correlation_id,
+                payload={
+                    "reason": "operator_restore_for_studio_reuse",
+                    "photo_count": media_count,
+                },
+                created_at=now_str,
+            )
+            return self._fetch_sku_or_raise(conn, sku_id)
+
     def record_sold_and_lock_channels(
         self,
         command: SoldTransitionCommand,
