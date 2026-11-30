@@ -1,0 +1,529 @@
+"""Serial isolated ``LocalGPUWorker`` and Tier A/B/C domain-GPU contracts (Layer 1.5).
+
+All local GPU work (SigLIP shot classification, Visual RAG vector extraction, Label OCR,
+BiRefNet studio segmentation + natural shadow, and optional CatVTON virtual try-on) executes
+serially on a single dedicated worker thread that exclusively owns ``VRAMOrchestrator``.
+
+Any CUDA Out-Of-Memory failure triggers immediate ``unload_all()`` recovery on the GPU thread
+and surfaces a clean ``GpuOomError`` while keeping the worker alive for subsequent jobs.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from nnos.domain.enums import ChannelCode, GenderTarget, MediaRole, ShotType
+from nnos.gpu.vram_orchestrator import (
+    CudaBackend,
+    GpuError,
+    GpuModelHandle,
+    GpuOomError,
+    GPUTier,
+    VramInsufficientError,
+    VRAMOrchestrator,
+    VramSnapshot,
+)
+
+logger = logging.getLogger(__name__)
+
+_VALID_ROTATION_DEGREES: frozenset[int] = frozenset({0, 90, 180, 270})
+
+
+class GpuWorkerShutdownError(GpuError):
+    """Raised when a job is submitted to a ``LocalGPUWorker`` that has already shut down."""
+
+
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Detect PyTorch/CUDA Out-Of-Memory exceptions without importing ``torch``."""
+    if isinstance(exc, VramInsufficientError):
+        return False
+    if isinstance(exc, GpuOomError):
+        return True
+
+    cls_name = type(exc).__name__.casefold()
+    if "outofmemory" in cls_name or "cudaoom" in cls_name:
+        return True
+
+    if isinstance(exc, RuntimeError | MemoryError):
+        msg = str(exc).casefold()
+        if any(
+            phrase in msg
+            for phrase in (
+                "cuda out of memory",
+                "cuda error: out of memory",
+                "vram out of memory",
+                "gpu out of memory",
+                "cublas_status_alloc_failed",
+                "cudnn_status_alloc_failed",
+            )
+        ):
+            return True
+        if "out of memory" in msg and any(
+            token in msg for token in ("cuda", "gpu", "vram", "torch", "cublas", "cudnn", "alloc")
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class VisualRAGMatch:
+    """Historical SKU match retrieved via local SigLIP embedding cosine similarity."""
+
+    sku_id: str
+    similarity: float
+    brand: str = ""
+    category: str = ""
+    size: str = ""
+    gender_target: GenderTarget | None = None
+    final_sold_price_krw: int | None = None
+    base_list_price_krw: int | None = None
+    sold_channel: ChannelCode | None = None
+
+    def __post_init__(self) -> None:
+        if not self.sku_id.strip():
+            raise ValueError("VisualRAGMatch.sku_id must be non-empty")
+        if not (-1.000_1 <= self.similarity <= 1.000_1):
+            raise ValueError(
+                f"VisualRAGMatch.similarity must be within [-1.0, 1.0], got {self.similarity}"
+            )
+        if self.final_sold_price_krw is not None and (
+            isinstance(self.final_sold_price_krw, bool) or self.final_sold_price_krw < 0
+        ):
+            raise ValueError(
+                f"final_sold_price_krw must be a non-negative integer KRW, "
+                f"got {self.final_sold_price_krw!r}"
+            )
+        if self.base_list_price_krw is not None and (
+            isinstance(self.base_list_price_krw, bool) or self.base_list_price_krw < 0
+        ):
+            raise ValueError(
+                f"base_list_price_krw must be a non-negative integer KRW, "
+                f"got {self.base_list_price_krw!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class LocalPerceptionResult:
+    """Tier-A local GPU perception output (SigLIP shot classification + OCR + Visual RAG)."""
+
+    image_path: str
+    shot_type: ShotType
+    shot_confidence: float
+    rotation_degrees: int = 0
+    ocr_text: str = ""
+    ocr_confidence: float = 0.0
+    detected_brand_hint: str = ""
+    detected_size_hint: str = ""
+    detected_material_hint: str = ""
+    phash_hex: str | None = None
+    embedding_model_id: str | None = None
+    embedding_f16: bytes | None = None
+    visual_rag_matches: tuple[VisualRAGMatch, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.image_path.strip():
+            raise ValueError("LocalPerceptionResult.image_path must be non-empty")
+        if not (0.0 <= self.shot_confidence <= 1.0):
+            raise ValueError(
+                f"shot_confidence must be in [0.0, 1.0], got {self.shot_confidence}"
+            )
+        if not (0.0 <= self.ocr_confidence <= 1.0):
+            raise ValueError(
+                f"ocr_confidence must be in [0.0, 1.0], got {self.ocr_confidence}"
+            )
+        if self.rotation_degrees not in _VALID_ROTATION_DEGREES:
+            raise ValueError(
+                f"rotation_degrees must be one of {sorted(_VALID_ROTATION_DEGREES)}, "
+                f"got {self.rotation_degrees}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class StudioRenderSpec:
+    """Input specification for Tier-B (BiRefNet shadow) and Tier-C (CatVTON) studio plugins."""
+
+    sku_id: str
+    source_image_path: Path
+    output_image_path: Path
+    media_role: MediaRole = MediaRole.STUDIO_SHADOW
+    canvas_width: int = 1_200
+    canvas_height: int = 1_200
+    background_rgb: tuple[int, int, int] = (255, 255, 255)
+    padding_ratio: float = 0.08
+    enable_natural_shadow: bool = True
+    shadow_opacity: float = 0.22
+    garment_category: str = ""
+    person_reference_path: Path | None = None
+    seed: int = 42
+    extra_options: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.sku_id.strip():
+            raise ValueError("StudioRenderSpec.sku_id must be non-empty")
+        if self.media_role == MediaRole.ORIGINAL:
+            raise ValueError(
+                "StudioRenderSpec.media_role must be STUDIO_SHADOW or STUDIO_VTON, not ORIGINAL"
+            )
+        if self.canvas_width < 64 or self.canvas_height < 64:
+            raise ValueError(
+                f"Canvas dimensions must be >= 64x64, got {self.canvas_width}x{self.canvas_height}"
+            )
+        if len(self.background_rgb) != 3 or any(not (0 <= ch <= 255) for ch in self.background_rgb):
+            raise ValueError(f"background_rgb must be 3 ints in 0..255, got {self.background_rgb}")
+        if not (0.0 <= self.padding_ratio < 0.5):
+            raise ValueError(f"padding_ratio must be in [0.0, 0.5), got {self.padding_ratio}")
+        if not (0.0 <= self.shadow_opacity <= 1.0):
+            raise ValueError(f"shadow_opacity must be in [0.0, 1.0], got {self.shadow_opacity}")
+
+
+@dataclass(frozen=True, slots=True)
+class StudioRenderResult:
+    """Output artifact metadata returned by a ``StudioPlugin`` render pass."""
+
+    output_image_path: Path
+    output_sha256: str
+    media_role: MediaRole
+    plugin_id: str
+    tier: GPUTier
+    elapsed_ms: int = 0
+
+
+@runtime_checkable
+class StudioPlugin(GpuModelHandle, Protocol):
+    """Pluggable GPU studio renderer contract (PR-2.3 BiRefNet / PR-2.4 CatVTON)."""
+
+    @property
+    def media_role(self) -> MediaRole:
+        """Derivative media role produced by this plugin (``STUDIO_SHADOW`` or ``STUDIO_VTON``)."""
+        ...
+
+    def render(self, spec: StudioRenderSpec) -> StudioRenderResult:
+        """Execute studio rendering on a loaded plugin and write ``spec.output_image_path``."""
+        ...
+
+
+@runtime_checkable
+class GPUWorkerProtocol(Protocol):
+    """Process/thread isolation boundary for serialized local GPU execution."""
+
+    def submit[T](self, tier: GPUTier, fn: Callable[[], T]) -> T:
+        """Execute ``fn`` serially under ``tier`` and return its result."""
+        ...
+
+    def vram_snapshot_mb(self) -> VramSnapshot:
+        """Return current GPU memory telemetry in MiB."""
+        ...
+
+    def unload_all(self) -> tuple[str, ...]:
+        """Force-unload all resident models and empty the CUDA cache."""
+        ...
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Drain queued work, release GPU resources, and terminate the isolated worker."""
+        ...
+
+
+@dataclass(slots=True)
+class _WorkerTask:
+    tier: GPUTier
+    fn: Callable[[], Any]
+    future: Future[Any]
+    switch_before_run: bool = True
+
+
+class _ShutdownSentinel:
+    def __init__(self, *, unload_models: bool) -> None:
+        self.unload_models = unload_models
+
+
+class LocalGPUWorker:
+    """Single-thread FIFO GPU worker guaranteeing exclusive ``VRAMOrchestrator`` control.
+
+    - Serializes all CUDA kernel execution, model loading/unloading, and cache flushes onto
+      one dedicated daemon thread so CUDA thread-local stream state is never contended.
+    - Automatically runs ``evict_idle()`` on the worker thread when idle.
+    - Intercepts CUDA Out-Of-Memory failures, immediately invokes ``unload_all()`` to recover
+      VRAM to a clean state, and raises ``GpuOomError`` to the caller without killing the worker.
+    """
+
+    def __init__(
+        self,
+        orchestrator: VRAMOrchestrator | None = None,
+        *,
+        backend: CudaBackend | None = None,
+        idle_poll_interval_sec: float | None = 5.0,
+        thread_name: str = "nnos-local-gpu-worker",
+    ) -> None:
+        if idle_poll_interval_sec is not None and idle_poll_interval_sec <= 0:
+            raise ValueError(
+                f"idle_poll_interval_sec must be > 0 or None, got {idle_poll_interval_sec}"
+            )
+        if orchestrator is not None and backend is not None:
+            raise ValueError("Pass either 'orchestrator' or 'backend', not both")
+
+        self._orchestrator = (
+            orchestrator if orchestrator is not None else VRAMOrchestrator(backend=backend)
+        )
+        # Worker loop owns idle eviction on the GPU thread; stop any external monitor thread.
+        self._orchestrator.stop_idle_monitor()
+
+        self._idle_poll_interval_sec = idle_poll_interval_sec
+        self._queue: queue.Queue[_WorkerTask | _ShutdownSentinel] = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._accepting = True
+        self._shutdown_initiated = False
+
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name=thread_name,
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def is_running(self) -> bool:
+        """Return ``True`` while the worker accepts tasks and the worker thread is alive."""
+        with self._state_lock:
+            return self._accepting and self._thread.is_alive()
+
+    @property
+    def current_tier(self) -> GPUTier:
+        """Return the active ``GPUTier`` tracked by the underlying orchestrator."""
+        return self._orchestrator.current_tier
+
+    def _on_worker_thread(self) -> bool:
+        return threading.current_thread() is self._thread
+
+    def _worker_loop(self) -> None:
+        while True:
+            try:
+                if self._idle_poll_interval_sec is None:
+                    item = self._queue.get()
+                else:
+                    item = self._queue.get(timeout=self._idle_poll_interval_sec)
+            except queue.Empty:
+                try:
+                    self._orchestrator.evict_idle()
+                except Exception:
+                    logger.exception("Unhandled error during GPU worker idle eviction")
+                continue
+
+            if isinstance(item, _ShutdownSentinel):
+                try:
+                    if item.unload_models:
+                        self._orchestrator.unload_all()
+                except Exception:
+                    logger.exception("Error while unloading GPU models during worker shutdown")
+                finally:
+                    self._queue.task_done()
+                break
+
+            try:
+                self._execute_task(item)
+            finally:
+                self._queue.task_done()
+
+    def _execute_task(self, task: _WorkerTask) -> None:
+        if not task.future.set_running_or_notify_cancel():
+            return
+
+        try:
+            if task.switch_before_run and task.tier != GPUTier.NONE:
+                self._orchestrator.switch_tier(task.tier)
+            result = task.fn()
+            if task.switch_before_run and task.tier != GPUTier.NONE:
+                self._orchestrator.touch_tier(task.tier)
+        except BaseException as exc:
+            if is_cuda_oom_error(exc):
+                unloaded: tuple[str, ...] = ()
+                try:
+                    unloaded = self._orchestrator.unload_all()
+                except Exception:
+                    logger.exception("Secondary error during OOM emergency unload_all()")
+                oom_err = GpuOomError(
+                    f"CUDA OOM during {task.tier.value} execution; "
+                    f"emergency unload_all() freed models={list(unloaded)}: {exc}",
+                    failed_tier=task.tier,
+                    unloaded_models=unloaded,
+                )
+                oom_err.__cause__ = exc
+                task.future.set_exception(oom_err)
+                return
+
+            task.future.set_exception(exc)
+            return
+
+        task.future.set_result(result)
+
+    def _enqueue[T](
+        self,
+        tier: GPUTier,
+        fn: Callable[[], T],
+        *,
+        switch_before_run: bool = True,
+    ) -> Future[T]:
+        with self._state_lock:
+            if not self._accepting:
+                raise GpuWorkerShutdownError("LocalGPUWorker is shut down and cannot accept jobs")
+            fut: Future[T] = Future()
+            self._queue.put(
+                _WorkerTask(
+                    tier=tier,
+                    fn=fn,
+                    future=fut,
+                    switch_before_run=switch_before_run,
+                )
+            )
+            return fut
+
+    def submit_async[T](self, tier: GPUTier, fn: Callable[[], T]) -> Future[T]:
+        """Enqueue ``fn`` onto the serial GPU worker queue and return its ``Future``."""
+        if self._on_worker_thread():
+            fut: Future[T] = Future()
+            self._execute_task(_WorkerTask(tier=tier, fn=fn, future=fut, switch_before_run=True))
+            return fut
+        return self._enqueue(tier, fn, switch_before_run=True)
+
+    def submit[T](
+        self,
+        tier: GPUTier,
+        fn: Callable[[], T],
+        *,
+        timeout_sec: float | None = None,
+    ) -> T:
+        """Submit ``fn`` to run serially under ``tier`` and block until completion."""
+        fut = self.submit_async(tier, fn)
+        return fut.result(timeout=timeout_sec)
+
+    def submit_with_orchestrator[T](
+        self,
+        tier: GPUTier,
+        fn: Callable[[VRAMOrchestrator], T],
+        *,
+        timeout_sec: float | None = None,
+    ) -> T:
+        """Submit a task receiving exclusive worker-thread access to ``VRAMOrchestrator``."""
+        return self.submit(tier, lambda: fn(self._orchestrator), timeout_sec=timeout_sec)
+
+    def register_model(self, handle: GpuModelHandle, *, is_loaded: bool = False) -> None:
+        """Register a ``GpuModelHandle`` exclusively through the GPU worker thread."""
+        if self._on_worker_thread():
+            self._orchestrator.register_model(handle, is_loaded=is_loaded)
+            return
+        self._enqueue(
+            GPUTier.NONE,
+            lambda: self._orchestrator.register_model(handle, is_loaded=is_loaded),
+            switch_before_run=False,
+        ).result()
+
+    def load_model(self, model: str | GpuModelHandle) -> GpuModelHandle:
+        """Load a model on the dedicated GPU worker thread with full OOM protection."""
+        target_tier = model.tier if not isinstance(model, str) else GPUTier.NONE
+        if self._on_worker_thread():
+            return self._orchestrator.load_model(model)
+        return self._enqueue(
+            target_tier,
+            lambda: self._orchestrator.load_model(model),
+            switch_before_run=False,
+        ).result()
+
+    def run_studio_plugin(
+        self,
+        plugin: StudioPlugin,
+        spec: StudioRenderSpec,
+        *,
+        timeout_sec: float | None = None,
+    ) -> StudioRenderResult:
+        """Load ``plugin`` under its tier and execute ``plugin.render(spec)`` serially."""
+
+        def _job() -> StudioRenderResult:
+            started_ns = time.perf_counter_ns()
+            self._orchestrator.load_model(plugin)
+            rendered = plugin.render(spec)
+            self._orchestrator.touch_model(plugin.model_id)
+            if rendered.elapsed_ms > 0:
+                return rendered
+            elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+            return StudioRenderResult(
+                output_image_path=rendered.output_image_path,
+                output_sha256=rendered.output_sha256,
+                media_role=rendered.media_role,
+                plugin_id=rendered.plugin_id,
+                tier=rendered.tier,
+                elapsed_ms=elapsed_ms,
+            )
+
+        return self.submit(plugin.tier, _job, timeout_sec=timeout_sec)
+
+    def evict_idle(self, now_monotonic: float | None = None) -> tuple[str, ...]:
+        """Trigger monotonic idle eviction serialized on the GPU worker thread."""
+        if self._on_worker_thread():
+            return self._orchestrator.evict_idle(now_monotonic=now_monotonic)
+        return self._enqueue(
+            GPUTier.NONE,
+            lambda: self._orchestrator.evict_idle(now_monotonic=now_monotonic),
+            switch_before_run=False,
+        ).result()
+
+    def vram_snapshot_mb(self) -> VramSnapshot:
+        """Query VRAM telemetry serialized through the GPU worker thread."""
+        if self._on_worker_thread():
+            return self._orchestrator.vram_snapshot_mb()
+        with self._state_lock:
+            if not self._accepting:
+                return self._orchestrator.vram_snapshot_mb()
+            fut: Future[VramSnapshot] = Future()
+            self._queue.put(
+                _WorkerTask(
+                    tier=GPUTier.NONE,
+                    fn=self._orchestrator.vram_snapshot_mb,
+                    future=fut,
+                    switch_before_run=False,
+                )
+            )
+        return fut.result()
+
+    def unload_all(self) -> tuple[str, ...]:
+        """Force-unload all models and empty CUDA cache on the GPU worker thread."""
+        if self._on_worker_thread():
+            return self._orchestrator.unload_all()
+        with self._state_lock:
+            if not self._accepting:
+                if self._thread.is_alive():
+                    self._thread.join()
+                return self._orchestrator.unload_all()
+            fut: Future[tuple[str, ...]] = Future()
+            self._queue.put(
+                _WorkerTask(
+                    tier=GPUTier.NONE,
+                    fn=self._orchestrator.unload_all,
+                    future=fut,
+                    switch_before_run=False,
+                )
+            )
+        return fut.result()
+
+    def shutdown(self, wait: bool = True, *, unload_models: bool = True) -> None:
+        """Stop accepting jobs, drain pending tasks, unload models, and join worker thread."""
+        with self._state_lock:
+            self._accepting = False
+            if not self._shutdown_initiated:
+                self._shutdown_initiated = True
+                self._queue.put(_ShutdownSentinel(unload_models=unload_models))
+
+        if wait and self._thread.is_alive() and not self._on_worker_thread():
+            self._thread.join()
+
+    def __enter__(self) -> LocalGPUWorker:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.shutdown(wait=True, unload_models=True)
