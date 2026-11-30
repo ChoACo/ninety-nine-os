@@ -1,0 +1,316 @@
+"""PyQt6 mission-control application entry point."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.config.paths import StorageConfig
+from nnos.domain.entities import SoldTransitionCommand
+from nnos.domain.enums import ChannelCode
+from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, SUCCESS, WARNING, HealthSignal
+from nnos.hud.viewmodels.mission_control_vm import (
+    ExceptionItem,
+    MissionControlSnapshot,
+    MissionControlViewModel,
+)
+from nnos.hud.views.dashboard_view import DashboardView
+from nnos.hud.views.exception_queue import ExceptionQueueView
+from nnos.hud.views.intake_review import IntakeReviewView
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.errors import InventoryAlreadyLockedError
+from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+CatchupCommand = Callable[[], object]
+IntakeCommand = Callable[[dict[str, Any]], object]
+
+
+class MissionControlWindow(QMainWindow):
+    """Slim master bar and three focused mission-control screens."""
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        parent: QWidget | None = None,
+        *,
+        view_model: MissionControlViewModel | None = None,
+        catchup_command: CatchupCommand | None = None,
+        intake_command: IntakeCommand | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Ninety-Nine OS · Mission Control")
+        self.resize(1280, 820)
+        self._db = db
+        self._uow = LedgerUnitOfWork(db)
+        self._outbox = OutboxRepository(db)
+        self._catchup_command = catchup_command
+        self._intake_command = intake_command
+        self._exception_items: dict[str, ExceptionItem] = {}
+        self.view_model = view_model or MissionControlViewModel(db, self)
+        self.view_model.snapshot_ready.connect(self._bind_snapshot)
+        self.view_model.refresh_failed.connect(self._show_error)
+
+        central = QWidget()
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_master_bar())
+        self.stack = QStackedWidget()
+        self.dashboard = DashboardView()
+        self.exceptions = ExceptionQueueView()
+        self.intake = IntakeReviewView()
+        self.stack.addWidget(self.dashboard)
+        self.stack.addWidget(self.exceptions)
+        self.stack.addWidget(self.intake)
+        outer.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
+        self.dashboard.catchup_requested.connect(self._run_catchup)
+        self.exceptions.action_requested.connect(self._handle_exception_action)
+        self.intake.intake_requested.connect(self._run_intake)
+        self._select_view(0)
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(5_000)
+        self._refresh_timer.timeout.connect(self.view_model.refresh)
+        self._refresh_timer.start()
+        self.view_model.refresh()
+
+    def _build_master_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setFixedHeight(56)
+        bar.setStyleSheet("background: #1a1a1d; border-bottom: 1px solid #29292d;")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(18, 4, 18, 4)
+        layout.setSpacing(8)
+
+        self.budget_labels: dict[str, QLabel] = {}
+        self.budget_bars: dict[str, QProgressBar] = {}
+        for bucket, title in (("intake", "IN"), ("ops", "OPS")):
+            label = QLabel(f"{title} $0/$5")
+            label.setMinimumWidth(76)
+            gauge = QProgressBar()
+            gauge.setRange(0, 100)
+            gauge.setValue(0)
+            gauge.setTextVisible(False)
+            gauge.setFixedWidth(74)
+            self.budget_labels[bucket] = label
+            self.budget_bars[bucket] = gauge
+            layout.addWidget(label)
+            layout.addWidget(gauge)
+        layout.addSpacing(14)
+        self.gpu_label = QLabel("RTX 5060 Ti · NONE · 0/16384 MB")
+        layout.addWidget(self.gpu_label)
+        layout.addSpacing(10)
+        layout.addWidget(QLabel("CH"))
+        self.health_signals: list[HealthSignal] = []
+        for _ in range(3):
+            signal = HealthSignal(SUCCESS)
+            self.health_signals.append(signal)
+            layout.addWidget(signal)
+        layout.addStretch(1)
+
+        self.nav_buttons: list[QPushButton] = []
+        for index, text in enumerate(
+            ("관제 대시보드", "예외 승인함 (0)", "신규 사입 출고")
+        ):
+            button = QPushButton(text)
+            button.setFixedHeight(36)
+            button.clicked.connect(lambda _checked=False, i=index: self._select_view(i))
+            self.nav_buttons.append(button)
+            layout.addWidget(button)
+        return bar
+
+    def _select_view(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        for button_index, button in enumerate(self.nav_buttons):
+            button.setStyleSheet(
+                "background: #38383f;" if index == button_index else ""
+            )
+
+    def _bind_snapshot(self, payload: object) -> None:
+        if not isinstance(payload, MissionControlSnapshot):
+            return
+        snapshot = payload
+        self.dashboard.bind(snapshot)
+        self.exceptions.bind(snapshot.exceptions)
+        self._exception_items = {item.item_id: item for item in snapshot.exceptions}
+        for bucket in ("intake", "ops"):
+            item = snapshot.budget(bucket)
+            self.budget_labels[bucket].setText(
+                f"{'IN' if bucket == 'intake' else 'OPS'} "
+                f"${item.spent_usd:.2f}/${item.limit_usd:.0f}"
+            )
+            self.budget_bars[bucket].setValue(item.utilization_percent)
+            tint = (
+                ERROR
+                if item.mode == "BLOCKED_100"
+                else WARNING
+                if item.mode == "DEGRADED_80"
+                else "#f4f4f5"
+            )
+            self.budget_bars[bucket].setStyleSheet(
+                f"QProgressBar::chunk {{ background-color: {tint}; border-radius: 4px; }}"
+            )
+        self.gpu_label.setText(
+            f"RTX 5060 Ti · {snapshot.gpu_tier} · "
+            f"{snapshot.gpu_allocated_mb}/{snapshot.gpu_total_mb} MB"
+        )
+        health = ERROR if snapshot.exceptions else SUCCESS
+        for signal in self.health_signals:
+            signal.set_color(health)
+        self.nav_buttons[1].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
+
+    def _handle_exception_action(
+        self, item_id: str, action: str, payload: object
+    ) -> None:
+        entry = self._exception_items.get(item_id)
+        if entry is None:
+            self._refresh_after_command()
+            return
+        try:
+            if action in {"confirm_sold", "confirm_bid"}:
+                price: int | None
+                if action == "confirm_bid":
+                    if isinstance(payload, bool) or not isinstance(payload, int):
+                        raise ValueError("낙찰가는 정수 KRW여야 합니다.")
+                    price = payload
+                else:
+                    price = entry.price_krw
+                if price is None:
+                    raise ValueError("확정 가능한 판매가가 없습니다.")
+                channel = ChannelCode(entry.channel_code or "band")
+                self._uow.record_sold_and_lock_channels(
+                    SoldTransitionCommand(
+                        sku_id=entry.sku_id,
+                        sold_channel=channel,
+                        final_sold_price=price,
+                        actor="mission_control_hud",
+                        sold_account_id="default",
+                        winning_listing_id=entry.listing_id,
+                        sold_reference_url=(
+                            next(
+                                (
+                                    part
+                                    for part in entry.evidence.splitlines()
+                                    if part.startswith("http")
+                                ),
+                                None,
+                            )
+                        ),
+                        price_source="HUD_MANUAL_CONFIRMATION",
+                        winning_bidder_name=(
+                            entry.evidence.splitlines()[0]
+                            if entry.kind == "bid" and entry.evidence
+                            else ""
+                        ),
+                        winning_comment_text=(
+                            entry.evidence.splitlines()[1]
+                            if entry.kind == "bid" and len(entry.evidence.splitlines()) > 1
+                            else ""
+                        ),
+                    )
+                )
+            elif action == "requeue":
+                if entry.job_id is None:
+                    raise ValueError("복구할 outbox job이 없습니다.")
+                self._outbox.requeue_for_reconcile(entry.job_id)
+            else:
+                raise ValueError(f"지원하지 않는 명령: {action}")
+        except (ValueError, InventoryAlreadyLockedError, RuntimeError) as exc:
+            self._show_error(f"{type(exc).__name__}: {exc}")
+        finally:
+            self._refresh_after_command()
+
+    def _run_catchup(self) -> None:
+        if self._catchup_command is None:
+            self._show_error("Catch-up orchestrator가 연결되지 않았습니다.")
+            return
+        try:
+            self._catchup_command()
+        except Exception as exc:
+            self._show_error(f"{type(exc).__name__}: {exc}")
+        finally:
+            self._refresh_after_command()
+
+    def _run_intake(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        if self._intake_command is None:
+            self.intake.status_label.setText("Intake orchestrator 미연결")
+            return
+        self.intake.run_button.setEnabled(False)
+        try:
+            self._intake_command(payload)
+            self.intake.status_label.setText("완료")
+        except Exception as exc:
+            self.intake.status_label.setText(f"{type(exc).__name__}: {exc}")
+        finally:
+            self.intake.run_button.setEnabled(True)
+            self._refresh_after_command()
+
+    def _refresh_after_command(self) -> None:
+        self.view_model.refresh()
+
+    def _show_error(self, message: str) -> None:
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage(message, 8_000)
+
+    def closeEvent(self, event: object) -> None:
+        self._refresh_timer.stop()
+        self.view_model.close()
+        self._db.close()
+        super().closeEvent(event)  # type: ignore[arg-type]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Launch the HUD, or perform a clean offscreen creation smoke test."""
+    parser = argparse.ArgumentParser(prog="python -m nnos.hud.app")
+    parser.add_argument("--smoke-test", action="store_true")
+    args = parser.parse_args(argv)
+    if args.smoke_test:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        temporary = tempfile.TemporaryDirectory(prefix="nnos-hud-smoke-")
+        db_path = Path(temporary.name) / "smoke.sqlite3"
+        db = LedgerDatabase(db_path)
+    else:
+        storage = StorageConfig.load()
+        storage.ensure_directories()
+        db = LedgerDatabase(storage.ledger_db_path)
+        temporary = None
+
+    application: QApplication = QApplication.instance() or QApplication(list(sys.argv[:1]))
+    application.setStyleSheet(DARK_MONOCHROME_QSS)
+    window = MissionControlWindow(db)
+    window.show()
+    if args.smoke_test:
+        application.processEvents()
+        window.close()
+        if temporary is not None:
+            temporary.cleanup()
+        return 0
+    return application.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

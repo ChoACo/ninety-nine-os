@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from conftest import create_exception_listing, create_sku
+from PyQt6.QtWidgets import QListWidgetItem
+
+from nnos.domain.enums import ChannelCode, SkuState
+from nnos.hud.app import MissionControlWindow
+from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel
+from nnos.ledger.band_rotation_repo import BandRotationRepository
+from nnos.ledger.sku_repo import SkuRepository
+
+
+def _select_entry(window: MissionControlWindow, item_id: str) -> QListWidgetItem:
+    for index in range(window.exceptions.list_widget.count()):
+        item = window.exceptions.list_widget.item(index)
+        if item.data(256) == item_id:
+            window.exceptions.list_widget.setCurrentItem(item)
+            return item
+    raise AssertionError(f"Exception item not found: {item_id}")
+
+
+def test_manual_bid_price_confirmation_updates_ledger_and_removes_exception(
+    qapp: object, ledger_db: object
+) -> None:
+    sku_id = create_sku(ledger_db, "BID", target_state=SkuState.LISTED)
+    BandRotationRepository(ledger_db).create_rotation(
+        sku_id,
+        highest_bid_krw=18_000,
+        winning_bidder_name="홍길동",
+        winning_comment_text="18,000원 참여합니다",
+        winning_post_url="https://band.us/post/1",
+    )
+    vm = MissionControlViewModel(ledger_db)
+    window = MissionControlWindow(ledger_db, view_model=vm)
+    try:
+        snapshot = vm.read_snapshot()
+        window._bind_snapshot(snapshot)
+        _select_entry(window, f"bid:{sku_id}")
+        window.exceptions.price_input.setValue(21_500)
+        window.exceptions.confirm_bid_button.click()
+        sold = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sold is not None
+        assert sold.state == SkuState.SOLD
+        assert sold.final_sold_price == 21_500
+        assert sold.sold_channel == ChannelCode.BAND
+        assert all(item.sku_id != sku_id for item in vm.read_snapshot().exceptions)
+    finally:
+        window.close()
+
+
+def test_manual_sold_confirmation_commits_and_hides_reconciled_listing(
+    qapp: object, ledger_db: object
+) -> None:
+    sku_id, listing_id = create_exception_listing(ledger_db, "RECON")
+    vm = MissionControlViewModel(ledger_db)
+    window = MissionControlWindow(ledger_db, view_model=vm)
+    try:
+        window._bind_snapshot(vm.read_snapshot())
+        _select_entry(window, f"listing:{listing_id}")
+        window.exceptions.mark_sold_button.click()
+        sold = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sold is not None
+        assert sold.state == SkuState.SOLD
+        assert sold.final_sold_price == 30_000
+        assert all(item.sku_id != sku_id for item in vm.read_snapshot().exceptions)
+    finally:
+        window.close()

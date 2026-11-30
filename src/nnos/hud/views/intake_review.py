@@ -1,0 +1,78 @@
+"""Operator intake form; execution is delegated to the orchestrator command."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class IntakeReviewView(QWidget):
+    """Collect intake inputs and emit one structured pipeline command."""
+
+    intake_requested = pyqtSignal(object, arguments=())
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 22)
+        form = QFormLayout()
+        folder_row = QHBoxLayout()
+        self.folder_input = QLineEdit()
+        self.folder_input.setPlaceholderText("촬영 폴더")
+        browse = QPushButton("폴더 선택")
+        browse.clicked.connect(self._choose_folder)
+        folder_row.addWidget(self.folder_input, 1)
+        folder_row.addWidget(browse)
+        form.addRow("촬영 폴더", folder_row)
+        self.cost_input = QSpinBox()
+        self.cost_input.setRange(0, 2_147_483_647)
+        self.cost_input.setSuffix(" KRW")
+        form.addRow("사입 원가", self.cost_input)
+        channels = QHBoxLayout()
+        self.channel_checks: dict[str, QCheckBox] = {}
+        for key, label in (("bunjang", "번개"), ("fruits", "후루츠"), ("band", "밴드")):
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(True)
+            self.channel_checks[key] = checkbox
+            channels.addWidget(checkbox)
+        form.addRow("대상 채널", channels)
+        self.enable_vton = QCheckBox("☐ 선택형 CatVTON 모델 착샷 생성")
+        self.enable_vton.setChecked(False)
+        form.addRow("선택 옵션", self.enable_vton)
+        root.addLayout(form)
+        root.addStretch(1)
+        self.run_button = QPushButton("사입 파이프라인 실행")
+        self.run_button.clicked.connect(self._emit_intake)
+        root.addWidget(self.run_button)
+        self.status_label = QLabel("")
+        root.addWidget(self.status_label)
+
+    def _choose_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 선택")
+        if folder:
+            self.folder_input.setText(folder)
+
+    def _emit_intake(self) -> None:
+        channels = tuple(
+            key for key, checkbox in self.channel_checks.items() if checkbox.isChecked()
+        )
+        payload = {
+            "photo_directory": Path(self.folder_input.text()).expanduser(),
+            "sourcing_cost_krw": self.cost_input.value(),
+            "target_channels": channels,
+            "enable_vton": self.enable_vton.isChecked(),
+        }
+        self.intake_requested.emit(payload)
