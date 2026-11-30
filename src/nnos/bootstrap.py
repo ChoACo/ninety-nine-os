@@ -576,6 +576,7 @@ class NnosRuntime:
                     output_dir=output_dir,
                     enable_virtual_tryon=mode == "vton",
                     garment_category=sku.category,
+                    extra_options={"gender_target": sku.gender_target},
                 ),
             )
         except GpuError as exc:

@@ -23,11 +23,12 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from nnos.config.paths import default_app_root
 from nnos.domain.enums import GenderTarget, MediaRole
@@ -51,6 +52,7 @@ DEFAULT_VTON_TEMPLATE_ID: Final[str] = "mens_minimal_01"
 KNOWN_VTON_TEMPLATE_IDS: Final[tuple[str, ...]] = (
     "mens_minimal_01",
     "womens_minimal_01",
+    "kids_minimal_01",
 )
 VTON_TEMPLATES_DIR_ENV: Final[str] = "NNOS_VTON_TEMPLATES_DIR"
 VTON_FILENAME_PREFIX: Final[str] = "vton_"
@@ -232,8 +234,8 @@ def default_vton_templates_dir() -> Path:
 class ModelTemplateRegistry:
     """Local path resolver and image validator for VTON model templates.
 
-    Supports canonical IDs such as ``mens_minimal_01`` and ``womens_minimal_01`` stored in
-    a local templates directory or registered explicitly by path.
+    Supports canonical IDs such as ``mens_minimal_01``, ``womens_minimal_01``, and
+    ``kids_minimal_01`` stored in a local templates directory or registered explicitly by path.
     """
 
     def __init__(
@@ -290,10 +292,10 @@ class ModelTemplateRegistry:
     def select_for_gender(self, gender: GenderTarget | None = None) -> str:
         """Return the canonical template ID matching ``gender``."""
         if gender == GenderTarget.KIDS:
-            if "kids_minimal_01" in self._explicit_templates:
+            if "kids_minimal_01" in self.available_template_ids():
                 return "kids_minimal_01"
             raise ModelTemplateError(
-                "Virtual try-on adult templates are disabled for KIDS garments"
+                "KIDS virtual try-on requires vton_templates/kids_minimal_01.jpg"
             )
         if gender == GenderTarget.WOMEN:
             return "womens_minimal_01"
@@ -428,8 +430,107 @@ def _resolve_companion_mask(
     return _build_region_inpaint_mask(size, garment_part)
 
 
+def _build_template_garment_mask(person: Image.Image, garment_part: str) -> Image.Image:
+    """Build a clean, binary clothing mask for the fixed studio mannequin templates.
+
+    The standard template has a white shirt and charcoal trousers against a near-white
+    background. Restricting the color tests to the expected torso/leg silhouette avoids
+    including the background even when the shirt itself is white.
+    """
+    width, height = person.size
+    rgb = person.convert("RGB")
+    mask = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask)
+
+    if garment_part == GarmentPart.LOWER.value:
+        points = [
+            (0.30, 0.48), (0.70, 0.48), (0.74, 0.62), (0.68, 0.96),
+            (0.53, 0.96), (0.50, 0.69), (0.47, 0.96), (0.32, 0.96),
+            (0.26, 0.62),
+        ]
+        bounds = (0.24, 0.46, 0.76, 0.98)
+        wanted = "dark"
+    elif garment_part == GarmentPart.OVERALL.value:
+        points = [
+            (0.31, 0.15), (0.69, 0.15), (0.78, 0.24), (0.73, 0.53),
+            (0.69, 0.62), (0.75, 0.96), (0.54, 0.96), (0.50, 0.67),
+            (0.46, 0.96), (0.25, 0.96), (0.31, 0.62), (0.27, 0.53),
+            (0.22, 0.24),
+        ]
+        bounds = (0.20, 0.14, 0.80, 0.98)
+        wanted = "all"
+    else:
+        points = [
+            (0.32, 0.15), (0.68, 0.15), (0.77, 0.23), (0.84, 0.43),
+            (0.72, 0.49), (0.67, 0.35), (0.68, 0.61), (0.32, 0.61),
+            (0.33, 0.35), (0.28, 0.49), (0.16, 0.43), (0.23, 0.23),
+        ]
+        bounds = (0.15, 0.14, 0.85, 0.64)
+        wanted = "light"
+
+    draw.polygon([(round(x * width), round(y * height)) for x, y in points], fill=255)
+    silhouette = mask.load()
+    pixels = rgb.load()
+    assert silhouette is not None
+    assert pixels is not None
+    left, top, right, bottom = (
+        round(bounds[0] * width), round(bounds[1] * height),
+        round(bounds[2] * width), round(bounds[3] * height),
+    )
+    for y in range(top, min(bottom, height)):
+        for x in range(left, min(right, width)):
+            if not silhouette[x, y]:
+                continue
+            red, green, blue = cast(tuple[int, int, int], pixels[x, y])
+            brightness = (red + green + blue) / 3
+            saturation = max(red, green, blue) - min(red, green, blue)
+            if wanted == "dark" and brightness > 145:
+                silhouette[x, y] = 0
+            elif wanted == "light" and (brightness < 150 or saturation > 90):
+                silhouette[x, y] = 0
+    return mask
+
+
+def _segment_garment_image(image: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Estimate a garment foreground mask from the image border and retain its real outline.
+
+    Flat studio backgrounds are flood-background-like; pixels substantially different from
+    the median border color become garment foreground. If the image has no separable border
+    (for example, a white garment on white), use the full image rather than erase the garment.
+    """
+    import numpy as np
+
+    rgba = image.convert("RGBA")
+    rgb = rgba.convert("RGB")
+    height, width = rgb.height, rgb.width
+    alpha = rgba.getchannel("A")
+    alpha_min, _alpha_max = cast(tuple[int, int], alpha.getextrema())
+    if alpha_min < 255:
+        foreground = np.asarray(alpha, dtype=np.uint8) >= 128
+    else:
+        pixels = np.asarray(rgb, dtype=np.int16)
+        border = np.concatenate(
+            (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]), axis=0
+        )
+        background = np.median(border, axis=0)
+        distance = np.sqrt(np.sum((pixels - background) ** 2, axis=2))
+        threshold = max(22.0, float(np.percentile(distance, 72)) * 0.42)
+        foreground = distance > threshold
+
+    # Ignore tiny camera noise; preserving disconnected patterned pieces is intentional.
+    if float(foreground.mean()) < 0.025 or float(foreground.mean()) > 0.96:
+        foreground[:, :] = True
+    mask = Image.fromarray((foreground.astype(np.uint8) * 255), mode="L")
+    mask = mask.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(3))
+    bbox = mask.getbbox()
+    if bbox is None:
+        mask = Image.new("L", rgb.size, 255)
+        bbox = (0, 0, width, height)
+    return rgb.crop(bbox), mask.crop(bbox)
+
+
 class LazyCatVtonBackend:
-    """Lazy BF16 CatVTON loader using ``torch`` + ``diffusers`` only when ``load()`` executes."""
+    """Lazy BF16 CatVTON loader using only self-attention weights from the CatVTON repo."""
 
     def __init__(
         self,
@@ -494,7 +595,7 @@ class LazyCatVtonBackend:
         return None
 
     def load(self) -> None:
-        """Lazily import ``torch``/``diffusers`` and materialize BF16 CatVTON weights."""
+        """Load SD-inpainting base weights and CatVTON self-attention processors lazily."""
         if self._loaded and self._pipeline is not None:
             return
 
@@ -520,46 +621,93 @@ class LazyCatVtonBackend:
         dtype = bf16_dtype if (self._use_bf16 and bf16_dtype is not None) else fp16_dtype
         cache_dir = self._resolve_cache_dir()
 
-        if self._pipeline_loader is not None:
-            pipeline = self._pipeline_loader(
-                base_model_id=self._base_model_id,
-                attn_repo_id=self._attn_repo_id,
-                torch_dtype=dtype,
-                device=self._device,
-                cache_dir=cache_dir,
-                local_files_only=self._local_files_only,
-            )
-        else:
-            if self._injected_diffusers is not None:
-                diffusers_mod = self._injected_diffusers
+        try:
+            if self._pipeline_loader is not None:
+                pipeline = self._pipeline_loader(
+                    base_model_id=self._base_model_id,
+                    attn_repo_id=self._attn_repo_id,
+                    torch_dtype=dtype,
+                    device=self._device,
+                    cache_dir=cache_dir,
+                    local_files_only=self._local_files_only,
+                )
             else:
-                try:
-                    diffusers_mod = importlib.import_module("diffusers")
-                except ImportError as exc:
+                if self._injected_diffusers is not None:
+                    diffusers_mod = self._injected_diffusers
+                else:
+                    try:
+                        diffusers_mod = importlib.import_module("diffusers")
+                    except ImportError as exc:
+                        raise GpuError(
+                            "CatVTON virtual try-on requires optional 'diffusers'"
+                        ) from exc
+
+                pipeline_cls = getattr(diffusers_mod, "StableDiffusionInpaintPipeline", None)
+                if pipeline_cls is None:
+                    raise GpuError("diffusers.StableDiffusionInpaintPipeline is unavailable")
+                hub = importlib.import_module("huggingface_hub")
+                snapshot_download = getattr(hub, "snapshot_download", None)
+                if not callable(snapshot_download):
+                    raise GpuError("huggingface_hub.snapshot_download is unavailable")
+                snapshot = Path(
+                    snapshot_download(
+                        repo_id=self._attn_repo_id,
+                        cache_dir=cache_dir,
+                        local_files_only=self._local_files_only,
+                    )
+                )
+                attention_weights = snapshot / "attention" / "model.safetensors"
+                if not attention_weights.is_file():
                     raise GpuError(
-                        "CatVTON virtual try-on requires optional 'diffusers'"
-                    ) from exc
-
-            auto_cls = getattr(diffusers_mod, "AutoPipelineForInpainting", None)
-            if auto_cls is None:
-                raise GpuError("diffusers.AutoPipelineForInpainting is unavailable")
-
-            try:
-                pipeline = auto_cls.from_pretrained(
+                        "CatVTON checkpoint is missing attention/model.safetensors "
+                        f"in downloaded snapshot {snapshot}"
+                    )
+                pipeline = pipeline_cls.from_pretrained(
                     self._base_model_id,
                     torch_dtype=dtype,
                     cache_dir=cache_dir,
                     local_files_only=self._local_files_only,
+                    use_safetensors=True,
                 )
+                unet = getattr(pipeline, "unet", None)
+                load_attn_procs = getattr(unet, "load_attn_procs", None)
+                if not callable(load_attn_procs):
+                    raise GpuError(
+                        "Loaded inpainting UNet does not support load_attn_procs(); "
+                        "cannot apply CatVTON self-attention weights"
+                    )
+                try:
+                    load_attn_procs(str(attention_weights))
+                except Exception as exc:
+                    try:
+                        safe_torch = importlib.import_module("safetensors.torch")
+                        state = safe_torch.load_file(str(attention_weights), device="cpu")
+                        load_state_dict = getattr(unet, "load_state_dict", None)
+                        if not callable(load_state_dict):
+                            raise RuntimeError("UNet has no load_state_dict()")
+                        result = load_state_dict(state, strict=False)
+                        if len(state) == len(getattr(result, "unexpected_keys", ())):
+                            raise RuntimeError("no CatVTON attention keys matched the UNet")
+                    except Exception as fallback_exc:
+                        raise GpuError(
+                            "Failed to load CatVTON attention/model.safetensors into UNet "
+                            f"self-attention layers: {exc}; compatibility fallback: "
+                            f"{fallback_exc}"
+                        ) from fallback_exc
                 if hasattr(pipeline, "to"):
                     pipeline = pipeline.to(self._device)
-            except BaseException as exc:
-                if is_cuda_oom_error(exc):
-                    raise
-                raise GpuError(
-                    f"Failed to load CatVTON pipeline '{self._base_model_id}' "
-                    f"(attn='{self._attn_repo_id}'): {exc}"
-                ) from exc
+        except Exception as exc:
+            if is_cuda_oom_error(exc):
+                raise
+            if isinstance(exc, GpuError):
+                logger.error("CatVTON model load failed: %s", exc)
+                raise
+            detail = (
+                f"Failed to initialize CatVTON base='{self._base_model_id}', "
+                f"attention='{self._attn_repo_id}': {type(exc).__name__}: {exc}"
+            )
+            logger.exception(detail)
+            raise GpuError(detail) from exc
 
         self._torch = torch_mod
         self._dtype = dtype
@@ -580,7 +728,7 @@ class LazyCatVtonBackend:
         model_template_path: Path,
         garment_part: str,
     ) -> Image.Image:
-        """Run BF16 CatVTON try-on synthesis and return an RGB ``PIL.Image.Image``."""
+        """Run concatenated-person/garment CatVTON denoising and return the person half."""
         normalized_part = normalize_garment_part(garment_part)
         validated_template = validate_template_path(model_template_path)
         if not self._loaded or self._pipeline is None or self._torch is None:
@@ -593,15 +741,37 @@ class LazyCatVtonBackend:
                 self._target_size,
                 Image.Resampling.LANCZOS,
             )
-        garment_rgb = garment_image.convert("RGB").resize(
-            self._target_size,
+        garment_crop, garment_mask = _segment_garment_image(garment_image)
+        target_width, target_height = self._target_size
+        fitted = ImageOps.contain(
+            garment_crop,
+            (round(target_width * 0.82), round(target_height * 0.82)),
             Image.Resampling.LANCZOS,
         )
-        mask_image = _resolve_companion_mask(
-            validated_template,
-            self._target_size,
-            normalized_part,
+        fitted_size = fitted.size
+        garment_crop = fitted
+        garment_mask = garment_mask.resize(fitted_size, Image.Resampling.NEAREST)
+        garment_rgb = Image.new("RGB", self._target_size, (255, 255, 255))
+        cloth_position = (
+            (target_width - fitted_size[0]) // 2,
+            (target_height - fitted_size[1]) // 2,
         )
+        garment_rgb.paste(garment_crop, cloth_position, garment_mask)
+        companion_mask_exists = any(
+            (validated_template.parent / filename).is_file()
+            for filename in (
+                f"{validated_template.stem}_{normalized_part}_mask.png",
+                f"{validated_template.stem}_mask.png",
+            )
+        )
+        if companion_mask_exists:
+            mask_image = _resolve_companion_mask(
+                validated_template,
+                self._target_size,
+                normalized_part,
+            ).point(lambda value: 255 if value >= 128 else 0)
+        else:
+            mask_image = _build_template_garment_mask(person_rgb, normalized_part)
 
         generator: Any | None = None
         generator_cls = getattr(self._torch, "Generator", None)
@@ -611,21 +781,34 @@ class LazyCatVtonBackend:
                 generator = gen_inst.manual_seed(self._seed)
 
         inference_ctx_factory = getattr(self._torch, "inference_mode", None)
+        inference_context = (
+            inference_ctx_factory() if callable(inference_ctx_factory) else nullcontext()
+        )
+        if hasattr(self._pipeline, "unet"):
+            with inference_context:
+                return self._run_catvton_denoising(
+                    person_rgb,
+                    garment_rgb,
+                    mask_image,
+                    generator=generator,
+                )
+
+        # Keep a lightweight callable-loader seam for deterministic tests and embedders.
+        # Supplying both prompts also prevents Diffusers' "Provide either prompt or prompt_embeds"
+        # ValueError when that seam wraps a StableDiffusionInpaintPipeline.
         call_kwargs: dict[str, Any] = {
             "image": person_rgb,
             "condition_image": garment_rgb,
             "mask_image": mask_image,
             "garment_part": normalized_part,
+            "prompt": "a person wearing the provided garment",
+            "negative_prompt": "low quality, blurry, malformed clothing",
             "num_inference_steps": self._num_inference_steps,
             "guidance_scale": self._guidance_scale,
         }
         if generator is not None:
             call_kwargs["generator"] = generator
-
-        if callable(inference_ctx_factory):
-            with inference_ctx_factory():
-                raw_output = self._pipeline(**call_kwargs)
-        else:
+        with inference_context:
             raw_output = self._pipeline(**call_kwargs)
 
         if isinstance(raw_output, Image.Image):
@@ -642,6 +825,130 @@ class LazyCatVtonBackend:
         raise GpuError(
             f"CatVTON pipeline returned unexpected output type: {type(raw_output).__name__}"
         )
+
+    def _run_catvton_denoising(
+        self,
+        person_image: Image.Image,
+        garment_image: Image.Image,
+        person_mask: Image.Image,
+        *,
+        generator: Any | None,
+    ) -> Image.Image:
+        """Encode [person | garment], apply CFG through the inpainting UNet, decode person."""
+        assert self._pipeline is not None
+        assert self._torch is not None
+        torch_mod = self._torch
+        pipeline = self._pipeline
+        unet = pipeline.unet
+        vae = pipeline.vae
+        scheduler = pipeline.scheduler
+        width, height = self._target_size
+        composite = Image.new("RGB", (width * 2, height), (255, 255, 255))
+        composite.paste(person_image, (0, 0))
+        composite.paste(garment_image, (width, 0))
+        composite_mask = Image.new("L", composite.size, 0)
+        composite_mask.paste(person_mask, (0, 0))
+
+        image_tensor = self._pil_to_tensor(composite, normalize=True)
+        mask_tensor = self._pil_to_tensor(composite_mask, normalize=False)
+        dtype = self._dtype or getattr(torch_mod, "float16", None)
+        image_tensor = image_tensor.to(device=self._device, dtype=dtype)
+        mask_tensor = mask_tensor.to(device=self._device, dtype=dtype)
+        masked_tensor = image_tensor * (1 - mask_tensor)
+        vae_scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 0.18215))
+        image_latents = self._sample_latents(vae.encode(image_tensor).latent_dist, generator)
+        image_latents = image_latents * vae_scaling
+        masked_latents = self._sample_latents(vae.encode(masked_tensor).latent_dist, generator)
+        masked_latents = masked_latents * vae_scaling
+        latent_mask = torch_mod.nn.functional.interpolate(
+            mask_tensor,
+            size=tuple(int(value) for value in image_latents.shape[-2:]),
+            mode="nearest",
+        )
+
+        prompt_embeds = torch_mod.cat(
+            (
+                self._encode_prompt("low quality, blurry, malformed clothing"),
+                self._encode_prompt("a person wearing the provided garment"),
+            ),
+            dim=0,
+        )
+        scheduler.set_timesteps(self._num_inference_steps, device=self._device)
+        latents = torch_mod.randn(
+            image_latents.shape,
+            generator=generator,
+            device=self._device,
+            dtype=dtype,
+        ) * float(getattr(scheduler, "init_noise_sigma", 1.0))
+
+        for timestep in scheduler.timesteps:
+            model_latents = torch_mod.cat((latents, latents), dim=0)
+            model_latents = scheduler.scale_model_input(model_latents, timestep)
+            model_mask = torch_mod.cat((latent_mask, latent_mask), dim=0)
+            model_masked = torch_mod.cat((masked_latents, masked_latents), dim=0)
+            model_input = torch_mod.cat((model_latents, model_mask, model_masked), dim=1)
+            prediction = unet(
+                model_input,
+                timestep,
+                encoder_hidden_states=prompt_embeds,
+            ).sample
+            unconditional, conditional = prediction.chunk(2)
+            guided = unconditional + self._guidance_scale * (conditional - unconditional)
+            latents = scheduler.step(guided, timestep, latents).prev_sample
+
+        person_latents = latents[:, :, :, : latents.shape[-1] // 2] / vae_scaling
+        decoded = vae.decode(person_latents).sample
+        decoded = (decoded / 2 + 0.5).clamp(0, 1)
+        output_array = (
+            decoded[0]
+            .permute(1, 2, 0)
+            .mul(255)
+            .round()
+            .to(dtype=torch_mod.uint8)
+            .cpu()
+            .numpy()
+        )
+        return Image.fromarray(output_array).convert("RGB").resize(
+            self._target_size,
+            Image.Resampling.LANCZOS,
+        )
+
+    def _pil_to_tensor(self, image: Image.Image, *, normalize: bool) -> Any:
+        assert self._torch is not None
+        channels = 1 if image.mode == "L" else 3
+        tensor = self._torch.frombuffer(
+            bytearray(image.tobytes()),
+            dtype=self._torch.uint8,
+        ).reshape(image.height, image.width, channels)
+        tensor = tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=self._torch.float32)
+        tensor = tensor / 255.0
+        return tensor * 2 - 1 if normalize else tensor
+
+    @staticmethod
+    def _sample_latents(distribution: Any, generator: Any | None) -> Any:
+        try:
+            return distribution.sample(generator=generator)
+        except TypeError:
+            return distribution.sample()
+
+    def _encode_prompt(self, prompt: str) -> Any:
+        """Encode both positive and negative text so CFG never relies on absent prompt input."""
+        assert self._pipeline is not None
+        assert self._torch is not None
+        tokenizer = self._pipeline.tokenizer
+        tokens = tokenizer(
+            prompt,
+            padding="max_length",
+            max_length=tokenizer.model_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        encoded = self._pipeline.text_encoder(tokens.input_ids.to(self._device))
+        hidden = getattr(encoded, "last_hidden_state", None)
+        if hidden is None:
+            hidden = encoded[0]
+        dtype = self._dtype or getattr(self._torch, "float16", None)
+        return hidden.to(device=self._device, dtype=dtype)
 
 
 def _clean_garment_stem(source_path: Path, *, fallback_stem: str) -> str:

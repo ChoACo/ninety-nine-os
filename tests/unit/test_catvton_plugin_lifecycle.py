@@ -618,17 +618,28 @@ def test_model_template_registry_and_lazy_catvton_bf16_backend(
     templates_dir = tmp_path / "vton_templates"
     registry = ModelTemplateRegistry.seed_minimal_templates(templates_dir)
 
-    assert registry.available_template_ids() == ("mens_minimal_01", "womens_minimal_01")
+    assert registry.available_template_ids() == (
+        "kids_minimal_01",
+        "mens_minimal_01",
+        "womens_minimal_01",
+    )
     mens_path = registry.validate("mens_minimal_01")
     womens_path = registry.validate("womens_minimal_01")
+    kids_path = registry.validate("kids_minimal_01")
     assert mens_path.is_file()
     assert womens_path.is_file()
+    assert kids_path.is_file()
     assert registry.select_for_gender(GenderTarget.MEN) == "mens_minimal_01"
     assert registry.select_for_gender(GenderTarget.WOMEN) == "womens_minimal_01"
+    assert registry.select_for_gender(GenderTarget.KIDS) == "kids_minimal_01"
     assert registry.select_for_gender(GenderTarget.UNISEX) == "mens_minimal_01"
 
-    with pytest.raises(ModelTemplateError, match="KIDS"):
-        registry.select_for_gender(GenderTarget.KIDS)
+    adults_only = ModelTemplateRegistry.seed_minimal_templates(
+        tmp_path / "adults_only",
+        template_ids=("mens_minimal_01", "womens_minimal_01"),
+    )
+    with pytest.raises(ModelTemplateError, match="kids_minimal_01.jpg"):
+        adults_only.select_for_gender(GenderTarget.KIDS)
     with pytest.raises(ModelTemplateError):
         registry.resolve("../traversal")
     with pytest.raises(ModelTemplateNotFoundError):
@@ -700,6 +711,8 @@ def test_model_template_registry_and_lazy_catvton_bf16_backend(
     assert loader_calls[0]["cache_dir"] == str(hf_cache)
     assert len(pipe_calls) == 1
     assert pipe_calls[0]["garment_part"] == "upper"
+    assert pipe_calls[0]["prompt"]
+    assert pipe_calls[0]["negative_prompt"]
     assert pipe_calls[0]["generator"].seed == 777
     assert synthesized.size == (768, 1_024)
     assert synthesized.mode == "RGB"
@@ -707,3 +720,102 @@ def test_model_template_registry_and_lazy_catvton_bf16_backend(
     lazy_backend.unload()
     assert lazy_backend.is_loaded is False
     assert lazy_backend.active_dtype is None
+
+
+def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(
+    tmp_path: Path,
+) -> None:
+    """Exercise the real backend denoising path without loading/downloads of model weights."""
+    torch = pytest.importorskip("torch")
+    template_path = tmp_path / "mens_minimal_01.jpg"
+    Image.new("RGB", (64, 64), (238, 238, 238)).save(template_path, format="JPEG")
+    captured: dict[str, Any] = {}
+
+    class FakeVae:
+        config = SimpleNamespace(scaling_factor=1.0)
+
+        def encode(self, image: Any) -> Any:
+            captured.setdefault("vae_input_shapes", []).append(tuple(image.shape))
+            reduced = torch.nn.functional.interpolate(
+                image.float(),
+                size=(image.shape[-2] // 8, image.shape[-1] // 8),
+                mode="nearest",
+            )
+            latent = torch.cat((reduced, reduced[:, :1]), dim=1).to(image.dtype)
+            return SimpleNamespace(latent_dist=SimpleNamespace(sample=lambda **_kwargs: latent))
+
+        def decode(self, latent: Any) -> Any:
+            captured["decoded_latent_shape"] = tuple(latent.shape)
+            sample = torch.nn.functional.interpolate(
+                latent[:, :3].float(),
+                scale_factor=8,
+                mode="nearest",
+            )
+            return SimpleNamespace(sample=sample.to(latent.dtype))
+
+    class FakeUNet:
+        def __call__(self, model_input: Any, timestep: Any, *, encoder_hidden_states: Any) -> Any:
+            del timestep
+            captured["unet_input_shape"] = tuple(model_input.shape)
+            captured["prompt_batch"] = int(encoder_hidden_states.shape[0])
+            return SimpleNamespace(sample=torch.zeros_like(model_input[:, :4]))
+
+    class FakeScheduler:
+        init_noise_sigma = 1.0
+        timesteps: list[int] = []
+
+        def set_timesteps(self, steps: int, *, device: str) -> None:
+            del device
+            self.timesteps = list(range(steps, 0, -1))
+
+        def scale_model_input(self, sample: Any, timestep: Any) -> Any:
+            del timestep
+            return sample
+
+        def step(self, prediction: Any, timestep: Any, sample: Any) -> Any:
+            del prediction, timestep
+            return SimpleNamespace(prev_sample=sample)
+
+    def tokenizer(prompt: str, **_kwargs: Any) -> Any:
+        del prompt
+        return SimpleNamespace(input_ids=torch.zeros((1, 4), dtype=torch.long))
+
+    class FakeTextEncoder:
+        def __call__(self, input_ids: Any) -> tuple[Any]:
+            return (torch.zeros((input_ids.shape[0], 4, 8), dtype=torch.bfloat16),)
+
+    fake_pipeline = SimpleNamespace(
+        unet=FakeUNet(),
+        vae=FakeVae(),
+        scheduler=FakeScheduler(),
+        tokenizer=SimpleNamespace(__call__=tokenizer, model_max_length=4),
+        text_encoder=FakeTextEncoder(),
+    )
+
+    # SimpleNamespace doesn't implement __call__ from an attribute; use a callable tokenizer.
+    class FakeTokenizer:
+        model_max_length = 4
+
+        def __call__(self, prompt: str, **kwargs: Any) -> Any:
+            return tokenizer(prompt, **kwargs)
+
+    fake_pipeline.tokenizer = FakeTokenizer()
+    backend = LazyCatVtonBackend(
+        device="cpu",
+        target_size=(64, 64),
+        num_inference_steps=2,
+        torch_module=torch,
+        pipeline_loader=lambda **_kwargs: fake_pipeline,
+    )
+
+    garment = Image.new("RGB", (64, 64), (250, 250, 250))
+    ImageDraw.Draw(garment).rectangle((18, 10, 46, 54), fill=(30, 80, 160))
+    result = backend.generate_tryon(garment, template_path, "upper")
+
+    assert result.size == (64, 64)
+    assert result.mode == "RGB"
+    assert captured["vae_input_shapes"][0] == (1, 3, 64, 128)
+    assert captured["unet_input_shape"][1] == 9
+    assert captured["unet_input_shape"][0] == 2
+    assert captured["prompt_batch"] == 2
+    assert captured["decoded_latent_shape"] == (1, 4, 8, 8)

@@ -232,7 +232,7 @@ class StudioWorkspace(QWidget):
         self._media: list[SkuMedia] = []
         self._current_sku: Sku | None = None
         self._selected_media: SkuMedia | None = None
-        self._show_studio = False
+        self._preview_mode = "original"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -338,9 +338,8 @@ class StudioWorkspace(QWidget):
         self.preview_title = QLabel("대표 사진")
         header.addWidget(self.preview_title)
         header.addStretch(1)
-        self.compare_button = QPushButton("원본 ↔ 스튜디오")
-        self.compare_button.setCheckable(True)
-        self.compare_button.toggled.connect(self._toggle_studio_preview)
+        self.compare_button = QPushButton("원본 ↔ 스튜디오 ↔ 착샷")
+        self.compare_button.clicked.connect(self._cycle_preview_mode)
         header.addWidget(self.compare_button)
         layout.addLayout(header)
         self.image_canvas = AspectImageCanvas()
@@ -494,8 +493,7 @@ class StudioWorkspace(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
             primary = next((entry for entry in media if entry.is_primary), None)
             if primary is not None:
-                thumbnail_path = primary.studio_path if self._show_studio else None
-                thumbnail_path = thumbnail_path or primary.original_path
+                thumbnail_path = self._media_preview_path(primary)
                 thumbnail = load_image_pixmap(thumbnail_path)
                 if not thumbnail.isNull():
                     item.setIcon(
@@ -853,6 +851,32 @@ class StudioWorkspace(QWidget):
     def _finish_studio(self, result: object) -> None:
         self.status_message.emit(f"스튜디오 처리 완료: {result}")
         self.refresh()
+        if isinstance(result, (tuple, list)):
+            result_paths = {str(Path(str(path)).resolve(strict=False)) for path in result}
+            vton_media = next(
+                (
+                    item for item in self._media
+                    if item.media_role.value == "STUDIO_VTON"
+                    and str(Path(item.original_path).resolve(strict=False)) in result_paths
+                ),
+                None,
+            )
+        else:
+            vton_media = None
+        if vton_media is None:
+            vton_media = next(
+                (item for item in self._media if item.media_role.value == "STUDIO_VTON"),
+                None,
+            )
+        if vton_media is not None:
+            self._preview_mode = "vton"
+            self._selected_media = vton_media
+            self._render_media()
+            for row in range(self.filmstrip.count()):
+                item = self.filmstrip.item(row)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == vton_media.media_id:
+                    self.filmstrip.setCurrentItem(item)
+                    break
 
     def _request_channel_action(self, channel: str) -> None:
         if self._current_sku is None:
@@ -931,7 +955,8 @@ class StudioWorkspace(QWidget):
             if message.startswith("ModelTemplateNotFoundError:"):
                 guidance = (
                     "착샷 기준 모델 사진(mens_minimal_01.jpg, "
-                    "womens_minimal_01.jpg)을 vton_templates 폴더에 넣어주세요"
+                    "womens_minimal_01.jpg, kids_minimal_01.jpg)을 "
+                    "vton_templates 폴더에 넣어주세요"
                 )
                 self.refresh()
                 self.progress_label.setText(guidance)
@@ -1011,10 +1036,13 @@ class StudioWorkspace(QWidget):
             QListWidget.SelectionMode.ExtendedSelection
         )
         for media in self._media:
-            thumb_path = media.studio_path if self._show_studio else None
-            thumb_path = thumb_path or media.original_path
+            thumb_path = self._media_preview_path(media)
             pixmap = load_image_pixmap(thumb_path)
-            label = _SHOT_LABELS.get(media.shot_type, media.shot_type.value)
+            label = (
+                "착샷"
+                if media.media_role.value == "STUDIO_VTON"
+                else _SHOT_LABELS.get(media.shot_type, media.shot_type.value)
+            )
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, media.media_id)
             if not pixmap.isNull():
@@ -1053,12 +1081,34 @@ class StudioWorkspace(QWidget):
         if media is None:
             self.image_canvas.clear()
             return
-        path = media.studio_path if self._show_studio else None
-        path = path or media.original_path
-        self.image_canvas.load_path(path)
+        self.image_canvas.load_path(self._media_preview_path(media))
 
-    def _toggle_studio_preview(self, enabled: bool) -> None:
-        self._show_studio = enabled
+    def _media_preview_path(self, media: SkuMedia) -> str:
+        if media.media_role.value == "STUDIO_VTON":
+            return media.studio_path or media.original_path
+        if self._preview_mode == "studio" and media.studio_path:
+            return media.studio_path
+        return media.original_path
+
+    def _cycle_preview_mode(self, *_args: object) -> None:
+        modes = ("original", "studio", "vton")
+        current_index = modes.index(self._preview_mode)
+        self._preview_mode = modes[(current_index + 1) % len(modes)]
+        if self._preview_mode == "vton":
+            vton_media = next(
+                (item for item in self._media if item.media_role.value == "STUDIO_VTON"),
+                None,
+            )
+            if vton_media is not None:
+                self._selected_media = vton_media
+                for row in range(self.filmstrip.count()):
+                    item = self.filmstrip.item(row)
+                    if (
+                        item is not None
+                        and item.data(Qt.ItemDataRole.UserRole) == vton_media.media_id
+                    ):
+                        self.filmstrip.setCurrentItem(item)
+                        break
         self._show_current_image()
         self._render_media()
 
