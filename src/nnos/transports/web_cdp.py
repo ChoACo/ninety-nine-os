@@ -1,0 +1,1039 @@
+"""Sleep-resilient dedicated Chrome CDP transport consolidating Band/Bunjang/Fruits sessions.
+
+Unifies the battle-tested session rules from ``ninety-nine-shell`` with v2.1 sleep recovery:
+1. Dedicated ``--user-data-dir`` per channel+account, ``--remote-debugging-port=0``,
+   ``--remote-debugging-address=127.0.0.1`` — NEVER attaches to the user's personal Chrome
+   and strictly forbids ``--restore-last-session``.
+2. Two-factor session ownership verification: ``DevToolsActivePort`` (port + ``/devtools/browser/``
+   path) cross-checked against ``/json/version`` ``webSocketDebuggerUrl``.
+3. ``ensure_single_tab()``: prunes duplicate channel tabs and zombie ``about:blank`` /
+   ``chrome://newtab`` tabs so DOM selectors always target a deterministic tab.
+4. ``heal_after_sleep()``: discards stale post-sleep CDP WebSocket handles, then reconnects
+   to a still-living dedicated Chrome or relaunches Chrome on the same profile directory
+   preserving login cookies.
+5. ``close()``: flushes cookies, sends ``Browser.close`` while absorbing expected socket
+   disconnect exceptions, and waits for ``SingletonLock`` / ``SingletonCookie`` / ``lockfile``
+   release.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import os
+import subprocess
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
+
+from nnos.config.paths import default_app_root
+from nnos.domain.entities import kst_now_iso
+from nnos.transports.base import (
+    GLOBAL_SESSION_MUTEX_COORDINATOR,
+    ForensicBundle,
+    SessionLease,
+    SessionMutexCoordinator,
+    TransportConnectionError,
+    TransportHealth,
+    TransportKind,
+    sanitize_forensic_label,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
+DEFAULT_BUNJANG_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+DEFAULT_FRUITS_URL = "https://fruitsfamily.com/upload"
+
+CHROME_LOCK_FILENAMES: tuple[str, ...] = ("SingletonLock", "SingletonCookie", "lockfile")
+FORBIDDEN_CHROME_FLAGS: frozenset[str] = frozenset({"--restore-last-session"})
+
+
+def normalize_url_without_fragment(url: str) -> str:
+    """Strip URL fragment and trailing slash for deterministic tab matching."""
+    return str(url or "").strip().split("#", 1)[0].rstrip("/")
+
+
+def is_blank_or_newtab_url(url: str) -> bool:
+    """Return ``True`` for empty, ``about:blank``, or Chrome new-tab placeholder URLs."""
+    raw = str(url or "").strip().lower()
+    return not raw or raw.startswith(
+        ("about:blank", "chrome://newtab", "chrome://new-tab-page")
+    )
+
+
+def derive_owned_hosts(target_url: str, extra_hosts: Sequence[str] = ()) -> frozenset[str]:
+    """Derive canonical hostnames (including ``www.`` counterpart) owned by ``target_url``."""
+    hosts: set[str] = set()
+    primary_host = (urlsplit(target_url).hostname or "").strip().lower()
+    if primary_host:
+        hosts.add(primary_host)
+        if primary_host.startswith("www."):
+            hosts.add(primary_host[4:])
+        elif primary_host.count(".") == 1:
+            hosts.add(f"www.{primary_host}")
+    for raw_host in extra_hosts:
+        cleaned = raw_host.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return frozenset(hosts)
+
+
+@runtime_checkable
+class CdpHttpClient(Protocol):
+    """Injectable local loopback HTTP client for Chrome DevTools JSON endpoints."""
+
+    def get_json(self, port: int, route: str, *, timeout_sec: float = 1.0) -> Any:
+        """GET ``http://127.0.0.1:{port}{route}`` and decode JSON."""
+        ...
+
+    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 1.0) -> None:
+        """Close a tab target via ``http://127.0.0.1:{port}/json/close/{target_id}``."""
+        ...
+
+
+class UrllibCdpHttpClient:
+    """Proxy-bypassing stdlib HTTP client for ``127.0.0.1`` Chrome DevTools endpoints."""
+
+    def __init__(self) -> None:
+        self._opener = build_opener(ProxyHandler({}))
+
+    def get_json(self, port: int, route: str, *, timeout_sec: float = 1.0) -> Any:
+        url = f"http://127.0.0.1:{port}{route}"
+        with self._opener.open(url, timeout=timeout_sec) as response:
+            return json.load(response)
+
+    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 1.0) -> None:
+        url = f"http://127.0.0.1:{port}/json/close/{target_id}"
+        with self._opener.open(url, timeout=timeout_sec) as response:
+            _ = response.read()
+
+
+@runtime_checkable
+class ChromeProcessLauncher(Protocol):
+    """Injectable Chrome executable locator and subprocess spawner."""
+
+    def resolve_chrome_path(self) -> Path:
+        """Locate the system Google Chrome binary."""
+        ...
+
+    def spawn(self, arguments: Sequence[str]) -> int | None:
+        """Spawn detached dedicated Chrome process and return its PID if available."""
+        ...
+
+
+class DefaultChromeProcessLauncher:
+    """Standard Windows/desktop Google Chrome locator and detached spawner."""
+
+    def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
+        self._environ = environ
+
+    def resolve_chrome_path(self) -> Path:
+        env = os.environ if self._environ is None else self._environ
+        explicit = env.get("NNOS_CHROME_PATH", "").strip()
+        if explicit:
+            explicit_path = Path(explicit).expanduser()
+            if explicit_path.is_file():
+                return explicit_path
+
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = env.get(env_key, "").strip()
+            if base:
+                candidate = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                if candidate.is_file():
+                    return candidate
+        raise TransportConnectionError("Google Chrome을 설치한 뒤 다시 시도해 주세요.")
+
+    def spawn(self, arguments: Sequence[str]) -> int | None:
+        proc = subprocess.Popen(
+            list(arguments),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return proc.pid
+
+
+@runtime_checkable
+class CdpPageHandle(Protocol):
+    """Abstract browser tab handle used by ``WebCDPTransport`` and channel adapters."""
+
+    @property
+    def url(self) -> str:
+        """Current page URL."""
+        ...
+
+    def is_closed(self) -> bool:
+        """Return ``True`` if this tab has already been closed."""
+        ...
+
+    def goto(self, url: str) -> None:
+        """Navigate this tab to ``url``."""
+        ...
+
+    def close(self) -> None:
+        """Close this tab."""
+        ...
+
+    def content(self) -> str:
+        """Return current serialized DOM HTML for verification or forensics."""
+        ...
+
+    def screenshot_bytes(self) -> bytes | None:
+        """Return PNG screenshot bytes if supported, or ``None``."""
+        ...
+
+
+@runtime_checkable
+class CdpBrowserHandle(Protocol):
+    """Abstract CDP WebSocket browser session handle."""
+
+    @property
+    def endpoint(self) -> str:
+        """HTTP CDP endpoint (e.g. ``http://127.0.0.1:54321``)."""
+        ...
+
+    def is_connected(self) -> bool:
+        """Return ``True`` if the local CDP WebSocket handle believes it is open."""
+        ...
+
+    def pages(self) -> Sequence[CdpPageHandle]:
+        """Return currently open page handles in the primary browser context."""
+        ...
+
+    def new_page(self) -> CdpPageHandle:
+        """Open and return a new tab in the primary browser context."""
+        ...
+
+    def send_browser_cdp(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a browser-level CDP command (``Browser.getVersion``, ``Browser.close``)."""
+        ...
+
+    def disconnect(self) -> None:
+        """Dispose the local client/WebSocket handle WITHOUT terminating Chrome."""
+        ...
+
+
+@runtime_checkable
+class CdpConnector(Protocol):
+    """Factory that attaches a ``CdpBrowserHandle`` to a verified local CDP endpoint."""
+
+    def connect(
+        self,
+        endpoint: str,
+        *,
+        ws_debugger_url: str | None = None,
+    ) -> CdpBrowserHandle:
+        """Connect over CDP to ``endpoint``."""
+        ...
+
+
+class _PlaywrightPageAdapter:
+    """Adapts a Playwright ``Page`` object to ``CdpPageHandle``."""
+
+    def __init__(self, raw_page: Any) -> None:
+        self._page = raw_page
+
+    @property
+    def raw_page(self) -> Any:
+        """Underlying Playwright ``Page`` for rich channel DOM interactions."""
+        return self._page
+
+    @property
+    def url(self) -> str:
+        return str(self._page.url)
+
+    def is_closed(self) -> bool:
+        return bool(self._page.is_closed())
+
+    def goto(self, url: str) -> None:
+        self._page.goto(url)
+
+    def close(self) -> None:
+        self._page.close()
+
+    def content(self) -> str:
+        return str(self._page.content())
+
+    def screenshot_bytes(self) -> bytes | None:
+        data = self._page.screenshot(full_page=True)
+        return bytes(data) if data is not None else None
+
+
+class _PlaywrightBrowserAdapter:
+    """Adapts a Playwright ``connect_over_cdp`` session to ``CdpBrowserHandle``."""
+
+    def __init__(self, *, endpoint: str, pw_instance: Any, browser: Any) -> None:
+        self._endpoint = endpoint
+        self._pw = pw_instance
+        self._browser = browser
+        self._disconnected = False
+
+    @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    @property
+    def raw_browser(self) -> Any:
+        return self._browser
+
+    def is_connected(self) -> bool:
+        if self._disconnected:
+            return False
+        return bool(self._browser.is_connected())
+
+    def _primary_context(self) -> Any:
+        contexts = list(getattr(self._browser, "contexts", ()))
+        if contexts:
+            return contexts[0]
+        return self._browser.new_context()
+
+    def pages(self) -> Sequence[CdpPageHandle]:
+        context = self._primary_context()
+        return tuple(_PlaywrightPageAdapter(p) for p in context.pages)
+
+    def new_page(self) -> CdpPageHandle:
+        context = self._primary_context()
+        return _PlaywrightPageAdapter(context.new_page())
+
+    def send_browser_cdp(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cdp = self._browser.new_browser_cdp_session()
+        try:
+            if params:
+                result = cdp.send(method, dict(params))
+            else:
+                result = cdp.send(method)
+            return dict(result) if isinstance(result, Mapping) else {}
+        finally:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+
+    def disconnect(self) -> None:
+        if self._disconnected:
+            return
+        self._disconnected = True
+        try:
+            self._pw.stop()
+        except Exception:
+            pass
+
+
+class PlaywrightCdpConnector:
+    """Lazy-imported Playwright CDP connector with zero import-time dependency."""
+
+    def connect(
+        self,
+        endpoint: str,
+        *,
+        ws_debugger_url: str | None = None,
+    ) -> CdpBrowserHandle:
+        _ = ws_debugger_url
+        try:
+            sync_api = importlib.import_module("playwright.sync_api")
+        except ImportError as exc:
+            raise TransportConnectionError(
+                f"Playwright is not installed and no custom CdpConnector was injected: {exc}"
+            ) from exc
+
+        pw = sync_api.sync_playwright().start()
+        try:
+            browser = pw.chromium.connect_over_cdp(endpoint)
+        except Exception:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+            raise
+        return _PlaywrightBrowserAdapter(endpoint=endpoint, pw_instance=pw, browser=browser)
+
+
+@dataclass(frozen=True, slots=True)
+class TabCleanupResult:
+    """Result of ``WebCDPTransport.ensure_single_tab()``."""
+
+    kept_target_id: str | None
+    kept_url: str
+    closed_target_ids: tuple[str, ...]
+    remaining_page_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedEndpoint:
+    port: int
+    endpoint: str
+    ws_path: str
+    ws_debugger_url: str
+    pages: list[dict[str, Any]]
+
+
+def build_chrome_launch_arguments(
+    *,
+    chrome_executable: Path,
+    profile_dir: Path,
+    target_url: str,
+    background: bool = False,
+    extra_flags: Sequence[str] = (),
+) -> list[str]:
+    """Construct verified Chrome CLI arguments strictly banning ``--restore-last-session``."""
+    for flag in extra_flags:
+        normalized_flag = flag.strip().split("=", 1)[0].lower()
+        if normalized_flag in FORBIDDEN_CHROME_FLAGS:
+            raise ValueError(
+                f"Forbidden Chrome flag {flag!r}: session restoration risks duplicate submissions"
+            )
+
+    resolved_profile = str(profile_dir.resolve(strict=False))
+    arguments: list[str] = [
+        str(chrome_executable),
+        f"--user-data-dir={resolved_profile}",
+        "--profile-directory=Default",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if background:
+        arguments.extend(["--headless=new", "--window-size=1440,1000"])
+    for flag in extra_flags:
+        cleaned = flag.strip()
+        if cleaned:
+            arguments.append(cleaned)
+    arguments.append(target_url)
+
+    if any(arg.split("=", 1)[0].lower() in FORBIDDEN_CHROME_FLAGS for arg in arguments):
+        raise ValueError("--restore-last-session must never be passed to WebCDPTransport")
+    return arguments
+
+
+class WebCDPTransport:
+    """Dedicated-profile Chrome CDP transport with sleep self-healing and tab hygiene."""
+
+    def __init__(
+        self,
+        *,
+        channel_name: str,
+        account_id: str = "default",
+        target_url: str,
+        profile_root: str | Path | None = None,
+        forensics_root: str | Path | None = None,
+        owned_hosts: Sequence[str] = (),
+        background: bool = False,
+        http_client: CdpHttpClient | None = None,
+        launcher: ChromeProcessLauncher | None = None,
+        connector: CdpConnector | None = None,
+        mutex_coordinator: SessionMutexCoordinator = GLOBAL_SESSION_MUTEX_COORDINATOR,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        open_poll_attempts: int = 50,
+        open_poll_interval_sec: float = 0.2,
+        close_poll_attempts: int = 100,
+        close_poll_interval_sec: float = 0.1,
+        close_settle_sec: float = 0.6,
+    ) -> None:
+        cleaned_channel = channel_name.strip().lower()
+        cleaned_account = account_id.strip()
+        cleaned_url = target_url.strip()
+        if not cleaned_channel:
+            raise ValueError("channel_name must be non-empty")
+        if not cleaned_account:
+            raise ValueError("account_id must be non-empty")
+        if not cleaned_url:
+            raise ValueError("target_url must be non-empty")
+
+        self._channel_name = cleaned_channel
+        self._account_id = cleaned_account
+        self._target_url = cleaned_url
+        self._background = bool(background)
+
+        app_root = default_app_root()
+        resolved_root = (
+            Path(profile_root).expanduser().resolve(strict=False)
+            if profile_root is not None
+            else (app_root / "profiles" / cleaned_channel / cleaned_account).resolve(strict=False)
+        )
+        self._root = resolved_root
+        self._profile_dir = (resolved_root / "chrome-profile").resolve(strict=False)
+        self._forensics_root = (
+            Path(forensics_root).expanduser().resolve(strict=False)
+            if forensics_root is not None
+            else (app_root / "forensics").resolve(strict=False)
+        )
+
+        self._owned_hosts = derive_owned_hosts(cleaned_url, owned_hosts)
+        self._http_client: CdpHttpClient = (
+            http_client if http_client is not None else UrllibCdpHttpClient()
+        )
+        self._launcher: ChromeProcessLauncher = (
+            launcher if launcher is not None else DefaultChromeProcessLauncher()
+        )
+        self._connector: CdpConnector | None = connector
+        self._mutex_coordinator = mutex_coordinator
+        self._sleep_fn = sleep_fn
+
+        self._open_poll_attempts = max(1, int(open_poll_attempts))
+        self._open_poll_interval_sec = max(0.0, float(open_poll_interval_sec))
+        self._close_poll_attempts = max(1, int(close_poll_attempts))
+        self._close_poll_interval_sec = max(0.0, float(close_poll_interval_sec))
+        self._close_settle_sec = max(0.0, float(close_settle_sec))
+
+        self._active_handle: CdpBrowserHandle | None = None
+        self._disposed_stale_handles: int = 0
+        self._last_launch_arguments: tuple[str, ...] = ()
+
+    @property
+    def kind(self) -> TransportKind:
+        return TransportKind.WEB_CDP
+
+    @property
+    def transport_id(self) -> str:
+        return f"web_cdp:{self._channel_name}:{self._account_id}"
+
+    @property
+    def resource_key(self) -> str:
+        """Canonical per-profile mutex key so identical profile paths never collide."""
+        return f"web_cdp_profile:{os.path.normcase(str(self._profile_dir))}"
+
+    @property
+    def profile_dir(self) -> Path:
+        """Dedicated ``--user-data-dir`` directory for this channel/account."""
+        return self._profile_dir
+
+    @property
+    def target_url(self) -> str:
+        return self._target_url
+
+    @property
+    def active_handle(self) -> CdpBrowserHandle | None:
+        """Currently attached CDP WebSocket handle, if any."""
+        return self._active_handle
+
+    @property
+    def disposed_stale_handles(self) -> int:
+        """Total count of stale CDP handles discarded during ``heal_after_sleep()``."""
+        return self._disposed_stale_handles
+
+    @property
+    def last_launch_arguments(self) -> tuple[str, ...]:
+        """CLI arguments passed to the most recent Chrome spawn."""
+        return self._last_launch_arguments
+
+    def is_owned_page_url(self, url: str) -> bool:
+        """Return ``True`` if ``url`` belongs to this channel's configured hostnames."""
+        host = (urlsplit(str(url or "")).hostname or "").strip().lower()
+        return bool(host and host in self._owned_hosts)
+
+    def acquire_session(
+        self,
+        purpose: str = "session",
+        *,
+        timeout_sec: float | None = None,
+        blocking: bool = True,
+    ) -> AbstractContextManager[SessionLease]:
+        """Acquire exclusive per-profile session lock blocking concurrent publish/sync_sold."""
+        return self._mutex_coordinator.acquire(
+            transport_id=self.transport_id,
+            resource_key=self.resource_key,
+            kind=self.kind,
+            purpose=purpose,
+            timeout_sec=timeout_sec,
+            blocking=blocking,
+        )
+
+    def _probe_verified_endpoint(self) -> _VerifiedEndpoint | None:
+        """Verify ``DevToolsActivePort`` against ``/json/version`` session identity."""
+        marker_file = self._profile_dir / "DevToolsActivePort"
+        try:
+            lines = marker_file.read_text(encoding="utf-8").splitlines()
+            if len(lines) < 2:
+                return None
+            port = int(lines[0].strip())
+            ws_path = lines[1].strip()
+            if not (1 <= port <= 65535) or not ws_path.startswith("/devtools/browser/"):
+                return None
+
+            version_data = self._http_client.get_json(port, "/json/version")
+            if not isinstance(version_data, Mapping):
+                return None
+            ws_debugger_url = str(version_data.get("webSocketDebuggerUrl", ""))
+            if not ws_debugger_url:
+                return None
+            if ws_debugger_url.split(str(port), 1)[-1] != ws_path:
+                return None
+
+            raw_pages = self._http_client.get_json(port, "/json/list")
+            pages = (
+                [dict(item) for item in raw_pages if isinstance(item, Mapping)]
+                if isinstance(raw_pages, list)
+                else []
+            )
+            return _VerifiedEndpoint(
+                port=port,
+                endpoint=f"http://127.0.0.1:{port}",
+                ws_path=ws_path,
+                ws_debugger_url=ws_debugger_url,
+                pages=pages,
+            )
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return None
+
+    def check_transport(self) -> TransportHealth:
+        """Verify ``DevToolsActivePort`` + ``/json/version`` identity and target tab readiness."""
+        verified = self._probe_verified_endpoint()
+        if verified is None:
+            return TransportHealth(
+                kind=TransportKind.WEB_CDP,
+                transport_id=self.transport_id,
+                connected=False,
+                target_ready=False,
+                endpoint=None,
+                detail="Dedicated Chrome CDP endpoint not connected or identity mismatch",
+                metadata={"profile": str(self._profile_dir)},
+            )
+
+        normalized_target = normalize_url_without_fragment(self._target_url)
+        matching_target = next(
+            (
+                page
+                for page in verified.pages
+                if page.get("type") == "page"
+                and normalize_url_without_fragment(str(page.get("url", ""))) == normalized_target
+            ),
+            None,
+        )
+        return TransportHealth(
+            kind=TransportKind.WEB_CDP,
+            transport_id=self.transport_id,
+            connected=True,
+            target_ready=matching_target is not None,
+            endpoint=verified.endpoint,
+            detail="Connected to verified dedicated Chrome profile",
+            metadata={
+                "profile": str(self._profile_dir),
+                "target_id": matching_target.get("id") if matching_target is not None else None,
+                "ws_debugger_url": verified.ws_debugger_url,
+            },
+        )
+
+    def ensure_single_tab(self) -> TabCleanupResult:
+        """Prune duplicate channel tabs and zombie blank/new-tab targets."""
+        verified = self._probe_verified_endpoint()
+        normalized_target = normalize_url_without_fragment(self._target_url)
+        closed_ids: list[str] = []
+
+        if verified is not None:
+            page_targets = [p for p in verified.pages if p.get("type") == "page"]
+            if page_targets:
+                keep = (
+                    next(
+                        (
+                            p
+                            for p in page_targets
+                            if normalize_url_without_fragment(str(p.get("url", "")))
+                            == normalized_target
+                        ),
+                        None,
+                    )
+                    or next(
+                        (
+                            p
+                            for p in page_targets
+                            if self.is_owned_page_url(str(p.get("url", "")))
+                        ),
+                        None,
+                    )
+                    or next(
+                        (
+                            p
+                            for p in page_targets
+                            if is_blank_or_newtab_url(str(p.get("url", "")))
+                        ),
+                        None,
+                    )
+                    or page_targets[0]
+                )
+
+                for candidate in page_targets:
+                    if candidate is keep:
+                        continue
+                    candidate_url = str(candidate.get("url", ""))
+                    if self.is_owned_page_url(candidate_url) or is_blank_or_newtab_url(
+                        candidate_url
+                    ):
+                        target_id = str(candidate.get("id") or "").strip()
+                        if target_id:
+                            try:
+                                self._http_client.close_target(verified.port, target_id)
+                                closed_ids.append(target_id)
+                            except Exception:
+                                pass
+
+                # Also reconcile attached handle's open page objects if present
+                self._prune_handle_pages()
+
+                remaining_count = max(1, len(page_targets) - len(closed_ids))
+                return TabCleanupResult(
+                    kept_target_id=str(keep.get("id")) if keep.get("id") is not None else None,
+                    kept_url=str(keep.get("url", "")),
+                    closed_target_ids=tuple(closed_ids),
+                    remaining_page_count=remaining_count,
+                )
+
+        # Fallback if only CdpBrowserHandle pages are populated
+        kept_page = self._prune_handle_pages()
+        if kept_page is not None:
+            open_pages = (
+                [p for p in self._active_handle.pages() if not p.is_closed()]
+                if self._active_handle is not None
+                else [kept_page]
+            )
+            return TabCleanupResult(
+                kept_target_id=None,
+                kept_url=kept_page.url,
+                closed_target_ids=tuple(closed_ids),
+                remaining_page_count=len(open_pages),
+            )
+
+        return TabCleanupResult(
+            kept_target_id=None,
+            kept_url="",
+            closed_target_ids=tuple(closed_ids),
+            remaining_page_count=0,
+        )
+
+    def _prune_handle_pages(self) -> CdpPageHandle | None:
+        handle = self._active_handle
+        if handle is None or not handle.is_connected():
+            return None
+        try:
+            open_pages = [p for p in handle.pages() if not p.is_closed()]
+        except Exception:
+            return None
+        if not open_pages:
+            return None
+
+        normalized_target = normalize_url_without_fragment(self._target_url)
+        primary = (
+            next(
+                (
+                    p
+                    for p in open_pages
+                    if normalize_url_without_fragment(p.url) == normalized_target
+                ),
+                None,
+            )
+            or next((p for p in open_pages if self.is_owned_page_url(p.url)), None)
+            or next((p for p in open_pages if is_blank_or_newtab_url(p.url)), None)
+            or open_pages[0]
+        )
+        for other in open_pages:
+            if other is primary:
+                continue
+            if self.is_owned_page_url(other.url) or is_blank_or_newtab_url(other.url):
+                try:
+                    other.close()
+                except Exception:
+                    pass
+        return primary
+
+    def acquire_primary_page(self) -> CdpPageHandle:
+        """Return a single clean channel tab on the active CDP handle, creating one if empty."""
+        handle = self.connect_handle()
+        kept = self._prune_handle_pages()
+        if kept is not None:
+            return kept
+        return handle.new_page()
+
+    def _resolve_connector(self) -> CdpConnector:
+        if self._connector is not None:
+            return self._connector
+        return PlaywrightCdpConnector()
+
+    def _discard_active_handle(self, *, count_as_stale: bool) -> None:
+        handle = self._active_handle
+        self._active_handle = None
+        if handle is None:
+            return
+        if count_as_stale:
+            self._disposed_stale_handles += 1
+        try:
+            handle.disconnect()
+        except Exception:
+            # Post-sleep / post-close sockets are expected to raise BrokenPipe / ConnectionReset
+            pass
+
+    def connect_handle(self) -> CdpBrowserHandle:
+        """Return a live ``CdpBrowserHandle``, opening Chrome first if disconnected."""
+        verified = self._probe_verified_endpoint()
+        if verified is None:
+            self.open(background=self._background)
+            verified = self._probe_verified_endpoint()
+            if verified is None:
+                raise TransportConnectionError(
+                    f"Failed to verify dedicated Chrome endpoint for {self.transport_id}"
+                )
+
+        if self._active_handle is not None:
+            if (
+                self._active_handle.is_connected()
+                and self._active_handle.endpoint == verified.endpoint
+            ):
+                return self._active_handle
+            self._discard_active_handle(count_as_stale=False)
+
+        connector = self._resolve_connector()
+        handle = connector.connect(
+            verified.endpoint,
+            ws_debugger_url=verified.ws_debugger_url,
+        )
+        self._active_handle = handle
+        return handle
+
+    def open(self, *, background: bool | None = None) -> TransportHealth:
+        """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
+        use_background = self._background if background is None else bool(background)
+        verified = self._probe_verified_endpoint()
+        if use_background and verified is not None and not self._background:
+            self.close()
+            verified = self._probe_verified_endpoint()
+
+        if verified is not None:
+            self.ensure_single_tab()
+            if self._connector is not None and (
+                self._active_handle is None or not self._active_handle.is_connected()
+            ):
+                self._active_handle = self._connector.connect(
+                    verified.endpoint,
+                    ws_debugger_url=verified.ws_debugger_url,
+                )
+            return self.check_transport()
+
+        # Remove stale DevToolsActivePort marker if a prior Chrome died while preserving cookies!
+        stale_marker = self._profile_dir / "DevToolsActivePort"
+        if stale_marker.exists():
+            try:
+                stale_marker.unlink()
+            except OSError:
+                pass
+
+        chrome_exe = self._launcher.resolve_chrome_path()
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        arguments = build_chrome_launch_arguments(
+            chrome_executable=chrome_exe,
+            profile_dir=self._profile_dir,
+            target_url=self._target_url,
+            background=use_background,
+        )
+        self._last_launch_arguments = tuple(arguments)
+        self._background = use_background
+        self._launcher.spawn(arguments)
+
+        for _ in range(self._open_poll_attempts):
+            verified = self._probe_verified_endpoint()
+            if verified is not None:
+                self.ensure_single_tab()
+                if self._connector is not None:
+                    self._active_handle = self._connector.connect(
+                        verified.endpoint,
+                        ws_debugger_url=verified.ws_debugger_url,
+                    )
+                return self.check_transport()
+            self._sleep_fn(self._open_poll_interval_sec)
+
+        raise TransportConnectionError(
+            f"전용 크롬 연결을 확인하지 못했습니다 ({self.transport_id})."
+        )
+
+    def heal_after_sleep(self) -> TransportHealth:
+        """Discard stale post-sleep CDP WebSocket handles and reconnect or relaunch Chrome."""
+        # 1. Always dispose any pre-sleep WebSocket handle (stale half-open TCP socket)
+        self._discard_active_handle(count_as_stale=True)
+
+        # 2. Check if the dedicated Chrome process survived OS sleep with matching identity
+        verified = self._probe_verified_endpoint()
+        if verified is not None:
+            reconnected_ok = True
+            if self._connector is not None:
+                try:
+                    fresh_handle = self._connector.connect(
+                        verified.endpoint,
+                        ws_debugger_url=verified.ws_debugger_url,
+                    )
+                    fresh_handle.send_browser_cdp("Browser.getVersion")
+                    self._active_handle = fresh_handle
+                except Exception:
+                    reconnected_ok = False
+                    self._discard_active_handle(count_as_stale=False)
+
+            if reconnected_ok:
+                cleanup = self.ensure_single_tab()
+                health = self.check_transport()
+                return TransportHealth(
+                    kind=health.kind,
+                    transport_id=health.transport_id,
+                    connected=health.connected,
+                    target_ready=health.target_ready,
+                    endpoint=health.endpoint,
+                    detail="Healed after sleep by reconnecting to live dedicated Chrome",
+                    checked_at=health.checked_at,
+                    metadata={
+                        **health.metadata,
+                        "heal_action": "reconnected_existing_chrome",
+                        "closed_zombie_tabs": cleanup.closed_target_ids,
+                        "disposed_stale_handles": self._disposed_stale_handles,
+                    },
+                )
+
+        # 3. Chrome exited or hung during sleep -> relaunch on same --user-data-dir (keeps cookies!)
+        reopened = self.open(background=self._background)
+        cleanup = self.ensure_single_tab()
+        return TransportHealth(
+            kind=reopened.kind,
+            transport_id=reopened.transport_id,
+            connected=reopened.connected,
+            target_ready=reopened.target_ready,
+            endpoint=reopened.endpoint,
+            detail="Healed after sleep by relaunching dedicated Chrome with preserved cookies",
+            checked_at=reopened.checked_at,
+            metadata={
+                **reopened.metadata,
+                "heal_action": "relaunched_preserving_profile",
+                "closed_zombie_tabs": cleanup.closed_target_ids,
+                "disposed_stale_handles": self._disposed_stale_handles,
+            },
+        )
+
+    def _has_profile_lock_files(self) -> bool:
+        return any((self._profile_dir / name).exists() for name in CHROME_LOCK_FILENAMES)
+
+    def close(self) -> None:
+        """Flush cookies, send ``Browser.close`` absorbing socket errors, and await lock release."""
+        verified = self._probe_verified_endpoint()
+        if verified is None and self._active_handle is None:
+            return
+
+        handle = self._active_handle
+        temp_handle_created = False
+        if handle is None and verified is not None:
+            try:
+                handle = self._resolve_connector().connect(
+                    verified.endpoint,
+                    ws_debugger_url=verified.ws_debugger_url,
+                )
+                temp_handle_created = True
+            except Exception:
+                handle = None
+
+        if handle is not None:
+            try:
+                handle.send_browser_cdp("Storage.getCookies")
+            except Exception:
+                pass
+            try:
+                handle.send_browser_cdp("Browser.close")
+            except Exception:
+                # Socket abruptly closing during Browser.close is expected and must be absorbed
+                pass
+            if temp_handle_created:
+                try:
+                    handle.disconnect()
+                except Exception:
+                    pass
+
+        self._discard_active_handle(count_as_stale=False)
+
+        for _ in range(self._close_poll_attempts):
+            if self._probe_verified_endpoint() is None and not self._has_profile_lock_files():
+                if self._close_settle_sec > 0:
+                    self._sleep_fn(self._close_settle_sec)
+                return
+            self._sleep_fn(self._close_poll_interval_sec)
+
+        raise TransportConnectionError(
+            f"전용 크롬 종료 및 프로필 락 해제를 확인하지 못했습니다 ({self.transport_id})."
+        )
+
+    def capture_forensics(self, label: str) -> ForensicBundle:
+        """Capture DOM HTML, optional screenshot, target list, and metadata without raising."""
+        captured_at = kst_now_iso()
+        safe_label = sanitize_forensic_label(label)
+        ts_slug = captured_at.replace(":", "").replace("+", "_")
+        bundle_dir = (
+            self._forensics_root
+            / f"{self._channel_name}_{self._account_id}"
+            / f"{ts_slug}_{safe_label}"
+        )
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+
+        artifacts: dict[str, Path] = {}
+        capture_errors: list[str] = []
+
+        verified = self._probe_verified_endpoint()
+        if verified is not None:
+            targets_path = bundle_dir / "targets.json"
+            targets_path.write_text(
+                json.dumps(verified.pages, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            artifacts["targets"] = targets_path
+
+        handle = self._active_handle
+        if handle is not None and handle.is_connected():
+            try:
+                open_pages = [p for p in handle.pages() if not p.is_closed()]
+                if open_pages:
+                    page = open_pages[0]
+                    html = page.content()
+                    dom_path = bundle_dir / "dom_snapshot.html"
+                    dom_path.write_text(html, encoding="utf-8")
+                    artifacts["dom_snapshot"] = dom_path
+
+                    shot = page.screenshot_bytes()
+                    if shot:
+                        shot_path = bundle_dir / "screenshot.png"
+                        shot_path.write_bytes(shot)
+                        artifacts["screenshot"] = shot_path
+            except Exception as exc:
+                capture_errors.append(str(exc))
+
+        meta_payload: dict[str, Any] = {
+            "transport_id": self.transport_id,
+            "kind": self.kind.value,
+            "channel_name": self._channel_name,
+            "account_id": self._account_id,
+            "profile_dir": str(self._profile_dir),
+            "target_url": self._target_url,
+            "label": label,
+            "captured_at": captured_at,
+            "connected": verified is not None,
+            "capture_errors": capture_errors,
+        }
+        meta_path = bundle_dir / "metadata.json"
+        meta_path.write_text(
+            json.dumps(meta_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        artifacts["metadata"] = meta_path
+
+        return ForensicBundle(
+            transport_id=self.transport_id,
+            kind=TransportKind.WEB_CDP,
+            label=label,
+            bundle_dir=bundle_dir,
+            captured_at=captured_at,
+            artifacts=artifacts,
+            metadata=meta_payload,
+        )
