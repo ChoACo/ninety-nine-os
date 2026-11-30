@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 
+import nnos.gpu.studio.vton_catvton as catvton_module
 from nnos.domain.enums import GenderTarget, MediaRole
 from nnos.gpu import (
     CATVTON_ESTIMATED_VRAM_MB,
@@ -720,6 +721,71 @@ def test_model_template_registry_and_lazy_catvton_bf16_backend(
     lazy_backend.unload()
     assert lazy_backend.is_loaded is False
     assert lazy_backend.active_dtype is None
+
+
+def test_catvton_nested_attention_checkpoint_and_numeric_state_dict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve dataset-nested files and map numeric checkpoint keys to UNet self-attention."""
+    snapshot = tmp_path / "snapshot"
+    expected_checkpoint = (
+        snapshot / "vitonhd-16k-512" / "attention" / "model.safetensors"
+    )
+    expected_checkpoint.parent.mkdir(parents=True)
+    expected_checkpoint.touch()
+    (snapshot / "dresscode-16k-512" / "attention").mkdir(parents=True)
+    (snapshot / "dresscode-16k-512" / "attention" / "model.safetensors").touch()
+
+    backend = LazyCatVtonBackend()
+    assert backend._resolve_attention_weights(snapshot) == expected_checkpoint
+
+    expected_shapes = {
+        "to_q.weight": (4, 4),
+        "to_k.weight": (4, 4),
+        "to_v.weight": (4, 4),
+        "to_out.0.weight": (4, 4),
+        "to_out.0.bias": (4,),
+    }
+    state = {
+        f"0.{key}": SimpleNamespace(shape=shape, value=key)
+        for key, shape in expected_shapes.items()
+    }
+    loaded: dict[str, Any] = {}
+
+    class FakeAttention:
+        def state_dict(self) -> dict[str, Any]:
+            return {
+                key: SimpleNamespace(shape=shape)
+                for key, shape in expected_shapes.items()
+            }
+
+        def load_state_dict(self, values: dict[str, Any], *, strict: bool) -> Any:
+            assert strict is False
+            loaded.update(values)
+            return SimpleNamespace(unexpected_keys=[])
+
+    attention = FakeAttention()
+
+    class FakeUNet:
+        attn_processors = {"down_blocks.0.attentions.0.attn1.processor": object()}
+
+        def get_submodule(self, name: str) -> FakeAttention:
+            assert name == "down_blocks.0.attentions.0.attn1"
+            return attention
+
+    original_import_module = catvton_module.importlib.import_module
+
+    def fake_import_module(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "safetensors.torch":
+            return SimpleNamespace(load_file=lambda *_args, **_kwargs: state)
+        return original_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(catvton_module.importlib, "import_module", fake_import_module)
+    backend._load_attention_state_dict(FakeUNet(), expected_checkpoint)
+
+    assert set(loaded) == set(expected_shapes)
+    assert all(loaded[key].value == key for key in expected_shapes)
 
 
 def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(

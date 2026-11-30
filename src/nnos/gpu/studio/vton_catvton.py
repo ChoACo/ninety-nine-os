@@ -47,6 +47,7 @@ CATVTON_PLUGIN_ID: Final[str] = "vton_catvton"
 CATVTON_ESTIMATED_VRAM_MB: Final[int] = 9_500
 DEFAULT_CATVTON_BASE_MODEL: Final[str] = "runwayml/stable-diffusion-inpainting"
 DEFAULT_CATVTON_HF_REPO: Final[str] = "zhengchong/CatVTON"
+DEFAULT_CATVTON_ATTENTION_SUBFOLDER: Final[str] = "vitonhd-16k-512"
 DEFAULT_CATVTON_IMAGE_SIZE: Final[tuple[int, int]] = (768, 1_024)
 DEFAULT_VTON_TEMPLATE_ID: Final[str] = "mens_minimal_01"
 KNOWN_VTON_TEMPLATE_IDS: Final[tuple[str, ...]] = (
@@ -537,6 +538,7 @@ class LazyCatVtonBackend:
         base_model_id: str = DEFAULT_CATVTON_BASE_MODEL,
         *,
         attn_repo_id: str = DEFAULT_CATVTON_HF_REPO,
+        attention_subfolder: str = DEFAULT_CATVTON_ATTENTION_SUBFOLDER,
         device: str = "cuda",
         use_bf16: bool = True,
         target_size: tuple[int, int] = DEFAULT_CATVTON_IMAGE_SIZE,
@@ -552,6 +554,8 @@ class LazyCatVtonBackend:
             raise ValueError("base_model_id must be non-empty")
         if not attn_repo_id.strip():
             raise ValueError("attn_repo_id must be non-empty")
+        if not attention_subfolder.strip():
+            raise ValueError("attention_subfolder must be non-empty")
         if target_size[0] < 64 or target_size[1] < 64:
             raise ValueError(f"target_size must be >= 64x64, got {target_size}")
         if num_inference_steps < 1:
@@ -561,6 +565,7 @@ class LazyCatVtonBackend:
 
         self._base_model_id = base_model_id.strip()
         self._attn_repo_id = attn_repo_id.strip()
+        self._attention_subfolder = attention_subfolder.strip().strip("/\\")
         self._device = device.strip() or "cuda"
         self._use_bf16 = bool(use_bf16)
         self._target_size = target_size
@@ -593,6 +598,108 @@ class LazyCatVtonBackend:
             if value:
                 return value
         return None
+
+    def _resolve_attention_weights(self, snapshot: Path) -> Path:
+        """Find an attention checkpoint in either a flat or dataset-nested HF snapshot."""
+        direct_candidates = sorted((snapshot / "attention").glob("*.safetensors"))
+        if direct_candidates:
+            preferred = snapshot / "attention" / "model.safetensors"
+            return preferred if preferred.is_file() else direct_candidates[0]
+
+        preferred = snapshot / self._attention_subfolder / "attention" / "model.safetensors"
+        if preferred.is_file():
+            return preferred
+
+        candidates = sorted(
+            path
+            for path in snapshot.rglob("*.safetensors")
+            if path.parent.name.casefold() == "attention"
+        )
+        if candidates:
+            model_files = [path for path in candidates if path.name == "model.safetensors"]
+            return model_files[0] if model_files else candidates[0]
+        raise GpuError(
+            "CatVTON snapshot contains no attention/*.safetensors checkpoint "
+            f"(including dataset subfolders): {snapshot}"
+        )
+
+    @staticmethod
+    def _load_attention_state_dict(unet: Any, attention_weights: Path) -> None:
+        """Apply CatVTON's numbered self-attention state dict to the matching UNet layers."""
+        try:
+            safe_torch = importlib.import_module("safetensors.torch")
+            state = safe_torch.load_file(str(attention_weights), device="cpu")
+        except Exception as exc:
+            raise GpuError(
+                f"Unable to read CatVTON attention weights {attention_weights}: {exc}"
+            ) from exc
+
+        processors = getattr(unet, "attn_processors", None)
+        get_submodule = getattr(unet, "get_submodule", None)
+        if not isinstance(processors, Mapping) or not callable(get_submodule):
+            raise GpuError("Loaded inpainting UNet cannot expose named attention processor layers")
+
+        attention_modules = [
+            name.removesuffix(".processor")
+            for name in processors
+            if name.endswith(".attn1.processor")
+        ]
+        indexed_weights: dict[int, dict[str, Any]] = {}
+        for key, tensor in state.items():
+            prefix, separator, parameter_name = key.partition(".")
+            if not separator or not prefix.isdecimal():
+                raise GpuError(
+                    "Unsupported CatVTON attention state_dict key; expected numeric module "
+                    f"prefixes such as '0.to_q.weight', got {key!r}"
+                )
+            indexed_weights.setdefault(int(prefix), {})[parameter_name] = tensor
+
+        if len(indexed_weights) != len(attention_modules):
+            raise GpuError(
+                "CatVTON attention checkpoint has a different number of self-attention layers "
+                f"than the base UNet ({len(indexed_weights)} checkpoint layers, "
+                f"{len(attention_modules)} UNet layers)"
+            )
+
+        expected_parameters = {
+            "to_q.weight",
+            "to_k.weight",
+            "to_v.weight",
+            "to_out.0.weight",
+            "to_out.0.bias",
+        }
+        for checkpoint_index, module_name in zip(
+            sorted(indexed_weights), attention_modules, strict=True
+        ):
+            weights = indexed_weights[checkpoint_index]
+            if set(weights) != expected_parameters:
+                raise GpuError(
+                    f"Unexpected CatVTON attention keys for module {checkpoint_index}: "
+                    f"expected {sorted(expected_parameters)}, got {sorted(weights)}"
+                )
+            module = get_submodule(module_name)
+            module_state = module.state_dict()
+            for parameter_name, tensor in weights.items():
+                target = module_state.get(parameter_name)
+                if target is None or tuple(target.shape) != tuple(tensor.shape):
+                    actual_shape = tuple(target.shape) if target is not None else None
+                    raise GpuError(
+                        f"CatVTON attention key {checkpoint_index}.{parameter_name} does not "
+                        f"match UNet layer {module_name} (checkpoint={tuple(tensor.shape)}, "
+                        f"UNet={actual_shape})"
+                    )
+            try:
+                result = module.load_state_dict(weights, strict=False)
+            except Exception as exc:
+                raise GpuError(
+                    f"Failed to load CatVTON attention module {checkpoint_index} into "
+                    f"UNet layer {module_name}: {exc}"
+                ) from exc
+            if result.unexpected_keys:
+                raise GpuError(
+                    f"Unexpected CatVTON attention keys for UNet layer {module_name}: "
+                    f"{result.unexpected_keys}"
+                )
 
     def load(self) -> None:
         """Load SD-inpainting base weights and CatVTON self-attention processors lazily."""
@@ -656,44 +763,19 @@ class LazyCatVtonBackend:
                         local_files_only=self._local_files_only,
                     )
                 )
-                attention_weights = snapshot / "attention" / "model.safetensors"
-                if not attention_weights.is_file():
-                    raise GpuError(
-                        "CatVTON checkpoint is missing attention/model.safetensors "
-                        f"in downloaded snapshot {snapshot}"
-                    )
+                attention_weights = self._resolve_attention_weights(snapshot)
                 pipeline = pipeline_cls.from_pretrained(
                     self._base_model_id,
                     torch_dtype=dtype,
                     cache_dir=cache_dir,
                     local_files_only=self._local_files_only,
-                    use_safetensors=True,
+                    # The cached runwayml snapshot contains .bin, not safetensors weights.
+                    use_safetensors=False,
                 )
                 unet = getattr(pipeline, "unet", None)
-                load_attn_procs = getattr(unet, "load_attn_procs", None)
-                if not callable(load_attn_procs):
-                    raise GpuError(
-                        "Loaded inpainting UNet does not support load_attn_procs(); "
-                        "cannot apply CatVTON self-attention weights"
-                    )
-                try:
-                    load_attn_procs(str(attention_weights))
-                except Exception as exc:
-                    try:
-                        safe_torch = importlib.import_module("safetensors.torch")
-                        state = safe_torch.load_file(str(attention_weights), device="cpu")
-                        load_state_dict = getattr(unet, "load_state_dict", None)
-                        if not callable(load_state_dict):
-                            raise RuntimeError("UNet has no load_state_dict()")
-                        result = load_state_dict(state, strict=False)
-                        if len(state) == len(getattr(result, "unexpected_keys", ())):
-                            raise RuntimeError("no CatVTON attention keys matched the UNet")
-                    except Exception as fallback_exc:
-                        raise GpuError(
-                            "Failed to load CatVTON attention/model.safetensors into UNet "
-                            f"self-attention layers: {exc}; compatibility fallback: "
-                            f"{fallback_exc}"
-                        ) from fallback_exc
+                if unet is None:
+                    raise GpuError("Loaded inpainting pipeline does not contain a UNet")
+                self._load_attention_state_dict(unet, attention_weights)
                 if hasattr(pipeline, "to"):
                     pipeline = pipeline.to(self._device)
         except Exception as exc:
