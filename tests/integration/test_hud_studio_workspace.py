@@ -156,6 +156,14 @@ def _select_inventory_rows(workspace: StudioWorkspace, rows: tuple[int, ...]) ->
         workspace.inventory_list.item(row).setSelected(True)
 
 
+def _wait_for_background_task(workspace: StudioWorkspace) -> None:
+    for _ in range(500):
+        QTest.qWait(10)
+        if workspace._active_task is None:
+            return
+    raise AssertionError("Studio workspace background task did not finish")
+
+
 def test_delete_liquidates_and_hides_sku_by_default(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -318,6 +326,7 @@ def test_folder_import_feedback_selects_first_item_and_restores_liquidated_dupli
     )
 
     workspace._choose_folder()
+    _wait_for_background_task(workspace)
 
     created_sku = next(sku for sku in workspace._skus if sku.state == SkuState.PHOTOGRAPHED)
     assert workspace.inventory_list.currentItem().data(256) == created_sku.sku_id
@@ -338,6 +347,7 @@ def test_folder_import_feedback_selects_first_item_and_restores_liquidated_dupli
         lambda _parent, _title, text: guidance.append(text),
     )
     workspace._choose_folder()
+    _wait_for_background_task(workspace)
 
     assert messages[-1] == "불러오기 완료 · 신규 0벌, 기존 중복 1벌(폐기 포함) 스킵"
     assert guidance == [
@@ -386,6 +396,7 @@ def test_folder_import_feedback_includes_per_group_error_reason(
     )
 
     workspace._choose_folder()
+    _wait_for_background_task(workspace)
 
     assert messages[-1] == f"불러오기 완료 · 신규 0벌, 기존 중복 0벌 스킵 · 오류 1건: {error}"
     workspace.close()
@@ -480,6 +491,7 @@ def test_auto_regroup_button_splits_filename_timestamp_groups_and_liquidates_sou
     workspace.status_message.connect(messages.append)
 
     workspace.regroup_button.click()
+    _wait_for_background_task(workspace)
 
     repository = SkuRepository(ledger_db)
     regrouped = [

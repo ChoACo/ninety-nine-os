@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QIcon, QKeyEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -43,6 +45,28 @@ StudioCommand = Callable[[str, str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
+ChannelCommand = Callable[[str, str], object]
+ProgressReporter = Callable[[int, int, str], None]
+BackgroundOperation = Callable[[ProgressReporter], object]
+
+
+class _BackgroundTask(QThread):
+    """Run one long-running workspace command without blocking the HUD thread."""
+
+    progress = pyqtSignal(int, int, str, arguments=())
+    outcome = pyqtSignal(bool, object, arguments=())
+
+    def __init__(self, operation: BackgroundOperation, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation(self.progress.emit)
+        except Exception as exc:
+            self.outcome.emit(False, f"{type(exc).__name__}: {exc}")
+        else:
+            self.outcome.emit(True, result)
 
 
 class _InventoryList(QListWidget):
@@ -189,6 +213,7 @@ class StudioWorkspace(QWidget):
         save_command: SaveCommand | None = None,
         shot_type_command: ShotTypeCommand | None = None,
         regroup_command: RegroupCommand | None = None,
+        channel_command: ChannelCommand | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
@@ -199,6 +224,10 @@ class StudioWorkspace(QWidget):
         self._save_command = save_command
         self._shot_type_command = shot_type_command
         self._regroup_command = regroup_command
+        self._channel_command = channel_command
+        self._active_task: _BackgroundTask | None = None
+        self._task_outcome: tuple[bool, object] | None = None
+        self._task_success_handler: Callable[[object], None] | None = None
         self._skus: list[Sku] = []
         self._media: list[SkuMedia] = []
         self._current_sku: Sku | None = None
@@ -208,6 +237,7 @@ class StudioWorkspace(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
+        self._job_buttons: list[QPushButton] = []
         root.addWidget(self._build_toolbar())
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -218,25 +248,41 @@ class StudioWorkspace(QWidget):
         splitter.setStretchFactor(1, 6)
         splitter.setStretchFactor(2, 3)
         root.addWidget(splitter, 1)
+        status_row = QHBoxLayout()
+        self.progress_label = QLabel("대기 중")
+        self.progress_label.setMinimumWidth(240)
+        status_row.addWidget(self.progress_label, 1)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setMinimumWidth(220)
+        self.progress_bar.setVisible(False)
+        status_row.addWidget(self.progress_bar)
+        root.addLayout(status_row)
         self.refresh()
 
     def _build_toolbar(self) -> QWidget:
         toolbar = QHBoxLayout()
         self.import_button = QPushButton("📁 촬영 폴더 불러오기")
         self.import_button.clicked.connect(self._choose_folder)
+        self._job_buttons.append(self.import_button)
         toolbar.addWidget(self.import_button)
         self.analyze_selected_button = QPushButton("✨ 선택 AI 분석")
         self.analyze_selected_button.clicked.connect(self._analyze_selected)
+        self._job_buttons.append(self.analyze_selected_button)
         toolbar.addWidget(self.analyze_selected_button)
         self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
         self.analyze_all_button.clicked.connect(self._analyze_all)
+        self._job_buttons.append(self.analyze_all_button)
         toolbar.addWidget(self.analyze_all_button)
-        cutout = QPushButton("🎨 스튜디오 누끼")
-        cutout.clicked.connect(lambda: self._run_studio("shadow"))
-        toolbar.addWidget(cutout)
-        vton = QPushButton("👗 CatVTON 착샷")
-        vton.clicked.connect(lambda: self._run_studio("vton"))
-        toolbar.addWidget(vton)
+        self.cutout_button = QPushButton("🎨 스튜디오 누끼")
+        self.cutout_button.clicked.connect(lambda: self._run_studio("shadow"))
+        self._job_buttons.append(self.cutout_button)
+        toolbar.addWidget(self.cutout_button)
+        self.vton_button = QPushButton("👗 CatVTON 착샷")
+        self.vton_button.clicked.connect(lambda: self._run_studio("vton"))
+        self._job_buttons.append(self.vton_button)
+        toolbar.addWidget(self.vton_button)
         toolbar.addStretch(1)
         self.state_filter = QComboBox()
         for label, state in _STATE_FILTERS:
@@ -279,6 +325,7 @@ class StudioWorkspace(QWidget):
         layout.addLayout(actions)
         self.regroup_button = QPushButton("자동 재분할")
         self.regroup_button.clicked.connect(self.regroup_current_sku)
+        self._job_buttons.append(self.regroup_button)
         layout.addWidget(self.regroup_button)
         return panel
 
@@ -312,6 +359,7 @@ class StudioWorkspace(QWidget):
             button.clicked.connect(
                 lambda _checked=False, shot=shot_type: self._set_shot_type(shot)
             )
+            self._job_buttons.append(button)
             self.shot_buttons[label] = button
             shot_row.addWidget(button)
         layout.addLayout(shot_row)
@@ -477,45 +525,49 @@ class StudioWorkspace(QWidget):
         if self._folder_import is None:
             self.status_message.emit("폴더 등록 서비스가 연결되지 않았습니다.")
             return
-        try:
-            result = self._folder_import(Path(folder))
-            created_ids = getattr(result, "created_sku_ids", result)
-            if not isinstance(created_ids, (tuple, list)):
-                created_ids = ()
-            created = tuple(str(sku_id) for sku_id in created_ids)
-            duplicate_count = int(getattr(result, "duplicate_count", 0))
-            liquidated_duplicate_count = int(
-                getattr(result, "liquidated_duplicate_count", 0)
-            )
-            errors = tuple(str(error) for error in getattr(result, "errors", ()))
-            message = f"불러오기 완료 · 신규 {len(created)}벌"
-            if liquidated_duplicate_count:
-                message += f", 기존 중복 {duplicate_count}벌(폐기 포함) 스킵"
-            else:
-                message += f", 기존 중복 {duplicate_count}벌 스킵"
-            if errors:
-                message += f" · 오류 {len(errors)}건: {'; '.join(errors[:2])}"
-                if len(errors) > 2:
-                    message += f" 외 {len(errors) - 2}건"
-            if created:
-                filter_data = self.state_filter.currentData()
-                if filter_data not in ("", "ACTIVE", SkuState.PHOTOGRAPHED.value):
-                    photographed_index = self.state_filter.findData(
-                        SkuState.PHOTOGRAPHED.value
-                    )
-                    if photographed_index >= 0:
-                        self.state_filter.setCurrentIndex(photographed_index)
-                self._current_sku = self._repository.get_sku(created[0])
-            self.refresh()
-            self.status_message.emit(message)
-            if not created and liquidated_duplicate_count:
-                guidance = (
-                    f"이미 폐기된 상품 {liquidated_duplicate_count}벌이 있습니다. "
-                    "상단 필터를 '폐기'로 바꾸어 복구하거나 새 폴더를 선택하세요."
+        command = self._folder_import
+        self._start_background_task(
+            "촬영 폴더 불러오는 중...",
+            lambda progress: command(Path(folder)),
+            self._finish_folder_import,
+        )
+
+    def _finish_folder_import(self, result: object) -> None:
+        created_ids = getattr(result, "created_sku_ids", result)
+        if not isinstance(created_ids, (tuple, list)):
+            created_ids = ()
+        created = tuple(str(sku_id) for sku_id in created_ids)
+        duplicate_count = int(getattr(result, "duplicate_count", 0))
+        liquidated_duplicate_count = int(
+            getattr(result, "liquidated_duplicate_count", 0)
+        )
+        errors = tuple(str(error) for error in getattr(result, "errors", ()))
+        message = f"불러오기 완료 · 신규 {len(created)}벌"
+        if liquidated_duplicate_count:
+            message += f", 기존 중복 {duplicate_count}벌(폐기 포함) 스킵"
+        else:
+            message += f", 기존 중복 {duplicate_count}벌 스킵"
+        if errors:
+            message += f" · 오류 {len(errors)}건: {'; '.join(errors[:2])}"
+            if len(errors) > 2:
+                message += f" 외 {len(errors) - 2}건"
+        if created:
+            filter_data = self.state_filter.currentData()
+            if filter_data not in ("", "ACTIVE", SkuState.PHOTOGRAPHED.value):
+                photographed_index = self.state_filter.findData(
+                    SkuState.PHOTOGRAPHED.value
                 )
-                QMessageBox.information(self, "이미 폐기된 상품", guidance)
-        except Exception as exc:
-            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+                if photographed_index >= 0:
+                    self.state_filter.setCurrentIndex(photographed_index)
+            self._current_sku = self._repository.get_sku(created[0])
+        self.refresh()
+        self.status_message.emit(message)
+        if not created and liquidated_duplicate_count:
+            guidance = (
+                f"이미 폐기된 상품 {liquidated_duplicate_count}벌이 있습니다. "
+                "상단 필터를 '폐기'로 바꾸어 복구하거나 새 폴더를 선택하세요."
+            )
+            QMessageBox.information(self, "이미 폐기된 상품", guidance)
 
     def _update_restore_button(self, *_args: object) -> None:
         if not hasattr(self, "restore_button"):
@@ -720,23 +772,26 @@ class StudioWorkspace(QWidget):
         if self._regroup_command is None:
             self.status_message.emit("자동 재분할 서비스가 연결되지 않았습니다.")
             return
-        try:
-            created_ids = self._regroup_command(source.sku_id)
-            if not created_ids:
-                self.status_message.emit("촬영 시각 기준으로 분할된 상품이 없습니다.")
-                return
-            photographed_index = self.state_filter.findData(
-                SkuState.PHOTOGRAPHED.value
-            )
-            if photographed_index >= 0:
-                self.state_filter.setCurrentIndex(photographed_index)
-            self._current_sku = self._repository.get_sku(created_ids[0])
-            self.refresh()
-            self.status_message.emit(
-                f"자동 재분할 완료 · {len(created_ids)}벌 생성, 기존 묶음 상품 폐기"
-            )
-        except Exception as exc:
-            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+        command = self._regroup_command
+        self._start_background_task(
+            "자동 재분할 중...",
+            lambda progress: command(source.sku_id),
+            self._finish_regroup,
+        )
+
+    def _finish_regroup(self, result: object) -> None:
+        created_ids = tuple(str(sku_id) for sku_id in cast(Sequence[object], result))
+        if not created_ids:
+            self.status_message.emit("촬영 시각 기준으로 분할된 상품이 없습니다.")
+            return
+        photographed_index = self.state_filter.findData(SkuState.PHOTOGRAPHED.value)
+        if photographed_index >= 0:
+            self.state_filter.setCurrentIndex(photographed_index)
+        self._current_sku = self._repository.get_sku(created_ids[0])
+        self.refresh()
+        self.status_message.emit(
+            f"자동 재분할 완료 · {len(created_ids)}벌 생성, 기존 묶음 상품 폐기"
+        )
 
     def _analyze_selected(self) -> None:
         self._run_analysis(self._selected_ids())
@@ -751,23 +806,141 @@ class StudioWorkspace(QWidget):
         if self._analyze_command is None:
             self.status_message.emit("AI 분석 서비스가 연결되지 않았습니다.")
             return
-        try:
-            result = self._analyze_command(sku_ids)
-            self.status_message.emit(f"AI 분석 완료: {result}")
-            self.refresh()
-        except Exception as exc:
-            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+        command = self._analyze_command
+
+        def analyze(progress: ProgressReporter) -> tuple[str, ...]:
+            results: list[str] = []
+            for index, sku_id in enumerate(sku_ids, start=1):
+                progress(
+                    index - 1,
+                    len(sku_ids),
+                    f"AI 분석 중... ({index}/{len(sku_ids)})",
+                )
+                result = command((sku_id,))
+                results.extend(str(item) for item in cast(Sequence[object], result))
+                progress(
+                    index,
+                    len(sku_ids),
+                    f"AI 분석 중... ({index}/{len(sku_ids)})",
+                )
+            return tuple(results)
+
+        self._start_background_task(
+            "AI 분석 준비 중...", analyze, self._finish_analysis
+        )
+
+    def _finish_analysis(self, result: object) -> None:
+        self.status_message.emit(f"AI 분석 완료: {result}")
+        self.refresh()
 
     def _run_studio(self, mode: str) -> None:
         if self._current_sku is None or self._studio_command is None:
             self.status_message.emit("상품 또는 스튜디오 서비스가 연결되지 않았습니다.")
             return
-        try:
-            result = self._studio_command(self._current_sku.sku_id, mode)
-            self.status_message.emit(f"스튜디오 처리 완료: {result}")
-            self.refresh()
-        except Exception as exc:
-            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+        sku_id = self._current_sku.sku_id
+        command = self._studio_command
+        title = (
+            "CatVTON 착샷 작업 중... (1/1)"
+            if mode == "vton"
+            else "스튜디오 누끼 작업 중... (1/1)"
+        )
+        self._start_background_task(
+            title,
+            lambda progress: command(sku_id, mode),
+            self._finish_studio,
+        )
+
+    def _finish_studio(self, result: object) -> None:
+        self.status_message.emit(f"스튜디오 처리 완료: {result}")
+        self.refresh()
+
+    def _request_channel_action(self, channel: str) -> None:
+        if self._current_sku is None:
+            self.status_message.emit("먼저 상품을 선택하세요.")
+            return
+        sku_id = self._current_sku.sku_id
+        if self._channel_command is None:
+            self.channel_action_requested.emit(sku_id, channel)
+            return
+        command = self._channel_command
+        self._start_background_task(
+            f"{channel} 등록 준비 중...",
+            lambda progress: command(sku_id, channel),
+            lambda result: self.status_message.emit(str(result)),
+        )
+
+    def _start_background_task(
+        self,
+        label: str,
+        operation: BackgroundOperation,
+        success_handler: Callable[[object], None],
+    ) -> None:
+        if self._active_task is not None:
+            return
+        self._task_outcome = None
+        self._task_success_handler = success_handler
+        self.progress_label.setText(label)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        for button in self._job_buttons:
+            button.setEnabled(False)
+        task = _BackgroundTask(operation, self)
+        self._active_task = task
+        task.progress.connect(self._update_task_progress)
+        task.outcome.connect(self._record_task_outcome)
+        task.finished.connect(self._finish_background_task)
+        task.start()
+
+    @pyqtSlot(int, int, str)
+    def _update_task_progress(self, current: int, total: int, label: str) -> None:
+        self.progress_label.setText(label)
+        if total <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(min(current, total))
+
+    @pyqtSlot(bool, object)
+    def _record_task_outcome(self, succeeded: bool, result: object) -> None:
+        self._task_outcome = succeeded, result
+
+    @pyqtSlot()
+    def _finish_background_task(self) -> None:
+        outcome = self._task_outcome
+        task = self._active_task
+        self._active_task = None
+        if task is not None:
+            task.deleteLater()
+        self._task_outcome = None
+        self.progress_bar.setVisible(False)
+        for button in self._job_buttons:
+            button.setEnabled(True)
+        if outcome is None:
+            return
+        succeeded, result = outcome
+        if succeeded:
+            self.progress_label.setText("작업 완료")
+            handler = self._task_success_handler
+            if handler is not None:
+                try:
+                    handler(result)
+                except Exception as exc:
+                    self.status_message.emit(f"{type(exc).__name__}: {exc}")
+        else:
+            message = str(result)
+            if message.startswith("ModelTemplateNotFoundError:"):
+                guidance = (
+                    "착샷 기준 모델 사진(mens_minimal_01.jpg, "
+                    "womens_minimal_01.jpg)을 vton_templates 폴더에 넣어주세요"
+                )
+                self.refresh()
+                self.progress_label.setText(guidance)
+                self.status_message.emit(guidance)
+                QMessageBox.warning(self, "CatVTON 모델 사진 필요", guidance)
+            else:
+                self.progress_label.setText(message)
+                self.status_message.emit(message)
+        self._task_success_handler = None
 
     def _select_sku(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
@@ -899,12 +1072,6 @@ class StudioWorkspace(QWidget):
             self._render_media()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
-
-    def _request_channel_action(self, channel: str) -> None:
-        if self._current_sku is None:
-            self.status_message.emit("먼저 상품을 선택하세요.")
-            return
-        self.channel_action_requested.emit(self._current_sku.sku_id, channel)
 
     def _size_text_changed(self, value: str) -> None:
         if not self.size_input.set_selected(value):

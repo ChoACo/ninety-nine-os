@@ -30,6 +30,7 @@ from nnos.domain.enums import (
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
+from nnos.gpu.studio.vton_catvton import ModelTemplateNotFoundError
 from nnos.gpu.vram_orchestrator import GpuError
 from nnos.gpu.worker import LocalGPUWorker
 from nnos.intelligence.grouping import (
@@ -622,6 +623,14 @@ class NnosRuntime:
                 studio_sha256=digest,
             )
             created.append(str(output_path))
+        if (
+            mode == "vton"
+            and bundle.vton_outcome.error_type == "ModelTemplateNotFoundError"
+        ):
+            raise ModelTemplateNotFoundError(
+                bundle.vton_outcome.error_detail
+                or "CatVTON model template image was not found."
+            )
         return tuple(created)
 
     def open_channel_login(self, channel: str, account: str) -> str:

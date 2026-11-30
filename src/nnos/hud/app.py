@@ -99,6 +99,9 @@ class MissionControlWindow(QMainWindow):
             regroup_command=(
                 runtime.regroup_studio_sku if runtime is not None else None
             ),
+            channel_command=(
+                runtime.prepare_channel_listing if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
@@ -119,7 +122,6 @@ class MissionControlWindow(QMainWindow):
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
-        self.studio.channel_action_requested.connect(self._prepare_channel_listing)
         self.settings.status_message.connect(self._show_error)
         if runtime is not None:
             self.settings.api_key_saved.connect(

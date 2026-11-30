@@ -25,7 +25,7 @@ import re
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 
@@ -521,6 +521,7 @@ class BiRefNetSegmenter:
     def segment_rgba(self, image: Image.Image) -> Image.Image:
         """Segment ``image`` and return an RGBA cutout at the original resolution."""
 
+        image = ImageOps.exif_transpose(image).convert("RGB")
         if not self._loaded or self._active is None:
             self.load()
         active = self._active

@@ -27,7 +27,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from nnos.config.paths import default_app_root
 from nnos.domain.enums import GenderTarget, MediaRole
@@ -201,8 +201,9 @@ def validate_template_path(
         if path.stat().st_size <= 0:
             raise ModelTemplateError(f"VTON model template file is empty: {label}")
         with Image.open(path) as opened:
-            opened.load()
-            width, height = opened.size
+            oriented = ImageOps.exif_transpose(opened)
+            oriented.load()
+            width, height = oriented.size
     except ModelTemplateError:
         raise
     except OSError as exc:
@@ -422,7 +423,8 @@ def _resolve_companion_mask(
         candidate = parent / candidate_name
         if candidate.is_file():
             with Image.open(candidate) as opened:
-                return opened.convert("L").resize(size, Image.Resampling.NEAREST)
+                oriented = ImageOps.exif_transpose(opened)
+                return oriented.convert("L").resize(size, Image.Resampling.NEAREST)
     return _build_region_inpaint_mask(size, garment_part)
 
 
@@ -587,7 +589,7 @@ class LazyCatVtonBackend:
         assert self._torch is not None
 
         with Image.open(validated_template) as opened_person:
-            person_rgb = opened_person.convert("RGB").resize(
+            person_rgb = ImageOps.exif_transpose(opened_person).convert("RGB").resize(
                 self._target_size,
                 Image.Resampling.LANCZOS,
             )
@@ -777,7 +779,8 @@ class CatVTONPlugin:
             raise FileNotFoundError(f"VTON garment source image not found: {path}")
         try:
             with Image.open(path) as opened:
-                return opened.convert("RGB").copy()
+                oriented = ImageOps.exif_transpose(opened)
+                return oriented.convert("RGB").copy()
         except OSError as exc:
             raise ValueError(f"VTON garment source image is unreadable: {path}") from exc
 

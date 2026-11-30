@@ -13,7 +13,7 @@ import logging
 from pathlib import Path
 from typing import Final
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 from nnos.domain.enums import MediaRole, ShotType
 from nnos.gpu._studio_types import StudioRenderResult, StudioRenderSpec
@@ -295,7 +295,8 @@ class StudioShadowCompositor:
             raise FileNotFoundError(f"Studio source image not found: {path}")
         try:
             with Image.open(path) as opened:
-                return opened.convert("RGB").copy()
+                oriented = ImageOps.exif_transpose(opened)
+                return oriented.convert("RGB").copy()
         except OSError as exc:
             raise ValueError(f"Studio source image is unreadable: {path}") from exc
 

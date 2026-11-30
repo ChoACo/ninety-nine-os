@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QFormLayout,
     QFrame,
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore
+from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
 
 LoginCommand = Callable[[str, str], str]
 
@@ -114,9 +116,11 @@ class SettingsView(QWidget):
 
         storage_card = QFrame()
         storage_card.setObjectName("card")
-        storage_layout = QFormLayout(storage_card)
+        storage_layout = QVBoxLayout(storage_card)
+        storage_paths = QFormLayout()
         self.model_cache_path = QLabel(str(storage.model_cache_root))
         self.cold_archive_path = QLabel(str(storage.cold_archive_root))
+        self.vton_templates_path = QLabel(str(default_vton_templates_dir()))
         self.model_cache_path.setTextInteractionFlags(
             self.model_cache_path.textInteractionFlags()
             | Qt.TextInteractionFlag.TextSelectableByMouse
@@ -125,10 +129,29 @@ class SettingsView(QWidget):
             self.cold_archive_path.textInteractionFlags()
             | Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        storage_layout.addRow("model_cache_root", self.model_cache_path)
-        storage_layout.addRow("cold_archive_root", self.cold_archive_path)
+        self.vton_templates_path.setTextInteractionFlags(
+            self.vton_templates_path.textInteractionFlags()
+            | Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        storage_paths.addRow("model_cache_root", self.model_cache_path)
+        storage_paths.addRow("cold_archive_root", self.cold_archive_path)
+        storage_paths.addRow("vton_templates", self.vton_templates_path)
+        storage_layout.addLayout(storage_paths)
+        self.open_vton_templates_button = QPushButton("📁 착샷 모델 폴더 열기")
+        self.open_vton_templates_button.clicked.connect(self._open_vton_templates)
+        storage_layout.addWidget(self.open_vton_templates_button)
         root.addWidget(storage_card)
         root.addStretch(1)
+
+    def _open_vton_templates(self) -> None:
+        directory = default_vton_templates_dir()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                raise OSError("파일 탐색기를 열 수 없습니다.")
+            self.status_message.emit(f"착샷 모델 폴더를 열었습니다: {directory}")
+        except OSError as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _save_api_key(self) -> None:
         value = self.api_key_input.text().strip()

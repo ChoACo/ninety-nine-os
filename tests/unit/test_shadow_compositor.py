@@ -156,6 +156,62 @@ def test_render_outputs_square_gradient_canvas_with_centered_garment(tmp_path: P
     assert top >= 80
 
 
+def test_exif_orientation_six_keeps_cutout_pixels_in_upright_coordinates(
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "portrait_exif_6.jpg"
+    source = Image.new("RGB", (80, 40), "blue")
+    ImageDraw.Draw(source).rectangle((40, 0, 79, 39), fill="red")
+    exif = Image.Exif()
+    exif[274] = 6
+    source.save(source_path, format="JPEG", quality=100, exif=exif)
+
+    class SourcePreservingBackend:
+        seen_size: tuple[int, int] | None = None
+
+        def segment_rgba(self, image: Image.Image) -> Image.Image:
+            self.seen_size = image.size
+            return image.convert("RGB").convert("RGBA")
+
+    backend = SourcePreservingBackend()
+    compositor = StudioShadowCompositor(segmenter=backend)
+    result = compositor.render(
+        _make_spec(
+            tmp_path,
+            source_name=source_path.name,
+            output_name="portrait_studio.jpg",
+        )
+    )
+
+    rendered = _open_rgb(result.output_image_path)
+    assert backend.seen_size == (40, 80)
+    red_mask = Image.eval(rendered.getchannel("R"), lambda value: 255 if value > 150 else 0)
+    not_green = Image.eval(rendered.getchannel("G"), lambda value: 255 if value < 100 else 0)
+    not_blue = Image.eval(rendered.getchannel("B"), lambda value: 255 if value < 100 else 0)
+    red_mask = ImageChops.logical_and(
+        ImageChops.logical_and(red_mask.convert("1"), not_green.convert("1")),
+        not_blue.convert("1"),
+    )
+    blue_mask = Image.eval(
+        rendered.getchannel("B"), lambda value: 255 if value > 150 else 0
+    )
+    blue_mask = ImageChops.logical_and(
+        ImageChops.logical_and(
+            blue_mask.convert("1"),
+            Image.eval(
+                rendered.getchannel("R"), lambda value: 255 if value < 100 else 0
+            ).convert("1"),
+        ),
+        not_green.convert("1"),
+    )
+    garment_mask = ImageChops.logical_or(red_mask, blue_mask)
+    assert garment_mask.getbbox() is not None
+    left, top, right, bottom = garment_mask.getbbox()  # type: ignore[misc]
+    assert bottom - top > right - left
+    assert rendered.getpixel((600, 350))[2] > rendered.getpixel((600, 350))[0]
+    assert rendered.getpixel((600, 850))[0] > rendered.getpixel((600, 850))[2]
+
+
 def test_natural_shadow_darkens_pixels_below_garment(tmp_path: Path) -> None:
     compositor = StudioShadowCompositor(segmenter=FakeSegmentationBackend())
     shadow_result = compositor.render(
