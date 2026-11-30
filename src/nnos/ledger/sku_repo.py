@@ -1,0 +1,520 @@
+"""Typed repository for ``skus`` and ``sku_media`` SSOT rows."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping
+from typing import Any, cast
+
+from nnos.domain.entities import Sku, SkuMedia, generate_id, kst_now_iso
+from nnos.domain.enums import (
+    ChannelCode,
+    GenderTarget,
+    MediaRole,
+    ShotType,
+    SkuState,
+    StorageTier,
+)
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.errors import (
+    DuplicateContentUidError,
+    DuplicateMediaError,
+    DuplicateSkuCodeError,
+    OptimisticLockError,
+    SkuNotFoundError,
+)
+from nnos.ledger.mappers import row_to_sku, row_to_sku_media
+
+
+def _non_negative_int(value: object, *, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{field} must be >= 0, got {value}")
+    return value
+
+
+_TEXT_FIELDS: dict[str, str] = {
+    "title": "title",
+    "seo_title": "seo_title",
+    "brand": "brand",
+    "size": "size",
+    "category": "category",
+    "color": "color",
+    "material": "material",
+    "condition_grade": "condition_grade",
+    "condition_notes": "condition_notes",
+    "description": "description",
+}
+_ENUM_FIELDS: dict[str, str] = {
+    "state": "state",
+    "gender_target": "gender_target",
+    "sold_channel": "sold_channel",
+}
+_NULLABLE_TEXT_FIELDS: dict[str, str] = {
+    "sold_account_id": "sold_account_id",
+    "sold_reference_url": "sold_reference_url",
+}
+_MONEY_FIELDS: dict[str, str] = {
+    "sourcing_cost_krw": "sourcing_cost_krw",
+    "base_list_price_krw": "base_list_price_krw",
+    "band_list_price_krw": "band_list_price_krw",
+    "final_sold_price": "final_sold_price",
+}
+_TIME_FIELDS: dict[str, str] = {
+    "first_listed_at": "first_listed_at",
+    "sold_at": "sold_at",
+    "liquidated_at": "liquidated_at",
+}
+_JSON_FIELDS: dict[str, str] = {
+    "measurements": "measurements_json",
+    "attributes": "attributes_json",
+}
+
+
+class SkuRepository:
+    """CRUD and optimistic-locking repository for master SKU inventory."""
+
+    def __init__(self, db: LedgerDatabase) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------ SKUs
+
+    def create_sku(
+        self,
+        *,
+        sku_code: str,
+        content_uid: str,
+        sku_id: str | None = None,
+        state: SkuState = SkuState.SOURCED,
+        title: str = "",
+        seo_title: str = "",
+        brand: str = "",
+        size: str = "Free",
+        category: str = "기타",
+        gender_target: GenderTarget = GenderTarget.MEN,
+        color: str = "",
+        material: str = "",
+        condition_grade: str = "사용감 적음",
+        condition_notes: str = "",
+        description: str = "",
+        measurements: Mapping[str, Any] | None = None,
+        attributes: Mapping[str, Any] | None = None,
+        sourcing_cost_krw: int = 0,
+        base_list_price_krw: int = 0,
+        band_list_price_krw: int = 0,
+        final_sold_price: int | None = None,
+        sold_channel: ChannelCode | None = None,
+        sold_account_id: str | None = None,
+        sold_reference_url: str | None = None,
+        sourced_at: str | None = None,
+    ) -> Sku:
+        """Insert a SKU row, raising typed errors for duplicate identity keys."""
+        assigned_id = sku_id or generate_id("sku")
+        now_str = kst_now_iso()
+        sourcing_cost = _non_negative_int(sourcing_cost_krw, field="sourcing_cost_krw")
+        base_price = _non_negative_int(base_list_price_krw, field="base_list_price_krw")
+        band_price = _non_negative_int(band_list_price_krw, field="band_list_price_krw")
+        sold_price = (
+            _non_negative_int(final_sold_price, field="final_sold_price")
+            if final_sold_price is not None
+            else None
+        )
+
+        with self.db.write_transaction() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO skus (
+                        sku_id, sku_code, content_uid, state, lock_version,
+                        title, seo_title, brand, size, category, gender_target,
+                        color, material, condition_grade, condition_notes, description,
+                        measurements_json, attributes_json,
+                        sourcing_cost_krw, base_list_price_krw, band_list_price_krw,
+                        final_sold_price, sold_channel, sold_account_id, sold_reference_url,
+                        sourced_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    );
+                    """,
+                    (
+                        assigned_id,
+                        sku_code,
+                        content_uid,
+                        state.value,
+                        title,
+                        seo_title,
+                        brand,
+                        size,
+                        category,
+                        gender_target.value,
+                        color,
+                        material,
+                        condition_grade,
+                        condition_notes,
+                        description,
+                        json.dumps(dict(measurements or {}), ensure_ascii=False, sort_keys=True),
+                        json.dumps(dict(attributes or {}), ensure_ascii=False, sort_keys=True),
+                        sourcing_cost,
+                        base_price,
+                        band_price,
+                        sold_price,
+                        sold_channel.value if sold_channel is not None else None,
+                        sold_account_id,
+                        sold_reference_url,
+                        sourced_at or now_str,
+                        now_str,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                message = str(exc)
+                if "skus.content_uid" in message:
+                    raise DuplicateContentUidError(
+                        f"content_uid already exists: {content_uid}"
+                    ) from exc
+                if "skus.sku_code" in message:
+                    raise DuplicateSkuCodeError(
+                        f"sku_code already exists: {sku_code}"
+                    ) from exc
+                raise
+            return row_to_sku(self._fetch_sku_row(conn, assigned_id))
+
+    def get_sku(self, sku_id: str) -> Sku | None:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM skus WHERE sku_id = ?;", (sku_id,)
+            ).fetchone()
+        return row_to_sku(row) if row is not None else None
+
+    def get_by_sku_code(self, sku_code: str) -> Sku | None:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM skus WHERE sku_code = ?;", (sku_code,)
+            ).fetchone()
+        return row_to_sku(row) if row is not None else None
+
+    def get_by_content_uid(self, content_uid: str) -> Sku | None:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM skus WHERE content_uid = ?;", (content_uid,)
+            ).fetchone()
+        return row_to_sku(row) if row is not None else None
+
+    def content_uid_exists(self, content_uid: str) -> bool:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM skus WHERE content_uid = ? LIMIT 1;", (content_uid,)
+            ).fetchone()
+        return row is not None
+
+    def list_by_state(self, state: SkuState) -> list[Sku]:
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM skus WHERE state = ? ORDER BY sku_code ASC;",
+                (state.value,),
+            ).fetchall()
+        return [row_to_sku(row) for row in rows]
+
+    def list_by_brand(self, brand: str) -> list[Sku]:
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM skus WHERE brand = ? ORDER BY sku_code ASC;", (brand,)
+            ).fetchall()
+        return [row_to_sku(row) for row in rows]
+
+    def update_sku(
+        self,
+        sku_id: str,
+        *,
+        expected_lock_version: int,
+        **fields: object,
+    ) -> Sku:
+        """Patch SKU columns with optimistic ``lock_version`` enforcement.
+
+        Terminal transitions must still go through ``LedgerUnitOfWork`` so that
+        cross-channel delists and outbox jobs commit atomically.
+        """
+        assignments, values = _build_sku_assignments(fields)
+        with self.db.write_transaction() as conn:
+            current = row_to_sku(self._fetch_sku_row(conn, sku_id))
+            if current.lock_version != expected_lock_version:
+                raise OptimisticLockError(
+                    f"Lock version mismatch for {sku_id}: "
+                    f"expected {expected_lock_version}, actual {current.lock_version}"
+                )
+            if not assignments:
+                return current
+
+            now_str = kst_now_iso()
+            columns_sql = ", ".join(f"{column} = ?" for column in assignments)
+            cursor = conn.execute(
+                f"""
+                UPDATE skus
+                SET {columns_sql},
+                    lock_version = lock_version + 1,
+                    updated_at = ?
+                WHERE sku_id = ? AND lock_version = ?;
+                """,
+                (*values, now_str, sku_id, expected_lock_version),
+            )
+            if cursor.rowcount != 1:
+                raise OptimisticLockError(
+                    f"Concurrent modification detected on {sku_id}"
+                )
+            return row_to_sku(self._fetch_sku_row(conn, sku_id))
+
+    def delete_sku(self, sku_id: str) -> bool:
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
+            return cursor.rowcount == 1
+
+    @staticmethod
+    def _fetch_sku_row(conn: sqlite3.Connection, sku_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM skus WHERE sku_id = ?;", (sku_id,)).fetchone()
+        if row is None:
+            raise SkuNotFoundError(f"SKU not found: {sku_id}")
+        return cast(sqlite3.Row, row)
+
+    # ------------------------------------------------------------- SKU media
+
+    def add_media(
+        self,
+        *,
+        sku_id: str,
+        original_path: str,
+        original_sha256: str,
+        shot_type: ShotType = ShotType.ETC,
+        media_role: MediaRole = MediaRole.ORIGINAL,
+        sort_order: int = 0,
+        studio_path: str | None = None,
+        studio_sha256: str | None = None,
+        phash_hex: str | None = None,
+        local_ocr_text: str = "",
+        rotation_degrees: int = 0,
+        is_primary: bool = False,
+        storage_tier: StorageTier = StorageTier.HOT_SSD,
+        archive_pack_path: str | None = None,
+        captured_at: str | None = None,
+        archived_at: str | None = None,
+        media_id: str | None = None,
+    ) -> SkuMedia:
+        """Insert a media row and optionally demote the previous primary asset."""
+        assigned_id = media_id or generate_id("med")
+        now_str = kst_now_iso()
+        if rotation_degrees not in {0, 90, 180, 270}:
+            raise ValueError("rotation_degrees must be one of 0, 90, 180, 270")
+
+        with self.db.write_transaction() as conn:
+            self._fetch_sku_row(conn, sku_id)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO sku_media (
+                        media_id, sku_id, sort_order, shot_type, media_role,
+                        original_path, original_sha256, studio_path, studio_sha256,
+                        phash_hex, local_ocr_text, rotation_degrees, is_primary,
+                        storage_tier, archive_pack_path, captured_at, archived_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        assigned_id,
+                        sku_id,
+                        sort_order,
+                        shot_type.value,
+                        media_role.value,
+                        original_path,
+                        original_sha256,
+                        studio_path,
+                        studio_sha256,
+                        phash_hex,
+                        local_ocr_text,
+                        rotation_degrees,
+                        int(is_primary),
+                        storage_tier.value,
+                        archive_pack_path,
+                        captured_at,
+                        archived_at,
+                        now_str,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "sku_media.sku_id, sku_media.media_role" in str(exc):
+                    raise DuplicateMediaError(
+                        f"Media digest already exists for {sku_id} "
+                        f"({media_role.value}, {original_sha256})"
+                    ) from exc
+                raise
+            if is_primary:
+                conn.execute(
+                    """
+                    UPDATE sku_media
+                    SET is_primary = 0
+                    WHERE sku_id = ? AND media_id != ? AND is_primary = 1;
+                    """,
+                    (sku_id, assigned_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM sku_media WHERE media_id = ?;", (assigned_id,)
+            ).fetchone()
+            assert row is not None
+            return row_to_sku_media(row)
+
+    def get_media(self, media_id: str) -> SkuMedia | None:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM sku_media WHERE media_id = ?;", (media_id,)
+            ).fetchone()
+        return row_to_sku_media(row) if row is not None else None
+
+    def list_media(self, sku_id: str) -> list[SkuMedia]:
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sku_media
+                WHERE sku_id = ?
+                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                """,
+                (sku_id,),
+            ).fetchall()
+        return [row_to_sku_media(row) for row in rows]
+
+    def update_media(self, media_id: str, **fields: object) -> SkuMedia:
+        assignments, values = _build_media_assignments(fields)
+        with self.db.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM sku_media WHERE media_id = ?;", (media_id,)
+            ).fetchone()
+            if row is None:
+                raise SkuNotFoundError(f"Media not found: {media_id}")
+            if not assignments:
+                return row_to_sku_media(row)
+
+            columns_sql = ", ".join(f"{column} = ?" for column in assignments)
+            conn.execute(
+                f"UPDATE sku_media SET {columns_sql} WHERE media_id = ?;",
+                (*values, media_id),
+            )
+            if bool(fields.get("is_primary")):
+                conn.execute(
+                    """
+                    UPDATE sku_media
+                    SET is_primary = 0
+                    WHERE sku_id = ? AND media_id != ? AND is_primary = 1;
+                    """,
+                    (str(row["sku_id"]), media_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM sku_media WHERE media_id = ?;", (media_id,)
+            ).fetchone()
+            assert updated is not None
+            return row_to_sku_media(updated)
+
+    def delete_media(self, media_id: str) -> bool:
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM sku_media WHERE media_id = ?;", (media_id,)
+            )
+            return cursor.rowcount == 1
+
+
+def _build_sku_assignments(fields: Mapping[str, object]) -> tuple[list[str], list[object]]:
+    assignments: list[str] = []
+    values: list[object] = []
+    for key, value in fields.items():
+        if key in _TEXT_FIELDS:
+            if not isinstance(value, str):
+                raise TypeError(f"{key} must be a string")
+            assignments.append(_TEXT_FIELDS[key])
+            values.append(value)
+        elif key in _NULLABLE_TEXT_FIELDS:
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{key} must be a string or None")
+            assignments.append(_NULLABLE_TEXT_FIELDS[key])
+            values.append(value)
+        elif key in _ENUM_FIELDS:
+            if value is None and key == "sold_channel":
+                assignments.append(_ENUM_FIELDS[key])
+                values.append(None)
+            else:
+                assignments.append(_ENUM_FIELDS[key])
+                values.append(str(value))
+        elif key in _MONEY_FIELDS:
+            assignments.append(_MONEY_FIELDS[key])
+            values.append(
+                None
+                if value is None and key == "final_sold_price"
+                else _non_negative_int(value, field=key)
+            )
+        elif key in _TIME_FIELDS:
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{key} must be an ISO string or None")
+            assignments.append(_TIME_FIELDS[key])
+            values.append(value)
+        elif key in _JSON_FIELDS:
+            if not isinstance(value, Mapping):
+                raise TypeError(f"{key} must be a mapping")
+            assignments.append(_JSON_FIELDS[key])
+            values.append(json.dumps(dict(value), ensure_ascii=False, sort_keys=True))
+        else:
+            raise ValueError(f"Unsupported SKU update field: {key}")
+    return assignments, values
+
+
+_MEDIA_ENUM_FIELDS: dict[str, str] = {
+    "shot_type": "shot_type",
+    "media_role": "media_role",
+    "storage_tier": "storage_tier",
+}
+_MEDIA_TEXT_FIELDS: dict[str, str] = {
+    "original_path": "original_path",
+    "original_sha256": "original_sha256",
+    "local_ocr_text": "local_ocr_text",
+}
+_MEDIA_NULLABLE_FIELDS: dict[str, str] = {
+    "studio_path": "studio_path",
+    "studio_sha256": "studio_sha256",
+    "phash_hex": "phash_hex",
+    "archive_pack_path": "archive_pack_path",
+    "captured_at": "captured_at",
+    "archived_at": "archived_at",
+}
+_MEDIA_INT_FIELDS: dict[str, str] = {
+    "sort_order": "sort_order",
+    "rotation_degrees": "rotation_degrees",
+}
+
+
+def _build_media_assignments(
+    fields: Mapping[str, object],
+) -> tuple[list[str], list[object]]:
+    assignments: list[str] = []
+    values: list[object] = []
+    for key, value in fields.items():
+        if key in _MEDIA_ENUM_FIELDS:
+            assignments.append(_MEDIA_ENUM_FIELDS[key])
+            values.append(str(value))
+        elif key in _MEDIA_TEXT_FIELDS:
+            if not isinstance(value, str):
+                raise TypeError(f"{key} must be a string")
+            assignments.append(_MEDIA_TEXT_FIELDS[key])
+            values.append(value)
+        elif key in _MEDIA_NULLABLE_FIELDS:
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{key} must be a string or None")
+            assignments.append(_MEDIA_NULLABLE_FIELDS[key])
+            values.append(value)
+        elif key in _MEDIA_INT_FIELDS:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{key} must be an integer")
+            if key == "rotation_degrees" and value not in {0, 90, 180, 270}:
+                raise ValueError("rotation_degrees must be one of 0, 90, 180, 270")
+            assignments.append(_MEDIA_INT_FIELDS[key])
+            values.append(value)
+        elif key == "is_primary":
+            assignments.append("is_primary")
+            values.append(int(bool(value)))
+        else:
+            raise ValueError(f"Unsupported media update field: {key}")
+    return assignments, values

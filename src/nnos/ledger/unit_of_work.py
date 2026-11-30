@@ -40,125 +40,24 @@ from nnos.domain.state_machine import (
     validate_transition,
 )
 from nnos.ledger.connection import LedgerDatabase
-
-
-class LedgerError(RuntimeError):
-    """Base error for SSOT ledger operations."""
-
-
-class SkuNotFoundError(LedgerError):
-    """Raised when a target SKU ID does not exist in ``skus``."""
-
-
-class OptimisticLockError(LedgerError):
-    """Raised when ``lock_version`` changed concurrently."""
-
-
-class InventoryAlreadyLockedError(OptimisticLockError):
-    """Raised when a SKU is already in a terminal state (SOLD / LIQUIDATED)."""
-
-
-def _row_to_sku(row: sqlite3.Row) -> Sku:
-    sold_ch = row["sold_channel"]
-    return Sku(
-        sku_id=str(row["sku_id"]),
-        sku_code=str(row["sku_code"]),
-        content_uid=str(row["content_uid"]),
-        state=SkuState(str(row["state"])),
-        lock_version=int(row["lock_version"]),
-        title=str(row["title"]),
-        seo_title=str(row["seo_title"]),
-        brand=str(row["brand"]),
-        size=str(row["size"]),
-        category=str(row["category"]),
-        gender_target=GenderTarget(str(row["gender_target"])),
-        color=str(row["color"]),
-        material=str(row["material"]),
-        condition_grade=str(row["condition_grade"]),
-        condition_notes=str(row["condition_notes"]),
-        description=str(row["description"]),
-        measurements=json.loads(str(row["measurements_json"] or "{}")),
-        attributes=json.loads(str(row["attributes_json"] or "{}")),
-        sourcing_cost_krw=int(row["sourcing_cost_krw"]),
-        base_list_price_krw=int(row["base_list_price_krw"]),
-        band_list_price_krw=int(row["band_list_price_krw"]),
-        final_sold_price=(
-            int(row["final_sold_price"]) if row["final_sold_price"] is not None else None
-        ),
-        sold_channel=ChannelCode(str(sold_ch)) if sold_ch is not None else None,
-        sold_account_id=str(row["sold_account_id"]) if row["sold_account_id"] else None,
-        sold_reference_url=(
-            str(row["sold_reference_url"]) if row["sold_reference_url"] else None
-        ),
-        sourced_at=str(row["sourced_at"]),
-        first_listed_at=(
-            str(row["first_listed_at"]) if row["first_listed_at"] else None
-        ),
-        sold_at=str(row["sold_at"]) if row["sold_at"] else None,
-        liquidated_at=str(row["liquidated_at"]) if row["liquidated_at"] else None,
-        updated_at=str(row["updated_at"]),
-    )
-
-
-def _row_to_listing(row: sqlite3.Row) -> ChannelListing:
-    return ChannelListing(
-        listing_id=str(row["listing_id"]),
-        sku_id=str(row["sku_id"]),
-        channel_code=ChannelCode(str(row["channel_code"])),
-        account_id=str(row["account_id"]),
-        remote_listing_id=(
-            str(row["remote_listing_id"]) if row["remote_listing_id"] is not None else None
-        ),
-        remote_url=str(row["remote_url"]) if row["remote_url"] is not None else None,
-        listed_price_krw=int(row["listed_price_krw"]),
-        listing_status=ListingStatus(str(row["listing_status"])),
-        channel_payload=json.loads(str(row["channel_payload_json"] or "{}")),
-        last_synced_at=str(row["last_synced_at"]) if row["last_synced_at"] else None,
-        published_at=str(row["published_at"]) if row["published_at"] else None,
-        delisted_at=str(row["delisted_at"]) if row["delisted_at"] else None,
-        error_detail=str(row["error_detail"]),
-        updated_at=str(row["updated_at"]),
-    )
-
-
-def _row_to_event(row: sqlite3.Row) -> SkuEvent:
-    from_raw = row["from_state"]
-    return SkuEvent(
-        event_seq=int(row["event_seq"]),
-        event_id=str(row["event_id"]),
-        sku_id=str(row["sku_id"]),
-        from_state=SkuState(str(from_raw)) if from_raw is not None else None,
-        to_state=SkuState(str(row["to_state"])),
-        event_type=str(row["event_type"]),
-        actor=str(row["actor"]),
-        correlation_id=str(row["correlation_id"]),
-        payload=json.loads(str(row["payload_json"] or "{}")),
-        created_at=str(row["created_at"]),
-    )
-
-
-def _row_to_outbox(row: sqlite3.Row) -> OutboxJob:
-    return OutboxJob(
-        job_id=str(row["job_id"]),
-        idempotency_key=str(row["idempotency_key"]),
-        job_type=OutboxJobType(str(row["job_type"])),
-        priority=int(row["priority"]),
-        sku_id=str(row["sku_id"]),
-        listing_id=str(row["listing_id"]) if row["listing_id"] is not None else None,
-        channel_code=ChannelCode(str(row["channel_code"])),
-        account_id=str(row["account_id"]),
-        payload=json.loads(str(row["payload_json"] or "{}")),
-        status=OutboxJobStatus(str(row["status"])),
-        attempt_count=int(row["attempt_count"]),
-        available_at=str(row["available_at"]),
-        lease_expires_at=(
-            str(row["lease_expires_at"]) if row["lease_expires_at"] is not None else None
-        ),
-        locked_by=str(row["locked_by"]) if row["locked_by"] is not None else None,
-        last_error=str(row["last_error"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-    )
+from nnos.ledger.errors import (
+    InventoryAlreadyLockedError,
+    OptimisticLockError,
+    SkuNotFoundError,
+)
+from nnos.ledger.errors import LedgerError as LedgerError
+from nnos.ledger.mappers import (
+    row_to_event as _row_to_event,
+)
+from nnos.ledger.mappers import (
+    row_to_listing as _row_to_listing,
+)
+from nnos.ledger.mappers import (
+    row_to_outbox as _row_to_outbox,
+)
+from nnos.ledger.mappers import (
+    row_to_sku as _row_to_sku,
+)
 
 
 class LedgerUnitOfWork:

@@ -9,12 +9,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from nnos.domain.enums import (
+    BandRotationStatus,
     ChannelCode,
     GenderTarget,
     ListingStatus,
     MediaRole,
     OutboxJobStatus,
     OutboxJobType,
+    SchedulerTaskStatus,
     ShotType,
     SkuState,
     StorageTier,
@@ -210,3 +212,38 @@ class CrossChannelLockResult:
     correlation_id: str
     delist_queued_listing_ids: tuple[str, ...]
     enqueued_outbox_job_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BandRotation:
+    """Naver Band two-account, 14-day rotation and highest-bid state."""
+
+    sku_id: str
+    rotation_status: BandRotationStatus = BandRotationStatus.ELIGIBLE
+    next_account_slot: str = "default"
+    exposure_count: int = 0
+    first_posted_at: str | None = None
+    last_posted_at: str | None = None
+    cooldown_until_kst: str | None = None
+    expires_at_kst: str | None = None
+    band_body_text: str = ""
+    highest_bid_krw: int | None = None
+    winning_bidder_name: str | None = None
+    winning_comment_text: str | None = None
+    winning_post_url: str | None = None
+    last_scanned_at: str | None = None
+    updated_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulerCheckpoint:
+    """Sleep-resilient wake/catch-up scheduler checkpoint."""
+
+    task_key: str
+    status: SchedulerTaskStatus = SchedulerTaskStatus.IDLE
+    last_planned_for_date: str | None = None
+    last_started_at: str | None = None
+    last_succeeded_at: str | None = None
+    last_wake_epoch_id: str | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+    updated_at: str = ""
