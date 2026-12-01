@@ -1138,11 +1138,19 @@ class CatVTONPlugin:
         estimated_vram_mb: int = CATVTON_ESTIMATED_VRAM_MB,
         release_after_batch: bool = True,
         jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        tier: GPUTier = GPUTier.TIER_C_VTON,
     ) -> None:
         if not model_id.strip():
             raise ValueError("model_id must be non-empty")
         if estimated_vram_mb < 0:
             raise ValueError(f"estimated_vram_mb must be >= 0, got {estimated_vram_mb}")
+        if tier not in {
+            GPUTier.NONE,
+            GPUTier.TIER_A_PERCEPTION,
+            GPUTier.TIER_B_STUDIO,
+            GPUTier.TIER_C_VTON,
+        }:
+            raise ValueError(f"Unsupported VTON tier: {tier}")
         if not (1 <= jpeg_quality <= 100):
             raise ValueError(f"jpeg_quality must be in [1, 100], got {jpeg_quality}")
         if backend is not None and vton_backend is not None:
@@ -1160,6 +1168,7 @@ class CatVTONPlugin:
         self._estimated_vram_mb = int(estimated_vram_mb)
         self._release_after_batch = bool(release_after_batch)
         self._jpeg_quality = int(jpeg_quality)
+        self._tier = tier
         self._loaded = False
 
     @property
@@ -1172,12 +1181,12 @@ class CatVTONPlugin:
 
     @property
     def tier(self) -> GPUTier:
-        return GPUTier.TIER_C_VTON
+        return self._tier
 
     @property
     def required_tier(self) -> GPUTier:
-        """Explicit Tier-C exclusive requirement (~9.5 GB VRAM, >= 11 GB free pre-flight)."""
-        return GPUTier.TIER_C_VTON
+        """Explicit requirement (Tier C for local CatVTON, ``NONE`` for remote backends)."""
+        return self._tier
 
     @property
     def media_role(self) -> MediaRole:
@@ -1324,8 +1333,8 @@ class CatVTONPlugin:
             output_image_path=output_path,
             output_sha256=compute_sha256(output_path),
             media_role=MediaRole.STUDIO_VTON,
-            plugin_id=CATVTON_PLUGIN_ID,
-            tier=GPUTier.TIER_C_VTON,
+            plugin_id=self._model_id,
+            tier=self._tier,
             elapsed_ms=elapsed_ms,
         )
 
@@ -1365,6 +1374,8 @@ class CatVTONPlugin:
           is ``True`` (default).
         - Traps ``VramInsufficientError``, CUDA OOM, template errors, and backend failures into
           ``VtonRenderOutcome(succeeded=False, fallback_preserved=True, error_detail=...)``.
+        - Remote backends configured with ``tier=GPUTier.NONE`` bypass the orchestrator entirely
+          because they occupy zero local VRAM.
         """
         existing_fallbacks = tuple(
             path for path in (spec.source_image_path, *protected_paths) if path.exists()
@@ -1391,10 +1402,12 @@ class CatVTONPlugin:
         rendered_result: StudioRenderResult | None = None
         caught_exc: Exception | None = None
         vram_released = False
+        use_orchestrator = orchestrator is not None and self._tier != GPUTier.NONE
 
         try:
             output_path = self._resolve_output_path(spec, protected_paths=protected_paths)
-            if orchestrator is not None:
+            if use_orchestrator:
+                assert orchestrator is not None
                 orchestrator.load_model(self)
             else:
                 self._ensure_loaded()
@@ -1405,19 +1418,21 @@ class CatVTONPlugin:
                 output_path=output_path,
                 template_path=template_path,
             )
-            if orchestrator is not None and not should_release:
+            if use_orchestrator and not should_release:
+                assert orchestrator is not None
                 orchestrator.touch_model(self._model_id)
         except Exception as exc:
             caught_exc = exc
             logger.warning(
-                "Optional Tier-C CatVTON try-on failed for sku=%s (%s: %s); "
+                "Optional CatVTON/FASHN try-on failed for sku=%s (%s: %s); "
                 "preserving existing original/studio cuts",
                 spec.sku_id,
                 type(exc).__name__,
                 exc,
             )
             if is_cuda_oom_error(exc):
-                if orchestrator is not None:
+                if use_orchestrator:
+                    assert orchestrator is not None
                     try:
                         orchestrator.unload_all()
                         vram_released = True
@@ -1431,7 +1446,8 @@ class CatVTONPlugin:
                         logger.exception("Secondary error unloading CatVTONPlugin after OOM")
         finally:
             if should_release:
-                if orchestrator is not None:
+                if use_orchestrator:
+                    assert orchestrator is not None
                     if orchestrator.is_model_loaded(self._model_id):
                         orchestrator.unload_model(self._model_id, flush_cache=True)
                         vram_released = True

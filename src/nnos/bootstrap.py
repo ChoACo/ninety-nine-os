@@ -30,8 +30,20 @@ from nnos.domain.enums import (
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
-from nnos.gpu.studio.vton_catvton import ModelTemplateNotFoundError
-from nnos.gpu.vram_orchestrator import GpuError
+from nnos.gpu.studio.vton_catvton import (
+    CatVTONPlugin,
+    ModelTemplateError,
+    ModelTemplateNotFoundError,
+    ModelTemplateRegistry,
+    build_vton_output_filename,
+    infer_garment_part,
+)
+from nnos.gpu.studio.vton_fashn_fal import (
+    FalFashnVtonBackend,
+    FashnConfigurationError,
+    resolve_fal_api_key,
+)
+from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.gpu.worker import LocalGPUWorker
 from nnos.intelligence.grouping import (
     capture_time_for_path,
@@ -100,6 +112,7 @@ class NnosRuntime:
     catchup_scheduler: WakeCatchUpScheduler
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
+    fal_vton_backend: FalFashnVtonBackend | None = None
 
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
@@ -680,6 +693,131 @@ class NnosRuntime:
             else None
         )
 
+    def set_fal_api_key(self, api_key: str) -> None:
+        """Apply a fal.ai key saved from the settings UI without restarting the HUD."""
+        cleaned = api_key.strip()
+        if self.fal_vton_backend is None:
+            if not cleaned:
+                return
+            self.fal_vton_backend = FalFashnVtonBackend(api_key=cleaned)
+            return
+        self.fal_vton_backend.set_api_key(cleaned)
+
+    def render_premium_tryon(self, sku_id: str) -> tuple[str, ...]:
+        """Render exactly one commercial FASHN try-on for the explicitly selected SKU.
+
+        This is manual-only: no intake/batch path calls it. Existing originals and Tier-B
+        studio cuts are passed as protected paths so only a new ``vton_<stem>.jpg`` is written.
+        """
+        from nnos.gpu._studio_types import StudioRenderSpec
+
+        backend = self.fal_vton_backend
+        if backend is None:
+            raise FashnConfigurationError(
+                "fal.ai API 키가 설정되지 않았습니다. "
+                "[⚙ 설정 · 로그인]에서 'fal.ai API 키 (프리미엄 착샷 전용)'를 저장하세요."
+            )
+        repository = SkuRepository(self.db)
+        sku = repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        media = repository.list_media(sku_id)
+        if not media:
+            raise ValueError("프리미엄 착샷을 생성할 사진이 없습니다.")
+        primary = next((item for item in media if item.is_primary), media[0])
+        studio_cut = next(
+            (
+                item
+                for item in media
+                if item.media_role == MediaRole.STUDIO_SHADOW
+                and Path(item.studio_path or item.original_path).is_file()
+            ),
+            None,
+        )
+        garment_media = studio_cut if studio_cut is not None else primary
+        garment_source = Path(
+            garment_media.studio_path or garment_media.original_path
+        )
+        if not garment_source.is_file():
+            raise FileNotFoundError(f"프리미엄 착샷 원본을 찾을 수 없습니다: {garment_source}")
+
+        output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / build_vton_output_filename(
+            garment_source,
+            fallback_stem=sku.sku_code or sku_id,
+        )
+        spec = StudioRenderSpec(
+            sku_id=sku_id,
+            source_image_path=garment_source,
+            output_image_path=output_path,
+            media_role=MediaRole.STUDIO_VTON,
+            garment_category=sku.category,
+            garment_part=infer_garment_part(sku.category),
+            enable_virtual_tryon=True,
+            extra_options={"gender_target": sku.gender_target},
+            release_after_batch=True,
+            output_dir=output_dir,
+        )
+        plugin = CatVTONPlugin(
+            backend=backend,
+            template_registry=ModelTemplateRegistry(),
+            output_dir=output_dir,
+            model_id="vton_fashn_fal",
+            estimated_vram_mb=0,
+            release_after_batch=True,
+            tier=GPUTier.NONE,
+        )
+        protected_paths = tuple(
+            Path(raw)
+            for item in media
+            for raw in (item.original_path, item.studio_path)
+            if raw
+        )
+        outcome = self.gpu_worker.run_virtual_tryon(
+            spec,
+            plugin=plugin,
+            release_after_batch=True,
+            protected_paths=protected_paths,
+        )
+        if not outcome.succeeded or outcome.render_result is None:
+            detail = outcome.error_detail or "Unknown FASHN try-on failure"
+            error_type = outcome.error_type or "FashnVtonError"
+            if error_type == "FashnConfigurationError":
+                raise FashnConfigurationError(detail)
+            if error_type in {"ModelTemplateNotFoundError", "ModelTemplateError"}:
+                if error_type == "ModelTemplateNotFoundError":
+                    raise ModelTemplateNotFoundError(detail)
+                raise ModelTemplateError(detail)
+            raise RuntimeError(f"{error_type}: {detail}")
+
+        rendered_path = outcome.render_result.output_image_path
+        digest = _sha256_path(rendered_path)
+        existing = next(
+            (item for item in media if item.media_role == MediaRole.STUDIO_VTON),
+            None,
+        )
+        if existing is not None:
+            repository.update_media(
+                existing.media_id,
+                original_path=str(rendered_path),
+                original_sha256=digest,
+                studio_path=str(rendered_path),
+                studio_sha256=digest,
+            )
+        else:
+            repository.add_media(
+                sku_id=sku_id,
+                original_path=str(rendered_path),
+                original_sha256=digest,
+                media_role=MediaRole.STUDIO_VTON,
+                shot_type=primary.shot_type,
+                sort_order=max((item.sort_order for item in media), default=-1) + 1,
+                studio_path=str(rendered_path),
+                studio_sha256=digest,
+            )
+        return (str(rendered_path),)
+
     def shutdown(self) -> None:
         self.gpu_worker.shutdown(wait=True)
         for transport in self.channel_registry.transports():
@@ -778,6 +916,13 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
         openrouter = (
             OpenRouterClient(api_key=api_key, governor=budget) if api_key else None
         )
+        fal_key = resolve_fal_api_key(secure_store)
+        fal_backend = FalFashnVtonBackend(
+            api_key=fal_key or None,
+            secure_store=secure_store,
+        )
+        if fal_key:
+            logger.info("Commercial FASHN premium try-on is available via fal.ai")
         intake = IntakePipeline(
             db,
             storage,
@@ -800,6 +945,7 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             catchup_scheduler=scheduler,
             intake_pipeline=intake,
             openrouter_client=openrouter,
+            fal_vton_backend=fal_backend,
         )
     except BaseException:
         if gpu is not None:

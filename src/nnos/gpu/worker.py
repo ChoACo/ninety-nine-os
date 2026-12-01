@@ -211,7 +211,7 @@ class LocalGPUWorker:
         self._studio_compositor = studio_compositor
         self._vton_plugin = vton_plugin
         for handle in (perception_engine, label_ocr_engine, studio_compositor, vton_plugin):
-            if handle is not None:
+            if handle is not None and handle.tier != GPUTier.NONE:
                 self._orchestrator.register_model(handle)
 
         self._idle_poll_interval_sec = idle_poll_interval_sec
@@ -281,7 +281,7 @@ class LocalGPUWorker:
         def _register() -> None:
             if studio_compositor is not None:
                 self._orchestrator.register_model(studio_compositor)
-            if vton_plugin is not None:
+            if vton_plugin is not None and vton_plugin.tier != GPUTier.NONE:
                 self._orchestrator.register_model(vton_plugin)
 
         if self._on_worker_thread():
@@ -633,13 +633,16 @@ class LocalGPUWorker:
             protected = (*coerced_paths, *studio_paths)
 
             primary_front = coerced_paths[0]
+            # Prefer the freshly rendered Tier-B studio cutout as the garment reference so
+            # the flat-lay has a clean background; fall back to the EXIF-oriented raw front.
+            vton_garment_path = studio_paths[0] if studio_paths else primary_front
             vton_out_path = output_dir / build_vton_output_filename(
                 primary_front,
                 fallback_stem=normalized_sku_id,
             )
             vton_spec = StudioRenderSpec(
                 sku_id=normalized_sku_id,
-                source_image_path=primary_front,
+                source_image_path=vton_garment_path,
                 output_image_path=vton_out_path,
                 media_role=MediaRole.STUDIO_VTON,
                 canvas_width=spec.canvas_width,

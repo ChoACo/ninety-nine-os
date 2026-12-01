@@ -42,12 +42,19 @@ from nnos.ledger.unit_of_work import LedgerUnitOfWork
 FolderImport = Callable[[Path], object]
 AnalyzeCommand = Callable[[tuple[str, ...]], object]
 StudioCommand = Callable[[str, str], object]
+TryonCommand = Callable[[str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
+
+PREMIUM_TRYON_CONFIRMATION_TEXT = (
+    "선택한 상품 1벌에만 상업용 FASHN 모델 착샷을 생성합니다.\n"
+    "예상 비용: 약 $0.075 (약 100원)\n\n"
+    "진행하시겠습니까?"
+)
 
 
 class _BackgroundTask(QThread):
@@ -210,6 +217,7 @@ class StudioWorkspace(QWidget):
         folder_import: FolderImport | None = None,
         analyze_command: AnalyzeCommand | None = None,
         studio_command: StudioCommand | None = None,
+        tryon_command: TryonCommand | None = None,
         save_command: SaveCommand | None = None,
         shot_type_command: ShotTypeCommand | None = None,
         regroup_command: RegroupCommand | None = None,
@@ -221,6 +229,7 @@ class StudioWorkspace(QWidget):
         self._folder_import = folder_import
         self._analyze_command = analyze_command
         self._studio_command = studio_command
+        self._tryon_command = tryon_command
         self._save_command = save_command
         self._shot_type_command = shot_type_command
         self._regroup_command = regroup_command
@@ -279,8 +288,8 @@ class StudioWorkspace(QWidget):
         self.cutout_button.clicked.connect(lambda: self._run_studio("shadow"))
         self._job_buttons.append(self.cutout_button)
         toolbar.addWidget(self.cutout_button)
-        self.vton_button = QPushButton("👗 CatVTON 착샷")
-        self.vton_button.clicked.connect(lambda: self._run_studio("vton"))
+        self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
+        self.vton_button.clicked.connect(self._request_premium_tryon)
         self._job_buttons.append(self.vton_button)
         toolbar.addWidget(self.vton_button)
         toolbar.addStretch(1)
@@ -831,6 +840,47 @@ class StudioWorkspace(QWidget):
         self.status_message.emit(f"AI 분석 완료: {result}")
         self.refresh()
 
+    def _request_premium_tryon(self, *_args: object) -> None:
+        """Ask for explicit cost approval, then render exactly one selected SKU."""
+        sku = self._current_sku
+        if sku is None:
+            self.status_message.emit("프리미엄 착샷을 생성할 상품 1벌을 선택하세요.")
+            return
+        tryon_command = self._tryon_command
+        studio_command = self._studio_command
+        if tryon_command is None and studio_command is None:
+            self.status_message.emit("프리미엄 착샷 서비스가 연결되지 않았습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "프리미엄 착샷 비용 확인",
+            PREMIUM_TRYON_CONFIRMATION_TEXT,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.status_message.emit("프리미엄 착샷 생성을 취소했습니다.")
+            return
+        sku_id = sku.sku_id
+        operation: BackgroundOperation
+        if tryon_command is not None:
+            def run_tryon(_progress: ProgressReporter) -> object:
+                return tryon_command(sku_id)
+
+            operation = run_tryon
+        else:
+            assert studio_command is not None
+
+            def run_studio_vton(_progress: ProgressReporter) -> object:
+                return studio_command(sku_id, "vton")
+
+            operation = run_studio_vton
+        self._start_background_task(
+            "프리미엄 착샷 생성 중... (선택 1벌)",
+            operation,
+            self._finish_studio,
+        )
+
     def _run_studio(self, mode: str) -> None:
         if self._current_sku is None or self._studio_command is None:
             self.status_message.emit("상품 또는 스튜디오 서비스가 연결되지 않았습니다.")
@@ -962,6 +1012,15 @@ class StudioWorkspace(QWidget):
                 self.progress_label.setText(guidance)
                 self.status_message.emit(guidance)
                 QMessageBox.warning(self, "CatVTON 모델 사진 필요", guidance)
+            elif message.startswith("FashnConfigurationError:"):
+                guidance = (
+                    "fal.ai API 키가 설정되지 않았습니다. "
+                    "[⚙ 설정 · 로그인] 화면에서 'fal.ai API 키 (프리미엄 착샷 전용)'를 "
+                    "저장한 뒤 다시 시도하세요."
+                )
+                self.progress_label.setText(guidance)
+                self.status_message.emit(guidance)
+                QMessageBox.warning(self, "fal.ai API 키 필요", guidance)
             else:
                 self.progress_label.setText(message)
                 self.status_message.emit(message)

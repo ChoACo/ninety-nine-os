@@ -504,3 +504,78 @@ def test_auto_regroup_button_splits_filename_timestamp_groups_and_liquidates_sou
     assert messages[-1] == "자동 재분할 완료 · 2벌 생성, 기존 묶음 상품 폐기"
     workspace.close()
     _ = qapp
+
+
+def test_premium_tryon_button_requires_explicit_cost_confirmation_and_cancel_skips_api(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path, monkeypatch: object
+) -> None:
+    photo = _write_photo(tmp_path / "premium-cancel.jpg")
+    _create_photographed_sku(ledger_db, "PREMIUM-CANCEL", (photo,))
+    calls: list[str] = []
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        tryon_command=lambda sku_id: calls.append(sku_id),
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    confirmation_texts: list[str] = []
+
+    def ask(
+        _parent: object, _title: str, text: str, *_args: object, **_kwargs: object
+    ) -> object:
+        confirmation_texts.append(text)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", ask)  # type: ignore[attr-defined]
+    assert workspace.vton_button.text() == "👗 프리미엄 착샷 (선택 1벌)"
+
+    workspace.vton_button.click()
+
+    assert confirmation_texts == [
+        "선택한 상품 1벌에만 상업용 FASHN 모델 착샷을 생성합니다.\n"
+        "예상 비용: 약 $0.075 (약 100원)\n\n"
+        "진행하시겠습니까?"
+    ]
+    assert calls == []
+    assert workspace._active_task is None
+    assert messages[-1] == "프리미엄 착샷 생성을 취소했습니다."
+    workspace.close()
+    _ = qapp
+
+
+def test_premium_tryon_approval_runs_only_the_selected_single_item(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path, monkeypatch: object
+) -> None:
+    first_photo = _write_photo(tmp_path / "premium-first.jpg")
+    second_photo = _write_photo(tmp_path / "premium-second.jpg")
+    first_id = _create_photographed_sku(ledger_db, "PREMIUM-A", (first_photo,))
+    _create_photographed_sku(ledger_db, "PREMIUM-B", (second_photo,))
+    calls: list[str] = []
+
+    def fake_tryon(sku_id: str) -> tuple[str, ...]:
+        calls.append(sku_id)
+        return ()
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        tryon_command=fake_tryon,
+    )
+    target_row = next(
+        row
+        for row in range(workspace.inventory_list.count())
+        if workspace.inventory_list.item(row).data(256) == first_id
+    )
+    workspace.inventory_list.setCurrentRow(target_row)
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+
+    workspace.vton_button.click()
+    _wait_for_background_task(workspace)
+
+    assert calls == [first_id]
+    workspace.close()
+    _ = qapp
+

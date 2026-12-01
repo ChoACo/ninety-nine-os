@@ -92,6 +92,7 @@ class MissionControlWindow(QMainWindow):
             folder_import=runtime.import_studio_folder if runtime is not None else None,
             analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
             studio_command=runtime.render_studio_sku if runtime is not None else None,
+            tryon_command=runtime.render_premium_tryon if runtime is not None else None,
             save_command=runtime.save_studio_sku if runtime is not None else None,
             shot_type_command=(
                 runtime.update_studio_shot_type if runtime is not None else None
@@ -126,6 +127,9 @@ class MissionControlWindow(QMainWindow):
         if runtime is not None:
             self.settings.api_key_saved.connect(
                 lambda api_key: runtime.set_openrouter_api_key(api_key)
+            )
+            self.settings.fal_api_key_saved.connect(
+                lambda api_key: runtime.set_fal_api_key(api_key)
             )
         self._select_view(0)
 

@@ -37,6 +37,7 @@ class SettingsView(QWidget):
 
     status_message = pyqtSignal(str, arguments=())
     api_key_saved = pyqtSignal(str, arguments=())
+    fal_api_key_saved = pyqtSignal(str, arguments=())
 
     def __init__(
         self,
@@ -72,6 +73,24 @@ class SettingsView(QWidget):
         key_layout.addLayout(key_row)
         self.key_status = QLabel("저장된 키 상태를 확인하세요.")
         key_layout.addWidget(self.key_status)
+
+        key_layout.addWidget(QLabel("fal.ai API 키 (프리미엄 착샷 전용)"))
+        fal_key_row = QHBoxLayout()
+        self.fal_api_key_input = QLineEdit()
+        self.fal_api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.fal_api_key_input.setPlaceholderText("key_id:key_secret")
+        fal_key_row.addWidget(self.fal_api_key_input, 1)
+        self.save_fal_key_button = QPushButton("🔒 암호화 저장")
+        self.save_fal_key_button.clicked.connect(self._save_fal_api_key)
+        fal_key_row.addWidget(self.save_fal_key_button)
+        self.verify_fal_key_button = QPushButton("키 확인")
+        self.verify_fal_key_button.clicked.connect(self._verify_fal_api_key)
+        fal_key_row.addWidget(self.verify_fal_key_button)
+        key_layout.addLayout(fal_key_row)
+        self.fal_key_status = QLabel(
+            "선택한 상품 1벌을 수동 승인할 때만 과금되는 FASHN 착샷 키입니다."
+        )
+        key_layout.addWidget(self.fal_key_status)
         root.addWidget(key_card)
 
         login_card = QFrame()
@@ -176,6 +195,30 @@ class SettingsView(QWidget):
             )
         except Exception as exc:
             self.key_status.setText(f"{type(exc).__name__}: {exc}")
+
+    def _save_fal_api_key(self) -> None:
+        value = self.fal_api_key_input.text().strip()
+        try:
+            self._secure_store.set("fal_api_key", value)
+            self.fal_api_key_input.clear()
+            self.fal_key_status.setText(
+                "DPAPI 암호화 저장 완료." if value else "저장된 키를 삭제했습니다."
+            )
+            self.fal_api_key_saved.emit(value)
+            self.status_message.emit("fal.ai API 키 설정이 업데이트되었습니다.")
+        except Exception as exc:
+            self.fal_key_status.setText(f"{type(exc).__name__}: {exc}")
+
+    def _verify_fal_api_key(self) -> None:
+        try:
+            configured = bool(self._secure_store.get("fal_api_key"))
+            self.fal_key_status.setText(
+                "키 저장 확인됨 · 프리미엄 착샷에 사용할 수 있습니다."
+                if configured
+                else "저장된 fal.ai 키가 없습니다."
+            )
+        except Exception as exc:
+            self.fal_key_status.setText(f"{type(exc).__name__}: {exc}")
 
     def _save_catalog_settings(self) -> None:
         try:
