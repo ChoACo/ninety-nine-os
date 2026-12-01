@@ -411,6 +411,34 @@ class SkuRepository:
             assert updated is not None
             return row_to_sku_media(updated)
 
+    def reorder_media(self, sku_id: str, media_ids: tuple[str, ...]) -> tuple[SkuMedia, ...]:
+        """Persist a complete media order and make its first item representative."""
+        if not media_ids or len(media_ids) != len(set(media_ids)):
+            raise ValueError("사진 순서는 중복 없이 한 장 이상 지정해야 합니다.")
+        with self.db.write_transaction() as conn:
+            self._fetch_sku_row(conn, sku_id)
+            rows = conn.execute(
+                "SELECT media_id FROM sku_media WHERE sku_id = ?;", (sku_id,)
+            ).fetchall()
+            existing_ids = {str(row["media_id"]) for row in rows}
+            if set(media_ids) != existing_ids:
+                raise ValueError("사진 순서에는 해당 상품의 모든 사진만 포함되어야 합니다.")
+            conn.execute(
+                "UPDATE sku_media SET is_primary = 0 WHERE sku_id = ?;", (sku_id,)
+            )
+            for sort_order, media_id in enumerate(media_ids):
+                conn.execute(
+                    "UPDATE sku_media SET sort_order = ?, is_primary = ? "
+                    "WHERE media_id = ? AND sku_id = ?;",
+                    (sort_order, int(sort_order == 0), media_id, sku_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM sku_media WHERE sku_id = ? "
+                "ORDER BY is_primary DESC, sort_order ASC, media_id ASC;",
+                (sku_id,),
+            ).fetchall()
+            return tuple(row_to_sku_media(row) for row in updated)
+
     def delete_media(self, media_id: str) -> bool:
         with self.db.write_transaction() as conn:
             cursor = conn.execute(

@@ -68,7 +68,7 @@ _MASKED_FIBER_PHRASE_RE = re.compile(
 )
 
 _BRAND_LABEL_RE = re.compile(
-    r"(?:BRAND|브랜드|상표|제조사|MANUFACTURER)\s*[:：]?\s*"
+    r"(?:BRAND|브랜드|상표)\s*[:：]?\s*"
     r"([^\n|]{2,60})",
     re.IGNORECASE,
 )

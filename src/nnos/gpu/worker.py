@@ -797,10 +797,18 @@ class LocalGPUWorker:
                         min_similarity=min_similarity,
                     )
 
+            tag_first_indices = sorted(
+                ocr_readings,
+                key=lambda index: (
+                    0 if classifications[index][1] == ShotType.TAG else 1,
+                    0 if classifications[index][1] == ShotType.CARE_LABEL else 1,
+                    index,
+                ),
+            )
             all_ocr_texts = tuple(
                 text
-                for reading in ocr_readings.values()
-                for text in reading.texts
+                for index in tag_first_indices
+                for text in ocr_readings[index].texts
             )
             product_facts = extract_label_facts(
                 all_ocr_texts,

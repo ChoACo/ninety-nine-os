@@ -68,7 +68,7 @@ NORMAL_ROLE_MODELS: Mapping[str, str] = {
     "vision": "google/gemini-2.5-flash-lite",
     "anchor": "google/gemini-2.5-flash",
     "condition": "google/gemini-2.5-flash-lite",
-    "writing": "openai/gpt-4o-mini",
+    "writing": "google/gemini-2.5-flash-lite",
     "band": "google/gemini-2.5-flash-lite",
     "research": "google/gemini-2.5-flash",
 }

@@ -625,6 +625,59 @@ def test_filmstrip_shows_numbered_thumbnails_without_tags_or_filenames(
     _ = qapp
 
 
+def test_studio_readiness_badges_ai_recommended_price_and_primary_reorder(
+    qapp: object, ledger_db: object, tmp_path: Path
+) -> None:
+    photos = tuple(
+        _write_photo(tmp_path / f"readiness-{index}.jpg") for index in range(3)
+    )
+    sku_id = _create_photographed_sku(ledger_db, "READINESS", photos)
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        title="[M] 테스트 코트 네이비",
+        seo_title="[M] 테스트 코트 네이비",
+        category="코트",
+        gender_target=GenderTarget.WOMEN,
+        color="네이비",
+        description="네이비 색상의 기본 코트입니다.",
+        attributes={"ai_suggested_price_krw": 42_000},
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert "등록 준비됨" in workspace.bunjang_readiness_label.text()
+    assert "등록 준비됨" in workspace.fruits_readiness_label.text()
+    assert workspace.ai_price_button.isEnabled()
+    workspace.ai_price_button.click()
+    assert workspace.price_input.value() == 42_000
+
+    original_media = repository.list_media(sku_id)
+    selected = original_media[-1]
+    workspace.filmstrip.setCurrentRow(len(original_media) - 1)
+    workspace.set_primary_button.click()
+
+    reordered = repository.list_media(sku_id)
+    assert reordered[0].media_id == selected.media_id
+    assert reordered[0].is_primary
+    assert reordered[0].sort_order == 0
+    assert all(Path(item.original_path).is_file() for item in reordered)
+    workspace.filmstrip.setCurrentRow(0)
+    workspace.move_media_down_button.click()
+    moved = repository.list_media(sku_id)
+    assert moved[0].media_id != selected.media_id
+    assert moved[0].is_primary
+    assert moved[1].media_id == selected.media_id
+    assert any(
+        event.event_type == "SKU_MEDIA_PRIMARY_CHANGED"
+        for event in LedgerUnitOfWork(ledger_db).list_events(sku_id)  # type: ignore[arg-type]
+    )
+    workspace.close()
+    _ = qapp
+
+
 def test_delete_selected_photo_updates_order_count_and_blocks_last_photo(
     qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
 ) -> None:

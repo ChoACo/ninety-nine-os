@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,11 @@ from typing import Any, Protocol
 from PIL import Image
 
 from nnos.config.paths import StorageConfig
+from nnos.domain.categories import (
+    BUNJANG_LEAVES_BY_ID,
+    is_size_exempt_category,
+    resolve_category_id,
+)
 from nnos.domain.entities import PRIORITY_PUBLISH
 from nnos.domain.enums import (
     BudgetBucket,
@@ -27,12 +33,17 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
+from nnos.domain.normalization import canonical_brand, normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
 from nnos.gpu.shot_and_rag import EmbeddingRepository
 from nnos.gpu.vram_orchestrator import GpuError
 from nnos.gpu.worker import LocalPerceptionResult
-from nnos.intelligence.openrouter_client import ImagePayload, OpenRouterClient
+from nnos.intelligence.openrouter_client import (
+    INTAKE_CATALOG_PROMPT,
+    ImagePayload,
+    OpenRouterClient,
+)
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -40,6 +51,45 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 logger = logging.getLogger(__name__)
+
+_SHOT_SORT_PRIORITY: dict[ShotType, int] = {
+    ShotType.FRONT: 0,
+    ShotType.BACK: 1,
+    ShotType.UPPER: 2,
+    ShotType.DETAIL: 3,
+    ShotType.DEFECT: 4,
+    ShotType.TAG: 5,
+    ShotType.CARE_LABEL: 6,
+    ShotType.ETC: 7,
+    ShotType.UNKNOWN: 8,
+}
+
+
+def _catalog_title(
+    ai_data: Mapping[str, Any], *, brand: str, category: str, size: str, color: str
+) -> tuple[str, str]:
+    candidate = str(ai_data.get("seo_title") or ai_data.get("title") or "").strip()
+    candidate = re.sub(r"^\s*\[[^\]]*\]\s*", "", candidate)
+    brand_parts = [part.strip() for part in brand.split("/") if part.strip()]
+    for brand_part in brand_parts:
+        candidate = re.sub(re.escape(brand_part), "", candidate, flags=re.IGNORECASE).strip()
+    display_brand = brand_parts[0] if brand_parts else ""
+    combined = " ".join(part for part in (display_brand, candidate) if part).strip()
+    if category and category.casefold() not in combined.casefold():
+        combined = " ".join(part for part in (combined, category) if part)
+    if color and color.casefold() not in combined.casefold():
+        combined = " ".join(part for part in (combined, color) if part)
+    if not combined:
+        combined = "중고 의류"
+    size_prefix = (
+        f"[{size}] "
+        if size
+        and size.casefold() not in {"free", "확인 필요", "미확인", "기타"}
+        and not is_size_exempt_category(category)
+        else ""
+    )
+    title = (size_prefix + combined)[:80].strip()
+    return title, title[:40].strip()
 
 
 class IntakeGPUWorker(Protocol):
@@ -305,6 +355,22 @@ class IntakePipeline:
             )
         result_by_path = {str(Path(item.image_path)): item for item in perception}
         if perception:
+            primary_media_id = next(
+                (
+                    media_id
+                    for path, media_id in zip(stored_paths, media_ids, strict=True)
+                    if (result := result_by_path.get(str(path))) is not None
+                    and result.shot_type == ShotType.FRONT
+                ),
+                media_ids[0],
+            )
+            ordered_media = sorted(
+                zip(stored_paths, media_ids, strict=True),
+                key=lambda pair: (
+                    _SHOT_SORT_PRIORITY.get(result_by_path[str(pair[0])].shot_type, 99),
+                    pair[0].name.casefold(),
+                ),
+            )
             for index, path in enumerate(stored_paths):
                 result = result_by_path.get(str(path))
                 if result is None:
@@ -315,8 +381,10 @@ class IntakePipeline:
                     local_ocr_text=result.ocr_text,
                     rotation_degrees=result.rotation_degrees,
                     phash_hex=result.phash_hex,
-                    is_primary=result.shot_type == ShotType.FRONT,
+                    is_primary=media_ids[index] == primary_media_id,
                 )
+            for sort_order, (_path, media_id) in enumerate(ordered_media):
+                self._skus.update_media(media_id, sort_order=sort_order)
 
         front_result = (
             next(
@@ -388,7 +456,11 @@ class IntakePipeline:
                     original_sha256=media_digest,
                     shot_type=shot_type,
                     media_role=rendered.media_role,
-                    sort_order=len(stored_paths) + index,
+                    sort_order=_SHOT_SORT_PRIORITY.get(shot_type, 99),
+                    is_primary=(
+                        rendered.media_role == MediaRole.STUDIO_SHADOW
+                        and shot_type == ShotType.FRONT
+                    ),
                 )
             vton = bundle.vton_result
             if vton is not None:
@@ -450,16 +522,46 @@ class IntakePipeline:
             )
             response = self._openrouter.call_role(
                 "writing",
-                "의류 상품 사진과 로컬 OCR/Visual RAG 근거를 바탕으로 상품 메타데이터, "
-                "판매 가격(ai_suggested_price), 한국어 설명을 확정하세요. 근거가 없으면 "
-                "임의로 브랜드나 소재를 만들지 마세요.\n"
+                INTAKE_CATALOG_PROMPT
+                + "\n로컬 OCR/Visual RAG 근거도 참고해 스키마의 모든 필드를 작성하세요.\n"
                 + json.dumps(facts, ensure_ascii=False, sort_keys=True),
                 bucket=BudgetBucket.INTAKE,
                 images=payloads,
+                max_tokens=1_200,
                 sku_id=sku.sku_id,
                 extra_cache_context={"content_uid": content_uid},
             )
-            ai_data = response.data
+            ai_data = dict(response.data)
+            # Escalate only unresolved brand identity to the shell's stronger
+            # anchor role (Gemini 2.5 Flash); the normal path stays lite.
+            if not str(ai_data.get("brand") or "").strip() and payloads:
+                anchor = self._openrouter.call_role(
+                    "anchor",
+                    "목택의 로고/브랜드 표기를 케어택의 제조사·판매원 표기보다 우선해 식별하세요. "
+                    "목택의 작은 사이즈 보조 탭까지 확인하고 모르는 값은 빈 문자열로 두세요. "
+                    "브랜드, 사이즈, 세부 한국어 카테고리, 성별, 소재, 상태, 색상을 반환하세요.\n"
+                    + json.dumps(facts, ensure_ascii=False, sort_keys=True),
+                    bucket=BudgetBucket.INTAKE,
+                    images=payloads,
+                    max_tokens=700,
+                    sku_id=sku.sku_id,
+                    extra_cache_context={
+                        "content_uid": content_uid,
+                        "identity_escalation": True,
+                    },
+                )
+                for field in (
+                    "brand",
+                    "size",
+                    "category",
+                    "gender_target",
+                    "material",
+                    "condition",
+                    "condition_notes",
+                    "color",
+                ):
+                    if str(anchor.data.get(field) or "").strip():
+                        ai_data[field] = anchor.data[field]
             paid_call = True
 
         fallback_brand = front_result.detected_brand_hint if front_result else ""
@@ -467,18 +569,23 @@ class IntakePipeline:
             front_result.detected_category_hint if front_result else "", "기타"
         )
         fallback_size = _nonempty(
-            front_result.detected_size_hint if front_result else "", "Free"
+            front_result.detected_size_hint if front_result else "",
+            "Free" if is_size_exempt_category(fallback_category) else "확인 필요",
         )
-        brand = _nonempty(ai_data.get("brand"), fallback_brand)
+        brand = canonical_brand(_nonempty(ai_data.get("brand"), fallback_brand))
         category = _nonempty(ai_data.get("category"), fallback_category)
-        size = _nonempty(ai_data.get("size"), fallback_size)
+        size = normalize_size(
+            _nonempty(ai_data.get("size"), fallback_size),
+            evidence=[item.ocr_text for item in perception if item.ocr_text],
+            category=category,
+        )
         gender = _gender_target(
             ai_data.get("gender_target"),
             local_facts.gender_target if local_facts is not None else GenderTarget.MEN,
         )
-        title = _nonempty(
-            ai_data.get("seo_title"),
-            " ".join(part for part in (brand, category, size) if part).strip(),
+        color = _nonempty(ai_data.get("color"), "")
+        title, seo_title = _catalog_title(
+            ai_data, brand=brand, category=category, size=size, color=color
         )
         description = _nonempty(
             ai_data.get("description"),
@@ -491,11 +598,12 @@ class IntakePipeline:
             front_result.detected_material_hint if front_result else "",
         )
         raw_price = ai_data.get("ai_suggested_price")
-        price = (
+        recommended_price = (
             int(raw_price)
             if isinstance(raw_price, int) and not isinstance(raw_price, bool) and raw_price >= 0
-            else sourcing_cost_krw
+            else None
         )
+        price = recommended_price if recommended_price is not None else sourcing_cost_krw
         updated = self._skus.get_sku(sku.sku_id)
         if updated is None:
             raise RuntimeError(f"Created SKU disappeared: {sku.sku_id}")
@@ -503,12 +611,12 @@ class IntakePipeline:
             sku.sku_id,
             expected_lock_version=updated.lock_version,
             title=title,
-            seo_title=_nonempty(ai_data.get("seo_title"), title),
+            seo_title=seo_title,
             brand=brand,
             size=size,
             category=category,
             gender_target=gender,
-            color=_nonempty(ai_data.get("color"), ""),
+            color=color,
             material=material,
             condition_grade=condition,
             condition_notes=condition_notes,
@@ -523,6 +631,15 @@ class IntakePipeline:
                     len(front_result.visual_rag_matches) if front_result else 0
                 ),
                 "intake_ai_skipped": skip_paid,
+                "ai_suggested_price_krw": recommended_price if paid_call else None,
+                "bunjang_category_id": resolve_category_id(category, gender),
+                "bunjang_category_path": (
+                    BUNJANG_LEAVES_BY_ID[
+                        resolve_category_id(category, gender)
+                    ].path
+                    if resolve_category_id(category, gender) in BUNJANG_LEAVES_BY_ID
+                    else ""
+                ),
             },
             base_list_price_krw=price,
             band_list_price_krw=price,
@@ -550,7 +667,11 @@ class IntakePipeline:
             "size": size,
             "category": category,
             "price_krw": price,
-            "media_paths": [str(path) for path in stored_paths],
+            "media_paths": [
+                item.original_path
+                for item in self._skus.list_media(sku.sku_id)
+                if item.media_role != MediaRole.STUDIO_VTON
+            ],
         }
         for channel in target_channels:
             listing = self._listings.create_listing(

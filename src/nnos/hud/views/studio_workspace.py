@@ -49,8 +49,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.channels.fruits.mapper import map_sku_to_fruits
+from nnos.domain.categories import (
+    BUNJANG_LEAVES_BY_ID,
+    is_size_exempt_category,
+    resolve_category_id,
+)
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import GenderTarget, MediaRole, ShotType, SkuState
+from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
@@ -558,6 +565,7 @@ class StudioWorkspace(QWidget):
         self._current_sku: Sku | None = None
         self._selected_media: SkuMedia | None = None
         self._preview_mode = "original"
+        self._ai_recommended_price: int | None = None
         self._inventory_cards: dict[str, _InventoryCard] = {}
         self._inventory_items: dict[str, QListWidgetItem] = {}
         self._filmstrip_widgets: dict[str, _FilmstripThumbnail] = {}
@@ -735,6 +743,18 @@ class StudioWorkspace(QWidget):
         )
         self.filmstrip.delete_pressed.connect(self.delete_selected_photo)
         layout.addWidget(self.filmstrip)
+        order_row = QHBoxLayout()
+        self.set_primary_button = QPushButton("대표 이미지 지정")
+        self.set_primary_button.clicked.connect(self.set_selected_media_primary)
+        order_row.addWidget(self.set_primary_button)
+        self.move_media_up_button = QPushButton("순서 앞")
+        self.move_media_up_button.clicked.connect(lambda: self.move_selected_media(-1))
+        order_row.addWidget(self.move_media_up_button)
+        self.move_media_down_button = QPushButton("순서 뒤")
+        self.move_media_down_button.clicked.connect(lambda: self.move_selected_media(1))
+        order_row.addWidget(self.move_media_down_button)
+        order_row.addStretch(1)
+        layout.addLayout(order_row)
         shot_row = QHBoxLayout()
         shot_row.addWidget(QLabel("샷타입"))
         self.shot_buttons: dict[str, QPushButton] = {}
@@ -756,6 +776,18 @@ class StudioWorkspace(QWidget):
         root = QVBoxLayout(panel)
         root.setContentsMargins(10, 10, 10, 10)
         root.addWidget(QLabel("상품 검수"))
+        readiness_row = QVBoxLayout()
+        self.bunjang_readiness_label = QLabel("번개장터 · 상품 선택 필요")
+        self.bunjang_readiness_label.setObjectName("channelReadiness")
+        self.fruits_readiness_label = QLabel("후루츠패밀리 · 상품 선택 필요")
+        self.fruits_readiness_label.setObjectName("channelReadiness")
+        for badge in (self.bunjang_readiness_label, self.fruits_readiness_label):
+            badge.setWordWrap(True)
+            badge.setStyleSheet(
+                "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
+            )
+            readiness_row.addWidget(badge)
+        root.addLayout(readiness_row)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -769,6 +801,10 @@ class StudioWorkspace(QWidget):
         self.price_input.setSingleStep(1_000)
         self.price_input.setSuffix("원")
         price_row.addWidget(self.price_input, 1)
+        self.ai_price_button = QPushButton("AI 추천가")
+        self.ai_price_button.clicked.connect(self.apply_ai_recommended_price)
+        self.ai_price_button.setToolTip("마지막 AI 분석에서 저장한 추천 가격을 적용합니다.")
+        price_row.addWidget(self.ai_price_button)
         for amount, label in ((-5_000, "-5천"), (-1_000, "-1천"), (1_000, "+1천"), (5_000, "+5천")):
             button = QPushButton(label)
             button.clicked.connect(
@@ -924,6 +960,8 @@ class StudioWorkspace(QWidget):
                 selected_to_restore.setSelected(True)
         self._sync_inventory_card_selection()
         self._update_restore_button()
+        if self._current_sku is not None and hasattr(self, "bunjang_readiness_label"):
+            self._update_readiness_badges(self._current_sku)
 
     def _choose_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 불러오기")
@@ -1470,6 +1508,25 @@ class StudioWorkspace(QWidget):
             self.refresh()
             return
         self.refresh()
+        current = self._current_sku
+        if current is not None and current.sku_id in result.completed_sku_ids:
+            shadow = next(
+                (
+                    item
+                    for item in self._repository.list_media(current.sku_id)
+                    if item.media_role == MediaRole.STUDIO_SHADOW
+                    and item.is_primary
+                ),
+                None,
+            )
+            if shadow is not None:
+                self._preview_mode = "studio"
+                self._media = self._repository.list_media(current.sku_id)
+                self._selected_media = next(
+                    (item for item in self._media if item.media_id == shadow.media_id),
+                    shadow,
+                )
+                self._render_media()
         message = (
             "스튜디오 누끼 완료 · "
             f"성공 {len(result.completed_sku_ids)}건, "
@@ -1485,6 +1542,15 @@ class StudioWorkspace(QWidget):
         self.refresh()
         if isinstance(result, (tuple, list)):
             result_paths = {str(Path(str(path)).resolve(strict=False)) for path in result}
+            shadow_media = next(
+                (
+                    item
+                    for item in self._media
+                    if item.media_role == MediaRole.STUDIO_SHADOW
+                    and str(Path(item.original_path).resolve(strict=False)) in result_paths
+                ),
+                None,
+            )
             vton_media = next(
                 (
                     item for item in self._media
@@ -1494,7 +1560,12 @@ class StudioWorkspace(QWidget):
                 None,
             )
         else:
+            shadow_media = None
             vton_media = None
+        if shadow_media is not None:
+            self._preview_mode = "studio"
+            self._selected_media = shadow_media
+            self._render_media()
         if vton_media is None:
             vton_media = next(
                 (item for item in self._media if item.media_role.value == "STUDIO_VTON"),
@@ -1718,6 +1789,16 @@ class StudioWorkspace(QWidget):
 
     def _bind_sku(self, sku: Sku) -> None:
         self.price_input.setValue(sku.base_list_price_krw)
+        suggested = sku.attributes.get("ai_suggested_price_krw")
+        self._ai_recommended_price = (
+            suggested
+            if isinstance(suggested, int) and not isinstance(suggested, bool) and suggested >= 0
+            else None
+        )
+        self.ai_price_button.setEnabled(self._ai_recommended_price is not None)
+        self.ai_price_button.setText(
+            "AI 추천가 적용" if self._ai_recommended_price is not None else "AI 추천가"
+        )
         self.title_input.setText(sku.title)
         self.brand_input.setText(sku.brand)
         self.category_input.setText(sku.category)
@@ -1730,6 +1811,95 @@ class StudioWorkspace(QWidget):
         self.condition_input.set_selected(sku.condition_grade)
         self.color_input.setText(sku.color)
         self.description_input.setPlainText(sku.description)
+        self._update_readiness_badges(sku)
+
+    def apply_ai_recommended_price(self, *_args: object) -> None:
+        """Restore the last ledgered AI suggestion to the editable price field."""
+        if self._ai_recommended_price is None:
+            self.status_message.emit("저장된 AI 추천가가 없습니다. AI 분석을 먼저 실행하세요.")
+            return
+        self.price_input.setValue(self._ai_recommended_price)
+        self.status_message.emit(f"AI 추천가 {self._ai_recommended_price:,}원을 적용했습니다.")
+
+    def _update_readiness_badges(self, sku: Sku | None = None) -> None:
+        current = sku or self._current_sku
+        if current is None:
+            return
+        media = [
+            item
+            for item in self._repository.list_media(current.sku_id)
+            if item.media_role != MediaRole.STUDIO_VTON
+        ]
+        media_paths = [item.original_path for item in media]
+        category_id = resolve_category_id(current.category, current.gender_target)
+        leaf = BUNJANG_LEAVES_BY_ID.get(category_id)
+        size = normalize_size(
+            current.size,
+            evidence=current.attributes.values(),
+            category=current.category,
+        )
+        size_ok = is_size_exempt_category(current.category, category_id=category_id) or (
+            bool(size.strip())
+            and size.casefold() not in {"확인 필요", "미확인", "미상", "기타"}
+        )
+        bunjang_missing: list[str] = []
+        if leaf is None:
+            bunjang_missing.append("카테고리 매핑")
+        if not size_ok:
+            bunjang_missing.append("사이즈 매핑")
+        if not current.title.strip():
+            bunjang_missing.append("상품명")
+        if not current.description.strip():
+            bunjang_missing.append("상세 설명")
+        if current.base_list_price_krw <= 0:
+            bunjang_missing.append("판매가")
+        if not media_paths:
+            bunjang_missing.append("사진")
+        if len(media_paths) > 12:
+            bunjang_missing.append("사진 수(최대 12장)")
+        self._set_readiness_badge(
+            self.bunjang_readiness_label,
+            "번개장터",
+            bunjang_missing,
+            detail=(
+                f"카테고리: {leaf.path if leaf is not None else '매핑 불가'} · "
+                f"사이즈: {size if size_ok else '매핑 불가'}"
+            ),
+        )
+
+        fruits = map_sku_to_fruits(current, photos=media_paths)
+        fruits_missing = [str(reason) for reason in fruits["review_reasons"]]
+        self._set_readiness_badge(
+            self.fruits_readiness_label,
+            "후루츠패밀리",
+            fruits_missing,
+            detail=(
+                f"카테고리: {fruits['category'] or '매핑 불가'}"
+                f"/{fruits['subcategory'] or '매핑 불가'} · "
+                f"사이즈: {fruits['size'] or '매핑 불가'}"
+            ),
+        )
+
+    @staticmethod
+    def _set_readiness_badge(
+        label: QLabel, channel: str, missing: list[str], *, detail: str
+    ) -> None:
+        if missing:
+            label.setText(
+                f"{channel} · 준비 미완료 · 필수 누락 {len(missing)}"
+            )
+            label.setStyleSheet(
+                "QLabel { padding: 5px 7px; border-radius: 6px; "
+                "background: #3b2922; color: #ffd0ad; }"
+            )
+            label.setToolTip(detail + "\n확인 필요: " + ", ".join(missing))
+        else:
+            label.setText(f"{channel} · 등록 준비됨 · 카테고리/사이즈/필수값 확인")
+            label.setStyleSheet(
+                "QLabel { padding: 5px 7px; border-radius: 6px; "
+                "background: #20362d; color: #c6f3d5; }"
+            )
+            label.setToolTip(detail + "\n필수 항목 누락 없음")
 
     def save_current(self) -> None:
         sku = self._current_sku
@@ -1760,6 +1930,7 @@ class StudioWorkspace(QWidget):
                 fields,
             )
             self._current_sku = updated
+            self._bind_sku(updated)
             self.status_message.emit(f"{updated.sku_code} 수정 내용을 저장했습니다.")
             self.refresh()
         except Exception as exc:
@@ -1794,6 +1965,7 @@ class StudioWorkspace(QWidget):
             self._selected_media = None
             self.image_canvas.clear()
         self.delete_photo_button.setEnabled(bool(self._media))
+        self._update_media_order_controls()
 
     def _update_filmstrip_selection(self, *_args: object) -> None:
         current = self.filmstrip.currentItem()
@@ -1816,6 +1988,76 @@ class StudioWorkspace(QWidget):
             (media for media in self._media if media.media_id == media_id), None
         )
         self._show_current_image()
+        self._update_media_order_controls()
+
+    def set_selected_media_primary(self, *_args: object) -> None:
+        selected = self._selected_media
+        if selected is None:
+            self.status_message.emit("대표 이미지로 지정할 사진을 선택하세요.")
+            return
+        ordered = [item.media_id for item in self._media]
+        ordered.remove(selected.media_id)
+        ordered.insert(0, selected.media_id)
+        self._persist_media_order(ordered, event_type="SKU_MEDIA_PRIMARY_CHANGED")
+
+    def move_selected_media(self, direction: int) -> None:
+        selected = self._selected_media
+        if selected is None or direction not in {-1, 1}:
+            return
+        ordered = [item.media_id for item in self._media]
+        source_index = ordered.index(selected.media_id)
+        target_index = max(0, min(len(ordered) - 1, source_index + direction))
+        if target_index == source_index:
+            return
+        ordered.pop(source_index)
+        ordered.insert(target_index, selected.media_id)
+        self._persist_media_order(ordered, event_type="SKU_MEDIA_REORDERED")
+
+    def _persist_media_order(self, ordered_ids: list[str], *, event_type: str) -> None:
+        sku = self._current_sku
+        if sku is None:
+            return
+        selected_id = self._selected_media.media_id if self._selected_media else ordered_ids[0]
+        try:
+            self._media = list(
+                self._repository.reorder_media(sku.sku_id, tuple(ordered_ids))
+            )
+            self._selected_media = next(
+                (item for item in self._media if item.media_id == selected_id),
+                self._media[0] if self._media else None,
+            )
+            self._uow.record_sku_media_change(
+                sku.sku_id,
+                event_type=event_type,
+                actor="studio_workspace",
+                payload={
+                    "media_ids": ordered_ids,
+                    "primary_media_id": ordered_ids[0],
+                },
+            )
+            self._render_media()
+            self._refresh_sku_thumbnail(sku.sku_id)
+            self._update_readiness_badges(sku)
+            self.status_message.emit("대표 사진과 업로드 순서를 저장했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _update_media_order_controls(self) -> None:
+        selected_index = next(
+            (
+                index
+                for index, item in enumerate(self._media)
+                if self._selected_media is not None
+                and item.media_id == self._selected_media.media_id
+            ),
+            -1,
+        )
+        available = selected_index >= 0
+        self.set_primary_button.setEnabled(available)
+        self.move_media_up_button.setEnabled(available and selected_index > 0)
+        self.move_media_down_button.setEnabled(
+            available and selected_index < len(self._media) - 1
+        )
 
     def _show_current_image(self) -> None:
         media = self._selected_media

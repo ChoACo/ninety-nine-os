@@ -197,6 +197,9 @@ def test_intake_runs_local_then_intake_bucket_and_enqueues_all_channels(
         assert sku is not None
         assert sku.state == SkuState.ANALYZED
         assert sku.base_list_price_krw == 55_000
+        assert sku.title.startswith("[L] BARBOUR")
+        assert sku.attributes["ai_suggested_price_krw"] == 55_000
+        assert sku.attributes["bunjang_category_id"] == 320300400
         listings = ListingRepository(db).list_for_sku(sku_id)
         assert {item.channel_code for item in listings} == {
             ChannelCode.BUNJANG,
@@ -273,3 +276,95 @@ def test_gpu_dependency_error_falls_back_to_openrouter_intake(
         assert sku.category == "자켓"
         assert sku.size == "L"
         assert sku.base_list_price_krw == 55_000
+
+
+def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
+    tmp_path: Path,
+) -> None:
+    shot_sequence = (
+        ("care", ShotType.CARE_LABEL),
+        ("tag", ShotType.TAG),
+        ("defect", ShotType.DEFECT),
+        ("detail", ShotType.DETAIL),
+        ("upper", ShotType.UPPER),
+        ("back", ShotType.BACK),
+        ("front", ShotType.FRONT),
+    )
+
+    class OutOfOrderGpu(FakeGpuWorker):
+        def perceive_product(
+            self,
+            image_paths: Sequence[str | Path],
+            *,
+            top_k: int = 3,
+            min_similarity: float = 0.8,
+            timeout_sec: float | None = None,
+        ) -> tuple[LocalPerceptionResult, ...]:
+            by_name = {name: shot for name, shot in shot_sequence}
+            result: list[LocalPerceptionResult] = []
+            for path in image_paths:
+                shot = next(
+                    value for name, value in by_name.items() if name in Path(path).name
+                )
+                is_front = shot == ShotType.FRONT
+                result.append(
+                    LocalPerceptionResult(
+                        image_path=str(path),
+                        shot_type=shot,
+                        shot_confidence=0.99,
+                        detected_brand_hint="BARBOUR" if is_front else "",
+                        detected_size_hint="L" if is_front else "",
+                        detected_category_hint="코트" if is_front else "",
+                        embedding_model_id="test-siglip" if is_front else None,
+                        embedding_f16=(
+                            encode_f16_vector((1.0, 0.0, 0.0, 0.0)) if is_front else None
+                        ),
+                    )
+                )
+            return tuple(result)
+
+    with LedgerDatabase(tmp_path / "shot-order.sqlite3") as db:
+        gpu = OutOfOrderGpu()
+        result = IntakePipeline(
+            db,
+            _storage(tmp_path),
+            gpu,
+            FakeOpenRouter(),  # type: ignore[arg-type]
+        ).ingest_garment_groups(
+            [
+                [
+                    _write_named_photo(tmp_path / "incoming", f"{name}.jpg", index)
+                    for index, (name, _shot) in enumerate(shot_sequence)
+                ]
+            ],
+            enable_studio=True,
+        )
+
+        assert result.errors == ()
+        sku_id = result.created_sku_ids[0]
+        media = SkuRepository(db).list_media(sku_id)
+        originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
+        assert [item.shot_type for item in originals] == [
+            ShotType.FRONT,
+            ShotType.BACK,
+            ShotType.UPPER,
+            ShotType.DETAIL,
+            ShotType.DEFECT,
+            ShotType.TAG,
+            ShotType.CARE_LABEL,
+        ]
+        assert [item.sort_order for item in originals] == list(range(7))
+        assert media[0].media_role == MediaRole.STUDIO_SHADOW
+        assert media[0].shot_type == ShotType.FRONT
+        assert media[0].is_primary
+        assert Path(media[0].original_path).is_file()
+        assert all(Path(item.original_path).is_file() for item in originals)
+        listing = ListingRepository(db).list_for_sku(sku_id)[0]
+        assert listing.channel_payload["media_paths"][0] == media[0].original_path
+
+
+def _write_named_photo(root: Path, name: str, color_index: int) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / name
+    Image.new("RGB", (100, 120), ((color_index * 20) % 255, 40, 80)).save(path, format="JPEG")
+    return path

@@ -16,6 +16,7 @@ from nnos.budget import (
 from nnos.domain.enums import BudgetMode
 from nnos.intelligence import role_schema, validate_against_schema
 from nnos.intelligence.openrouter_client import (
+    INTAKE_CATALOG_PROMPT,
     KOREAN_COPY_REQUIREMENT,
     ensure_korean_catalog_copy,
 )
@@ -34,6 +35,18 @@ def test_all_curated_roles_step_down_to_strictly_cheaper_degraded_models() -> No
         degraded_pricing = get_model_pricing(degraded_model)
         assert degraded_pricing.input_micro_usd_per_1m < normal_pricing.input_micro_usd_per_1m
         assert degraded_pricing.output_micro_usd_per_1m < normal_pricing.output_micro_usd_per_1m
+
+
+def test_intake_writer_uses_gemini_lite_and_anchor_escalates_to_flash() -> None:
+    assert resolve_role_model("writing", BudgetMode.NORMAL) == "google/gemini-2.5-flash-lite"
+    assert resolve_role_model("anchor", BudgetMode.NORMAL) == "google/gemini-2.5-flash"
+    assert "목택" in INTAKE_CATALOG_PROMPT
+    assert "LG패션" in INTAKE_CATALOG_PROMPT
+    assert "삼성물산" in INTAKE_CATALOG_PROMPT
+    assert "668개 공식 번개장터" in INTAKE_CATALOG_PROMPT
+    assert "중고 시세" in INTAKE_CATALOG_PROMPT
+    assert "[사이즈] 브랜드 아이템 색상" in INTAKE_CATALOG_PROMPT
+    assert "[사이즈] 브랜드 아이템 색상" in KOREAN_COPY_REQUIREMENT
 
 
 def test_integer_micro_usd_cost_and_decimal_conversion() -> None:

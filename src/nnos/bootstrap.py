@@ -18,6 +18,7 @@ from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
 from nnos.config.secure_store import SecureStore, default_secure_store_path
+from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import (
     BudgetBucket,
@@ -27,6 +28,7 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
+from nnos.domain.normalization import canonical_brand, normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
@@ -76,6 +78,18 @@ from nnos.transports.web_cdp import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SHOT_SORT_PRIORITY: dict[ShotType, int] = {
+    ShotType.FRONT: 0,
+    ShotType.BACK: 1,
+    ShotType.UPPER: 2,
+    ShotType.DETAIL: 3,
+    ShotType.DEFECT: 4,
+    ShotType.TAG: 5,
+    ShotType.CARE_LABEL: 6,
+    ShotType.ETC: 7,
+    ShotType.UNKNOWN: 8,
+}
 
 
 def _sha256_path(path: Path) -> str:
@@ -371,6 +385,23 @@ class NnosRuntime:
                         phash_hex=local.phash_hex,
                         is_primary=Path(local.image_path) == primary_path,
                     )
+            ordered_originals = sorted(
+                originals,
+                key=lambda item: (
+                    _SHOT_SORT_PRIORITY.get(
+                        (
+                            result.shot_type
+                            if (result := result_by_path.get(str(Path(item.original_path))))
+                            is not None
+                            else item.shot_type
+                        ),
+                        99,
+                    ),
+                    item.sort_order,
+                ),
+            )
+            for sort_order, item in enumerate(ordered_originals):
+                repository.update_media(item.media_id, sort_order=sort_order)
 
             shot_types = [
                 local.shot_type.value
@@ -410,13 +441,19 @@ class NnosRuntime:
             )
             response = self.openrouter_client.call_role(
                 "writing",
-                "사진 근거와 로컬 분류 정보를 사용해 중고 의류 상품을 분석하세요. "
-                + KOREAN_COPY_REQUIREMENT
-                + " "
-                "브랜드, 사이즈, 성별, 상태, 색상, 소재, 가격도 반환하세요.\n"
+                KOREAN_COPY_REQUIREMENT
+                + (
+                    " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
+                    "작은 목택 보조 사이즈를 확인하세요. "
+                    "상품명은 의류 '[사이즈] 브랜드 아이템 색상' 순서, 설명은 "
+                    "확인된 정보만으로 간결하게 작성하세요. "
+                    "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
+                    "한국어 품목으로 작성하세요.\n"
+                )
                 + str(facts),
                 bucket=analysis_bucket,
                 images=payloads,
+                max_tokens=1_200,
                 sku_id=sku_id,
                 extra_cache_context={"studio_review": True},
             )
@@ -425,17 +462,38 @@ class NnosRuntime:
             if current is None:
                 continue
             price = data.get("ai_suggested_price")
+            brand = canonical_brand(str(data.get("brand") or current.brand))
+            category = str(data.get("category") or current.category)
+            size = normalize_size(
+                str(data.get("size") or current.size),
+                evidence=[result.ocr_text for result in local_results if result.ocr_text],
+                category=category,
+            )
+            category_id = resolve_category_id(
+                category, data.get("gender_target") or current.gender_target
+            )
+            suggested_price = (
+                price
+                if isinstance(price, int) and not isinstance(price, bool) and price >= 0
+                else current.attributes.get("ai_suggested_price_krw")
+            )
             fields: dict[str, object] = {
                 "title": str(data.get("title") or data.get("seo_title") or current.title),
                 "seo_title": str(data.get("seo_title") or current.seo_title),
-                "brand": str(data.get("brand") or current.brand),
-                "category": str(data.get("category") or current.category),
-                "size": str(data.get("size") or current.size),
+                "brand": brand,
+                "category": category,
+                "size": size,
                 "gender_target": str(data.get("gender_target") or current.gender_target.value),
                 "condition_grade": str(data.get("condition") or current.condition_grade),
                 "color": str(data.get("color") or current.color),
                 "material": str(data.get("material") or current.material),
                 "description": str(data.get("description") or current.description),
+                "attributes": {
+                    **current.attributes,
+                    "ai_suggested_price_krw": suggested_price,
+                    "bunjang_category_id": category_id,
+                    "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
+                },
             }
             if isinstance(price, int) and not isinstance(price, bool) and price >= 0:
                 fields["base_list_price_krw"] = price
@@ -635,6 +693,12 @@ class NnosRuntime:
                     original_path=str(output_path),
                     studio_path=str(output_path),
                     studio_sha256=digest,
+                    sort_order=(
+                        0
+                        if result.media_role == MediaRole.STUDIO_SHADOW
+                        else existing.sort_order
+                    ),
+                    is_primary=result.media_role == MediaRole.STUDIO_SHADOW,
                 )
                 created.append(str(output_path))
                 continue
@@ -644,9 +708,14 @@ class NnosRuntime:
                 original_sha256=digest,
                 media_role=result.media_role,
                 shot_type=primary.shot_type,
-                sort_order=len(media) + order,
+                sort_order=(
+                    0
+                    if result.media_role == MediaRole.STUDIO_SHADOW
+                    else len(media) + order
+                ),
                 studio_path=str(output_path),
                 studio_sha256=digest,
+                is_primary=result.media_role == MediaRole.STUDIO_SHADOW,
             )
             created.append(str(output_path))
         if (
@@ -691,7 +760,9 @@ class NnosRuntime:
                 "description": sku.description,
                 "price_krw": sku.base_list_price_krw,
                 "media_paths": [
-                    item.original_path for item in repository.list_media(sku_id)
+                    item.original_path
+                    for item in repository.list_media(sku_id)
+                    if item.media_role != MediaRole.STUDIO_VTON
                 ],
             },
         )

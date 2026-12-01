@@ -63,6 +63,19 @@ def test_extracts_brand_size_category_and_material_from_tag_and_care_labels() ->
     assert facts.category_source == "OCR"
 
 
+def test_manufacturer_name_on_care_label_is_not_taken_as_garment_brand() -> None:
+    facts = extract_label_facts(
+        (
+            "제조사: LG패션",
+            "MANUFACTURER: SAMSUNG C&T",
+            "BRAND: POLO RALPH LAUREN",
+            "SIZE: M",
+        )
+    )
+
+    assert facts.brand == "POLO RALPH LAUREN"
+
+
 def test_kid_mohair_and_baby_cashmere_are_materials_not_kids_audience() -> None:
     kid_mohair = extract_label_facts(
         (
