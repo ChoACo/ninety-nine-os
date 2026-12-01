@@ -516,9 +516,11 @@ class TransformersSiglipBackend:
         model_name: str = DEFAULT_SIGLIP_HF_MODEL,
         *,
         device: str | None = None,
+        local_files_only: bool = False,
     ) -> None:
         self._model_name = model_name
         self._requested_device = device
+        self._local_files_only = bool(local_files_only)
         self._torch: Any | None = None
         self._transformers: Any | None = None
         self._processor: Any | None = None
@@ -542,8 +544,15 @@ class TransformersSiglipBackend:
 
         torch_mod = self._torch
         transformers_mod = self._transformers
-        self._processor = transformers_mod.AutoProcessor.from_pretrained(self._model_name)
-        self._model = transformers_mod.AutoModel.from_pretrained(self._model_name)
+        load_options = {"local_files_only": self._local_files_only}
+        self._processor = transformers_mod.AutoProcessor.from_pretrained(
+            self._model_name,
+            **load_options,
+        )
+        self._model = transformers_mod.AutoModel.from_pretrained(
+            self._model_name,
+            **load_options,
+        )
         if self._requested_device is not None:
             self._device = self._requested_device
         elif bool(torch_mod.cuda.is_available()):
@@ -573,11 +582,12 @@ class TransformersSiglipBackend:
         if self._model is None or self._processor is None or self._torch is None:
             raise GpuError("SigLIP backend failed to initialize")
         image = self._open_image(image_path)
-        labels = _shot_prompt_labels()
+        labels = [str(item) for item in _shot_prompt_labels()]
         inputs = self._processor(
             text=labels,
-            images=image,
+            images=[image],
             padding="max_length",
+            truncation=True,
             return_tensors="pt",
         )
         inputs = {key: value.to(self._device) for key, value in inputs.items()}
@@ -595,10 +605,20 @@ class TransformersSiglipBackend:
         if self._model is None or self._processor is None or self._torch is None:
             raise GpuError("SigLIP backend failed to initialize")
         image = self._open_image(image_path)
-        inputs = self._processor(images=image, return_tensors="pt")
+        inputs = self._processor(images=[image], return_tensors="pt")
         inputs = {key: value.to(self._device) for key, value in inputs.items()}
         with self._torch.no_grad():
-            features = self._model.get_image_features(**inputs)
+            image_features = self._model.get_image_features(**inputs)
+        # Transformers releases differ: some return a tensor while newer versions
+        # return ``BaseModelOutputWithPooling`` from ``get_image_features``.
+        pooled_features = getattr(image_features, "pooler_output", None)
+        if pooled_features is not None:
+            image_features = pooled_features
+        if not callable(getattr(image_features, "detach", None)):
+            raise GpuError(
+                "SigLIP get_image_features returned neither a tensor nor a pooled tensor"
+            )
+        features = image_features
         return tuple(float(value) for value in features.detach().cpu().flatten().tolist())
 
 

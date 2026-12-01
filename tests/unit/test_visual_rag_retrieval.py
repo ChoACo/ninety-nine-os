@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
 import pytest
+from PIL import Image
 
 from nnos.domain.enums import ChannelCode, GenderTarget, ShotType, SkuState
 from nnos.gpu import (
@@ -19,6 +22,7 @@ from nnos.gpu import (
     LocalGPUWorker,
     PaddleLabelOcrEngine,
     SiglipShotAndRagEngine,
+    TransformersSiglipBackend,
     VisionEmbedderBackend,
     VisualRAGMatch,
     VRAMOrchestrator,
@@ -61,6 +65,132 @@ class FakeVisionBackend:
 
     def embed_image(self, image_path: str | Path) -> Sequence[float]:
         return self._embeddings[Path(image_path).name]
+
+
+class _StrictProcessorMock:
+    """Mirror the Transformers text type check and record multimodal inputs."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(
+        self,
+        *,
+        images: object,
+        text: object = None,
+        padding: str | None = None,
+        truncation: bool | None = None,
+        return_tensors: str,
+    ) -> dict[str, object]:
+        if text is not None and not isinstance(text, (str, list)):
+            raise ValueError("`text` must be a string or list of strings.")
+        if isinstance(text, list) and any(not isinstance(item, str) for item in text):
+            raise ValueError("`text` must be a string or list of strings.")
+        if not isinstance(images, list) or any(
+            not isinstance(image, Image.Image) for image in images
+        ):
+            raise ValueError("`images` must be a list of PIL images.")
+        self.calls.append(
+            {
+                "images": images,
+                "text": text,
+                "padding": padding,
+                "truncation": truncation,
+                "return_tensors": return_tensors,
+            }
+        )
+        return {"pixel_values": _MockInputTensor()}
+
+
+class _MockInputTensor:
+    def to(self, _device: str) -> _MockInputTensor:
+        return self
+
+
+class _MockScalar:
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def item(self) -> float:
+        return self._value
+
+
+class _MockLogits:
+    def softmax(self, *, dim: int) -> _MockLogits:
+        assert dim == 1
+        return self
+
+    def flatten(self) -> _MockLogits:
+        return self
+
+    def argmax(self) -> _MockScalar:
+        return _MockScalar(0)
+
+    def __getitem__(self, _index: int) -> _MockScalar:
+        return _MockScalar(0.91)
+
+
+class _MockFeatures:
+    def detach(self) -> _MockFeatures:
+        return self
+
+    def cpu(self) -> _MockFeatures:
+        return self
+
+    def flatten(self) -> _MockFeatures:
+        return self
+
+    def tolist(self) -> list[float]:
+        return [0.1, 0.2, 0.3, 0.4]
+
+
+class _MockVisionOutput:
+    pooler_output = _MockFeatures()
+
+
+class _MockSiglipModel:
+    def __call__(self, **_inputs: object) -> object:
+        return type("MockOutputs", (), {"logits_per_image": _MockLogits()})()
+
+    def get_image_features(self, **_inputs: object) -> _MockVisionOutput:
+        return _MockVisionOutput()
+
+
+class _MockTorch:
+    @staticmethod
+    def no_grad() -> Any:
+        return nullcontext()
+
+
+def test_transformers_siglip_backend_passes_list_text_and_list_images(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    processor = _StrictProcessorMock()
+    backend = TransformersSiglipBackend()
+    backend._processor = processor
+    backend._model = _MockSiglipModel()
+    backend._torch = _MockTorch()
+    backend._device = "cpu"
+    image = Image.new("RGB", (32, 32), color=(128, 64, 32))
+    monkeypatch.setattr(backend, "_open_image", lambda _path: image)
+
+    shot_type, confidence = backend.classify_shot(tmp_path / "dummy.png")
+    embedding = backend.embed_image(tmp_path / "dummy.png")
+
+    assert shot_type == ShotType.FRONT
+    assert confidence == pytest.approx(0.91)
+    assert embedding == (0.1, 0.2, 0.3, 0.4)
+    classification_call, embedding_call = processor.calls
+    labels = classification_call["text"]
+    assert isinstance(labels, list)
+    assert all(isinstance(label, str) for label in labels)
+    assert classification_call["padding"] == "max_length"
+    assert classification_call["truncation"] is True
+    assert isinstance(classification_call["images"], list)
+    assert len(classification_call["images"]) == 1
+    assert isinstance(embedding_call["images"], list)
+    assert embedding_call["text"] is None
 
 
 class FakeLabelOcrBackend:
