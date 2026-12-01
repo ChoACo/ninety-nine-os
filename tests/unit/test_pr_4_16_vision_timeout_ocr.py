@@ -48,12 +48,49 @@ def _gradient_jpeg(width: int = 3_000, height: int = 4_000) -> bytes:
     return buffer.getvalue()
 
 
-def test_large_vision_image_is_downscaled_to_jpeg_within_1024px() -> None:
-    original = _gradient_jpeg()
+@pytest.fixture(scope="module")
+def large_jpeg() -> bytes:
+    return _gradient_jpeg()
 
-    payload = ImagePayload.from_bytes(original, shot_type="FRONT")
 
-    assert payload.sha256_hex == hashlib.sha256(original).hexdigest()
+def _decoded_size(data_url: str) -> tuple[int, int]:
+    _header, encoded_body = data_url.split(",", 1)
+    with Image.open(BytesIO(base64.b64decode(encoded_body))) as transmitted:
+        assert transmitted.format == "JPEG"
+        return transmitted.size
+
+
+@pytest.mark.parametrize(
+    ("shot_type", "max_edge_px"),
+    [
+        ("FRONT", 1_024),
+        ("BACK", 1_024),
+        ("ETC", 1_024),
+        ("NECK_TAG", 1_536),
+        ("CARE_TAG", 1_536),
+        ("DETAIL", 1_536),
+        ("DEFECT", 1_536),
+    ],
+)
+def test_vision_images_use_role_specific_resolution(
+    large_jpeg: bytes,
+    shot_type: str,
+    max_edge_px: int,
+) -> None:
+    payload = ImagePayload.from_bytes(large_jpeg, shot_type=shot_type)
+
+    assert payload.sha256_hex == hashlib.sha256(large_jpeg).hexdigest()
+    assert payload.shot_type == shot_type
+    header, _encoded_body = payload.data_url.split(",", 1)
+    assert header == "data:image/jpeg;base64"
+    assert max(_decoded_size(payload.data_url)) <= max_edge_px
+    assert max(_decoded_size(payload.data_url)) == max_edge_px
+
+
+def test_large_front_image_is_downscaled_to_jpeg_within_1024px(large_jpeg: bytes) -> None:
+    payload = ImagePayload.from_bytes(large_jpeg, shot_type="FRONT")
+
+    assert payload.sha256_hex == hashlib.sha256(large_jpeg).hexdigest()
     assert payload.shot_type == "FRONT"
     header, encoded_body = payload.data_url.split(",", 1)
     assert header == "data:image/jpeg;base64"
@@ -63,16 +100,16 @@ def test_large_vision_image_is_downscaled_to_jpeg_within_1024px() -> None:
         assert transmitted.format == "JPEG"
         assert max(transmitted.size) <= 1_024
         assert transmitted.size == (768, 1_024)
-    assert len(encoded) < len(original)
+    assert len(encoded) < len(large_jpeg)
 
 
 def test_vision_image_selection_prioritizes_front_back_tags_and_care_labels() -> None:
     shot_types = [
         "ETC",
         "DETAIL",
-        "TAG",
+        "NECK_TAG",
         "ETC",
-        "CARE_LABEL",
+        "CARE_TAG",
         "ETC",
         "DEFECT",
         "FRONT",
@@ -86,16 +123,17 @@ def test_vision_image_selection_prioritizes_front_back_tags_and_care_labels() ->
 
     selected = select_vision_images(images)
 
-    assert len(selected) == 6
-    assert [image.shot_type for image in selected[:4]] == [
+    assert len(selected) == 5
+    assert [image.shot_type for image in selected] == [
         "FRONT",
         "BACK",
-        "TAG",
-        "CARE_LABEL",
+        "NECK_TAG",
+        "CARE_TAG",
+        "DEFECT",
     ]
 
 
-def test_vision_image_selection_without_shot_metadata_keeps_first_and_last() -> None:
+def test_vision_image_selection_without_shot_metadata_keeps_first_middle_and_last() -> None:
     images = [
         ImagePayload(data_url="", sha256_hex=f"{index:064x}")
         for index in range(10)
@@ -103,10 +141,114 @@ def test_vision_image_selection_without_shot_metadata_keeps_first_and_last() -> 
 
     selected = select_vision_images(images)
 
-    assert len(selected) == 6
+    assert len(selected) == 5
     assert selected[0] is images[0]
+    assert selected[1] is images[4]
     assert selected[-1] is images[-1]
-    assert len({id(image) for image in selected}) == 6
+    assert len({id(image) for image in selected}) == 5
+
+
+class _RecordingTransport(HttpTransport):
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def post_json(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        payload: Mapping[str, object],
+        timeout_sec: float,
+    ) -> Mapping[str, object]:
+        self.calls.append(
+            {
+                "url": url,
+                "headers": dict(headers),
+                "payload": payload,
+                "timeout_sec": timeout_sec,
+            }
+        )
+        return {
+            "model": "google/gemini-2.5-flash-lite",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "brand": "바버 / BARBOUR",
+                                "size": "L",
+                                "size_evidence": "목택 L",
+                                "category": "자켓",
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": "0.000026"},
+        }
+
+
+def test_call_role_sends_only_five_role_priority_images_with_differentiated_sizes(
+    large_jpeg: bytes,
+    tmp_path: Path,
+) -> None:
+    shot_types = [
+        "ETC",
+        "DETAIL",
+        "NECK_TAG",
+        "ETC",
+        "CARE_TAG",
+        "ETC",
+        "DEFECT",
+        "FRONT",
+        "ETC",
+        "BACK",
+    ]
+    small = _gradient_jpeg(300, 400)
+    images = [
+        ImagePayload.from_bytes(
+            large_jpeg
+            if shot_type in {"FRONT", "BACK", "NECK_TAG", "CARE_TAG", "DEFECT"}
+            else small,
+            shot_type=shot_type,
+        )
+        for shot_type in shot_types
+    ]
+    with LedgerDatabase(tmp_path / "vision-selection.sqlite3") as db:
+        governor = BudgetGovernor(db)
+        transport = _RecordingTransport()
+        client = OpenRouterClient(
+            api_key="sk-or-v1-test-key",
+            governor=governor,
+            transport=transport,
+            max_attempts=1,
+        )
+
+        client.call_role(
+            "band",
+            "핵심 5장 선별 및 역할별 해상도 검증",
+            bucket=BudgetBucket.INTAKE,
+            images=images,
+        )
+
+    sent_payload = transport.calls[0]["payload"]
+    assert isinstance(sent_payload, Mapping)
+    messages = sent_payload["messages"]
+    assert isinstance(messages, list)
+    user_content = messages[-1]["content"]
+    assert isinstance(user_content, list)
+    image_urls = [
+        part["image_url"]["url"]
+        for part in user_content
+        if isinstance(part, Mapping) and part.get("type") == "image_url"
+    ]
+    assert len(image_urls) == 5
+
+    sizes = [_decoded_size(url) for url in image_urls]
+    assert [max(size) for size in sizes] == [1_024, 1_024, 1_536, 1_536, 1_536]
+    assert [max(size) for size in sizes[2:]] == [1_536, 1_536, 1_536]
 
 
 class _TimeoutOnceTransport(HttpTransport):
@@ -187,10 +329,10 @@ def test_timeout_is_retried_within_one_lease_and_settled_once(tmp_path: Path) ->
         assert int(rows[0]["actual_micro_usd"]) == 26
 
 
-def test_default_urllib_transport_timeout_is_at_least_90_seconds() -> None:
+def test_default_urllib_transport_timeout_is_90_seconds() -> None:
     transport = UrllibHttpTransport()
 
-    assert transport.timeout_seconds >= 90.0
+    assert transport.timeout_seconds == 90.0
 
 
 class _MissingPaddleBackend:

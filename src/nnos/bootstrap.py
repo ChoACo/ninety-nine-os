@@ -54,6 +54,7 @@ from nnos.intelligence.openrouter_client import (
     ImagePayload,
     OpenRouterClient,
     ensure_korean_catalog_copy,
+    select_vision_image_indices,
 )
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
@@ -371,13 +372,26 @@ class NnosRuntime:
                         is_primary=Path(local.image_path) == primary_path,
                     )
 
+            shot_types = [
+                local.shot_type.value
+                if (local := result_by_path.get(str(Path(item.original_path)))) is not None
+                else item.shot_type.value
+                for item in originals
+            ]
+            selected_indices = select_vision_image_indices(shot_types)
             payloads = []
-            for path in paths:
-                local = result_by_path.get(str(Path(path)))
+            for index in selected_indices:
+                item = originals[index]
+                path = Path(item.original_path)
+                local = result_by_path.get(str(path))
                 payloads.append(
                     ImagePayload.from_file(
                         path,
-                        shot_type=local.shot_type.value if local is not None else None,
+                        shot_type=(
+                            local.shot_type.value
+                            if local is not None
+                            else item.shot_type.value
+                        ),
                     )
                 )
             facts = [

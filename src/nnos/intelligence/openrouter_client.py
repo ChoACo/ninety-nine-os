@@ -39,11 +39,18 @@ from nnos.domain.enums import BudgetBucket, BudgetMode
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
 ROUTING_SCHEMA_VERSION = "nnos-roles-v2.1"
 MIN_OPENROUTER_TIMEOUT_SEC = 90.0
-DEFAULT_OPENROUTER_TIMEOUT_SEC = 120.0
+DEFAULT_OPENROUTER_TIMEOUT_SEC = 90.0
 TRANSIENT_TIMEOUT_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.0)
-VISION_MAX_IMAGE_EDGE_PX = 1_024
-VISION_IMAGE_JPEG_QUALITY = 82
-VISION_MAX_IMAGE_COUNT = 6
+VISION_MAX_IMAGE_COUNT = 5
+# Full-body / general shots only need enough detail for shape, color, and category.
+VISION_STANDARD_MAX_EDGE_PX = 1_024
+VISION_STANDARD_JPEG_QUALITY = 80
+# Tag, care-label, and defect shots need enough resolution to read small print.
+VISION_LABEL_MAX_EDGE_PX = 1_536
+VISION_LABEL_JPEG_QUALITY = 88
+# Backwards-compatible aliases for callers that imported the original constants.
+VISION_MAX_IMAGE_EDGE_PX = VISION_STANDARD_MAX_EDGE_PX
+VISION_IMAGE_JPEG_QUALITY = VISION_STANDARD_JPEG_QUALITY
 KOREAN_COPY_REQUIREMENT = (
     "상품명(title, seo_title), 카테고리(category), 상태 메모(condition_notes), "
     "상세설명(description)은 반드시 자연스러운 한국어 중고 의류 판매 문체로 작성하라. "
@@ -276,6 +283,13 @@ def _normalize_shot_type(shot_type: str | None) -> str | None:
     return normalized or None
 
 
+# ``TAG`` / ``CARE_LABEL`` are the canonical ``ShotType`` names; ``NECK_TAG`` /
+# ``CARE_TAG`` are accepted aliases produced by external classifiers.
+_VISION_LABEL_SHOT_TYPES: frozenset[str] = frozenset(
+    {"NECK_TAG", "CARE_TAG", "DETAIL", "DEFECT", "TAG", "CARE_LABEL"}
+)
+
+
 def _mime_type_for_path(path: Path) -> str:
     suffix = path.suffix.casefold()
     if suffix == ".png":
@@ -297,20 +311,34 @@ def _to_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
-def _encode_vision_jpeg(data: bytes) -> bytes | None:
-    """Downscale an image to the Vision transport budget; ``None`` if undecodable."""
+def _vision_encoding_profile(shot_type: str | None) -> tuple[int, int]:
+    """Return ``(max_edge_px, jpeg_quality)`` for one shot role.
+
+    Label/care-label/defect close-ups keep more resolution so small blend ratios,
+    size marks, and style numbers remain legible. General full-body shots use the
+    cheaper profile to keep image tokens low.
+    """
+    normalized = _normalize_shot_type(shot_type)
+    if normalized in _VISION_LABEL_SHOT_TYPES:
+        return VISION_LABEL_MAX_EDGE_PX, VISION_LABEL_JPEG_QUALITY
+    return VISION_STANDARD_MAX_EDGE_PX, VISION_STANDARD_JPEG_QUALITY
+
+
+def _encode_vision_jpeg(data: bytes, *, shot_type: str | None = None) -> bytes | None:
+    """Downscale an image to its role-specific Vision budget; ``None`` if undecodable."""
+    max_edge, quality = _vision_encoding_profile(shot_type)
     try:
         with Image.open(BytesIO(data)) as source:
             image = ImageOps.exif_transpose(source)
             image.thumbnail(
-                (VISION_MAX_IMAGE_EDGE_PX, VISION_MAX_IMAGE_EDGE_PX),
+                (max_edge, max_edge),
                 Image.Resampling.LANCZOS,
             )
             output = BytesIO()
             _to_rgb(image).save(
                 output,
                 format="JPEG",
-                quality=VISION_IMAGE_JPEG_QUALITY,
+                quality=quality,
                 optimize=True,
             )
             return output.getvalue()
@@ -336,8 +364,9 @@ class ImagePayload:
         phash_hex: str | None = None,
         shot_type: str | None = None,
     ) -> ImagePayload:
+        normalized_shot_type = _normalize_shot_type(shot_type)
         digest = hashlib.sha256(data).hexdigest()
-        encoded = _encode_vision_jpeg(data)
+        encoded = _encode_vision_jpeg(data, shot_type=normalized_shot_type)
         if encoded is None:
             b64 = base64.b64encode(data).decode("ascii")
             data_url = f"data:{mime_type};base64,{b64}"
@@ -348,7 +377,7 @@ class ImagePayload:
             data_url=data_url,
             sha256_hex=digest,
             phash_hex=phash_hex,
-            shot_type=_normalize_shot_type(shot_type),
+            shot_type=normalized_shot_type,
         )
 
     @classmethod
@@ -372,16 +401,26 @@ class ImagePayload:
 _VISION_SHOT_PRIORITY: Mapping[str, int] = {
     "FRONT": 0,
     "BACK": 1,
-    "TAG": 2,
-    "UPPER": 2,
     "NECK_TAG": 2,
-    "CARE_LABEL": 3,
+    "TAG": 2,
     "CARE_TAG": 3,
-    "DETAIL": 4,
+    "CARE_LABEL": 3,
     "DEFECT": 4,
-    "ETC": 5,
-    "UNKNOWN": 6,
+    "DETAIL": 5,
+    "UPPER": 6,
+    "ETC": 7,
+    "UNKNOWN": 8,
 }
+
+# Exactly one photo from each group is reserved before lower-priority filler shots.
+_VISION_KEY_SHOT_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"FRONT"}),
+    frozenset({"BACK"}),
+    frozenset({"NECK_TAG", "TAG"}),
+    frozenset({"CARE_TAG", "CARE_LABEL"}),
+    frozenset({"DEFECT", "DETAIL"}),
+)
+_VISION_KEY_SHOT_TYPES: frozenset[str] = frozenset().union(*_VISION_KEY_SHOT_GROUPS)
 
 
 def _vision_shot_priority(shot_type: str | None) -> int | None:
@@ -401,19 +440,62 @@ def _evenly_spaced_indices(total: int, count: int) -> list[int]:
     return sorted({round(index * (total - 1) / (count - 1)) for index in range(count)})
 
 
+def _untyped_vision_indices(total: int, limit: int) -> list[int]:
+    """Keep first/middle/late captures when no shot metadata is available.
+
+    Tag and care-label photos are commonly captured at the end of a session, so
+    the remaining slots are sampled from the latter half while still avoiding
+    duplicate indices.
+    """
+    if limit <= 0 or total <= 0:
+        return []
+    if limit >= total:
+        return list(range(total))
+    middle = (total - 1) // 2
+    chosen = {0, middle, total - 1}
+    late_start = max(middle + 1, total // 2)
+    late_slots = limit - len(chosen)
+    if late_slots > 0 and late_start < total - 1:
+        span = total - 1 - late_start
+        for step in range(1, late_slots + 1):
+            chosen.add(late_start + round(step * span / (late_slots + 1)))
+    for index in _evenly_spaced_indices(total, limit):
+        if len(chosen) >= limit:
+            break
+        chosen.add(index)
+    return sorted(chosen)[:limit]
+
+
 def select_vision_images(
     images: Sequence[ImagePayload],
     *,
     limit: int = VISION_MAX_IMAGE_COUNT,
 ) -> tuple[ImagePayload, ...]:
-    """Select at most ``limit`` photos with front/back/tag/care/detail priority.
+    """Select at most ``limit`` photos with role-based priority.
 
-    When no shot metadata is available, the first and last photos are always kept
-    and the remainder is sampled evenly across the capture sequence.
+    The first photo of each key role is reserved in this order: ``FRONT``,
+    ``BACK``, neck tag, care tag, then ``DEFECT`` or ``DETAIL``. Remaining slots
+    prefer non-key shots before duplicates of an already selected role. When no
+    shot metadata exists, first/middle/late captures are sampled evenly.
     """
     items = list(images)
-    if limit <= 0 or len(items) <= limit:
-        return tuple(items)
+    indices = select_vision_image_indices(
+        [image.shot_type for image in items],
+        limit=limit,
+    )
+    return tuple(items[index] for index in indices)
+
+
+def select_vision_image_indices(
+    shot_types: Sequence[str | None],
+    *,
+    limit: int = VISION_MAX_IMAGE_COUNT,
+) -> tuple[int, ...]:
+    """Select source indices before loading/encoding large image files."""
+    if limit <= 0 or not shot_types:
+        return ()
+    if len(shot_types) <= limit:
+        return tuple(range(len(shot_types)))
 
     selected: list[int] = []
     seen: set[int] = set()
@@ -423,31 +505,64 @@ def select_vision_images(
             seen.add(index)
             selected.append(index)
 
-    prioritized = sorted(
+    def add_first_in_group(group: frozenset[str]) -> None:
+        candidates = [
+            (index, _normalize_shot_type(shot_type))
+            for index, shot_type in enumerate(shot_types)
+            if _normalize_shot_type(shot_type) in group
+        ]
+        if candidates:
+            index, _shot_type = min(
+                candidates,
+                key=lambda item: (
+                    _VISION_SHOT_PRIORITY.get(item[1] or "", 9),
+                    item[0],
+                ),
+            )
+            add(index)
+
+    if all(_normalize_shot_type(shot_type) is None for shot_type in shot_types):
+        for index in _untyped_vision_indices(len(shot_types), limit):
+            add(index)
+        return tuple(selected)
+
+    for group in _VISION_KEY_SHOT_GROUPS:
+        add_first_in_group(group)
+
+    # Fill missing key roles with non-key shots first so one FRONT/BACK is not
+    # duplicated before a useful ETC/UPPER frame is considered.
+    non_key = sorted(
         (
-            (priority, index)
-            for index, image in enumerate(items)
-            if (priority := _vision_shot_priority(image.shot_type)) is not None
+            (
+                priority if (priority := _vision_shot_priority(shot_type)) is not None
+                else 9,
+                index,
+            )
+            for index, shot_type in enumerate(shot_types)
+            if _normalize_shot_type(shot_type) not in _VISION_KEY_SHOT_TYPES
         ),
         key=lambda item: (item[0], item[1]),
     )
-    for _priority, index in prioritized:
+    for _priority, index in non_key:
         add(index)
 
-    if not prioritized:
-        for index in _evenly_spaced_indices(len(items), limit):
-            add(index)
-
-    if len(selected) < limit:
-        remaining = limit - len(selected)
-        for index in _evenly_spaced_indices(len(items), remaining):
-            add(index)
-    for index in range(len(items)):
-        if len(selected) >= limit:
-            break
+    # If the product still has spare capacity, allow duplicates by priority.
+    remaining = sorted(
+        (
+            (
+                priority if (priority := _vision_shot_priority(shot_type)) is not None
+                else 9,
+                index,
+            )
+            for index, shot_type in enumerate(shot_types)
+            if index not in seen
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for _priority, index in remaining:
         add(index)
 
-    return tuple(items[index] for index in selected)
+    return tuple(selected)
 
 
 @dataclass(frozen=True, slots=True)
