@@ -208,6 +208,7 @@ class LocalGPUWorker:
 
         self._perception_engine = perception_engine
         self._label_ocr_engine = label_ocr_engine
+        self._ocr_unavailable_logged = False
         self._studio_compositor = studio_compositor
         self._vton_plugin = vton_plugin
         for handle in (perception_engine, label_ocr_engine, studio_compositor, vton_plugin):
@@ -710,6 +711,16 @@ class LocalGPUWorker:
             timeout_sec=timeout_sec,
         )
 
+    def _warn_ocr_unavailable_once(self, reason: str) -> None:
+        if self._ocr_unavailable_logged:
+            return
+        self._ocr_unavailable_logged = True
+        logger.warning(
+            "PaddleOCR unavailable; continuing with SigLIP shot classification and "
+            "embeddings only (OCR text will be empty): %s",
+            reason,
+        )
+
     def perceive_product(
         self,
         image_paths: Sequence[str | Path] | str | Path,
@@ -723,19 +734,32 @@ class LocalGPUWorker:
         Pipeline per product: SigLIP shot classification -> PaddleOCR for ``TAG`` and
         ``CARE_LABEL`` shots -> front-image float16 embedding -> Visual RAG retrieval of
         historical sold SKUs -> :class:`LocalPerceptionResult` per input image.
+
+        When the optional ``paddleocr`` runtime is absent, SigLIP classification and
+        embeddings still complete and OCR fields remain empty.
         """
 
         paths = _coerce_image_paths(image_paths)
         perception_engine = self._perception_engine
         label_ocr_engine = self._label_ocr_engine
-        if perception_engine is None or label_ocr_engine is None:
-            raise GpuError(
-                "perceive_product requires both 'perception_engine' and 'label_ocr_engine'"
-            )
+        if perception_engine is None:
+            raise GpuError("perceive_product requires a configured 'perception_engine'")
 
         def _job() -> tuple[LocalPerceptionResult, ...]:
             self._orchestrator.load_model(perception_engine)
-            self._orchestrator.load_model(label_ocr_engine)
+
+            ocr_engine = label_ocr_engine
+            if ocr_engine is None:
+                self._warn_ocr_unavailable_once("label OCR engine is not configured")
+            elif not ocr_engine.is_available():
+                self._warn_ocr_unavailable_once("paddleocr package is not installed")
+                ocr_engine = None
+            else:
+                try:
+                    self._orchestrator.load_model(ocr_engine)
+                except GpuError as exc:
+                    self._warn_ocr_unavailable_once(str(exc))
+                    ocr_engine = None
 
             classifications: list[tuple[str, ShotType, float]] = []
             for path in paths:
@@ -743,9 +767,16 @@ class LocalGPUWorker:
                 classifications.append((path, shot_type, confidence))
 
             ocr_readings: dict[int, LabelOcrReading] = {}
-            for index, (_path, shot_type, _confidence) in enumerate(classifications):
-                if shot_type in {ShotType.TAG, ShotType.CARE_LABEL}:
-                    ocr_readings[index] = label_ocr_engine.read_label(_path)
+            if ocr_engine is not None:
+                for index, (_path, shot_type, _confidence) in enumerate(classifications):
+                    if shot_type not in {ShotType.TAG, ShotType.CARE_LABEL}:
+                        continue
+                    try:
+                        ocr_readings[index] = ocr_engine.read_label(_path)
+                    except GpuError as exc:
+                        self._warn_ocr_unavailable_once(str(exc))
+                        ocr_engine = None
+                        break
 
             front_index = next(
                 (

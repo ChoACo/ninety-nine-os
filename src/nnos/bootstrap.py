@@ -371,17 +371,15 @@ class NnosRuntime:
                         is_primary=Path(local.image_path) == primary_path,
                     )
 
-            payloads = [
-                ImagePayload.from_bytes(
-                    path.read_bytes(),
-                    mime_type=(
-                        "image/png" if path.suffix.casefold() == ".png"
-                        else "image/webp" if path.suffix.casefold() == ".webp"
-                        else "image/jpeg"
-                    ),
+            payloads = []
+            for path in paths:
+                local = result_by_path.get(str(Path(path)))
+                payloads.append(
+                    ImagePayload.from_file(
+                        path,
+                        shot_type=local.shot_type.value if local is not None else None,
+                    )
                 )
-                for path in paths
-            ]
             facts = [
                 {
                     "shot_type": result.shot_type.value,

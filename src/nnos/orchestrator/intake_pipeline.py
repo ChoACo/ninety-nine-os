@@ -418,19 +418,15 @@ class IntakePipeline:
                 raise RuntimeError(
                     "Paid product analysis is required but OpenRouterClient is absent."
                 )
-            payloads = [
-                ImagePayload.from_bytes(
-                    path.read_bytes(),
-                    mime_type=(
-                        "image/png"
-                        if path.suffix.casefold() == ".png"
-                        else "image/webp"
-                        if path.suffix.casefold() == ".webp"
-                        else "image/jpeg"
-                    ),
+            payloads = []
+            for path in stored_paths:
+                local = result_by_path.get(str(path))
+                payloads.append(
+                    ImagePayload.from_file(
+                        path,
+                        shot_type=local.shot_type.value if local is not None else None,
+                    )
                 )
-                for path in stored_paths
-            ]
             facts = (
                 {
                     "brand": front_result.detected_brand_hint,

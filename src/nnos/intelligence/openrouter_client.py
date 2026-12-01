@@ -14,14 +14,18 @@ import copy
 import hashlib
 import json
 import re
+import socket
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from PIL import Image, ImageOps
 
 from nnos.budget.cache_store import compute_cache_key
 from nnos.budget.governor import BudgetGovernor, ExecutionLease
@@ -34,6 +38,12 @@ from nnos.domain.enums import BudgetBucket, BudgetMode
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
 ROUTING_SCHEMA_VERSION = "nnos-roles-v2.1"
+MIN_OPENROUTER_TIMEOUT_SEC = 90.0
+DEFAULT_OPENROUTER_TIMEOUT_SEC = 120.0
+TRANSIENT_TIMEOUT_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.0)
+VISION_MAX_IMAGE_EDGE_PX = 1_024
+VISION_IMAGE_JPEG_QUALITY = 82
+VISION_MAX_IMAGE_COUNT = 6
 KOREAN_COPY_REQUIREMENT = (
     "상품명(title, seo_title), 카테고리(category), 상태 메모(condition_notes), "
     "상세설명(description)은 반드시 자연스러운 한국어 중고 의류 판매 문체로 작성하라. "
@@ -204,6 +214,18 @@ class HttpTransport(Protocol):
 class UrllibHttpTransport:
     """Default stdlib ``urllib.request`` implementation of ``HttpTransport``."""
 
+    def __init__(self, *, timeout_seconds: float = DEFAULT_OPENROUTER_TIMEOUT_SEC) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds}")
+        # Vision requests with multiple images routinely take longer than 30s;
+        # keep a conservative floor so caller defaults can never reintroduce read timeouts.
+        self._timeout_seconds = max(MIN_OPENROUTER_TIMEOUT_SEC, float(timeout_seconds))
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Return the effective per-request read timeout in seconds."""
+        return self._timeout_seconds
+
     def post_json(
         self,
         url: str,
@@ -215,8 +237,9 @@ class UrllibHttpTransport:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         merged_headers = {"Content-Type": "application/json", **dict(headers)}
         request = Request(url, data=encoded, headers=merged_headers, method="POST")
+        effective_timeout = max(self._timeout_seconds, float(timeout_sec))
         try:
-            with urlopen(request, timeout=timeout_sec) as response:
+            with urlopen(request, timeout=effective_timeout) as response:
                 raw_body = response.read().decode("utf-8")
         except HTTPError as exc:
             detail = str(exc.reason or "OpenRouter HTTP error")
@@ -246,6 +269,55 @@ class UrllibHttpTransport:
         return decoded
 
 
+def _normalize_shot_type(shot_type: str | None) -> str | None:
+    if shot_type is None:
+        return None
+    normalized = str(shot_type).strip().upper()
+    return normalized or None
+
+
+def _mime_type_for_path(path: Path) -> str:
+    suffix = path.suffix.casefold()
+    if suffix == ".png":
+        return "image/png"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _to_rgb(image: Image.Image) -> Image.Image:
+    """Flatten alpha channels onto white before JPEG encoding."""
+    if image.mode == "RGB":
+        return image
+    if "A" in image.getbands() or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return image.convert("RGB")
+
+
+def _encode_vision_jpeg(data: bytes) -> bytes | None:
+    """Downscale an image to the Vision transport budget; ``None`` if undecodable."""
+    try:
+        with Image.open(BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail(
+                (VISION_MAX_IMAGE_EDGE_PX, VISION_MAX_IMAGE_EDGE_PX),
+                Image.Resampling.LANCZOS,
+            )
+            output = BytesIO()
+            _to_rgb(image).save(
+                output,
+                format="JPEG",
+                quality=VISION_IMAGE_JPEG_QUALITY,
+                optimize=True,
+            )
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class ImagePayload:
     """Prepared image input carrying content digest and optional perceptual hash."""
@@ -253,6 +325,7 @@ class ImagePayload:
     data_url: str
     sha256_hex: str
     phash_hex: str | None = None
+    shot_type: str | None = None
 
     @classmethod
     def from_bytes(
@@ -261,14 +334,120 @@ class ImagePayload:
         *,
         mime_type: str = "image/jpeg",
         phash_hex: str | None = None,
+        shot_type: str | None = None,
     ) -> ImagePayload:
         digest = hashlib.sha256(data).hexdigest()
-        b64 = base64.b64encode(data).decode("ascii")
+        encoded = _encode_vision_jpeg(data)
+        if encoded is None:
+            b64 = base64.b64encode(data).decode("ascii")
+            data_url = f"data:{mime_type};base64,{b64}"
+        else:
+            b64 = base64.b64encode(encoded).decode("ascii")
+            data_url = f"data:image/jpeg;base64,{b64}"
         return cls(
-            data_url=f"data:{mime_type};base64,{b64}",
+            data_url=data_url,
             sha256_hex=digest,
             phash_hex=phash_hex,
+            shot_type=_normalize_shot_type(shot_type),
         )
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        phash_hex: str | None = None,
+        shot_type: str | None = None,
+    ) -> ImagePayload:
+        """Load one local photo and prepare it for a Vision request."""
+        source = Path(path)
+        return cls.from_bytes(
+            source.read_bytes(),
+            mime_type=_mime_type_for_path(source),
+            phash_hex=phash_hex,
+            shot_type=shot_type,
+        )
+
+
+_VISION_SHOT_PRIORITY: Mapping[str, int] = {
+    "FRONT": 0,
+    "BACK": 1,
+    "TAG": 2,
+    "UPPER": 2,
+    "NECK_TAG": 2,
+    "CARE_LABEL": 3,
+    "CARE_TAG": 3,
+    "DETAIL": 4,
+    "DEFECT": 4,
+    "ETC": 5,
+    "UNKNOWN": 6,
+}
+
+
+def _vision_shot_priority(shot_type: str | None) -> int | None:
+    normalized = _normalize_shot_type(shot_type)
+    if normalized is None:
+        return None
+    return _VISION_SHOT_PRIORITY.get(normalized)
+
+
+def _evenly_spaced_indices(total: int, count: int) -> list[int]:
+    if count <= 0 or total <= 0:
+        return []
+    if count >= total:
+        return list(range(total))
+    if count == 1:
+        return [0]
+    return sorted({round(index * (total - 1) / (count - 1)) for index in range(count)})
+
+
+def select_vision_images(
+    images: Sequence[ImagePayload],
+    *,
+    limit: int = VISION_MAX_IMAGE_COUNT,
+) -> tuple[ImagePayload, ...]:
+    """Select at most ``limit`` photos with front/back/tag/care/detail priority.
+
+    When no shot metadata is available, the first and last photos are always kept
+    and the remainder is sampled evenly across the capture sequence.
+    """
+    items = list(images)
+    if limit <= 0 or len(items) <= limit:
+        return tuple(items)
+
+    selected: list[int] = []
+    seen: set[int] = set()
+
+    def add(index: int) -> None:
+        if index not in seen and len(selected) < limit:
+            seen.add(index)
+            selected.append(index)
+
+    prioritized = sorted(
+        (
+            (priority, index)
+            for index, image in enumerate(items)
+            if (priority := _vision_shot_priority(image.shot_type)) is not None
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for _priority, index in prioritized:
+        add(index)
+
+    if not prioritized:
+        for index in _evenly_spaced_indices(len(items), limit):
+            add(index)
+
+    if len(selected) < limit:
+        remaining = limit - len(selected)
+        for index in _evenly_spaced_indices(len(items), remaining):
+            add(index)
+    for index in range(len(items)):
+        if len(selected) >= limit:
+            break
+        add(index)
+
+    return tuple(items[index] for index in selected)
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,7 +790,7 @@ class OpenRouterClient:
         governor: BudgetGovernor,
         transport: HttpTransport | None = None,
         endpoint_url: str = OPENROUTER_CHAT_COMPLETIONS_URL,
-        timeout_sec: float = 45.0,
+        timeout_sec: float = DEFAULT_OPENROUTER_TIMEOUT_SEC,
         max_attempts: int = 3,
         rate_limit_backoff_sec: float = 0.8,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -654,6 +833,43 @@ class OpenRouterClient:
         if isinstance(exc, OpenRouterHttpError) and exc.status_code == 402:
             return True
         return "402" in str(exc)
+
+    @staticmethod
+    def _is_transient_timeout(exc: BaseException) -> bool:
+        """Detect socket/read timeouts without retrying generic transport failures."""
+        if isinstance(exc, TimeoutError | socket.timeout):
+            return True
+        if isinstance(exc, URLError):
+            reason = exc.reason
+            return isinstance(reason, TimeoutError | socket.timeout) or (
+                "timed out" in str(reason).casefold()
+            )
+        cause = exc.__cause__
+        if cause is not None and cause is not exc:
+            return OpenRouterClient._is_transient_timeout(cause)
+        return False
+
+    def _dispatch_with_timeout_retries(
+        self,
+        lease: ExecutionLease,
+        payload: Mapping[str, Any],
+        *,
+        retries_used: int,
+    ) -> tuple[Mapping[str, Any], int]:
+        """Retry transient read timeouts while keeping the same budget lease."""
+        while True:
+            try:
+                return self._dispatch_with_lease(lease, payload), retries_used
+            except BaseException as exc:
+                if (
+                    not self._is_transient_timeout(exc)
+                    or retries_used >= len(TRANSIENT_TIMEOUT_BACKOFF_SEC)
+                ):
+                    raise
+                delay = TRANSIENT_TIMEOUT_BACKOFF_SEC[retries_used]
+                retries_used += 1
+                if delay > 0.0:
+                    self._sleep_fn(delay)
 
     def _dispatch_with_lease(
         self,
@@ -714,6 +930,7 @@ class OpenRouterClient:
             BudgetBucket(bucket) if bucket is not None else resolve_default_bucket(validated_role)
         )
         schema = role_schema(validated_role)
+        images = select_vision_images(images)
 
         image_sha256s = [img.sha256_hex for img in images]
         phash_values = [img.phash_hex for img in images if img.phash_hex]
@@ -793,6 +1010,7 @@ class OpenRouterClient:
         attempt = 0
         max_total_dispatches = self._max_attempts + 1  # allows one extra slot for HTTP 402 halve
         dispatches = 0
+        timeout_retries_used = 0
 
         while attempt < self._max_attempts and dispatches < max_total_dispatches:
             dispatches += 1
@@ -857,8 +1075,14 @@ class OpenRouterClient:
 
             started_ns = time.perf_counter_ns()
             try:
-                # Step 3: External HTTP call (strictly outside SQLite transaction)
-                response = self._dispatch_with_lease(lease, payload)
+                # Step 3: External HTTP call (strictly outside SQLite transaction).
+                # Transient read timeouts are retried under the SAME lease so budget
+                # is reserved exactly once for the whole physical request sequence.
+                response, timeout_retries_used = self._dispatch_with_timeout_retries(
+                    lease,
+                    payload,
+                    retries_used=timeout_retries_used,
+                )
             except BaseException as exc:
                 latency_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
                 # Unbilled HTTP/network failure -> immediately release reserved micro_usd

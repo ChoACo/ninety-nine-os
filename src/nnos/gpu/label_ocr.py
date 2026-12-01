@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import importlib.util
 import logging
 import math
 import re
@@ -36,6 +37,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_PADDLE_MODEL_ID: str = "paddleocr_ppocr_v5"
 PADDLE_ESTIMATED_VRAM_MB: int = 700
 HIGH_CONFIDENCE_RAG_SIMILARITY: float = 0.92
+
+
+class PaddleOcrUnavailableError(GpuError):
+    """Raised when the optional ``paddleocr`` package is not installed."""
+
 
 _UNKNOWN_FIELD_VALUES: frozenset[str] = frozenset(
     {
@@ -345,13 +351,21 @@ class PaddleOcrBackend:
         self._language = language
         self._ocr: Any | None = None
 
+    @staticmethod
+    def is_available() -> bool:
+        """Return ``True`` when the optional ``paddleocr`` package can be imported."""
+        try:
+            return importlib.util.find_spec("paddleocr") is not None
+        except (ImportError, ValueError):
+            return False
+
     def load(self) -> None:
         if self._ocr is not None:
             return
         try:
             paddleocr = importlib.import_module("paddleocr")
         except ImportError as exc:
-            raise GpuError(
+            raise PaddleOcrUnavailableError(
                 "PaddleOCR is not installed; install the optional 'paddleocr' dependency"
             ) from exc
         ocr_class = paddleocr.PaddleOCR
@@ -413,6 +427,17 @@ class PaddleLabelOcrEngine:
     @property
     def is_loaded(self) -> bool:
         return self._loaded
+
+    def is_available(self) -> bool:
+        """Return ``False`` when the optional OCR runtime is missing."""
+
+        checker = getattr(self._backend, "is_available", None)
+        if not callable(checker):
+            return True
+        try:
+            return bool(checker())
+        except (ImportError, OSError, ValueError):
+            return False
 
     def load(self) -> None:
         if self._loaded:
@@ -719,5 +744,6 @@ __all__ = [
     "LocalLabelFacts",
     "PaddleLabelOcrEngine",
     "PaddleOcrBackend",
+    "PaddleOcrUnavailableError",
     "extract_label_facts",
 ]

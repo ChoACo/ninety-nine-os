@@ -1,11 +1,15 @@
 """Layer 2 Intelligence package: cache-first, budget-governed OpenRouter routing."""
 
 from nnos.intelligence.openrouter_client import (
+    DEFAULT_OPENROUTER_TIMEOUT_SEC,
     MEASUREMENT_KEYS,
+    MIN_OPENROUTER_TIMEOUT_SEC,
     OPENROUTER_CHAT_COMPLETIONS_URL,
     PRODUCT_ANALYSIS_SCHEMA,
     ROUTING_SCHEMA_VERSION,
     STANDARD_SHOT_TYPES,
+    VISION_MAX_IMAGE_COUNT,
+    VISION_MAX_IMAGE_EDGE_PX,
     HttpTransport,
     ImagePayload,
     OpenRouterCallResult,
@@ -17,13 +21,16 @@ from nnos.intelligence.openrouter_client import (
     ReferenceImage,
     UrllibHttpTransport,
     role_schema,
+    select_vision_images,
     validate_against_schema,
 )
 
 __all__ = [
+    "DEFAULT_OPENROUTER_TIMEOUT_SEC",
     "HttpTransport",
     "ImagePayload",
     "MEASUREMENT_KEYS",
+    "MIN_OPENROUTER_TIMEOUT_SEC",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
     "OpenRouterCallResult",
     "OpenRouterClient",
@@ -36,6 +43,9 @@ __all__ = [
     "ReferenceImage",
     "STANDARD_SHOT_TYPES",
     "UrllibHttpTransport",
+    "VISION_MAX_IMAGE_COUNT",
+    "VISION_MAX_IMAGE_EDGE_PX",
     "role_schema",
+    "select_vision_images",
     "validate_against_schema",
 ]

@@ -9,6 +9,7 @@ from nnos.gpu.label_ocr import (
     LocalLabelFacts,
     PaddleLabelOcrEngine,
     PaddleOcrBackend,
+    PaddleOcrUnavailableError,
     extract_label_facts,
 )
 from nnos.gpu.shot_and_rag import (
@@ -195,6 +196,7 @@ __all__ = [
     "PADDLE_ESTIMATED_VRAM_MB",
     "PaddleLabelOcrEngine",
     "PaddleOcrBackend",
+    "PaddleOcrUnavailableError",
     "PyTorchCudaBackend",
     "RmbgBiRefNetBackend",
     "SIGLIP_ESTIMATED_VRAM_MB",
