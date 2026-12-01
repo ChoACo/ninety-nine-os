@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 from PIL import Image
@@ -12,7 +13,7 @@ from PyQt6.QtWidgets import QFileDialog, QLabel, QListWidget, QMessageBox
 
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.domain.entities import LiquidateTransitionCommand
-from nnos.domain.enums import BudgetBucket, GenderTarget, ShotType, SkuState
+from nnos.domain.enums import BudgetBucket, GenderTarget, MediaRole, ShotType, SkuState
 from nnos.gpu.vram_orchestrator import GpuError
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
@@ -736,3 +737,186 @@ def test_sku_progress_shows_only_active_card_and_hides_on_completion(
     failed.close()
     _ = qapp
 
+
+def test_inventory_multiselect_supports_extended_selection_and_ctrl_a(
+    qapp: object, ledger_db: object
+) -> None:
+    for suffix in ("MULTI-A", "MULTI-B", "MULTI-C", "MULTI-D"):
+        _create_photographed_sku(ledger_db, suffix)
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace.show()
+    QTest.qWait(10)
+    inventory = workspace.inventory_list
+    assert inventory.selectionMode() == QListWidget.SelectionMode.ExtendedSelection
+
+    def click_row(
+        row: int,
+        modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    ) -> None:
+        rect = inventory.visualItemRect(inventory.item(row))
+        assert not rect.isEmpty()
+        QTest.mouseClick(
+            inventory.viewport(),
+            Qt.MouseButton.LeftButton,
+            modifiers,
+            rect.center(),
+        )
+
+    click_row(0)
+    click_row(2, Qt.KeyboardModifier.ShiftModifier)
+    assert len(workspace._selected_ids()) == 3
+    click_row(3, Qt.KeyboardModifier.ControlModifier)
+    assert len(workspace._selected_ids()) == 4
+    click_row(1, Qt.KeyboardModifier.ControlModifier)
+    assert len(workspace._selected_ids()) == 3
+
+    inventory.setFocus()
+    QTest.keyClick(
+        inventory,
+        Qt.Key.Key_A,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+
+    assert len(workspace._selected_ids()) == inventory.count() == 4
+    workspace.title_input.setText("focus-safe selection")
+    workspace.title_input.setFocus()
+    QTest.keyClick(
+        workspace.title_input,
+        Qt.Key.Key_A,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    assert workspace.title_input.selectedText() == "focus-safe selection"
+    assert len(workspace._selected_ids()) == inventory.count()
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_all_skips_existing_continues_failures_and_updates_busy_card_thumbnail(
+    qapp: object,
+    ledger_db: object,
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    existing_photo = _write_photo(tmp_path / "batch-existing-original.jpg")
+    failed_photo = _write_photo(tmp_path / "batch-failed-original.jpg")
+    completed_photo = _write_photo(tmp_path / "batch-completed-original.jpg")
+    existing_id = _create_photographed_sku(
+        ledger_db, "BATCH-A-EXISTING", (existing_photo,)
+    )
+    failed_id = _create_photographed_sku(ledger_db, "BATCH-B-FAILED", (failed_photo,))
+    completed_id = _create_photographed_sku(
+        ledger_db, "BATCH-C-COMPLETED", (completed_photo,)
+    )
+    repository = SkuRepository(ledger_db)
+    existing_shadow = _write_photo(tmp_path / "batch-existing-shadow.jpg")
+    repository.add_media(
+        sku_id=existing_id,
+        original_path=str(existing_shadow),
+        original_sha256=hashlib.sha256(existing_shadow.read_bytes()).hexdigest(),
+        media_role=MediaRole.STUDIO_SHADOW,
+        shot_type=ShotType.FRONT,
+        sort_order=1,
+        studio_path=str(existing_shadow),
+    )
+
+    command_started = Event()
+    resume_command = Event()
+    calls: list[str] = []
+    completed_shadow = _write_photo(tmp_path / "batch-completed-shadow.jpg")
+
+    def cutout(sku_id: str, mode: str) -> tuple[str, ...]:
+        assert mode == "shadow"
+        calls.append(sku_id)
+        if sku_id == failed_id:
+            raise RuntimeError("intentional cutout failure")
+        assert sku_id == completed_id
+        command_started.set()
+        assert resume_command.wait(timeout=5)
+        repository.add_media(
+            sku_id=sku_id,
+            original_path=str(completed_shadow),
+            original_sha256=hashlib.sha256(completed_shadow.read_bytes()).hexdigest(),
+            media_role=MediaRole.STUDIO_SHADOW,
+            shot_type=ShotType.FRONT,
+            sort_order=1,
+            studio_path=str(completed_shadow),
+        )
+        return (str(completed_shadow),)
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        studio_command=cutout,
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    thumbnail_paths: list[str] = []
+    import nnos.hud.views.studio_workspace as workspace_module
+
+    original_thumbnail_loader = workspace_module.load_thumbnail_pixmap
+
+    def record_thumbnail(path: str | Path, *, size: int, radius: int) -> QPixmap:
+        thumbnail_paths.append(str(path))
+        return original_thumbnail_loader(path, size=size, radius=radius)
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        workspace_module, "load_thumbnail_pixmap", record_thumbnail
+    )
+    workspace.studio_all_button.click()
+
+    assert command_started.wait(timeout=5)
+    for _ in range(100):
+        QTest.qWait(10)
+        if workspace.inventory_cards[completed_id].is_busy:
+            break
+    busy_ids = tuple(
+        sku_id for sku_id, card in workspace.inventory_cards.items() if card.is_busy
+    )
+    assert busy_ids == (completed_id,)
+    assert not workspace.inventory_cards[failed_id].is_busy
+    resume_command.set()
+    _wait_for_background_task(workspace)
+
+    assert calls == [failed_id, completed_id]
+    assert all(not card.is_busy for card in workspace.inventory_cards.values())
+    assert completed_shadow.as_posix() in {
+        Path(path).as_posix() for path in thumbnail_paths
+    }
+    assert "성공 1건, 스킵 1건, 실패 1건" in messages[-1]
+    workspace.close()
+    _ = qapp
+
+
+def test_selected_studio_cutout_processes_only_selected_skus(
+    qapp: object,
+    ledger_db: object,
+    tmp_path: Path,
+) -> None:
+    selected_ids = tuple(
+        _create_photographed_sku(
+            ledger_db,
+            f"SELECTED-CUTOUT-{index}",
+            (_write_photo(tmp_path / f"selected-cutout-{index}.jpg"),),
+        )
+        for index in range(3)
+    )
+    calls: list[str] = []
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        studio_command=lambda sku_id, _mode: calls.append(sku_id),
+    )
+    target_rows = tuple(
+        next(
+            row
+            for row in range(workspace.inventory_list.count())
+            if workspace.inventory_list.item(row).data(256) == sku_id
+        )
+        for sku_id in selected_ids[:2]
+    )
+    _select_inventory_rows(workspace, target_rows)
+
+    workspace.cutout_button.click()
+    _wait_for_background_task(workspace)
+
+    assert calls == list(selected_ids[:2])
+    workspace.close()
+    _ = qapp

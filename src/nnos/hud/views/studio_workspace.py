@@ -4,12 +4,28 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPixmap
+from PyQt6.QtCore import (
+    QItemSelectionModel,
+    QSize,
+    Qt,
+    QThread,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import (
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPixmap,
+    QShortcut,
+)
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -34,7 +50,7 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
-from nnos.domain.enums import GenderTarget, ShotType, SkuState
+from nnos.domain.enums import GenderTarget, MediaRole, ShotType, SkuState
 from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
@@ -51,6 +67,15 @@ RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
+
+
+@dataclass(frozen=True, slots=True)
+class _StudioBatchResult:
+    """Per-SKU outcomes for a sequential studio cutout batch."""
+
+    completed_sku_ids: tuple[str, ...]
+    skipped_sku_ids: tuple[str, ...]
+    failures: tuple[tuple[str, str], ...]
 
 PREMIUM_TRYON_CONFIRMATION_TEXT = (
     "선택한 상품 1벌에만 상업용 FASHN 모델 착샷을 생성합니다.\n"
@@ -343,6 +368,8 @@ class _InventoryCard(QFrame):
         progress_row.addWidget(self.progress_bar, 1)
         info.addWidget(self.progress_container)
         root.addLayout(info, 1)
+        for child in self.findChildren(QWidget):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.set_progress(None)
         self.set_selected(False)
 
@@ -496,6 +523,7 @@ class StudioWorkspace(QWidget):
     status_message = pyqtSignal(str, arguments=())
     channel_action_requested = pyqtSignal(str, str, arguments=())
     sku_progress = pyqtSignal(str, str, arguments=())
+    sku_studio_completed = pyqtSignal(str, arguments=())
 
     def __init__(
         self,
@@ -535,6 +563,7 @@ class StudioWorkspace(QWidget):
         self._filmstrip_widgets: dict[str, _FilmstripThumbnail] = {}
         self._busy_skus: dict[str, str] = {}
         self.sku_progress.connect(self._apply_sku_progress)
+        self.sku_studio_completed.connect(self._refresh_sku_thumbnail)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -586,6 +615,10 @@ class StudioWorkspace(QWidget):
         self.cutout_button.clicked.connect(lambda: self._run_studio("shadow"))
         self._job_buttons.append(self.cutout_button)
         toolbar.addWidget(self.cutout_button)
+        self.studio_all_button = QPushButton("🎨 전체 스튜디오 누끼")
+        self.studio_all_button.clicked.connect(self._run_studio_all)
+        self._job_buttons.append(self.studio_all_button)
+        toolbar.addWidget(self.studio_all_button)
         self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
         self.vton_button.clicked.connect(self._request_premium_tryon)
         self._job_buttons.append(self.vton_button)
@@ -617,6 +650,11 @@ class StudioWorkspace(QWidget):
         self.inventory_list.setSelectionMode(
             QListWidget.SelectionMode.ExtendedSelection
         )
+        self.select_all_shortcut = QShortcut(
+            QKeySequence(QKeySequence.StandardKey.SelectAll), self.inventory_list
+        )
+        self.select_all_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.select_all_shortcut.activated.connect(self.inventory_list.selectAll)
         self.inventory_list.currentItemChanged.connect(self._select_sku)
         self.inventory_list.itemSelectionChanged.connect(
             self._sync_inventory_card_selection
@@ -802,6 +840,10 @@ class StudioWorkspace(QWidget):
 
     def refresh(self, *_args: object) -> None:
         current_id = self._current_sku.sku_id if self._current_sku else None
+        selected_ids = {
+            str(item.data(Qt.ItemDataRole.UserRole))
+            for item in self.inventory_list.selectedItems()
+        } if hasattr(self, "inventory_list") else set()
         state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
         with self._repository.db.read_connection() as conn:
             if state == "ACTIVE":
@@ -833,7 +875,12 @@ class StudioWorkspace(QWidget):
         selected_item: QListWidgetItem | None = None
         for sku in self._skus:
             media = media_by_sku[sku.sku_id]
-            primary = next((entry for entry in media if entry.is_primary), None)
+            primary = next(
+                (entry for entry in media if entry.media_role == MediaRole.STUDIO_SHADOW),
+                None,
+            )
+            if primary is None:
+                primary = next((entry for entry in media if entry.is_primary), None)
             if primary is None and media:
                 primary = media[0]
             thumbnail = (
@@ -862,13 +909,19 @@ class StudioWorkspace(QWidget):
                 selected_item = item
         self.inventory_list.blockSignals(False)
         if selected_item is not None:
-            self.inventory_list.setCurrentItem(selected_item)
+            self.inventory_list.setCurrentItem(
+                selected_item, QItemSelectionModel.SelectionFlag.NoUpdate
+            )
         elif self.inventory_list.count():
             self.inventory_list.setCurrentRow(0)
         else:
             self._current_sku = None
             self._media = []
             self._render_media()
+        for sku_id in selected_ids:
+            selected_to_restore = self._inventory_items.get(sku_id)
+            if selected_to_restore is not None:
+                selected_to_restore.setSelected(True)
         self._sync_inventory_card_selection()
         self._update_restore_button()
 
@@ -1308,6 +1361,9 @@ class StudioWorkspace(QWidget):
         )
 
     def _run_studio(self, mode: str) -> None:
+        if mode == "shadow":
+            self._run_studio_batch(self._selected_ids())
+            return
         if self._current_sku is None or self._studio_command is None:
             self.status_message.emit("상품 또는 스튜디오 서비스가 연결되지 않았습니다.")
             return
@@ -1328,6 +1384,101 @@ class StudioWorkspace(QWidget):
             ),
             self._finish_studio,
         )
+
+    def _run_studio_all(self, *_args: object) -> None:
+        eligible = tuple(
+            sku.sku_id
+            for sku in self._skus
+            if sku.state not in {SkuState.SOLD, SkuState.LIQUIDATED}
+        )
+        if not eligible:
+            self.status_message.emit("현재 목록에 스튜디오 누끼를 실행할 활성 상품이 없습니다.")
+            return
+        if self._studio_command is None:
+            self.status_message.emit("스튜디오 서비스가 연결되지 않았습니다.")
+            return
+
+        skipped = tuple(
+            sku_id for sku_id in eligible if self._has_studio_shadow(sku_id)
+        )
+        skipped_set = set(skipped)
+        targets = tuple(sku_id for sku_id in eligible if sku_id not in skipped_set)
+        if not targets:
+            self._finish_studio_batch(_StudioBatchResult((), skipped, ()))
+            return
+        self._run_studio_batch(targets, skipped_sku_ids=skipped)
+
+    def _has_studio_shadow(self, sku_id: str) -> bool:
+        return any(
+            media.media_role == MediaRole.STUDIO_SHADOW
+            and Path(media.studio_path or media.original_path).is_file()
+            for media in self._repository.list_media(sku_id)
+        )
+
+    def _run_studio_batch(
+        self,
+        sku_ids: tuple[str, ...],
+        *,
+        skipped_sku_ids: tuple[str, ...] = (),
+    ) -> None:
+        if not sku_ids and not skipped_sku_ids:
+            self.status_message.emit("누끼 처리할 상품을 선택하세요.")
+            return
+        if self._studio_command is None:
+            self.status_message.emit("스튜디오 서비스가 연결되지 않았습니다.")
+            return
+        command = self._studio_command
+        total = len(sku_ids) + len(skipped_sku_ids)
+
+        def cutout(progress: ProgressReporter) -> _StudioBatchResult:
+            completed: list[str] = []
+            failures: list[tuple[str, str]] = []
+            skipped_count = len(skipped_sku_ids)
+            progress(
+                skipped_count,
+                total,
+                f"스튜디오 누끼 준비 중... ({skipped_count}/{total})",
+            )
+            for index, sku_id in enumerate(sku_ids, start=skipped_count + 1):
+                self.sku_progress.emit(sku_id, "누끼 처리 중...")
+                progress(index - 1, total, f"누끼 처리 중... ({index}/{total})")
+                succeeded = False
+                try:
+                    command(sku_id, "shadow")
+                    completed.append(sku_id)
+                    succeeded = True
+                except Exception as exc:
+                    failures.append((sku_id, f"{type(exc).__name__}: {exc}"))
+                finally:
+                    self.sku_progress.emit(sku_id, "")
+                if succeeded:
+                    self.sku_studio_completed.emit(sku_id)
+                progress(index, total, f"스튜디오 누끼 처리 중... ({index}/{total})")
+            return _StudioBatchResult(
+                tuple(completed), skipped_sku_ids, tuple(failures)
+            )
+
+        self._start_background_task(
+            f"스튜디오 누끼 준비 중... ({total}개)",
+            cutout,
+            self._finish_studio_batch,
+        )
+
+    def _finish_studio_batch(self, result: object) -> None:
+        if not isinstance(result, _StudioBatchResult):
+            self.status_message.emit(f"스튜디오 누끼 완료: {result}")
+            self.refresh()
+            return
+        self.refresh()
+        message = (
+            "스튜디오 누끼 완료 · "
+            f"성공 {len(result.completed_sku_ids)}건, "
+            f"스킵 {len(result.skipped_sku_ids)}건, "
+            f"실패 {len(result.failures)}건"
+        )
+        if result.failures:
+            message += f" · 첫 오류: {result.failures[0][1]}"
+        self.status_message.emit(message)
 
     def _finish_studio(self, result: object) -> None:
         self.status_message.emit(f"스튜디오 처리 완료: {result}")
@@ -1509,20 +1660,47 @@ class StudioWorkspace(QWidget):
             item.setSizeHint(QSize(280, card.recommended_height))
             self.inventory_list.updateGeometries()
 
+    @pyqtSlot(str)
+    def _refresh_sku_thumbnail(self, sku_id: str) -> None:
+        """Update one inventory card as soon as its studio output is persisted."""
+        card = self._inventory_cards.get(sku_id)
+        if card is None:
+            return
+        media = self._repository.list_media(sku_id)
+        thumbnail_media = next(
+            (item for item in media if item.media_role == MediaRole.STUDIO_SHADOW),
+            None,
+        )
+        if thumbnail_media is None:
+            thumbnail_media = next(
+                (item for item in media if item.is_primary),
+                media[0] if media else None,
+            )
+        thumbnail = (
+            load_thumbnail_pixmap(
+                self._media_preview_path(thumbnail_media), size=72, radius=10
+            )
+            if thumbnail_media is not None
+            else QPixmap()
+        )
+        card.thumbnail_label.setPixmap(thumbnail)
+        card.photo_count_label.setText(f"사진 {len(media)}장")
+
     def _clear_all_sku_progress(self) -> None:
         self._busy_skus.clear()
         for sku_id in tuple(self._inventory_cards):
             self._set_inventory_progress(sku_id, None)
 
     def _sync_inventory_card_selection(self, *_args: object) -> None:
+        selected_ids = {
+            str(item.data(Qt.ItemDataRole.UserRole))
+            for item in self.inventory_list.selectedItems()
+        }
         current = self.inventory_list.currentItem()
-        current_id = (
-            str(current.data(Qt.ItemDataRole.UserRole))
-            if current is not None
-            else None
-        )
+        if not selected_ids and current is not None:
+            selected_ids.add(str(current.data(Qt.ItemDataRole.UserRole)))
         for sku_id, card in self._inventory_cards.items():
-            card.set_selected(sku_id == current_id)
+            card.set_selected(sku_id in selected_ids)
 
     def _select_sku(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
