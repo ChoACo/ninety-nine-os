@@ -8,7 +8,7 @@ from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QMessageBox
+from PyQt6.QtWidgets import QFileDialog, QLabel, QListWidget, QMessageBox
 
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.domain.entities import LiquidateTransitionCommand
@@ -577,5 +577,162 @@ def test_premium_tryon_approval_runs_only_the_selected_single_item(
 
     assert calls == [first_id]
     workspace.close()
+    _ = qapp
+
+
+def test_filmstrip_shows_numbered_thumbnails_without_tags_or_filenames(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    paths = tuple(
+        _write_photo(tmp_path / f"hidden-front-{index}.jpg") for index in range(3)
+    )
+    _create_photographed_sku(ledger_db, "FILMSTRIP", paths)
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace.show()
+    QTest.qWait(10)
+
+    assert workspace.filmstrip.viewMode() == QListWidget.ViewMode.IconMode
+    assert workspace.filmstrip.height() >= 112
+    assert [workspace.filmstrip.item(row).text() for row in range(3)] == [
+        "1",
+        "2",
+        "3",
+    ]
+    visible_texts: list[str] = []
+    first_widget = workspace.filmstrip.itemWidget(workspace.filmstrip.item(0))
+    assert first_widget is not None
+    for row in range(3):
+        item = workspace.filmstrip.item(row)
+        widget = workspace.filmstrip.itemWidget(item)
+        assert widget is not None
+        number = widget.findChild(QLabel, "filmstripNumber")
+        image_label = widget.findChild(QLabel, "filmstripThumbnailImage")
+        assert number is not None and number.text() == str(row + 1)
+        assert image_label is not None
+        pixmap = image_label.pixmap()
+        assert pixmap is not None
+        assert pixmap.width() >= 88 and pixmap.height() >= 88
+        visible_texts.extend(label.text() for label in widget.findChildren(QLabel))
+    visible_texts.extend(
+        workspace.filmstrip.item(row).text() for row in range(3)
+    )
+    combined = " ".join(visible_texts)
+    for forbidden in ("정면", "후면", "DETAIL", "hidden-front"):
+        assert forbidden not in combined
+    assert bool(first_widget.property("selected"))
+    workspace.close()
+    _ = qapp
+
+
+def test_delete_selected_photo_updates_order_count_and_blocks_last_photo(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    paths = tuple(
+        _write_photo(tmp_path / f"delete-photo-{index}.jpg") for index in range(3)
+    )
+    sku_id = _create_photographed_sku(ledger_db, "PHOTO-DELETE", paths)
+    repository = SkuRepository(ledger_db)
+    original_ids = [media.media_id for media in repository.list_media(sku_id)]
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    assert workspace.delete_photo_button.text() == "🗑 선택 사진 삭제"
+
+    workspace.filmstrip.setCurrentRow(1)
+    workspace.delete_photo_button.click()
+
+    remaining = repository.list_media(sku_id)
+    assert [media.media_id for media in remaining] == [
+        original_ids[0],
+        original_ids[2],
+    ]
+    assert [media.sort_order for media in remaining] == [1, 2]
+    assert [workspace.filmstrip.item(row).text() for row in range(2)] == ["1", "2"]
+    card = workspace.inventory_cards[sku_id]
+    assert card.photo_count_label.text() == "사진 2장"
+    assert workspace._selected_media is not None
+    assert workspace._selected_media.media_id == original_ids[2]
+    assert messages[-1] == "사진 1장을 삭제했습니다. (남은 2장)"
+    assert any(
+        event.event_type == "SKU_MEDIA_DELETED"
+        for event in LedgerUnitOfWork(ledger_db).list_events(sku_id)  # type: ignore[arg-type]
+    )
+
+    workspace.filmstrip.setFocus()
+    workspace.filmstrip.setCurrentRow(0)
+    QTest.keyClick(workspace.filmstrip, Qt.Key.Key_Delete)
+
+    remaining = repository.list_media(sku_id)
+    assert len(remaining) == 1
+    assert remaining[0].sort_order == 1
+    assert remaining[0].is_primary
+    assert [workspace.filmstrip.item(0).text()] == ["1"]
+    assert workspace.inventory_cards[sku_id].photo_count_label.text() == "사진 1장"
+
+    workspace.delete_photo_button.click()
+
+    assert len(repository.list_media(sku_id)) == 1
+    assert messages[-1] == "최소 1장의 사진이 필요합니다"
+    assert workspace.filmstrip.count() == 1
+    workspace.close()
+    _ = qapp
+
+
+def test_sku_progress_shows_only_active_card_and_hides_on_completion(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    first_photo = _write_photo(tmp_path / "progress-first.jpg")
+    second_photo = _write_photo(tmp_path / "progress-second.jpg")
+    first_id = _create_photographed_sku(ledger_db, "PROGRESS-A", (first_photo,))
+    second_id = _create_photographed_sku(ledger_db, "PROGRESS-B", (second_photo,))
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        analyze_command=lambda sku_ids: sku_ids,
+    )
+    observed: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def record(sku_id: str, label: str) -> None:
+        busy = tuple(
+            sorted(
+                candidate_id
+                for candidate_id, card in workspace.inventory_cards.items()
+                if card.is_busy
+            )
+        )
+        observed.append((sku_id, label, busy))
+
+    workspace.sku_progress.connect(record)
+    workspace._run_analysis((first_id, second_id))
+    _wait_for_background_task(workspace)
+
+    starts = [
+        (sku_id, label)
+        for sku_id, label, _busy in observed
+        if label
+    ]
+    assert starts == [
+        (first_id, "AI 분석 중..."),
+        (second_id, "AI 분석 중..."),
+    ]
+    for sku_id, label, busy in observed:
+        assert busy == ((sku_id,) if label else ())
+    assert all(
+        not card.is_busy for card in workspace.inventory_cards.values()
+    )
+    assert workspace.progress_bar.isHidden()
+
+    failed = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        analyze_command=lambda _sku_ids: (_ for _ in ()).throw(
+            RuntimeError("analysis failed")
+        ),
+    )
+    failed._run_analysis((first_id,))
+    _wait_for_background_task(failed)
+
+    assert not failed.inventory_cards[first_id].is_busy
+    assert failed.progress_bar.isHidden()
+    workspace.close()
+    failed.close()
     _ = qapp
 

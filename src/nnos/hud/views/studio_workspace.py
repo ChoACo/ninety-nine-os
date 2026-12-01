@@ -8,8 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QIcon, QKeyEvent
+from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTextEdit,
@@ -35,7 +36,8 @@ from PyQt6.QtWidgets import (
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import GenderTarget, ShotType, SkuState
 from nnos.domain.uid import compute_item_uid
-from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
+from nnos.hud.widgets.image_canvas import AspectImageCanvas
+from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -90,6 +92,47 @@ class _InventoryList(QListWidget):
         super().keyPressEvent(event)
 
 
+class _FilmstripList(QListWidget):
+    """Horizontal photo strip that forwards Delete to media removal."""
+
+    delete_pressed = pyqtSignal(arguments=())
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:
+        if event is None:
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Delete:
+            self.delete_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _ReviewCanvas(AspectImageCanvas):
+    """Aspect canvas that can delete the currently selected photo via Delete."""
+
+    delete_pressed = pyqtSignal(arguments=())
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("사진을 클릭한 뒤 Delete 키로 선택 사진을 삭제할 수 있습니다.")
+
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:
+        if event is None:
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_Delete:
+            self.delete_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        super().mousePressEvent(event)
+
+
 _STATE_FILTERS = (
     ("활성 재고", "ACTIVE"),
     ("전체", ""),
@@ -119,6 +162,250 @@ _STATE_LABELS = {
     SkuState.LIQUIDATED: "폐기",
 }
 _FILENAME_CAPTURE_TIME = re.compile(r"(?<!\d)(\d{8})_(\d{6})(?!\d)")
+
+_INVENTORY_CARD_QSS = """
+QListWidget#inventoryList, QListWidget#filmstrip {
+    background-color: #121212;
+    border: 0;
+}
+QListWidget#inventoryList::item, QListWidget#filmstrip::item {
+    background: transparent;
+    border: 0;
+    padding: 0;
+}
+QLabel#inventoryThumbnail, QLabel#filmstripThumbnailImage,
+QLabel#inventoryTitle, QLabel#inventoryPhotoCount, QLabel#inventoryPrice,
+QLabel#inventoryProgressLabel, QWidget#inventoryProgress {
+    background: transparent;
+    border: 0;
+    padding: 0;
+}
+QFrame#inventoryCard {
+    background-color: #1a1a1d;
+    border: 1px solid #29292d;
+    border-radius: 9px;
+}
+QFrame#inventoryCard[selected="true"] {
+    background-color: #26262b;
+    border: 1px solid #85858f;
+}
+QLabel#inventoryTitle {
+    color: #f4f4f5;
+    font-size: 13px;
+    font-weight: 600;
+}
+QLabel#inventoryPhotoCount {
+    color: #f4f4f5;
+    font-size: 12px;
+    font-weight: 700;
+}
+QLabel#inventoryPrice {
+    color: #b8b8c0;
+    font-size: 11px;
+}
+QLabel#inventoryState {
+    color: #c9c9d1;
+    background-color: #2b2b31;
+    border: 1px solid #38383f;
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 10px;
+}
+QLabel#inventoryProgressLabel {
+    color: #bcbcc4;
+    font-size: 10px;
+}
+QProgressBar#inventoryProgressBar {
+    background-color: #2b2b31;
+    border: 0;
+    border-radius: 3px;
+    min-height: 6px;
+    max-height: 6px;
+}
+QProgressBar#inventoryProgressBar::chunk {
+    background-color: #f4f4f5;
+    border-radius: 3px;
+}
+QFrame#filmstripThumbnail {
+    background-color: #1a1a1d;
+    border: 2px solid #2b2b31;
+    border-radius: 9px;
+}
+QFrame#filmstripThumbnail[selected="true"] {
+    background-color: #26262b;
+    border: 2px solid #f4f4f5;
+}
+QLabel#filmstripNumber {
+    background-color: rgba(18, 18, 18, 225);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 135);
+    border-radius: 9px;
+    font-size: 11px;
+    font-weight: 700;
+}
+"""
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that paints an ellipsis without losing full text."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def paintEvent(self, event: QPaintEvent | None) -> None:
+        del event
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        elided = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, rect.width()
+        )
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(
+            rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
+
+
+class _InventoryCard(QFrame):
+    """Large-thumbnail inventory row with an opt-in per-SKU progress row."""
+
+    def __init__(
+        self,
+        sku: Sku,
+        media_count: int,
+        thumbnail: QPixmap,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.sku_id = sku.sku_id
+        self.setObjectName("inventoryCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setMinimumWidth(250)
+        self.setMinimumHeight(86)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(7, 7, 8, 7)
+        root.setSpacing(9)
+
+        self.thumbnail_label = QLabel()
+        self.thumbnail_label.setObjectName("inventoryThumbnail")
+        self.thumbnail_label.setFixedSize(72, 72)
+        self.thumbnail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumbnail_label.setPixmap(thumbnail)
+        root.addWidget(self.thumbnail_label)
+
+        info = QVBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(2)
+        identity = sku.title.strip() or " · ".join(
+            part for part in (sku.brand.strip(), sku.size.strip()) if part
+        ) or "상품명 미입력"
+        self.title_label = _ElidedLabel(identity)
+        self.title_label.setObjectName("inventoryTitle")
+        self.title_label.setToolTip(identity)
+        info.addWidget(self.title_label)
+
+        meta = QHBoxLayout()
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setSpacing(7)
+        self.photo_count_label = QLabel(f"사진 {media_count}장")
+        self.photo_count_label.setObjectName("inventoryPhotoCount")
+        meta.addWidget(self.photo_count_label)
+        separator = QLabel("·")
+        separator.setObjectName("inventoryPrice")
+        meta.addWidget(separator)
+        self.price_label = QLabel(f"{sku.base_list_price_krw:,}원")
+        self.price_label.setObjectName("inventoryPrice")
+        meta.addWidget(self.price_label)
+        meta.addStretch(1)
+        self.state_label = QLabel(_STATE_LABELS[sku.state])
+        self.state_label.setObjectName("inventoryState")
+        self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        meta.addWidget(self.state_label)
+        info.addLayout(meta)
+
+        self.progress_container = QWidget()
+        self.progress_container.setObjectName("inventoryProgress")
+        progress_row = QHBoxLayout(self.progress_container)
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.setSpacing(6)
+        self.progress_label = QLabel()
+        self.progress_label.setObjectName("inventoryProgressLabel")
+        progress_row.addWidget(self.progress_label)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("inventoryProgressBar")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
+        progress_row.addWidget(self.progress_bar, 1)
+        info.addWidget(self.progress_container)
+        root.addLayout(info, 1)
+        self.set_progress(None)
+        self.set_selected(False)
+
+    @property
+    def is_busy(self) -> bool:
+        return not self.progress_container.isHidden()
+
+    @property
+    def recommended_height(self) -> int:
+        return 112 if self.is_busy else 92
+
+    def set_progress(self, label: str | None) -> None:
+        if label:
+            self.progress_label.setText(label)
+            self.progress_bar.setVisible(True)
+            self.progress_container.setVisible(True)
+        else:
+            self.progress_label.clear()
+            self.progress_bar.setVisible(False)
+            self.progress_container.setVisible(False)
+
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", selected)
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
+
+
+class _FilmstripThumbnail(QFrame):
+    """Square numbered thumbnail card used by the media filmstrip."""
+
+    def __init__(
+        self,
+        number: int,
+        thumbnail: QPixmap,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("filmstripThumbnail")
+        self.setFixedSize(96, 96)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.thumbnail_label = QLabel(self)
+        self.thumbnail_label.setObjectName("filmstripThumbnailImage")
+        self.thumbnail_label.setGeometry(4, 4, 88, 88)
+        self.thumbnail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumbnail_label.setPixmap(thumbnail)
+        self.number_label = QLabel(str(number), self)
+        self.number_label.setObjectName("filmstripNumber")
+        self.number_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.number_label.setFixedSize(19, 19)
+        self.number_label.move(7, 7)
+        self.number_label.raise_()
+        self.set_selected(False)
+
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", selected)
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
 
 
 def _capture_datetime(value: str | None) -> datetime | None:
@@ -208,6 +495,7 @@ class StudioWorkspace(QWidget):
 
     status_message = pyqtSignal(str, arguments=())
     channel_action_requested = pyqtSignal(str, str, arguments=())
+    sku_progress = pyqtSignal(str, str, arguments=())
 
     def __init__(
         self,
@@ -242,6 +530,11 @@ class StudioWorkspace(QWidget):
         self._current_sku: Sku | None = None
         self._selected_media: SkuMedia | None = None
         self._preview_mode = "original"
+        self._inventory_cards: dict[str, _InventoryCard] = {}
+        self._inventory_items: dict[str, QListWidgetItem] = {}
+        self._filmstrip_widgets: dict[str, _FilmstripThumbnail] = {}
+        self._busy_skus: dict[str, str] = {}
+        self.sku_progress.connect(self._apply_sku_progress)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -269,6 +562,11 @@ class StudioWorkspace(QWidget):
         status_row.addWidget(self.progress_bar)
         root.addLayout(status_row)
         self.refresh()
+
+    @property
+    def inventory_cards(self) -> dict[str, _InventoryCard]:
+        """Cards keyed by SKU id, for progress-state inspection."""
+        return self._inventory_cards
 
     def _build_toolbar(self) -> QWidget:
         toolbar = QHBoxLayout()
@@ -306,14 +604,23 @@ class StudioWorkspace(QWidget):
     def _build_inventory_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        panel.setMinimumWidth(300)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.addWidget(QLabel("재고 · 상품"))
         self.inventory_list = _InventoryList()
+        self.inventory_list.setObjectName("inventoryList")
+        self.inventory_list.setStyleSheet(_INVENTORY_CARD_QSS)
+        self.inventory_list.setMinimumWidth(280)
+        self.inventory_list.setSpacing(4)
+        self.inventory_list.setUniformItemSizes(False)
         self.inventory_list.setSelectionMode(
             QListWidget.SelectionMode.ExtendedSelection
         )
         self.inventory_list.currentItemChanged.connect(self._select_sku)
+        self.inventory_list.itemSelectionChanged.connect(
+            self._sync_inventory_card_selection
+        )
         self.inventory_list.itemSelectionChanged.connect(self._update_restore_button)
         self.inventory_list.delete_pressed.connect(self.delete_selected_skus)
         layout.addWidget(self.inventory_list, 1)
@@ -350,13 +657,45 @@ class StudioWorkspace(QWidget):
         self.compare_button = QPushButton("원본 ↔ 스튜디오 ↔ 착샷")
         self.compare_button.clicked.connect(self._cycle_preview_mode)
         header.addWidget(self.compare_button)
+        self.delete_photo_button = QPushButton("🗑 선택 사진 삭제")
+        self.delete_photo_button.setToolTip(
+            "현재 선택한 사진 1장을 상품에서 제거합니다. 원본 파일은 보존됩니다."
+        )
+        self.delete_photo_button.clicked.connect(self.delete_selected_photo)
+        header.addWidget(self.delete_photo_button)
         layout.addLayout(header)
-        self.image_canvas = AspectImageCanvas()
+        self.image_canvas = _ReviewCanvas()
+        self.image_canvas.delete_pressed.connect(self.delete_selected_photo)
         layout.addWidget(self.image_canvas, 1)
-        self.filmstrip = QListWidget()
+        self.filmstrip = _FilmstripList()
+        self.filmstrip.setObjectName("filmstrip")
+        self.filmstrip.setStyleSheet(_INVENTORY_CARD_QSS)
+        self.filmstrip.setViewMode(QListWidget.ViewMode.IconMode)
         self.filmstrip.setFlow(QListWidget.Flow.LeftToRight)
-        self.filmstrip.setMaximumHeight(96)
+        self.filmstrip.setWrapping(False)
+        self.filmstrip.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.filmstrip.setMovement(QListWidget.Movement.Static)
+        self.filmstrip.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection
+        )
+        self.filmstrip.setIconSize(QSize(88, 88))
+        self.filmstrip.setGridSize(QSize(100, 100))
+        self.filmstrip.setSpacing(3)
+        self.filmstrip.setFixedHeight(118)
+        self.filmstrip.setHorizontalScrollMode(
+            QListWidget.ScrollMode.ScrollPerPixel
+        )
+        self.filmstrip.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.filmstrip.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         self.filmstrip.currentItemChanged.connect(self._select_media)
+        self.filmstrip.itemSelectionChanged.connect(
+            self._update_filmstrip_selection
+        )
+        self.filmstrip.delete_pressed.connect(self.delete_selected_photo)
         layout.addWidget(self.filmstrip)
         shot_row = QHBoxLayout()
         shot_row.addWidget(QLabel("샷타입"))
@@ -489,29 +828,36 @@ class StudioWorkspace(QWidget):
         )
         self.inventory_list.blockSignals(True)
         self.inventory_list.clear()
+        self._inventory_cards.clear()
+        self._inventory_items.clear()
         selected_item: QListWidgetItem | None = None
         for sku in self._skus:
             media = media_by_sku[sku.sku_id]
-            identity = sku.title.strip() or " · ".join(
-                part for part in (sku.brand.strip(), sku.size.strip()) if part
-            ) or "상품명 미입력"
+            primary = next((entry for entry in media if entry.is_primary), None)
+            if primary is None and media:
+                primary = media[0]
+            thumbnail = (
+                load_thumbnail_pixmap(
+                    self._media_preview_path(primary), size=72, radius=10
+                )
+                if primary is not None
+                else QPixmap()
+            )
+            card = _InventoryCard(sku, len(media), thumbnail)
+            busy_label = self._busy_skus.get(sku.sku_id)
+            if busy_label:
+                card.set_progress(busy_label)
+            identity = card.title_label.text()
             item = QListWidgetItem(
                 f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(media)}장 · "
                 f"{_STATE_LABELS[sku.state]}"
             )
             item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
-            primary = next((entry for entry in media if entry.is_primary), None)
-            if primary is not None:
-                thumbnail_path = self._media_preview_path(primary)
-                thumbnail = load_image_pixmap(thumbnail_path)
-                if not thumbnail.isNull():
-                    item.setIcon(
-                        QIcon(thumbnail.scaled(
-                            54, 54, Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        ))
-                    )
+            item.setSizeHint(QSize(280, card.recommended_height))
             self.inventory_list.addItem(item)
+            self.inventory_list.setItemWidget(item, card)
+            self._inventory_cards[sku.sku_id] = card
+            self._inventory_items[sku.sku_id] = item
             if sku.sku_id == current_id:
                 selected_item = item
         self.inventory_list.blockSignals(False)
@@ -523,6 +869,7 @@ class StudioWorkspace(QWidget):
             self._current_sku = None
             self._media = []
             self._render_media()
+        self._sync_inventory_card_selection()
         self._update_restore_button()
 
     def _choose_folder(self) -> None:
@@ -663,6 +1010,73 @@ class StudioWorkspace(QWidget):
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
+    def delete_selected_photo(self, *_args: object) -> None:
+        """Remove exactly the selected media row while preserving its file."""
+        sku = self._current_sku
+        if sku is None:
+            self.status_message.emit("사진을 삭제할 상품을 선택하세요.")
+            return
+        selected = self._selected_media
+        if selected is None:
+            current = self.filmstrip.currentItem()
+            if current is not None:
+                selected = next(
+                    (
+                        media
+                        for media in self._media
+                        if media.media_id
+                        == str(current.data(Qt.ItemDataRole.UserRole))
+                    ),
+                    None,
+                )
+        current_media = self._repository.list_media(sku.sku_id)
+        if len(current_media) <= 1:
+            message = "최소 1장의 사진이 필요합니다"
+            self.progress_label.setText(message)
+            self.status_message.emit(message)
+            return
+        if selected is None:
+            self.status_message.emit("삭제할 사진을 선택하세요.")
+            return
+        selected_index = next(
+            (
+                index
+                for index, media in enumerate(current_media)
+                if media.media_id == selected.media_id
+            ),
+            None,
+        )
+        if selected_index is None:
+            self.status_message.emit("선택한 사진을 원장에서 찾을 수 없습니다.")
+            return
+        try:
+            remaining = self._repository.delete_media_and_reorder(
+                sku.sku_id, selected.media_id
+            )
+            self._uow.record_sku_media_change(
+                sku.sku_id,
+                event_type="SKU_MEDIA_DELETED",
+                actor="studio_workspace",
+                payload={
+                    "media_id": selected.media_id,
+                    "remaining_count": len(remaining),
+                },
+            )
+        except ValueError as exc:
+            message = str(exc)
+            self.progress_label.setText(message)
+            self.status_message.emit(message)
+            return
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+            return
+        next_index = min(selected_index, len(remaining) - 1) if remaining else 0
+        self._selected_media = remaining[next_index] if remaining else None
+        self.refresh()
+        message = f"사진 1장을 삭제했습니다. (남은 {len(remaining)}장)"
+        self.progress_label.setText(message)
+        self.status_message.emit(message)
+
     def merge_selected_skus(self, *_args: object) -> None:
         sku_ids = self._selected_ids()
         if len(sku_ids) < 2:
@@ -782,7 +1196,11 @@ class StudioWorkspace(QWidget):
         command = self._regroup_command
         self._start_background_task(
             "자동 재분할 중...",
-            lambda progress: command(source.sku_id),
+            self._with_sku_progress(
+                source.sku_id,
+                "자동 재분할 중...",
+                lambda progress: command(source.sku_id),
+            ),
             self._finish_regroup,
         )
 
@@ -818,18 +1236,24 @@ class StudioWorkspace(QWidget):
         def analyze(progress: ProgressReporter) -> tuple[str, ...]:
             results: list[str] = []
             for index, sku_id in enumerate(sku_ids, start=1):
-                progress(
-                    index - 1,
-                    len(sku_ids),
-                    f"AI 분석 중... ({index}/{len(sku_ids)})",
-                )
-                result = command((sku_id,))
-                results.extend(str(item) for item in cast(Sequence[object], result))
-                progress(
-                    index,
-                    len(sku_ids),
-                    f"AI 분석 중... ({index}/{len(sku_ids)})",
-                )
+                self.sku_progress.emit(sku_id, "AI 분석 중...")
+                try:
+                    progress(
+                        index - 1,
+                        len(sku_ids),
+                        f"AI 분석 중... ({index}/{len(sku_ids)})",
+                    )
+                    result = command((sku_id,))
+                    results.extend(
+                        str(item) for item in cast(Sequence[object], result)
+                    )
+                    progress(
+                        index,
+                        len(sku_ids),
+                        f"AI 분석 중... ({index}/{len(sku_ids)})",
+                    )
+                finally:
+                    self.sku_progress.emit(sku_id, "")
             return tuple(results)
 
         self._start_background_task(
@@ -877,7 +1301,9 @@ class StudioWorkspace(QWidget):
             operation = run_studio_vton
         self._start_background_task(
             "프리미엄 착샷 생성 중... (선택 1벌)",
-            operation,
+            self._with_sku_progress(
+                sku_id, "프리미엄 착샷 생성 중...", operation
+            ),
             self._finish_studio,
         )
 
@@ -892,9 +1318,14 @@ class StudioWorkspace(QWidget):
             if mode == "vton"
             else "스튜디오 누끼 작업 중... (1/1)"
         )
+        stage_label = "착샷 생성 중..." if mode == "vton" else "누끼 처리 중..."
         self._start_background_task(
             title,
-            lambda progress: command(sku_id, mode),
+            self._with_sku_progress(
+                sku_id,
+                stage_label,
+                lambda progress: command(sku_id, mode),
+            ),
             self._finish_studio,
         )
 
@@ -937,11 +1368,37 @@ class StudioWorkspace(QWidget):
             self.channel_action_requested.emit(sku_id, channel)
             return
         command = self._channel_command
+
+        def finish_channel(result: object) -> None:
+            self.status_message.emit(str(result))
+            self.refresh()
+
         self._start_background_task(
             f"{channel} 등록 준비 중...",
-            lambda progress: command(sku_id, channel),
-            lambda result: self.status_message.emit(str(result)),
+            self._with_sku_progress(
+                sku_id,
+                "채널 등록 준비 중...",
+                lambda progress: command(sku_id, channel),
+            ),
+            finish_channel,
         )
+
+    def _with_sku_progress(
+        self,
+        sku_id: str,
+        stage_label: str,
+        operation: BackgroundOperation,
+    ) -> BackgroundOperation:
+        """Wrap a single-SKU operation with start/end progress signals."""
+
+        def run(progress: ProgressReporter) -> object:
+            self.sku_progress.emit(sku_id, stage_label)
+            try:
+                return operation(progress)
+            finally:
+                self.sku_progress.emit(sku_id, "")
+
+        return run
 
     def _start_background_task(
         self,
@@ -951,6 +1408,7 @@ class StudioWorkspace(QWidget):
     ) -> None:
         if self._active_task is not None:
             return
+        self._clear_all_sku_progress()
         self._task_outcome = None
         self._task_success_handler = success_handler
         self.progress_label.setText(label)
@@ -986,6 +1444,7 @@ class StudioWorkspace(QWidget):
         if task is not None:
             task.deleteLater()
         self._task_outcome = None
+        self._clear_all_sku_progress()
         self.progress_bar.setVisible(False)
         for button in self._job_buttons:
             button.setEnabled(True)
@@ -1002,13 +1461,13 @@ class StudioWorkspace(QWidget):
                     self.status_message.emit(f"{type(exc).__name__}: {exc}")
         else:
             message = str(result)
+            self.refresh()
             if message.startswith("ModelTemplateNotFoundError:"):
                 guidance = (
                     "착샷 기준 모델 사진(mens_minimal_01.jpg, "
                     "womens_minimal_01.jpg, kids_minimal_01.jpg)을 "
                     "vton_templates 폴더에 넣어주세요"
                 )
-                self.refresh()
                 self.progress_label.setText(guidance)
                 self.status_message.emit(guidance)
                 QMessageBox.warning(self, "CatVTON 모델 사진 필요", guidance)
@@ -1026,9 +1485,49 @@ class StudioWorkspace(QWidget):
                 self.status_message.emit(message)
         self._task_success_handler = None
 
+    @pyqtSlot(str, str)
+    def _apply_sku_progress(self, sku_id: str, stage_label: str) -> None:
+        """Show the inline gauge only on the SKU currently being processed."""
+        if stage_label:
+            for other_id in tuple(self._busy_skus):
+                if other_id != sku_id:
+                    self._busy_skus.pop(other_id, None)
+                    self._set_inventory_progress(other_id, None)
+            self._busy_skus[sku_id] = stage_label
+            self._set_inventory_progress(sku_id, stage_label)
+        else:
+            self._busy_skus.pop(sku_id, None)
+            self._set_inventory_progress(sku_id, None)
+
+    def _set_inventory_progress(self, sku_id: str, label: str | None) -> None:
+        card = self._inventory_cards.get(sku_id)
+        if card is None:
+            return
+        card.set_progress(label)
+        item = self._inventory_items.get(sku_id)
+        if item is not None:
+            item.setSizeHint(QSize(280, card.recommended_height))
+            self.inventory_list.updateGeometries()
+
+    def _clear_all_sku_progress(self) -> None:
+        self._busy_skus.clear()
+        for sku_id in tuple(self._inventory_cards):
+            self._set_inventory_progress(sku_id, None)
+
+    def _sync_inventory_card_selection(self, *_args: object) -> None:
+        current = self.inventory_list.currentItem()
+        current_id = (
+            str(current.data(Qt.ItemDataRole.UserRole))
+            if current is not None
+            else None
+        )
+        for sku_id, card in self._inventory_cards.items():
+            card.set_selected(sku_id == current_id)
+
     def _select_sku(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:
+        self._sync_inventory_card_selection()
         if current is None:
             return
         sku_id = str(current.data(Qt.ItemDataRole.UserRole))
@@ -1091,27 +1590,19 @@ class StudioWorkspace(QWidget):
     def _render_media(self) -> None:
         self.filmstrip.blockSignals(True)
         self.filmstrip.clear()
-        self.filmstrip.setSelectionMode(
-            QListWidget.SelectionMode.ExtendedSelection
-        )
-        for media in self._media:
-            thumb_path = self._media_preview_path(media)
-            pixmap = load_image_pixmap(thumb_path)
-            label = (
-                "착샷"
-                if media.media_role.value == "STUDIO_VTON"
-                else _SHOT_LABELS.get(media.shot_type, media.shot_type.value)
+        self._filmstrip_widgets.clear()
+        for number, media in enumerate(self._media, start=1):
+            pixmap = load_thumbnail_pixmap(
+                self._media_preview_path(media), size=88, radius=8
             )
-            item = QListWidgetItem(label)
+            item = QListWidgetItem(str(number))
             item.setData(Qt.ItemDataRole.UserRole, media.media_id)
-            if not pixmap.isNull():
-                item.setIcon(
-                    QIcon(pixmap.scaled(
-                        64, 64, Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    ))
-                )
+            item.setSizeHint(QSize(100, 100))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.filmstrip.addItem(item)
+            thumbnail = _FilmstripThumbnail(number, pixmap)
+            self.filmstrip.setItemWidget(item, thumbnail)
+            self._filmstrip_widgets[media.media_id] = thumbnail
             if self._selected_media and media.media_id == self._selected_media.media_id:
                 self.filmstrip.setCurrentItem(item)
         self.filmstrip.blockSignals(False)
@@ -1119,14 +1610,27 @@ class StudioWorkspace(QWidget):
             if self.filmstrip.currentItem() is None:
                 self.filmstrip.setCurrentRow(0)
                 self._selected_media = self._media[0]
+            self._update_filmstrip_selection()
             self._show_current_image()
         else:
             self._selected_media = None
             self.image_canvas.clear()
+        self.delete_photo_button.setEnabled(bool(self._media))
+
+    def _update_filmstrip_selection(self, *_args: object) -> None:
+        current = self.filmstrip.currentItem()
+        selected_id = (
+            str(current.data(Qt.ItemDataRole.UserRole))
+            if current is not None
+            else None
+        )
+        for media_id, widget in self._filmstrip_widgets.items():
+            widget.set_selected(media_id == selected_id)
 
     def _select_media(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:
+        self._update_filmstrip_selection()
         if current is None:
             return
         media_id = str(current.data(Qt.ItemDataRole.UserRole))

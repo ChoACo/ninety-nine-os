@@ -418,6 +418,62 @@ class SkuRepository:
             )
             return cursor.rowcount == 1
 
+    def delete_media_and_reorder(
+        self, sku_id: str, media_id: str
+    ) -> tuple[SkuMedia, ...]:
+        """Remove one media row, renumber the rest from 1, and keep a primary.
+
+        Original files on disk are deliberately left untouched: the ledger row
+        is the source of truth for catalog membership, while the import cache
+        remains available for recovery and de-duplication.
+        """
+        with self.db.write_transaction() as conn:
+            self._fetch_sku_row(conn, sku_id)
+            target = conn.execute(
+                "SELECT * FROM sku_media WHERE media_id = ? AND sku_id = ?;",
+                (media_id, sku_id),
+            ).fetchone()
+            if target is None:
+                raise SkuNotFoundError(f"Media not found for {sku_id}: {media_id}")
+            count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM sku_media WHERE sku_id = ?;", (sku_id,)
+                ).fetchone()[0]
+            )
+            if count <= 1:
+                raise ValueError("최소 1장의 사진이 필요합니다")
+            conn.execute(
+                "DELETE FROM sku_media WHERE media_id = ? AND sku_id = ?;",
+                (media_id, sku_id),
+            )
+            remaining = conn.execute(
+                """
+                SELECT * FROM sku_media
+                WHERE sku_id = ?
+                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                """,
+                (sku_id,),
+            ).fetchall()
+            if remaining and not any(bool(row["is_primary"]) for row in remaining):
+                conn.execute(
+                    "UPDATE sku_media SET is_primary = 1 WHERE media_id = ?;",
+                    (str(remaining[0]["media_id"]),),
+                )
+            for sort_order, row in enumerate(remaining, start=1):
+                conn.execute(
+                    "UPDATE sku_media SET sort_order = ? WHERE media_id = ?;",
+                    (sort_order, str(row["media_id"])),
+                )
+            updated = conn.execute(
+                """
+                SELECT * FROM sku_media
+                WHERE sku_id = ?
+                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                """,
+                (sku_id,),
+            ).fetchall()
+            return tuple(row_to_sku_media(row) for row in updated)
+
     def transfer_media(
         self,
         source_sku_id: str,
