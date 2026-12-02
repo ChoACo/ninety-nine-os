@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from nnos.bootstrap import NnosRuntime
+from nnos.channels.base import (
+    ChannelAdapter,
+    MutationOutcome,
+    PublishOutcome,
+    PublishRequest,
+    SoldSignal,
+)
+from nnos.channels.registry import ChannelRegistry
+from nnos.domain.enums import (
+    BandRotationStatus,
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    MediaRole,
+    OutboxJobType,
+    ShotType,
+    SkuState,
+    StorageTier,
+)
+from nnos.ledger.band_rotation_repo import BandRotationRepository
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.orchestrator.cross_channel_lock import OutboxDispatcher
+from nnos.orchestrator.intake_pipeline import IntakeResult
+from nnos.transports.base import TransportHealth, TransportKind
+
+
+class _SleepGuard:
+    @contextmanager
+    def critical_section(self, _name: str):
+        yield
+
+
+class _PublishAdapter(ChannelAdapter[Any]):
+    def __init__(self, channel: ChannelCode) -> None:
+        super().__init__(
+            channel_code=channel,
+            account_id="default",
+            transport=SimpleNamespace(kind=TransportKind.WEB_CDP),
+        )
+        self.request: PublishRequest | None = None
+
+    def publish(self, request: PublishRequest) -> PublishOutcome:
+        self.request = request
+        if self.channel_code == ChannelCode.BAND:
+            return PublishOutcome.verified_reserved(
+                remote_listing_id="reserved://default/2026-12-04T10:00:00+09:00/item",
+                channel_payload={"body_text": "M 테스트\n10.000"},
+            )
+        return PublishOutcome.verified_active(
+            remote_listing_id=f"{self.channel_code.value}-remote-1",
+            remote_url=f"https://{self.channel_code.value}.example/item/1",
+        )
+
+    def update_price(self, _listing: object, _new_price_krw: int) -> MutationOutcome:
+        return MutationOutcome.verified_ok()
+
+    def sync_sold(self, _active_listings: object = ()) -> tuple[SoldSignal, ...]:
+        return ()
+
+    def delist(self, _listing: object, *, reason: str = "") -> MutationOutcome:
+        return MutationOutcome.verified_ok(detail=reason)
+
+    def health_check(self) -> TransportHealth:
+        return TransportHealth(
+            kind=TransportKind.WEB_CDP,
+            transport_id=f"test:{self.channel_code.value}",
+            connected=True,
+            target_ready=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("channel", "expected_state", "expected_listing_status"),
+    [
+        (ChannelCode.BUNJANG, SkuState.LISTED, ListingStatus.ACTIVE),
+        (ChannelCode.FRUITS, SkuState.LISTED, ListingStatus.ACTIVE),
+        (ChannelCode.BAND, SkuState.ROTATING, ListingStatus.RESERVED),
+    ],
+)
+def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
+    tmp_path: Path,
+    channel: ChannelCode,
+    expected_state: SkuState,
+    expected_listing_status: ListingStatus,
+) -> None:
+    with LedgerDatabase(tmp_path / f"{channel.value}.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code=f"NN-{channel.value.upper()}-PUBLISH",
+            content_uid=f"content-{channel.value}",
+            title="[M] 테스트 코트",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+            band_list_price_krw=10_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="TEST_PHOTOGRAPHED",
+            actor="test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="TEST_ANALYZED",
+            actor="test",
+        )
+        repo = SkuRepository(db)
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        original = media_dir / "front-original.jpg"
+        studio = media_dir / "front-studio.jpg"
+        detail = media_dir / "detail.jpg"
+        vton = media_dir / "virtual-tryon.jpg"
+        for path in (original, studio, detail, vton):
+            path.write_bytes(path.name.encode())
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(original),
+            original_sha256="a" * 64,
+            shot_type=ShotType.FRONT,
+            sort_order=0,
+            is_primary=True,
+        )
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(studio),
+            original_sha256="b" * 64,
+            shot_type=ShotType.FRONT,
+            media_role=MediaRole.STUDIO_SHADOW,
+            sort_order=8,
+            storage_tier=StorageTier.HOT_SSD,
+        )
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(detail),
+            original_sha256="c" * 64,
+            shot_type=ShotType.DETAIL,
+            sort_order=1,
+        )
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(vton),
+            original_sha256="e" * 64,
+            shot_type=ShotType.FRONT,
+            media_role=MediaRole.STUDIO_VTON,
+            sort_order=9,
+        )
+
+        listing = ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=channel,
+            account_id="default",
+            listed_price_krw=10_000 if channel == ChannelCode.BAND else 25_000,
+        )
+        outbox = OutboxRepository(db)
+        payload: dict[str, Any] = {
+            "price_krw": listing.listed_price_krw,
+            "title": sku.title,
+            "extra_payload": {"dry_run": False},
+        }
+        if channel == ChannelCode.BAND:
+            payload["scheduled_for_kst"] = "2026-12-04T10:00:00+09:00"
+        job, _created = outbox.enqueue(
+            idempotency_key=f"publish:{listing.listing_id}",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            channel_code=channel,
+            account_id="default",
+            listing_id=listing.listing_id,
+            payload=payload,
+        )
+        adapter = _PublishAdapter(channel)
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        dispatcher = OutboxDispatcher(
+            uow,
+            outbox,
+            registry,
+            _SleepGuard(),  # type: ignore[arg-type]
+        )
+
+        report = dispatcher.drain(
+            max_jobs=1,
+            worker_id="channel-test",
+            job_types=(OutboxJobType.PUBLISH,),
+            job_id=job.job_id,
+        )
+
+        assert report.completed == (job.job_id,), outbox.get_job(job.job_id).last_error
+        assert adapter.request is not None
+        assert adapter.request.media_paths[0] == studio
+        assert vton not in adapter.request.media_paths
+        if channel == ChannelCode.FRUITS:
+            assert adapter.request.extra_payload["dry_run"] is False
+        saved_listing = ListingRepository(db).get_listing(listing.listing_id)
+        assert saved_listing is not None
+        assert saved_listing.listing_status == expected_listing_status
+        assert saved_listing.remote_listing_id is not None
+        if channel == ChannelCode.BAND:
+            assert saved_listing.remote_url is None
+            assert saved_listing.remote_listing_id.startswith("reserved://")
+        else:
+            assert saved_listing.remote_url is not None
+        assert SkuRepository(db).get_sku(sku.sku_id).state == expected_state  # type: ignore[union-attr]
+        if channel == ChannelCode.BAND:
+            rotation = BandRotationRepository(db).get_rotation(sku.sku_id)
+            assert rotation is not None
+            assert rotation.rotation_status == BandRotationStatus.SCHEDULED
+            assert rotation.band_body_text == "M 테스트\n10.000"
+
+
+def test_studio_channel_action_dispatches_real_adapter_and_updates_ledger(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "studio-action.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code="NN-STUDIO-DISPATCH",
+            content_uid="content-studio-dispatch",
+            title="[M] 테스트 코트",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="TEST_PHOTOGRAPHED",
+            actor="test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="TEST_ANALYZED",
+            actor="test",
+        )
+        front = tmp_path / "studio-front.jpg"
+        front.write_bytes(b"front")
+        SkuRepository(db).add_media(
+            sku_id=sku.sku_id,
+            original_path=str(front),
+            original_sha256="d" * 64,
+            shot_type=ShotType.FRONT,
+            media_role=MediaRole.STUDIO_SHADOW,
+            sort_order=0,
+            is_primary=True,
+        )
+        adapter = _PublishAdapter(ChannelCode.BUNJANG)
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        outbox = OutboxRepository(db)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.outbox_dispatcher = OutboxDispatcher(
+            uow,
+            outbox,
+            registry,
+            _SleepGuard(),  # type: ignore[arg-type]
+        )
+
+        message = runtime.prepare_channel_listing(sku.sku_id, "bunjang")
+
+        assert "출고 완료" in message
+        assert adapter.request is not None
+        assert adapter.request.media_paths[0] == front
+        saved_sku = SkuRepository(db).get_sku(sku.sku_id)
+        assert saved_sku is not None and saved_sku.state == SkuState.LISTED
+        listings = ListingRepository(db).list_for_sku(sku.sku_id)
+        assert len(listings) == 1
+        assert listings[0].listing_status == ListingStatus.ACTIVE
+        assert listings[0].remote_listing_id == "bunjang-remote-1"
+        assert listings[0].remote_url == "https://bunjang.example/item/1"
+
+
+def test_new_intake_screen_dispatches_its_created_publish_jobs(tmp_path: Path) -> None:
+    with LedgerDatabase(tmp_path / "intake-dispatch.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code="NN-INTAKE-DISPATCH",
+            content_uid="content-intake-dispatch",
+            title="[M] 테스트 코트",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="TEST_PHOTOGRAPHED",
+            actor="test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="TEST_ANALYZED",
+            actor="test",
+        )
+        draft = ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            listed_price_krw=25_000,
+        )
+        outbox = OutboxRepository(db)
+        job, _created = outbox.enqueue(
+            idempotency_key=f"publish:{draft.listing_id}",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            listing_id=draft.listing_id,
+            payload={"price_krw": 25_000, "extra_payload": {"dry_run": False}},
+        )
+        adapter = _PublishAdapter(ChannelCode.BUNJANG)
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.intake_pipeline = SimpleNamespace(
+            ingest_garment_groups=lambda _groups, **_kwargs: IntakeResult(
+                created_sku_ids=(sku.sku_id,),
+                outbox_job_ids=(job.job_id,),
+            )
+        )
+        runtime.outbox_dispatcher = OutboxDispatcher(
+            uow,
+            outbox,
+            registry,
+            _SleepGuard(),  # type: ignore[arg-type]
+        )
+        folder = tmp_path / "intake"
+        folder.mkdir()
+        Image.new("RGB", (32, 48), (40, 50, 60)).save(folder / "front.jpg")
+
+        result = runtime.run_intake(
+            {"photo_directory": folder, "target_channels": [ChannelCode.BUNJANG.value]}
+        )
+
+        assert result["intake"].created_sku_ids == (sku.sku_id,)
+        assert result["dispatch_reports"][0].completed == (job.job_id,)
+        saved = ListingRepository(db).get_listing(draft.listing_id)
+        assert saved is not None and saved.listing_status == ListingStatus.ACTIVE
+        assert saved.remote_listing_id == "bunjang-remote-1"
+        assert SkuRepository(db).get_sku(sku.sku_id).state == SkuState.LISTED  # type: ignore[union-attr]

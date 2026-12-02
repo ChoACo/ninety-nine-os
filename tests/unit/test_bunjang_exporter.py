@@ -143,6 +143,63 @@ def test_stage_bundle_copies_files_and_ah_exactly_matches_staging(tmp_path: Path
     assert all(path.parent == bundle.root / "images" for path in bundle.image_paths)
 
 
+def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary(
+    tmp_path: Path,
+) -> None:
+    original = tmp_path / "front-original.jpg"
+    shadow = tmp_path / "front-studio.jpg"
+    detail = tmp_path / "detail.jpg"
+    for path in (original, shadow, detail):
+        path.write_bytes(path.name.encode())
+    sku = _sku()
+    media = (
+        SkuMedia(
+            media_id="original-front",
+            sku_id=sku.sku_id,
+            sort_order=0,
+            shot_type=ShotType.FRONT,
+            original_path=str(original),
+            original_sha256="a" * 64,
+            is_primary=True,
+        ),
+        SkuMedia(
+            media_id="studio-front",
+            sku_id=sku.sku_id,
+            sort_order=10,
+            shot_type=ShotType.FRONT,
+            original_path=str(shadow),
+            original_sha256="b" * 64,
+            media_role=MediaRole.STUDIO_SHADOW,
+            studio_path=str(shadow),
+        ),
+        SkuMedia(
+            media_id="detail",
+            sku_id=sku.sku_id,
+            sort_order=1,
+            shot_type=ShotType.DETAIL,
+            original_path=str(detail),
+            original_sha256="c" * 64,
+        ),
+    )
+
+    bundle = stage_upload_bundle(
+        [_request(sku, (original, shadow, detail))],
+        output_root=tmp_path / "stage",
+        media_by_sku={sku.sku_id: media},
+    )
+
+    assert bundle.image_paths[0].stem == "front-studio"
+    workbook = load_workbook(bundle.excel_path, read_only=True, data_only=True)
+    try:
+        names = [
+            name.strip()
+            for name in str(workbook.active.cell(DATA_START_ROW, 34).value).split(",")
+        ]
+    finally:
+        workbook.close()
+    assert names[0] == bundle.image_paths[0].name
+
+
 def test_staged_file_name_collision_is_resolved_without_overwriting(tmp_path: Path) -> None:
     a = tmp_path / "a"
     b = tmp_path / "b"
@@ -171,6 +228,7 @@ def test_non_clothing_category_removes_leading_etc_title_marker(tmp_path: Path) 
         gender_target=GenderTarget.MEN,
         size="기타",
         description="상태 좋은 가방입니다.",
+        base_list_price_krw=500,
     )
     workbook_path = export_bunjang_excel(
         [sku],

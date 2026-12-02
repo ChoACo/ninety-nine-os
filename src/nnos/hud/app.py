@@ -319,8 +319,18 @@ class MissionControlWindow(QMainWindow):
             return
         self.intake.run_button.setEnabled(False)
         try:
-            self._intake_command(payload)
-            self.intake.status_label.setText("완료")
+            result = self._intake_command(payload)
+            if isinstance(result, dict):
+                intake_result = result.get("intake")
+                reports = result.get("dispatch_reports", ())
+                created = len(getattr(intake_result, "created_sku_ids", ()))
+                completed = sum(len(getattr(report, "completed", ())) for report in reports)
+                quarantined = sum(len(getattr(report, "quarantined", ())) for report in reports)
+                self.intake.status_label.setText(
+                    f"사입 {created}벌 · 채널 출고 {completed}건 · 확인 필요 {quarantined}건"
+                )
+            else:
+                self.intake.status_label.setText("완료")
         except Exception as exc:
             self.intake.status_label.setText(f"{type(exc).__name__}: {exc}")
         finally:

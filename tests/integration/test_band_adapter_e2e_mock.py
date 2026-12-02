@@ -1229,6 +1229,9 @@ def test_publish_dry_run_vs_live_reserved_and_30_post_cap_and_timeout_quarantine
     )
     sku = _make_sku("sku_pub_01", brand="폴로", size="L", price_krw=10_000)
     photos = _create_test_photos(tmp_path, count=4, prefix="polo")
+    studio_front = tmp_path / "polo_front_studio.jpg"
+    studio_front.write_bytes(b"studio-shadow-front")
+    upload_photos = (studio_front, *photos[1:])
 
     # Pre-seed 1 existing scheduled post with identical body+time to exercise multiset row-diff!
     harness.state.scheduled_posts.append(
@@ -1246,7 +1249,7 @@ def test_publish_dry_run_vs_live_reserved_and_30_post_cap_and_timeout_quarantine
         channel_code=ChannelCode.BAND,
         account_id="default",
         price_krw=10_000,
-        media_paths=photos,
+        media_paths=upload_photos,
         idempotency_key="pub:sku_pub_01:band:default:2026-12-02",
         scheduled_for_kst="2026-12-02T10:00:00+09:00",
     )
@@ -1292,6 +1295,8 @@ def test_publish_dry_run_vs_live_reserved_and_30_post_cap_and_timeout_quarantine
     assert Path(live_outcome.channel_payload["confirmation_screenshot"]).is_file()
     assert harness.state.reserve_submit_clicks == 1
     assert len(harness.state.scheduled_posts) == 2
+    assert harness.state.scheduled_posts[-1].photos[0] == str(studio_front)
+    assert harness.state.scheduled_posts[-1].body_text == "L 폴로\n10.000"
 
     # --- 4. Post-submit verification timeout -> RECONCILE_REQUIRED + forensics + ZERO retry ---
     harness.state.keep_reserved_count_stale_after_submit = True

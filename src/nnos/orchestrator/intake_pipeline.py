@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,7 +23,7 @@ from nnos.domain.categories import (
     is_size_exempt_category,
     resolve_category_id,
 )
-from nnos.domain.entities import PRIORITY_PUBLISH
+from nnos.domain.entities import KST, PRIORITY_PUBLISH, kst_now
 from nnos.domain.enums import (
     BudgetBucket,
     ChannelCode,
@@ -63,6 +64,15 @@ _SHOT_SORT_PRIORITY: dict[ShotType, int] = {
     ShotType.ETC: 7,
     ShotType.UNKNOWN: 8,
 }
+
+
+def _next_band_schedule(now: datetime | None = None) -> str:
+    current = now or kst_now()
+    current = current.replace(tzinfo=KST) if current.tzinfo is None else current.astimezone(KST)
+    candidate = datetime.combine(current.date() + timedelta(days=1), time(hour=10), tzinfo=KST)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate.isoformat(timespec="seconds")
 
 
 def _catalog_title(
@@ -658,7 +668,7 @@ class IntakePipeline:
 
         listing_ids: list[str] = []
         job_ids: list[str] = []
-        sku_payload = {
+        sku_payload: dict[str, Any] = {
             "sku_id": sku.sku_id,
             "sku_code": sku_code,
             "title": title,
@@ -674,12 +684,18 @@ class IntakePipeline:
             ],
         }
         for channel in target_channels:
+            channel_payload = {
+                **sku_payload,
+                "extra_payload": {"dry_run": False},
+            }
+            if channel == ChannelCode.BAND:
+                channel_payload["scheduled_for_kst"] = _next_band_schedule()
             listing = self._listings.create_listing(
                 sku_id=sku.sku_id,
                 channel_code=channel,
                 listed_price_krw=price,
                 listing_status=ListingStatus.DRAFT,
-                channel_payload=sku_payload,
+                channel_payload=channel_payload,
             )
             listing_ids.append(listing.listing_id)
             job, _created = self._outbox.enqueue(
@@ -690,7 +706,7 @@ class IntakePipeline:
                 priority=PRIORITY_PUBLISH,
                 account_id="default",
                 listing_id=listing.listing_id,
-                payload=sku_payload,
+                payload=channel_payload,
             )
             job_ids.append(job.job_id)
 

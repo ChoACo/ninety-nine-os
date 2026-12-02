@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from bs4 import BeautifulSoup
 
 from nnos.channels.base import PublishRequest
@@ -630,6 +631,43 @@ def test_manage_selectors_match_captured_read_and_edit_dom() -> None:
     assert len(save_buttons) == 1
     editable_price = edit.select_one(MANAGE_ROWS_SELECTOR).select_one(MANAGE_PRICE_INPUT_SELECTOR)
     assert editable_price is not None and editable_price.get("readonly") is None
+
+
+def test_registered_bunjang_ids_are_resolved_from_new_exact_title_price_rows() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
+    before = BunjangAdapter._managed_product_rows(page)
+    assert before is not None and len(before) == 2
+    first_id, first_title, first_price = before[0]
+    second_id, second_title, second_price = before[1]
+    after = [
+        *before,
+        ("new-101", "새 상품 코트", 42_000),
+        ("new-102", "새 상품 셔츠", 18_000),
+        ("new-103", "새 상품 팬츠", 22_000),
+    ]
+
+    resolved = BunjangAdapter._match_new_product_ids(
+        [
+            ("새 상품 코트", 42_000),
+            ("새 상품 셔츠", 18_000),
+            ("새 상품 팬츠", 22_000),
+        ],
+        before,
+        after,
+    )
+
+    assert resolved == ("new-101", "new-102", "new-103")
+    assert first_id and first_title and first_price > 0
+    assert second_id and second_title and second_price > 0
+
+
+def test_registered_bunjang_duplicate_title_price_cannot_be_guessed_to_a_sku() -> None:
+    with pytest.raises(RuntimeError, match="유일하게 대조"):
+        BunjangAdapter._match_new_product_ids(
+            [("같은 상품", 20_000), ("같은 상품", 20_000)],
+            (),
+            (("new-1", "같은 상품", 20_000), ("new-2", "같은 상품", 20_000)),
+        )
 
 
 def test_sync_sold_reads_only_sale_complete_table_rows() -> None:

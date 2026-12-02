@@ -367,6 +367,30 @@ def test_brand_autocomplete_uses_measured_brand_suggestion_not_arbitrary_text() 
     assert page.selected_brand_id == "brand-Nike"
 
 
+def test_brand_autocomplete_retries_korean_candidate_after_english_miss() -> None:
+    soup = BeautifulSoup(
+        Path("tests/fixtures/dom/fruits_brand_dropdown_dom.html").read_text(encoding="utf-8"),
+        "html.parser",
+    )
+    label = soup.select_one(BRAND_SUGGESTION_LABEL_SELECTOR)
+    assert label is not None
+    label.string = "나이키"
+    page = _CapturedBrandPage(soup)
+
+    selected = FruitsAdapter._pick_brand(
+        page,
+        {
+            "brand_search_query": "NIKE",
+            "brand_candidates": ["NIKE", "나이키"],
+        },
+    )  # type: ignore[arg-type]
+
+    assert selected
+    assert page.filled_query == "나이키"
+    assert page.clicked_labels == ["나이키"]
+    assert page.selected_brand_id == "brand-나이키"
+
+
 class _FruitsOperationLocator:
     def __init__(
         self,

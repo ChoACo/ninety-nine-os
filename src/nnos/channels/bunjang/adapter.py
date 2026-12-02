@@ -41,6 +41,7 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_HEADERS_SELECTOR,
     MANAGE_NAME_INPUT_SELECTOR,
     MANAGE_PRICE_INPUT_SELECTOR,
+    MANAGE_PRODUCT_ID_BUTTON_SELECTOR,
     MANAGE_ROW_CHECKBOX_SELECTOR,
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
@@ -322,6 +323,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             template_path=self._template_path,
         )
         submitted = False
+        existing_managed: list[tuple[str, str, int]] | None = None
         try:
             with self.transport.acquire_session("bunjang_publish"):
                 self.transport.ensure_single_tab()
@@ -330,11 +332,23 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     page.goto(DEFAULT_BUNJANG_URL)
                 if not self._has_heading(page, MASS_UPLOAD_HEADING):
                     raise RuntimeError("상품 일괄등록 화면을 확인하지 못했습니다.")
+                if not dry_run:
+                    existing_managed = self._managed_product_rows(page)
+                    if existing_managed is not None:
+                        page.goto(DEFAULT_BUNJANG_URL)
+                        if not self._has_heading(page, MASS_UPLOAD_HEADING):
+                            raise RuntimeError(
+                                "상품번호 사전 확인 후 일괄등록 화면을 다시 열지 못했습니다."
+                            )
                 submit_phase = {"value": False}
                 if hasattr(page, "on"):
 
                     def handle_dialog(dialog: Any) -> None:
                         if submit_phase["value"]:
+                            dialog.accept()
+                        elif str(getattr(dialog, "type", "")) == "alert":
+                            # Seller upload acknowledgements are informational. A
+                            # pre-submit confirm must still be dismissed fail-closed.
                             dialog.accept()
                         else:
                             dialog.dismiss()
@@ -384,19 +398,45 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 if not self._wait_for_empty_queue(page):
                     raise TimeoutError("제출 후 대기 행 0개를 확인하지 못했습니다.")
                 published_at = kst_now_iso()
+                remote_ids: tuple[str, ...] | None = None
+                if existing_managed is not None:
+                    after_managed = self._managed_product_rows(page, wait_for_rows=True)
+                    if after_managed is None:
+                        raise RuntimeError("번개장터 등록 결과의 상품번호를 확인하지 못했습니다.")
+                    remote_ids = self._match_new_product_ids(
+                        self._expected_workbook_products(bundle.excel_path, len(requests)),
+                        existing_managed,
+                        after_managed,
+                    )
+                if remote_ids is None:
+                    return tuple(
+                        PublishOutcome(
+                            succeeded=True,
+                            verified=True,
+                            listing_status=ListingStatus.ACTIVE,
+                            published_at=published_at,
+                            channel_payload={
+                                "batch_id": bundle.batch_id,
+                                "excel_path": str(bundle.excel_path),
+                                "preview_path": str(preview_path),
+                                "remote_id_unavailable_in_transport": True,
+                            },
+                        )
+                        for _ in requests
+                    )
                 return tuple(
-                    PublishOutcome(
-                        succeeded=True,
-                        verified=True,
-                        listing_status=ListingStatus.ACTIVE,
+                    PublishOutcome.verified_active(
+                        remote_listing_id=remote_id,
+                        remote_url=f"https://m.bunjang.co.kr/products/{remote_id}",
                         published_at=published_at,
                         channel_payload={
                             "batch_id": bundle.batch_id,
                             "excel_path": str(bundle.excel_path),
                             "preview_path": str(preview_path),
+                            "remote_listing_id": remote_id,
                         },
                     )
-                    for _ in requests
+                    for remote_id in remote_ids
                 )
         except Exception as exc:
             try:
@@ -642,6 +682,101 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         if any(labels.count(label) != 1 for label in required):
             raise RuntimeError(f"번개장터 관리 테이블 열 제목이 DOM 계약과 다릅니다: {labels!r}")
         return {label: labels.index(label) for label in required}
+
+    @classmethod
+    def _managed_product_rows(
+        cls, page: Any, *, wait_for_rows: bool = False
+    ) -> list[tuple[str, str, int]] | None:
+        """Read exact seller IDs/title/prices; ``None`` only for minimal test doubles."""
+        if not callable(getattr(page, "goto", None)):
+            return None
+        page.goto(BUNJANG_MANAGE_URL)
+        table = page.locator(MANAGE_TABLE_SELECTOR)
+        table_wait = getattr(table, "wait_for", None)
+        if callable(table_wait):
+            table_wait(state="visible", timeout=15_000)
+        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        header_wait = getattr(headers, "first", headers)
+        header_wait_fn = getattr(header_wait, "wait_for", None)
+        if callable(header_wait_fn):
+            header_wait_fn(state="attached", timeout=15_000)
+        columns = cls._manage_columns(page)
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        if wait_for_rows:
+            deadline = time.monotonic() + 30.0
+            while rows.count() == 0 and time.monotonic() < deadline:
+                page.wait_for_timeout(200)
+            if rows.count() == 0:
+                raise TimeoutError("번개장터 상품 관리 목록에 신규 행이 나타나지 않았습니다.")
+        products: list[tuple[str, str, int]] = []
+        for index in range(rows.count()):
+            row = rows.nth(index)
+            cells = row.locator(MANAGE_CELLS_SELECTOR)
+            id_button = row.locator(MANAGE_PRODUCT_ID_BUTTON_SELECTOR)
+            remote_id = (
+                id_button.inner_text().strip()
+                if id_button.count() == 1
+                else cells.nth(columns["상품번호"]).inner_text().strip()
+            )
+            if not remote_id:
+                continue
+            title = cls._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR)
+            price = cls._parse_krw(cls._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR))
+            products.append((remote_id, title, price))
+        return products
+
+    @staticmethod
+    def _expected_workbook_products(
+        excel_path: Path, expected_count: int
+    ) -> list[tuple[str, int]]:
+        from openpyxl import load_workbook  # type: ignore[import-untyped]
+
+        workbook = load_workbook(excel_path, read_only=True, data_only=True)
+        try:
+            sheet = workbook.active
+            result: list[tuple[str, int]] = []
+            for row_number in range(6, 6 + expected_count):
+                title = str(sheet.cell(row_number, 1).value or "").strip()
+                raw_price = sheet.cell(row_number, 25).value
+                if not title or isinstance(raw_price, bool) or not isinstance(raw_price, int):
+                    raise RuntimeError(
+                        f"번개장터 업로드 엑셀 {row_number}행의 상품명/가격을 검증하지 못했습니다."
+                    )
+                result.append((title, raw_price))
+            return result
+        finally:
+            workbook.close()
+
+    @staticmethod
+    def _match_new_product_ids(
+        expected: Sequence[tuple[str, int]],
+        before: Sequence[tuple[str, str, int]],
+        after: Sequence[tuple[str, str, int]],
+    ) -> tuple[str, ...]:
+        """Pair each uploaded title/price with exactly one newly visible seller ID."""
+        prior_ids = {remote_id for remote_id, _title, _price in before}
+        remaining: dict[tuple[str, int], list[str]] = {}
+        for remote_id, title, price in after:
+            if remote_id not in prior_ids:
+                remaining.setdefault((title.strip(), price), []).append(remote_id)
+        expected_counts: dict[tuple[str, int], int] = {}
+        for title, price in expected:
+            key = (title.strip(), price)
+            expected_counts[key] = expected_counts.get(key, 0) + 1
+        for key, expected_count in expected_counts.items():
+            candidates = remaining.get(key, [])
+            if expected_count != 1 or len(candidates) != 1:
+                raise RuntimeError(
+                    "번개장터 등록 후 상품번호를 SKU와 유일하게 대조하지 못했습니다: "
+                    f"{key[0]!r} / {key[1]}원 / 요청 {expected_count}개 / 후보 {candidates!r}"
+                )
+        resolved = [
+            remaining[(title.strip(), price)].pop()
+            for title, price in expected
+        ]
+        if any(remaining.values()):
+            raise RuntimeError("번개장터 등록 결과에 요청하지 않은 신규 상품 행이 있습니다.")
+        return tuple(resolved)
 
     @staticmethod
     def _find_manage_row(page: Any, remote_id: str, columns: Mapping[str, int]) -> Any | None:

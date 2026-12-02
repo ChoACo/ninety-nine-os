@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +24,13 @@ from nnos.domain.entities import (
     kst_now,
 )
 from nnos.domain.enums import (
+    BandRotationStatus,
+    ChannelCode,
     ListingStatus,
     OutboxJobType,
+    SkuState,
 )
+from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -126,6 +130,7 @@ class OutboxDispatcher:
         self._clock = clock
         self._listings = ListingRepository(unit_of_work.db)
         self._skus = SkuRepository(unit_of_work.db)
+        self._rotations = BandRotationRepository(unit_of_work.db)
 
     def drain(
         self,
@@ -133,6 +138,7 @@ class OutboxDispatcher:
         *,
         worker_id: str = "evening-daemon",
         job_types: Sequence[OutboxJobType] | None = None,
+        job_id: str | None = None,
     ) -> DispatchReport:
         """Claim and dispatch jobs in priority order, isolating ambiguity immediately."""
         if max_jobs < 0:
@@ -146,6 +152,7 @@ class OutboxDispatcher:
                 worker_id=worker_id,
                 now=now,
                 job_types=job_types,
+                job_id=job_id,
             )
             if job is None:
                 break
@@ -214,21 +221,11 @@ class OutboxDispatcher:
                 scheduled_for_kst=_payload_str_or_none(job.payload, "scheduled_for_kst"),
                 title_override=_payload_str_or_none(job.payload, "title"),
                 body_override=_payload_str_or_none(job.payload, "body"),
-                extra_payload=_payload_dict(job.payload, "extra_payload"),
+                extra_payload=self._publish_extra_payload(job),
             )
             publish_result = adapter.publish(request)
             if _is_verified_success(publish_result):
-                self._uow.upsert_channel_listing(
-                    sku_id=job.sku_id,
-                    channel_code=job.channel_code,
-                    account_id=job.account_id,
-                    listed_price_krw=request.price_krw,
-                    listing_status=publish_result.listing_status,
-                    remote_listing_id=publish_result.remote_listing_id,
-                    remote_url=publish_result.remote_url,
-                    channel_payload=publish_result.channel_payload,
-                    now=publish_result.published_at or now,
-                )
+                self._record_publish_success(job, request, publish_result, now=now)
             return publish_result
         raise ValueError(f"Unsupported outbox job type: {job.job_type.value}")
 
@@ -247,12 +244,129 @@ class OutboxDispatcher:
             rows = conn.execute(
                 """
                 SELECT original_path FROM sku_media
-                WHERE sku_id = ? AND storage_tier = 'HOT_SSD'
-                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                WHERE sku_id = ?
+                  AND storage_tier = 'HOT_SSD'
+                  AND media_role != 'STUDIO_VTON'
+                ORDER BY
+                    (media_role = 'STUDIO_SHADOW' AND shot_type = 'FRONT') DESC,
+                    is_primary DESC,
+                    sort_order ASC,
+                    media_id ASC;
                 """,
                 (sku_id,),
             ).fetchall()
         return tuple(Path(str(row["original_path"])) for row in rows)
+
+    @staticmethod
+    def _publish_extra_payload(job: OutboxJob) -> dict[str, Any]:
+        extra = _payload_dict(job.payload, "extra_payload")
+        # PUBLISH outbox jobs are explicit production submissions. Fruits uses
+        # preview mode only when a caller deliberately sets dry_run=True.
+        if job.channel_code == ChannelCode.FRUITS:
+            extra.setdefault("dry_run", False)
+        return extra
+
+    def _record_publish_success(
+        self,
+        job: OutboxJob,
+        request: PublishRequest,
+        outcome: PublishOutcome,
+        *,
+        now: str,
+    ) -> None:
+        """Atomically persist the real remote identity and SKU publish lifecycle."""
+        with self._uow.db.write_transaction():
+            self._uow.upsert_channel_listing(
+                sku_id=job.sku_id,
+                channel_code=job.channel_code,
+                account_id=job.account_id,
+                listing_id=job.listing_id,
+                listed_price_krw=request.price_krw,
+                listing_status=outcome.listing_status,
+                remote_listing_id=outcome.remote_listing_id,
+                remote_url=outcome.remote_url,
+                channel_payload=outcome.channel_payload,
+                now=outcome.published_at or now,
+            )
+            current = self._skus.get_sku(job.sku_id)
+            if current is None:
+                raise ValueError(f"Published SKU disappeared: {job.sku_id}")
+            target_state = (
+                SkuState.ROTATING
+                if job.channel_code == ChannelCode.BAND
+                or current.state == SkuState.ROTATING
+                else SkuState.LISTED
+            )
+            if current.state != target_state:
+                self._uow.transition_sku_state(
+                    job.sku_id,
+                    target_state,
+                    event_type=(
+                        "SKU_BAND_RESERVED"
+                        if target_state == SkuState.ROTATING
+                        else "SKU_LISTED"
+                    ),
+                    actor=f"outbox_publish:{job.channel_code.value}",
+                    payload={
+                        "listing_id": job.listing_id,
+                        "remote_listing_id": outcome.remote_listing_id,
+                        "remote_url": outcome.remote_url,
+                        "listing_status": outcome.listing_status.value,
+                    },
+                )
+            if job.channel_code == ChannelCode.BAND:
+                self._record_band_reservation(job, request, outcome, now=now)
+
+    def _record_band_reservation(
+        self,
+        job: OutboxJob,
+        request: PublishRequest,
+        outcome: PublishOutcome,
+        *,
+        now: str,
+    ) -> None:
+        scheduled_raw = _payload_str_or_none(job.payload, "scheduled_for_kst")
+        if not scheduled_raw:
+            raise ValueError("Verified BAND reservation has no scheduled_for_kst")
+        scheduled = datetime.fromisoformat(scheduled_raw)
+        if scheduled.tzinfo is None:
+            raise ValueError("BAND scheduled_for_kst must include a timezone")
+        scheduled = scheduled.astimezone(KST)
+        expires_at = (scheduled + timedelta(days=14)).isoformat()
+        body_text = str(
+            outcome.channel_payload.get("body_text")
+            or job.payload.get("body")
+            or ""
+        )
+        current = self._rotations.get_rotation(job.sku_id)
+        next_slot = "slot2" if job.account_id == "default" else "default"
+        if current is None:
+            self._rotations.create_rotation(
+                job.sku_id,
+                rotation_status=BandRotationStatus.SCHEDULED,
+                next_account_slot=next_slot,
+                exposure_count=1,
+                first_posted_at=scheduled.isoformat(),
+                last_posted_at=scheduled.isoformat(),
+                cooldown_until_kst=(scheduled + timedelta(days=2)).isoformat(),
+                expires_at_kst=expires_at,
+                band_body_text=body_text,
+            )
+            return
+        changes: dict[str, object] = {
+            "rotation_status": BandRotationStatus.SCHEDULED,
+            "next_account_slot": next_slot,
+            "band_body_text": body_text or current.band_body_text,
+            "expires_at_kst": current.expires_at_kst or expires_at,
+            "first_posted_at": current.first_posted_at or scheduled.isoformat(),
+        }
+        if current.rotation_status != BandRotationStatus.SCHEDULED:
+            changes.update(
+                exposure_count=current.exposure_count + 1,
+                last_posted_at=scheduled.isoformat(),
+                cooldown_until_kst=(scheduled + timedelta(days=2)).isoformat(),
+            )
+        self._rotations.update_rotation(job.sku_id, now=now, **changes)
 
     def _quarantine(self, job: OutboxJob, worker_id: str, error: str) -> None:
         self._outbox.quarantine_job(
@@ -292,7 +406,7 @@ def _is_verified_success(outcome: MutationOutcome | PublishOutcome) -> bool:
         and not outcome.reconcile_required
         and (
             not isinstance(outcome, PublishOutcome)
-            or outcome.listing_status != ListingStatus.RECONCILE_REQUIRED
+            or outcome.listing_status in {ListingStatus.ACTIVE, ListingStatus.RESERVED}
         )
     )
 

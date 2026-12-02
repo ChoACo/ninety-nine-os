@@ -8,6 +8,7 @@ from typing import Any
 
 from nnos.domain.entities import Sku
 from nnos.domain.enums import GenderTarget
+from nnos.domain.normalization import canonical_brand
 
 FRUITS_COLORS: dict[int, str] = {
     1: "블랙",
@@ -63,11 +64,13 @@ _CATEGORY_RULES: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("패딩", "다운"), "아우터", "패딩"),
     (("코트",), "아우터", "코트"),
     (("후드집업", "후드 집업"), "아우터", "후드집업"),
-    (("데님자켓", "청자켓", "트러커"), "아우터", "데님자켓"),
-    (("가죽자켓", "레더자켓", "라이더자켓"), "아우터", "가죽자켓"),
-    (("블레이저",), "아우터", "블레이저"),
-    (("플리스", "후리스"), "아우터", "플리스"),
-    (("봄버", "블루종"), "아우터", "봄버/블루종"),
+    (("청자켓", "데님자켓", "트러커"), "아우터", "데님자켓"),
+    (("가죽자켓", "레더자켓", "라이더자켓", "무스탕"), "아우터", "가죽자켓"),
+    (("블레이저", "테일러드"), "아우터", "블레이저"),
+    (("플리스", "후리스", "보아", "셰르파", "쉐르파"), "아우터", "플리스"),
+    (("블루종", "봄버", "항공점퍼", "스타디움"), "아우터", "봄버/블루종"),
+    (("조끼", "베스트"), "아우터", "베스트"),
+    (("셋업", "수트", "정장"), "아우터", "셋업"),
     (("져지", "트랙탑"), "아우터", "져지 "),
     (("자켓", "재킷", "점퍼", "바람막이", "아우터"), "아우터", None),
     (("후드",), "상의", "후드티"),
@@ -99,6 +102,7 @@ _CATEGORY_RULES: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("크로스백",), "가방", "크로스백"),
     (("숄더백",), "가방", "숄더백"),
     (("토트백", "에코백"), "가방", "토트백"),
+    (("클러치",), "가방", "클러치"),
     (("가방",), "가방", None),
     (("모자", "볼캡", "야구모자", "스냅백", "캡"), "모자", "캡"),
     (("비니",), "모자", "비니"),
@@ -109,10 +113,13 @@ _CATEGORY_RULES: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("선글라스",), "액세서리", "선글라스"),
     (("안경",), "액세서리", "안경"),
     (("양말",), "액세서리", "양말"),
+    (("넥타이",), "액세서리", "기타(액세서리)"),
     (("키링",), "액세서리", "키링"),
     (("액세서리", "악세사리", "잡화"), "액세서리", None),
     (("신발", "스니커", "운동화"), "신발", "스니커즈"),
     (("부츠", "워커"), "신발", "부츠"),
+    (("플랫", "단화"), "신발", "플랫 슈즈"),
+    (("힐", "펌프스"), "신발", "힐/펌프스"),
     (("구두", "로퍼"), "신발", "구두/로퍼"),
     (("샌들", "슬리퍼"), "신발", "샌들/슬리퍼"),
     (("목걸이",), "주얼리", "목걸이"),
@@ -120,10 +127,23 @@ _CATEGORY_RULES: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("팔찌",), "주얼리", "팔찌"),
     (("귀걸이", "피어싱"), "주얼리", "귀걸이"),
     (("시계",), "주얼리", "시계"),
+    (("주얼리", "쥬얼리"), "주얼리", None),
     (("향수",), "향수", "향수"),
     (("라이프", "가구", "카메라", "책", "소품"), "라이프", None),
     (("굿즈", "피규어"), "굿즈", None),
 )
+
+_MEASUREMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "shoulder": ("shoulder", "shoulder_cm", "shoulder_width", "어깨", "어깨너비"),
+    "chest": ("chest", "chest_cm", "chest_width", "가슴", "가슴단면"),
+    "sleeve": ("sleeve", "sleeve_cm", "sleeve_length", "소매", "소매길이"),
+    "length": ("length", "length_cm", "총장", "기장"),
+    "waist": ("waist", "waist_cm", "허리", "허리단면"),
+    "hip": ("hip", "hips", "엉덩이", "엉덩이단면"),
+    "thigh": ("thigh", "허벅지", "허벅지단면"),
+    "rise": ("rise", "밑위"),
+    "hem": ("hem", "밑단", "밑단단면"),
+}
 
 
 def _text(value: object) -> str:
@@ -244,7 +264,17 @@ def _size(value: object, *, category: str, gender: str) -> tuple[str, list[str]]
                     return mapped, []
         if is_women and number in {44, 55, 66, 77, 88}:
             return {44: "XS", 55: "S", 66: "M", 77: "L", 88: "XL"}[number], []
-        korean = {85: "S", 90: "S", 95: "M", 100: "L", 105: "XL", 110: "XXL", 115: "3XL"}
+        korean = {
+            80: "XS",
+            85: "S",
+            90: "S",
+            95: "M",
+            100: "L",
+            105: "XL",
+            110: "XXL",
+            115: "3XL",
+            120: "4XL",
+        }
         if number in korean:
             return korean[number], []
     accessory = any(
@@ -284,6 +314,31 @@ def _color_id(sku: Sku, sources: Sequence[str]) -> tuple[int | None, list[str]]:
             if alias and alias in masked:
                 return color_id, []
     return None, ["색상을 폼의 1~22 옵션으로 확정할 수 없습니다."]
+
+
+def _brand_candidates(value: object) -> tuple[list[str], str]:
+    raw = _text(value)
+    if not raw:
+        return [], ""
+    canonical = canonical_brand(raw)
+    parts = [part.strip() for part in canonical.split("/") if part.strip()]
+    english = next((part for part in parts if re.search(r"[A-Za-z]", part)), "")
+    candidates = list(dict.fromkeys([english, *parts, canonical, raw]))
+    return [candidate for candidate in candidates if candidate], english or canonical
+
+
+def _measurements(values: Mapping[str, Any]) -> dict[str, Any]:
+    aliases = {
+        alias.casefold(): key
+        for key, names in _MEASUREMENT_ALIASES.items()
+        for alias in names
+    }
+    result: dict[str, Any] = {}
+    for key, value in values.items():
+        if value is None or str(value).strip() == "":
+            continue
+        result[aliases.get(str(key).strip().casefold(), str(key).strip())] = value
+    return result
 
 
 def map_sku_to_fruits(
@@ -362,10 +417,10 @@ def map_sku_to_fruits(
         "size": size,
         "condition": condition,
         "color_id": color_id,
-        "brand_candidates": [_text(sku.brand)] if _text(sku.brand) else [],
-        "brand_search_query": _text(sku.brand),
+        "brand_candidates": _brand_candidates(sku.brand)[0],
+        "brand_search_query": _brand_candidates(sku.brand)[1],
         "brand_id": "",
-        "measurements": dict(sku.measurements),
+        "measurements": _measurements(sku.measurements),
         "price": price,
         "shipping_fee": int(extra.get("shipping_fee", 0)),
         "shipping_fee_island": int(extra.get("shipping_fee_island", 0)),

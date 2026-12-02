@@ -60,6 +60,7 @@ CONDITION_CODES = {
     "사용감 적음": 3,
     "사용감 많음": 4,
     "거의 새것": 2,
+    "중고": 3,
 }
 _ILLEGAL_EXCEL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -134,7 +135,17 @@ def _media_order(
     )
     if explicit_paths and not candidates:
         return [(Path(path), ShotType.UNKNOWN) for path in explicit_paths]
-    primary = next((item for item in candidates if item.is_primary), None)
+    primary = next(
+        (
+            item
+            for item in candidates
+            if item.media_role.value == "STUDIO_SHADOW"
+            and item.shot_type == ShotType.FRONT
+        ),
+        None,
+    )
+    if primary is None:
+        primary = next((item for item in candidates if item.is_primary), None)
     if primary is None:
         primary = next((item for item in candidates if item.shot_type == ShotType.FRONT), None)
     ordered = sorted(
@@ -262,8 +273,20 @@ def _official_row(
         )
     filenames = [path.name for path, _ in _media_order(media, explicit_paths)]
     condition = sku.condition_grade.strip()
-    if condition == "확인 필요":
+    if condition == "확인 필요" or condition not in CONDITION_CODES:
         raise ValueError("상품 상태를 확인한 뒤 상태 항목을 선택해 주세요.")
+    if not sku.category.strip() or sku.category.strip().casefold() in {
+        "기타",
+        "미분류",
+        "unknown",
+    }:
+        raise ValueError("번개장터 세부 카테고리를 확인해 주세요.")
+    if not 2 <= len(str(title).strip()) <= 40:
+        raise ValueError("번개장터 상품명은 2~40자여야 합니다.")
+    if isinstance(price_krw, bool) or not isinstance(price_krw, int) or price_krw < 500:
+        raise ValueError("번개장터 등록 가격은 500원 이상의 정수여야 합니다.")
+    if not 10 <= len(str(description).strip()) <= 2_500:
+        raise ValueError("번개장터 상품 설명은 10~2,500자여야 합니다.")
     return {
         1: _safe_text(title, max_length=40),
         2: category_id,

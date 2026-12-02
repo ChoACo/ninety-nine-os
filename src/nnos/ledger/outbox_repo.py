@@ -138,6 +138,7 @@ class OutboxRepository:
         now: str | None = None,
         lease_seconds: int = 300,
         job_types: Sequence[OutboxJobType] | None = None,
+        job_id: str | None = None,
     ) -> OutboxJob | None:
         """Claim the most urgent PENDING job with an ``IN_FLIGHT`` lease."""
         if not worker_id:
@@ -149,6 +150,12 @@ class OutboxRepository:
 
         type_clause = ""
         params: list[object] = [now_str]
+        job_clause = ""
+        if job_id is not None:
+            if not job_id.strip():
+                raise ValueError("job_id must not be empty when specified")
+            job_clause = " AND job_id = ?"
+            params.append(job_id)
         if job_types is not None:
             if not job_types:
                 return None
@@ -160,6 +167,7 @@ class OutboxRepository:
                 f"""
                 SELECT * FROM outbox_jobs
                 WHERE status = 'PENDING' AND available_at <= ?
+                {job_clause}
                 {type_clause}
                 ORDER BY priority ASC, available_at ASC, created_at ASC, job_id ASC
                 LIMIT 1;

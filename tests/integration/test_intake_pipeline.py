@@ -211,6 +211,10 @@ def test_intake_runs_local_then_intake_bucket_and_enqueues_all_channels(
         assert len(jobs) == 3
         assert all(job.priority == 100 for job in jobs)
         assert all(job.job_type.value == "PUBLISH" for job in jobs)
+        band_job = next(job for job in jobs if job.channel_code == ChannelCode.BAND)
+        fruits_job = next(job for job in jobs if job.channel_code == ChannelCode.FRUITS)
+        assert band_job.payload["scheduled_for_kst"].endswith("+09:00")
+        assert fruits_job.payload["extra_payload"]["dry_run"] is False
 
         duplicate = pipeline.ingest_garment_groups([_photos(tmp_path / "incoming")])
         assert duplicate.created_sku_ids == ()

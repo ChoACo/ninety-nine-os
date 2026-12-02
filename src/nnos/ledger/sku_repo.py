@@ -374,7 +374,11 @@ class SkuRepository:
                 """
                 SELECT * FROM sku_media
                 WHERE sku_id = ?
-                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+                ORDER BY
+                    (media_role = 'STUDIO_SHADOW' AND shot_type = 'FRONT') DESC,
+                    is_primary DESC,
+                    sort_order ASC,
+                    media_id ASC;
                 """,
                 (sku_id,),
             ).fetchall()

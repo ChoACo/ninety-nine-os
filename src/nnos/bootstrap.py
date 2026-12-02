@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +20,21 @@ from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
 from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
-from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
+from nnos.domain.entities import (
+    KST,
+    PRIORITY_PUBLISH,
+    LiquidateTransitionCommand,
+    Sku,
+    SkuMedia,
+    kst_now,
+)
 from nnos.domain.enums import (
     BudgetBucket,
     ChannelCode,
     ListingStatus,
     MediaRole,
+    OutboxJobStatus,
+    OutboxJobType,
     ShotType,
     SkuState,
 )
@@ -78,6 +88,21 @@ from nnos.transports.web_cdp import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _next_band_schedule(now: datetime | None = None) -> str:
+    current = now or kst_now()
+    current = (
+        current.replace(tzinfo=KST)
+        if current.tzinfo is None
+        else current.astimezone(KST)
+    )
+    scheduled = datetime.combine(
+        current.date() + timedelta(days=1), time(hour=10), tzinfo=KST
+    )
+    while scheduled.weekday() >= 5:
+        scheduled += timedelta(days=1)
+    return scheduled.isoformat(timespec="seconds")
 
 _SHOT_SORT_PRIORITY: dict[ShotType, int] = {
     ShotType.FRONT: 0,
@@ -156,13 +181,23 @@ class NnosRuntime:
         if not isinstance(raw_channels, (tuple, list)):
             raise TypeError("target_channels must be a list or tuple")
         channels = tuple(ChannelCode(str(code)) for code in raw_channels)
-        return self.intake_pipeline.ingest_garment_groups(
+        result = self.intake_pipeline.ingest_garment_groups(
             groups,
             sourcing_cost_krw=int(payload.get("sourcing_cost_krw", 0)),
             target_channels=channels,
             enable_studio=bool(payload.get("enable_studio", True)),
             enable_vton=bool(payload.get("enable_vton", False)),
         )
+        reports = tuple(
+            self.outbox_dispatcher.drain(
+                max_jobs=1,
+                worker_id="intake-pipeline",
+                job_types=(OutboxJobType.PUBLISH,),
+                job_id=job_id,
+            )
+            for job_id in result.outbox_job_ids
+        )
+        return {"intake": result, "dispatch_reports": reports}
 
     def _classify_studio_shots(
         self, paths: list[Path]
@@ -743,30 +778,151 @@ class NnosRuntime:
         return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
 
     def prepare_channel_listing(self, sku_id: str, channel: str) -> str:
-        """Create/update a marketplace draft listing without submitting it."""
+        """Queue and dispatch one operator-requested listing via its real adapter."""
         repository = SkuRepository(self.db)
         sku = repository.get_sku(sku_id)
         if sku is None:
             raise ValueError(f"SKU not found: {sku_id}")
-        listing = ListingRepository(self.db).create_listing(
-            sku_id=sku_id,
-            channel_code=ChannelCode(channel),
-            listed_price_krw=sku.base_list_price_krw,
-            listing_status=ListingStatus.DRAFT,
-            channel_payload={
-                "sku_id": sku_id,
-                "title": sku.title,
-                "brand": sku.brand,
-                "description": sku.description,
-                "price_krw": sku.base_list_price_krw,
-                "media_paths": [
-                    item.original_path
-                    for item in repository.list_media(sku_id)
-                    if item.media_role != MediaRole.STUDIO_VTON
-                ],
-            },
+        channel_code = ChannelCode(channel)
+        if sku.state not in {SkuState.ANALYZED, SkuState.LISTED, SkuState.ROTATING}:
+            raise ValueError(f"상품 상태 {sku.state.value}에서는 채널 출고를 시작할 수 없습니다.")
+        channel_listings = ListingRepository(self.db).list_for_sku(sku_id)
+        matching_listings = [
+            item
+            for item in channel_listings
+            if item.channel_code == channel_code and item.account_id == "default"
+        ]
+        unresolved = next(
+            (
+                item
+                for item in matching_listings
+                if item.listing_status == ListingStatus.RECONCILE_REQUIRED
+            ),
+            None,
         )
-        return f"{channel} 초안 준비 완료 ({listing.listing_id})"
+        if unresolved is not None:
+            raise RuntimeError(
+                "이전 채널 출고 결과가 확인 필요 상태입니다. "
+                "예외 승인함에서 확인한 뒤 다시 시도하세요."
+            )
+        active_listing = next(
+            (
+                item
+                for item in matching_listings
+                if item.listing_status in {ListingStatus.ACTIVE, ListingStatus.RESERVED}
+            ),
+            None,
+        )
+        if active_listing is not None:
+            remote = active_listing.remote_url or active_listing.remote_listing_id or ""
+            return f"{channel_code.value} 등록 상태 확인됨 ({remote or active_listing.listing_id})"
+        pending_jobs = OutboxRepository(self.db).list_jobs(sku_id=sku_id)
+        pending_listing = next(
+            (
+                item
+                for item in matching_listings
+                if item.listing_status == ListingStatus.DRAFT
+                and any(
+                    job.listing_id == item.listing_id
+                    and job.channel_code == channel_code
+                    and job.account_id == "default"
+                    and job.job_type == OutboxJobType.PUBLISH
+                    and job.status in {OutboxJobStatus.PENDING, OutboxJobStatus.IN_FLIGHT}
+                    for job in pending_jobs
+                )
+            ),
+            None,
+        )
+        if pending_listing is not None:
+            pending_job = next(
+                job
+                for job in pending_jobs
+                if job.listing_id == pending_listing.listing_id
+                and job.job_type == OutboxJobType.PUBLISH
+                and job.channel_code == channel_code
+                and job.account_id == "default"
+            )
+            report = self.outbox_dispatcher.drain(
+                max_jobs=1,
+                worker_id="studio-workspace",
+                job_types=(OutboxJobType.PUBLISH,),
+                job_id=pending_job.job_id,
+            )
+            if report.quarantined:
+                failed = OutboxRepository(self.db).get_job(pending_job.job_id)
+                detail = (
+                    failed.last_error if failed is not None else "출고 결과를 확인할 수 없습니다."
+                )
+                raise RuntimeError(detail)
+            refreshed = ListingRepository(self.db).get_listing(pending_listing.listing_id)
+            if report.completed and refreshed is not None:
+                remote = refreshed.remote_url or refreshed.remote_listing_id or refreshed.listing_id
+                state = repository.get_sku(sku_id)
+                state_label = state.state.value if state is not None else "확인 필요"
+                return f"{channel_code.value} 출고 완료 · {state_label} · {remote}"
+            return f"{channel_code.value} 출고 작업 대기 중 ({pending_job.job_id})"
+        media_paths = [
+            item.original_path
+            for item in repository.list_media(sku_id)
+            if item.media_role != MediaRole.STUDIO_VTON
+        ]
+        if not media_paths:
+            raise ValueError("채널 등록에 사용할 사진이 없습니다.")
+        price = (
+            sku.band_list_price_krw or sku.base_list_price_krw
+            if channel_code == ChannelCode.BAND
+            else sku.base_list_price_krw
+        )
+        extra_payload = {**sku.attributes, "dry_run": False}
+        payload: dict[str, Any] = {
+            "sku_id": sku.sku_id,
+            "sku_code": sku.sku_code,
+            "title": sku.title,
+            "description": sku.description,
+            "brand": sku.brand,
+            "size": sku.size,
+            "category": sku.category,
+            "price_krw": price,
+            "media_paths": media_paths,
+            "extra_payload": extra_payload,
+        }
+        if channel_code == ChannelCode.BAND:
+            payload["scheduled_for_kst"] = _next_band_schedule()
+        with self.db.write_transaction():
+            listing = ListingRepository(self.db).create_listing(
+                sku_id=sku_id,
+                channel_code=channel_code,
+                listed_price_krw=price,
+                listing_status=ListingStatus.DRAFT,
+                channel_payload=payload,
+            )
+            outbox_job, _created = OutboxRepository(self.db).enqueue(
+                idempotency_key=f"publish:{listing.listing_id}",
+                job_type=OutboxJobType.PUBLISH,
+                sku_id=sku_id,
+                channel_code=channel_code,
+                account_id="default",
+                listing_id=listing.listing_id,
+                priority=PRIORITY_PUBLISH,
+                payload=payload,
+            )
+        report = self.outbox_dispatcher.drain(
+            max_jobs=1,
+            worker_id="studio-workspace",
+            job_types=(OutboxJobType.PUBLISH,),
+            job_id=outbox_job.job_id,
+        )
+        if report.quarantined:
+            failed = OutboxRepository(self.db).get_job(outbox_job.job_id)
+            detail = failed.last_error if failed is not None else "출고 결과를 확인할 수 없습니다."
+            raise RuntimeError(detail)
+        completed = ListingRepository(self.db).get_listing(listing.listing_id)
+        if not report.completed or completed is None:
+            return f"{channel_code.value} 출고 작업 대기 중 ({outbox_job.job_id})"
+        remote = completed.remote_url or completed.remote_listing_id or completed.listing_id
+        state = repository.get_sku(sku_id)
+        state_label = state.state.value if state is not None else "확인 필요"
+        return f"{channel_code.value} 출고 완료 · {state_label} · {remote}"
 
     def set_openrouter_api_key(self, api_key: str) -> None:
         """Replace the optional governed OpenRouter client after secure settings change."""

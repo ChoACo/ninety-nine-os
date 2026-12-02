@@ -188,34 +188,56 @@ class FruitsAdapter(ChannelAdapter[WebCDPTransport]):
             return True
         search = page.locator(BRAND_INPUT_SELECTOR)
         search.wait_for(state="visible", timeout=8000)
-        search.fill(query, timeout=8000)
-        # The captured form exposes brand recommendations as common-option radio
-        # labels inside the section explicitly headed "브랜드 추천". Do not click
-        # arbitrary matching page text (e.g. navigation links or category options).
-        matches: list[Any] = []
-        sections = page.locator(BRAND_SUGGESTION_SECTIONS_SELECTOR)
-        for index in range(sections.count()):
-            section = sections.nth(index)
-            heading = section.locator(BRAND_SUGGESTION_HEADING_SELECTOR)
-            if heading.count() != 1 or heading.inner_text().strip() != "브랜드 추천":
-                continue
-            options = section.locator(BRAND_SUGGESTION_OPTION_SELECTOR)
-            for option_index in range(options.count()):
-                option = options.nth(option_index)
-                label = option.locator(BRAND_SUGGESTION_LABEL_SELECTOR)
-                if label.count() == 1 and label.inner_text().strip() == query:
-                    matches.append(option)
-        if len(matches) != 1 or not matches[0].is_visible():
-            return False
-        matches[0].click(timeout=8000)
         selected_brand = page.locator(BRAND_NAME_SELECTOR)
         brand_id = page.locator(BRAND_ID_SELECTOR)
-        return (
-            selected_brand.count() == 1
-            and selected_brand.input_value(timeout=8000).strip() == query
-            and brand_id.count() == 1
-            and bool(brand_id.input_value(timeout=8000).strip())
-        )
+        candidates = [
+            str(candidate).strip()
+            for candidate in values.get("brand_candidates", (query,))
+            if str(candidate).strip()
+        ]
+        if query not in candidates:
+            candidates.insert(0, query)
+        # The captured form exposes recommendations inside the measured
+        # "브랜드 추천" section only. Try English/Korean aliases independently;
+        # never click arbitrary text elsewhere in the page.
+        for candidate in dict.fromkeys(candidates):
+            search.fill(candidate, timeout=8000)
+            matches: list[Any] = []
+            sections = page.locator(BRAND_SUGGESTION_SECTIONS_SELECTOR)
+            for index in range(sections.count()):
+                section = sections.nth(index)
+                heading = section.locator(BRAND_SUGGESTION_HEADING_SELECTOR)
+                if heading.count() != 1 or heading.inner_text().strip() != "브랜드 추천":
+                    continue
+                options = section.locator(BRAND_SUGGESTION_OPTION_SELECTOR)
+                for option_index in range(options.count()):
+                    option = options.nth(option_index)
+                    label = option.locator(BRAND_SUGGESTION_LABEL_SELECTOR)
+                    if (
+                        label.count() == 1
+                        and label.inner_text().strip().casefold() == candidate.casefold()
+                    ):
+                        matches.append(option)
+            if len(matches) != 1 or not matches[0].is_visible():
+                continue
+            matches[0].click(timeout=8000)
+            selected_value = (
+                selected_brand.input_value(timeout=8000).strip()
+                if selected_brand.count() == 1
+                else ""
+            )
+            brand_value = (
+                brand_id.input_value(timeout=8000).strip()
+                if brand_id.count() == 1
+                else ""
+            )
+            if brand_value and selected_value.casefold() == candidate.casefold():
+                return True
+            if brand_value and selected_value.casefold() in {
+                alias.casefold() for alias in candidates
+            }:
+                return True
+        return False
 
     def _fill_form(self, page: FruitsPageProtocol, values: dict[str, Any]) -> bool:
         """Fill fields in the tested operational order; return whether brand was verified."""
@@ -319,11 +341,11 @@ class FruitsAdapter(ChannelAdapter[WebCDPTransport]):
                     timeout=30_000,
                 )
                 remote_url = page.url
-                remote_id = (
-                    self._product_id_from_href(remote_url)
-                    or remote_url.rstrip("/").rsplit("/", 1)[-1]
-                    or request.sku.sku_id
-                )
+                remote_id = self._product_id_from_href(remote_url)
+                if remote_id is None:
+                    raise RuntimeError(
+                        "제출 후 후루츠패밀리 상품 상세 URL/상품 ID를 확인하지 못했습니다."
+                    )
                 return PublishOutcome.verified_active(
                     remote_listing_id=remote_id,
                     remote_url=remote_url,

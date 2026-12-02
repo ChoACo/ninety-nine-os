@@ -20,7 +20,6 @@ from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig
 from nnos.domain.entities import kst_now
 from nnos.domain.enums import (
-    BandRotationStatus,
     BudgetBucket,
     BudgetMode,
     ChannelCode,
@@ -73,6 +72,15 @@ class _FakeAdapter(ChannelAdapter[_FakeTransport]):
 
     def publish(self, request: PublishRequest) -> PublishOutcome:
         remote_id = f"{self.channel_code.value}-{request.sku.sku_id}"
+        if self.channel_code == ChannelCode.BAND:
+            return PublishOutcome.verified_reserved(
+                remote_listing_id=remote_id,
+                remote_url=f"https://example.test/{remote_id}",
+                channel_payload={
+                    "body_text": f"{request.sku.size} {request.sku.brand}\n"
+                    f"{request.price_krw:,}".replace(",", "."),
+                },
+            )
         return PublishOutcome.verified_active(
             remote_listing_id=remote_id,
             remote_url=f"https://example.test/{remote_id}",
@@ -274,23 +282,8 @@ def test_full_100_sku_lifecycle_burn_in(tmp_path: Path) -> None:
         terminal_at = now + timedelta(hours=18)
         for sku_id in result.created_sku_ids:
             sku = uow.get_sku(sku_id)
-            assert sku.state == SkuState.ANALYZED
-            uow.transition_sku_state(
-                sku_id, SkuState.LISTED, event_type="BURN_LISTED", actor="burn"
-            )
-            uow.transition_sku_state(
-                sku_id, SkuState.ROTATING, event_type="BURN_ROTATING", actor="burn"
-            )
-            rotations.create_rotation(
-                sku_id,
-                rotation_status=BandRotationStatus.ELIGIBLE,
-                exposure_count=1,
-                first_posted_at=now.isoformat(),
-                last_posted_at=now.isoformat(),
-                expires_at_kst=(now + timedelta(days=14)).isoformat(),
-                band_body_text="Burn-in listing",
-            )
-            assert sku.state == SkuState.ANALYZED
+            assert sku.state == SkuState.ROTATING
+            assert rotations.get_rotation(sku_id) is not None
 
         sold_ids = set(result.created_sku_ids[:20])
         for sku_id in sold_ids:
@@ -298,7 +291,7 @@ def test_full_100_sku_lifecycle_burn_in(tmp_path: Path) -> None:
                 item
                 for item in listings.list_for_sku(sku_id)
                 if item.channel_code == ChannelCode.BAND
-                and item.listing_status == ListingStatus.ACTIVE
+                and item.listing_status == ListingStatus.RESERVED
             )
             adapters[ChannelCode.BAND].sale_signals[band_listing.remote_listing_id or ""] = (
                 SoldSignal(
@@ -338,7 +331,7 @@ def test_full_100_sku_lifecycle_burn_in(tmp_path: Path) -> None:
             assert rotation.highest_bid_krw == 25_000
             assert rotation.winning_bidder_name == "burn-buyer"
 
-        expiry_time = now + timedelta(days=14, hours=1)
+        expiry_time = now + timedelta(days=16, hours=1)
         clock_state["now"] = expiry_time
         expiry_report = scheduler.run_catchup_cycle(
             PowerEvent.COLD_BOOT,
@@ -349,7 +342,7 @@ def test_full_100_sku_lifecycle_burn_in(tmp_path: Path) -> None:
         for sku_id in result.created_sku_ids[20:]:
             assert uow.get_sku(sku_id).state == SkuState.LIQUIDATED
 
-        archive_time = now + timedelta(days=45)
+        archive_time = expiry_time + timedelta(days=31)
         archive_report = archive.archive_terminal_skus(
             now_kst=archive_time,
             archive_after_days=30,

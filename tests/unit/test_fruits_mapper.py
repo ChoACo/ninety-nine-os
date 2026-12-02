@@ -87,6 +87,26 @@ def test_brand_name_masks_black_color_and_other_sources_are_checked() -> None:
     assert inferred["color_id"] == 10
 
 
+def test_bilingual_brand_candidates_and_upload_photo_order_are_preserved() -> None:
+    result = map_sku_to_fruits(
+        _sku(brand="나이키 / NIKE"),
+        photos=("front-studio.jpg", "back.jpg", "tag.jpg"),
+    )
+
+    assert result["brand_search_query"] == "NIKE"
+    assert result["brand_candidates"][:2] == ["NIKE", "나이키"]
+    assert result["photos"] == ["front-studio.jpg", "back.jpg", "tag.jpg"]
+
+
+def test_measurement_aliases_are_normalized_for_form_payload() -> None:
+    sku = _sku()
+    from dataclasses import replace
+
+    sku = replace(sku, measurements={"shoulder_cm": 42, "가슴단면": 51, "waist_cm": None})
+    result = map_sku_to_fruits(sku, photos=("front-studio.jpg",))
+    assert result["measurements"] == {"shoulder": 42, "chest": 51}
+
+
 def test_jersey_subcategory_preserves_catalog_trailing_space() -> None:
     result = map_sku_to_fruits(
         _sku(category="아우터", title="빈티지 져지"),
