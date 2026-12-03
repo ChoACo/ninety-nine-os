@@ -13,12 +13,21 @@ from PyQt6.QtWidgets import QFileDialog, QLabel, QListWidget, QMessageBox
 
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.domain.entities import LiquidateTransitionCommand
-from nnos.domain.enums import BudgetBucket, GenderTarget, MediaRole, ShotType, SkuState
+from nnos.domain.enums import (
+    BudgetBucket,
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    MediaRole,
+    ShotType,
+    SkuState,
+)
 from nnos.gpu.vram_orchestrator import GpuError
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -46,7 +55,17 @@ def test_studio_lists_transferred_inventory_and_saves_edits(
             sku_id, expected_lock_version=version, **fields
         ),
     )
+    workspace.resize(1100, 700)
+    workspace.show()
+    QTest.qWait(20)
     assert workspace.inventory_list.count() == 43
+    assert (
+        workspace.inventory_list.horizontalScrollBarPolicy()
+        == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    )
+    first_card = next(iter(workspace.inventory_cards.values()))
+    assert first_card.geometry().right() <= workspace.inventory_list.viewport().width()
+    assert first_card.state_label.geometry().right() <= first_card.width()
     first_item = workspace.inventory_list.item(0)
     assert first_item.text().startswith("Transferred garment 000\n20,000원 · 사진 0장")
     assert "NN-TRANSFER-000" not in first_item.text()
@@ -165,11 +184,13 @@ def _wait_for_background_task(workspace: StudioWorkspace) -> None:
     raise AssertionError("Studio workspace background task did not finish")
 
 
-def test_delete_liquidates_and_hides_sku_by_default(
+def test_delete_hard_deletes_unlisted_draft_and_keeps_source_media(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
     sku_id = _create_photographed_sku(ledger_db, "DELETE")
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
     monkeypatch.setattr(  # type: ignore[attr-defined]
         QMessageBox,
         "question",
@@ -180,11 +201,141 @@ def test_delete_liquidates_and_hides_sku_by_default(
     QTest.keyClick(workspace.inventory_list, Qt.Key.Key_Delete)
 
     assert workspace.inventory_list.count() == 0
-    assert SkuRepository(ledger_db).get_sku(sku_id).state == SkuState.LIQUIDATED  # type: ignore[union-attr]
-    assert LedgerUnitOfWork(ledger_db).list_events(sku_id)[-1].event_type == "SKU_LIQUIDATED"  # type: ignore[arg-type]
+    assert SkuRepository(ledger_db).get_sku(sku_id) is None  # type: ignore[arg-type]
+    assert LedgerUnitOfWork(ledger_db).list_events(sku_id) == []  # type: ignore[arg-type]
+    assert messages[-1] == "완전 삭제 1건 · 폐기 0건"
     disposed_index = workspace.state_filter.findData(SkuState.LIQUIDATED.value)
     workspace.state_filter.setCurrentIndex(disposed_index)
-    assert workspace.inventory_list.count() == 1
+    assert workspace.inventory_list.count() == 0
+    workspace.close()
+    _ = qapp
+
+
+def test_registered_sku_delete_liquidates_and_can_be_restored(
+    qapp: object, ledger_db: object, tmp_path: Path, monkeypatch: object
+) -> None:
+    photo = _write_photo(tmp_path / "listed-delete.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "LISTED-DELETE", (photo,))
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    uow.transition_sku_state(
+        sku_id,
+        SkuState.ANALYZED,
+        event_type="SKU_ANALYZED",
+        actor="studio_test",
+    )
+    uow.transition_sku_state(
+        sku_id,
+        SkuState.LISTED,
+        event_type="SKU_LISTED",
+        actor="studio_test",
+    )
+    ListingRepository(ledger_db).create_listing(
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=25_000,
+        listing_status=ListingStatus.ACTIVE,
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    active_index = workspace.state_filter.findData("LISTED_ACTIVE")
+    workspace.state_filter.setCurrentIndex(active_index)
+    workspace.inventory_list.setCurrentRow(0)
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+
+    workspace.delete_selected_skus()
+
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    disposed = repository.get_sku(sku_id)
+    assert disposed is not None and disposed.state == SkuState.LIQUIDATED
+    assert len(LedgerUnitOfWork(ledger_db).list_events(sku_id)) >= 4  # type: ignore[arg-type]
+    assert messages[-1] == "완전 삭제 0건 · 폐기 1건"
+    disposed_index = workspace.state_filter.findData(SkuState.LIQUIDATED.value)
+    workspace.state_filter.setCurrentIndex(disposed_index)
+    workspace.inventory_list.setCurrentRow(0)
+    assert workspace.restore_button.isEnabled()
+    workspace.restore_selected_skus()
+    assert repository.get_sku(sku_id).state == SkuState.PHOTOGRAPHED  # type: ignore[union-attr]
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_status_filters_separate_unlisted_and_registered_inventory(
+    qapp: object, ledger_db: object
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    sourced_id = uow.register_sku(
+        sku_code="NN-FILTER-SOURCED", content_uid="filter-sourced"
+    ).sku_id
+    ListingRepository(ledger_db).create_listing(
+        sku_id=sourced_id,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DRAFT,
+    )
+    photographed_id = _create_photographed_sku(ledger_db, "FILTER-PHOTO")
+    analyzed_id = _create_photographed_sku(ledger_db, "FILTER-ANALYZED")
+    uow.transition_sku_state(
+        analyzed_id,
+        SkuState.ANALYZED,
+        event_type="SKU_ANALYZED",
+        actor="studio_test",
+    )
+    listed_id = _create_photographed_sku(ledger_db, "FILTER-LISTED")
+    rotating_id = _create_photographed_sku(ledger_db, "FILTER-ROTATING")
+    disposed_id = _create_photographed_sku(ledger_db, "FILTER-DISPOSED")
+    for sku_id in (listed_id, rotating_id, disposed_id):
+        uow.transition_sku_state(
+            sku_id,
+            SkuState.ANALYZED,
+            event_type="SKU_ANALYZED",
+            actor="studio_test",
+        )
+        uow.transition_sku_state(
+            sku_id,
+            SkuState.LISTED,
+            event_type="SKU_LISTED",
+            actor="studio_test",
+        )
+    uow.transition_sku_state(
+        rotating_id,
+        SkuState.ROTATING,
+        event_type="SKU_ROTATING",
+        actor="studio_test",
+    )
+    uow.liquidate_sku_and_delist_all(
+        LiquidateTransitionCommand(
+            sku_id=disposed_id, actor="studio_test", reason="filter-test"
+        )
+    )
+
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    assert workspace.state_filter.count() == 4
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
+    assert {
+        workspace.inventory_list.item(row).data(256)
+        for row in range(workspace.inventory_list.count())
+    } == {photographed_id, analyzed_id}
+    workspace.state_filter.setCurrentIndex(
+        workspace.state_filter.findData("LISTED_ACTIVE")
+    )
+    assert {
+        workspace.inventory_list.item(row).data(256)
+        for row in range(workspace.inventory_list.count())
+    } == {sourced_id, listed_id, rotating_id}
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    assert workspace.inventory_list.count() == 5
+    workspace.state_filter.setCurrentIndex(
+        workspace.state_filter.findData(SkuState.LIQUIDATED.value)
+    )
+    assert [
+        workspace.inventory_list.item(row).data(256)
+        for row in range(workspace.inventory_list.count())
+    ] == [disposed_id]
     workspace.close()
     _ = qapp
 
@@ -366,13 +517,62 @@ def test_folder_import_feedback_selects_first_item_and_restores_liquidated_dupli
 
     restored = SkuRepository(ledger_db).get_sku(created_sku.sku_id)
     assert restored is not None and restored.state == SkuState.PHOTOGRAPHED
-    photographed_index = workspace.state_filter.findData(SkuState.PHOTOGRAPHED.value)
-    workspace.state_filter.setCurrentIndex(photographed_index)
+    unlisted_index = workspace.state_filter.findData("UNLISTED")
+    workspace.state_filter.setCurrentIndex(unlisted_index)
     assert workspace.inventory_list.count() == 1
     assert any(
         event.event_type == "SKU_RESTORED_FROM_LIQUIDATED"
         for event in LedgerUnitOfWork(ledger_db).list_events(created_sku.sku_id)
     )
+    workspace.close()
+    _ = qapp
+
+
+def test_deleted_folder_import_can_be_reloaded_with_same_uid(
+    qapp: object,
+    ledger_db: LedgerDatabase,
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    folder = tmp_path / "rework-shoot"
+    folder.mkdir()
+    source_photo = _write_photo(folder / "same-garment.jpg")
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        folder_import=runtime.import_studio_folder,
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QFileDialog, "getExistingDirectory", lambda *_args: str(folder)
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+
+    workspace._choose_folder()
+    _wait_for_background_task(workspace)
+    first_id = workspace._skus[0].sku_id
+    first_uid = workspace._skus[0].content_uid
+    retained_copy = Path(SkuRepository(ledger_db).list_media(first_id)[0].original_path)
+    assert retained_copy.is_file()
+    assert source_photo.is_file()
+    workspace.inventory_list.setCurrentRow(0)
+    workspace.delete_selected_skus()
+
+    assert SkuRepository(ledger_db).get_sku(first_id) is None
+    assert retained_copy.is_file()
+    assert source_photo.is_file()
+    reimported = runtime.import_studio_folder(folder)
+    assert len(reimported.created_sku_ids) == 1
+    second_id = reimported.created_sku_ids[0]
+    assert second_id != first_id
+    second = SkuRepository(ledger_db).get_sku(second_id)
+    assert second is not None and second.content_uid == first_uid
     workspace.close()
     _ = qapp
 

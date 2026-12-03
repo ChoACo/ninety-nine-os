@@ -270,6 +270,64 @@ class SkuRepository:
             cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
             return cursor.rowcount == 1
 
+    def purge_unlisted_sku(self, sku_id: str) -> bool:
+        """Hard-delete an unpublished draft while retaining its original files.
+
+        Listing history is authoritative: even a draft-looking SKU with one or
+        more channel listing rows must be retained for audited liquidation.
+        This method removes only ledger rows and never touches filesystem data.
+        """
+        draft_states = (
+            SkuState.SOURCED.value,
+            SkuState.PHOTOGRAPHED.value,
+            SkuState.ANALYZED.value,
+        )
+        with self.db.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT state FROM skus WHERE sku_id = ?;", (sku_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            state = str(row["state"])
+            if state not in draft_states:
+                raise ValueError(f"SKU {sku_id} is not an unlisted draft: {state}")
+            listing_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM channel_listings WHERE sku_id = ?;",
+                    (sku_id,),
+                ).fetchone()[0]
+            )
+            if listing_count:
+                raise ValueError(
+                    f"SKU {sku_id} has {listing_count} channel listing record(s)"
+                )
+            active_jobs = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM outbox_jobs
+                    WHERE sku_id = ?
+                      AND (job_type != 'PUBLISH'
+                           OR status IN ('IN_FLIGHT', 'RECONCILE_REQUIRED'));
+                    """,
+                    (sku_id,),
+                ).fetchone()[0]
+            )
+            if active_jobs:
+                raise ValueError(
+                    f"SKU {sku_id} has active or non-publication outbox jobs"
+                )
+
+            # The migration permits deleting events only while the parent is a
+            # draft. Delete references before the SKU because the schema uses
+            # RESTRICT rather than cascading foreign keys.
+            conn.execute("DELETE FROM sku_events WHERE sku_id = ?;", (sku_id,))
+            conn.execute("DELETE FROM sku_media WHERE sku_id = ?;", (sku_id,))
+            conn.execute("DELETE FROM sku_embeddings WHERE sku_id = ?;", (sku_id,))
+            conn.execute("DELETE FROM band_rotation_state WHERE sku_id = ?;", (sku_id,))
+            conn.execute("DELETE FROM outbox_jobs WHERE sku_id = ?;", (sku_id,))
+            cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
+            return cursor.rowcount == 1
+
     @staticmethod
     def _fetch_sku_row(conn: sqlite3.Connection, sku_id: str) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM skus WHERE sku_id = ?;", (sku_id,)).fetchone()

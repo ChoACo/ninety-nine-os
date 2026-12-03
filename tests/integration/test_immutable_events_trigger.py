@@ -27,9 +27,21 @@ def test_sku_events_reject_update_and_delete_at_database_trigger_level(
             event_type="MEDIA_LINKED",
             actor="intake_test",
         )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="SKU_ANALYZED",
+            actor="intake_test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.LISTED,
+            event_type="SKU_LISTED",
+            actor="intake_test",
+        )
 
         before_events = uow.list_events(sku.sku_id)
-        assert len(before_events) == 2
+        assert len(before_events) == 4
 
         # Attempt direct SQL UPDATE on sku_events -> must be aborted by trigger
         with pytest.raises(

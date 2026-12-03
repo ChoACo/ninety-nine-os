@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
 from nnos.domain.entities import (
     PRIORITY_CROSS_CHANNEL_DELIST,
@@ -683,6 +683,46 @@ class LedgerUnitOfWork:
                 delist_queued_listing_ids=tuple(delist_listing_ids),
                 enqueued_outbox_job_ids=tuple(enqueued_job_ids),
             )
+
+    def delete_or_liquidate_sku(
+        self,
+        sku_id: str,
+        *,
+        actor: str,
+        reason: str,
+    ) -> Literal["deleted", "liquidated"]:
+        """Remove an unpublished draft or audibly liquidate retained inventory."""
+        with self.db.write_transaction() as conn:
+            current = self._fetch_sku_or_raise(conn, sku_id)
+            if current.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                raise InventoryAlreadyLockedError(
+                    f"SKU {sku_id} cannot be deleted from {current.state.value}"
+                )
+            listing_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM channel_listings WHERE sku_id = ?;",
+                    (sku_id,),
+                ).fetchone()[0]
+            )
+            if current.state in {
+                SkuState.SOURCED,
+                SkuState.PHOTOGRAPHED,
+                SkuState.ANALYZED,
+            } and listing_count == 0:
+                from nnos.ledger.sku_repo import SkuRepository
+
+                if SkuRepository(self.db).purge_unlisted_sku(sku_id):
+                    return "deleted"
+                raise SkuNotFoundError(f"SKU not found: {sku_id}")
+
+            self.liquidate_sku_and_delist_all(
+                LiquidateTransitionCommand(
+                    sku_id=sku_id,
+                    actor=actor,
+                    reason=reason,
+                )
+            )
+            return "liquidated"
 
     def liquidate_sku_and_delist_all(
         self,

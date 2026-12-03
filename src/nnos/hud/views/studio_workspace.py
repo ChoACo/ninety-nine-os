@@ -113,6 +113,21 @@ class _BackgroundTask(QThread):
 class _InventoryList(QListWidget):
     delete_pressed = pyqtSignal(arguments=())
 
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        viewport = self.viewport()
+        if viewport is None:
+            return
+        # QListView keeps a small horizontal item inset even with the
+        # horizontal scrollbar disabled; reserve it so item widgets never
+        # extend underneath the vertical scrollbar.
+        width = max(0, viewport.width() - 8)
+        for row in range(self.count()):
+            item = self.item(row)
+            if item is None:
+                continue
+            item.setSizeHint(QSize(width, item.sizeHint().height()))
+
     def keyPressEvent(self, event: QKeyEvent | None) -> None:
         if event is None:
             super().keyPressEvent(event)
@@ -166,14 +181,15 @@ class _ReviewCanvas(AspectImageCanvas):
 
 
 _STATE_FILTERS = (
-    ("활성 재고", "ACTIVE"),
-    ("전체", ""),
-    ("촬영", SkuState.PHOTOGRAPHED.value),
-    ("분석", SkuState.ANALYZED.value),
-    ("등록", SkuState.LISTED.value),
-    ("순환", SkuState.ROTATING.value),
-    ("판매", SkuState.SOLD.value),
-    ("폐기", SkuState.LIQUIDATED.value),
+    ("작업 대기 (미등록)", "UNLISTED"),
+    ("활성 재고 (등록 완료)", "LISTED_ACTIVE"),
+    ("전체 활성", "ACTIVE"),
+    ("폐기됨", SkuState.LIQUIDATED.value),
+)
+_DRAFT_STATES = (
+    SkuState.SOURCED,
+    SkuState.PHOTOGRAPHED,
+    SkuState.ANALYZED,
 )
 _SHOT_LABELS = {
     ShotType.FRONT: "정면",
@@ -315,12 +331,13 @@ class _InventoryCard(QFrame):
         self.sku_id = sku.sku_id
         self.setObjectName("inventoryCard")
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setMinimumWidth(250)
+        self.setMinimumWidth(0)
         self.setMinimumHeight(86)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(7, 7, 8, 7)
-        root.setSpacing(9)
+        root.setContentsMargins(5, 7, 10, 7)
+        root.setSpacing(7)
 
         self.thumbnail_label = QLabel()
         self.thumbnail_label.setObjectName("inventoryThumbnail")
@@ -652,7 +669,10 @@ class StudioWorkspace(QWidget):
         self.inventory_list = _InventoryList()
         self.inventory_list.setObjectName("inventoryList")
         self.inventory_list.setStyleSheet(_INVENTORY_CARD_QSS)
-        self.inventory_list.setMinimumWidth(280)
+        self.inventory_list.setMinimumWidth(0)
+        self.inventory_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.inventory_list.setSpacing(4)
         self.inventory_list.setUniformItemSizes(False)
         self.inventory_list.setSelectionMode(
@@ -882,10 +902,50 @@ class StudioWorkspace(QWidget):
         } if hasattr(self, "inventory_list") else set()
         state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
         with self._repository.db.read_connection() as conn:
-            if state == "ACTIVE":
+            draft_states = tuple(item.value for item in _DRAFT_STATES)
+            if state == "UNLISTED":
                 rows = conn.execute(
-                    "SELECT * FROM skus WHERE state != ?;",
-                    (SkuState.LIQUIDATED.value,),
+                    """
+                    SELECT s.* FROM skus AS s
+                    WHERE s.state IN (?, ?, ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM channel_listings AS l WHERE l.sku_id = s.sku_id
+                      );
+                    """,
+                    draft_states,
+                ).fetchall()
+            elif state == "LISTED_ACTIVE":
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT s.* FROM skus AS s
+                    LEFT JOIN channel_listings AS l ON l.sku_id = s.sku_id
+                    WHERE s.state IN (?, ?)
+                       OR (l.listing_id IS NOT NULL
+                           AND s.state NOT IN (?, ?));
+                    """,
+                    (
+                        SkuState.LISTED.value,
+                        SkuState.ROTATING.value,
+                        SkuState.SOLD.value,
+                        SkuState.LIQUIDATED.value,
+                    ),
+                ).fetchall()
+            elif state == "ACTIVE":
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT s.* FROM skus AS s
+                    LEFT JOIN channel_listings AS l ON l.sku_id = s.sku_id
+                    WHERE s.state IN (?, ?, ?, ?, ?)
+                       OR (l.listing_id IS NOT NULL
+                           AND s.state NOT IN (?, ?));
+                    """,
+                    (
+                        *draft_states,
+                        SkuState.LISTED.value,
+                        SkuState.ROTATING.value,
+                        SkuState.SOLD.value,
+                        SkuState.LIQUIDATED.value,
+                    ),
                 ).fetchall()
             elif state:
                 rows = conn.execute(
@@ -936,7 +996,13 @@ class StudioWorkspace(QWidget):
                 f"{_STATE_LABELS[sku.state]}"
             )
             item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
-            item.setSizeHint(QSize(280, card.recommended_height))
+            viewport = self.inventory_list.viewport()
+            item.setSizeHint(
+                QSize(
+                    max(0, viewport.width() - 8) if viewport is not None else 0,
+                    card.recommended_height,
+                )
+            )
             self.inventory_list.addItem(item)
             self.inventory_list.setItemWidget(item, card)
             self._inventory_cards[sku.sku_id] = card
@@ -998,12 +1064,10 @@ class StudioWorkspace(QWidget):
                 message += f" 외 {len(errors) - 2}건"
         if created:
             filter_data = self.state_filter.currentData()
-            if filter_data not in ("", "ACTIVE", SkuState.PHOTOGRAPHED.value):
-                photographed_index = self.state_filter.findData(
-                    SkuState.PHOTOGRAPHED.value
-                )
-                if photographed_index >= 0:
-                    self.state_filter.setCurrentIndex(photographed_index)
+            if filter_data != "UNLISTED":
+                unlisted_index = self.state_filter.findData("UNLISTED")
+                if unlisted_index >= 0:
+                    self.state_filter.setCurrentIndex(unlisted_index)
             self._current_sku = self._repository.get_sku(created[0])
         self.refresh()
         self.status_message.emit(message)
@@ -1018,7 +1082,7 @@ class StudioWorkspace(QWidget):
         if not hasattr(self, "restore_button"):
             return
         state_filter = str(self.state_filter.currentData() or "")
-        eligible_filter = state_filter in {"", SkuState.LIQUIDATED.value}
+        eligible_filter = state_filter in {"ACTIVE", SkuState.LIQUIDATED.value}
         selected_ids = self._selected_ids()
         selected_skus = [
             self._repository.get_sku(sku_id) for sku_id in selected_ids
@@ -1068,38 +1132,72 @@ class StudioWorkspace(QWidget):
         if not sku_ids:
             self.status_message.emit("삭제할 상품을 선택하세요.")
             return
-        names = [
-            sku.title or sku.sku_code
-            for sku in self._skus
-            if sku.sku_id in sku_ids
-        ]
+        selected_skus = [self._repository.get_sku(sku_id) for sku_id in sku_ids]
+        if any(sku is None for sku in selected_skus):
+            self.status_message.emit("선택한 상품을 원장에서 찾을 수 없습니다.")
+            return
+        if any(sku.state in {SkuState.SOLD, SkuState.LIQUIDATED} for sku in selected_skus if sku):
+            self.status_message.emit("판매 완료/폐기된 상품은 다시 삭제할 수 없습니다.")
+            return
+        unlisted_ids: list[str] = []
+        for sku_id, sku in zip(sku_ids, selected_skus, strict=True):
+            assert sku is not None
+            has_listing = self._sku_has_listing(sku_id)
+            if sku.state in _DRAFT_STATES and not has_listing:
+                unlisted_ids.append(sku_id)
+        unlisted_count = len(unlisted_ids)
+        registered_count = len(sku_ids) - unlisted_count
+        if unlisted_count and not registered_count:
+            confirmation = (
+                f"선택한 미등록 상품 {unlisted_count}건을 완전히 삭제합니다"
+                "(원본 사진 파일은 유지되며 재작업 가능). 진행하시겠습니까?"
+            )
+        elif unlisted_count:
+            confirmation = (
+                f"미등록 {unlisted_count}건은 완전 삭제, 등록 완료 {registered_count}건은 "
+                "폐기 처리됩니다. 진행하시겠습니까?"
+            )
+        else:
+            confirmation = (
+                f"등록 완료 상품 {registered_count}건을 폐기 처리합니다. "
+                "연결된 활성 채널 등록도 내림 대기 처리됩니다. 진행하시겠습니까?"
+            )
         answer = QMessageBox.question(
             self,
-            "상품 폐기",
-            f"{', '.join(names)} 상품을 폐기 처리할까요?\n"
-            "연결된 활성 채널 등록도 내림 대기 처리됩니다.",
+            "상품 삭제",
+            confirmation,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
+            deleted_count = 0
+            liquidated_count = 0
             with self._uow.db.write_transaction():
                 for sku_id in sku_ids:
-                    sku = self._repository.get_sku(sku_id)
-                    if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
-                        raise ValueError("판매/폐기된 상품은 다시 폐기할 수 없습니다.")
-                    self._uow.liquidate_sku_and_delist_all(
-                        LiquidateTransitionCommand(
-                            sku_id=sku_id,
-                            actor="studio_workspace",
-                            reason="studio_delete",
-                        )
+                    outcome = self._uow.delete_or_liquidate_sku(
+                        sku_id,
+                        actor="studio_workspace",
+                        reason="studio_delete",
                     )
-            self.status_message.emit(f"상품 {len(sku_ids)}개를 폐기했습니다.")
+                    if outcome == "deleted":
+                        deleted_count += 1
+                    else:
+                        liquidated_count += 1
+            self.status_message.emit(
+                f"완전 삭제 {deleted_count}건 · 폐기 {liquidated_count}건"
+            )
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _sku_has_listing(self, sku_id: str) -> bool:
+        with self._repository.db.read_connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM channel_listings WHERE sku_id = ? LIMIT 1;",
+                (sku_id,),
+            ).fetchone() is not None
 
     def delete_selected_photo(self, *_args: object) -> None:
         """Remove exactly the selected media row while preserving its file."""
@@ -1300,9 +1398,9 @@ class StudioWorkspace(QWidget):
         if not created_ids:
             self.status_message.emit("촬영 시각 기준으로 분할된 상품이 없습니다.")
             return
-        photographed_index = self.state_filter.findData(SkuState.PHOTOGRAPHED.value)
-        if photographed_index >= 0:
-            self.state_filter.setCurrentIndex(photographed_index)
+        unlisted_index = self.state_filter.findData("UNLISTED")
+        if unlisted_index >= 0:
+            self.state_filter.setCurrentIndex(unlisted_index)
         self._current_sku = self._repository.get_sku(created_ids[0])
         self.refresh()
         self.status_message.emit(
