@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,11 @@ from nnos.channels.band.adapter import BandAdapter
 from nnos.channels.band.planner import next_band_schedule
 from nnos.channels.base import ChannelAdapter, PublishRequest
 from nnos.channels.bunjang.adapter import BunjangAdapter
-from nnos.channels.bunjang.exporter import IMAGE_LIMIT_PER_PRODUCT
+from nnos.channels.bunjang.exporter import (
+    CONDITION_CODES,
+    IMAGE_LIMIT_PER_PRODUCT,
+    stage_upload_bundle,
+)
 from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
@@ -47,6 +52,7 @@ from nnos.domain.media_order import (
 from nnos.domain.normalization import (
     canonical_brand,
     enforce_size_measurement_evidence,
+    normalize_product_title,
     normalize_size,
     remove_title_color_words,
 )
@@ -119,6 +125,16 @@ class StudioFolderImportResult:
     errors: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class BunjangManualBatchExportResult:
+    """Result summary for immutable, manually uploaded Bunjang batches."""
+
+    output_root: Path
+    batch_roots: tuple[Path, ...]
+    exported_sku_ids: tuple[str, ...]
+    skipped: tuple[tuple[str, str], ...]
+
+
 @dataclass(slots=True)
 class NnosRuntime:
     """Owned application services and their shared SSOT infrastructure."""
@@ -137,6 +153,129 @@ class NnosRuntime:
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
     fal_vton_backend: FalFashnVtonBackend | None = None
+
+    def export_bunjang_manual_batches(
+        self,
+        sku_ids: list[str],
+        output_root: Path,
+        batch_size: int = 50,
+    ) -> BunjangManualBatchExportResult:
+        """Export ready SKUs into numbered manual-upload bundles without DB writes."""
+        if batch_size < 1:
+            raise ValueError("batch_size는 1 이상이어야 합니다.")
+        destination_root = Path(output_root).expanduser().resolve()
+        repository = SkuRepository(self.db)
+        ready: list[tuple[Sku, list[SkuMedia]]] = []
+        skipped: list[tuple[str, str]] = []
+
+        for sku_id in dict.fromkeys(sku_ids):
+            sku = repository.get_sku(sku_id)
+            sku_label = sku.sku_code if sku is not None else sku_id
+            if sku is None:
+                skipped.append((sku_label, "상품을 찾을 수 없습니다."))
+                continue
+            if len(normalize_product_title(sku.title, max_length=40).strip()) < 2:
+                skipped.append((sku_label, "번개장터 상품명이 없거나 2자 미만입니다."))
+                continue
+            if sku.base_list_price_krw < 500:
+                skipped.append((sku_label, "번개장터 등록 가격은 500원 이상이어야 합니다."))
+                continue
+            try:
+                if sku.category.strip().casefold() in {"기타", "미분류", "unknown"}:
+                    raise ValueError("번개장터 세부 카테고리를 확인해 주세요.")
+                resolve_category_id(sku.category, sku.gender_target)
+            except (KeyError, ValueError) as exc:
+                skipped.append((sku_label, f"번개장터 카테고리를 확인해 주세요: {exc}"))
+                continue
+            if sku.condition_grade.strip() not in CONDITION_CODES:
+                skipped.append((sku_label, "번개장터 상품 상태를 확인해 주세요."))
+                continue
+            if not 10 <= len(sku.description.strip()) <= 2_500:
+                skipped.append((sku_label, "상품 설명은 10~2,500자여야 합니다."))
+                continue
+            media = [
+                item
+                for item in repository.list_media(sku_id)
+                if item.media_role != MediaRole.STUDIO_VTON
+            ]
+            photos = effective_media(media)
+            if not photos or len(photos) > IMAGE_LIMIT_PER_PRODUCT:
+                skipped.append(
+                    (sku_label, f"업로드 사진은 1~{IMAGE_LIMIT_PER_PRODUCT}장이어야 합니다.")
+                )
+                continue
+            missing = [
+                Path(item.original_path)
+                for item in photos
+                if not Path(item.original_path).is_file()
+            ]
+            if missing:
+                skipped.append((sku_label, f"사진 파일을 찾을 수 없습니다: {missing[0]}"))
+                continue
+            ready.append((sku, media))
+
+        if not ready:
+            return BunjangManualBatchExportResult(
+                output_root=destination_root,
+                batch_roots=(),
+                exported_sku_ids=(),
+                skipped=tuple(skipped),
+            )
+
+        destination_root.mkdir(parents=True, exist_ok=True)
+        batch_roots: list[Path] = []
+        exported_ids: list[str] = []
+        for offset in range(0, len(ready), batch_size):
+            batch_index = len(batch_roots) + 1
+            batch = ready[offset : offset + batch_size]
+            start_number = offset + 1
+            end_number = offset + len(batch)
+            batch_root = destination_root / (
+                f"batch_{batch_index:02d}_{start_number:03d}-{end_number:03d}"
+            )
+            batch_root.mkdir(parents=False, exist_ok=False)
+            try:
+                requests: list[PublishRequest] = []
+                media_by_sku: dict[str, list[SkuMedia]] = {}
+                for sku, media in batch:
+                    photos = effective_media(media)
+                    requests.append(
+                        PublishRequest(
+                            sku=sku,
+                            channel_code=ChannelCode.BUNJANG,
+                            account_id="default",
+                            price_krw=sku.base_list_price_krw,
+                            media_paths=tuple(Path(item.original_path) for item in photos),
+                            idempotency_key=f"manual-export:{sku.sku_id}",
+                            title_override=sku.title,
+                            body_override=sku.description,
+                        )
+                    )
+                    media_by_sku[sku.sku_id] = media
+
+                with tempfile.TemporaryDirectory(
+                    prefix="bunjang-manual-stage-"
+                ) as staging_directory:
+                    bundle = stage_upload_bundle(
+                        requests,
+                        output_root=Path(staging_directory),
+                        media_by_sku=media_by_sku,
+                    )
+                    workbook_path = batch_root / f"bunjang_batch_{batch_index:02d}.xlsx"
+                    shutil.move(str(bundle.excel_path), str(workbook_path))
+                    shutil.move(str(bundle.root / "images"), str(batch_root / "images"))
+                batch_roots.append(batch_root)
+                exported_ids.extend(sku.sku_id for sku, _media in batch)
+            except Exception:
+                shutil.rmtree(batch_root)
+                raise
+
+        return BunjangManualBatchExportResult(
+            output_root=destination_root,
+            batch_roots=tuple(batch_roots),
+            exported_sku_ids=tuple(exported_ids),
+            skipped=tuple(skipped),
+        )
 
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)

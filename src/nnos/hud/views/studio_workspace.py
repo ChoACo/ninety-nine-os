@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 BatchBunjangCommand = Callable[[list[str]], object]
+ManualBunjangExportCommand = Callable[[list[str], Path], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
 
@@ -573,6 +575,7 @@ class StudioWorkspace(QWidget):
         regroup_command: RegroupCommand | None = None,
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
+        manual_bunjang_export_command: ManualBunjangExportCommand | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
@@ -586,6 +589,7 @@ class StudioWorkspace(QWidget):
         self._regroup_command = regroup_command
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
+        self._manual_bunjang_export_command = manual_bunjang_export_command
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
         self._task_success_handler: Callable[[object], None] | None = None
@@ -662,6 +666,12 @@ class StudioWorkspace(QWidget):
         self.vton_button.clicked.connect(self._request_premium_tryon)
         self._job_buttons.append(self.vton_button)
         toolbar.addWidget(self.vton_button)
+        self.manual_bunjang_export_button = QPushButton("📦 번개 50벌씩 내보내기")
+        self.manual_bunjang_export_button.clicked.connect(
+            self._choose_bunjang_manual_export
+        )
+        self._job_buttons.append(self.manual_bunjang_export_button)
+        toolbar.addWidget(self.manual_bunjang_export_button)
         toolbar.addStretch(1)
         self.state_filter = QComboBox()
         for label, state in _STATE_FILTERS:
@@ -1858,6 +1868,100 @@ class StudioWorkspace(QWidget):
 
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
+
+    def _choose_bunjang_manual_export(self) -> None:
+        selected_ids = list(
+            dict.fromkeys(
+                str(item.data(Qt.ItemDataRole.UserRole))
+                for item in self.inventory_list.selectedItems()
+            )
+        )
+        sku_ids = selected_ids if len(selected_ids) >= 2 else [
+            sku.sku_id for sku in self._skus
+        ]
+        if not sku_ids:
+            self.status_message.emit("내보낼 상품이 없습니다.")
+            return
+        folder_count = (len(sku_ids) + 49) // 50
+        answer = QMessageBox.question(
+            self,
+            "번개장터 수동 일괄등록용 내보내기",
+            f"총 {len(sku_ids)}벌 → 50벌씩 {folder_count}개 폴더를 생성합니다.\n"
+            "준비되지 않은 상품은 건너뜁니다. 계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        command = self._manual_bunjang_export_command
+        if command is None:
+            self.status_message.emit(
+                "번개장터 수동 일괄등록 내보내기 서비스가 연결되지 않았습니다."
+            )
+            return
+
+        timestamp = datetime.now(UTC).astimezone().strftime("%Y%m%d_%H%M%S")
+        default_root = Path.home() / "Desktop" / f"bunjang_export_{timestamp}"
+        created_default = not default_root.exists()
+        try:
+            default_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            default_root = Path.home() / f"bunjang_export_{timestamp}"
+            created_default = not default_root.exists()
+            default_root.mkdir(parents=True, exist_ok=True)
+        output_root_text = QFileDialog.getExistingDirectory(
+            self,
+            "번개장터 배치 폴더 저장 위치 선택",
+            str(default_root),
+        )
+        if not output_root_text:
+            if created_default and default_root.is_dir() and not any(default_root.iterdir()):
+                default_root.rmdir()
+            return
+        output_root = Path(output_root_text).expanduser().resolve()
+        if created_default and output_root != default_root.resolve() and default_root.is_dir():
+            if not any(default_root.iterdir()):
+                default_root.rmdir()
+        ids = tuple(sku_ids)
+
+        def operation(progress: ProgressReporter) -> object:
+            progress(0, len(ids), "번개장터 수동 배치 폴더 생성 중...")
+            return command(list(ids), output_root)
+
+        def finish_export(result: object) -> None:
+            batch_roots = tuple(getattr(result, "batch_roots", ()))
+            exported = tuple(getattr(result, "exported_sku_ids", ()))
+            skipped = tuple(getattr(result, "skipped", ()))
+            root = Path(getattr(result, "output_root", output_root))
+            message = (
+                f"생성된 배치 폴더: {len(batch_roots)}개\n"
+                f"내보낸 상품: {len(exported)}벌\n"
+                f"미준비로 건너뜀: {len(skipped)}벌\n"
+                f"저장 위치: {root}"
+            )
+            if skipped:
+                reasons: dict[str, int] = {}
+                for _sku, reason in skipped:
+                    reasons[str(reason)] = reasons.get(str(reason), 0) + 1
+                message += "\n\n건너뜀 사유 요약:\n" + "\n".join(
+                    f"• {reason} ({count}벌)"
+                    for reason, count in sorted(
+                        reasons.items(), key=lambda item: (-item[1], item[0])
+                    )[:5]
+                )
+            QMessageBox.information(self, "번개장터 내보내기 완료", message)
+            opener = getattr(os, "startfile", None)
+            if callable(opener):
+                try:
+                    opener(str(root))
+                except OSError:
+                    pass
+
+        self._start_background_task(
+            f"번개장터 수동 내보내기 · {len(ids)}벌",
+            operation,
+            finish_export,
+        )
 
     def _publish_bunjang(self, sku_ids: Sequence[str], *, all_items: bool) -> None:
         ready_ids = self._ready_bunjang_ids(sku_ids)

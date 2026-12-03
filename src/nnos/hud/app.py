@@ -107,6 +107,9 @@ class MissionControlWindow(QMainWindow):
             bunjang_batch_command=(
                 runtime.publish_bunjang_batch if runtime is not None else None
             ),
+            manual_bunjang_export_command=(
+                runtime.export_bunjang_manual_batches if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
