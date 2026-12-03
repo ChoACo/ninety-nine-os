@@ -355,14 +355,15 @@ def test_dry_run_never_clicks_register_button(tmp_path: Path) -> None:
     assert transport.page.total == 1
 
 
-def test_submit_is_active_only_after_queue_is_verified_empty(tmp_path: Path) -> None:
+def test_submit_without_verified_product_number_is_not_reported_active(tmp_path: Path) -> None:
     image = tmp_path / "front.jpg"
     image.write_bytes(b"jpeg")
     transport = _FakeTransport(submit_empties_queue=True)
     outcome = _adapter(tmp_path, transport).publish(_request(image), dry_run=False)
-    assert outcome.succeeded
-    assert outcome.verified
-    assert outcome.listing_status == ListingStatus.ACTIVE
+    assert not outcome.succeeded
+    assert not outcome.verified
+    assert outcome.listing_status == ListingStatus.RECONCILE_REQUIRED
+    assert not outcome.remote_listing_id
     assert transport.page.total == 0
 
 

@@ -31,6 +31,17 @@ class ExceptionQueueView(QWidget):
         self.list_widget = QListWidget()
         self.list_widget.setMinimumWidth(340)
         root.addWidget(self.list_widget, 1)
+        list_actions = QVBoxLayout()
+        list_actions.addWidget(QLabel("일괄 정리"))
+        self.release_all_button = QPushButton("전체 보류 해제")
+        self.release_all_button.setToolTip(
+            "예외 승인함의 미등록 PUBLISH 보류를 한 번에 작업 대기로 되돌립니다."
+        )
+        self.release_all_button.clicked.connect(self._confirm_release_all)
+        self.release_all_button.setEnabled(False)
+        list_actions.addWidget(self.release_all_button)
+        list_actions.addStretch(1)
+        root.addLayout(list_actions)
         detail = QVBoxLayout()
         self.detail_title = QLabel("예외 항목 선택")
         self.detail_title.setStyleSheet("font-size: 17px; font-weight: 600;")
@@ -87,6 +98,12 @@ class ExceptionQueueView(QWidget):
             self.detail_title.setText("0 exceptions")
             self.evidence.clear()
             self._set_actions_enabled(False)
+        self.release_all_button.setEnabled(
+            any(
+                entry.reconcile_required and entry.kind == "outbox"
+                for entry in entries
+            )
+        )
 
     def _selected_id(self) -> str:
         item = self.list_widget.currentItem()
@@ -114,7 +131,9 @@ class ExceptionQueueView(QWidget):
         self.evidence.setPlainText("\n\n".join(part for part in parts if part))
         self.price_input.setValue(entry.price_krw or 0)
         self._set_actions_enabled(True)
-        self.retry_button.setEnabled(entry.job_id is not None)
+        self.retry_button.setEnabled(
+            entry.job_id is not None and not entry.reconcile_required
+        )
         self.confirm_bid_button.setEnabled(entry.channel_code == "band")
         self.release_unlisted_button.setVisible(
             entry.reconcile_required
@@ -148,6 +167,23 @@ class ExceptionQueueView(QWidget):
         )
         if answer == QMessageBox.StandardButton.Yes:
             self._emit_action("release_unlisted", item_id, None)
+
+    def _confirm_release_all(self) -> None:
+        count = sum(
+            entry.reconcile_required and entry.kind == "outbox"
+            for entry in self._entries.values()
+        )
+        if not count:
+            return
+        answer = QMessageBox.question(
+            self,
+            "전체 보류 해제",
+            f"미등록 PUBLISH 보류 {count}건을 모두 작업 대기로 되돌립니다. 진행하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.action_requested.emit("__all_publish_holds__", "release_all_unlisted", None)
 
     def _emit_action(self, action: str, item_id: str, payload: object) -> None:
         if item_id:

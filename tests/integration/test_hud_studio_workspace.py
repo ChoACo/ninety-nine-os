@@ -1485,6 +1485,71 @@ def test_inventory_multiselect_supports_extended_selection_and_ctrl_a(
     _ = qapp
 
 
+def test_bunjang_selected_and_all_buttons_send_multiple_ready_skus_as_one_batch(
+    qapp: object,
+    ledger_db: object,
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    sku_ids: list[str] = []
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    for index in range(2):
+        sku = uow.register_sku(
+            sku_code=f"NN-BULK-UI-{index}",
+            content_uid=f"bulk-ui-content-{index}",
+            title=f"번개 일괄 {index}",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=20_000 + index * 1_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id, SkuState.PHOTOGRAPHED, event_type="TEST_PHOTOGRAPHED", actor="test"
+        )
+        uow.transition_sku_state(
+            sku.sku_id, SkuState.ANALYZED, event_type="TEST_ANALYZED", actor="test"
+        )
+        photo = _write_photo(tmp_path / f"bulk-ui-{index}.jpg")
+        repository.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(photo),
+            original_sha256=hashlib.sha256(photo.read_bytes()).hexdigest(),
+            shot_type=ShotType.FRONT,
+            is_primary=True,
+        )
+        sku_ids.append(sku.sku_id)
+
+    calls: list[list[str]] = []
+    workspace = StudioWorkspace(
+        ledger_db,
+        bunjang_batch_command=lambda ids: calls.append(ids) or f"sent {len(ids)}",
+    )  # type: ignore[arg-type]
+    def run_immediately(label: str, operation: object, handler: object) -> None:
+        _ = label
+        result = operation(lambda *_args: None)  # type: ignore[operator]
+        handler(result)  # type: ignore[operator]
+
+    monkeypatch.setattr(workspace, "_start_background_task", run_immediately)
+    try:
+        for sku_id in sku_ids:
+            workspace._inventory_items[sku_id].setSelected(True)
+        workspace._publish_bunjang_selected()
+        assert len(calls) == 1 and set(calls[0]) == set(sku_ids)
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+        )
+        workspace._publish_bunjang_all()
+        assert len(calls) == 2 and set(calls[1]) == set(sku_ids)
+    finally:
+        workspace.close()
+    _ = qapp
+
+
 def test_studio_all_skips_existing_continues_failures_and_updates_busy_card_thumbnail(
     qapp: object,
     ledger_db: object,

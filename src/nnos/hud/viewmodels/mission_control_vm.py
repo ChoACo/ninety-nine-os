@@ -283,7 +283,12 @@ class MissionControlViewModel(QObject):
                    l.error_detail, l.channel_payload_json, s.sku_code
             FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
             WHERE l.listing_status = 'RECONCILE_REQUIRED'
-               OR (l.error_detail != '' AND l.listing_status NOT IN ('SOLD_HERE', 'DELISTED'))
+               OR (l.error_detail != '' AND l.listing_status NOT IN ('SOLD_HERE', 'DELISTED')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM outbox_jobs AS publish_job
+                     WHERE publish_job.listing_id = l.listing_id
+                       AND publish_job.job_type = 'PUBLISH'
+                   ))
             ORDER BY l.updated_at DESC;
             """
         ).fetchall()
@@ -293,8 +298,10 @@ class MissionControlViewModel(QObject):
                    o.status,
                    o.last_error, s.sku_code
             FROM outbox_jobs AS o JOIN skus AS s ON s.sku_id = o.sku_id
-            WHERE o.status = 'RECONCILE_REQUIRED' OR o.status = 'DEAD'
-               OR o.last_error != ''
+            WHERE (o.job_type IN ('DELIST', 'LIQUIDATE_DELIST')
+                   AND (o.status = 'RECONCILE_REQUIRED' OR o.status = 'DEAD'
+                        OR o.last_error != ''))
+               OR (o.job_type = 'PUBLISH' AND o.status = 'RECONCILE_REQUIRED')
             ORDER BY o.updated_at DESC;
             """
         ).fetchall()

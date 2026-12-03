@@ -195,3 +195,30 @@ def test_lease_expiry_boundary_is_strictly_less_than_now(tmp_path: Path) -> None
         reclaimed = outbox.reclaim_expired_leases(now=just_after)
         assert [item.job_id for item in reclaimed] == [job.job_id]
         assert reclaimed[0].status == OutboxJobStatus.RECONCILE_REQUIRED
+
+
+def test_interrupted_publish_lease_is_retryable_not_quarantined(tmp_path: Path) -> None:
+    with LedgerDatabase(tmp_path / "publish_lease_recovery.sqlite3") as db:
+        outbox = OutboxRepository(db)
+        sku_id = _prepare_sku(db, "4005")
+        job, _ = outbox.enqueue(
+            idempotency_key=f"publish:{sku_id}:bunjang",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku_id,
+            channel_code=ChannelCode.BUNJANG,
+        )
+        started = kst_now()
+        claimed = outbox.claim_next(
+            worker_id="interrupted-publisher",
+            now=started.isoformat(timespec="milliseconds"),
+            lease_seconds=30,
+        )
+        assert claimed is not None and claimed.job_id == job.job_id
+
+        recovered = outbox.reclaim_expired_leases(
+            now=(started + timedelta(seconds=31)).isoformat(timespec="milliseconds")
+        )
+
+        assert len(recovered) == 1
+        assert recovered[0].status == OutboxJobStatus.FAILED
+        assert "LEASE_EXPIRED" in recovered[0].last_error

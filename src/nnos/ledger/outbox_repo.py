@@ -361,10 +361,10 @@ class OutboxRepository:
             return row_to_outbox(self._fetch_row(conn, job_id))
 
     def reclaim_expired_leases(self, *, now: str | None = None) -> list[OutboxJob]:
-        """Quarantine leases that expired during sleep into ``RECONCILE_REQUIRED``.
+        """Release expired leases without routing ordinary publish failures to exceptions.
 
-        Expired jobs are never silently re-submitted. The caller must verify the
-        remote platform state before explicitly re-enqueuing or completing them.
+        A PUBLISH lease is made explicitly retryable as FAILED; sale-lock mutations
+        remain quarantined because sibling delists protect against double selling.
         """
         now_str = kst_iso(now)
         with self.db.write_transaction() as conn:
@@ -387,7 +387,10 @@ class OutboxRepository:
             conn.execute(
                 f"""
                 UPDATE outbox_jobs
-                SET status = 'RECONCILE_REQUIRED',
+                SET status = CASE
+                        WHEN job_type = 'PUBLISH' THEN 'FAILED'
+                        ELSE 'RECONCILE_REQUIRED'
+                    END,
                     lease_expires_at = NULL,
                     locked_by = NULL,
                     last_error = 'LEASE_EXPIRED: worker interrupted before acknowledgement',

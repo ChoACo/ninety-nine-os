@@ -49,6 +49,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.channels.bunjang.exporter import IMAGE_LIMIT_PER_PRODUCT
 from nnos.channels.fruits.mapper import map_sku_to_fruits
 from nnos.domain.categories import (
     BUNJANG_LEAVES_BY_ID,
@@ -76,6 +77,7 @@ SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
+BatchBunjangCommand = Callable[[list[str]], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
 
@@ -570,6 +572,7 @@ class StudioWorkspace(QWidget):
         shot_type_command: ShotTypeCommand | None = None,
         regroup_command: RegroupCommand | None = None,
         channel_command: ChannelCommand | None = None,
+        bunjang_batch_command: BatchBunjangCommand | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
@@ -582,6 +585,7 @@ class StudioWorkspace(QWidget):
         self._shot_type_command = shot_type_command
         self._regroup_command = regroup_command
         self._channel_command = channel_command
+        self._bunjang_batch_command = bunjang_batch_command
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
         self._task_success_handler: Callable[[object], None] | None = None
@@ -901,16 +905,32 @@ class StudioWorkspace(QWidget):
         reconcile_row.addWidget(self.release_reconcile_button, 1)
         root.addLayout(reconcile_row)
         channels = QVBoxLayout()
-        for channel, label in (
-            ("bunjang", "⚡ 번개 준비/등록"),
-            ("fruits", "🍒 후루츠 준비/등록"),
-            ("band", "📢 밴드 예약 추가"),
-        ):
-            button = QPushButton(label)
-            button.clicked.connect(
-                lambda _checked=False, code=channel: self._request_channel_action(code)
-            )
-            channels.addWidget(button)
+        self.bunjang_selected_button = QPushButton("⚡ 번개 선택 등록")
+        self.bunjang_selected_button.clicked.connect(self._publish_bunjang_selected)
+        self._job_buttons.append(self.bunjang_selected_button)
+        channels.addWidget(self.bunjang_selected_button)
+        self.bunjang_all_button = QPushButton("⚡ 번개 전체 등록")
+        self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
+        self._job_buttons.append(self.bunjang_all_button)
+        channels.addWidget(self.bunjang_all_button)
+        self.fruits_selected_button = QPushButton("🍎 후루츠 선택 등록")
+        self.fruits_selected_button.clicked.connect(
+            lambda: self._request_channel_batch("fruits", self._selected_sku_ids())
+        )
+        self._job_buttons.append(self.fruits_selected_button)
+        channels.addWidget(self.fruits_selected_button)
+        self.fruits_all_button = QPushButton("🍎 후루츠 전체 등록")
+        self.fruits_all_button.clicked.connect(
+            lambda: self._request_channel_batch("fruits", self._unlisted_sku_ids())
+        )
+        self._job_buttons.append(self.fruits_all_button)
+        channels.addWidget(self.fruits_all_button)
+        self.band_selected_button = QPushButton("📢 밴드 선택 예약 추가")
+        self.band_selected_button.clicked.connect(
+            lambda: self._request_channel_batch("band", self._selected_sku_ids())
+        )
+        self._job_buttons.append(self.band_selected_button)
+        channels.addWidget(self.band_selected_button)
         root.addLayout(channels)
         self.review_scroll = scroll
         return panel
@@ -1781,26 +1801,148 @@ class StudioWorkspace(QWidget):
                     break
 
     def _request_channel_action(self, channel: str) -> None:
-        if self._current_sku is None:
+        self._request_channel_batch(channel, self._selected_sku_ids())
+
+    def _selected_sku_ids(self) -> list[str]:
+        selected = [
+            str(item.data(Qt.ItemDataRole.UserRole))
+            for item in self.inventory_list.selectedItems()
+        ]
+        if not selected and self._current_sku is not None:
+            selected = [self._current_sku.sku_id]
+        return list(dict.fromkeys(selected))
+
+    def _unlisted_sku_ids(self) -> list[str]:
+        with self._repository.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.sku_id FROM skus AS s
+                WHERE s.state IN (?, ?, ?)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM channel_listings AS l
+                    WHERE l.sku_id = s.sku_id AND l.listing_status = 'ACTIVE'
+                  )
+                ORDER BY s.sku_id;
+                """,
+                tuple(state.value for state in _DRAFT_STATES),
+            ).fetchall()
+        return [str(row["sku_id"]) for row in rows]
+
+    def _ready_bunjang_ids(self, sku_ids: Sequence[str]) -> list[str]:
+        ready: list[str] = []
+        for sku_id in dict.fromkeys(sku_ids):
+            sku = self._repository.get_sku(sku_id)
+            if sku is None or not sku.title.strip() or sku.base_list_price_krw <= 0:
+                continue
+            try:
+                resolve_category_id(sku.category, sku.gender_target)
+            except (KeyError, ValueError):
+                continue
+            photos = effective_media(
+                [
+                    media
+                    for media in self._repository.list_media(sku_id)
+                    if media.media_role != MediaRole.STUDIO_VTON
+                ]
+            )
+            if (
+                photos
+                and len(photos) <= IMAGE_LIMIT_PER_PRODUCT
+                and all(Path(item.original_path).is_file() for item in photos)
+            ):
+                ready.append(sku_id)
+        return ready
+
+    def _publish_bunjang_selected(self) -> None:
+        self._publish_bunjang(self._selected_sku_ids(), all_items=False)
+
+    def _publish_bunjang_all(self) -> None:
+        self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
+
+    def _publish_bunjang(self, sku_ids: Sequence[str], *, all_items: bool) -> None:
+        ready_ids = self._ready_bunjang_ids(sku_ids)
+        if not ready_ids:
+            self.status_message.emit("번개장터 필수값과 사진이 준비된 상품이 없습니다.")
+            return
+        if all_items:
+            answer = QMessageBox.question(
+                self,
+                "번개장터 전체 등록",
+                f"번개장터 준비 완료 상품 {len(ready_ids)}벌을 일괄 등록합니다. 진행하시겠습니까?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        command = self._bunjang_batch_command
+        if command is None:
+            self.status_message.emit("번개장터 일괄 등록 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_batch(command, ready_ids)
+
+    def _start_bunjang_batch(
+        self, command: BatchBunjangCommand, sku_ids: Sequence[str]
+    ) -> None:
+        ids = tuple(dict.fromkeys(sku_ids))
+
+        def operation(progress: ProgressReporter) -> object:
+            del progress
+            for sku_id in ids:
+                self.sku_progress.emit(sku_id, "번개장터 일괄 등록 중...")
+            try:
+                return command(list(ids))
+            finally:
+                for sku_id in ids:
+                    self.sku_progress.emit(sku_id, "")
+
+        def finish_batch(result: object) -> None:
+            self.status_message.emit(str(result))
+            self.refresh()
+
+        self._start_background_task(
+            f"번개장터 {len(ids)}벌 일괄 등록 중...",
+            operation,
+            finish_batch,
+        )
+
+    def _request_channel_batch(self, channel: str, sku_ids: Sequence[str]) -> None:
+        ids = tuple(dict.fromkeys(sku_ids))
+        if not ids:
             self.status_message.emit("먼저 상품을 선택하세요.")
             return
-        sku_id = self._current_sku.sku_id
         if self._channel_command is None:
-            self.channel_action_requested.emit(sku_id, channel)
+            for sku_id in ids:
+                self.channel_action_requested.emit(sku_id, channel)
             return
         command = self._channel_command
+
+        def run_channel_batch(progress: ProgressReporter) -> object:
+            results: list[str] = []
+            failures: list[str] = []
+            for index, sku_id in enumerate(ids, start=1):
+                self.sku_progress.emit(sku_id, f"{channel} 등록 중...")
+                progress(index, len(ids), f"{channel} 등록 {index}/{len(ids)}")
+                try:
+                    results.append(str(command(sku_id, channel)))
+                except Exception as exc:
+                    failures.append(f"{sku_id}: {type(exc).__name__}: {exc}")
+                finally:
+                    self.sku_progress.emit(sku_id, "")
+            result = (
+                f"{channel} 순차 등록 처리 · 성공 {len(results)}벌 · "
+                f"실패 {len(failures)}벌"
+            )
+            if failures:
+                result += " · " + " / ".join(failures[:5])
+            return result
 
         def finish_channel(result: object) -> None:
             self.status_message.emit(str(result))
             self.refresh()
 
         self._start_background_task(
-            f"{channel} 등록 준비 중...",
-            self._with_sku_progress(
-                sku_id,
-                "채널 등록 준비 중...",
-                lambda progress: command(sku_id, channel),
-            ),
+            f"{channel} {len(ids)}벌 순차 등록 중...",
+            run_channel_batch,
             finish_channel,
         )
 

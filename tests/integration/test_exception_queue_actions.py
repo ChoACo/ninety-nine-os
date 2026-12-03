@@ -3,11 +3,12 @@ from __future__ import annotations
 from conftest import create_exception_listing, create_sku
 from PyQt6.QtWidgets import QListWidgetItem, QMessageBox
 
-from nnos.domain.enums import ChannelCode, SkuState
+from nnos.domain.enums import ChannelCode, OutboxJobType, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -95,5 +96,42 @@ def test_exception_queue_can_release_verified_unlisted_publish_hold(
             sku_id, actor="test", reason="verified_unlisted"
         ) == "deleted"
         assert repository.get_sku(sku_id) is None
+    finally:
+        window.close()
+
+
+def test_exception_queue_bulk_release_clears_legacy_publish_holds(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id, listing_id = create_exception_listing(ledger_db, "BULK-RECON")
+    outbox = OutboxRepository(ledger_db)
+    job, _created = outbox.enqueue(
+        idempotency_key="legacy-bulk-publish-reconcile",
+        job_type=OutboxJobType.PUBLISH,
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        listing_id=listing_id,
+        payload={"price_krw": 30_000},
+    )
+    with ledger_db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE outbox_jobs SET status = 'RECONCILE_REQUIRED' WHERE job_id = ?;",
+            (job.job_id,),
+        )
+    vm = MissionControlViewModel(ledger_db)
+    window = MissionControlWindow(ledger_db, view_model=vm)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    try:
+        window._bind_snapshot(vm.read_snapshot())
+        assert window.exceptions.release_all_button.isEnabled()
+        window.exceptions.release_all_button.click()
+        assert outbox.get_job(job.job_id) is None
+        assert ListingRepository(ledger_db).get_listing(listing_id) is None
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None and sku.state == SkuState.ANALYZED
     finally:
         window.close()

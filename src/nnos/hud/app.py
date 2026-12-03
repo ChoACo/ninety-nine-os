@@ -104,6 +104,9 @@ class MissionControlWindow(QMainWindow):
             channel_command=(
                 runtime.prepare_channel_listing if runtime is not None else None
             ),
+            bunjang_batch_command=(
+                runtime.publish_bunjang_batch if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
@@ -243,6 +246,29 @@ class MissionControlWindow(QMainWindow):
     def _handle_exception_action(
         self, item_id: str, action: str, payload: object
     ) -> None:
+        if action == "release_all_unlisted":
+            released = 0
+            failures: list[str] = []
+            for bulk_entry in self._exception_items.values():
+                if not bulk_entry.reconcile_required or bulk_entry.kind != "outbox":
+                    continue
+                if bulk_entry.channel_code is None or bulk_entry.job_id is None:
+                    continue
+                try:
+                    SkuRepository(self._db).release_unlisted_reconcile(
+                        bulk_entry.sku_id,
+                        ChannelCode(bulk_entry.channel_code),
+                        job_id=bulk_entry.job_id,
+                        actor="mission_control_hud_bulk_release",
+                    )
+                    released += 1
+                except ValueError as exc:
+                    failures.append(str(exc))
+            self.studio.refresh()
+            suffix = f" · 미처리 {len(failures)}건" if failures else ""
+            self._show_error(f"미등록 출고 보류 전체 해제 · {released}건{suffix}")
+            self._refresh_after_command()
+            return
         entry = self._exception_items.get(item_id)
         if entry is None:
             self._refresh_after_command()

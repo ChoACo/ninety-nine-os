@@ -471,6 +471,88 @@ class SkuRepository:
                     )
             return removed_listings + len(job_ids)
 
+    def supersede_publish_attempts(
+        self,
+        sku_id: str,
+        channel_code: ChannelCode,
+        *,
+        account_id: str = "default",
+    ) -> int:
+        """Remove stale non-active publish attempts so an operator can retry.
+
+        Active listings are never touched. An in-flight publish is also preserved
+        and reported to the caller because replacing it could create a duplicate.
+        Failed, quarantined, pending, and orphaned draft publish records are safe
+        to supersede from the product workspace.
+        """
+        with self.db.write_transaction() as conn:
+            active = conn.execute(
+                """
+                SELECT 1 FROM channel_listings
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND listing_status = 'ACTIVE' LIMIT 1;
+                """,
+                (sku_id, channel_code.value, account_id),
+            ).fetchone()
+            if active is not None:
+                return 0
+            in_flight = conn.execute(
+                """
+                SELECT job_id FROM outbox_jobs
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND job_type = 'PUBLISH' AND status = 'IN_FLIGHT' LIMIT 1;
+                """,
+                (sku_id, channel_code.value, account_id),
+            ).fetchone()
+            if in_flight is not None:
+                raise ValueError("해당 채널 상품 등록이 이미 진행 중입니다.")
+
+            rows = conn.execute(
+                """
+                SELECT job_id, listing_id FROM outbox_jobs
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND job_type = 'PUBLISH'
+                  AND status IN ('PENDING', 'FAILED', 'RECONCILE_REQUIRED', 'DEAD');
+                """,
+                (sku_id, channel_code.value, account_id),
+            ).fetchall()
+            job_ids = tuple(str(row["job_id"]) for row in rows)
+            listing_ids = {
+                str(row["listing_id"])
+                for row in rows
+                if row["listing_id"] is not None
+            }
+            if job_ids:
+                placeholders = ", ".join("?" for _ in job_ids)
+                conn.execute(
+                    f"DELETE FROM outbox_jobs WHERE job_id IN ({placeholders});",
+                    job_ids,
+                )
+            # Orphaned DRAFT/RECONCILE_REQUIRED rows from older app versions are
+            # publish residue too. Keep delisted/sold history and other channels.
+            listing_rows = conn.execute(
+                """
+                SELECT listing_id FROM channel_listings
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND listing_status IN ('DRAFT', 'RECONCILE_REQUIRED');
+                """,
+                (sku_id, channel_code.value, account_id),
+            ).fetchall()
+            listing_ids.update(str(row["listing_id"]) for row in listing_rows)
+            removed = len(job_ids)
+            for listing_id in listing_ids:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM channel_listings
+                    WHERE listing_id = ? AND sku_id = ? AND channel_code = ?
+                      AND account_id = ?
+                      AND listing_status IN ('DRAFT', 'RECONCILE_REQUIRED');
+                    """,
+                    (listing_id, sku_id, channel_code.value, account_id),
+                )
+                removed += cursor.rowcount
+            return removed
+
     @staticmethod
     def _fetch_sku_row(conn: sqlite3.Connection, sku_id: str) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM skus WHERE sku_id = ?;", (sku_id,)).fetchone()

@@ -110,6 +110,30 @@ class _PreSubmitFailBunjangAdapter(_PublishAdapter):
         )
 
 
+class _BatchBunjangAdapter(_PublishAdapter):
+    def __init__(self) -> None:
+        super().__init__(ChannelCode.BUNJANG)
+        self.batch_calls: list[tuple[PublishRequest, ...]] = []
+
+    def publish_batch(
+        self, requests: tuple[PublishRequest, ...], *, dry_run: bool = False
+    ) -> tuple[PublishOutcome, ...]:
+        assert not dry_run
+        self.batch_calls.append(requests)
+        return (
+            PublishOutcome.verified_active(
+                remote_listing_id="bulk-remote-1",
+                remote_url="https://bunjang.example/item/bulk-1",
+            ),
+            PublishOutcome(
+                succeeded=False,
+                verified=False,
+                listing_status=ListingStatus.DRAFT,
+                error_detail="두 번째 상품 검증 실패",
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     ("channel", "expected_state", "expected_listing_status"),
     [
@@ -352,6 +376,18 @@ def test_bunjang_pre_submit_failure_is_failed_and_explicitly_retryable(
             gender_target=GenderTarget.UNISEX,
             base_list_price_krw=25_000,
         )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="TEST_PHOTOGRAPHED",
+            actor="test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="TEST_ANALYZED",
+            actor="test",
+        )
         listing = ListingRepository(db).create_listing(
             sku_id=sku.sku_id,
             channel_code=ChannelCode.BUNJANG,
@@ -387,6 +423,8 @@ def test_bunjang_pre_submit_failure_is_failed_and_explicitly_retryable(
         saved_listing = ListingRepository(db).get_listing(listing.listing_id)
         assert saved_listing is not None
         assert saved_listing.listing_status == ListingStatus.DRAFT
+        saved_sku = SkuRepository(db).get_sku(sku.sku_id)
+        assert saved_sku is not None and saved_sku.state == SkuState.ANALYZED
 
         retried = outbox.retry_failed_job(job.job_id)
         assert retried.status == OutboxJobStatus.PENDING
@@ -457,6 +495,144 @@ def test_studio_channel_action_dispatches_real_adapter_and_updates_ledger(
         assert listings[0].listing_status == ListingStatus.ACTIVE
         assert listings[0].remote_listing_id == "bunjang-remote-1"
         assert listings[0].remote_url == "https://bunjang.example/item/1"
+
+
+def test_publish_retry_cleans_legacy_reconcile_hold_and_dispatches_immediately(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "publish-retry-hold.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code="NN-BUNJANG-RECON-RETRY",
+            content_uid="content-bunjang-recon-retry",
+            title="재등록 상품",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id, SkuState.PHOTOGRAPHED, event_type="TEST_PHOTOGRAPHED", actor="test"
+        )
+        uow.transition_sku_state(
+            sku.sku_id, SkuState.ANALYZED, event_type="TEST_ANALYZED", actor="test"
+        )
+        photo = tmp_path / "retry-front.jpg"
+        photo.write_bytes(b"front")
+        SkuRepository(db).add_media(
+            sku_id=sku.sku_id,
+            original_path=str(photo),
+            original_sha256="e" * 64,
+            shot_type=ShotType.FRONT,
+            media_role=MediaRole.ORIGINAL,
+            sort_order=0,
+            is_primary=True,
+        )
+        listing_repo = ListingRepository(db)
+        old_listing = listing_repo.create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            listed_price_krw=25_000,
+        )
+        listing_repo.transition_listing(
+            old_listing.listing_id, ListingStatus.RECONCILE_REQUIRED,
+            error_detail="legacy ambiguous publish",
+        )
+        outbox = OutboxRepository(db)
+        old_job, _ = outbox.enqueue(
+            idempotency_key="legacy-bunjang-reconcile",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            listing_id=old_listing.listing_id,
+            channel_code=ChannelCode.BUNJANG,
+            payload={"price_krw": 25_000},
+        )
+        with db.write_transaction() as conn:
+            conn.execute(
+                "UPDATE outbox_jobs SET status = 'RECONCILE_REQUIRED' WHERE job_id = ?;",
+                (old_job.job_id,),
+            )
+        adapter = _PublishAdapter(ChannelCode.BUNJANG)
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.outbox_dispatcher = OutboxDispatcher(
+            uow, outbox, registry, _SleepGuard()  # type: ignore[arg-type]
+        )
+
+        message = runtime.prepare_channel_listing(sku.sku_id, "bunjang")
+
+        assert "출고 완료" in message
+        assert outbox.get_job(old_job.job_id) is None
+        updated_sku = SkuRepository(db).get_sku(sku.sku_id)
+        assert updated_sku is not None and updated_sku.state == SkuState.LISTED
+        active = [
+            item for item in listing_repo.list_for_sku(sku.sku_id)
+            if item.listing_status == ListingStatus.ACTIVE
+        ]
+        assert len(active) == 1 and active[0].remote_listing_id == "bunjang-remote-1"
+
+
+def test_publish_bunjang_batch_calls_adapter_once_and_lists_only_verified_items(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "bunjang-batch.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        repository = SkuRepository(db)
+        sku_ids: list[str] = []
+        for index in range(2):
+            sku = uow.register_sku(
+                sku_code=f"NN-BATCH-{index}",
+                content_uid=f"content-batch-{index}",
+                title=f"배치 코트 {index}",
+                brand="테스트",
+                size="M",
+                category="코트",
+                gender_target=GenderTarget.UNISEX,
+                base_list_price_krw=25_000 + index * 1_000,
+            )
+            uow.transition_sku_state(
+                sku.sku_id, SkuState.PHOTOGRAPHED, event_type="TEST_PHOTOGRAPHED", actor="test"
+            )
+            uow.transition_sku_state(
+                sku.sku_id, SkuState.ANALYZED, event_type="TEST_ANALYZED", actor="test"
+            )
+            photo = tmp_path / f"batch-{index}.jpg"
+            photo.write_bytes(b"front")
+            repository.add_media(
+                sku_id=sku.sku_id,
+                original_path=str(photo),
+                original_sha256=str(index) * 64,
+                shot_type=ShotType.FRONT,
+                media_role=MediaRole.ORIGINAL,
+                sort_order=0,
+                is_primary=True,
+            )
+            sku_ids.append(sku.sku_id)
+        adapter = _BatchBunjangAdapter()
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.channel_registry = registry
+
+        message = runtime.publish_bunjang_batch(sku_ids)
+
+        assert len(adapter.batch_calls) == 1
+        assert [request.sku.sku_id for request in adapter.batch_calls[0]] == sku_ids
+        first = repository.get_sku(sku_ids[0])
+        second = repository.get_sku(sku_ids[1])
+        assert first is not None and first.state == SkuState.LISTED
+        assert second is not None and second.state == SkuState.ANALYZED
+        saved = [ListingRepository(db).list_for_sku(sku_id) for sku_id in sku_ids]
+        assert saved[0][0].listing_status == ListingStatus.ACTIVE
+        assert saved[0][0].remote_listing_id == "bulk-remote-1"
+        assert saved[1][0].listing_status == ListingStatus.DRAFT
+        assert "성공 1벌" in message and "실패/미준비 1벌" in message
 
 
 def test_new_intake_screen_dispatches_its_created_publish_jobs(tmp_path: Path) -> None:

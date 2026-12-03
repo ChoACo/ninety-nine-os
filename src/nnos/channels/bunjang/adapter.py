@@ -463,20 +463,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         after_managed,
                     )
                 if remote_ids is None:
-                    return tuple(
-                        PublishOutcome(
-                            succeeded=True,
-                            verified=True,
-                            listing_status=ListingStatus.ACTIVE,
-                            published_at=published_at,
-                            channel_payload={
-                                "batch_id": bundle.batch_id,
-                                "excel_path": str(bundle.excel_path),
-                                "preview_path": str(preview_path),
-                                "remote_id_unavailable_in_transport": True,
-                            },
-                        )
-                        for _ in requests
+                    raise RuntimeError(
+                        "번개장터 등록은 제출됐지만 상품번호를 확인하지 못했습니다."
                     )
                 return tuple(
                     PublishOutcome.verified_active(

@@ -189,16 +189,13 @@ class OutboxDispatcher:
                     deferred_ids.append(job.job_id)
                     continue
                 if not _is_verified_success(outcome):
-                    if (
-                        job.job_type == OutboxJobType.PUBLISH
-                        and job.channel_code == ChannelCode.BUNJANG
-                        and isinstance(outcome, PublishOutcome)
-                        and outcome.channel_payload.get("submitted") is False
-                        and not outcome.reconcile_required
-                    ):
+                    if job.job_type == OutboxJobType.PUBLISH:
                         self._outbox.fail_job(
                             job.job_id,
-                            error=outcome.error_detail or "번개장터 제출 전 단계 실패",
+                            error=(
+                                outcome.error_detail
+                                or "마켓 등록 완료와 상품번호를 확인하지 못했습니다."
+                            ),
                             worker_id=worker_id,
                             retryable=True,
                             now=self._now_iso(),
@@ -214,8 +211,22 @@ class OutboxDispatcher:
                 )
                 completed_ids.append(job.job_id)
             except Exception as exc:
-                self._quarantine(job, worker_id, f"{type(exc).__name__}: {exc}")
-                quarantined_ids.append(job.job_id)
+                detail = f"{type(exc).__name__}: {exc}"
+                if job.job_type == OutboxJobType.PUBLISH:
+                    # Publish errors are shown in the workspace and are safe to
+                    # supersede/retry there; exception quarantine is reserved for
+                    # sale-lock sibling delists.
+                    self._outbox.fail_job(
+                        job.job_id,
+                        error=detail,
+                        worker_id=worker_id,
+                        retryable=True,
+                        now=self._now_iso(),
+                    )
+                    failed_ids.append(job.job_id)
+                else:
+                    self._quarantine(job, worker_id, detail)
+                    quarantined_ids.append(job.job_id)
         return DispatchReport(
             claimed=tuple(claimed_ids),
             completed=tuple(completed_ids),
@@ -462,7 +473,10 @@ def _is_verified_success(outcome: MutationOutcome | PublishOutcome) -> bool:
         and not outcome.reconcile_required
         and (
             not isinstance(outcome, PublishOutcome)
-            or outcome.listing_status in {ListingStatus.ACTIVE, ListingStatus.RESERVED}
+            or (
+                outcome.listing_status in {ListingStatus.ACTIVE, ListingStatus.RESERVED}
+                and bool(outcome.remote_listing_id and outcome.remote_listing_id.strip())
+            )
         )
     )
 

@@ -356,7 +356,7 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
             assert stale_publish is not None
             recovered = outbox.get_job(stale_publish.job_id)
             assert recovered is not None
-            assert recovered.status == OutboxJobStatus.RECONCILE_REQUIRED
+            assert recovered.status == OutboxJobStatus.FAILED
             assert recovered.attempt_count == 1
             assert candidate_sku.sku_id not in band.published_sku_ids
         else:
