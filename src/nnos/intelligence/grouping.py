@@ -93,6 +93,27 @@ def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
     )
 
 
+def _numeric_image_groups(paths: list[Path]) -> list[list[Path]] | None:
+    """Group an all-numeric filename set by strict ``1`` SKU boundaries.
+
+    Returning ``None`` is intentional: callers then retain the established
+    camera timestamp/visual grouping path without changing its behavior.
+    """
+    if not paths or any(not path.stem.isdigit() for path in paths):
+        return None
+
+    ordered = sorted(paths, key=lambda path: (int(path.stem), _natural_key(path)))
+    groups: list[list[Path]] = []
+    for path in ordered:
+        if int(path.stem) == 1 and groups:
+            groups.append([path])
+        elif groups:
+            groups[-1].append(path)
+        else:
+            groups.append([path])
+    return groups
+
+
 def _visual_signature(path: Path) -> tuple[tuple[float, ...], ...] | None:
     """Build a compact color, brightness, and spatial-layout thumbnail signature."""
     try:
@@ -225,6 +246,9 @@ def group_images_by_capture_time(
     candidates = [Path(path) for path in paths]
     if not candidates:
         return []
+    numeric_groups = _numeric_image_groups(candidates)
+    if numeric_groups is not None:
+        return numeric_groups
     captured = {path: _capture_time(path) for path in candidates}
     ordered = sorted(
         candidates,

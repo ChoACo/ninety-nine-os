@@ -453,6 +453,85 @@ def test_import_studio_folder_splits_groups_at_capture_time_gap(
     ] == [2, 2]
 
 
+def test_import_preserves_each_numeric_product_subfolder(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    product_sizes = {"item_a": 5, "item_b": 6, "item_c": 4}
+    for product_index, (folder_name, photo_count) in enumerate(product_sizes.items()):
+        folder = tmp_path / folder_name
+        folder.mkdir()
+        for index in range(1, photo_count + 1):
+            _write_photo(
+                folder / f"{index:02d}.jpg",
+                captured_at=f"2026:12:0{product_index + 1} {index:02d}:00:00",
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+
+    result = runtime.import_studio_folder(tmp_path)
+
+    assert len(result.created_sku_ids) == 3
+    repository = SkuRepository(ledger_db)
+    imported = {
+        repository.get_sku(sku_id).title: [
+            Path(media.original_path).name
+            for media in repository.list_media(sku_id)
+        ]
+        for sku_id in result.created_sku_ids
+    }
+    assert imported == {
+        folder_name: [f"{index:02d}.jpg" for index in range(1, photo_count + 1)]
+        for folder_name, photo_count in product_sizes.items()
+    }
+
+
+def test_import_keeps_numeric_root_sequence_as_one_ordered_product(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    for index in (1, 2, 3):
+        _write_photo(
+            tmp_path / f"{index:02d}.jpg",
+            captured_at=f"2026:12:01 {index + 8:02d}:00:00",
+        )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+
+    result = runtime.import_studio_folder(tmp_path)
+
+    assert len(result.created_sku_ids) == 1
+    media = SkuRepository(ledger_db).list_media(result.created_sku_ids[0])
+    assert [Path(item.original_path).name for item in media] == [
+        "01.jpg",
+        "02.jpg",
+        "03.jpg",
+    ]
+
+
+def test_import_metadata_marks_root_images_as_one_product(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    (tmp_path / "metadata.json").write_text("{}", encoding="utf-8")
+    for index, capture_hour in enumerate((10, 12, 14, 16)):
+        _write_photo(
+            tmp_path / f"IMG_{index:04d}.jpg",
+            captured_at=f"2026:12:01 {capture_hour:02d}:00:00",
+        )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+
+    result = runtime.import_studio_folder(tmp_path)
+
+    assert len(result.created_sku_ids) == 1
+    assert len(SkuRepository(ledger_db).list_media(result.created_sku_ids[0])) == 4
+
+
 def test_folder_import_feedback_selects_first_item_and_restores_liquidated_duplicate(
     qapp: object,
     ledger_db: LedgerDatabase,

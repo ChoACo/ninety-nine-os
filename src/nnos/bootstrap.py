@@ -273,13 +273,20 @@ class NnosRuntime:
             files = image_files(folder)
             if files:
                 folder_groups, shot_types = self._group_studio_photos(files)
-                groups.extend(folder_groups)
+                # A child folder represents one recovered product. Retain its
+                # established within-group ordering, but never split that SKU
+                # again because of capture-time or visual differences.
+                groups.append([photo for group in folder_groups for photo in group])
                 if shot_types is not None:
                     classified_shots.update(shot_types)
         root_files = image_files(directory, recursive=False)
         if root_files:
             root_groups, shot_types = self._group_studio_photos(root_files)
-            groups.extend(root_groups)
+            if (directory / "metadata.json").is_file():
+                # Recovery metadata identifies the root images as one product.
+                groups.append([photo for group in root_groups for photo in group])
+            else:
+                groups.extend(root_groups)
             if shot_types is not None:
                 classified_shots.update(shot_types)
         if not groups:
@@ -320,7 +327,15 @@ class NnosRuntime:
                     product_dir = self.storage.hot_media_root / sku_code / "originals"
                     product_dir.mkdir(parents=True, exist_ok=True)
                     for index, source in enumerate(photos):
-                        destination = product_dir / f"{index:03d}_{source.name}"
+                        # Keep numeric source names intact so a later automatic
+                        # regroup can still apply the strict numeric boundary rule.
+                        destination = (
+                            product_dir / source.name
+                            if source.stem.isdigit()
+                            else product_dir / f"{index:03d}_{source.name}"
+                        )
+                        if destination.exists():
+                            destination = product_dir / f"{index:03d}_{source.name}"
                         shutil.copy2(source, destination)
                         digest = _sha256_path(destination)
                         shot_type = ShotType(

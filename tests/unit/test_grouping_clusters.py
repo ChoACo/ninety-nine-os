@@ -126,3 +126,23 @@ def test_front_shot_starts_a_product_and_media_order_uses_shot_priority(
         [paths[index].name for index in (1, 2, 3, 0, 4, 6, 7, 5)],
         [paths[8].name],
     ]
+
+
+def test_numeric_filenames_stay_in_number_order_despite_capture_gaps(
+    tmp_path: Path,
+) -> None:
+    paths = [
+        _write_garment_photo(tmp_path / f"{index:02d}.jpg", index, index)
+        for index in (1, 2, 3, 4)
+    ]
+    for index, path in enumerate(paths):
+        image = Image.open(path)
+        exif = image.getexif()
+        exif[36867] = f"2026:12:01 1{index}:00:00"
+        image.save(path, exif=exif)
+
+    groups = group_images_by_capture_time(reversed(paths))
+
+    assert [[path.name for path in group] for group in groups] == [
+        ["01.jpg", "02.jpg", "03.jpg", "04.jpg"]
+    ]
