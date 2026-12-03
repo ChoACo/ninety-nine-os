@@ -1551,10 +1551,37 @@ class StudioWorkspace(QWidget):
         self._run_studio_batch(targets, skipped_sku_ids=skipped)
 
     def _has_studio_shadow(self, sku_id: str) -> bool:
+        media = self._repository.list_media(sku_id)
+        originals = [
+            item for item in media if item.media_role == MediaRole.ORIGINAL
+        ]
+        required = [
+            next(
+                (item for item in originals if item.shot_type == shot_type),
+                None,
+            )
+            for shot_type in (ShotType.FRONT, ShotType.BACK)
+        ]
+        required_ids = {
+            item.media_id for item in required if item is not None
+        }
+        replacements = studio_shadow_original_map(media)
+        mapped_sources = {
+            source.media_id
+            for shadow_id, source in replacements.items()
+            if (
+                shadow := next(
+                    (item for item in media if item.media_id == shadow_id), None
+                )
+            ) is not None
+            and Path(shadow.studio_path or shadow.original_path).is_file()
+        }
+        if required_ids:
+            return required_ids <= mapped_sources
         return any(
-            media.media_role == MediaRole.STUDIO_SHADOW
-            and Path(media.studio_path or media.original_path).is_file()
-            for media in self._repository.list_media(sku_id)
+            item.media_role == MediaRole.STUDIO_SHADOW
+            and Path(item.studio_path or item.original_path).is_file()
+            for item in media
         )
 
     def _run_studio_batch(
@@ -2045,7 +2072,7 @@ class StudioWorkspace(QWidget):
 
     def _render_media(self) -> None:
         self._shadow_sources = studio_shadow_original_map(self._media)
-        visible_media = effective_media(self._media)
+        visible_media = effective_media(self._media, preserve_order=True)
         visible_ids = {item.media_id for item in visible_media}
         if (
             self._selected_media is not None
@@ -2125,23 +2152,51 @@ class StudioWorkspace(QWidget):
         if selected is None:
             self.status_message.emit("대표 이미지로 지정할 사진을 선택하세요.")
             return
-        ordered = [item.media_id for item in self._media]
-        ordered.remove(selected.media_id)
-        ordered.insert(0, selected.media_id)
+        ordered_visible = [
+            item.media_id
+            for item in effective_media(self._media, preserve_order=True)
+        ]
+        ordered_visible.remove(selected.media_id)
+        ordered_visible.insert(0, selected.media_id)
+        ordered = self._full_media_order(ordered_visible)
         self._persist_media_order(ordered, event_type="SKU_MEDIA_PRIMARY_CHANGED")
 
     def move_selected_media(self, direction: int) -> None:
         selected = self._selected_media
         if selected is None or direction not in {-1, 1}:
             return
-        ordered = [item.media_id for item in self._media]
+        visible = effective_media(self._media, preserve_order=True)
+        ordered = [item.media_id for item in visible]
         source_index = ordered.index(selected.media_id)
         target_index = max(0, min(len(ordered) - 1, source_index + direction))
         if target_index == source_index:
             return
         ordered.pop(source_index)
         ordered.insert(target_index, selected.media_id)
-        self._persist_media_order(ordered, event_type="SKU_MEDIA_REORDERED")
+        self._persist_media_order(
+            self._full_media_order(ordered), event_type="SKU_MEDIA_REORDERED"
+        )
+
+    def _full_media_order(self, visible_ids: list[str]) -> list[str]:
+        """Expand the filmstrip order to the repository's complete row set.
+
+        A hidden source row follows its visible studio replacement so manual
+        changes keep the pair in one slot while satisfying reorder_media's
+        complete-ID contract.
+        """
+        media_by_id = {item.media_id: item for item in self._media}
+        source_by_shadow = studio_shadow_original_map(self._media)
+        ordered: list[str] = []
+        for media_id in visible_ids:
+            if media_id not in ordered:
+                ordered.append(media_id)
+            source = source_by_shadow.get(media_id)
+            if source is not None and source.media_id not in ordered:
+                ordered.append(source.media_id)
+        for item in self._media:
+            if item.media_id in media_by_id and item.media_id not in ordered:
+                ordered.append(item.media_id)
+        return ordered
 
     def _persist_media_order(self, ordered_ids: list[str], *, event_type: str) -> None:
         sku = self._current_sku
@@ -2173,7 +2228,7 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _update_media_order_controls(self) -> None:
-        visible_media = effective_media(self._media)
+        visible_media = effective_media(self._media, preserve_order=True)
         selected_index = next(
             (
                 index

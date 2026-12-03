@@ -128,9 +128,11 @@ def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
         media_dir.mkdir()
         original = media_dir / "front-original.jpg"
         studio = media_dir / "front-studio.jpg"
+        back_original = media_dir / "back-original.jpg"
+        back_studio = media_dir / "back-studio.jpg"
         detail = media_dir / "detail.jpg"
         vton = media_dir / "virtual-tryon.jpg"
-        for path in (original, studio, detail, vton):
+        for path in (original, studio, back_original, back_studio, detail, vton):
             path.write_bytes(path.name.encode())
         repo.add_media(
             sku_id=sku.sku_id,
@@ -147,6 +149,23 @@ def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
             shot_type=ShotType.FRONT,
             media_role=MediaRole.STUDIO_SHADOW,
             sort_order=8,
+            storage_tier=StorageTier.HOT_SSD,
+        )
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(back_original),
+            original_sha256="f" * 64,
+            shot_type=ShotType.BACK,
+            sort_order=1,
+            storage_tier=StorageTier.HOT_SSD,
+        )
+        repo.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(back_studio),
+            original_sha256="g" * 64,
+            shot_type=ShotType.BACK,
+            media_role=MediaRole.STUDIO_SHADOW,
+            sort_order=1,
             storage_tier=StorageTier.HOT_SSD,
         )
         repo.add_media(
@@ -208,7 +227,9 @@ def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
         assert report.completed == (job.job_id,), outbox.get_job(job.job_id).last_error
         assert adapter.request is not None
         assert adapter.request.media_paths[0] == studio
+        assert adapter.request.media_paths[1] == back_studio
         assert original not in adapter.request.media_paths
+        assert back_original not in adapter.request.media_paths
         assert detail in adapter.request.media_paths
         assert vton not in adapter.request.media_paths
         if channel == ChannelCode.FRUITS:

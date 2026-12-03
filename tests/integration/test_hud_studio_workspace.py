@@ -973,6 +973,55 @@ def test_filmstrip_and_inventory_show_cutouts_instead_of_replaced_originals(
     assert workspace._media_preview_path(workspace._selected_media) == str(
         cutout_paths[0]
     )
+    workspace.move_selected_media(1)
+    assert [
+        workspace.filmstrip.item(row).data(256)
+        for row in range(workspace.filmstrip.count())
+    ][:2] == [back_shadow.media_id, front_shadow.media_id]
+    reordered = repository.list_media(sku_id)
+    assert {item.media_id for item in reordered} >= {
+        originals[0].media_id,
+        originals[1].media_id,
+    }
+    assert sum(item.is_primary for item in reordered) == 1
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_all_requires_both_front_and_back_cutouts(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    front = _write_photo(tmp_path / "skip-front.jpg")
+    back = _write_photo(tmp_path / "skip-back.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "SKIP-FRONT-BACK", (front, back))
+    repository = SkuRepository(ledger_db)
+    originals = repository.list_media(sku_id)
+    repository.update_media(originals[1].media_id, shot_type=ShotType.BACK)
+    front_shadow = _write_photo(tmp_path / "skip-front-shadow.jpg")
+    repository.add_media(
+        sku_id=sku_id,
+        original_path=str(front_shadow),
+        original_sha256=hashlib.sha256(front_shadow.read_bytes()).hexdigest(),
+        media_role=MediaRole.STUDIO_SHADOW,
+        shot_type=ShotType.FRONT,
+        sort_order=0,
+        studio_path=str(front_shadow),
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert not workspace._has_studio_shadow(sku_id)
+
+    back_shadow = _write_photo(tmp_path / "skip-back-shadow.jpg")
+    repository.add_media(
+        sku_id=sku_id,
+        original_path=str(back_shadow),
+        original_sha256=hashlib.sha256(back_shadow.read_bytes()).hexdigest(),
+        media_role=MediaRole.STUDIO_SHADOW,
+        shot_type=ShotType.BACK,
+        sort_order=1,
+        studio_path=str(back_shadow),
+    )
+    assert workspace._has_studio_shadow(sku_id)
     workspace.close()
     _ = qapp
 
@@ -1008,21 +1057,26 @@ def test_render_studio_sku_persists_standard_media_order(
             *,
             timeout_sec: float | None = None,
         ) -> StudioAssetBundle:
-            source = Path(str(paths[0]))
             spec.output_dir.mkdir(parents=True, exist_ok=True)
-            output = spec.output_dir / source.name
-            Image.new("RGB", (80, 40), (200, 200, 200)).save(output, format="JPEG")
-            return StudioAssetBundle(
-                sku_id=sku_id,
-                studio_results=(
+            results = []
+            for index, raw_path in enumerate(paths):
+                source = Path(str(raw_path))
+                output = spec.output_dir / f"{source.stem}-studio.jpg"
+                Image.new("RGB", (80, 40), (80 + index * 120, 200, 200)).save(
+                    output, format="JPEG"
+                )
+                results.append(
                     StudioRenderResult(
                         output_image_path=output,
                         output_sha256=hashlib.sha256(output.read_bytes()).hexdigest(),
                         media_role=MediaRole.STUDIO_SHADOW,
                         plugin_id="fake-studio",
                         tier=GPUTier.TIER_B_STUDIO,
-                    ),
-                ),
+                    )
+                )
+            return StudioAssetBundle(
+                sku_id=sku_id,
+                studio_results=tuple(results),
                 vton_outcome=VtonRenderOutcome(succeeded=False, skipped=True),
             )
 
@@ -1033,7 +1087,7 @@ def test_render_studio_sku_persists_standard_media_order(
 
     created = runtime.render_studio_sku(sku_id, "shadow")
 
-    assert len(created) == 1
+    assert len(created) == 2
     refreshed = repository.list_media(sku_id)
     originals = [item for item in refreshed if item.media_role == MediaRole.ORIGINAL]
     assert [item.shot_type for item in originals] == [
@@ -1045,14 +1099,13 @@ def test_render_studio_sku_persists_standard_media_order(
         ShotType.DEFECT,
     ]
     assert [item.sort_order for item in originals] == list(range(6))
-    shadow = next(
-        item
-        for item in refreshed
-        if item.media_role == MediaRole.STUDIO_SHADOW
-    )
-    assert shadow.shot_type == ShotType.FRONT
-    assert shadow.is_primary
-    assert shadow.sort_order == 0
+    shadows = [
+        item for item in refreshed if item.media_role == MediaRole.STUDIO_SHADOW
+    ]
+    assert [item.shot_type for item in shadows] == [ShotType.FRONT, ShotType.BACK]
+    assert shadows[0].is_primary
+    assert [item.sort_order for item in shadows] == [0, 1]
+    assert sum(item.is_primary for item in refreshed) == 1
 
 
 def test_studio_readiness_badges_ai_recommended_price_and_primary_reorder(

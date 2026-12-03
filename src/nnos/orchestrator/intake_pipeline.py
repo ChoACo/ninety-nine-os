@@ -38,6 +38,8 @@ from nnos.domain.enums import (
 from nnos.domain.media_order import (
     effective_media,
     shot_type_priority,
+    sort_media_standard,
+    standard_media_sort_orders,
 )
 from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
@@ -365,13 +367,6 @@ class IntakePipeline:
                 ),
                 media_ids[0],
             )
-            ordered_media = sorted(
-                zip(stored_paths, media_ids, strict=True),
-                key=lambda pair: (
-                    shot_type_priority(result_by_path[str(pair[0])].shot_type),
-                    pair[0].name.casefold(),
-                ),
-            )
             for index, path in enumerate(stored_paths):
                 result = result_by_path.get(str(path))
                 if result is None:
@@ -384,8 +379,15 @@ class IntakePipeline:
                     phash_hex=result.phash_hex,
                     is_primary=media_ids[index] == primary_media_id,
                 )
-            for sort_order, (_path, media_id) in enumerate(ordered_media):
-                self._skus.update_media(media_id, sort_order=sort_order)
+            ordered_originals = sort_media_standard(
+                [
+                    item
+                    for item in self._skus.list_media(sku.sku_id)
+                    if item.media_role == MediaRole.ORIGINAL
+                ]
+            )
+            for sort_order, item in enumerate(ordered_originals):
+                self._skus.update_media(item.media_id, sort_order=sort_order)
 
         front_result = (
             next(
@@ -474,6 +476,29 @@ class IntakePipeline:
                     media_role=MediaRole.STUDIO_VTON,
                     sort_order=len(stored_paths) + len(bundle.studio_results),
                 )
+            media_after_studio = self._skus.list_media(sku.sku_id)
+            order_by_id = standard_media_sort_orders(media_after_studio)
+            for item in media_after_studio:
+                order = order_by_id.get(item.media_id)
+                if order is not None and item.sort_order != order:
+                    self._skus.update_media(item.media_id, sort_order=order)
+            visible_after_studio = sort_media_standard(
+                effective_media(self._skus.list_media(sku.sku_id))
+            )
+            primary_id = next(
+                (
+                    item.media_id
+                    for item in visible_after_studio
+                    if item.media_role != MediaRole.STUDIO_VTON
+                ),
+                None,
+            )
+            for item in self._skus.list_media(sku.sku_id):
+                should_be_primary = item.media_id == primary_id
+                if item.is_primary != should_be_primary:
+                    self._skus.update_media(
+                        item.media_id, is_primary=should_be_primary
+                    )
 
         local_facts = front_result.label_facts if front_result is not None else None
         band_only = target_channels == (ChannelCode.BAND,)

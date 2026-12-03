@@ -74,6 +74,22 @@ def sort_media_standard(media: Iterable[SkuMedia]) -> list[SkuMedia]:
     return sorted(media, key=standard_media_sort_key)
 
 
+def sort_media_persisted(media: Iterable[SkuMedia]) -> list[SkuMedia]:
+    """Order ledger rows by their persisted order, honoring an explicit primary.
+
+    Canonical shot ordering is written to ``sort_order`` by intake and studio
+    rendering. This projection intentionally honors later operator reordering.
+    """
+    return sorted(
+        media,
+        key=lambda item: (
+            not item.is_primary,
+            item.sort_order,
+            item.media_id,
+        ),
+    )
+
+
 def _path_stem(path: str) -> str:
     return Path(path).stem.casefold()
 
@@ -178,18 +194,37 @@ def studio_shadow_original_map(
     return replacements
 
 
-def effective_media(media: Sequence[SkuMedia]) -> list[SkuMedia]:
-    """Return catalog-visible media with front/back cutouts in the original slots."""
+def effective_media(
+    media: Sequence[SkuMedia], *, preserve_order: bool = False
+) -> list[SkuMedia]:
+    """Return catalog-visible media, replacing FRONT/BACK sources in-place.
+
+    Channel projections use canonical shot order. The workspace opts into
+    ``preserve_order`` so operator-driven manual ordering remains visible.
+    ETC/UNKNOWN-only groups always retain their persisted order.
+    """
     items = list(media)
+    classified = _has_classified_originals(items)
     if not any(item.media_role == MediaRole.STUDIO_SHADOW for item in items):
-        return items
+        return (
+            sort_media_standard(items)
+            if classified and not preserve_order
+            else items
+        )
 
     replacements = studio_shadow_original_map(items)
     if not replacements:
-        return items
+        return (
+            sort_media_standard(items)
+            if classified and not preserve_order
+            else items
+        )
 
-    classified = _has_classified_originals(items)
-    ordered = sort_media_standard(items) if classified else items
+    ordered = (
+        sort_media_standard(items)
+        if classified and not preserve_order
+        else items
+    )
     shadow_by_id = {item.media_id: item for item in items}
     original_to_shadow = {
         source.media_id: shadow_by_id[shadow_id]
@@ -197,6 +232,19 @@ def effective_media(media: Sequence[SkuMedia]) -> list[SkuMedia]:
     }
     paired_shadow_ids = set(replacements)
     hidden_shadow_ids = set(paired_shadow_ids)
+    if classified:
+        replaceable_shots = {
+            item.shot_type
+            for item in items
+            if item.media_role == MediaRole.ORIGINAL
+            and item.shot_type in _REPLACEABLE_SHOTS
+        }
+        hidden_shadow_ids.update(
+            item.media_id
+            for item in items
+            if item.media_role == MediaRole.STUDIO_SHADOW
+            and item.shot_type in replaceable_shots
+        )
     if not classified:
         # ETC-only groups have exactly one representative cutout; stale extra
         # cutouts stay in the ledger but must not create duplicate slots.
@@ -239,6 +287,7 @@ __all__ = [
     "SHOT_TYPE_PRIORITY",
     "effective_media",
     "shot_type_priority",
+    "sort_media_persisted",
     "sort_media_standard",
     "standard_media_sort_key",
     "standard_media_sort_orders",

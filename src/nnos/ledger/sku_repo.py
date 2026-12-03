@@ -16,6 +16,7 @@ from nnos.domain.enums import (
     SkuState,
     StorageTier,
 )
+from nnos.domain.media_order import sort_media_persisted
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import (
     DuplicateContentUidError,
@@ -432,15 +433,11 @@ class SkuRepository:
                 """
                 SELECT * FROM sku_media
                 WHERE sku_id = ?
-                ORDER BY
-                    (media_role = 'STUDIO_SHADOW' AND shot_type = 'FRONT') DESC,
-                    is_primary DESC,
-                    sort_order ASC,
-                    media_id ASC;
+                ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
                 """,
                 (sku_id,),
             ).fetchall()
-        return [row_to_sku_media(row) for row in rows]
+        return sort_media_persisted(row_to_sku_media(row) for row in rows)
 
     def update_media(self, media_id: str, **fields: object) -> SkuMedia:
         assignments, values = _build_media_assignments(fields)

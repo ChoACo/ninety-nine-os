@@ -35,6 +35,7 @@ from nnos.budget.pricing_table import (
     validate_role,
 )
 from nnos.domain.enums import BudgetBucket, BudgetMode
+from nnos.domain.media_order import SHOT_TYPE_PRIORITY
 from nnos.domain.normalization import remove_title_color_words
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -436,27 +437,18 @@ class ImagePayload:
         )
 
 
-_VISION_SHOT_PRIORITY: Mapping[str, int] = {
-    "FRONT": 0,
-    "BACK": 1,
-    "NECK_TAG": 2,
-    "TAG": 2,
-    "CARE_TAG": 3,
-    "CARE_LABEL": 3,
-    "DEFECT": 4,
-    "DETAIL": 5,
-    "UPPER": 6,
-    "ETC": 7,
-    "UNKNOWN": 8,
-}
+_VISION_SHOT_PRIORITY: Mapping[str, int] = SHOT_TYPE_PRIORITY
 
 # Exactly one photo from each group is reserved before lower-priority filler shots.
 _VISION_KEY_SHOT_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"FRONT"}),
     frozenset({"BACK"}),
+    frozenset({"UPPER"}),
+    frozenset({"DETAIL"}),
     frozenset({"NECK_TAG", "TAG"}),
     frozenset({"CARE_TAG", "CARE_LABEL"}),
-    frozenset({"DEFECT", "DETAIL"}),
+    frozenset({"ETC"}),
+    frozenset({"DEFECT"}),
 )
 _VISION_KEY_SHOT_TYPES: frozenset[str] = frozenset().union(*_VISION_KEY_SHOT_GROUPS)
 

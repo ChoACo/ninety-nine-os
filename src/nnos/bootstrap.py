@@ -41,9 +41,9 @@ from nnos.domain.enums import (
 )
 from nnos.domain.media_order import (
     effective_media,
-    shot_type_priority,
     sort_media_standard,
     standard_media_sort_orders,
+    studio_shadow_original_map,
 )
 from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
@@ -738,26 +738,30 @@ class NnosRuntime:
         originals = [
             item for item in media if item.media_role == MediaRole.ORIGINAL
         ]
-        source_media = next(
-            (item for item in originals if item.shot_type == ShotType.FRONT), None
-        )
-        if source_media is None:
-            source_media = next((item for item in originals if item.is_primary), None)
-        if source_media is None:
-            source_media = next(
-                (item for item in originals if item.shot_type == ShotType.BACK), None
+        front_back = [
+            item
+            for shot_type in (ShotType.FRONT, ShotType.BACK)
+            for item in originals
+            if item.shot_type == shot_type
+        ]
+        source_media: SkuMedia | None = (
+            front_back[0]
+            if front_back
+            else next(
+                (item for item in originals if item.is_primary),
+                originals[0] if originals else None,
             )
-        if source_media is None:
-            source_media = originals[0] if originals else None
-        if source_media is None:
+        )
+        if not front_back and source_media is not None:
+            front_back = [source_media]
+        if not front_back:
             raise ValueError("스튜디오 처리할 원본 사진이 없습니다.")
-        source = Path(source_media.original_path)
-        source_shot_type = source_media.shot_type
+        source_paths = [Path(item.original_path) for item in front_back]
         output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
         try:
             bundle = self.gpu_worker.render_studio_assets(
                 sku_id,
-                [source],
+                source_paths,
                 StudioPipelineSpec(
                     output_dir=output_dir,
                     enable_virtual_tryon=mode == "vton",
@@ -779,57 +783,75 @@ class NnosRuntime:
         if bundle.vton_result is not None:
             results.append(bundle.vton_result)
         created: list[str] = []
+        current_media = repository.list_media(sku_id)
+        shadow_sources = studio_shadow_original_map(current_media)
         for order, result in enumerate(results):
             output_path = result.output_image_path
             digest = result.output_sha256 or _sha256_path(output_path)
-            shot_type = source_shot_type
-            is_primary = (
-                result.media_role == MediaRole.STUDIO_SHADOW
-                and shot_type == ShotType.FRONT
+            source_index = min(order, len(front_back) - 1)
+            source_item = front_back[source_index]
+            is_vton = result.media_role == MediaRole.STUDIO_VTON
+            shot_type = (
+                source_media.shot_type
+                if is_vton and source_media is not None
+                else source_item.shot_type
             )
-            existing = next(
+            is_primary = not is_vton and source_item == front_back[0]
+            paired_shadow = next(
                 (
-                    item for item in repository.list_media(sku_id)
+                    media_item
+                    for shadow_id, source in shadow_sources.items()
+                    if source.media_id == source_item.media_id
+                    and (
+                        media_item := next(
+                            (item for item in current_media if item.media_id == shadow_id),
+                            None,
+                        )
+                    ) is not None
+                    and media_item.media_role == result.media_role
+                ),
+                None,
+            )
+            existing = paired_shadow or next(
+                (
+                    item
+                    for item in current_media
                     if item.media_role == result.media_role
+                    and item.shot_type == shot_type
                     and item.original_sha256 == digest
                 ),
                 None,
             )
             if existing is not None:
-                repository.update_media(
+                updated = repository.update_media(
                     existing.media_id,
                     original_path=str(output_path),
                     studio_path=str(output_path),
                     studio_sha256=digest,
                     shot_type=shot_type,
-                    sort_order=(
-                        shot_type_priority(shot_type)
-                        if result.media_role == MediaRole.STUDIO_SHADOW
-                        else existing.sort_order
-                    ),
-                    is_primary=(
-                        is_primary
-                        if result.media_role == MediaRole.STUDIO_SHADOW
-                        else existing.is_primary
-                    ),
+                    sort_order=source_item.sort_order,
+                    is_primary=is_primary,
                 )
+                current_media = [
+                    updated if item.media_id == updated.media_id else item
+                    for item in current_media
+                ]
+                shadow_sources = studio_shadow_original_map(current_media)
                 created.append(str(output_path))
                 continue
-            repository.add_media(
+            added = repository.add_media(
                 sku_id=sku_id,
                 original_path=str(output_path),
                 original_sha256=digest,
                 media_role=result.media_role,
                 shot_type=shot_type,
-                sort_order=(
-                    shot_type_priority(shot_type)
-                    if result.media_role == MediaRole.STUDIO_SHADOW
-                    else len(media) + order
-                ),
+                sort_order=source_item.sort_order,
                 studio_path=str(output_path),
                 studio_sha256=digest,
                 is_primary=is_primary,
             )
+            current_media.append(added)
+            shadow_sources = studio_shadow_original_map(current_media)
             created.append(str(output_path))
         if (
             mode == "vton"
@@ -853,6 +875,20 @@ class NnosRuntime:
             sort_order = orders.get(item.media_id)
             if sort_order is not None and item.sort_order != sort_order:
                 repository.update_media(item.media_id, sort_order=sort_order)
+        refreshed = repository.list_media(sku_id)
+        visible = sort_media_standard(effective_media(refreshed))
+        primary_id = next(
+            (
+                item.media_id
+                for item in visible
+                if item.media_role != MediaRole.STUDIO_VTON
+            ),
+            None,
+        )
+        for item in refreshed:
+            should_be_primary = item.media_id == primary_id
+            if item.is_primary != should_be_primary:
+                repository.update_media(item.media_id, is_primary=should_be_primary)
 
     def open_channel_login(self, channel: str, account: str) -> str:
         """Open or inspect the dedicated Chrome profile for a marketplace account."""

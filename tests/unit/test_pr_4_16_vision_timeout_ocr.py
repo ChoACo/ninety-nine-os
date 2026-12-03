@@ -127,9 +127,9 @@ def test_vision_image_selection_prioritizes_front_back_tags_and_care_labels() ->
     assert [image.shot_type for image in selected] == [
         "FRONT",
         "BACK",
+        "DETAIL",
         "NECK_TAG",
         "CARE_TAG",
-        "DEFECT",
     ]
 
 
@@ -247,8 +247,8 @@ def test_call_role_sends_only_five_role_priority_images_with_differentiated_size
     assert len(image_urls) == 5
 
     sizes = [_decoded_size(url) for url in image_urls]
-    assert [max(size) for size in sizes] == [1_024, 1_024, 1_536, 1_536, 1_536]
-    assert [max(size) for size in sizes[2:]] == [1_536, 1_536, 1_536]
+    assert [max(size) for size in sizes] == [1_024, 1_024, 400, 1_536, 1_536]
+    assert [max(size) for size in sizes[2:]] == [400, 1_536, 1_536]
 
 
 class _TimeoutOnceTransport(HttpTransport):

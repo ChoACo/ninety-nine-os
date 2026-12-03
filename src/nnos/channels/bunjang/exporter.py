@@ -122,8 +122,6 @@ def _media_order(
     )
     visible = effective_media(all_media)
     if classified:
-        # Unclassified (ETC/UNKNOWN) SKUs keep their existing order so the
-        # representative cutout simply replaces slot 1.
         visible = sort_media_standard(visible)
     if not explicit_paths:
         return [
