@@ -43,6 +43,7 @@ from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.transports.sleep_guard import PowerEvent
 
@@ -293,6 +294,17 @@ class MissionControlWindow(QMainWindow):
                 if entry.job_id is None:
                     raise ValueError("복구할 outbox job이 없습니다.")
                 self._outbox.requeue_for_reconcile(entry.job_id)
+            elif action == "release_unlisted":
+                if not entry.reconcile_required or entry.channel_code is None:
+                    raise ValueError("미등록 확인이 가능한 출고 보류 항목이 아닙니다.")
+                SkuRepository(self._db).release_unlisted_reconcile(
+                    entry.sku_id,
+                    ChannelCode(entry.channel_code),
+                    listing_id=entry.listing_id,
+                    job_id=entry.job_id,
+                    actor="mission_control_hud",
+                )
+                self.studio.refresh()
             else:
                 raise ValueError(f"지원하지 않는 명령: {action}")
         except (ValueError, InventoryAlreadyLockedError, RuntimeError) as exc:

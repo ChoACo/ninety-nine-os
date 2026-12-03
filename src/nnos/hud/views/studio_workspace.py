@@ -56,7 +56,7 @@ from nnos.domain.categories import (
     resolve_category_id,
 )
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
-from nnos.domain.enums import GenderTarget, MediaRole, ShotType, SkuState
+from nnos.domain.enums import ChannelCode, GenderTarget, MediaRole, ShotType, SkuState
 from nnos.domain.media_order import (
     effective_media,
     studio_shadow_original_map,
@@ -329,6 +329,8 @@ class _InventoryCard(QFrame):
         sku: Sku,
         media_count: int,
         thumbnail: QPixmap,
+        *,
+        shipping_hold: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -374,7 +376,9 @@ class _InventoryCard(QFrame):
         self.price_label.setObjectName("inventoryPrice")
         meta.addWidget(self.price_label)
         meta.addStretch(1)
-        self.state_label = QLabel(_STATE_LABELS[sku.state])
+        self.state_label = QLabel(
+            "출고 확인필요" if shipping_hold else _STATE_LABELS[sku.state]
+        )
         self.state_label.setObjectName("inventoryState")
         self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         meta.addWidget(self.state_label)
@@ -592,6 +596,7 @@ class StudioWorkspace(QWidget):
         self._inventory_items: dict[str, QListWidgetItem] = {}
         self._filmstrip_widgets: dict[str, _FilmstripThumbnail] = {}
         self._busy_skus: dict[str, str] = {}
+        self._reconcile_channels: dict[str, tuple[str, ...]] = {}
         self.sku_progress.connect(self._apply_sku_progress)
         self.sku_studio_completed.connect(self._refresh_sku_thumbnail)
 
@@ -884,6 +889,17 @@ class StudioWorkspace(QWidget):
         self.save_button = QPushButton("💾 수정 저장")
         self.save_button.clicked.connect(self.save_current)
         root.addWidget(self.save_button)
+        reconcile_row = QHBoxLayout()
+        self.reconcile_channel_input = QComboBox()
+        self.reconcile_channel_input.setMinimumWidth(100)
+        reconcile_row.addWidget(self.reconcile_channel_input)
+        self.release_reconcile_button = QPushButton(
+            "↩ 미등록 확인 · 출고 보류 해제"
+        )
+        self.release_reconcile_button.clicked.connect(self.release_unlisted_reconcile)
+        self.release_reconcile_button.setEnabled(False)
+        reconcile_row.addWidget(self.release_reconcile_button, 1)
+        root.addLayout(reconcile_row)
         channels = QVBoxLayout()
         for channel, label in (
             ("bunjang", "⚡ 번개 준비/등록"),
@@ -901,6 +917,10 @@ class StudioWorkspace(QWidget):
 
     def refresh(self, *_args: object) -> None:
         current_id = self._current_sku.sku_id if self._current_sku else None
+        scrollbar = self.inventory_list.verticalScrollBar()
+        assert scrollbar is not None
+        scroll_val = scrollbar.value()
+        prev_row = self.inventory_list.currentRow()
         selected_ids = {
             str(item.data(Qt.ItemDataRole.UserRole))
             for item in self.inventory_list.selectedItems()
@@ -914,7 +934,26 @@ class StudioWorkspace(QWidget):
                     SELECT s.* FROM skus AS s
                     WHERE s.state IN (?, ?, ?)
                       AND NOT EXISTS (
-                          SELECT 1 FROM channel_listings AS l WHERE l.sku_id = s.sku_id
+                        SELECT 1 FROM channel_listings AS active
+                        WHERE active.sku_id = s.sku_id
+                          AND active.listing_status = 'ACTIVE'
+                      )
+                      AND (
+                        NOT EXISTS (
+                          SELECT 1 FROM channel_listings AS l
+                          WHERE l.sku_id = s.sku_id
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM channel_listings AS l
+                          WHERE l.sku_id = s.sku_id
+                            AND l.listing_status = 'RECONCILE_REQUIRED'
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM outbox_jobs AS o
+                          WHERE o.sku_id = s.sku_id
+                            AND o.job_type = 'PUBLISH'
+                            AND o.status = 'RECONCILE_REQUIRED'
+                        )
                       );
                     """,
                     draft_states,
@@ -923,16 +962,15 @@ class StudioWorkspace(QWidget):
                 rows = conn.execute(
                     """
                     SELECT DISTINCT s.* FROM skus AS s
-                    LEFT JOIN channel_listings AS l ON l.sku_id = s.sku_id
                     WHERE s.state IN (?, ?)
-                       OR (l.listing_id IS NOT NULL
-                           AND s.state NOT IN (?, ?));
+                       OR EXISTS (
+                           SELECT 1 FROM channel_listings AS l
+                           WHERE l.sku_id = s.sku_id AND l.listing_status = 'ACTIVE'
+                       );
                     """,
                     (
                         SkuState.LISTED.value,
                         SkuState.ROTATING.value,
-                        SkuState.SOLD.value,
-                        SkuState.LIQUIDATED.value,
                     ),
                 ).fetchall()
             elif state == "ACTIVE":
@@ -958,6 +996,25 @@ class StudioWorkspace(QWidget):
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM skus;").fetchall()
+            hold_rows = conn.execute(
+                """
+                SELECT sku_id, channel_code FROM channel_listings
+                WHERE listing_status = 'RECONCILE_REQUIRED'
+                UNION
+                SELECT sku_id, channel_code FROM outbox_jobs
+                WHERE status = 'RECONCILE_REQUIRED' AND job_type = 'PUBLISH';
+                """
+            ).fetchall()
+
+        channels_by_sku: dict[str, set[str]] = {}
+        for row in hold_rows:
+            channels_by_sku.setdefault(str(row["sku_id"]), set()).add(
+                str(row["channel_code"])
+            )
+        self._reconcile_channels = {
+            sku_id: tuple(sorted(channels))
+            for sku_id, channels in channels_by_sku.items()
+        }
         from nnos.ledger.mappers import row_to_sku
 
         self._skus = [row_to_sku(row) for row in rows]
@@ -992,14 +1049,20 @@ class StudioWorkspace(QWidget):
                 if primary is not None
                 else QPixmap()
             )
-            card = _InventoryCard(sku, len(visible_media), thumbnail)
+            hold_channels = self._reconcile_channels.get(sku.sku_id, ())
+            card = _InventoryCard(
+                sku,
+                len(visible_media),
+                thumbnail,
+                shipping_hold=bool(hold_channels),
+            )
             busy_label = self._busy_skus.get(sku.sku_id)
             if busy_label:
                 card.set_progress(busy_label)
             identity = card.title_label.text()
             item = QListWidgetItem(
                 f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(visible_media)}장 · "
-                f"{_STATE_LABELS[sku.state]}"
+                f"{'출고 확인필요' if hold_channels else _STATE_LABELS[sku.state]}"
             )
             item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
             viewport = self.inventory_list.viewport()
@@ -1021,7 +1084,9 @@ class StudioWorkspace(QWidget):
                 selected_item, QItemSelectionModel.SelectionFlag.NoUpdate
             )
         elif self.inventory_list.count():
-            self.inventory_list.setCurrentRow(0)
+            fallback_row = min(max(prev_row, 0), self.inventory_list.count() - 1)
+            selected_item = self.inventory_list.item(fallback_row)
+            self.inventory_list.setCurrentRow(fallback_row)
         else:
             self._current_sku = None
             self._media = []
@@ -1032,6 +1097,9 @@ class StudioWorkspace(QWidget):
                 selected_to_restore.setSelected(True)
         self._sync_inventory_card_selection()
         self._update_restore_button()
+        if selected_item is not None and self.inventory_list.currentItem() is selected_item:
+            self._select_sku(selected_item, None)
+        scrollbar.setValue(min(scroll_val, scrollbar.maximum()))
         if self._current_sku is not None and hasattr(self, "bunjang_readiness_label"):
             self._update_readiness_badges(self._current_sku)
 
@@ -1944,6 +2012,54 @@ class StudioWorkspace(QWidget):
         self.color_input.setText(sku.color)
         self.description_input.setPlainText(sku.description)
         self._update_readiness_badges(sku)
+        self._refresh_reconcile_controls(sku.sku_id)
+
+    def _refresh_reconcile_controls(self, sku_id: str) -> None:
+        channels = self._reconcile_channels.get(sku_id, ())
+        self.reconcile_channel_input.clear()
+        labels = {
+            ChannelCode.BUNJANG.value: "번개장터",
+            ChannelCode.FRUITS.value: "후루츠패밀리",
+            ChannelCode.BAND.value: "네이버 밴드",
+        }
+        for channel in channels:
+            self.reconcile_channel_input.addItem(
+                labels.get(channel, channel), channel
+            )
+        enabled = bool(channels)
+        self.reconcile_channel_input.setEnabled(enabled)
+        self.release_reconcile_button.setEnabled(enabled)
+
+    def release_unlisted_reconcile(self, *_args: object) -> None:
+        sku = self._current_sku
+        channel = str(self.reconcile_channel_input.currentData() or "")
+        if sku is None or not channel:
+            self.status_message.emit("미등록 확인이 필요한 출고 보류 상품을 선택하세요.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "미등록 확인",
+            (
+                "실제 마켓에 올라가지 않은 것을 확인했습니다. "
+                "출고 보류를 해제하고 작업 대기로 되돌립니다."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            removed = self._repository.release_unlisted_reconcile(
+                sku.sku_id,
+                ChannelCode(channel),
+                actor="studio_workspace",
+            )
+            self.status_message.emit(
+                f"미등록 확인 완료 · {channel} 출고 보류 해제 ({removed}건)"
+            )
+            self.refresh()
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def apply_ai_recommended_price(self, *_args: object) -> None:
         """Restore the last ledgered AI suggestion to the editable price field."""

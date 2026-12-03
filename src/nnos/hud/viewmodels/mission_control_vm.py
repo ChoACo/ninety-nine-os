@@ -82,6 +82,7 @@ class ExceptionItem:
     price_krw: int | None = None
     evidence: str = ""
     error_reason: str = ""
+    reconcile_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +279,7 @@ class MissionControlViewModel(QObject):
         listing_rows = conn.execute(
             """
             SELECT l.listing_id, l.sku_id, l.channel_code, l.listed_price_krw,
+                   l.listing_status,
                    l.error_detail, l.channel_payload_json, s.sku_code
             FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
             WHERE l.listing_status = 'RECONCILE_REQUIRED'
@@ -288,6 +290,7 @@ class MissionControlViewModel(QObject):
         outbox_rows = conn.execute(
             """
             SELECT o.job_id, o.sku_id, o.listing_id, o.channel_code, o.job_type,
+                   o.status,
                    o.last_error, s.sku_code
             FROM outbox_jobs AS o JOIN skus AS s ON s.sku_id = o.sku_id
             WHERE o.status = 'RECONCILE_REQUIRED' OR o.status = 'DEAD'
@@ -328,6 +331,9 @@ class MissionControlViewModel(QObject):
                     price_krw=int(row["listed_price_krw"]),
                     evidence=evidence,
                     error_reason=str(row["error_detail"]),
+                    reconcile_required=(
+                        str(row["listing_status"]) == "RECONCILE_REQUIRED"
+                    ),
                 )
             )
         for row in outbox_rows:
@@ -344,6 +350,10 @@ class MissionControlViewModel(QObject):
                     job_id=str(row["job_id"]),
                     channel_code=str(row["channel_code"]),
                     error_reason=str(row["last_error"]),
+                    reconcile_required=(
+                        str(row["status"]) == "RECONCILE_REQUIRED"
+                        and str(row["job_type"]) == "PUBLISH"
+                    ),
                 )
             )
         for row in bid_rows:

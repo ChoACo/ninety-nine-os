@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from conftest import create_exception_listing, create_sku
-from PyQt6.QtWidgets import QListWidgetItem
+from PyQt6.QtWidgets import QListWidgetItem, QMessageBox
 
 from nnos.domain.enums import ChannelCode, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel
 from nnos.ledger.band_rotation_repo import BandRotationRepository
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 
 def _select_entry(window: MissionControlWindow, item_id: str) -> QListWidgetItem:
@@ -63,5 +65,35 @@ def test_manual_sold_confirmation_commits_and_hides_reconciled_listing(
         assert sold.state == SkuState.SOLD
         assert sold.final_sold_price == 30_000
         assert all(item.sku_id != sku_id for item in vm.read_snapshot().exceptions)
+    finally:
+        window.close()
+
+
+def test_exception_queue_can_release_verified_unlisted_publish_hold(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id, listing_id = create_exception_listing(ledger_db, "UNLISTED-RECON")
+    vm = MissionControlViewModel(ledger_db)
+    window = MissionControlWindow(ledger_db, view_model=vm)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    try:
+        window._bind_snapshot(vm.read_snapshot())
+        _select_entry(window, f"listing:{listing_id}")
+        assert not window.exceptions.release_unlisted_button.isHidden()
+        window.exceptions.release_unlisted_button.click()
+
+        repository = SkuRepository(ledger_db)
+        released = repository.get_sku(sku_id)
+        assert released is not None
+        assert released.state == SkuState.ANALYZED
+        assert ListingRepository(ledger_db).list_for_sku(sku_id) == []
+        assert LedgerUnitOfWork(ledger_db).delete_or_liquidate_sku(
+            sku_id, actor="test", reason="verified_unlisted"
+        ) == "deleted"
+        assert repository.get_sku(sku_id) is None
     finally:
         window.close()

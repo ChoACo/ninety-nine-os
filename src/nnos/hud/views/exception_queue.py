@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -47,9 +48,12 @@ class ExceptionQueueView(QWidget):
         self.mark_sold_button = QPushButton("수동 품절 확정")
         self.confirm_bid_button = QPushButton("낙찰가 직접 확정(KRW)")
         self.retry_button = QPushButton("재시도 큐 복구")
+        self.release_unlisted_button = QPushButton("↩ 미등록 확인 · 출고 보류 해제")
+        self.release_unlisted_button.setVisible(False)
         actions.addWidget(self.mark_sold_button)
         actions.addWidget(self.confirm_bid_button)
         actions.addWidget(self.retry_button)
+        actions.addWidget(self.release_unlisted_button)
         detail.addLayout(actions)
         root.addLayout(detail, 2)
 
@@ -66,11 +70,14 @@ class ExceptionQueueView(QWidget):
         self.retry_button.clicked.connect(
             lambda: self._emit_action("requeue", self._selected_id(), None)
         )
+        self.release_unlisted_button.clicked.connect(self._confirm_release_unlisted)
         self._set_actions_enabled(False)
 
     def bind(self, entries: tuple[ExceptionItem, ...]) -> None:
         """Replace the visible exception set without retaining stale selection."""
         self._entries = {entry.item_id: entry for entry in entries}
+        self._set_actions_enabled(False)
+        self.release_unlisted_button.setVisible(False)
         self.list_widget.clear()
         for entry in entries:
             item = QListWidgetItem(entry.title)
@@ -90,6 +97,8 @@ class ExceptionQueueView(QWidget):
     ) -> None:
         del previous
         if current is None:
+            self._set_actions_enabled(False)
+            self.release_unlisted_button.setVisible(False)
             return
         entry = self._entries.get(str(current.data(256)))
         if entry is None:
@@ -107,11 +116,38 @@ class ExceptionQueueView(QWidget):
         self._set_actions_enabled(True)
         self.retry_button.setEnabled(entry.job_id is not None)
         self.confirm_bid_button.setEnabled(entry.channel_code == "band")
+        self.release_unlisted_button.setVisible(
+            entry.reconcile_required
+            and entry.channel_code is not None
+        )
+        self.release_unlisted_button.setEnabled(
+            entry.reconcile_required
+            and entry.channel_code is not None
+        )
 
     def _set_actions_enabled(self, enabled: bool) -> None:
         self.mark_sold_button.setEnabled(enabled)
         self.confirm_bid_button.setEnabled(enabled)
         self.retry_button.setEnabled(enabled)
+        self.release_unlisted_button.setEnabled(enabled)
+
+    def _confirm_release_unlisted(self) -> None:
+        item_id = self._selected_id()
+        entry = self._entries.get(item_id)
+        if entry is None or not entry.reconcile_required or not entry.channel_code:
+            return
+        answer = QMessageBox.question(
+            self,
+            "미등록 확인",
+            (
+                "실제 마켓에 올라가지 않은 것을 확인했습니다. "
+                "출고 보류를 해제하고 작업 대기로 되돌립니다."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._emit_action("release_unlisted", item_id, None)
 
     def _emit_action(self, action: str, item_id: str, payload: object) -> None:
         if item_id:

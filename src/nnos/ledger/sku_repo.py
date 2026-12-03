@@ -9,9 +9,13 @@ from typing import Any, cast
 
 from nnos.domain.entities import Sku, SkuMedia, generate_id, kst_now_iso
 from nnos.domain.enums import (
+    ACTIVE_LISTING_STATUSES,
     ChannelCode,
     GenderTarget,
+    ListingStatus,
     MediaRole,
+    OutboxJobStatus,
+    OutboxJobType,
     ShotType,
     SkuState,
     StorageTier,
@@ -328,6 +332,144 @@ class SkuRepository:
             conn.execute("DELETE FROM outbox_jobs WHERE sku_id = ?;", (sku_id,))
             cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
             return cursor.rowcount == 1
+
+    def release_unlisted_reconcile(
+        self,
+        sku_id: str,
+        channel_code: ChannelCode,
+        *,
+        account_id: str = "default",
+        listing_id: str | None = None,
+        job_id: str | None = None,
+        actor: str = "studio_workspace",
+    ) -> int:
+        """Clear a verified-not-published reconciliation hold for one channel.
+
+        The operator must verify that the marketplace submission did not create a
+        listing before invoking this method. Matching quarantine rows are removed
+        so the SKU can be published again or hard-deleted as an unpublished draft.
+        """
+        now = kst_now_iso()
+        with self.db.write_transaction() as conn:
+            sku_row = self._fetch_sku_row(conn, sku_id)
+            listing_sql = """
+                SELECT listing_id FROM channel_listings
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND listing_status = ?
+            """
+            listing_params: list[object] = [
+                sku_id,
+                channel_code.value,
+                account_id,
+                ListingStatus.RECONCILE_REQUIRED.value,
+            ]
+            if listing_id is not None:
+                listing_sql += " AND listing_id = ?"
+                listing_params.append(listing_id)
+            listing_rows = conn.execute(listing_sql, tuple(listing_params)).fetchall()
+            listing_ids = {str(row["listing_id"]) for row in listing_rows}
+
+            job_sql = """
+                SELECT job_id, listing_id FROM outbox_jobs
+                WHERE sku_id = ? AND channel_code = ? AND account_id = ?
+                  AND job_type = ? AND status = ?
+            """
+            job_params: list[object] = [
+                sku_id,
+                channel_code.value,
+                account_id,
+                OutboxJobType.PUBLISH.value,
+                OutboxJobStatus.RECONCILE_REQUIRED.value,
+            ]
+            if job_id is not None:
+                job_sql += " AND job_id = ?"
+                job_params.append(job_id)
+            if listing_id is not None:
+                job_sql += " AND listing_id = ?"
+                job_params.append(listing_id)
+            job_rows = conn.execute(job_sql, tuple(job_params)).fetchall()
+            job_ids = {str(row["job_id"]) for row in job_rows}
+
+            if job_id is not None and not job_ids:
+                raise ValueError(
+                    f"출고 확인필요 PUBLISH 작업을 찾을 수 없습니다: {job_id}"
+                )
+            if not listing_ids and not job_ids:
+                raise ValueError("해당 채널에 해제할 미등록 출고 보류가 없습니다.")
+
+            if listing_id is None and job_id is not None:
+                listing_ids.update(
+                    str(row["listing_id"])
+                    for row in job_rows
+                    if row["listing_id"] is not None
+                )
+            elif listing_id is not None:
+                listing_ids.add(listing_id)
+
+            # Remove quarantined publish jobs first because they may reference the
+            # corresponding channel listing row.
+            if job_ids:
+                placeholders = ", ".join("?" for _ in job_ids)
+                conn.execute(
+                    f"DELETE FROM outbox_jobs WHERE job_id IN ({placeholders});",
+                    tuple(sorted(job_ids)),
+                )
+            removed_listings = 0
+            if listing_ids:
+                placeholders = ", ".join("?" for _ in listing_ids)
+                cursor = conn.execute(
+                    f"""
+                    DELETE FROM channel_listings
+                    WHERE listing_id IN ({placeholders}) AND sku_id = ?
+                      AND channel_code = ? AND account_id = ?
+                      AND listing_status IN (?, ?);
+                    """,
+                    (
+                        *sorted(listing_ids),
+                        sku_id,
+                        channel_code.value,
+                        account_id,
+                        ListingStatus.RECONCILE_REQUIRED.value,
+                        ListingStatus.DRAFT.value,
+                    ),
+                )
+                removed_listings = cursor.rowcount
+
+            current_state = SkuState(str(sku_row["state"]))
+            if current_state in {SkuState.LISTED, SkuState.ROTATING}:
+                active_statuses = tuple(status.value for status in ACTIVE_LISTING_STATUSES)
+                placeholders = ", ".join("?" for _ in active_statuses)
+                active = conn.execute(
+                    f"""
+                    SELECT 1 FROM channel_listings
+                    WHERE sku_id = ? AND listing_status IN ({placeholders}) LIMIT 1;
+                    """,
+                    (sku_id, *active_statuses),
+                ).fetchone()
+                if active is None:
+                    conn.execute(
+                        "UPDATE skus SET state = ?, lock_version = lock_version + 1, "
+                        "updated_at = ? WHERE sku_id = ?;",
+                        (SkuState.ANALYZED.value, now, sku_id),
+                    )
+                    from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+                    LedgerUnitOfWork._append_event(
+                        conn,
+                        sku_id=sku_id,
+                        from_state=current_state,
+                        to_state=SkuState.ANALYZED,
+                        event_type="UNLISTED_RECONCILE_RELEASED",
+                        actor=actor,
+                        correlation_id=generate_id("cor"),
+                        payload={
+                            "channel_code": channel_code.value,
+                            "listing_ids": sorted(listing_ids),
+                            "outbox_job_ids": sorted(job_ids),
+                        },
+                        created_at=now,
+                    )
+            return removed_listings + len(job_ids)
 
     @staticmethod
     def _fetch_sku_row(conn: sqlite3.Connection, sku_id: str) -> sqlite3.Row:

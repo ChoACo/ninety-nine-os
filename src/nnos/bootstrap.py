@@ -43,7 +43,12 @@ from nnos.domain.media_order import (
     standard_media_sort_orders,
     studio_shadow_original_map,
 )
-from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
+from nnos.domain.normalization import (
+    canonical_brand,
+    enforce_size_measurement_evidence,
+    normalize_size,
+    remove_title_color_words,
+)
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
@@ -478,17 +483,23 @@ class NnosRuntime:
                 sku_id=sku_id,
                 extra_cache_context={"studio_review": True},
             )
-            data = ensure_korean_catalog_copy(response.data)
+            data = enforce_size_measurement_evidence(
+                ensure_korean_catalog_copy(response.data)
+            )
             current = repository.get_sku(sku_id)
             if current is None:
                 continue
             price = data.get("ai_suggested_price")
             brand = canonical_brand(str(data.get("brand") or current.brand))
             category = str(data.get("category") or current.category)
-            size = normalize_size(
-                str(data.get("size") or current.size),
-                evidence=[result.ocr_text for result in local_results if result.ocr_text],
-                category=category,
+            size = (
+                "확인 필요"
+                if data.get("size_source") == "none"
+                else normalize_size(
+                    str(data.get("size") or current.size),
+                    evidence=[result.ocr_text for result in local_results if result.ocr_text],
+                    category=category,
+                )
             )
             category_id = resolve_category_id(
                 category, data.get("gender_target") or current.gender_target
@@ -511,9 +522,11 @@ class NnosRuntime:
             )
             condition = str(data.get("condition") or current.condition_grade)
             material = str(data.get("material") or "")
-            measurements = data.get("measurements", {})
-            if not isinstance(measurements, dict):
-                measurements = {}
+            measurements = data.get("measurements")
+            if data.get("measurement_source") == "none" or not isinstance(
+                measurements, dict
+            ):
+                measurements = None
             description = format_ninety_nine_description(
                 brand=brand,
                 size=size,
@@ -542,7 +555,7 @@ class NnosRuntime:
                 "condition_grade": condition,
                 "color": str(data.get("color") or current.color),
                 "material": material,
-                "measurements": measurements,
+                "measurements": measurements or {},
                 "description": description,
                 "attributes": {
                     **current.attributes,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from nnos.domain.catalog_copy import format_ninety_nine_description
 from nnos.domain.categories import (
     BUNJANG_CATEGORY_PATH_INDEX,
     BUNJANG_LEAVES_BY_ID,
@@ -16,10 +17,45 @@ from nnos.domain.categories import (
 from nnos.domain.normalization import (
     canonical_brand,
     enforce_audience_guardrail,
+    enforce_size_measurement_evidence,
     is_luxury_brand,
     normalize_product_title,
     normalize_size,
 )
+
+
+def test_missing_size_and_measurement_evidence_fails_closed() -> None:
+    guarded = enforce_size_measurement_evidence(
+        {
+            "size": "M",
+            "size_source": "none",
+            "measurements": {"chest_cm": 99, "length_cm": 88},
+            "measurement_source": "none",
+            "item_comment": "• Item comment\n• Measurements : chest 99cm\n• Notice",
+        }
+    )
+
+    assert guarded["size"] == "확인 필요"
+    assert guarded["measurements"] is None
+    assert "Measurements" not in guarded["item_comment"]
+    description = format_ninety_nine_description(
+        brand="확인 필요",
+        size=guarded["size"],
+        condition="사용감 적음",
+        measurements=guarded["measurements"],
+    )
+    assert "Measurements" not in description
+
+
+def test_missing_provenance_is_treated_as_no_evidence() -> None:
+    guarded = enforce_size_measurement_evidence(
+        {"size": "100", "measurements": {"chest_cm": 100}}
+    )
+
+    assert guarded["size_source"] == "none"
+    assert guarded["size"] == "확인 필요"
+    assert guarded["measurement_source"] == "none"
+    assert guarded["measurements"] is None
 
 
 def test_product_title_removes_category_paths_duplicate_size_and_truncates_by_word() -> None:

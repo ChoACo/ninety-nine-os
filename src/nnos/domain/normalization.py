@@ -557,6 +557,39 @@ def normalize_size(
     return raw
 
 
+def enforce_size_measurement_evidence(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail closed when AI size/measurement provenance is missing or untrusted."""
+    guarded = dict(data)
+    size_sources = {"neck_tag", "care_tag", "garment_print", "none"}
+    measurement_sources = {"tape_measure", "printed_size_chart", "none"}
+
+    size_source = guarded.get("size_source")
+    if not isinstance(size_source, str) or size_source not in size_sources:
+        size_source = "none"
+    guarded["size_source"] = size_source
+    if size_source == "none":
+        guarded["size"] = "확인 필요"
+
+    measurement_source = guarded.get("measurement_source")
+    if (
+        not isinstance(measurement_source, str)
+        or measurement_source not in measurement_sources
+    ):
+        measurement_source = "none"
+    guarded["measurement_source"] = measurement_source
+    if measurement_source == "none":
+        guarded["measurements"] = None
+        for field in ("item_comment", "description"):
+            text = guarded.get(field)
+            if isinstance(text, str):
+                guarded[field] = re.sub(
+                    r"(?im)^\s*[•*-]?\s*Measurements?\s*:\s*.*(?:\r?\n|$)",
+                    "",
+                    text,
+                )
+    return guarded
+
+
 DEFAULT_LUXURY_BRANDS: tuple[str, ...] = (
     "버버리",
     "BURBERRY",
@@ -619,6 +652,7 @@ DEFAULT_LUXURY_BRANDS: tuple[str, ...] = (
 __all__ = [
     "DEFAULT_LUXURY_BRANDS",
     "canonical_brand",
+    "enforce_size_measurement_evidence",
     "enforce_audience_guardrail",
     "is_luxury_brand",
     "normalize_size",

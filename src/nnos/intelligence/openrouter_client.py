@@ -99,16 +99,24 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "category": {"type": "string"},
         "title": {"type": "string", "maxLength": 80},
         "size": {"type": "string"},
+        "size_source": {
+            "type": "string",
+            "enum": ["neck_tag", "care_tag", "garment_print", "none"],
+        },
         "color": {"type": "string", "maxLength": 40},
         "vintage_era": {"type": "string"},
         "material": {"type": "string"},
         "measurements": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": False,
             "properties": {
                 **{key: {"type": ["number", "null"]} for key in MEASUREMENT_KEYS},
             },
             "required": list(MEASUREMENT_KEYS),
+        },
+        "measurement_source": {
+            "type": "string",
+            "enum": ["tape_measure", "printed_size_chart", "none"],
         },
         "item_comment": {"type": "string", "maxLength": 600},
         "vintage_tier": {"type": "string", "enum": ["standard", "semi_vintage", "archive"]},
@@ -148,10 +156,12 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "category",
         "title",
         "size",
+        "size_source",
         "color",
         "vintage_era",
         "material",
         "measurements",
+        "measurement_source",
         "item_comment",
         "vintage_tier",
         "vintage_signals",
@@ -209,7 +219,14 @@ INTAKE_CATALOG_PROMPT = (
     "title/seo_title/description에는 색상을 넣지 마세요. 잡화는 확인되지 않은 "
     "사이즈 말머리를 생략합니다.\n"
     "material은 케어택/소재표의 혼용률을 실제 판독한 경우에만 쓰고 미확인은 빈 문자열로 둡니다. "
-    "measurements는 사진의 줄자 측정 또는 택/라벨에 명시된 수치만 채우며 나머지는 null입니다. "
+    "사이즈는 사진에서 목택, 케어택 또는 의류 프린트의 사이즈 표기가 실제로 보이고 "
+    "읽히는 경우에만 기록하세요. 그 근거가 없으면 size_source를 'none', size를 '확인 필요'로 "
+    "반환하고 M/L/100/Free 등 어떤 사이즈도 절대 추측하지 마세요. 실제 근거가 있으면 "
+    "size_source는 목택 'neck_tag', 케어택 'care_tag', 의류 프린트 'garment_print' 중 하나로 "
+    "표시하세요. measurements는 사진에 실제 줄자/자가 놓여 있거나 택에 인쇄된 신체/실측 "
+    "치수표를 직접 읽을 수 있을 때만 수치를 기입하세요. 그 외에는 measurement_source를 'none', "
+    "measurements를 null로 반환하고 눈대중으로 cm 실측을 절대 만들지 마세요. 근거가 줄자면 "
+    "'tape_measure', 읽히는 인쇄 치수표면 'printed_size_chart'로 표시하세요. "
     "절대 신체 치수나 핏만 보고 실측을 추정하지 마세요. item_comment는 사진으로 확인되는 "
     "실루엣·봉제·로고·핏·스타일 무드 중심의 2~3문장 편집샵 코멘트로 작성하고, 소재를 "
     "확인하지 못했으면 소재 언급을 하지 마세요. 상투 문구와 색상 설명은 금지합니다.\n"
@@ -873,6 +890,12 @@ def _parse_strict_completion(
     parsed = json.loads(cleaned)
     if not isinstance(parsed, dict) or not parsed:
         raise ValueError("nonempty JSON object required")
+
+    if validate_role(role) == "writing":
+        # Older cached/provider responses without provenance are treated as having
+        # no evidence. Never infer provenance from the generated values themselves.
+        parsed.setdefault("size_source", "none")
+        parsed.setdefault("measurement_source", "none")
 
     validate_against_schema(parsed, role_schema(role))
     if role in {"vision", "anchor", "writing"}:

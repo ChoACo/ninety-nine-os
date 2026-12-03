@@ -19,6 +19,7 @@ from nnos.domain.enums import (
     GenderTarget,
     ListingStatus,
     MediaRole,
+    OutboxJobType,
     ShotType,
     SkuState,
 )
@@ -35,6 +36,7 @@ from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -337,10 +339,12 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
     workspace.state_filter.setCurrentIndex(
         workspace.state_filter.findData("LISTED_ACTIVE")
     )
-    assert {
+    listed_ids = {
         workspace.inventory_list.item(row).data(256)
         for row in range(workspace.inventory_list.count())
-    } == {sourced_id, listed_id, rotating_id}
+    }
+    assert listed_ids == {listed_id, rotating_id}
+    assert sourced_id not in listed_ids
     workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
     assert workspace.inventory_list.count() == 5
     workspace.state_filter.setCurrentIndex(
@@ -739,6 +743,8 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
                     "condition": "사용감 적음",
                     "color": "네이비",
                     "material": "울",
+                    "measurements": {"chest_cm": 99, "length_cm": 88},
+                    "measurement_source": "none",
                     "description": "상태 좋은 테스트 코트입니다.",
                     "ai_suggested_price": 42_000,
                 },
@@ -758,7 +764,9 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     assert updated.state == SkuState.ANALYZED
     assert updated.brand == "Fallback Brand"
     assert updated.category == "코트"
-    assert updated.size == "M"
+    assert updated.size == "확인 필요"
+    assert updated.measurements == {}
+    assert "Measurements" not in updated.description
     assert updated.base_list_price_krw == 42_000
     assert runtime.openrouter_client.calls[0]["bucket"] == BudgetBucket.INTAKE
 
@@ -796,6 +804,124 @@ def test_auto_regroup_button_splits_filename_timestamp_groups_and_liquidates_sou
     assert [len(repository.list_media(sku.sku_id)) for sku in regrouped] == [2, 2]
     assert repository.get_sku(source_id).state == SkuState.LIQUIDATED  # type: ignore[union-attr]
     assert messages[-1] == "자동 재분할 완료 · 2벌 생성, 기존 묶음 상품 폐기"
+    workspace.close()
+
+
+def test_unlisted_reconcile_stays_in_work_queue_and_can_be_released_and_deleted(
+    qapp: object, ledger_db: LedgerDatabase
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "RECONCILE-HOLD")
+    uow = LedgerUnitOfWork(ledger_db)
+    uow.transition_sku_state(
+        sku_id,
+        SkuState.ANALYZED,
+        event_type="TEST_ANALYZED",
+        actor="test",
+    )
+    listings = ListingRepository(ledger_db)
+    listing = listings.create_listing(
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=25_000,
+        listing_status=ListingStatus.RECONCILE_REQUIRED,
+        error_detail="submission verification timed out",
+    )
+    outbox_job, _created = OutboxRepository(ledger_db).enqueue(
+        idempotency_key=f"publish:{listing.listing_id}",
+        job_type=OutboxJobType.PUBLISH,
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        listing_id=listing.listing_id,
+        payload={"dry_run": False},
+    )
+    with ledger_db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE outbox_jobs SET status = 'RECONCILE_REQUIRED' WHERE job_id = ?;",
+            (outbox_job.job_id,),
+        )
+
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace.resize(1100, 700)
+    workspace.show()
+    QTest.qWait(20)
+    assert any(
+        workspace.inventory_list.item(row).data(256) == sku_id
+        for row in range(workspace.inventory_list.count())
+    )
+    assert "출고 확인필요" in workspace.inventory_cards[sku_id].state_label.text()
+    workspace.state_filter.setCurrentIndex(
+        workspace.state_filter.findData("LISTED_ACTIVE")
+    )
+    assert all(
+        workspace.inventory_list.item(row).data(256) != sku_id
+        for row in range(workspace.inventory_list.count())
+    )
+
+    repository = SkuRepository(ledger_db)
+    assert repository.release_unlisted_reconcile(
+        sku_id, ChannelCode.BUNJANG, listing_id=listing.listing_id
+    ) == 2
+    assert listings.list_for_sku(sku_id) == []
+    assert OutboxRepository(ledger_db).list_jobs(sku_id=sku_id) == []
+    assert repository.get_sku(sku_id).state == SkuState.ANALYZED  # type: ignore[union-attr]
+    assert uow.delete_or_liquidate_sku(
+        sku_id, actor="test", reason="verified_unlisted"
+    ) == "deleted"
+    assert repository.get_sku(sku_id) is None
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_refresh_and_delete_preserve_scroll_and_neighbor_selection(
+    qapp: object,
+    ledger_db: LedgerDatabase,
+    monkeypatch: object,
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)
+    repository = SkuRepository(ledger_db)
+    sku_ids = [
+        uow.register_sku(
+            sku_code=f"NN-SCROLL-{index:03d}",
+            content_uid=f"scroll-content-{index:03d}",
+            title=f"Scroll item {index:03d}",
+        ).sku_id
+        for index in range(20)
+    ]
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        save_command=lambda sku_id, version, fields: repository.update_sku(
+            sku_id, expected_lock_version=version, **fields
+        ),
+    )
+    workspace.resize(1000, 360)
+    workspace.show()
+    QTest.qWait(30)
+    row = 9
+    workspace.inventory_list.setCurrentRow(row)
+    scrollbar = workspace.inventory_list.verticalScrollBar()
+    scrollbar.setValue(min(420, scrollbar.maximum()))
+    before_save_scroll = scrollbar.value()
+    workspace.save_current()
+    QTest.qWait(20)
+    assert workspace.inventory_list.currentRow() == row
+    assert scrollbar.value() == min(before_save_scroll, scrollbar.maximum())
+
+    previous_scroll = scrollbar.value()
+    workspace.inventory_list.setCurrentRow(row)
+    target_scroll = scrollbar.value()
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    workspace.delete_selected_skus()
+    QTest.qWait(20)
+    assert workspace.inventory_list.count() == len(sku_ids) - 1
+    assert workspace.inventory_list.currentRow() == row
+    assert workspace.inventory_list.currentItem().data(256) == sku_ids[row + 1]
+    assert scrollbar.value() == min(target_scroll, scrollbar.maximum())
+    assert scrollbar.value() > 0
+    assert previous_scroll >= 0
     workspace.close()
     _ = qapp
 

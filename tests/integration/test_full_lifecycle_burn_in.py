@@ -150,6 +150,9 @@ class _FakeOpenRouter:
                 "brand": "NN",
                 "category": "Outerwear",
                 "size": "M",
+                "size_source": "neck_tag",
+                "measurements": None,
+                "measurement_source": "none",
                 "ai_suggested_price": 20_000,
             }
         )
