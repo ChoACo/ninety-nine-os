@@ -45,8 +45,8 @@ def test_intake_writer_uses_gemini_lite_and_anchor_escalates_to_flash() -> None:
     assert "삼성물산" in INTAKE_CATALOG_PROMPT
     assert "668개 공식 번개장터" in INTAKE_CATALOG_PROMPT
     assert "중고 시세" in INTAKE_CATALOG_PROMPT
-    assert "[사이즈] 브랜드 아이템 색상" in INTAKE_CATALOG_PROMPT
-    assert "[사이즈] 브랜드 아이템 색상" in KOREAN_COPY_REQUIREMENT
+    assert "[사이즈] 브랜드 핵심 디테일/패턴 아이템" in INTAKE_CATALOG_PROMPT
+    assert "색상 단어는 절대" in KOREAN_COPY_REQUIREMENT
 
 
 def test_integer_micro_usd_cost_and_decimal_conversion() -> None:
@@ -89,12 +89,17 @@ def test_all_seven_role_schemas_are_strict_and_valid() -> None:
     vision_props = role_schema("vision")["properties"]
     anchor_props = role_schema("anchor")["properties"]
     band_props = role_schema("band")["properties"]
+    writing_props = role_schema("writing")["properties"]
 
     assert "brand_candidate" in vision_props
     assert "needs_anchor" in vision_props
     assert "brand" in anchor_props
     assert "brand_evidence" in anchor_props
     assert set(band_props) == {"brand", "size", "size_evidence", "category"}
+    assert {"material", "measurements", "item_comment", "vintage_tier", "vintage_signals"} <= set(
+        writing_props
+    )
+    assert writing_props["vintage_tier"]["enum"] == ["standard", "semi_vintage", "archive"]
 
     validate_against_schema(
         {

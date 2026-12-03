@@ -82,6 +82,33 @@ _BRAND_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("JUSTFIT", "JUST FIT", "저스트핏"), "저스트핏 / JUSTFIT"),
 )
 
+_TITLE_COLOR_WORDS = (
+    "블랙앤화이트", "검정색", "빨간색", "아이보리", "차콜", "버건디", "옐로우",
+    "오렌지", "올리브", "네이비", "화이트", "그레이", "베이지", "브라운",
+    "블랙", "검정", "흰색", "회색", "블루", "청색", "카키", "그린", "녹색",
+    "레드", "와인", "핑크", "퍼플", "크림", "Black", "White", "Gray", "Grey",
+    "Navy", "Blue", "Beige", "Brown", "Khaki", "Green", "Red", "Pink", "Ivory",
+    "Charcoal", "Olive", "Yellow", "Purple", "Orange", "Cream",
+)
+_TITLE_COLOR_EN_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?:"
+    + "|".join(re.escape(word) for word in sorted(_TITLE_COLOR_WORDS, key=len, reverse=True))
+    + r")(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_TITLE_COLOR_KO_RE = re.compile(
+    r"(?<![가-힣])(?:"
+    + "|".join(
+        re.escape(word)
+        for word in sorted(
+            (word for word in _TITLE_COLOR_WORDS if re.search(r"[가-힣]", word)),
+            key=len,
+            reverse=True,
+        )
+    )
+    + ")"
+)
+
 _THREE_PART_BODY_SIZE_RE = re.compile(
     r"(?<!\d)(\d{2,3})\s*[-–]\s*\d{2,3}\s*[-–]\s*1[4-9]\d(?!\d)"
 )
@@ -140,6 +167,31 @@ def canonical_brand(value: object, evidence: Iterable[object] = ()) -> str:
             ):
                 return canonical
     return raw
+
+
+def remove_title_color_words(title: object, brand: object = "") -> str:
+    """Remove standalone color words from a catalog title without altering its brand."""
+    text = str(title or "")
+    brand_parts = sorted(
+        {part.strip() for part in re.split(r"[/|]", str(brand or "")) if part.strip()},
+        key=len,
+        reverse=True,
+    )
+    protected: list[str] = []
+    for part in brand_parts:
+        marker = f"NNOSBRAND{len(protected)}TOKEN"
+        updated = re.sub(re.escape(part), marker, text, flags=re.IGNORECASE)
+        if updated != text:
+            protected.append(part)
+            text = updated
+    text = _TITLE_COLOR_EN_RE.sub(" ", text)
+    text = _TITLE_COLOR_KO_RE.sub(" ", text)
+    for index, part in enumerate(protected):
+        text = text.replace(f"NNOSBRAND{index}TOKEN", part)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+([,/·])", r"\1", text)
+    text = re.sub(r"([,/·])\s*([,/·])", r"\1", text)
+    return text.strip(" \t\r\n-/|·")
 
 
 def is_luxury_brand(brand: object, custom_brands: Iterable[str] | None = None) -> bool:
@@ -534,4 +586,5 @@ __all__ = [
     "enforce_audience_guardrail",
     "is_luxury_brand",
     "normalize_size",
+    "remove_title_color_words",
 ]

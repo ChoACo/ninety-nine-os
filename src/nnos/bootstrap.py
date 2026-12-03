@@ -19,6 +19,7 @@ from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
 from nnos.config.secure_store import SecureStore, default_secure_store_path
+from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import (
     KST,
@@ -38,7 +39,7 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
-from nnos.domain.normalization import canonical_brand, normalize_size
+from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
@@ -78,7 +79,7 @@ from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
 from nnos.orchestrator.catchup_scheduler import WakeCatchUpScheduler
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock, OutboxDispatcher
-from nnos.orchestrator.intake_pipeline import IntakePipeline
+from nnos.orchestrator.intake_pipeline import IntakePipeline, _catalog_title
 from nnos.transports.sleep_guard import PowerEvent, SleepGuard
 from nnos.transports.web_cdp import (
     DEFAULT_BAND_URL,
@@ -495,8 +496,10 @@ class NnosRuntime:
                 + (
                     " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
                     "작은 목택 보조 사이즈를 확인하세요. "
-                    "상품명은 의류 '[사이즈] 브랜드 아이템 색상' 순서, 설명은 "
-                    "확인된 정보만으로 간결하게 작성하세요. "
+                    "상품명은 의류 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 순서로 작성하고 "
+                    "색상은 쓰지 마세요. "
+                    "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
+                    "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
                     "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
                     "한국어 품목으로 작성하세요.\n"
                 )
@@ -522,32 +525,69 @@ class NnosRuntime:
             category_id = resolve_category_id(
                 category, data.get("gender_target") or current.gender_target
             )
+            title, seo_title = _catalog_title(
+                data,
+                brand=brand,
+                category=category,
+                size=size,
+                color="",
+            )
+            vintage_tier = str(
+                data.get("vintage_tier") or current.attributes.get("vintage_tier") or "standard"
+            )
+            raw_signals = data.get("vintage_signals", current.attributes.get("vintage_signals", []))
+            vintage_signals = (
+                list(raw_signals)
+                if isinstance(raw_signals, list)
+                else []
+            )
+            condition = str(data.get("condition") or current.condition_grade)
+            material = str(data.get("material") or "")
+            measurements = data.get("measurements", {})
+            if not isinstance(measurements, dict):
+                measurements = {}
+            description = format_ninety_nine_description(
+                brand=brand,
+                size=size,
+                condition=condition,
+                material=material,
+                measurements=measurements,
+                check=current.condition_notes,
+                item_comment=data.get("item_comment", ""),
+                vintage_tier=vintage_tier,
+                vintage_signals=vintage_signals,
+            )
             suggested_price = (
                 price
                 if isinstance(price, int) and not isinstance(price, bool) and price >= 0
                 else current.attributes.get("ai_suggested_price_krw")
             )
+            if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
+                suggested_price = protect_vintage_price(suggested_price, vintage_tier)
             fields: dict[str, object] = {
-                "title": str(data.get("title") or data.get("seo_title") or current.title),
-                "seo_title": str(data.get("seo_title") or current.seo_title),
+                "title": title,
+                "seo_title": seo_title,
                 "brand": brand,
                 "category": category,
                 "size": size,
                 "gender_target": str(data.get("gender_target") or current.gender_target.value),
-                "condition_grade": str(data.get("condition") or current.condition_grade),
+                "condition_grade": condition,
                 "color": str(data.get("color") or current.color),
-                "material": str(data.get("material") or current.material),
-                "description": str(data.get("description") or current.description),
+                "material": material,
+                "measurements": measurements,
+                "description": description,
                 "attributes": {
                     **current.attributes,
                     "ai_suggested_price_krw": suggested_price,
+                    "vintage_tier": vintage_tier,
+                    "vintage_signals": vintage_signals,
                     "bunjang_category_id": category_id,
                     "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
                 },
             }
-            if isinstance(price, int) and not isinstance(price, bool) and price >= 0:
-                fields["base_list_price_krw"] = price
-                fields["band_list_price_krw"] = price
+            if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
+                fields["base_list_price_krw"] = suggested_price
+                fields["band_list_price_krw"] = suggested_price
             repository.update_sku(
                 sku_id, expected_lock_version=current.lock_version, **fields
             )
@@ -570,6 +610,20 @@ class NnosRuntime:
         self, sku_id: str, expected_lock_version: int, fields: dict[str, object]
     ) -> Sku:
         """Persist a reviewed catalog edit using repository optimistic locking."""
+        repository = SkuRepository(self.db)
+        current = repository.get_sku(sku_id)
+        if current is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        fields = dict(fields)
+        if "title" in fields:
+            fields["title"] = remove_title_color_words(
+                fields["title"], fields.get("brand", current.brand)
+            )
+        tier = current.attributes.get("vintage_tier", "standard")
+        for price_field in ("base_list_price_krw", "band_list_price_krw"):
+            price = fields.get(price_field)
+            if isinstance(price, int) and not isinstance(price, bool):
+                fields[price_field] = protect_vintage_price(price, tier)
         return SkuRepository(self.db).update_sku(
             sku_id,
             expected_lock_version=expected_lock_version,

@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from PIL import Image
 
 from nnos.config.paths import StorageConfig
+from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.categories import (
     BUNJANG_LEAVES_BY_ID,
     is_size_exempt_category,
@@ -34,7 +35,7 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
-from nnos.domain.normalization import canonical_brand, normalize_size
+from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
 from nnos.gpu.shot_and_rag import EmbeddingRepository
@@ -87,8 +88,6 @@ def _catalog_title(
     combined = " ".join(part for part in (display_brand, candidate) if part).strip()
     if category and category.casefold() not in combined.casefold():
         combined = " ".join(part for part in (combined, category) if part)
-    if color and color.casefold() not in combined.casefold():
-        combined = " ".join(part for part in (combined, color) if part)
     if not combined:
         combined = "중고 의류"
     size_prefix = (
@@ -98,7 +97,7 @@ def _catalog_title(
         and not is_size_exempt_category(category)
         else ""
     )
-    title = (size_prefix + combined)[:80].strip()
+    title = remove_title_color_words((size_prefix + combined)[:80].strip(), brand)
     return title, title[:40].strip()
 
 
@@ -597,15 +596,28 @@ class IntakePipeline:
         title, seo_title = _catalog_title(
             ai_data, brand=brand, category=category, size=size, color=color
         )
-        description = _nonempty(
-            ai_data.get("description"),
-            f"{brand} {category} 상품입니다. 사진과 라벨을 확인해 주세요.".strip(),
-        )
         condition = _nonempty(ai_data.get("condition"), "사용감 적음")
         condition_notes = _nonempty(ai_data.get("condition_notes"), "사진 기준 상태 확인")
-        material = _nonempty(
-            ai_data.get("material"),
-            front_result.detected_material_hint if front_result else "",
+        material = _nonempty(ai_data.get("material"), "")
+        measurements = (
+            ai_data.get("measurements", {})
+            if isinstance(ai_data.get("measurements", {}), Mapping)
+            else {}
+        )
+        vintage_tier = _nonempty(ai_data.get("vintage_tier"), "standard")
+        vintage_signals = ai_data.get("vintage_signals", [])
+        if not isinstance(vintage_signals, Sequence) or isinstance(vintage_signals, str):
+            vintage_signals = []
+        description = format_ninety_nine_description(
+            brand=brand,
+            size=size,
+            condition=condition,
+            material=material,
+            measurements=measurements,
+            check=condition_notes,
+            item_comment=ai_data.get("item_comment", ""),
+            vintage_tier=vintage_tier,
+            vintage_signals=vintage_signals,
         )
         raw_price = ai_data.get("ai_suggested_price")
         recommended_price = (
@@ -613,7 +625,10 @@ class IntakePipeline:
             if isinstance(raw_price, int) and not isinstance(raw_price, bool) and raw_price >= 0
             else None
         )
-        price = recommended_price if recommended_price is not None else sourcing_cost_krw
+        price = protect_vintage_price(
+            recommended_price if recommended_price is not None else sourcing_cost_krw,
+            vintage_tier,
+        )
         updated = self._skus.get_sku(sku.sku_id)
         if updated is None:
             raise RuntimeError(f"Created SKU disappeared: {sku.sku_id}")
@@ -632,15 +647,15 @@ class IntakePipeline:
             condition_notes=condition_notes,
             description=description,
             measurements=(
-                ai_data.get("estimated_measurements", {})
-                if isinstance(ai_data.get("estimated_measurements", {}), Mapping)
-                else {}
+                measurements
             ),
             attributes={
                 "local_visual_rag_match_count": (
                     len(front_result.visual_rag_matches) if front_result else 0
                 ),
                 "intake_ai_skipped": skip_paid,
+                "vintage_tier": vintage_tier,
+                "vintage_signals": list(vintage_signals),
                 "ai_suggested_price_krw": recommended_price if paid_call else None,
                 "bunjang_category_id": resolve_category_id(category, gender),
                 "bunjang_category_path": (
