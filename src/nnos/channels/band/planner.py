@@ -89,6 +89,12 @@ def next_weekdays(start: date, count: int) -> list[date]:
     return result
 
 
+def next_band_schedule(now: datetime | None = None) -> str:
+    """Return the next weekday 10:00 KST slot used by intake and rotation planning."""
+    candidate = _default_start(now)
+    return candidate.isoformat(timespec="seconds")
+
+
 def select_rotation_batch(
     items: Iterable[BandRotation],
     *,
@@ -362,5 +368,6 @@ __all__ = [
     "PlannedSlot",
     "RotationPlan",
     "next_weekdays",
+    "next_band_schedule",
     "select_rotation_batch",
 ]

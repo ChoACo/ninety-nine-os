@@ -491,6 +491,7 @@ class _FruitsOperationPage:
         self.submit_clicks = 0
         self.goto_history: list[str] = []
         self.manage_fixture = manage_fixture
+        self.scroll_batches: list[list[dict[str, Any]]] = []
         self._load_cards()
 
     def _load_cards(self) -> None:
@@ -516,6 +517,15 @@ class _FruitsOperationPage:
         self.edit_page = "/edit" in url
         if self.edit_page:
             self.current_price = self.server_price
+
+    def evaluate(self, expression: str) -> int:
+        _ = expression
+        if self.scroll_batches:
+            self.cards.extend(self.scroll_batches.pop(0))
+        return 100
+
+    def wait_for_timeout(self, timeout: float) -> None:
+        _ = timeout
 
     def locator(self, selector: str) -> _FruitsOperationLocator:
         return _FruitsOperationLocator(self, selector)
@@ -578,6 +588,18 @@ def test_sync_sold_reads_sold_badges_links_and_prices_from_my_page() -> None:
     )
     assert signals[0].raw_metadata["badge"] == "SOLD"
     assert signals[0].raw_metadata["title"] == expected[0]["title"]
+
+
+def test_sync_sold_scrolls_until_lazy_loaded_cards_are_scanned() -> None:
+    page = _operation_page()
+    page.scroll_batches = [[
+        {"href": "/product/lazy-sold", "price": "31,000원", "title": "Lazy sold", "sold": True}
+    ]]
+    adapter = FruitsAdapter(transport=FakeWebTransport(page))  # type: ignore[arg-type]
+
+    signals = adapter.sync_sold((_fruits_listing("tracked-live"),))
+
+    assert "lazy-sold" in {signal.remote_listing_id for signal in signals}
 
 
 def test_sync_sold_empty_tracked_listings_returns_without_opening_browser() -> None:

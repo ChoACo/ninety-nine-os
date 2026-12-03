@@ -11,12 +11,12 @@ import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 from PIL import Image
 
+from nnos.channels.band.planner import next_band_schedule
 from nnos.config.paths import StorageConfig
 from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.categories import (
@@ -24,7 +24,7 @@ from nnos.domain.categories import (
     is_size_exempt_category,
     resolve_category_id,
 )
-from nnos.domain.entities import KST, PRIORITY_PUBLISH, kst_now
+from nnos.domain.entities import PRIORITY_PUBLISH
 from nnos.domain.enums import (
     BudgetBucket,
     ChannelCode,
@@ -41,7 +41,12 @@ from nnos.domain.media_order import (
     sort_media_standard,
     standard_media_sort_orders,
 )
-from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
+from nnos.domain.normalization import (
+    canonical_brand,
+    normalize_product_title,
+    normalize_size,
+    remove_title_color_words,
+)
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
 from nnos.gpu.shot_and_rag import EmbeddingRepository
@@ -59,15 +64,6 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 logger = logging.getLogger(__name__)
-
-
-def _next_band_schedule(now: datetime | None = None) -> str:
-    current = now or kst_now()
-    current = current.replace(tzinfo=KST) if current.tzinfo is None else current.astimezone(KST)
-    candidate = datetime.combine(current.date() + timedelta(days=1), time(hour=10), tzinfo=KST)
-    while candidate.weekday() >= 5:
-        candidate += timedelta(days=1)
-    return candidate.isoformat(timespec="seconds")
 
 
 def _catalog_title(
@@ -91,8 +87,11 @@ def _catalog_title(
         and not is_size_exempt_category(category)
         else ""
     )
-    title = remove_title_color_words((size_prefix + combined)[:80].strip(), brand)
-    return title, title[:40].strip()
+    title = normalize_product_title(
+        remove_title_color_words((size_prefix + combined)[:80].strip(), brand),
+        max_length=40,
+    )
+    return title, title
 
 
 class IntakeGPUWorker(Protocol):
@@ -726,7 +725,7 @@ class IntakePipeline:
                 "extra_payload": {"dry_run": False},
             }
             if channel == ChannelCode.BAND:
-                channel_payload["scheduled_for_kst"] = _next_band_schedule()
+                channel_payload["scheduled_for_kst"] = next_band_schedule()
             listing = self._listings.create_listing(
                 sku_id=sku.sku_id,
                 channel_code=channel,

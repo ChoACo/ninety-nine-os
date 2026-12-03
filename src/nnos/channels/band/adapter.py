@@ -41,6 +41,7 @@ from nnos.channels.band.bid_parser import (
     BandBidParser,
     RawBandComment,
 )
+from nnos.channels.band.planner import next_band_schedule
 from nnos.channels.band.selectors import (
     BAND_NAME_LINK_SELECTOR,
     COMMENT_COLLECTION_SELECTOR,
@@ -829,6 +830,9 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
 
                 previous_count = self._read_reserved_post_count(page)
                 if previous_count >= MAX_RESERVED_POSTS:
+                    retry_schedule = next_band_schedule(
+                        self._now_fn() if self._now_fn is not None else None
+                    )
                     return PublishOutcome(
                         succeeded=False,
                         verified=False,
@@ -836,10 +840,12 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                         reconcile_required=False,
                         error_detail=(
                             f"계정의 예약된 게시글이 {previous_count}/{MAX_RESERVED_POSTS}건으로 "
-                            "30건 한도에 도달해 예약을 차단했습니다."
+                            "30건 한도에 도달해 다음 예약 가능 슬롯으로 이연했습니다."
                         ),
                         channel_payload={
                             "capacity_full": True,
+                            "deferred": True,
+                            "scheduled_for_kst": retry_schedule,
                             "reserved_count": previous_count,
                             "remaining_slots": 0,
                             "submitted": False,

@@ -1983,6 +1983,8 @@ class StudioWorkspace(QWidget):
             bunjang_missing.append("사이즈 매핑")
         if not current.title.strip():
             bunjang_missing.append("상품명")
+        elif len(current.title.strip()) > 40:
+            bunjang_missing.append("상품명(40자 초과)")
         if not current.description.strip():
             bunjang_missing.append("상세 설명")
         if current.base_list_price_krw <= 0:
@@ -2002,7 +2004,7 @@ class StudioWorkspace(QWidget):
         )
 
         fruits = map_sku_to_fruits(current, photos=media_paths)
-        fruits_missing = [str(reason) for reason in fruits["review_reasons"]]
+        fruits_missing = [str(field) for field in fruits["missing_fields"]]
         self._set_readiness_badge(
             self.fruits_readiness_label,
             "후루츠패밀리",
@@ -2019,14 +2021,15 @@ class StudioWorkspace(QWidget):
         label: QLabel, channel: str, missing: list[str], *, detail: str
     ) -> None:
         if missing:
+            missing_detail = "필수 누락: " + ", ".join(missing)
             label.setText(
-                f"{channel} · 준비 미완료 · 필수 누락 {len(missing)}"
+                f"{channel} · 준비 미완료 · 필수 누락 {len(missing)} ({missing_detail})"
             )
             label.setStyleSheet(
                 "QLabel { padding: 5px 7px; border-radius: 6px; "
                 "background: #3b2922; color: #ffd0ad; }"
             )
-            label.setToolTip(detail + "\n확인 필요: " + ", ".join(missing))
+            label.setToolTip(detail + "\n" + missing_detail)
         else:
             label.setText(f"{channel} · 등록 준비됨 · 카테고리/사이즈/필수값 확인")
             label.setStyleSheet(

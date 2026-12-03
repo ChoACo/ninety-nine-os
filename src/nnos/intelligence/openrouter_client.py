@@ -99,6 +99,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "category": {"type": "string"},
         "title": {"type": "string", "maxLength": 80},
         "size": {"type": "string"},
+        "color": {"type": "string", "maxLength": 40},
         "vintage_era": {"type": "string"},
         "material": {"type": "string"},
         "measurements": {
@@ -147,6 +148,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "category",
         "title",
         "size",
+        "color",
         "vintage_era",
         "material",
         "measurements",
@@ -201,7 +203,10 @@ INTAKE_CATALOG_PROMPT = (
     "슬랙스/팬츠, 트레이닝/조거, 반바지, 원피스, 스커트, 가방·모자·신발·"
     "패션잡화 등). 브랜드/품목이 불확실하면 추측하지 마세요.\n"
     "상품명은 의류의 경우 '[사이즈] 브랜드 핵심 디테일/패턴 아이템'으로 작성하고 "
-    "블랙/검정/화이트/네이비 등 어떤 색상어도 포함하지 마세요. 잡화는 확인되지 않은 "
+    "카테고리 경로(> 포함 문자열)나 중복 사이즈 표기를 넣지 마세요. 번개장터 제목은 "
+    "40자 이내로 작성하세요. 블랙/검정/화이트/네이비 등 어떤 색상어도 제목에 포함하지 마세요. "
+    "색상은 사진에서 확인할 수 있을 때만 color 메타 필드에 한국어로 작성하고, "
+    "title/seo_title/description에는 색상을 넣지 마세요. 잡화는 확인되지 않은 "
     "사이즈 말머리를 생략합니다.\n"
     "material은 케어택/소재표의 혼용률을 실제 판독한 경우에만 쓰고 미확인은 빈 문자열로 둡니다. "
     "measurements는 사진의 줄자 측정 또는 택/라벨에 명시된 수치만 채우며 나머지는 null입니다. "

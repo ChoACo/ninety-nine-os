@@ -29,6 +29,7 @@ from nnos.gpu._studio_types import (
     VtonRenderOutcome,
 )
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
+from nnos.hud.views.intake_review import IntakeReviewView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
@@ -36,6 +37,13 @@ from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+def test_intake_tryon_option_is_disabled_by_default(qapp: object) -> None:
+    view = IntakeReviewView()
+    assert not view.enable_vton.isChecked()
+    view.close()
+    _ = qapp
 
 
 def test_studio_lists_transferred_inventory_and_saves_edits(
@@ -1157,6 +1165,30 @@ def test_studio_readiness_badges_ai_recommended_price_and_primary_reorder(
         event.event_type == "SKU_MEDIA_PRIMARY_CHANGED"
         for event in LedgerUnitOfWork(ledger_db).list_events(sku_id)  # type: ignore[arg-type]
     )
+
+    current = repository.get_sku(sku_id)
+    assert current is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=current.lock_version,
+        title="테스트 코트",
+        seo_title="테스트 코트",
+        brand="",
+        color="",
+        description="기본 형태의 코트입니다.",
+    )
+    workspace.refresh()
+    assert "필수 누락: 색상, 브랜드" in workspace.fruits_readiness_label.text()
+
+    current = repository.get_sku(sku_id)
+    assert current is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=current.lock_version,
+        title="[130] 테스트 바람막이 아동복 > 아우터 > 바람막이/방풍자켓 상세 설명",
+    )
+    workspace.refresh()
+    assert "상품명(40자 초과)" in workspace.bunjang_readiness_label.text()
     workspace.close()
     _ = qapp
 

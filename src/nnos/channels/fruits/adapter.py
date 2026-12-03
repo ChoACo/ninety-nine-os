@@ -501,46 +501,74 @@ class FruitsAdapter(ChannelAdapter[WebCDPTransport]):
                 item.remote_listing_id: item for item in active_listings if item.remote_listing_id
             }
             signals: list[SoldSignal] = []
-            cards = page.locator(FRUITS_MANAGE_CARDS_SELECTOR)
             seen: set[str] = set()
-            for index in range(cards.count()):
-                card = cards.nth(index)
-                badge = card.locator(FRUITS_SOLD_BADGE_SELECTOR)
-                if badge.count() == 0:
-                    continue
-                if badge.count() != 1 or badge.inner_text().strip() != "SOLD":
-                    continue
-                links = card.locator(FRUITS_PRODUCT_LINK_SELECTOR)
-                prices = card.locator(FRUITS_PRODUCT_PRICE_SELECTOR)
-                if links.count() != 1 or prices.count() != 1:
-                    raise RuntimeError("SOLD 카드의 상품 링크/가격 DOM을 확인하지 못했습니다.")
-                href = links.get_attribute("href")
-                product_id = self._product_id_from_href(str(href or ""))
-                if product_id is None:
-                    raise RuntimeError(f"SOLD 카드 상품 ID를 읽지 못했습니다: {href!r}")
-                if product_id in seen:
-                    continue
-                seen.add(product_id)
-                price_text = prices.inner_text().strip()
-                title_locator = card.locator(FRUITS_PRODUCT_TITLE_SELECTOR)
-                title = title_locator.inner_text().strip() if title_locator.count() == 1 else ""
-                matched = by_remote_id.get(product_id)
-                remote_url = urljoin(FRUITS_BASE_URL, str(href))
-                signals.append(
-                    SoldSignal(
-                        channel_code=self.channel_code,
-                        account_id=self.account_id,
-                        remote_listing_id=product_id,
-                        final_sold_price_krw=self._parse_krw(price_text),
-                        sku_id=matched.sku_id if matched else None,
-                        remote_url=(matched.remote_url or remote_url if matched else remote_url),
-                        raw_metadata={
-                            "title": title,
-                            "badge": "SOLD",
-                            "price_text": price_text,
-                        },
+            can_scroll = callable(getattr(page, "evaluate", None))
+            stable_rounds = 0
+            previous_card_count = -1
+            for _round in range(40):
+                cards = page.locator(FRUITS_MANAGE_CARDS_SELECTOR)
+                card_count = cards.count()
+                before_seen = len(seen)
+                for index in range(card_count):
+                    card = cards.nth(index)
+                    badge = card.locator(FRUITS_SOLD_BADGE_SELECTOR)
+                    if badge.count() == 0:
+                        continue
+                    if badge.count() != 1 or badge.inner_text().strip() != "SOLD":
+                        continue
+                    links = card.locator(FRUITS_PRODUCT_LINK_SELECTOR)
+                    prices = card.locator(FRUITS_PRODUCT_PRICE_SELECTOR)
+                    if links.count() != 1 or prices.count() != 1:
+                        raise RuntimeError("SOLD 카드의 상품 링크/가격 DOM을 확인하지 못했습니다.")
+                    href = links.get_attribute("href")
+                    product_id = self._product_id_from_href(str(href or ""))
+                    if product_id is None:
+                        raise RuntimeError(f"SOLD 카드 상품 ID를 읽지 못했습니다: {href!r}")
+                    if product_id in seen:
+                        continue
+                    seen.add(product_id)
+                    price_text = prices.inner_text().strip()
+                    title_locator = card.locator(FRUITS_PRODUCT_TITLE_SELECTOR)
+                    title = title_locator.inner_text().strip() if title_locator.count() == 1 else ""
+                    matched = by_remote_id.get(product_id)
+                    remote_url = urljoin(FRUITS_BASE_URL, str(href))
+                    signals.append(
+                        SoldSignal(
+                            channel_code=self.channel_code,
+                            account_id=self.account_id,
+                            remote_listing_id=product_id,
+                            final_sold_price_krw=self._parse_krw(price_text),
+                            sku_id=matched.sku_id if matched else None,
+                            remote_url=(
+                                matched.remote_url or remote_url if matched else remote_url
+                            ),
+                            raw_metadata={
+                                "title": title,
+                                "badge": "SOLD",
+                                "price_text": price_text,
+                            },
+                        )
                     )
+                if not can_scroll:
+                    break
+                evaluate = getattr(page, "evaluate", None)
+                if not callable(evaluate):
+                    break
+                scroll_height = evaluate(
+                    "() => { window.scrollTo(0, document.body.scrollHeight); "
+                    "return document.body.scrollHeight; }"
                 )
+                wait_for_timeout = getattr(page, "wait_for_timeout", None)
+                if callable(wait_for_timeout):
+                    wait_for_timeout(350)
+                next_card_count = page.locator(FRUITS_MANAGE_CARDS_SELECTOR).count()
+                if len(seen) == before_seen and next_card_count == previous_card_count:
+                    stable_rounds += 1
+                else:
+                    stable_rounds = 0
+                previous_card_count = next_card_count
+                if stable_rounds >= 3 or not scroll_height:
+                    break
             return tuple(signals)
 
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome:

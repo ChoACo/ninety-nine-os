@@ -17,8 +17,28 @@ from nnos.domain.normalization import (
     canonical_brand,
     enforce_audience_guardrail,
     is_luxury_brand,
+    normalize_product_title,
     normalize_size,
 )
+
+
+def test_product_title_removes_category_paths_duplicate_size_and_truncates_by_word() -> None:
+    raw = (
+        "[130] 나이키 130사이즈 빈티지 윈드브레이커 "
+        "아동복 > 아우터 > 바람막이/방풍자켓"
+    )
+    normalized = normalize_product_title(raw)
+    assert ">" not in normalized
+    assert "아동복" not in normalized
+    assert "130사이즈" not in normalized
+    assert normalized.count("130") == 1
+
+    long_title = normalize_product_title(
+        "브랜드 빈티지 아웃도어 기능성 바람막이 상품 상세 설명",
+        max_length=18,
+    )
+    assert len(long_title) <= 18
+    assert not long_title.endswith(" ")
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -81,6 +82,18 @@ class _PublishAdapter(ChannelAdapter[Any]):
             transport_id=f"test:{self.channel_code.value}",
             connected=True,
             target_ready=True,
+        )
+
+
+class _CapacityFullBandAdapter(_PublishAdapter):
+    def publish(self, request: PublishRequest) -> PublishOutcome:
+        self.request = request
+        return PublishOutcome(
+            succeeded=False,
+            verified=False,
+            listing_status=ListingStatus.DRAFT,
+            error_detail="예약 cap full",
+            channel_payload={"capacity_full": True, "deferred": True},
         )
 
 
@@ -249,6 +262,66 @@ def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
             assert rotation is not None
             assert rotation.rotation_status == BandRotationStatus.SCHEDULED
             assert rotation.band_body_text == "M 테스트\n10.000"
+
+
+def test_band_capacity_full_job_is_deferred_instead_of_quarantined(tmp_path: Path) -> None:
+    now = datetime.fromisoformat("2026-12-04T09:00:00+09:00")
+    with LedgerDatabase(tmp_path / "band-capacity.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code="NN-BAND-CAPACITY",
+            content_uid="content-band-capacity",
+            title="테스트 상품",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+        )
+        outbox = OutboxRepository(db)
+        listing = ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BAND,
+            account_id="default",
+            listed_price_krw=10_000,
+        )
+        job, _created = outbox.enqueue(
+            idempotency_key="capacity-full-band-publish",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BAND,
+            listing_id=listing.listing_id,
+            payload={"price_krw": 10_000, "scheduled_for_kst": "2026-12-07T10:00:00+09:00"},
+            now=now.isoformat(),
+        )
+        registry = ChannelRegistry()
+        registry.register(_CapacityFullBandAdapter(ChannelCode.BAND))
+        dispatcher = OutboxDispatcher(
+            uow,
+            outbox,
+            registry,
+            _SleepGuard(),  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+
+        report = dispatcher.drain(
+            max_jobs=1,
+            worker_id="capacity-test",
+            job_types=(OutboxJobType.PUBLISH,),
+            job_id=job.job_id,
+        )
+
+        deferred = outbox.get_job(job.job_id)
+        assert report.deferred == (job.job_id,)
+        assert report.quarantined == ()
+        assert deferred is not None and deferred.status.value == "PENDING"
+        assert deferred.payload["scheduled_for_kst"] == "2026-12-07T10:00:00+09:00"
+        assert datetime.fromisoformat(deferred.available_at) == datetime.fromisoformat(
+            "2026-12-07T09:50:00+09:00"
+        )
+        assert ListingRepository(db).get_listing(listing.listing_id).listing_status == (
+            ListingStatus.DRAFT
+        )  # type: ignore[union-attr]
 
 
 def test_studio_channel_action_dispatches_real_adapter_and_updates_ledger(

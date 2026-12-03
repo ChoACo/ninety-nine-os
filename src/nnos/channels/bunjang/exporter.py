@@ -27,7 +27,7 @@ from nnos.domain.media_order import (
     sort_media_standard,
     studio_shadow_original_map,
 )
-from nnos.domain.normalization import normalize_size
+from nnos.domain.normalization import normalize_product_title, normalize_size
 
 OFFICIAL_COLUMN_COUNT = 35
 HEADER_ROW_COUNT = 5
@@ -267,7 +267,10 @@ def _official_row(
     ):
         label = "사이즈" if actual_size == "기타" else "표기 사이즈"
         description = f"{label}: {actual_size}\n{description}"
-    title = title_override if title_override is not None else sku.title
+    title = normalize_product_title(
+        title_override if title_override is not None else sku.title,
+        max_length=40,
+    )
     if not clothing_category:
         title = re.sub(r"^\[\s*(?:기타|Free|FREE)\s*\]\s*", "", title, flags=re.I)
     elif unknown_size:
@@ -287,8 +290,8 @@ def _official_row(
         "unknown",
     }:
         raise ValueError("번개장터 세부 카테고리를 확인해 주세요.")
-    if not 2 <= len(str(title).strip()) <= 40:
-        raise ValueError("번개장터 상품명은 2~40자여야 합니다.")
+    if len(title.strip()) < 2:
+        raise ValueError("번개장터 상품명은 2자 이상이어야 합니다.")
     if isinstance(price_krw, bool) or not isinstance(price_krw, int) or price_krw < 500:
         raise ValueError("번개장터 등록 가격은 500원 이상의 정수여야 합니다.")
     if not 10 <= len(str(description).strip()) <= 2_500:

@@ -8,7 +8,7 @@ from typing import Any
 
 from nnos.domain.entities import Sku
 from nnos.domain.enums import GenderTarget
-from nnos.domain.normalization import canonical_brand
+from nnos.domain.normalization import canonical_brand, remove_title_color_words
 
 FRUITS_COLORS: dict[int, str] = {
     1: "블랙",
@@ -355,6 +355,7 @@ def map_sku_to_fruits(
     if attributes:
         extra.update(attributes)
     title = _text(title_override) or _text(sku.title) or _text(sku.seo_title)
+    title = remove_title_color_words(title, sku.brand)
     description = body_override if body_override is not None else sku.description
     description_text = str(description or "")[:2500]
     title = title[:80]
@@ -382,25 +383,42 @@ def map_sku_to_fruits(
         )
     )
     gender, reasons = _gender(sku, searchable)
+    missing_fields: list[str] = []
+    if not gender:
+        missing_fields.append("성별")
     category, subcategory, category_reasons = (
         _category(sku, searchable, gender) if gender else ("", "", [])
     )
     reasons.extend(category_reasons)
+    if not category:
+        missing_fields.append("카테고리")
     size, size_reasons = _size(sku.size, category=category, gender=gender)
     reasons.extend(size_reasons)
+    if not size:
+        missing_fields.append("사이즈")
     condition, condition_reasons = _condition(sku.condition_grade)
     reasons.extend(condition_reasons)
+    if not condition:
+        missing_fields.append("상품 상태")
     color_id, color_reasons = _color_id(sku, color_sources)
     reasons.extend(color_reasons)
+    if color_id is None:
+        missing_fields.append("색상")
 
     if not title:
         reasons.append("상품 제목을 입력해야 합니다.")
+        missing_fields.append("상품명")
     if len(str(description or "")) > 2500:
         reasons.append("설명이 2500자를 넘어 뒷부분을 잘랐습니다.")
     if not photos:
         reasons.append("등록할 사진이 없습니다.")
+        missing_fields.append("사진")
     if len(photos) > 10:
         reasons.append("후루츠패밀리 사진은 최대 10장까지 첨부할 수 있습니다.")
+        missing_fields.append("사진 수(최대 10장)")
+    if not _text(sku.brand):
+        reasons.append("브랜드를 후루츠패밀리 옵션으로 선택해야 합니다.")
+        missing_fields.append("브랜드")
 
     price = price_krw if price_krw is not None else sku.base_list_price_krw
     if isinstance(price, bool) or not isinstance(price, int) or price < 0:
@@ -428,6 +446,7 @@ def map_sku_to_fruits(
         "is_negotiable": bool(extra.get("is_negotiable", False)),
         "review_required": bool(reasons),
         "review_reasons": list(dict.fromkeys(reasons)),
+        "missing_fields": list(dict.fromkeys(missing_fields)),
     }
 
 

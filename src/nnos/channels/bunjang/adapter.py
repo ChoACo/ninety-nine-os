@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -55,12 +56,14 @@ from nnos.channels.bunjang.selectors import (
 from nnos.config.paths import default_app_root
 from nnos.domain.entities import ChannelListing, kst_now_iso
 from nnos.domain.enums import ChannelCode, ListingStatus
+from nnos.domain.normalization import normalize_product_title
 from nnos.transports.base import TransportHealth, TransportKind
 from nnos.transports.web_cdp import CdpPageHandle, WebCDPTransport
 
 IMAGE_BATCH_LIMIT = 500
 IMAGE_BATCH_MAX_BYTES = 35 * 1024 * 1024
 CDP_FILE_TRANSFER_MAX_BYTES = 50 * 1024 * 1024
+MAX_MANAGE_PAGES = 1_000
 
 
 def image_chunks(
@@ -316,6 +319,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 raise ValueError(f"상품 사진은 최대 {IMAGE_LIMIT_PER_PRODUCT}장입니다.")
         if len({request.sku.sku_id for request in requests}) != len(requests):
             raise ValueError("일괄 등록 요청에서 SKU 중복은 허용하지 않습니다.")
+        requests = self._ensure_unique_title_price(requests)
         bundle = stage_upload_bundle(
             requests,
             output_root=self._output_root,
@@ -547,40 +551,65 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 item.remote_listing_id: item for item in active_listings if item.remote_listing_id
             }
             signals: list[SoldSignal] = []
-            rows = page.locator(MANAGE_ROWS_SELECTOR)
-            for index in range(rows.count()):
-                row = rows.nth(index)
-                cells = row.locator(MANAGE_CELLS_SELECTOR)
-                status_cell = cells.nth(columns["판매상태"])
-                status_inputs = status_cell.locator("input")
-                status = (
-                    status_inputs.input_value().strip()
-                    if status_inputs.count() == 1
-                    else status_cell.inner_text().strip()
-                )
-                if status != SOLD_STATUS_LABEL:
-                    continue
-                remote_id = cells.nth(columns["상품번호"]).inner_text().strip()
-                title = self._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR).strip()
-                price_text = self._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR)
-                if not remote_id or not title:
-                    raise RuntimeError("판매완료 행의 상품번호/상품명을 읽지 못했습니다.")
-                matched = by_remote_id.get(remote_id)
-                signals.append(
-                    SoldSignal(
-                        channel_code=self.channel_code,
-                        account_id=self.account_id,
-                        remote_listing_id=remote_id,
-                        final_sold_price_krw=self._parse_krw(price_text),
-                        sku_id=matched.sku_id if matched else None,
-                        remote_url=matched.remote_url if matched else None,
-                        raw_metadata={
-                            "title": title,
-                            "status": status,
-                            "price_text": price_text,
-                        },
+            seen_ids: set[str] = set()
+            pagination_supported = callable(getattr(page, "evaluate", None))
+            previous_signature: tuple[str, ...] | None = None
+            for page_number in range(MAX_MANAGE_PAGES):
+                rows = page.locator(MANAGE_ROWS_SELECTOR)
+                page_ids: list[str] = []
+                for index in range(rows.count()):
+                    row = rows.nth(index)
+                    cells = row.locator(MANAGE_CELLS_SELECTOR)
+                    remote_id = cells.nth(columns["상품번호"]).inner_text().strip()
+                    if remote_id:
+                        page_ids.append(remote_id)
+                    status_cell = cells.nth(columns["판매상태"])
+                    status_inputs = status_cell.locator("input")
+                    status = (
+                        status_inputs.input_value().strip()
+                        if status_inputs.count() == 1
+                        else status_cell.inner_text().strip()
                     )
-                )
+                    if status != SOLD_STATUS_LABEL or remote_id in seen_ids:
+                        continue
+                    seen_ids.add(remote_id)
+                    title = self._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR).strip()
+                    price_text = self._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR)
+                    if not remote_id or not title:
+                        raise RuntimeError("판매완료 행의 상품번호/상품명을 읽지 못했습니다.")
+                    matched = by_remote_id.get(remote_id)
+                    signals.append(
+                        SoldSignal(
+                            channel_code=self.channel_code,
+                            account_id=self.account_id,
+                            remote_listing_id=remote_id,
+                            final_sold_price_krw=self._parse_krw(price_text),
+                            sku_id=matched.sku_id if matched else None,
+                            remote_url=matched.remote_url if matched else None,
+                            raw_metadata={
+                                "title": title,
+                                "status": status,
+                                "price_text": price_text,
+                            },
+                        )
+                    )
+                if not pagination_supported:
+                    break
+                counter = self._manage_page_counter(page)
+                if counter is None:
+                    raise RuntimeError(
+                        "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
+                    )
+                total, _start, end, counter_text = counter
+                page_signature = tuple(page_ids)
+                if end >= total:
+                    break
+                if not page_signature or page_signature == previous_signature:
+                    raise RuntimeError("번개장터 판매완료 스캔 페이지가 반복되었습니다.")
+                previous_signature = page_signature
+                self._advance_manage_page(page, counter_text)
+                if page_number == MAX_MANAGE_PAGES - 1:
+                    raise RuntimeError("번개장터 판매완료 전체 스캔이 안전 한도에 도달했습니다.")
             return tuple(signals)
 
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome:
@@ -709,21 +738,151 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             if rows.count() == 0:
                 raise TimeoutError("번개장터 상품 관리 목록에 신규 행이 나타나지 않았습니다.")
         products: list[tuple[str, str, int]] = []
-        for index in range(rows.count()):
-            row = rows.nth(index)
-            cells = row.locator(MANAGE_CELLS_SELECTOR)
-            id_button = row.locator(MANAGE_PRODUCT_ID_BUTTON_SELECTOR)
-            remote_id = (
-                id_button.inner_text().strip()
-                if id_button.count() == 1
-                else cells.nth(columns["상품번호"]).inner_text().strip()
-            )
-            if not remote_id:
-                continue
-            title = cls._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR)
-            price = cls._parse_krw(cls._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR))
-            products.append((remote_id, title, price))
+        seen_ids: set[str] = set()
+        pagination_supported = callable(getattr(page, "evaluate", None))
+        previous_signature: tuple[str, ...] | None = None
+        for page_number in range(MAX_MANAGE_PAGES):
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            signature: list[str] = []
+            for index in range(rows.count()):
+                row = rows.nth(index)
+                cells = row.locator(MANAGE_CELLS_SELECTOR)
+                id_button = row.locator(MANAGE_PRODUCT_ID_BUTTON_SELECTOR)
+                remote_id = (
+                    id_button.inner_text().strip()
+                    if id_button.count() == 1
+                    else cells.nth(columns["상품번호"]).inner_text().strip()
+                )
+                if not remote_id:
+                    continue
+                signature.append(remote_id)
+                if remote_id in seen_ids:
+                    continue
+                seen_ids.add(remote_id)
+                title = cls._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR)
+                price = cls._parse_krw(cls._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR))
+                products.append((remote_id, title, price))
+            page_signature = tuple(signature)
+            if not pagination_supported:
+                break
+            counter = cls._manage_page_counter(page)
+            if counter is None:
+                raise RuntimeError(
+                    "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
+                )
+            total, _start, end, counter_text = counter
+            if end >= total:
+                break
+            if not page_signature or page_signature == previous_signature:
+                raise RuntimeError("번개장터 관리 페이지가 반복되어 전체 행 스캔을 중단했습니다.")
+            previous_signature = page_signature
+            cls._advance_manage_page(page, counter_text)
+            if page_number == MAX_MANAGE_PAGES - 1:
+                raise RuntimeError("번개장터 관리 페이지 스캔이 안전 한도에 도달했습니다.")
         return products
+
+    @staticmethod
+    def _manage_page_counter(page: Any) -> tuple[int, int, int, str] | None:
+        snapshot = page.evaluate(
+            """() => {
+              const visible = el => !!(
+                el.offsetWidth || el.offsetHeight || el.getClientRects().length
+              );
+              const pattern = /총\\s*(\\d+)\\s*개\\s*중\\s*(\\d+)\\s*[-–]\\s*(\\d+)/;
+              const textOf = el => (el?.innerText || el?.textContent || '')
+                .replace(/\\s+/g, ' ').trim();
+              const node = [...document.querySelectorAll('body *')]
+                .filter(el => visible(el) && pattern.test(textOf(el)))
+                .sort((a, b) => textOf(a).length - textOf(b).length)[0];
+              if (!node) return null;
+              const text = textOf(node), match = text.match(pattern);
+              return match ? {
+                text: match[0], total: Number(match[1]),
+                start: Number(match[2]), end: Number(match[3])
+              } : null;
+            }"""
+        )
+        if not isinstance(snapshot, Mapping):
+            return None
+        return (
+            int(snapshot["total"]),
+            int(snapshot["start"]),
+            int(snapshot["end"]),
+            str(snapshot["text"]),
+        )
+
+    @staticmethod
+    def _advance_manage_page(page: Any, counter_text: str) -> None:
+        clicked = page.evaluate(
+            """() => {
+              const visible = el => !!(
+                el.offsetWidth || el.offsetHeight || el.getClientRects().length
+              );
+              const pattern = /총\\s*(\\d+)\\s*개\\s*중\\s*(\\d+)\\s*[-–]\\s*(\\d+)/;
+              const textOf = el => (el?.innerText || el?.textContent || '')
+                .replace(/\\s+/g, ' ').trim();
+              const counter = [...document.querySelectorAll('body *')]
+                .filter(el => visible(el) && pattern.test(textOf(el)))
+                .sort((a, b) => textOf(a).length - textOf(b).length)[0];
+              if (!counter) return false;
+              let area = counter.parentElement, targets = [];
+              for (let depth = 0; area && depth < 8; depth++, area = area.parentElement) {
+                targets = [...area.querySelectorAll('button, [role="button"], svg')]
+                  .map(el => el.tagName.toLowerCase() === 'svg'
+                    ? (el.closest('button, [role="button"]') || el.parentElement) : el)
+                  .filter((el, index, all) => el && visible(el) && all.indexOf(el) === index);
+                if (targets.length >= 2) break;
+              }
+              const next = targets[targets.length - 1];
+              if (!next || next.disabled || next.getAttribute('aria-disabled') === 'true') {
+                return false;
+              }
+              next.click(); return true;
+            }"""
+        )
+        if not clicked:
+            raise RuntimeError(f"번개장터 다음 페이지 버튼을 찾지 못했습니다 ({counter_text}).")
+        wait_for_function = getattr(page, "wait_for_function", None)
+        if callable(wait_for_function):
+            wait_for_function(
+                "previous => [...document.querySelectorAll('body *')].some(el => "
+                "(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() "
+                "!== previous && /총\\s*\\d+\\s*개\\s*중\\s*\\d+\\s*[-–]\\s*\\d+/.test("
+                "el.innerText || el.textContent || ''))",
+                counter_text,
+                timeout=8_000,
+            )
+        else:
+            page.wait_for_timeout(250)
+
+    @staticmethod
+    def _ensure_unique_title_price(
+        requests: Sequence[PublishRequest],
+    ) -> tuple[PublishRequest, ...]:
+        """Disambiguate repeated workbook title/price keys before Bunjang submission."""
+        counts: dict[tuple[str, int], int] = {}
+        result: list[PublishRequest] = []
+        used: set[tuple[str, int]] = set()
+        for request in requests:
+            source_title = request.title_override or request.sku.title
+            title = normalize_product_title(source_title, max_length=40)
+            key = (title, request.price_krw)
+            ordinal = counts.get(key, 0) + 1
+            candidate = title
+            while (candidate, request.price_krw) in used:
+                suffix = f" ({ordinal})"
+                candidate = normalize_product_title(
+                    title, max_length=max(2, 40 - len(suffix))
+                ) + suffix
+                ordinal += 1
+            counts[key] = ordinal
+            used.add((candidate, request.price_krw))
+            result.append(
+                replace(request, title_override=candidate)
+                if candidate != source_title
+                else request
+            )
+        return tuple(result)
 
     @staticmethod
     def _expected_workbook_products(

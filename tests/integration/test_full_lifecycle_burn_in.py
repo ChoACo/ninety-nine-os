@@ -331,7 +331,14 @@ def test_full_100_sku_lifecycle_burn_in(tmp_path: Path) -> None:
             assert rotation.highest_bid_krw == 25_000
             assert rotation.winning_bidder_name == "burn-buyer"
 
-        expiry_time = now + timedelta(days=16, hours=1)
+        expiry_deadlines: list[datetime] = []
+        for sku_id in result.created_sku_ids[20:]:
+            rotation = rotations.get_rotation(sku_id)
+            if rotation is not None and rotation.expires_at_kst is not None:
+                expiry_deadlines.append(datetime.fromisoformat(rotation.expires_at_kst))
+        expiry_time = max([now + timedelta(days=16, hours=1), *expiry_deadlines]) + timedelta(
+            seconds=1
+        )
         clock_state["now"] = expiry_time
         expiry_report = scheduler.run_catchup_cycle(
             PowerEvent.COLD_BOOT,

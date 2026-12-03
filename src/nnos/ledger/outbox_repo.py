@@ -228,6 +228,46 @@ class OutboxRepository:
             )
             return row_to_outbox(self._fetch_row(conn, job_id))
 
+    def defer_job(
+        self,
+        job_id: str,
+        *,
+        scheduled_for_kst: str,
+        available_at: str,
+        worker_id: str | None = None,
+        now: str | None = None,
+    ) -> OutboxJob:
+        """Return a confirmed pre-submit capacity block to PENDING for a later slot."""
+        now_str = kst_iso(now)
+        available_str = kst_iso(available_at)
+        with self.db.write_transaction() as conn:
+            current = row_to_outbox(self._fetch_row(conn, job_id))
+            self._require_in_flight(current, worker_id)
+            if (
+                current.channel_code != ChannelCode.BAND
+                or current.job_type != OutboxJobType.PUBLISH
+            ):
+                raise OutboxJobStateError("Only BAND publish jobs can be deferred for capacity.")
+            payload = dict(current.payload)
+            payload["scheduled_for_kst"] = scheduled_for_kst
+            payload["deferred_reason"] = "capacity_full"
+            conn.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'PENDING', payload_json = ?, available_at = ?,
+                    lease_expires_at = NULL, locked_by = NULL,
+                    last_error = 'DEFERRED: BAND reservation capacity is full', updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    available_str,
+                    now_str,
+                    job_id,
+                ),
+            )
+            return row_to_outbox(self._fetch_row(conn, job_id))
+
     def fail_job(
         self,
         job_id: str,

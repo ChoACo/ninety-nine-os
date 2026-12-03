@@ -117,6 +117,28 @@ def test_official_workbook_has_35_columns_and_sorted_ah_filenames(tmp_path: Path
         assert b't="s"' in archive.read("xl/worksheets/sheet1.xml")
 
 
+def test_overlong_category_path_title_is_safely_cleaned_in_export(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    sku = replace(
+        _sku(),
+        title=(
+            "[130] 나이키 130사이즈 빈티지 윈드브레이커 "
+            "아동복 > 아우터 > 바람막이/방풍자켓 더 긴 부가 설명"
+        ),
+    )
+    workbook_path = export_bunjang_excel([sku], tmp_path / "clean-title.xlsx")
+    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    try:
+        title = str(workbook.active.cell(DATA_START_ROW, 1).value)
+        assert len(title) <= 40
+        assert ">" not in title
+        assert "130사이즈" not in title
+        assert title.count("130") == 1
+    finally:
+        workbook.close()
+
+
 def test_stage_bundle_copies_files_and_ah_exactly_matches_staging(tmp_path: Path) -> None:
     source_dir = tmp_path / "originals"
     source_dir.mkdir()

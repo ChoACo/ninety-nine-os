@@ -87,6 +87,22 @@ def test_brand_name_masks_black_color_and_other_sources_are_checked() -> None:
     assert inferred["color_id"] == 10
 
 
+def test_color_is_metadata_only_and_missing_required_fields_are_named() -> None:
+    mapped = map_sku_to_fruits(
+        _sku(title="Navy Acme sweatshirt", color="Navy"),
+        photos=("front.jpg",),
+    )
+    assert mapped["title"] == "Acme sweatshirt"
+    assert mapped["color_id"] == 10
+
+    missing = map_sku_to_fruits(
+        _sku(title="Acme sweatshirt", color="", brand=""),
+        photos=("front.jpg",),
+    )
+    assert "색상" in missing["missing_fields"]
+    assert "브랜드" in missing["missing_fields"]
+
+
 def test_bilingual_brand_candidates_and_upload_photo_order_are_preserved() -> None:
     result = map_sku_to_fruits(
         _sku(brand="나이키 / NIKE"),

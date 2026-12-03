@@ -1315,7 +1315,7 @@ def test_publish_dry_run_vs_live_reserved_and_30_post_cap_and_timeout_quarantine
     assert quarantined.forensic_bundle.artifacts["metadata"].is_file()
     harness.state.keep_reserved_count_stale_after_submit = False
 
-    # --- 5. 30-post account cap reached -> blocked cleanly BEFORE submitting ---
+    # --- 5. 30-post account cap reached -> deferred cleanly BEFORE submitting ---
     while len(harness.state.scheduled_posts) < MAX_RESERVED_POSTS:
         idx = len(harness.state.scheduled_posts) + 1
         harness.state.scheduled_posts.append(
@@ -1335,6 +1335,8 @@ def test_publish_dry_run_vs_live_reserved_and_30_post_cap_and_timeout_quarantine
     assert blocked.listing_status == ListingStatus.DRAFT
     assert blocked.reconcile_required is False
     assert blocked.channel_payload["capacity_full"] is True
+    assert blocked.channel_payload["deferred"] is True
+    assert blocked.channel_payload["scheduled_for_kst"]
     assert blocked.channel_payload["reserved_count"] == 30
     assert blocked.channel_payload["remaining_slots"] == 0
     assert harness.state.reserve_submit_clicks == clicks_at_cap

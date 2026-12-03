@@ -670,6 +670,55 @@ def test_registered_bunjang_duplicate_title_price_cannot_be_guessed_to_a_sku() -
         )
 
 
+def test_publish_preflight_disambiguates_duplicate_title_price_pairs() -> None:
+    from dataclasses import replace
+
+    first = _request(Path("front.jpg"))
+    second = replace(
+        first,
+        sku=replace(first.sku, sku_id="sku-second"),
+        idempotency_key="second-key",
+    )
+    prepared = BunjangAdapter._ensure_unique_title_price((first, second))
+    assert prepared[0].title_override != prepared[1].title_override
+    assert all(len(request.title_override or "") <= 40 for request in prepared)
+
+
+def test_sync_sold_scans_all_management_pages() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
+    first_page = [dict(row) for row in page.rows]
+    second_page = [dict(row) for row in page.rows]
+    second_page[0].update(
+        {"상품번호": "5003", "상품명": "2페이지 판매완료", "판매상태": SOLD_STATUS_LABEL}
+    )
+    second_page[1].update({"상품번호": "5004", "판매상태": "판매중"})
+    page.pages_data = [first_page, second_page]
+    page.page_index = 0
+    page.rows = first_page
+
+    def evaluate(expression: str) -> object:
+        if "next.click()" in expression:
+            page.page_index += 1
+            page.rows = page.pages_data[page.page_index]
+            return True
+        start = 1 if page.page_index == 0 else 3
+        end = 2 if page.page_index == 0 else 4
+        return {"total": 4, "start": start, "end": end, "text": f"총 4개 중 {start} - {end}"}
+
+    page.evaluate = evaluate  # type: ignore[attr-defined]
+    page.wait_for_function = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    page.wait_for_timeout = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+
+    signals = adapter.sync_sold((_managed_listing(str(first_page[0]["상품번호"])),))
+
+    assert {signal.remote_listing_id for signal in signals} == {
+        str(first_page[0]["상품번호"]),
+        "5003",
+    }
+    assert page.page_index == 1
+
+
 def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
     transport = _ManageTransport(page)

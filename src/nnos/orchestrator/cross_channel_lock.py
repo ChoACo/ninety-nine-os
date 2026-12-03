@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from nnos.channels.band.planner import next_band_schedule
 from nnos.channels.base import (
     MutationOutcome,
     PublishOutcome,
@@ -112,6 +113,7 @@ class DispatchReport:
     claimed: tuple[str, ...] = ()
     completed: tuple[str, ...] = ()
     quarantined: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
 
 
 class OutboxDispatcher:
@@ -149,6 +151,7 @@ class OutboxDispatcher:
         claimed_ids: list[str] = []
         completed_ids: list[str] = []
         quarantined_ids: list[str] = []
+        deferred_ids: list[str] = []
         for _ in range(max_jobs):
             now = self._now_iso()
             job = self._outbox.claim_next(
@@ -165,6 +168,24 @@ class OutboxDispatcher:
                     f"outbox:{job.job_type.value}:{job.job_id}"
                 ):
                     outcome = self._execute(job, now=now)
+                if (
+                    job.channel_code == ChannelCode.BAND
+                    and isinstance(outcome, PublishOutcome)
+                    and bool(outcome.channel_payload.get("capacity_full"))
+                ):
+                    dispatch_time = datetime.fromisoformat(now)
+                    scheduled = datetime.fromisoformat(next_band_schedule(dispatch_time))
+                    self._outbox.defer_job(
+                        job.job_id,
+                        scheduled_for_kst=scheduled.isoformat(timespec="seconds"),
+                        available_at=(scheduled - timedelta(minutes=10)).isoformat(
+                            timespec="seconds"
+                        ),
+                        worker_id=worker_id,
+                        now=self._now_iso(),
+                    )
+                    deferred_ids.append(job.job_id)
+                    continue
                 if not _is_verified_success(outcome):
                     detail = _outcome_error(outcome)
                     self._quarantine(job, worker_id, detail)
@@ -181,6 +202,7 @@ class OutboxDispatcher:
             claimed=tuple(claimed_ids),
             completed=tuple(completed_ids),
             quarantined=tuple(quarantined_ids),
+            deferred=tuple(deferred_ids),
         )
 
     def _execute(self, job: OutboxJob, *, now: str) -> MutationOutcome | PublishOutcome:

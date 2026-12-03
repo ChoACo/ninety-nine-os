@@ -144,6 +144,42 @@ _ADULT_MEASUREMENT_RANGE_RE = re.compile(
     r"\b(?:CHEST|BUST|WAIST|SHOULDER|가슴|허리|어깨)\s*[:：]?\s*"
     r"(?:9[0-9]|1[0-2][0-9])\s*[-~]\s*(?:9[0-9]|1[0-2][0-9])\b"
 )
+_NUMBERED_SIZE_LABEL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*사이즈(?![가-힣])", re.I)
+_CATEGORY_PATH_ROOT_RE = re.compile(r"(?:^|\s)(?:아동복|아동의류|유아동|키즈|여성의류|남성의류)$")
+
+
+def normalize_product_title(value: object, *, max_length: int = 40) -> str:
+    """Remove category paths/repeated size labels and safely fit a marketplace title."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    # Category breadcrumbs belong in the category field, never in customer-facing titles.
+    if ">" in text:
+        text = text.split(">", 1)[0].rstrip(" \t-–|/,·:")
+        text = _CATEGORY_PATH_ROOT_RE.sub("", text).strip(" \t-–|/,·:")
+
+    numbered_sizes = {match.group(1) for match in _NUMBERED_SIZE_LABEL_RE.finditer(text)}
+    for number in numbered_sizes:
+        if re.search(rf"(?<!\d){re.escape(number)}(?!\d)", _NUMBERED_SIZE_LABEL_RE.sub("", text)):
+            text = re.sub(
+                rf"(?<!\d){re.escape(number)}\s*사이즈(?![가-힣])", " ", text, flags=re.I
+            )
+        else:
+            text = re.sub(
+                rf"(?<!\d){re.escape(number)}\s*사이즈(?![가-힣])", number, text, flags=re.I
+            )
+    text = re.sub(r"\s+", " ", text).strip(" \t-–|/,·:")
+    if len(text) <= max_length:
+        return text
+
+    words = text.split()
+    shortened = ""
+    for word in words:
+        candidate = f"{shortened} {word}".strip()
+        if len(candidate) > max_length:
+            break
+        shortened = candidate
+    if shortened:
+        return shortened.rstrip(" \t-–|/,·:")
+    return text[:max_length].rstrip(" \t-–|/,·:")
 
 
 def _brand_key(value: object) -> str:
@@ -586,5 +622,6 @@ __all__ = [
     "enforce_audience_guardrail",
     "is_luxury_brand",
     "normalize_size",
+    "normalize_product_title",
     "remove_title_color_words",
 ]

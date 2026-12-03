@@ -7,12 +7,12 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from nnos.budget.governor import BudgetGovernor
 from nnos.channels.band.adapter import BandAdapter
+from nnos.channels.band.planner import next_band_schedule
 from nnos.channels.base import ChannelAdapter
 from nnos.channels.bunjang.adapter import BunjangAdapter
 from nnos.channels.fruits.adapter import FruitsAdapter
@@ -22,12 +22,10 @@ from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import (
-    KST,
     PRIORITY_PUBLISH,
     LiquidateTransitionCommand,
     Sku,
     SkuMedia,
-    kst_now,
 )
 from nnos.domain.enums import (
     BudgetBucket,
@@ -95,21 +93,6 @@ from nnos.transports.web_cdp import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _next_band_schedule(now: datetime | None = None) -> str:
-    current = now or kst_now()
-    current = (
-        current.replace(tzinfo=KST)
-        if current.tzinfo is None
-        else current.astimezone(KST)
-    )
-    scheduled = datetime.combine(
-        current.date() + timedelta(days=1), time(hour=10), tzinfo=KST
-    )
-    while scheduled.weekday() >= 5:
-        scheduled += timedelta(days=1)
-    return scheduled.isoformat(timespec="seconds")
 
 
 def _sha256_path(path: Path) -> str:
@@ -1019,7 +1002,7 @@ class NnosRuntime:
             "extra_payload": extra_payload,
         }
         if channel_code == ChannelCode.BAND:
-            payload["scheduled_for_kst"] = _next_band_schedule()
+            payload["scheduled_for_kst"] = next_band_schedule()
         with self.db.write_transaction():
             listing = ListingRepository(self.db).create_listing(
                 sku_id=sku_id,
