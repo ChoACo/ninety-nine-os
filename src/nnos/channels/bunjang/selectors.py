@@ -5,6 +5,7 @@ from __future__ import annotations
 DEFAULT_BUNJANG_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
 IMAGE_UPLOAD_POPUP_MARKER = "image-upload?from=after-excel"
+PROSHOP_BULK_NAV_SELECTOR = 'nav a[href="/proshop/feature/mass-upload"]'
 GRID_ROWS_SELECTOR = '.ht_master table.htCore tbody tr[role="row"]'
 GRID_STATUS_CELL_SELECTOR = 'td[role="gridcell"][aria-colindex="2"]'
 GRID_IMAGE_CELL_SELECTOR = 'td[role="gridcell"][aria-colindex="4"]'
@@ -63,6 +64,7 @@ __all__ = [
     "MASS_UPLOAD_HEADING",
     "NEXT_PAGE_SELECTOR",
     "POSSIBLE_LABEL",
+    "PROSHOP_BULK_NAV_SELECTOR",
     "SUBMIT_LABEL",
     "SAVE_SELECTED_LABEL",
     "SOLD_STATUS_LABEL",

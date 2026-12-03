@@ -23,9 +23,10 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -491,6 +492,9 @@ class WebCDPTransport:
         self._close_settle_sec = max(0.0, float(close_settle_sec))
 
         self._active_handle: CdpBrowserHandle | None = None
+        self._active_page: CdpPageHandle | None = None
+        self._active_thread_id: int | None = None
+        self._handle_lock = threading.RLock()
         self._disposed_stale_handles: int = 0
         self._last_launch_arguments: tuple[str, ...] = ()
 
@@ -544,14 +548,34 @@ class WebCDPTransport:
         blocking: bool = True,
     ) -> AbstractContextManager[SessionLease]:
         """Acquire exclusive per-profile session lock blocking concurrent publish/sync_sold."""
-        return self._mutex_coordinator.acquire(
+        return self._acquire_session_scope(
+            purpose=purpose,
+            timeout_sec=timeout_sec,
+            blocking=blocking,
+        )
+
+    @contextmanager
+    def _acquire_session_scope(
+        self,
+        *,
+        purpose: str,
+        timeout_sec: float | None,
+        blocking: bool,
+    ) -> Any:
+        with self._mutex_coordinator.acquire(
             transport_id=self.transport_id,
             resource_key=self.resource_key,
             kind=self.kind,
             purpose=purpose,
             timeout_sec=timeout_sec,
             blocking=blocking,
-        )
+        ) as lease:
+            try:
+                yield lease
+            finally:
+                # Playwright's sync API is thread-affine. A completed worker must
+                # not leave its session for the next QThread/button invocation.
+                self._discard_active_handle(count_as_stale=False)
 
     def _probe_verified_endpoint(self) -> _VerifiedEndpoint | None:
         """Verify ``DevToolsActivePort`` against ``/json/version`` session identity."""
@@ -716,11 +740,18 @@ class WebCDPTransport:
 
     def _prune_handle_pages(self) -> CdpPageHandle | None:
         handle = self._active_handle
-        if handle is None or not handle.is_connected():
+        if handle is None:
+            return None
+        if self._active_thread_id != threading.get_ident():
+            self._discard_active_handle(count_as_stale=False)
             return None
         try:
+            if not handle.is_connected():
+                self._discard_active_handle(count_as_stale=False)
+                return None
             open_pages = [p for p in handle.pages() if not p.is_closed()]
         except Exception:
+            self._discard_active_handle(count_as_stale=False)
             return None
         if not open_pages:
             return None
@@ -751,11 +782,32 @@ class WebCDPTransport:
 
     def acquire_primary_page(self) -> CdpPageHandle:
         """Return a single clean channel tab on the active CDP handle, creating one if empty."""
-        handle = self.connect_handle()
-        kept = self._prune_handle_pages()
-        if kept is not None:
-            return kept
-        return handle.new_page()
+        with self._handle_lock:
+            for attempt in range(2):
+                handle = self.connect_handle()
+                kept = self._prune_handle_pages()
+                if self._active_handle is not handle:
+                    if attempt == 0:
+                        continue
+                    raise TransportConnectionError(
+                        f"Browser connection changed while acquiring a page for {self.transport_id}"
+                    )
+                if kept is not None:
+                    page = kept
+                else:
+                    try:
+                        page = handle.new_page()
+                    except Exception:
+                        if self._active_handle is handle:
+                            self._discard_active_handle(count_as_stale=False)
+                        if attempt == 0:
+                            continue
+                        raise
+                self._active_page = page
+                return page
+        raise TransportConnectionError(
+            f"Failed to acquire a live browser page for {self.transport_id}"
+        )
 
     def _resolve_connector(self) -> CdpConnector:
         if self._connector is not None:
@@ -763,8 +815,11 @@ class WebCDPTransport:
         return PlaywrightCdpConnector()
 
     def _discard_active_handle(self, *, count_as_stale: bool) -> None:
-        handle = self._active_handle
-        self._active_handle = None
+        with self._handle_lock:
+            handle = self._active_handle
+            self._active_handle = None
+            self._active_page = None
+            self._active_thread_id = None
         if handle is None:
             return
         if count_as_stale:
@@ -775,32 +830,54 @@ class WebCDPTransport:
             # Post-sleep / post-close sockets are expected to raise BrokenPipe / ConnectionReset
             pass
 
+    def _set_active_handle(self, handle: CdpBrowserHandle) -> None:
+        with self._handle_lock:
+            self._active_handle = handle
+            self._active_thread_id = threading.get_ident()
+
+    def _active_handle_is_reusable(self, handle: CdpBrowserHandle) -> bool:
+        if self._active_thread_id != threading.get_ident():
+            return False
+        try:
+            if self._active_page is not None and self._active_page.is_closed():
+                return False
+            if not handle.is_connected():
+                return False
+            pages = tuple(handle.pages())
+            # Empty contexts are valid; acquire_primary_page() creates a tab.
+            # A non-empty all-closed page set belongs to a dead Playwright tree.
+            return not pages or any(not page.is_closed() for page in pages)
+        except Exception:
+            return False
+
     def connect_handle(self) -> CdpBrowserHandle:
         """Return a live ``CdpBrowserHandle``, opening Chrome first if disconnected."""
-        verified = self._probe_verified_endpoint()
-        if verified is None:
-            self.open(background=self._background)
+        with self._handle_lock:
             verified = self._probe_verified_endpoint()
             if verified is None:
-                raise TransportConnectionError(
-                    f"Failed to verify dedicated Chrome endpoint for {self.transport_id}"
-                )
+                self.open(background=self._background)
+                verified = self._probe_verified_endpoint()
+                if verified is None:
+                    raise TransportConnectionError(
+                        f"Failed to verify dedicated Chrome endpoint for {self.transport_id}"
+                    )
 
-        if self._active_handle is not None:
-            if (
-                self._active_handle.is_connected()
-                and self._active_handle.endpoint == verified.endpoint
-            ):
-                return self._active_handle
-            self._discard_active_handle(count_as_stale=False)
+            active = self._active_handle
+            if active is not None:
+                if (
+                    active.endpoint == verified.endpoint
+                    and self._active_handle_is_reusable(active)
+                ):
+                    return active
+                self._discard_active_handle(count_as_stale=False)
 
-        connector = self._resolve_connector()
-        handle = connector.connect(
-            verified.endpoint,
-            ws_debugger_url=verified.ws_debugger_url,
-        )
-        self._active_handle = handle
-        return handle
+            connector = self._resolve_connector()
+            handle = connector.connect(
+                verified.endpoint,
+                ws_debugger_url=verified.ws_debugger_url,
+            )
+            self._set_active_handle(handle)
+            return handle
 
     def open(self, *, background: bool | None = None) -> TransportHealth:
         """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
@@ -812,12 +889,18 @@ class WebCDPTransport:
 
         if verified is not None:
             self.ensure_single_tab()
+            active = self._active_handle
             if self._connector is not None and (
-                self._active_handle is None or not self._active_handle.is_connected()
+                active is None
+                or active.endpoint != verified.endpoint
+                or not self._active_handle_is_reusable(active)
             ):
-                self._active_handle = self._connector.connect(
-                    verified.endpoint,
-                    ws_debugger_url=verified.ws_debugger_url,
+                self._discard_active_handle(count_as_stale=False)
+                self._set_active_handle(
+                    self._connector.connect(
+                        verified.endpoint,
+                        ws_debugger_url=verified.ws_debugger_url,
+                    )
                 )
             return self.check_transport()
 
@@ -846,9 +929,11 @@ class WebCDPTransport:
             if verified is not None:
                 self.ensure_single_tab()
                 if self._connector is not None:
-                    self._active_handle = self._connector.connect(
-                        verified.endpoint,
-                        ws_debugger_url=verified.ws_debugger_url,
+                    self._set_active_handle(
+                        self._connector.connect(
+                            verified.endpoint,
+                            ws_debugger_url=verified.ws_debugger_url,
+                        )
                     )
                 return self.check_transport()
             self._sleep_fn(self._open_poll_interval_sec)
@@ -873,7 +958,7 @@ class WebCDPTransport:
                         ws_debugger_url=verified.ws_debugger_url,
                     )
                     fresh_handle.send_browser_cdp("Browser.getVersion")
-                    self._active_handle = fresh_handle
+                    self._set_active_handle(fresh_handle)
                 except Exception:
                     reconnected_ok = False
                     self._discard_active_handle(count_as_stale=False)
@@ -991,7 +1076,11 @@ class WebCDPTransport:
             artifacts["targets"] = targets_path
 
         handle = self._active_handle
-        if handle is not None and handle.is_connected():
+        if (
+            handle is not None
+            and self._active_thread_id == threading.get_ident()
+            and handle.is_connected()
+        ):
             try:
                 open_pages = [p for p in handle.pages() if not p.is_closed()]
                 if open_pages:

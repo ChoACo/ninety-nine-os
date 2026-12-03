@@ -114,6 +114,7 @@ class DispatchReport:
     completed: tuple[str, ...] = ()
     quarantined: tuple[str, ...] = ()
     deferred: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
 
 
 class OutboxDispatcher:
@@ -152,6 +153,7 @@ class OutboxDispatcher:
         completed_ids: list[str] = []
         quarantined_ids: list[str] = []
         deferred_ids: list[str] = []
+        failed_ids: list[str] = []
         for _ in range(max_jobs):
             now = self._now_iso()
             job = self._outbox.claim_next(
@@ -187,6 +189,22 @@ class OutboxDispatcher:
                     deferred_ids.append(job.job_id)
                     continue
                 if not _is_verified_success(outcome):
+                    if (
+                        job.job_type == OutboxJobType.PUBLISH
+                        and job.channel_code == ChannelCode.BUNJANG
+                        and isinstance(outcome, PublishOutcome)
+                        and outcome.channel_payload.get("submitted") is False
+                        and not outcome.reconcile_required
+                    ):
+                        self._outbox.fail_job(
+                            job.job_id,
+                            error=outcome.error_detail or "번개장터 제출 전 단계 실패",
+                            worker_id=worker_id,
+                            retryable=True,
+                            now=self._now_iso(),
+                        )
+                        failed_ids.append(job.job_id)
+                        continue
                     detail = _outcome_error(outcome)
                     self._quarantine(job, worker_id, detail)
                     quarantined_ids.append(job.job_id)
@@ -203,6 +221,7 @@ class OutboxDispatcher:
             completed=tuple(completed_ids),
             quarantined=tuple(quarantined_ids),
             deferred=tuple(deferred_ids),
+            failed=tuple(failed_ids),
         )
 
     def _execute(self, job: OutboxJob, *, now: str) -> MutationOutcome | PublishOutcome:
@@ -248,7 +267,28 @@ class OutboxDispatcher:
                 body_override=_payload_str_or_none(job.payload, "body"),
                 extra_payload=self._publish_extra_payload(job),
             )
-            publish_result = adapter.publish(request)
+            try:
+                publish_result = adapter.publish(request)
+            except Exception as exc:
+                if job.channel_code != ChannelCode.BUNJANG:
+                    raise
+                # BunjangAdapter owns the submit boundary and returns a
+                # reconcile outcome for uncertain post-click results. An
+                # exception escaping publish() therefore happened before a
+                # result/submission was reported and is safe to retry.
+                return PublishOutcome(
+                    succeeded=False,
+                    verified=False,
+                    listing_status=ListingStatus.DRAFT,
+                    error_detail=(
+                        "번개장터 제출 전 단계에서 어댑터 오류가 발생했습니다: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    channel_payload={
+                        "channel": ChannelCode.BUNJANG.value,
+                        "submitted": False,
+                    },
+                )
             if _is_verified_success(publish_result):
                 self._record_publish_success(job, request, publish_result, now=now)
             return publish_result

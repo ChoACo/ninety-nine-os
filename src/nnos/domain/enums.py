@@ -141,6 +141,7 @@ class OutboxJobStatus(StrEnum):
     PENDING = "PENDING"
     IN_FLIGHT = "IN_FLIGHT"
     DONE = "DONE"
+    FAILED = "FAILED"
     RECONCILE_REQUIRED = "RECONCILE_REQUIRED"
     DEAD = "DEAD"
 

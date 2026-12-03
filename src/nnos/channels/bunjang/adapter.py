@@ -49,6 +49,7 @@ from nnos.channels.bunjang.selectors import (
     MASS_UPLOAD_HEADING,
     NEXT_PAGE_SELECTOR,
     POSSIBLE_LABEL,
+    PROSHOP_BULK_NAV_SELECTOR,
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
@@ -167,6 +168,31 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         locator = page.get_by_role("heading", name=heading, exact=True)
         return bool(locator.count() == 1)
 
+    @staticmethod
+    def _wait_for_visible_heading(page: Any, heading: str, *, timeout_ms: int = 20_000) -> None:
+        locator = page.get_by_role("heading", name=heading, exact=True)
+        wait_for = getattr(locator, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="visible", timeout=timeout_ms)
+        elif locator.count() != 1:
+            raise RuntimeError(f"공식 화면 제목을 확인하지 못했습니다: {heading}")
+
+    @classmethod
+    def _wait_for_bulk_page(cls, page: Any) -> None:
+        """Require the authenticated pro-shop bulk page, matching the working shell flow."""
+        cls._wait_for_visible_heading(page, MASS_UPLOAD_HEADING)
+        nav = page.locator(PROSHOP_BULK_NAV_SELECTOR)
+        if nav.count() != 1:
+            raise RuntimeError("프로상점 로그인/상품 일괄등록 메뉴를 확인하지 못했습니다.")
+
+    def _page_url(self, page: Any | None) -> str:
+        try:
+            if page is not None:
+                return str(page.url)
+            return str(getattr(self.transport, "target_url", DEFAULT_BUNJANG_URL))
+        except Exception:
+            return DEFAULT_BUNJANG_URL
+
     def health_check(self) -> TransportHealth:
         base = self.transport.check_transport()
         if not base.connected:
@@ -222,8 +248,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             with page.expect_popup(timeout=20_000) as popup_info:
                 page.get_by_role("button", name="이미지 통합 업로드", exact=True).click()
             popup = popup_info.value
-        if not self._has_heading(popup, IMAGE_UPLOAD_HEADING):
-            raise RuntimeError("이미지 통합 업로드 팝업의 공식 제목을 확인하지 못했습니다.")
+        self._wait_for_visible_heading(popup, IMAGE_UPLOAD_HEADING)
         return popup
 
     def _upload_images(self, page: Any, bundle: UploadBundle) -> None:
@@ -276,7 +301,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
     def _wait_for_empty_queue(self, page: Any) -> bool:
         deadline = time.monotonic() + self._verify_timeout_ms / 1000
         while time.monotonic() < deadline:
-            if self._queue_is_empty(page):
+            if self._queue_is_empty(page) or (
+                self._queue_total(page) is None and self._row_count(page) == 0
+            ):
                 return True
             page.wait_for_timeout(self._poll_interval_ms)
         return False
@@ -287,7 +314,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             return PublishOutcome.quarantine_reconcile(
                 error_detail=detail,
                 forensic_bundle=forensic,
-                channel_payload={"channel": ChannelCode.BUNJANG.value},
+                channel_payload={
+                    "channel": ChannelCode.BUNJANG.value,
+                    "submitted": True,
+                },
             )
         return PublishOutcome(
             succeeded=False,
@@ -295,7 +325,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             listing_status=ListingStatus.DRAFT,
             error_detail=detail,
             forensic_bundle=forensic,
-            channel_payload={"channel": ChannelCode.BUNJANG.value},
+            channel_payload={
+                "channel": ChannelCode.BUNJANG.value,
+                "submitted": False,
+            },
         )
 
     def publish(self, request: PublishRequest, *, dry_run: bool = False) -> PublishOutcome:
@@ -328,22 +361,26 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         )
         submitted = False
         existing_managed: list[tuple[str, str, int]] | None = None
+        page: Any | None = None
+        phase = "전용 브라우저 연결"
         try:
             with self.transport.acquire_session("bunjang_publish"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
+                phase = "프로상점 로그인 및 일괄등록 화면 진입"
                 if not self._is_upload_url(page.url):
                     page.goto(DEFAULT_BUNJANG_URL)
-                if not self._has_heading(page, MASS_UPLOAD_HEADING):
-                    raise RuntimeError("상품 일괄등록 화면을 확인하지 못했습니다.")
+                wait_for_load_state = getattr(page, "wait_for_load_state", None)
+                if callable(wait_for_load_state):
+                    wait_for_load_state("domcontentloaded", timeout=20_000)
+                self._wait_for_bulk_page(page)
                 if not dry_run:
+                    phase = "기존 상품번호 사전 확인"
                     existing_managed = self._managed_product_rows(page)
                     if existing_managed is not None:
+                        phase = "일괄등록 화면 재진입"
                         page.goto(DEFAULT_BUNJANG_URL)
-                        if not self._has_heading(page, MASS_UPLOAD_HEADING):
-                            raise RuntimeError(
-                                "상품번호 사전 확인 후 일괄등록 화면을 다시 열지 못했습니다."
-                            )
+                        self._wait_for_bulk_page(page)
                 submit_phase = {"value": False}
                 if hasattr(page, "on"):
 
@@ -364,6 +401,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     raise RuntimeError(
                         f"기존 등록 대기 행이 남아 있어 차단했습니다 (총={total!r}, 행={rows})."
                     )
+                phase = "엑셀 파일 업로드"
                 page.locator(EXCEL_UPLOAD_INPUT_SELECTOR).set_input_files(str(bundle.excel_path))
                 deadline = time.monotonic() + self._verify_timeout_ms / 1000
                 while time.monotonic() < deadline:
@@ -372,11 +410,14 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     page.wait_for_timeout(self._poll_interval_ms)
                 else:
                     raise TimeoutError("엑셀 업로드 후 대기 행 수를 확인하지 못했습니다.")
+                phase = "이미지 청크 업로드"
                 self._upload_images(page, bundle)
+                phase = "전체 상품 페이지네이션 검수"
                 failures = self._inspect_grid(page, len(requests))
                 if failures:
                     raise RuntimeError("등록 검수 실패: " + " / ".join(failures[:10]))
                 preview_path = bundle.root / "prepare-preview.png"
+                phase = "검수 미리보기 저장"
                 page.screenshot(path=str(preview_path), full_page=True)
                 if dry_run:
                     return tuple(
@@ -396,11 +437,20 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 submit_button = page.get_by_role("button", name=SUBMIT_LABEL, exact=True)
                 if not submit_button.is_enabled():
                     raise RuntimeError("전체 상품 등록 버튼이 비활성화되어 제출하지 않았습니다.")
+                phase = "전체 상품 등록 제출"
                 submitted = True
                 submit_phase["value"] = True
                 submit_button.click()
+                phase = "제출 완료 확인"
                 if not self._wait_for_empty_queue(page):
                     raise TimeoutError("제출 후 대기 행 0개를 확인하지 못했습니다.")
+                for candidate in list(page.context.pages):
+                    if (
+                        candidate is not page
+                        and not candidate.is_closed()
+                        and IMAGE_UPLOAD_POPUP_MARKER in candidate.url
+                    ):
+                        candidate.close()
                 published_at = kst_now_iso()
                 remote_ids: tuple[str, ...] | None = None
                 if existing_managed is not None:
@@ -448,7 +498,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             except Exception:
                 forensic = None
             outcome = self._failed_outcome(
-                str(exc),
+                (
+                    f"번개장터 단계 '{phase}' 실패 (현재 URL={self._page_url(page)}): {exc}"
+                ),
                 reconcile=submitted,
                 forensic=forensic,
             )

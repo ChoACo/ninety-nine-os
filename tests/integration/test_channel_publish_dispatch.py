@@ -24,6 +24,7 @@ from nnos.domain.enums import (
     GenderTarget,
     ListingStatus,
     MediaRole,
+    OutboxJobStatus,
     OutboxJobType,
     ShotType,
     SkuState,
@@ -94,6 +95,18 @@ class _CapacityFullBandAdapter(_PublishAdapter):
             listing_status=ListingStatus.DRAFT,
             error_detail="예약 cap full",
             channel_payload={"capacity_full": True, "deferred": True},
+        )
+
+
+class _PreSubmitFailBunjangAdapter(_PublishAdapter):
+    def publish(self, request: PublishRequest) -> PublishOutcome:
+        self.request = request
+        return PublishOutcome(
+            succeeded=False,
+            verified=False,
+            listing_status=ListingStatus.DRAFT,
+            error_detail="Playwright connection closed before submit",
+            channel_payload={"channel": "bunjang", "submitted": False},
         )
 
 
@@ -322,6 +335,62 @@ def test_band_capacity_full_job_is_deferred_instead_of_quarantined(tmp_path: Pat
         assert ListingRepository(db).get_listing(listing.listing_id).listing_status == (
             ListingStatus.DRAFT
         )  # type: ignore[union-attr]
+
+
+def test_bunjang_pre_submit_failure_is_failed_and_explicitly_retryable(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "bunjang-pre-submit.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code="NN-BUNJANG-RETRY",
+            content_uid="content-bunjang-retry",
+            title="재시도 상품",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000,
+        )
+        listing = ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            account_id="default",
+            listed_price_krw=25_000,
+        )
+        outbox = OutboxRepository(db)
+        job, _created = outbox.enqueue(
+            idempotency_key="bunjang-pre-submit-retry",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            listing_id=listing.listing_id,
+            channel_code=ChannelCode.BUNJANG,
+            payload={"price_krw": 25_000},
+        )
+        adapter = _PreSubmitFailBunjangAdapter(ChannelCode.BUNJANG)
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        dispatcher = OutboxDispatcher(uow, outbox, registry, _SleepGuard())  # type: ignore[arg-type]
+
+        report = dispatcher.drain(
+            max_jobs=1,
+            worker_id="bunjang-retry-test",
+            job_types=(OutboxJobType.PUBLISH,),
+            job_id=job.job_id,
+        )
+
+        failed = outbox.get_job(job.job_id)
+        assert report.failed == (job.job_id,)
+        assert report.quarantined == ()
+        assert failed is not None and failed.status == OutboxJobStatus.FAILED
+        assert "RECONCILE_REQUIRED" not in failed.last_error
+        saved_listing = ListingRepository(db).get_listing(listing.listing_id)
+        assert saved_listing is not None
+        assert saved_listing.listing_status == ListingStatus.DRAFT
+
+        retried = outbox.retry_failed_job(job.job_id)
+        assert retried.status == OutboxJobStatus.PENDING
+        assert retried.attempt_count == 0
 
 
 def test_studio_channel_action_dispatches_real_adapter_and_updates_ledger(

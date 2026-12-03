@@ -365,6 +365,81 @@ def test_zombie_and_duplicate_tab_cleanup_and_forbidden_restore_flag(tmp_path: P
     assert primary_page.url == DEFAULT_BAND_URL
 
 
+def test_cdp_handle_reconnects_across_threads_disconnect_and_closed_page(tmp_path: Path) -> None:
+    chrome_exe = tmp_path / "chrome.exe"
+    chrome_exe.write_bytes(b"MZ")
+    profile_root = tmp_path / "bunjang" / "default"
+    cluster = FakeChromeCluster(profile_root / "chrome-profile", chrome_exe=chrome_exe)
+    cluster.start_chrome(
+        port=52100,
+        browser_uuid="thread-safe-uuid",
+        initial_urls=["https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"],
+    )
+    connector = FakeCdpConnector(cluster)
+    transport = WebCDPTransport(
+        channel_name="bunjang",
+        target_url="https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload",
+        profile_root=profile_root,
+        http_client=cluster,
+        launcher=cluster,
+        connector=connector,
+    )
+
+    worker_ready = threading.Event()
+    release_worker = threading.Event()
+    worker_errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            transport.acquire_primary_page()
+            worker_ready.set()
+            assert release_worker.wait(timeout=3.0)
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert worker_ready.wait(timeout=2.0)
+    worker_handle = transport.active_handle
+    assert worker_handle is connector.handles[0]
+
+    # A second Qt-style worker must not reuse the first worker's Playwright object.
+    transport.acquire_primary_page()
+    assert worker_handle.disconnected is True
+    assert len(connector.handles) == 2
+
+    # A lost browser socket is discarded and attached to afresh on the same thread.
+    current_handle = transport.active_handle
+    assert current_handle is connector.handles[1]
+    current_handle.disconnected = True
+    transport.acquire_primary_page()
+    assert len(connector.handles) == 3
+    assert transport.active_handle is connector.handles[2]
+
+    # A closed page object also invalidates its owning session even when the
+    # browser-level connection still claims to be live.
+    page = transport.acquire_primary_page()
+    current_handle = transport.active_handle
+    page.close()
+    transport.acquire_primary_page()
+    assert current_handle.disconnected is True
+    assert len(connector.handles) == 4
+
+    release_worker.set()
+    thread.join(timeout=2.0)
+    assert worker_errors == []
+
+    with transport.acquire_session("button_click"):
+        session_handle = transport.connect_handle()
+    assert session_handle.disconnected is True
+    assert transport.active_handle is None
+    with transport.acquire_session("next_button_click"):
+        next_handle = transport.connect_handle()
+    assert next_handle is not session_handle
+    assert next_handle.disconnected is True
+    assert transport.active_handle is None
+
+
 def test_heal_after_sleep_discards_stale_handle_and_reconnects_or_relaunches(
     tmp_path: Path,
 ) -> None:

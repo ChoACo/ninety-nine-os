@@ -34,6 +34,7 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
     MASS_UPLOAD_HEADING,
+    PROSHOP_BULK_NAV_SELECTOR,
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
 )
@@ -57,7 +58,13 @@ class _Locator:
         if self.role == "heading":
             return int(
                 self.name
-                in ({MASS_UPLOAD_HEADING} if self.page.is_main else {"이미지 통합 업로드"})
+                in (
+                    {MASS_UPLOAD_HEADING}
+                    if self.page.is_main and self.page.bulk_heading
+                    else {"이미지 통합 업로드"}
+                    if not self.page.is_main
+                    else set()
+                )
             )
         if self.role == "button":
             return 1
@@ -70,6 +77,8 @@ class _Locator:
             GRID_TITLE_CELL_SELECTOR,
         }:
             return 1
+        if self.selector == PROSHOP_BULK_NAV_SELECTOR:
+            return int(self.page.is_main and self.page.proshop_nav)
         return 0
 
     def nth(self, index: int) -> _Locator:
@@ -106,6 +115,12 @@ class _Locator:
             self.page.closed = True
         _ = values
 
+    def wait_for(self, *, state: str, timeout: int) -> None:
+        _ = timeout
+        assert state == "visible"
+        if self.count() != 1:
+            raise TimeoutError(f"화면 요소가 표시되지 않았습니다: {self.role or self.selector}")
+
     def is_disabled(self) -> bool:
         return False
 
@@ -131,12 +146,18 @@ class _Page:
         total: int = 0,
         row_status: str = "가능",
         error_row: bool = False,
+        bulk_heading: bool = True,
+        proshop_nav: bool = True,
+        redirect_url: str | None = None,
     ) -> None:
         self.transport = transport
         self.is_main = is_main
         self.total = total
         self.row_status = row_status
         self.error_row = error_row
+        self.bulk_heading = bulk_heading
+        self.proshop_nav = proshop_nav
+        self.redirect_url = redirect_url
         self.expected_rows = 1
         self.url = (
             DEFAULT_BUNJANG_URL
@@ -210,6 +231,8 @@ class _FakeTransport:
         return None
 
     def acquire_primary_page(self) -> CdpPageHandle:
+        if getattr(self, "acquire_error", None) is not None:
+            raise self.acquire_error
         return self.page  # type: ignore[return-value]
 
     def check_transport(self) -> TransportHealth:
@@ -273,6 +296,7 @@ def test_measured_selectors_match_bunjang_dom_fixtures() -> None:
     assert cells.select_one(GRID_IMAGE_CELL_SELECTOR) is not None
     assert cells.select_one(GRID_TITLE_CELL_SELECTOR) is not None
     assert any("엑셀 업로드" in label.get_text() for label in bulk.select("label"))
+    assert len(bulk.select(PROSHOP_BULK_NAV_SELECTOR)) == 1
     assert bulk.find(string="이미지 통합 업로드") is not None
     assert bulk.find(string="전체 상품 등록") is not None
     assert popup.find(string="사진추가") is not None
@@ -350,6 +374,38 @@ def test_uncertain_post_submit_is_quarantined(tmp_path: Path) -> None:
     assert not outcome.succeeded
     assert outcome.reconcile_required
     assert outcome.listing_status == ListingStatus.RECONCILE_REQUIRED
+
+
+@pytest.mark.parametrize("failure", ["connection", "screen"])
+def test_publish_pre_submit_failures_are_retryable_not_reconcile(
+    tmp_path: Path, failure: str
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    if failure == "connection":
+        transport.acquire_error = RuntimeError("Playwright connection closed")
+    else:
+        transport.page.url = "https://seller.bunjang.co.kr/login"
+        transport.page.redirect_url = "https://seller.bunjang.co.kr/login"
+        transport.page.bulk_heading = False
+        transport.page.goto = lambda _url: setattr(
+            transport.page, "url", transport.page.redirect_url
+        )
+    outcome = _adapter(tmp_path, transport).publish(
+        _request(image), dry_run=(failure == "screen")
+    )
+
+    assert not outcome.succeeded
+    assert not outcome.reconcile_required
+    assert outcome.listing_status == ListingStatus.DRAFT
+    assert outcome.channel_payload["submitted"] is False
+    assert "단계 '" in outcome.error_detail
+    assert "현재 URL=https://seller.bunjang.co.kr/" in outcome.error_detail
+    if failure == "connection":
+        assert "Playwright connection closed" in outcome.error_detail
+    else:
+        assert "프로상점" in outcome.error_detail or "화면" in outcome.error_detail
 
 
 class _ManageDialog:

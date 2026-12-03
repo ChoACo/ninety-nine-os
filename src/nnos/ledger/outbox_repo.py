@@ -275,13 +275,15 @@ class OutboxRepository:
         error: str,
         worker_id: str | None = None,
         force_dead: bool = False,
+        retryable: bool = False,
         max_attempts: int = 3,
         now: str | None = None,
     ) -> OutboxJob:
-        """Fail an IN_FLIGHT job into ``RECONCILE_REQUIRED`` or ``DEAD``.
+        """Fail an IN_FLIGHT job as retryable, ambiguous, or exhausted.
 
-        Fail-closed policy: external side effects must be reconciled manually.
-        Only exhausted retries (or an explicit ``force_dead``) reach ``DEAD``.
+        Retryable failures are known not to have submitted an external side effect;
+        callers may explicitly requeue them with ``retry_failed_job``. Ambiguous
+        side effects remain quarantined, and only exhausted retries reach ``DEAD``.
         """
         if max_attempts <= 0:
             raise ValueError("max_attempts must be > 0")
@@ -290,7 +292,9 @@ class OutboxRepository:
             current = row_to_outbox(self._fetch_row(conn, job_id))
             self._require_in_flight(current, worker_id)
             target = (
-                OutboxJobStatus.DEAD
+                OutboxJobStatus.FAILED
+                if retryable
+                else OutboxJobStatus.DEAD
                 if force_dead or current.attempt_count >= max_attempts
                 else OutboxJobStatus.RECONCILE_REQUIRED
             )
@@ -305,6 +309,27 @@ class OutboxRepository:
                 WHERE job_id = ?;
                 """,
                 (target.value, error, now_str, job_id),
+            )
+            return row_to_outbox(self._fetch_row(conn, job_id))
+
+    def retry_failed_job(self, job_id: str, *, now: str | None = None) -> OutboxJob:
+        """Make a known pre-submit failure immediately claimable again."""
+        now_str = kst_iso(now)
+        with self.db.write_transaction() as conn:
+            current = row_to_outbox(self._fetch_row(conn, job_id))
+            if current.status != OutboxJobStatus.FAILED:
+                raise OutboxJobStateError(
+                    f"Job {job_id} is {current.status.value}, not FAILED"
+                )
+            conn.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'PENDING', attempt_count = 0, available_at = ?,
+                    lease_expires_at = NULL, locked_by = NULL,
+                    last_error = '', updated_at = ?
+                WHERE job_id = ?;
+                """,
+                (now_str, now_str, job_id),
             )
             return row_to_outbox(self._fetch_row(conn, job_id))
 
