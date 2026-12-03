@@ -24,7 +24,6 @@ from nnos.domain.enums import GenderTarget, MediaRole, ShotType
 from nnos.domain.media_order import (
     SHOT_TYPE_PRIORITY,
     effective_media,
-    sort_media_standard,
     studio_shadow_original_map,
 )
 from nnos.domain.normalization import normalize_product_title, normalize_size
@@ -115,26 +114,14 @@ def _media_order(
     media: Sequence[SkuMedia], explicit_paths: Sequence[str | Path] = ()
 ) -> list[tuple[Path, ShotType]]:
     all_media = list(media)
-    classified = any(
-        item.media_role == MediaRole.ORIGINAL
-        and item.shot_type not in {ShotType.ETC, ShotType.UNKNOWN}
-        for item in all_media
-    )
-    visible = effective_media(all_media)
-    if classified:
-        visible = sort_media_standard(visible)
+    visible = effective_media(all_media, preserve_order=bool(explicit_paths))
     if not explicit_paths:
         return [
             (Path(item.studio_path or item.original_path), item.shot_type)
             for item in visible
         ]
 
-    paths = {Path(path).resolve(strict=False) for path in explicit_paths}
     replacements = studio_shadow_original_map(all_media)
-    replaced_paths = {
-        Path(source.original_path).resolve(strict=False)
-        for source in replacements.values()
-    }
     visible_ids = {item.media_id for item in visible}
     hidden_shadow_paths = {
         Path(item.studio_path or item.original_path).resolve(strict=False)
@@ -142,45 +129,43 @@ def _media_order(
         if item.media_role == MediaRole.STUDIO_SHADOW
         and item.media_id not in visible_ids
     }
-    dropped_paths = replaced_paths | hidden_shadow_paths
-    selected: list[SkuMedia] = []
-    selected_ids: set[str] = set()
-    for item in visible:
-        item_paths = {Path(item.original_path).resolve(strict=False)}
-        if item.studio_path is not None:
-            item_paths.add(Path(item.studio_path).resolve(strict=False))
-        source = replacements.get(item.media_id)
-        requested = bool(item_paths & paths) or (
-            source is not None
-            and Path(source.original_path).resolve(strict=False) in paths
-        )
-        if requested and item.media_id not in selected_ids:
-            selected.append(item)
-            selected_ids.add(item.media_id)
-    if not selected:
-        return [(Path(path), ShotType.UNKNOWN) for path in explicit_paths]
-
     ordered_paths: list[tuple[Path, ShotType]] = []
-    known: set[Path] = set()
-    for item in selected:
-        selected_paths = [Path(item.original_path).resolve(strict=False)]
-        if item.studio_path is not None:
-            selected_paths.append(Path(item.studio_path).resolve(strict=False))
-        matched = next((path for path in selected_paths if path in paths), None)
-        if matched is None:
-            # The request carried the raw original path; upload its cutout.
-            matched = Path(item.studio_path or item.original_path).resolve(
-                strict=False
-            )
-        if matched not in known:
-            ordered_paths.append((matched, item.shot_type))
-            known.add(matched)
-    ordered_paths.extend(
-        (Path(path).resolve(strict=False), ShotType.UNKNOWN)
-        for path in explicit_paths
-        if Path(path).resolve(strict=False) not in known
-        and Path(path).resolve(strict=False) not in dropped_paths
-    )
+    selected_ids: set[str] = set()
+    for requested_path in explicit_paths:
+        requested = Path(requested_path).resolve(strict=False)
+        match = next(
+            (
+                item
+                for item in visible
+                if requested
+                in {
+                    Path(item.original_path).resolve(strict=False),
+                    Path(item.studio_path or item.original_path).resolve(strict=False),
+                }
+                or (
+                    item.media_id in replacements
+                    and requested
+                    == Path(replacements[item.media_id].original_path).resolve(
+                        strict=False
+                    )
+                )
+            ),
+            None,
+        )
+        if match is not None:
+            if match.media_id not in selected_ids:
+                ordered_paths.append(
+                    (
+                        Path(match.studio_path or match.original_path).resolve(
+                            strict=False
+                        ),
+                        match.shot_type,
+                    )
+                )
+                selected_ids.add(match.media_id)
+            continue
+        if requested not in hidden_shadow_paths:
+            ordered_paths.append((requested, ShotType.UNKNOWN))
     return ordered_paths
 
 
@@ -307,7 +292,7 @@ def _official_row(
         27: 3_500,
         30: "불가능",
         33: _tags(sku.attributes.get("hashtags", [])),
-        34: _safe_text(", ".join(dict.fromkeys(filenames))),
+        34: _safe_text(",".join(dict.fromkeys(filenames))),
         35: 1,
     }
 
@@ -575,18 +560,14 @@ def stage_upload_bundle(
             copy_as_is = suffix in {".jpg", ".jpeg", ".png"} and (
                 source.stat().st_size <= IMAGE_MAX_BYTES
             )
-            staged_name = source.name if copy_as_is else f"{source.stem}.jpg"
-            if "," in staged_name or staged_name != staged_name.strip():
-                staged_name = re.sub(r"[,\s]+", "_", staged_name).strip("._") or "image.jpg"
+            sku_short = re.sub(r"[^A-Za-z0-9]", "", request.sku.sku_id)[-8:].lower()
+            extension = suffix if copy_as_is else ".jpg"
+            staged_name = (
+                f"{product_index:03d}_{sku_short or 'sku'}_{image_index:02d}{extension}"
+            )
             candidate = images_root / staged_name
             if candidate.exists():
-                candidate = images_root / (
-                    f"p{product_index:03d}_{image_index:02d}_{candidate.name}"
-                )
-            while candidate.exists():
-                candidate = candidate.with_name(
-                    f"{candidate.stem}_{uuid4().hex[:6]}{candidate.suffix}"
-                )
+                raise ValueError(f"배치 내 이미지 파일명이 중복됩니다: {candidate.name}")
             if copy_as_is:
                 shutil.copy2(source, candidate)
             else:
@@ -625,7 +606,7 @@ def stage_upload_bundle(
                 if name.strip()
             ]
             expected = [path.name for path in paths_by_sku[sku.sku_id]]
-            if len(actual) != len(expected) or set(actual) != set(expected):
+            if actual != expected:
                 raise RuntimeError(f"AH{row_num} 파일명이 스테이징 이미지와 일치하지 않습니다.")
             workbook_names.update(actual)
         if workbook_names != {path.name for path in staged}:

@@ -198,7 +198,7 @@ class NnosRuntime:
                 for item in repository.list_media(sku_id)
                 if item.media_role != MediaRole.STUDIO_VTON
             ]
-            photos = effective_media(media)
+            photos = effective_media(media, preserve_order=True)
             if not photos or len(photos) > IMAGE_LIMIT_PER_PRODUCT:
                 skipped.append(
                     (sku_label, f"업로드 사진은 1~{IMAGE_LIMIT_PER_PRODUCT}장이어야 합니다.")
@@ -238,7 +238,7 @@ class NnosRuntime:
                 requests: list[PublishRequest] = []
                 media_by_sku: dict[str, list[SkuMedia]] = {}
                 for sku, media in batch:
-                    photos = effective_media(media)
+                    photos = effective_media(media, preserve_order=True)
                     requests.append(
                         PublishRequest(
                             sku=sku,

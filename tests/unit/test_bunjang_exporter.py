@@ -103,7 +103,7 @@ def test_official_workbook_has_35_columns_and_sorted_ah_filenames(tmp_path: Path
         assert sheet.cell(DATA_START_ROW, 1).value == "[기타] 테스트 맨투맨"
         assert sheet.cell(DATA_START_ROW, 2).value == 320210500
         assert sheet.cell(DATA_START_ROW, 25).value == 12500
-        assert sheet.cell(DATA_START_ROW, 34).value == "front.jpg, detail.jpg"
+        assert sheet.cell(DATA_START_ROW, 34).value == "front.jpg,detail.jpg"
         assert sheet.cell(DATA_START_ROW, 35).value == 1
         assert "\x01" not in str(sheet.cell(DATA_START_ROW, 24).value)
         assert len([sheet.cell(DATA_START_ROW, column).value for column in range(1, 36)]) == (
@@ -210,8 +210,12 @@ def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary
         media_by_sku={sku.sku_id: media},
     )
 
-    assert bundle.image_paths[0].stem == "front-studio"
-    assert {path.stem for path in bundle.image_paths} == {"front-studio", "detail"}
+    assert bundle.image_paths[0].name.endswith("_01.jpg")
+    assert bundle.image_paths[1].name.endswith("_02.jpg")
+    assert [path.read_bytes() for path in bundle.image_paths] == [
+        shadow.read_bytes(),
+        detail.read_bytes(),
+    ]
     workbook = load_workbook(bundle.excel_path, read_only=True, data_only=True)
     try:
         names = [
@@ -220,7 +224,7 @@ def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary
         ]
     finally:
         workbook.close()
-    assert names[0] == bundle.image_paths[0].name
+    assert names == [path.name for path in bundle.image_paths]
 
 
 def test_request_with_raw_original_path_still_exports_matching_cutout(
@@ -268,8 +272,11 @@ def test_request_with_raw_original_path_still_exports_matching_cutout(
         media_by_sku={sku.sku_id: media},
     )
 
-    assert bundle.image_paths[0].stem == "front-studio"
-    assert {path.stem for path in bundle.image_paths} == {"front-studio", "detail"}
+    assert bundle.image_paths[0].name.endswith("_01.jpg")
+    assert [path.read_bytes() for path in bundle.image_paths] == [
+        shadow.read_bytes(),
+        detail.read_bytes(),
+    ]
 
 
 def test_etc_only_upload_preserves_order_with_cutout_in_primary_slot(
@@ -326,10 +333,10 @@ def test_etc_only_upload_preserves_order_with_cutout_in_primary_slot(
         media_by_sku={sku.sku_id: media},
     )
 
-    assert [path.stem for path in bundle.image_paths] == [
-        "first-studio",
-        "second",
-        "third",
+    assert [path.read_bytes() for path in bundle.image_paths] == [
+        shadow.read_bytes(),
+        second.read_bytes(),
+        third.read_bytes(),
     ]
     assert first.name not in {path.name for path in bundle.image_paths}
 

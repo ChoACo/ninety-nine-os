@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 
 from nnos.bootstrap import NnosRuntime
 from nnos.domain.enums import MediaRole, ShotType, SkuState
+from nnos.domain.media_order import effective_media
 from nnos.ledger.sku_repo import SkuRepository
 
 
@@ -140,8 +141,14 @@ def test_manual_batch_export_splits_workbooks_and_matches_images(
 
     first_workbook = result.batch_roots[0] / "bunjang_batch_01.xlsx"
     first_names = _image_names(first_workbook)
-    assert Path(first_names[0][0]).name.startswith("01-cutout")
-    assert "01.jpg" not in first_names[0]
+    first_images_dir = result.batch_roots[0] / "images"
+    assert first_names[0][0].endswith("_01.jpg")
+    assert (first_images_dir / first_names[0][0]).read_bytes() == source_bytes[
+        tmp_path / "source-0" / "01-cutout.jpg"
+    ]
+    assert (first_images_dir / first_names[0][0]).read_bytes() != source_bytes[
+        tmp_path / "source-0" / "01.jpg"
+    ]
     for path, before in source_bytes.items():
         assert path.read_bytes() == before
     assert {sku_id: repository.get_sku(sku_id).state for sku_id in sku_ids} == states_before  # type: ignore[union-attr]
@@ -160,3 +167,87 @@ def test_manual_batch_export_names_every_image_uniquely_per_batch(
     flattened = [name for row in image_names for name in row]
     assert len(flattened) == len(set(flattened))
     assert all((result.batch_roots[0] / "images" / name).is_file() for name in flattened)
+
+
+def test_manual_batch_export_preserves_filmstrip_cutout_order(
+    ledger_db: object, tmp_path: Path
+) -> None:
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = repository.create_sku(
+        sku_id="filmstrip-order-test",
+        sku_code="NN-FILMSTRIP-001",
+        content_uid="filmstrip-order-content",
+        state=SkuState.ANALYZED,
+        title="필름스트립 사진 순서 확인 상품",
+        category="남성의류 맨투맨",
+        size="M",
+        condition_grade="사용감 없음",
+        description="사진 순서를 확인하기 위한 충분한 상품 설명입니다.",
+        base_list_price_krw=15_000,
+    )
+    media_specs = (
+        ("front-original", "front-original.jpg", ShotType.FRONT, MediaRole.ORIGINAL, 0),
+        ("back-original", "back-original.jpg", ShotType.BACK, MediaRole.ORIGINAL, 1),
+        ("front-cutout", "front-cutout.jpg", ShotType.FRONT, MediaRole.STUDIO_SHADOW, 0),
+        ("back-cutout", "back-cutout.jpg", ShotType.BACK, MediaRole.STUDIO_SHADOW, 1),
+        ("upper", "upper.jpg", ShotType.UPPER, MediaRole.ORIGINAL, 2),
+        ("tag", "tag.jpg", ShotType.TAG, MediaRole.ORIGINAL, 3),
+        ("care", "care.jpg", ShotType.CARE_LABEL, MediaRole.ORIGINAL, 4),
+    )
+    expected_content = [
+        b"front cutout bytes",
+        b"back cutout bytes",
+        b"upper photo bytes",
+        b"tag photo bytes",
+        b"care photo bytes",
+    ]
+    image_bytes = {
+        "front-original": b"front raw bytes",
+        "back-original": b"back raw bytes",
+        "front-cutout": expected_content[0],
+        "back-cutout": expected_content[1],
+        "upper": expected_content[2],
+        "tag": expected_content[3],
+        "care": expected_content[4],
+    }
+    for media_id, filename, shot_type, role, sort_order in media_specs:
+        source = tmp_path / filename
+        source.write_bytes(image_bytes[media_id])
+        repository.add_media(
+            sku_id=sku.sku_id,
+            media_id=media_id,
+            original_path=str(source),
+            original_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+            shot_type=shot_type,
+            media_role=role,
+            sort_order=sort_order,
+            is_primary=media_id == "front-original",
+            studio_path=str(source) if role == MediaRole.STUDIO_SHADOW else None,
+        )
+
+    filmstrip_media = effective_media(
+        repository.list_media(sku.sku_id), preserve_order=True
+    )
+    assert [Path(item.original_path).name for item in filmstrip_media] == [
+        "front-cutout.jpg",
+        "back-cutout.jpg",
+        "upper.jpg",
+        "tag.jpg",
+        "care.jpg",
+    ]
+    result = _runtime(ledger_db).export_bunjang_manual_batches(
+        [sku.sku_id], tmp_path / "filmstrip-export"
+    )
+
+    workbook_path = result.batch_roots[0] / "bunjang_batch_01.xlsx"
+    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    try:
+        image_cell = str(workbook.active.cell(6, 34).value)
+    finally:
+        workbook.close()
+    filenames = image_cell.split(",")
+    image_directory = result.batch_roots[0] / "images"
+    assert [Path(name).suffix for name in filenames] == [".jpg"] * 5
+    assert [name[-7:-4] for name in filenames] == ["_01", "_02", "_03", "_04", "_05"]
+    assert sorted(path.name for path in image_directory.iterdir()) == filenames
+    assert [(image_directory / name).read_bytes() for name in filenames] == expected_content
