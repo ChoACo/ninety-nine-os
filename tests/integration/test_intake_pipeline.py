@@ -353,9 +353,9 @@ def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
             ShotType.BACK,
             ShotType.UPPER,
             ShotType.DETAIL,
-            ShotType.DEFECT,
             ShotType.TAG,
             ShotType.CARE_LABEL,
+            ShotType.DEFECT,
         ]
         assert [item.sort_order for item in originals] == list(range(7))
         assert media[0].media_role == MediaRole.STUDIO_SHADOW

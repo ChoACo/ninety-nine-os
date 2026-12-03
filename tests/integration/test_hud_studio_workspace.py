@@ -22,7 +22,13 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
-from nnos.gpu.vram_orchestrator import GpuError
+from nnos.gpu._studio_types import (
+    StudioAssetBundle,
+    StudioPipelineSpec,
+    StudioRenderResult,
+    VtonRenderOutcome,
+)
+from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
@@ -902,6 +908,151 @@ def test_filmstrip_shows_numbered_thumbnails_without_tags_or_filenames(
     assert bool(first_widget.property("selected"))
     workspace.close()
     _ = qapp
+
+
+def test_filmstrip_and_inventory_show_cutouts_instead_of_replaced_originals(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    front = _write_photo(tmp_path / "front.jpg")
+    back = _write_photo(tmp_path / "back.jpg")
+    detail = _write_photo(tmp_path / "detail.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "CUTOUT-DEDUP", (front, back, detail))
+    repository = SkuRepository(ledger_db)
+    originals = repository.list_media(sku_id)
+    repository.update_media(originals[1].media_id, shot_type=ShotType.BACK)
+    studio_dir = tmp_path / "studio"
+    studio_dir.mkdir()
+    cutout_paths = []
+    for index, (shot_type, source) in enumerate(
+        ((ShotType.FRONT, front), (ShotType.BACK, back))
+    ):
+        cutout = studio_dir / source.name
+        Image.new("RGB", (80, 40), (10 + index * 40, 20, 30)).save(
+            cutout, format="JPEG"
+        )
+        cutout_paths.append(cutout)
+        repository.add_media(
+            sku_id=sku_id,
+            original_path=str(cutout),
+            original_sha256=hashlib.sha256(cutout.read_bytes()).hexdigest(),
+            shot_type=shot_type,
+            media_role=MediaRole.STUDIO_SHADOW,
+            sort_order=0 if shot_type == ShotType.FRONT else 1,
+            is_primary=shot_type == ShotType.FRONT,
+        )
+    front_shadow = next(
+        item
+        for item in repository.list_media(sku_id)
+        if item.media_role == MediaRole.STUDIO_SHADOW
+        and item.shot_type == ShotType.FRONT
+    )
+    back_shadow = next(
+        item
+        for item in repository.list_media(sku_id)
+        if item.media_role == MediaRole.STUDIO_SHADOW
+        and item.shot_type == ShotType.BACK
+    )
+
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert workspace.filmstrip.count() == 3
+    assert workspace.inventory_cards[sku_id].photo_count_label.text() == "사진 3장"
+    assert workspace.filmstrip.item(0).data(256) == front_shadow.media_id
+    assert workspace.filmstrip.item(1).data(256) == back_shadow.media_id
+    assert workspace.filmstrip.item(2).data(256) == originals[2].media_id
+    assert len(repository.list_media(sku_id)) == 5
+    assert workspace._selected_media is not None
+    assert workspace._media_preview_path(workspace._selected_media) == str(front)
+    assert workspace._media_thumbnail_path(workspace._selected_media) == str(
+        cutout_paths[0]
+    )
+
+    workspace.compare_button.click()
+    assert workspace._preview_mode == "studio"
+    assert workspace._selected_media is not None
+    assert workspace._media_preview_path(workspace._selected_media) == str(
+        cutout_paths[0]
+    )
+    workspace.close()
+    _ = qapp
+
+
+def test_render_studio_sku_persists_standard_media_order(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    photos = tuple(
+        _write_photo(tmp_path / f"studio-order-{index}.jpg") for index in range(6)
+    )
+    sku_id = _create_photographed_sku(ledger_db, "STUDIO-ORDER", photos)
+    repository = SkuRepository(ledger_db)
+    media = repository.list_media(sku_id)
+    assignments = (
+        (ShotType.FRONT, 2),
+        (ShotType.BACK, 5),
+        (ShotType.DETAIL, 0),
+        (ShotType.TAG, 4),
+        (ShotType.DEFECT, 1),
+        (ShotType.ETC, 3),
+    )
+    for item, (shot_type, sort_order) in zip(media, assignments, strict=True):
+        repository.update_media(
+            item.media_id, shot_type=shot_type, sort_order=sort_order
+        )
+
+    class FakeStudioWorker:
+        def render_studio_assets(
+            self,
+            sku_id: str,
+            paths: object,
+            spec: StudioPipelineSpec,
+            *,
+            timeout_sec: float | None = None,
+        ) -> StudioAssetBundle:
+            source = Path(str(paths[0]))
+            spec.output_dir.mkdir(parents=True, exist_ok=True)
+            output = spec.output_dir / source.name
+            Image.new("RGB", (80, 40), (200, 200, 200)).save(output, format="JPEG")
+            return StudioAssetBundle(
+                sku_id=sku_id,
+                studio_results=(
+                    StudioRenderResult(
+                        output_image_path=output,
+                        output_sha256=hashlib.sha256(output.read_bytes()).hexdigest(),
+                        media_role=MediaRole.STUDIO_SHADOW,
+                        plugin_id="fake-studio",
+                        tier=GPUTier.TIER_B_STUDIO,
+                    ),
+                ),
+                vton_outcome=VtonRenderOutcome(succeeded=False, skipped=True),
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+    runtime.gpu_worker = FakeStudioWorker()
+
+    created = runtime.render_studio_sku(sku_id, "shadow")
+
+    assert len(created) == 1
+    refreshed = repository.list_media(sku_id)
+    originals = [item for item in refreshed if item.media_role == MediaRole.ORIGINAL]
+    assert [item.shot_type for item in originals] == [
+        ShotType.FRONT,
+        ShotType.BACK,
+        ShotType.DETAIL,
+        ShotType.TAG,
+        ShotType.ETC,
+        ShotType.DEFECT,
+    ]
+    assert [item.sort_order for item in originals] == list(range(6))
+    shadow = next(
+        item
+        for item in refreshed
+        if item.media_role == MediaRole.STUDIO_SHADOW
+    )
+    assert shadow.shot_type == ShotType.FRONT
+    assert shadow.is_primary
+    assert shadow.sort_order == 0
 
 
 def test_studio_readiness_badges_ai_recommended_price_and_primary_reorder(

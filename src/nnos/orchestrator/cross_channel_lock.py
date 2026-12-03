@@ -27,9 +27,12 @@ from nnos.domain.enums import (
     BandRotationStatus,
     ChannelCode,
     ListingStatus,
+    MediaRole,
     OutboxJobType,
     SkuState,
+    StorageTier,
 )
+from nnos.domain.media_order import effective_media
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.listing_repo import ListingRepository
@@ -240,22 +243,13 @@ class OutboxDispatcher:
         return listing
 
     def _media_paths(self, sku_id: str) -> tuple[Path, ...]:
-        with self._uow.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT original_path FROM sku_media
-                WHERE sku_id = ?
-                  AND storage_tier = 'HOT_SSD'
-                  AND media_role != 'STUDIO_VTON'
-                ORDER BY
-                    (media_role = 'STUDIO_SHADOW' AND shot_type = 'FRONT') DESC,
-                    is_primary DESC,
-                    sort_order ASC,
-                    media_id ASC;
-                """,
-                (sku_id,),
-            ).fetchall()
-        return tuple(Path(str(row["original_path"])) for row in rows)
+        media = [
+            item
+            for item in self._skus.list_media(sku_id)
+            if item.storage_tier == StorageTier.HOT_SSD
+            and item.media_role != MediaRole.STUDIO_VTON
+        ]
+        return tuple(Path(item.original_path) for item in effective_media(media))
 
     @staticmethod
     def _publish_extra_payload(job: OutboxJob) -> dict[str, Any]:

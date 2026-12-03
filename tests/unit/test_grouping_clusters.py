@@ -123,7 +123,7 @@ def test_front_shot_starts_a_product_and_media_order_uses_shot_priority(
     groups = group_images_by_capture_time(paths, shot_types=shot_types)
 
     assert [[path.name for path in group] for group in groups] == [
-        [paths[index].name for index in (1, 2, 3, 0, 4, 6, 7, 5)],
+        [paths[index].name for index in (1, 2, 3, 0, 6, 7, 5, 4)],
         [paths[8].name],
     ]
 

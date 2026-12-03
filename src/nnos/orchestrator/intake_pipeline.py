@@ -35,6 +35,10 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
+from nnos.domain.media_order import (
+    effective_media,
+    shot_type_priority,
+)
 from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu._studio_types import StudioAssetBundle, StudioPipelineSpec
@@ -53,18 +57,6 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 logger = logging.getLogger(__name__)
-
-_SHOT_SORT_PRIORITY: dict[ShotType, int] = {
-    ShotType.FRONT: 0,
-    ShotType.BACK: 1,
-    ShotType.UPPER: 2,
-    ShotType.DETAIL: 3,
-    ShotType.DEFECT: 4,
-    ShotType.TAG: 5,
-    ShotType.CARE_LABEL: 6,
-    ShotType.ETC: 7,
-    ShotType.UNKNOWN: 8,
-}
 
 
 def _next_band_schedule(now: datetime | None = None) -> str:
@@ -376,7 +368,7 @@ class IntakePipeline:
             ordered_media = sorted(
                 zip(stored_paths, media_ids, strict=True),
                 key=lambda pair: (
-                    _SHOT_SORT_PRIORITY.get(result_by_path[str(pair[0])].shot_type, 99),
+                    shot_type_priority(result_by_path[str(pair[0])].shot_type),
                     pair[0].name.casefold(),
                 ),
             )
@@ -465,7 +457,7 @@ class IntakePipeline:
                     original_sha256=media_digest,
                     shot_type=shot_type,
                     media_role=rendered.media_role,
-                    sort_order=_SHOT_SORT_PRIORITY.get(shot_type, 99),
+                    sort_order=shot_type_priority(shot_type),
                     is_primary=(
                         rendered.media_role == MediaRole.STUDIO_SHADOW
                         and shot_type == ShotType.FRONT
@@ -694,8 +686,13 @@ class IntakePipeline:
             "price_krw": price,
             "media_paths": [
                 item.original_path
-                for item in self._skus.list_media(sku.sku_id)
-                if item.media_role != MediaRole.STUDIO_VTON
+                for item in effective_media(
+                    [
+                        media
+                        for media in self._skus.list_media(sku.sku_id)
+                        if media.media_role != MediaRole.STUDIO_VTON
+                    ]
+                )
             ],
         }
         for channel in target_channels:

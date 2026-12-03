@@ -20,7 +20,13 @@ from nnos.domain.categories import (
     template_size_options,
 )
 from nnos.domain.entities import Sku, SkuMedia
-from nnos.domain.enums import GenderTarget, ShotType
+from nnos.domain.enums import GenderTarget, MediaRole, ShotType
+from nnos.domain.media_order import (
+    SHOT_TYPE_PRIORITY,
+    effective_media,
+    sort_media_standard,
+    studio_shadow_original_map,
+)
 from nnos.domain.normalization import normalize_size
 
 OFFICIAL_COLUMN_COUNT = 35
@@ -28,17 +34,6 @@ HEADER_ROW_COUNT = 5
 DATA_START_ROW = 6
 IMAGE_LIMIT_PER_PRODUCT = 12
 IMAGE_MAX_BYTES = 10 * 1024 * 1024
-SHOT_TYPE_PRIORITY: dict[str, int] = {
-    "FRONT": 1,
-    "BACK": 2,
-    "UPPER": 3,
-    "DETAIL": 4,
-    "DEFECT": 5,
-    "TAG": 6,
-    "CARE_LABEL": 7,
-    "ETC": 99,
-    "UNKNOWN": 99,
-}
 OFFICIAL_COLUMNS: dict[str, int] = {
     "title": 1,
     "category_id": 2,
@@ -119,63 +114,76 @@ def _gender(value: object) -> GenderTarget:
 def _media_order(
     media: Sequence[SkuMedia], explicit_paths: Sequence[str | Path] = ()
 ) -> list[tuple[Path, ShotType]]:
-    paths = {Path(path).resolve(strict=False) for path in explicit_paths}
-    candidates = (
-        [
-            item
-            for item in media
-            if Path(item.original_path).resolve(strict=False) in paths
-            or (
-                item.studio_path is not None
-                and Path(item.studio_path).resolve(strict=False) in paths
-            )
+    all_media = list(media)
+    classified = any(
+        item.media_role == MediaRole.ORIGINAL
+        and item.shot_type not in {ShotType.ETC, ShotType.UNKNOWN}
+        for item in all_media
+    )
+    visible = effective_media(all_media)
+    if classified:
+        # Unclassified (ETC/UNKNOWN) SKUs keep their existing order so the
+        # representative cutout simply replaces slot 1.
+        visible = sort_media_standard(visible)
+    if not explicit_paths:
+        return [
+            (Path(item.studio_path or item.original_path), item.shot_type)
+            for item in visible
         ]
-        if paths
-        else list(media)
-    )
-    if explicit_paths and not candidates:
-        return [(Path(path), ShotType.UNKNOWN) for path in explicit_paths]
-    primary = next(
-        (
-            item
-            for item in candidates
-            if item.media_role.value == "STUDIO_SHADOW"
-            and item.shot_type == ShotType.FRONT
-        ),
-        None,
-    )
-    if primary is None:
-        primary = next((item for item in candidates if item.is_primary), None)
-    if primary is None:
-        primary = next((item for item in candidates if item.shot_type == ShotType.FRONT), None)
-    ordered = sorted(
-        enumerate(candidates),
-        key=lambda pair: (
-            pair[1] is not primary,
-            SHOT_TYPE_PRIORITY.get(pair[1].shot_type.value, 99),
-            pair[1].sort_order,
-            pair[0],
-        ),
-    )
-    if explicit_paths:
-        ordered_paths: list[tuple[Path, ShotType]] = []
-        known: set[Path] = set()
-        for _, item in ordered:
-            media_paths = [
-                Path(item.original_path).resolve(strict=False),
-                Path(item.studio_path).resolve(strict=False) if item.studio_path else None,
-            ]
-            matched = next((path for path in media_paths if path in paths), None)
-            if matched is not None and matched not in known:
-                ordered_paths.append((matched, item.shot_type))
-                known.add(matched)
-        ordered_paths.extend(
-            (Path(path).resolve(strict=False), ShotType.UNKNOWN)
-            for path in explicit_paths
-            if Path(path).resolve(strict=False) not in known
+
+    paths = {Path(path).resolve(strict=False) for path in explicit_paths}
+    replacements = studio_shadow_original_map(all_media)
+    replaced_paths = {
+        Path(source.original_path).resolve(strict=False)
+        for source in replacements.values()
+    }
+    visible_ids = {item.media_id for item in visible}
+    hidden_shadow_paths = {
+        Path(item.studio_path or item.original_path).resolve(strict=False)
+        for item in all_media
+        if item.media_role == MediaRole.STUDIO_SHADOW
+        and item.media_id not in visible_ids
+    }
+    dropped_paths = replaced_paths | hidden_shadow_paths
+    selected: list[SkuMedia] = []
+    selected_ids: set[str] = set()
+    for item in visible:
+        item_paths = {Path(item.original_path).resolve(strict=False)}
+        if item.studio_path is not None:
+            item_paths.add(Path(item.studio_path).resolve(strict=False))
+        source = replacements.get(item.media_id)
+        requested = bool(item_paths & paths) or (
+            source is not None
+            and Path(source.original_path).resolve(strict=False) in paths
         )
-        return [(path, shot) for path, shot in ordered_paths]
-    return [(Path(item.studio_path or item.original_path), item.shot_type) for _, item in ordered]
+        if requested and item.media_id not in selected_ids:
+            selected.append(item)
+            selected_ids.add(item.media_id)
+    if not selected:
+        return [(Path(path), ShotType.UNKNOWN) for path in explicit_paths]
+
+    ordered_paths: list[tuple[Path, ShotType]] = []
+    known: set[Path] = set()
+    for item in selected:
+        selected_paths = [Path(item.original_path).resolve(strict=False)]
+        if item.studio_path is not None:
+            selected_paths.append(Path(item.studio_path).resolve(strict=False))
+        matched = next((path for path in selected_paths if path in paths), None)
+        if matched is None:
+            # The request carried the raw original path; upload its cutout.
+            matched = Path(item.studio_path or item.original_path).resolve(
+                strict=False
+            )
+        if matched not in known:
+            ordered_paths.append((matched, item.shot_type))
+            known.add(matched)
+    ordered_paths.extend(
+        (Path(path).resolve(strict=False), ShotType.UNKNOWN)
+        for path in explicit_paths
+        if Path(path).resolve(strict=False) not in known
+        and Path(path).resolve(strict=False) not in dropped_paths
+    )
+    return ordered_paths
 
 
 def _format_sizes(

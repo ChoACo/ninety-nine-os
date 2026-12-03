@@ -189,6 +189,7 @@ def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary
     )
 
     assert bundle.image_paths[0].stem == "front-studio"
+    assert {path.stem for path in bundle.image_paths} == {"front-studio", "detail"}
     workbook = load_workbook(bundle.excel_path, read_only=True, data_only=True)
     try:
         names = [
@@ -198,6 +199,117 @@ def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary
     finally:
         workbook.close()
     assert names[0] == bundle.image_paths[0].name
+
+
+def test_request_with_raw_original_path_still_exports_matching_cutout(
+    tmp_path: Path,
+) -> None:
+    original = tmp_path / "front-original.jpg"
+    shadow = tmp_path / "front-studio.jpg"
+    detail = tmp_path / "detail.jpg"
+    for path in (original, shadow, detail):
+        path.write_bytes(path.name.encode())
+    sku = _sku()
+    media = (
+        SkuMedia(
+            media_id="original-front",
+            sku_id=sku.sku_id,
+            sort_order=0,
+            shot_type=ShotType.FRONT,
+            original_path=str(original),
+            original_sha256="a" * 64,
+            is_primary=True,
+        ),
+        SkuMedia(
+            media_id="studio-front",
+            sku_id=sku.sku_id,
+            sort_order=0,
+            shot_type=ShotType.FRONT,
+            original_path=str(shadow),
+            original_sha256="b" * 64,
+            media_role=MediaRole.STUDIO_SHADOW,
+            studio_path=str(shadow),
+        ),
+        SkuMedia(
+            media_id="detail",
+            sku_id=sku.sku_id,
+            sort_order=1,
+            shot_type=ShotType.DETAIL,
+            original_path=str(detail),
+            original_sha256="c" * 64,
+        ),
+    )
+
+    bundle = stage_upload_bundle(
+        [_request(sku, (original, detail))],
+        output_root=tmp_path / "stage",
+        media_by_sku={sku.sku_id: media},
+    )
+
+    assert bundle.image_paths[0].stem == "front-studio"
+    assert {path.stem for path in bundle.image_paths} == {"front-studio", "detail"}
+
+
+def test_etc_only_upload_preserves_order_with_cutout_in_primary_slot(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.jpg"
+    second = tmp_path / "second.jpg"
+    third = tmp_path / "third.jpg"
+    shadow = tmp_path / "first-studio.jpg"
+    for path in (first, second, third, shadow):
+        path.write_bytes(path.name.encode())
+    sku = _sku()
+    media = (
+        SkuMedia(
+            media_id="first",
+            sku_id=sku.sku_id,
+            sort_order=5,
+            shot_type=ShotType.ETC,
+            original_path=str(first),
+            original_sha256="a" * 64,
+            is_primary=True,
+        ),
+        SkuMedia(
+            media_id="second",
+            sku_id=sku.sku_id,
+            sort_order=2,
+            shot_type=ShotType.ETC,
+            original_path=str(second),
+            original_sha256="b" * 64,
+        ),
+        SkuMedia(
+            media_id="third",
+            sku_id=sku.sku_id,
+            sort_order=7,
+            shot_type=ShotType.ETC,
+            original_path=str(third),
+            original_sha256="c" * 64,
+        ),
+        SkuMedia(
+            media_id="studio",
+            sku_id=sku.sku_id,
+            sort_order=5,
+            shot_type=ShotType.ETC,
+            original_path=str(shadow),
+            original_sha256="d" * 64,
+            media_role=MediaRole.STUDIO_SHADOW,
+            studio_path=str(shadow),
+        ),
+    )
+
+    bundle = stage_upload_bundle(
+        [_request(sku, (shadow, second, third))],
+        output_root=tmp_path / "stage",
+        media_by_sku={sku.sku_id: media},
+    )
+
+    assert [path.stem for path in bundle.image_paths] == [
+        "first-studio",
+        "second",
+        "third",
+    ]
+    assert first.name not in {path.name for path in bundle.image_paths}
 
 
 def test_staged_file_name_collision_is_resolved_without_overwriting(tmp_path: Path) -> None:

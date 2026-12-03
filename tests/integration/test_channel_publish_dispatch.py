@@ -208,6 +208,8 @@ def test_publish_outbox_uses_studio_front_first_and_records_verified_identity(
         assert report.completed == (job.job_id,), outbox.get_job(job.job_id).last_error
         assert adapter.request is not None
         assert adapter.request.media_paths[0] == studio
+        assert original not in adapter.request.media_paths
+        assert detail in adapter.request.media_paths
         assert vton not in adapter.request.media_paths
         if channel == ChannelCode.FRUITS:
             assert adapter.request.extra_payload["dry_run"] is False

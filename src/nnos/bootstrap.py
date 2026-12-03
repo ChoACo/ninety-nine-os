@@ -39,6 +39,12 @@ from nnos.domain.enums import (
     ShotType,
     SkuState,
 )
+from nnos.domain.media_order import (
+    effective_media,
+    shot_type_priority,
+    sort_media_standard,
+    standard_media_sort_orders,
+)
 from nnos.domain.normalization import canonical_brand, normalize_size, remove_title_color_words
 from nnos.domain.uid import compute_item_uid
 from nnos.gpu.label_ocr import PaddleLabelOcrEngine
@@ -104,18 +110,6 @@ def _next_band_schedule(now: datetime | None = None) -> str:
     while scheduled.weekday() >= 5:
         scheduled += timedelta(days=1)
     return scheduled.isoformat(timespec="seconds")
-
-_SHOT_SORT_PRIORITY: dict[ShotType, int] = {
-    ShotType.FRONT: 0,
-    ShotType.BACK: 1,
-    ShotType.UPPER: 2,
-    ShotType.DETAIL: 3,
-    ShotType.DEFECT: 4,
-    ShotType.TAG: 5,
-    ShotType.CARE_LABEL: 6,
-    ShotType.ETC: 7,
-    ShotType.UNKNOWN: 8,
-}
 
 
 def _sha256_path(path: Path) -> str:
@@ -425,9 +419,13 @@ class NnosRuntime:
                     )
                 )
             )
+            updated_originals: list[SkuMedia] = []
             for item in originals:
                 local = result_by_path.get(str(Path(item.original_path)))
-                if local is not None:
+                if local is None:
+                    updated_originals.append(item)
+                    continue
+                updated_originals.append(
                     repository.update_media(
                         item.media_id,
                         shot_type=local.shot_type,
@@ -436,21 +434,8 @@ class NnosRuntime:
                         phash_hex=local.phash_hex,
                         is_primary=Path(local.image_path) == primary_path,
                     )
-            ordered_originals = sorted(
-                originals,
-                key=lambda item: (
-                    _SHOT_SORT_PRIORITY.get(
-                        (
-                            result.shot_type
-                            if (result := result_by_path.get(str(Path(item.original_path))))
-                            is not None
-                            else item.shot_type
-                        ),
-                        99,
-                    ),
-                    item.sort_order,
-                ),
-            )
+                )
+            ordered_originals = sort_media_standard(updated_originals)
             for sort_order, item in enumerate(ordered_originals):
                 repository.update_media(item.media_id, sort_order=sort_order)
 
@@ -750,10 +735,24 @@ class NnosRuntime:
         if sku is None:
             raise ValueError(f"SKU not found: {sku_id}")
         media = repository.list_media(sku_id)
-        primary = next((item for item in media if item.is_primary), None)
-        if primary is None:
-            raise ValueError("스튜디오 처리할 대표 사진이 없습니다.")
-        source = Path(primary.original_path)
+        originals = [
+            item for item in media if item.media_role == MediaRole.ORIGINAL
+        ]
+        source_media = next(
+            (item for item in originals if item.shot_type == ShotType.FRONT), None
+        )
+        if source_media is None:
+            source_media = next((item for item in originals if item.is_primary), None)
+        if source_media is None:
+            source_media = next(
+                (item for item in originals if item.shot_type == ShotType.BACK), None
+            )
+        if source_media is None:
+            source_media = originals[0] if originals else None
+        if source_media is None:
+            raise ValueError("스튜디오 처리할 원본 사진이 없습니다.")
+        source = Path(source_media.original_path)
+        source_shot_type = source_media.shot_type
         output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
         try:
             bundle = self.gpu_worker.render_studio_assets(
@@ -783,6 +782,11 @@ class NnosRuntime:
         for order, result in enumerate(results):
             output_path = result.output_image_path
             digest = result.output_sha256 or _sha256_path(output_path)
+            shot_type = source_shot_type
+            is_primary = (
+                result.media_role == MediaRole.STUDIO_SHADOW
+                and shot_type == ShotType.FRONT
+            )
             existing = next(
                 (
                     item for item in repository.list_media(sku_id)
@@ -797,12 +801,17 @@ class NnosRuntime:
                     original_path=str(output_path),
                     studio_path=str(output_path),
                     studio_sha256=digest,
+                    shot_type=shot_type,
                     sort_order=(
-                        0
+                        shot_type_priority(shot_type)
                         if result.media_role == MediaRole.STUDIO_SHADOW
                         else existing.sort_order
                     ),
-                    is_primary=result.media_role == MediaRole.STUDIO_SHADOW,
+                    is_primary=(
+                        is_primary
+                        if result.media_role == MediaRole.STUDIO_SHADOW
+                        else existing.is_primary
+                    ),
                 )
                 created.append(str(output_path))
                 continue
@@ -811,15 +820,15 @@ class NnosRuntime:
                 original_path=str(output_path),
                 original_sha256=digest,
                 media_role=result.media_role,
-                shot_type=primary.shot_type,
+                shot_type=shot_type,
                 sort_order=(
-                    0
+                    shot_type_priority(shot_type)
                     if result.media_role == MediaRole.STUDIO_SHADOW
                     else len(media) + order
                 ),
                 studio_path=str(output_path),
                 studio_sha256=digest,
-                is_primary=result.media_role == MediaRole.STUDIO_SHADOW,
+                is_primary=is_primary,
             )
             created.append(str(output_path))
         if (
@@ -830,7 +839,20 @@ class NnosRuntime:
                 bundle.vton_outcome.error_detail
                 or "CatVTON model template image was not found."
             )
+        self._persist_standard_media_order(repository, sku_id)
         return tuple(created)
+
+    @staticmethod
+    def _persist_standard_media_order(
+        repository: SkuRepository, sku_id: str
+    ) -> None:
+        """Persist canonical shot order after a studio render batch."""
+        media = repository.list_media(sku_id)
+        orders = standard_media_sort_orders(media)
+        for item in media:
+            sort_order = orders.get(item.media_id)
+            if sort_order is not None and item.sort_order != sort_order:
+                repository.update_media(item.media_id, sort_order=sort_order)
 
     def open_channel_login(self, channel: str, account: str) -> str:
         """Open or inspect the dedicated Chrome profile for a marketplace account."""
@@ -932,8 +954,13 @@ class NnosRuntime:
             return f"{channel_code.value} 출고 작업 대기 중 ({pending_job.job_id})"
         media_paths = [
             item.original_path
-            for item in repository.list_media(sku_id)
-            if item.media_role != MediaRole.STUDIO_VTON
+            for item in effective_media(
+                [
+                    media
+                    for media in repository.list_media(sku_id)
+                    if media.media_role != MediaRole.STUDIO_VTON
+                ]
+            )
         ]
         if not media_paths:
             raise ValueError("채널 등록에 사용할 사진이 없습니다.")

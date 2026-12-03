@@ -57,6 +57,10 @@ from nnos.domain.categories import (
 )
 from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
 from nnos.domain.enums import GenderTarget, MediaRole, ShotType, SkuState
+from nnos.domain.media_order import (
+    effective_media,
+    studio_shadow_original_map,
+)
 from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
@@ -579,6 +583,7 @@ class StudioWorkspace(QWidget):
         self._task_success_handler: Callable[[object], None] | None = None
         self._skus: list[Sku] = []
         self._media: list[SkuMedia] = []
+        self._shadow_sources: dict[str, SkuMedia] = {}
         self._current_sku: Sku | None = None
         self._selected_media: SkuMedia | None = None
         self._preview_mode = "original"
@@ -971,28 +976,29 @@ class StudioWorkspace(QWidget):
         selected_item: QListWidgetItem | None = None
         for sku in self._skus:
             media = media_by_sku[sku.sku_id]
+            visible_media = effective_media(media)
             primary = next(
-                (entry for entry in media if entry.media_role == MediaRole.STUDIO_SHADOW),
+                (entry for entry in visible_media if entry.media_role == MediaRole.STUDIO_SHADOW),
                 None,
             )
             if primary is None:
-                primary = next((entry for entry in media if entry.is_primary), None)
-            if primary is None and media:
-                primary = media[0]
+                primary = next((entry for entry in visible_media if entry.is_primary), None)
+            if primary is None and visible_media:
+                primary = visible_media[0]
             thumbnail = (
                 load_thumbnail_pixmap(
-                    self._media_preview_path(primary), size=72, radius=10
+                    self._media_thumbnail_path(primary), size=72, radius=10
                 )
                 if primary is not None
                 else QPixmap()
             )
-            card = _InventoryCard(sku, len(media), thumbnail)
+            card = _InventoryCard(sku, len(visible_media), thumbnail)
             busy_label = self._busy_skus.get(sku.sku_id)
             if busy_label:
                 card.set_progress(busy_label)
             identity = card.title_label.text()
             item = QListWidgetItem(
-                f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(media)}장 · "
+                f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(visible_media)}장 · "
                 f"{_STATE_LABELS[sku.state]}"
             )
             item.setData(Qt.ItemDataRole.UserRole, sku.sku_id)
@@ -1836,24 +1842,25 @@ class StudioWorkspace(QWidget):
         if card is None:
             return
         media = self._repository.list_media(sku_id)
+        visible_media = effective_media(media)
         thumbnail_media = next(
-            (item for item in media if item.media_role == MediaRole.STUDIO_SHADOW),
+            (item for item in visible_media if item.media_role == MediaRole.STUDIO_SHADOW),
             None,
         )
         if thumbnail_media is None:
             thumbnail_media = next(
-                (item for item in media if item.is_primary),
-                media[0] if media else None,
+                (item for item in visible_media if item.is_primary),
+                visible_media[0] if visible_media else None,
             )
         thumbnail = (
             load_thumbnail_pixmap(
-                self._media_preview_path(thumbnail_media), size=72, radius=10
+                self._media_thumbnail_path(thumbnail_media), size=72, radius=10
             )
             if thumbnail_media is not None
             else QPixmap()
         )
         card.thumbnail_label.setPixmap(thumbnail)
-        card.photo_count_label.setText(f"사진 {len(media)}장")
+        card.photo_count_label.setText(f"사진 {len(visible_media)}장")
 
     def _clear_all_sku_progress(self) -> None:
         self._busy_skus.clear()
@@ -1923,11 +1930,13 @@ class StudioWorkspace(QWidget):
         current = sku or self._current_sku
         if current is None:
             return
-        media = [
-            item
-            for item in self._repository.list_media(current.sku_id)
-            if item.media_role != MediaRole.STUDIO_VTON
-        ]
+        media = effective_media(
+            [
+                item
+                for item in self._repository.list_media(current.sku_id)
+                if item.media_role != MediaRole.STUDIO_VTON
+            ]
+        )
         media_paths = [item.original_path for item in media]
         category_id = resolve_category_id(current.category, current.gender_target)
         leaf = BUNJANG_LEAVES_BY_ID.get(category_id)
@@ -2035,12 +2044,35 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _render_media(self) -> None:
+        self._shadow_sources = studio_shadow_original_map(self._media)
+        visible_media = effective_media(self._media)
+        visible_ids = {item.media_id for item in visible_media}
+        if (
+            self._selected_media is not None
+            and self._selected_media.media_id not in visible_ids
+        ):
+            replacement_id = next(
+                (
+                    shadow_id
+                    for shadow_id, source in self._shadow_sources.items()
+                    if source.media_id == self._selected_media.media_id
+                ),
+                None,
+            )
+            self._selected_media = next(
+                (
+                    item
+                    for item in visible_media
+                    if item.media_id == replacement_id
+                ),
+                visible_media[0] if visible_media else None,
+            )
         self.filmstrip.blockSignals(True)
         self.filmstrip.clear()
         self._filmstrip_widgets.clear()
-        for number, media in enumerate(self._media, start=1):
+        for number, media in enumerate(visible_media, start=1):
             pixmap = load_thumbnail_pixmap(
-                self._media_preview_path(media), size=88, radius=8
+                self._media_thumbnail_path(media), size=88, radius=8
             )
             item = QListWidgetItem(str(number))
             item.setData(Qt.ItemDataRole.UserRole, media.media_id)
@@ -2053,16 +2085,16 @@ class StudioWorkspace(QWidget):
             if self._selected_media and media.media_id == self._selected_media.media_id:
                 self.filmstrip.setCurrentItem(item)
         self.filmstrip.blockSignals(False)
-        if self._media:
+        if visible_media:
             if self.filmstrip.currentItem() is None:
                 self.filmstrip.setCurrentRow(0)
-                self._selected_media = self._media[0]
+                self._selected_media = visible_media[0]
             self._update_filmstrip_selection()
             self._show_current_image()
         else:
             self._selected_media = None
             self.image_canvas.clear()
-        self.delete_photo_button.setEnabled(bool(self._media))
+        self.delete_photo_button.setEnabled(bool(visible_media))
         self._update_media_order_controls()
 
     def _update_filmstrip_selection(self, *_args: object) -> None:
@@ -2141,10 +2173,11 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _update_media_order_controls(self) -> None:
+        visible_media = effective_media(self._media)
         selected_index = next(
             (
                 index
-                for index, item in enumerate(self._media)
+                for index, item in enumerate(visible_media)
                 if self._selected_media is not None
                 and item.media_id == self._selected_media.media_id
             ),
@@ -2154,7 +2187,7 @@ class StudioWorkspace(QWidget):
         self.set_primary_button.setEnabled(available)
         self.move_media_up_button.setEnabled(available and selected_index > 0)
         self.move_media_down_button.setEnabled(
-            available and selected_index < len(self._media) - 1
+            available and selected_index < len(visible_media) - 1
         )
 
     def _show_current_image(self) -> None:
@@ -2164,8 +2197,21 @@ class StudioWorkspace(QWidget):
             return
         self.image_canvas.load_path(self._media_preview_path(media))
 
+    def _media_thumbnail_path(self, media: SkuMedia) -> str:
+        """Filmstrip/card thumbnails always show the catalog cutout when present."""
+        if media.media_role == MediaRole.STUDIO_VTON:
+            return media.studio_path or media.original_path
+        if media.media_role == MediaRole.STUDIO_SHADOW:
+            return media.studio_path or media.original_path
+        return media.original_path
+
     def _media_preview_path(self, media: SkuMedia) -> str:
-        if media.media_role.value == "STUDIO_VTON":
+        if media.media_role == MediaRole.STUDIO_VTON:
+            return media.studio_path or media.original_path
+        if media.media_role == MediaRole.STUDIO_SHADOW:
+            if self._preview_mode == "original":
+                source = self._shadow_sources.get(media.media_id)
+                return source.original_path if source is not None else media.original_path
             return media.studio_path or media.original_path
         if self._preview_mode == "studio" and media.studio_path:
             return media.studio_path

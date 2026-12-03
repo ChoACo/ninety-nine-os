@@ -11,22 +11,14 @@ from typing import cast
 
 from PIL import Image, UnidentifiedImageError
 
+from nnos.domain.media_order import SHOT_TYPE_PRIORITY
+
 FORCED_TIME_GAP_SECONDS = 180.0
 MIN_PRODUCT_IMAGES = 2
 MIN_ADAPTIVE_GAP_SECONDS = 20.0
 MAX_ADAPTIVE_GAP_SECONDS = 25.0
 MIN_VISUAL_DISTANCE = 0.09
 FRONT_BURST_MAX_SECONDS = 5.0
-SHOT_TYPE_PRIORITY: dict[str, int] = {
-    "FRONT": 0,
-    "BACK": 1,
-    "UPPER": 2,
-    "DETAIL": 3,
-    "DEFECT": 4,
-    "TAG": 5,
-    "CARE_LABEL": 6,
-    "ETC": 7,
-}
 _FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
 
 
