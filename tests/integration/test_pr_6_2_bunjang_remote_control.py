@@ -23,6 +23,7 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_HEADERS_SELECTOR,
     MANAGE_NAME_INPUT_SELECTOR,
     MANAGE_PRICE_INPUT_SELECTOR,
+    MANAGE_PRODUCT_TABLE_SELECTOR,
     MANAGE_ROW_CHECKBOX_SELECTOR,
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
@@ -78,7 +79,15 @@ class _ProshopRow:
 class _ProshopPage:
     """Fixture-backed subset of the actual PC Proshop edit-mode locator contract."""
 
-    def __init__(self, fixture_html: str, *, page_size: int | None = None) -> None:
+    def __init__(
+        self,
+        fixture_html: str,
+        *,
+        page_size: int | None = None,
+        auxiliary_table: bool = True,
+        supports_product_table_has: bool = True,
+        search_delay_ms: int = 0,
+    ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
         self.all_rows: list[_ProshopRow] = []
@@ -126,9 +135,16 @@ class _ProshopPage:
         self.save_clicks = 0
         self.events: list[str] = []
         self.unhide_clicks = 0
+        self.auxiliary_table = auxiliary_table
+        self.supports_product_table_has = supports_product_table_has
+        self.search_delay_ms = search_delay_ms
+        self.search_delay_remaining = 0
+        self.waited_ms = 0
 
     @property
     def rows(self) -> list[_ProshopRow]:
+        if self.search_delay_remaining:
+            return []
         if self.hidden_filter == "숨김":
             filtered = [row for row in self.all_rows if row.hidden]
         elif self.hidden_filter == "숨김해제":
@@ -140,6 +156,8 @@ class _ProshopPage:
 
     @property
     def filtered_row_count(self) -> int:
+        if self.search_delay_remaining:
+            return 0
         if self.hidden_filter == "숨김":
             return sum(row.hidden for row in self.all_rows)
         if self.hidden_filter == "숨김해제":
@@ -148,7 +166,11 @@ class _ProshopPage:
 
     def locator(self, selector: str) -> _ProshopLocator:
         if selector == MANAGE_TABLE_SELECTOR:
-            return _ProshopLocator(self, "table")
+            return _ProshopLocator(self, "generic_tables")
+        if selector == MANAGE_PRODUCT_TABLE_SELECTOR:
+            if not self.supports_product_table_has:
+                raise NotImplementedError("fixture mock does not implement CSS :has")
+            return _ProshopLocator(self, "product_table")
         if selector == MANAGE_HEADERS_SELECTOR:
             return _ProshopLocator(self, "headers")
         if selector == MANAGE_ROWS_SELECTOR:
@@ -185,8 +207,11 @@ class _ProshopPage:
             raise AssertionError("Fixture text locators require exact text")
         return _ProshopLocator(self, "text", text)
 
-    def wait_for_timeout(self, _milliseconds: int) -> None:
-        return
+    def wait_for_timeout(self, milliseconds: int) -> None:
+        self.waited_ms += milliseconds
+        self.search_delay_remaining = max(
+            0, self.search_delay_remaining - milliseconds
+        )
 
     def wait_for_function(self, *_args: object, **_kwargs: object) -> None:
         return
@@ -237,7 +262,14 @@ class _ProshopLocator:
         return self.nth(0)
 
     def nth(self, index: int) -> _ProshopLocator:
+        if self.kind == "generic_tables":
+            candidates = ["auxiliary"] if self.page.auxiliary_table else []
+            if self.page.search_delay_remaining == 0:
+                candidates.append("product")
+            return _ProshopLocator(self.page, "table_candidate", candidates[index])
         if self.kind == "headers":
+            return _ProshopLocator(self.page, "header", HEADERS[index])
+        if self.kind == "candidate_headers":
             return _ProshopLocator(self.page, "header", HEADERS[index])
         if self.kind == "rows":
             return _ProshopLocator(self.page, "row", self.page.rows[index])
@@ -253,14 +285,27 @@ class _ProshopLocator:
         raise AssertionError(f"nth unsupported for {self.kind}")
 
     def count(self) -> int:
-        if self.kind in {"table", "body"}:
+        if self.kind == "body":
             return 1
+        if self.kind == "generic_tables":
+            return int(self.page.auxiliary_table) + int(
+                self.page.search_delay_remaining == 0
+            )
+        if self.kind == "product_table":
+            return int(self.page.search_delay_remaining == 0)
+        if self.kind == "table_candidate":
+            return 1
+        if self.kind == "candidate_headers":
+            return int(
+                self.target == "product"
+                and self.page.search_delay_remaining == 0
+            ) * len(HEADERS)
         if self.kind == "hidden_filter_area":
             return 1
         if self.kind == "headers":
-            return len(HEADERS)
+            return int(self.page.search_delay_remaining == 0) * len(HEADERS)
         if self.kind == "header":
-            return 1
+            return int(self.page.search_delay_remaining == 0)
         if self.kind == "rows":
             return len(self.page.rows)
         if self.kind == "row":
@@ -345,6 +390,11 @@ class _ProshopLocator:
         return _ProshopLocator(self.page, "option", has.target)
 
     def locator(self, selector: str) -> _ProshopLocator:
+        if self.kind in {"product_table", "table_candidate"} and selector == (
+            'thead th[role="columnheader"]'
+        ):
+            candidate = "product" if self.kind == "product_table" else self.target
+            return _ProshopLocator(self.page, "candidate_headers", candidate)
         if self.kind == "row" and selector == MANAGE_CELLS_SELECTOR:
             return _ProshopLocator(self.page, "cells", self.target)
         if self.kind == "row" and selector == MANAGE_ROW_CHECKBOX_SELECTOR:
@@ -428,6 +478,7 @@ class _ProshopLocator:
             self.page.page_index = 0
             for row in self.page.all_rows:
                 row.selected = False
+            self.page.search_delay_remaining = self.page.search_delay_ms
             self.page.events.append("search")
         elif name == PROSHOP_DESCRIPTION_DONE_LABEL:
             assert self.page.modal_row is not None
@@ -570,6 +621,13 @@ class _ProshopLocator:
     def wait_for(self, *, state: str, timeout: int | None = None) -> None:
         _ = timeout
         present = self.count() > 0
+        while (
+            state == "visible"
+            and not present
+            and self.page.search_delay_remaining > 0
+        ):
+            self.page.wait_for_timeout(100)
+            present = self.count() > 0
         if (state == "visible" and not present) or (state in {"detached", "hidden"} and present):
             raise AssertionError(f"Locator state mismatch: {self.kind=} {state=}")
 
@@ -705,6 +763,14 @@ def test_fixture_captures_verified_pc_proshop_edit_modals() -> None:
     assert len(soup.select(MANAGE_PRICE_INPUT_SELECTOR)) == 2
     assert len(soup.select(PROSHOP_TAG_INPUT_SELECTOR)) == 1
     assert soup.select_one(HIDDEN_STATUS_FILTER_SELECTOR) is not None
+    tables = soup.select("table")
+    product_tables = [
+        table
+        for table in tables
+        if table.select('thead th[role="columnheader"]')
+    ]
+    assert len(product_tables) == 1
+    assert len(tables) == 2
     hidden_labels = [
         option.get_text(strip=True)
         for option in soup.select(HIDDEN_STATUS_OPTIONS_SELECTOR)
@@ -752,7 +818,12 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
         listing_status=ListingStatus.DELISTED,
         remote_listing_id="900000001",
     )
-    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        auxiliary_table=True,
+        supports_product_table_has=False,
+        search_delay_ms=1_000,
+    )
     adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
 
     outcome = adapter.update_listing_full(listing, sku, image_paths, update_images=True)
@@ -769,6 +840,8 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     )[:5]
     saved = page.rows[0]
     assert outcome.succeeded and outcome.verified
+    assert page.waited_ms >= 1_000
+    assert page.auxiliary_table is True
     assert page.hidden_filter == "숨김"
     assert page.save_clicks == 1
     assert saved.title == expected_title and len(saved.title) <= 40

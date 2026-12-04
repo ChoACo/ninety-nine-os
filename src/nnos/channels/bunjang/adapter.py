@@ -48,6 +48,7 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_NAME_INPUT_SELECTOR,
     MANAGE_PRICE_INPUT_SELECTOR,
     MANAGE_PRODUCT_ID_BUTTON_SELECTOR,
+    MANAGE_PRODUCT_TABLE_SELECTOR,
     MANAGE_ROW_CHECKBOX_SELECTOR,
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
@@ -921,7 +922,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         page.goto(BUNJANG_MANAGE_URL)
                         self._wait_for_hidden_status_filter(page)
                         self._select_manage_hidden_filter(page, status_label)
-                        columns = self._manage_edit_columns(page)
 
                         edit_button = page.get_by_role(
                             "button", name=EDIT_MODE_LABEL, exact=True
@@ -935,6 +935,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
                         self._wait_for_visible_heading(page, "상품 등록/조회/수정")
                         self._wait_for_edit_mode(page)
+                        columns = self._manage_edit_columns(page)
 
                         previous_signature: tuple[str, ...] | None = None
                         for page_number in range(MAX_MANAGE_PAGES):
@@ -1095,9 +1096,77 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @staticmethod
     def _manage_edit_columns(page: Any) -> dict[str, int]:
-        if page.locator(MANAGE_TABLE_SELECTOR).count() != 1:
-            raise RuntimeError("편집모드 상품 관리 테이블을 정확히 하나 확인하지 못했습니다.")
-        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        all_headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        first_header = getattr(all_headers, "first", all_headers)
+        wait_for = getattr(first_header, "wait_for", None)
+        try:
+            if callable(wait_for):
+                wait_for(state="visible", timeout=15_000)
+            elif all_headers.count() == 0:
+                raise TimeoutError("상품 테이블 헤더가 없습니다.")
+        except Exception as exc:
+            try:
+                initial_table_count = page.locator(MANAGE_TABLE_SELECTOR).count()
+            except Exception:
+                initial_table_count = -1
+            raise RuntimeError(
+                "편집모드 상품 헤더를 15초 안에 확인하지 못했습니다 "
+                f"(table_count={initial_table_count}): {exc}"
+            ) from exc
+
+        table: Any | None = None
+        preferred_count: int | None = None
+        try:
+            preferred = page.locator(MANAGE_PRODUCT_TABLE_SELECTOR)
+            preferred_count = preferred.count()
+            if preferred_count == 1:
+                table = getattr(preferred, "first", preferred)
+        except Exception:
+            # Minimal mock pages may not implement Playwright's CSS :has().
+            preferred_count = None
+        if preferred_count is not None and preferred_count > 1:
+            raise RuntimeError(
+                "편집모드 상품 테이블이 여러 개입니다 "
+                f"(table_count={preferred_count})."
+            )
+
+        table_count: int
+        if table is None:
+            generic_tables = page.locator(MANAGE_TABLE_SELECTOR)
+            table_count = generic_tables.count()
+            candidates: list[Any] = []
+            for index in range(table_count):
+                candidate = generic_tables.nth(index)
+                candidate_headers = candidate.locator(
+                    'thead th[role="columnheader"]'
+                )
+                if candidate_headers.count():
+                    candidates.append(candidate)
+            if len(candidates) == 1:
+                table = candidates[0]
+            else:
+                raise RuntimeError(
+                    "편집모드 상품 테이블을 정확히 하나 확인하지 못했습니다 "
+                    f"(table_count={table_count}, "
+                    f"product_selector_count={preferred_count}, "
+                    f"header_tables={len(candidates)})."
+                )
+        else:
+            table_count = preferred_count or 0
+
+        headers = table.locator('thead th[role="columnheader"]')
+        first_product_header = getattr(headers, "first", headers)
+        header_wait = getattr(first_product_header, "wait_for", None)
+        try:
+            if callable(header_wait):
+                header_wait(state="visible", timeout=15_000)
+            elif headers.count() == 0:
+                raise TimeoutError("상품 관리 테이블의 헤더 셀이 없습니다.")
+        except Exception as exc:
+            raise RuntimeError(
+                "선택된 상품 테이블의 헤더를 15초 안에 확인하지 못했습니다 "
+                f"(table_count={table_count}): {exc}"
+            ) from exc
         labels = [
             headers.nth(index).inner_text().strip()
             for index in range(headers.count())
@@ -1581,15 +1650,60 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         if search_button.count() != 1:
             raise RuntimeError("실제 상품 관리 화면의 검색하기 버튼을 찾지 못했습니다.")
         search_button.click()
-        rows = page.locator(MANAGE_ROWS_SELECTOR)
-        wait = getattr(rows, "first", rows)
-        wait_for = getattr(wait, "wait_for", None)
-        if callable(wait_for):
-            try:
-                wait_for(state="attached", timeout=10_000)
-            except Exception:
-                # Empty filters are valid, and will be reported by the page counter.
-                pass
+        cls._wait_for_manage_search_results(page)
+
+    @staticmethod
+    def _wait_for_manage_search_results(page: Any) -> None:
+        """Wait past the React search transition and for a stable result state."""
+        page.wait_for_timeout(400)
+        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        first_header = getattr(headers, "first", headers)
+        wait_for = getattr(first_header, "wait_for", None)
+        try:
+            if callable(wait_for):
+                wait_for(state="visible", timeout=15_000)
+            elif headers.count() == 0:
+                raise TimeoutError("상품 테이블 헤더가 아직 렌더링되지 않았습니다.")
+        except Exception as exc:
+            raise RuntimeError(
+                f"검색 후 상품 테이블 헤더를 15초 안에 확인하지 못했습니다: {exc}"
+            ) from exc
+
+        deadline = time.monotonic() + 15.0
+        previous: tuple[str, ...] | None = None
+        stable_observations = 0
+        while time.monotonic() < deadline:
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            if rows.count():
+                marker = (
+                    "rows",
+                    *(
+                        str(rows.nth(index).inner_text()).strip()
+                        for index in range(rows.count())
+                    ),
+                )
+            else:
+                body = str(page.locator("body").inner_text())
+                if "데이터가 존재하지 않습니다" in body:
+                    marker = ("empty", "데이터가 존재하지 않습니다")
+                elif re.search(r"총\s*0개(?:\s*중)?", body):
+                    marker = ("empty", "총 0개")
+                else:
+                    marker = None
+            if marker is not None and marker == previous:
+                stable_observations += 1
+                if stable_observations >= 2:
+                    return
+            elif marker is not None:
+                previous = marker
+                stable_observations = 0
+            else:
+                previous = None
+                stable_observations = 0
+            page.wait_for_timeout(200)
+        raise RuntimeError(
+            "검색 후 상품 행 또는 빈 결과 문구가 안정적으로 렌더링되지 않았습니다."
+        )
 
     @classmethod
     def _find_manage_row_across_pages(cls, page: Any, remote_id: str) -> Any | None:
