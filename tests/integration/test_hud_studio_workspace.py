@@ -272,6 +272,41 @@ def _select_inventory_rows(workspace: StudioWorkspace, rows: tuple[int, ...]) ->
         workspace.inventory_list.item(row).setSelected(True)
 
 
+def _create_linked_bunjang_sku(
+    db: object,
+    suffix: str,
+    *,
+    dirty: bool = False,
+    hidden: bool = False,
+) -> str:
+    sku_id = _create_photographed_sku(db, f"BUNJANG-{suffix}")
+    repository = SkuRepository(db)  # type: ignore[arg-type]
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    attributes = dict(sku.attributes)
+    attributes["bunjang_sync_dirty"] = dirty
+    attributes["bunjang_hidden"] = hidden
+    repository.update_sku(
+        sku_id, expected_lock_version=sku.lock_version, attributes=attributes
+    )
+    ListingRepository(db).create_listing(
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=25_000,
+        listing_status=ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE,
+        remote_listing_id=f"remote-{suffix}",
+    )
+    return sku_id
+
+
+def _workspace_row_for_sku(workspace: StudioWorkspace, sku_id: str) -> int:
+    return next(
+        row
+        for row in range(workspace.inventory_list.count())
+        if workspace.inventory_list.item(row).data(256) == sku_id
+    )
+
+
 def _wait_for_background_task(workspace: StudioWorkspace) -> None:
     for _ in range(500):
         QTest.qWait(10)
@@ -2107,3 +2142,186 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["sample_count"] == 5
     assert market.calls[0]["brand"] == "Test Brand"
     assert market.calls[0]["category"] == "코트"
+
+
+def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    selected_id = _create_linked_bunjang_sku(
+        ledger_db, "PUSH-SELECTED", dirty=True
+    )
+    other_id = _create_linked_bunjang_sku(ledger_db, "PUSH-OTHER", dirty=True)
+    calls: list[list[str]] = []
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+
+    def push(ids: list[str], **_kwargs: object) -> dict[str, object]:
+        calls.append(list(ids))
+        for sku_id in ids:
+            sku = repository.get_sku(sku_id)
+            assert sku is not None
+            attributes = dict(sku.attributes)
+            attributes["bunjang_sync_dirty"] = False
+            repository.update_sku(
+                sku_id,
+                expected_lock_version=sku.lock_version,
+                attributes=attributes,
+            )
+        return {
+            "applied_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+            "applied_sku_ids": ids,
+            "failed": [],
+            "skipped_sku_ids": [],
+        }
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        push_bunjang_updates_command=push,
+    )
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, selected_id))
+    confirmation_texts: list[str] = []
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, _title, text, *_args, **_kwargs: (
+            confirmation_texts.append(text), next(answers)
+        )[1],
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+
+    workspace.push_bunjang_selected_button.click()
+    assert calls == []
+    assert workspace._active_task is None
+    workspace.push_bunjang_selected_button.click()
+    _wait_for_background_task(workspace)
+
+    assert calls == [[selected_id]]
+    assert "선택한 1벌의 수정 내용(제목·가격·설명·태그·변경된 사진)" in confirmation_texts[0]
+    assert "숨김 상태는 유지됩니다" in confirmation_texts[0]
+    assert workspace.inventory_cards[selected_id].state_label.text() == "동기화됨"
+    assert "동기화됨" in workspace.bunjang_sync_label.text()
+    assert workspace.inventory_cards[other_id].state_label.text() == "미반영"
+    workspace.close()
+    _ = qapp
+
+
+def test_bunjang_dirty_batch_includes_only_dirty_remote_linked_skus(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    dirty_ids = [
+        _create_linked_bunjang_sku(ledger_db, f"DIRTY-{index}", dirty=True)
+        for index in range(2)
+    ]
+    clean_id = _create_linked_bunjang_sku(ledger_db, "CLEAN", dirty=False)
+    unlinked_dirty = _create_photographed_sku(ledger_db, "BUNJANG-UNLINKED")
+    sku = SkuRepository(ledger_db).get_sku(unlinked_dirty)
+    assert sku is not None
+    attributes = dict(sku.attributes)
+    attributes["bunjang_sync_dirty"] = True
+    SkuRepository(ledger_db).update_sku(
+        unlinked_dirty, expected_lock_version=sku.lock_version, attributes=attributes
+    )
+    calls: list[list[str]] = []
+
+    def push(ids: list[str], **kwargs: object) -> dict[str, object]:
+        calls.append(list(ids))
+        callback = kwargs["progress_callback"]
+        for index, sku_id in enumerate(ids, start=1):
+            callback(index, len(ids), sku_id)  # type: ignore[operator]
+        return {
+            "applied_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+            "failed": [],
+        }
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        push_bunjang_updates_command=push,
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+
+    workspace.push_bunjang_dirty_button.click()
+    _wait_for_background_task(workspace)
+
+    assert len(calls) == 1
+    assert set(calls[0]) == set(dirty_ids)
+    assert clean_id not in calls[0]
+    assert unlinked_dirty not in calls[0]
+    workspace.close()
+    _ = qapp
+
+
+def test_bunjang_unhide_and_remote_delete_require_approval(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    hidden_id = _create_linked_bunjang_sku(
+        ledger_db, "UNHIDE", hidden=True
+    )
+    calls: list[tuple[str, list[str], bool | None]] = []
+
+    def set_hidden(
+        ids: list[str], *, hidden: bool, **_kwargs: object
+    ) -> dict[str, object]:
+        calls.append(("hidden", list(ids), hidden))
+        return {
+            "changed_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+            "failed": [],
+        }
+
+    def delete_remote(ids: list[str], **_kwargs: object) -> dict[str, object]:
+        calls.append(("delete", list(ids), None))
+        return {
+            "deleted_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+            "failed": [],
+        }
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        set_bunjang_hidden_batch_command=set_hidden,
+        delete_bunjang_remote_command=delete_remote,
+    )
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, hidden_id))
+    question_args: list[tuple[object, ...]] = []
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes,
+                    QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+
+    def ask(*args: object, **_kwargs: object) -> object:
+        question_args.append(args)
+        return next(answers)
+
+    monkeypatch.setattr(QMessageBox, "question", ask)
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+
+    workspace.unhide_bunjang_button.click()
+    assert calls == []
+    workspace.unhide_bunjang_button.click()
+    _wait_for_background_task(workspace)
+    assert calls == [("hidden", [hidden_id], False)]
+
+    workspace.delete_bunjang_remote_button.click()
+    assert len(calls) == 1
+    workspace.delete_bunjang_remote_button.click()
+    _wait_for_background_task(workspace)
+    assert calls == [
+        ("hidden", [hidden_id], False),
+        ("delete", [hidden_id], None),
+    ]
+    delete_confirmation = question_args[2]
+    assert "영구 삭제하고 등록 연결을 해제합니다" in str(delete_confirmation[2])
+    assert delete_confirmation[-1] == QMessageBox.StandardButton.No
+    workspace.close()
+    _ = qapp

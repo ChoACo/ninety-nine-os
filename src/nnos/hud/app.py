@@ -138,6 +138,17 @@ class MissionControlWindow(QMainWindow):
             hide_bunjang_command=(
                 runtime.hide_bunjang_skus if runtime is not None else None
             ),
+            push_bunjang_updates_command=(
+                runtime.push_bunjang_updates if runtime is not None else None
+            ),
+            set_bunjang_hidden_batch_command=(
+                runtime.set_bunjang_hidden_batch if runtime is not None else None
+            ),
+            delete_bunjang_remote_command=(
+                runtime.delete_bunjang_remote_and_ledger
+                if runtime is not None
+                else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
