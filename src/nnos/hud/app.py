@@ -10,13 +10,14 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -51,6 +52,24 @@ CatchupCommand = Callable[[], object]
 IntakeCommand = Callable[[dict[str, Any]], object]
 
 
+class _RuntimeTask(QThread):
+    """Run a Bunjang runtime operation without blocking the HUD thread."""
+
+    completed = pyqtSignal(bool, object, arguments=())
+
+    def __init__(self, operation: Callable[[], object], parent: QWidget) -> None:
+        super().__init__(parent)
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation()
+        except Exception as exc:
+            self.completed.emit(False, f"{type(exc).__name__}: {exc}")
+        else:
+            self.completed.emit(True, result)
+
+
 class MissionControlWindow(QMainWindow):
     """Slim master bar and three focused mission-control screens."""
 
@@ -76,6 +95,8 @@ class MissionControlWindow(QMainWindow):
         self._catchup_command = catchup_command
         self._intake_command = intake_command
         self._shutdown_command = shutdown_command
+        self._bunjang_task: _RuntimeTask | None = None
+        self._bunjang_task_handler: Callable[[object], None] | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self.view_model = view_model or MissionControlViewModel(db, self)
         self.view_model.snapshot_ready.connect(self._bind_snapshot)
@@ -110,6 +131,9 @@ class MissionControlWindow(QMainWindow):
             manual_bunjang_export_command=(
                 runtime.export_bunjang_manual_batches if runtime is not None else None
             ),
+            hide_bunjang_command=(
+                runtime.hide_bunjang_skus if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
@@ -130,6 +154,12 @@ class MissionControlWindow(QMainWindow):
         outer.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self.dashboard.catchup_requested.connect(self._run_catchup)
+        self.dashboard.bunjang_sync_sold_requested.connect(
+            self._run_bunjang_sync_sold
+        )
+        self.dashboard.bunjang_markdowns_requested.connect(
+            self._preview_bunjang_markdowns
+        )
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
@@ -355,6 +385,129 @@ class MissionControlWindow(QMainWindow):
             self._show_error(f"{type(exc).__name__}: {exc}")
         finally:
             self._refresh_after_command()
+
+    def _start_bunjang_task(
+        self,
+        label: str,
+        operation: Callable[[], object],
+        handler: Callable[[object], None],
+    ) -> None:
+        if self._bunjang_task is not None:
+            return
+        if self._runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self.dashboard.bunjang_sync_sold_button.setEnabled(False)
+        self.dashboard.bunjang_markdowns_button.setEnabled(False)
+        self._show_error(label)
+        task = _RuntimeTask(operation, self)
+        self._bunjang_task = task
+        self._bunjang_task_handler = handler
+        task.completed.connect(self._finish_bunjang_task)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
+        self._bunjang_task = None
+        self.dashboard.bunjang_sync_sold_button.setEnabled(True)
+        self.dashboard.bunjang_markdowns_button.setEnabled(True)
+        if not succeeded:
+            self._bunjang_task_handler = None
+            self._show_error(str(result))
+            return
+        handler = self._bunjang_task_handler
+        self._bunjang_task_handler = None
+        if handler is not None:
+            try:
+                handler(result)
+            except Exception as exc:
+                self._show_error(f"{type(exc).__name__}: {exc}")
+        self._refresh_after_command()
+
+    def _run_bunjang_sync_sold(self) -> None:
+        if self._runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_task(
+            "번개장터 전체 페이지 판매 동기화 중...",
+            self._runtime.run_bunjang_sync_sold,
+            self._show_bunjang_sync_result,
+        )
+
+    def _show_bunjang_sync_result(self, payload: object) -> None:
+        result = payload if isinstance(payload, dict) else {}
+        titles = result.get("newly_sold_titles", [])
+        title_text = "\n".join(f"• {title}" for title in titles[:8])
+        if len(titles) > 8:
+            title_text += f"\n외 {len(titles) - 8}건"
+        message = (
+            f"전체 페이지 판매 동기화 완료\n"
+            f"스캔 페이지 {result.get('scanned_pages', 0)}개 · "
+            f"스캔 행 {result.get('scanned_rows', 0)}개 · "
+            f"신규 판매 {result.get('newly_sold_count', 0)}건"
+        )
+        if title_text:
+            message += f"\n\n{title_text}"
+        QMessageBox.information(self, "번개 판매 동기화", message)
+
+    def _preview_bunjang_markdowns(self) -> None:
+        if self._runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_task(
+            "번개장터 가격인하 대상 확인 중...",
+            self._runtime.preview_bunjang_markdowns,
+            self._confirm_bunjang_markdowns,
+        )
+
+    def _confirm_bunjang_markdowns(self, payload: object) -> None:
+        candidates = payload if isinstance(payload, list) else []
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "번개 D+3/D+6 가격인하",
+                "현재 D+3/D+6 가격인하 대상 상품이 없습니다.",
+            )
+            return
+        lines = [
+            f"• {item.get('title') or item.get('sku_code')} "
+            f"{int(item.get('current_price_krw', 0)):,}원 → "
+            f"{int(item.get('target_price_krw', 0)):,}원 "
+            f"(D+{item.get('markdown_after_days')}, {item.get('age_days')}일 경과)"
+            for item in candidates[:12]
+            if isinstance(item, dict)
+        ]
+        if len(candidates) > 12:
+            lines.append(f"외 {len(candidates) - 12}건")
+        answer = QMessageBox.question(
+            self,
+            "번개 D+3/D+6 가격인하 확인",
+            f"인하 대상 {len(candidates)}건:\n" + "\n".join(lines) + "\n\n진행하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._show_error("번개장터 가격인하를 취소했습니다.")
+            return
+        if self._runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        runtime = self._runtime
+        approved_ids = list(dict.fromkeys(str(item["sku_id"]) for item in candidates))
+        self._start_bunjang_task(
+            "승인한 번개장터 가격인하 적용 중...",
+            lambda: runtime.apply_bunjang_markdowns(approved_ids),
+            self._show_bunjang_markdown_result,
+        )
+
+    def _show_bunjang_markdown_result(self, payload: object) -> None:
+        result = payload if isinstance(payload, dict) else {}
+        self._show_error(
+            "번개장터 가격인하 완료 · "
+            f"적용 {result.get('applied_count', 0)}건 · "
+            f"확인 필요 {result.get('failed_count', 0)}건 · "
+            f"건너뜀 {result.get('skipped_count', 0)}건"
+        )
 
     def _run_intake(self, payload: object) -> None:
         if not isinstance(payload, dict):

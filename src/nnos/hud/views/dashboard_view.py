@@ -41,6 +41,8 @@ class DashboardView(QWidget):
     """Snapshot-bound inventory and scheduled-catchup dashboard."""
 
     catchup_requested = pyqtSignal(arguments=())
+    bunjang_sync_sold_requested = pyqtSignal(arguments=())
+    bunjang_markdowns_requested = pyqtSignal(arguments=())
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -107,6 +109,28 @@ class DashboardView(QWidget):
             runbook_layout.addLayout(row)
             self.checkpoint_rows[key] = (label, badge)
         root.addWidget(runbook)
+
+        bunjang_ops = QFrame()
+        bunjang_ops.setObjectName("card")
+        ops_layout = QVBoxLayout(bunjang_ops)
+        ops_layout.setContentsMargins(18, 14, 18, 14)
+        ops_title = QLabel("번개장터 운영")
+        ops_title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        ops_layout.addWidget(ops_title)
+        actions = QHBoxLayout()
+        self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화 (전 페이지)")
+        self.bunjang_sync_sold_button.clicked.connect(
+            self.bunjang_sync_sold_requested.emit
+        )
+        actions.addWidget(self.bunjang_sync_sold_button)
+        self.bunjang_markdowns_button = QPushButton("📉 번개 D+3/D+6 가격인하")
+        self.bunjang_markdowns_button.clicked.connect(
+            self.bunjang_markdowns_requested.emit
+        )
+        actions.addWidget(self.bunjang_markdowns_button)
+        actions.addStretch(1)
+        ops_layout.addLayout(actions)
+        root.addWidget(bunjang_ops)
         root.addStretch(1)
 
     def bind(self, snapshot: MissionControlSnapshot) -> None:

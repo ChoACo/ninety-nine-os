@@ -9,6 +9,7 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +30,12 @@ from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import (
+    KST,
     PRIORITY_PUBLISH,
     LiquidateTransitionCommand,
     Sku,
     SkuMedia,
+    kst_now,
 )
 from nnos.domain.enums import (
     BudgetBucket,
@@ -100,7 +103,10 @@ from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
-from nnos.orchestrator.catchup_scheduler import WakeCatchUpScheduler
+from nnos.orchestrator.catchup_scheduler import (
+    DEFAULT_MARKDOWN_RULES,
+    WakeCatchUpScheduler,
+)
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock, OutboxDispatcher
 from nnos.orchestrator.intake_pipeline import IntakePipeline, _catalog_title
 from nnos.transports.sleep_guard import PowerEvent, SleepGuard
@@ -298,6 +304,235 @@ class NnosRuntime:
 
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
+
+    def run_bunjang_sync_sold(self) -> dict[str, Any]:
+        """Scan all Bunjang seller pages and commit only ledger-known sales."""
+        listings = ListingRepository(self.db)
+        targets_by_adapter: list[tuple[BunjangAdapter, list[Any]]] = []
+        for candidate in self.channel_registry.list_by_channel(ChannelCode.BUNJANG):
+            if not isinstance(candidate, BunjangAdapter):
+                continue
+            targets = listings.list_sync_targets(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=candidate.account_id,
+                statuses=frozenset({ListingStatus.ACTIVE}),
+            )
+            targets_by_adapter.append((candidate, targets))
+
+        scanned_pages = 0
+        scanned_rows = 0
+        newly_sold_titles: list[str] = []
+        for adapter, targets in targets_by_adapter:
+            signals = adapter.sync_sold(targets)
+            stats = adapter.last_sync_sold_stats
+            scanned_pages += stats.get("scanned_pages", 0)
+            scanned_rows += stats.get("scanned_rows", 0)
+            for signal in signals:
+                # Seller accounts can contain products imported outside this ledger.
+                # Count their rows, but never create phantom inventory for them.
+                if listings.find_by_remote_listing(
+                    channel_code=ChannelCode.BUNJANG,
+                    account_id=adapter.account_id,
+                    remote_listing_id=signal.remote_listing_id,
+                ) is None:
+                    continue
+                outcome = self.cross_channel_lock.handle_sold_signal(signal)
+                if outcome.result is not None:
+                    title = str(signal.raw_metadata.get("title", "")).strip()
+                    newly_sold_titles.append(title or signal.remote_listing_id)
+
+        return {
+            "scanned_pages": scanned_pages,
+            "scanned_rows": scanned_rows,
+            "newly_sold_count": len(newly_sold_titles),
+            "newly_sold_titles": newly_sold_titles,
+        }
+
+    def preview_bunjang_markdowns(self) -> list[dict[str, Any]]:
+        """Preview D+3/D+6 markdowns for currently active Bunjang listings."""
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        rotations = BandRotationRepository(self.db)
+        now = kst_now().astimezone(KST)
+        preview: list[dict[str, Any]] = []
+        for listing in listings.list_sync_targets(
+            channel_code=ChannelCode.BUNJANG,
+            statuses=frozenset({ListingStatus.ACTIVE}),
+        ):
+            sku = skus.get_sku(listing.sku_id)
+            if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                continue
+            rotation = rotations.get_rotation(sku.sku_id)
+            anchor = sku.first_listed_at or (
+                rotation.first_posted_at if rotation is not None else None
+            )
+            if not anchor:
+                continue
+            try:
+                anchor_dt = datetime.fromisoformat(anchor)
+            except ValueError:
+                continue
+            if anchor_dt.tzinfo is None:
+                anchor_dt = anchor_dt.replace(tzinfo=KST)
+            age_days = (now.date() - anchor_dt.astimezone(KST).date()).days
+            applicable = [rule for rule in DEFAULT_MARKDOWN_RULES if age_days >= rule.after_days]
+            if not applicable:
+                continue
+            rule = applicable[-1]
+            stored_base = sku.attributes.get("bunjang_markdown_base_price_krw")
+            base_price = (
+                stored_base
+                if isinstance(stored_base, int) and not isinstance(stored_base, bool)
+                else sku.base_list_price_krw
+            )
+            target_price = rule.price_after_markdown(
+                base_price,
+                cost_floor_krw=sku.sourcing_cost_krw,
+                minimum_price_krw=max(10_000, rule.minimum_price_krw or 0),
+            )
+            if target_price >= listing.listed_price_krw:
+                continue
+            preview.append(
+                {
+                    "sku_id": sku.sku_id,
+                    "sku_code": sku.sku_code,
+                    "listing_id": listing.listing_id,
+                    "account_id": listing.account_id,
+                    "remote_listing_id": listing.remote_listing_id,
+                    "title": sku.title,
+                    "current_price_krw": listing.listed_price_krw,
+                    "target_price_krw": target_price,
+                    "age_days": age_days,
+                    "markdown_after_days": rule.after_days,
+                    "markdown_amount_krw": rule.markdown_amount_krw,
+                }
+            )
+        return preview
+
+    def apply_bunjang_markdowns(
+        self, sku_ids: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Apply only selected preview candidates using verified Bunjang updates."""
+        requested = None if sku_ids is None else set(sku_ids)
+        candidates = self.preview_bunjang_markdowns()
+        if requested is not None:
+            candidates = [item for item in candidates if str(item["sku_id"]) in requested]
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        updated: list[str] = []
+        failed: list[dict[str, str]] = []
+        skipped: list[str] = []
+        for candidate in candidates:
+            listing = listings.get_listing(str(candidate["listing_id"]))
+            if listing is None or listing.listing_status != ListingStatus.ACTIVE:
+                skipped.append(str(candidate["sku_id"]))
+                continue
+            adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+            if not isinstance(adapter, BunjangAdapter):
+                failed.append(
+                    {
+                        "sku_id": listing.sku_id,
+                        "error": "번개장터 어댑터를 찾을 수 없습니다.",
+                    }
+                )
+                continue
+            new_price = int(candidate["target_price_krw"])
+            outcome = adapter.update_price(listing, new_price)
+            if not (
+                outcome.succeeded
+                and outcome.verified
+                and outcome.updated_price_krw == new_price
+            ):
+                detail = outcome.error_detail or outcome.detail or "가격 변경 확인 실패"
+                listings.transition_listing(
+                    listing.listing_id,
+                    ListingStatus.RECONCILE_REQUIRED,
+                    expected_from=ListingStatus.ACTIVE,
+                    error_detail=detail,
+                )
+                failed.append({"sku_id": listing.sku_id, "error": detail})
+                continue
+
+            sku = skus.get_sku(listing.sku_id)
+            if sku is None:
+                failed.append(
+                    {"sku_id": listing.sku_id, "error": "원장에서 SKU를 찾을 수 없습니다."}
+                )
+                continue
+            attributes = dict(sku.attributes)
+            attributes.setdefault("bunjang_markdown_base_price_krw", sku.base_list_price_krw)
+            with self.db.write_transaction():
+                listings.update_listing(
+                    listing.listing_id,
+                    listed_price_krw=new_price,
+                    last_synced_at=outcome.mutated_at,
+                )
+                skus.update_sku(
+                    sku.sku_id,
+                    expected_lock_version=sku.lock_version,
+                    base_list_price_krw=new_price,
+                    attributes=attributes,
+                )
+            updated.append(sku.sku_id)
+        return {
+            "applied_count": len(updated),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "applied_sku_ids": updated,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+        }
+
+    def hide_bunjang_skus(self, sku_ids: list[str]) -> dict[str, Any]:
+        """Hide selected active Bunjang listings; never alter sale status."""
+        listings = ListingRepository(self.db)
+        selected = list(dict.fromkeys(sku_ids))
+        targets = [
+            listing
+            for sku_id in selected
+            for listing in listings.list_for_sku(sku_id)
+            if listing.channel_code == ChannelCode.BUNJANG
+            and listing.listing_status == ListingStatus.ACTIVE
+        ]
+        hidden: list[str] = []
+        failed: list[dict[str, str]] = []
+        for listing in targets:
+            adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+            if not isinstance(adapter, BunjangAdapter):
+                failed.append(
+                    {
+                        "sku_id": listing.sku_id,
+                        "error": "번개장터 어댑터를 찾을 수 없습니다.",
+                    }
+                )
+                continue
+            outcome = adapter.delist(listing, reason="HUD 선택 상품숨김")
+            if outcome.succeeded and outcome.verified:
+                listings.transition_listing(
+                    listing.listing_id,
+                    ListingStatus.DELISTED,
+                    expected_from=ListingStatus.ACTIVE,
+                )
+                hidden.append(listing.sku_id)
+            else:
+                detail = outcome.error_detail or outcome.detail or "상품숨김 확인 실패"
+                listings.transition_listing(
+                    listing.listing_id,
+                    ListingStatus.RECONCILE_REQUIRED,
+                    expected_from=ListingStatus.ACTIVE,
+                    error_detail=detail,
+                )
+                failed.append({"sku_id": listing.sku_id, "error": detail})
+        targeted_skus = {listing.sku_id for listing in targets}
+        skipped = [sku_id for sku_id in selected if sku_id not in targeted_skus]
+        return {
+            "hidden_count": len(hidden),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "hidden_sku_ids": hidden,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+        }
 
     def reset_inventory_ledger(self) -> dict[str, int]:
         """Clear inventory, listing, shipping, exception, and checkpoint rows.

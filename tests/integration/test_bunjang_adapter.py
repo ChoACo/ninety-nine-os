@@ -860,6 +860,7 @@ def test_sync_sold_scans_all_management_pages() -> None:
         "5003",
     }
     assert page.page_index == 1
+    assert adapter.last_sync_sold_stats == {"scanned_pages": 2, "scanned_rows": 4}
 
 
 def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
@@ -881,14 +882,20 @@ def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
     assert transport.session_count == 1
 
 
-def test_sync_sold_empty_tracked_listings_returns_without_opening_browser() -> None:
+def test_sync_sold_scans_even_when_no_local_listings_are_tracked() -> None:
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
     transport = _ManageTransport(page)
     adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
 
-    assert adapter.sync_sold() == ()
-    assert transport.session_count == 0
-    assert page.waits == []
+    signals = adapter.sync_sold()
+
+    assert len(signals) == 1
+    assert signals[0].sku_id is None
+    assert transport.session_count == 1
+    assert adapter.last_sync_sold_stats == {
+        "scanned_pages": 1,
+        "scanned_rows": len(page.rows),
+    }
 
 
 def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None:

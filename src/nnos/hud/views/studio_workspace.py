@@ -67,6 +67,7 @@ from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -80,6 +81,7 @@ RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 BatchBunjangCommand = Callable[..., object]
 ManualBunjangExportCommand = Callable[[list[str], Path], object]
+HideBunjangCommand = Callable[[list[str]], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
 
@@ -582,6 +584,7 @@ class StudioWorkspace(QWidget):
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
         manual_bunjang_export_command: ManualBunjangExportCommand | None = None,
+        hide_bunjang_command: HideBunjangCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -597,6 +600,7 @@ class StudioWorkspace(QWidget):
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
         self._manual_bunjang_export_command = manual_bunjang_export_command
+        self._hide_bunjang_command = hide_bunjang_command
         self._show_vton_controls = show_vton_controls
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
@@ -964,6 +968,13 @@ class StudioWorkspace(QWidget):
         )
         self._job_buttons.append(self.band_selected_button)
         channels.addWidget(self.band_selected_button)
+        self.hide_bunjang_button = QPushButton("🙈 번개 상품숨김")
+        self.hide_bunjang_button.setToolTip(
+            "선택한 활성 번개장터 상품을 상품숨김 처리합니다. 판매완료로 변경하지 않습니다."
+        )
+        self.hide_bunjang_button.clicked.connect(self._hide_bunjang_selected)
+        self._job_buttons.append(self.hide_bunjang_button)
+        channels.addWidget(self.hide_bunjang_button)
         root.addLayout(channels)
         self.review_scroll = scroll
         return panel
@@ -1155,6 +1166,79 @@ class StudioWorkspace(QWidget):
         scrollbar.setValue(min(scroll_val, scrollbar.maximum()))
         if self._current_sku is not None and hasattr(self, "bunjang_readiness_label"):
             self._update_readiness_badges(self._current_sku)
+        self._update_bunjang_hide_button()
+
+    def _update_bunjang_hide_button(self) -> None:
+        if not hasattr(self, "hide_bunjang_button"):
+            return
+        self.hide_bunjang_button.setEnabled(
+            self.state_filter.currentData() == "LISTED_ACTIVE"
+            and self._active_task is None
+        )
+
+    def _hide_bunjang_selected(self) -> None:
+        sku_ids = self._selected_sku_ids()
+        if not sku_ids:
+            self.status_message.emit("숨길 상품을 선택하세요.")
+            return
+        repository = ListingRepository(self._repository.db)
+        active_by_sku = {
+            sku_id: [
+                listing
+                for listing in repository.list_for_sku(sku_id)
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.listing_status.value == "ACTIVE"
+            ]
+            for sku_id in sku_ids
+        }
+        targeted = [sku_id for sku_id, items in active_by_sku.items() if items]
+        if not targeted:
+            QMessageBox.information(
+                self,
+                "번개 상품숨김",
+                "선택 상품 중 번개장터에 등록된 ACTIVE 상품이 없습니다.",
+            )
+            return
+        names: list[str] = []
+        for sku_id in targeted:
+            sku = self._repository.get_sku(sku_id)
+            if sku is not None:
+                names.append(sku.title or sku_id)
+        warning = (
+            f"번개장터 ACTIVE 상품 {len(targeted)}건을 상품숨김 처리합니다.\n"
+            "판매상태를 판매완료로 바꾸지 않습니다.\n\n"
+            + "\n".join(f"• {name}" for name in names[:8])
+        )
+        if len(names) > 8:
+            warning += f"\n외 {len(names) - 8}건"
+        answer = QMessageBox.question(
+            self,
+            "번개 상품숨김 확인",
+            warning + "\n\n진행하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        command = self._hide_bunjang_command
+        if command is None:
+            self.status_message.emit("번개장터 상품숨김 서비스가 연결되지 않았습니다.")
+            return
+        self._start_background_task(
+            "번개장터 선택 상품숨김 중...",
+            lambda _progress: command(targeted),
+            self._finish_bunjang_hide,
+        )
+
+    def _finish_bunjang_hide(self, payload: object) -> None:
+        result = payload if isinstance(payload, dict) else {}
+        self.refresh()
+        self.status_message.emit(
+            "번개 상품숨김 완료 · "
+            f"숨김 {result.get('hidden_count', 0)}건 · "
+            f"확인 필요 {result.get('failed_count', 0)}건 · "
+            f"미등록/건너뜀 {result.get('skipped_count', 0)}건"
+        )
 
     def _choose_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 불러오기")

@@ -133,6 +133,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._import_timeout_ms = max(100.0, float(import_timeout_ms))
         self._image_upload_timeout_ms = max(100.0, float(image_upload_timeout_ms))
         self._queue_empty_timeout_ms = max(100.0, float(queue_empty_timeout_ms))
+        self._last_sync_sold_stats: dict[str, int] = {
+            "scanned_pages": 0,
+            "scanned_rows": 0,
+        }
+
+    @property
+    def last_sync_sold_stats(self) -> dict[str, int]:
+        """Return row/page counts from the most recent complete sold scan."""
+        return dict(self._last_sync_sold_stats)
 
     @staticmethod
     def _raw_page(handle: CdpPageHandle) -> Any:
@@ -691,8 +700,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             )
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
-        if not active_listings:
-            return ()
+        self._last_sync_sold_stats = {"scanned_pages": 0, "scanned_rows": 0}
         with self.transport.acquire_session("bunjang_sync_sold"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()
@@ -715,9 +723,11 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             pagination_supported = callable(getattr(page, "evaluate", None))
             previous_signature: tuple[str, ...] | None = None
             for page_number in range(MAX_MANAGE_PAGES):
+                self._last_sync_sold_stats["scanned_pages"] += 1
                 rows = page.locator(MANAGE_ROWS_SELECTOR)
                 page_ids: list[str] = []
                 for index in range(rows.count()):
+                    self._last_sync_sold_stats["scanned_rows"] += 1
                     row = rows.nth(index)
                     cells = row.locator(MANAGE_CELLS_SELECTOR)
                     remote_id = cells.nth(columns["상품번호"]).inner_text().strip()
