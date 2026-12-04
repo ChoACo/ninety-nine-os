@@ -75,6 +75,7 @@ class _ProshopRow:
     hidden: bool
     selected: bool = False
     dirty: bool = False
+    display_tag_texts: list[str] | None = None
 
 
 class _ProshopPage:
@@ -88,6 +89,7 @@ class _ProshopPage:
         auxiliary_table: bool = True,
         supports_product_table_has: bool = True,
         search_delay_ms: int = 0,
+        saved_tag_texts_transform: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -141,6 +143,7 @@ class _ProshopPage:
         self.search_delay_ms = search_delay_ms
         self.search_delay_remaining = 0
         self.waited_ms = 0
+        self.saved_tag_texts_transform = saved_tag_texts_transform
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -509,6 +512,15 @@ class _ProshopLocator:
             for row in self.page.rows:
                 if row.selected:
                     row.dirty = False
+                    if self.page.saved_tag_texts_transform:
+                        row.display_tag_texts = [
+                            f"  #{tag.swapcase()} {symbol} "
+                            for tag, symbol in zip(
+                                reversed(row.tags),
+                                ("×", "✕", "×", "✕", "×"),
+                                strict=False,
+                            )
+                        ]
             self.page.server_rows = deepcopy(self.page.all_rows)
             self.page.save_clicks += 1
             self.page.modal = None
@@ -568,7 +580,11 @@ class _ProshopLocator:
         if self.kind == "rows":
             return [row.pid for row in self.page.rows]
         if self.kind == "tag_buttons":
-            return [f"#{tag}" for tag in self.target.tags]
+            return (
+                list(self.target.display_tag_texts)
+                if self.target.display_tag_texts is not None
+                else [f"#{tag}" for tag in self.target.tags]
+            )
         if self.kind == "image_delete_buttons":
             return ["" for _ in self.page.modal_images]
         raise AssertionError(f"all_text_contents unsupported for {self.kind}")
@@ -913,6 +929,44 @@ def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:
     assert not any(event.startswith("image-") for event in page.events)
     assert page.rows[0].hidden is True
     assert page.unhide_clicks == 0
+
+
+def test_saved_proshop_tags_compare_without_order_case_or_close_glyph(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TAG-NORMALIZE",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+    )
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert sku is not None
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        saved_tag_texts_transform=True,
+    )
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    actual = adapter._tag_button_values(
+        _ProshopLocator(page, "cell", page.rows[0], HEADERS.index("검색태그"))
+    )
+    expected = build_bunjang_hashtags(
+        brand=sku.brand,
+        category=sku.category,
+        title=normalize_product_title(sku.title, max_length=40),
+        material=sku.material,
+        features=sku.attributes.get("features", ()),
+        gender_target=sku.gender_target,
+        hashtags=sku.attributes.get("hashtags", ()),
+    )[:5]
+    assert {tag.casefold() for tag in actual} == {tag.casefold() for tag in expected}
+    assert page.rows[0].display_tag_texts is not None
+    assert any("×" in tag or "✕" in tag for tag in page.rows[0].display_tag_texts)
 
 
 def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_flag(

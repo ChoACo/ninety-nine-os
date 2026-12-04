@@ -1291,11 +1291,12 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
     @staticmethod
     def _tag_button_values(tag_cell: Any) -> list[str]:
         buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
-        return [
-            text.strip().removeprefix("#")
-            for text in buttons.all_text_contents()
-            if text.strip()
-        ]
+        values: list[str] = []
+        for raw_text in buttons.all_text_contents():
+            value = raw_text.strip().lstrip("#").strip().rstrip("×✕").strip()
+            if value:
+                values.append(value)
+        return values
 
     @staticmethod
     def _wait_for_modal_close(page: Any, heading: str) -> None:
@@ -1528,9 +1529,12 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     f"저장 후 PID {prepared.remote_id}의 상품명/가격 반영 검증 실패"
                 )
             tags = self._tag_button_values(cells.nth(columns["검색태그"]))
-            if tags != list(prepared.tags):
+            expected_tag_set = {tag.casefold() for tag in prepared.tags}
+            actual_tag_set = {tag.casefold() for tag in tags}
+            if actual_tag_set != expected_tag_set:
                 raise RuntimeError(
-                    f"저장 후 PID {prepared.remote_id}의 검색태그 반영 검증 실패"
+                    f"저장 후 PID {prepared.remote_id}의 검색태그 반영 검증 실패: "
+                    f"expected={list(prepared.tags)!r}, actual={tags!r}"
                 )
             hidden_after = self._row_hidden_action(row, columns)
             if hidden_after != before_hidden[prepared.remote_id]:
