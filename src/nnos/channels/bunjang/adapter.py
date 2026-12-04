@@ -24,16 +24,30 @@ from nnos.channels.bunjang.exporter import (
     stage_upload_bundle,
 )
 from nnos.channels.bunjang.selectors import (
+    ALL_HIDDEN_STATUS_LABEL,
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
+    BUNJANG_PRODUCT_EDIT_URL_TEMPLATE,
     DEFAULT_BUNJANG_URL,
+    DELETE_PRODUCT_SELECTOR,
+    EDIT_DESCRIPTION_INPUT_SELECTOR,
+    EDIT_MEDIA_DELETE_SELECTOR,
+    EDIT_MEDIA_INPUT_SELECTOR,
+    EDIT_MEDIA_ITEMS_SELECTOR,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
+    EDIT_PRICE_INPUT_SELECTOR,
+    EDIT_SAVE_LABEL,
+    EDIT_TAG_DELETE_SELECTOR,
+    EDIT_TAG_INPUT_SELECTOR,
+    EDIT_TITLE_INPUT_SELECTOR,
     EXCEL_UPLOAD_INPUT_SELECTOR,
     GRID_IMAGE_CELL_SELECTOR,
     GRID_ROWS_SELECTOR,
     GRID_STATUS_CELL_SELECTOR,
     GRID_TITLE_CELL_SELECTOR,
+    HIDDEN_STATUS_LABEL,
+    HIDDEN_STATUS_OPTIONS_SELECTOR,
     HIDE_PRODUCT_LABEL,
     IMAGE_UPLOAD_HEADING,
     IMAGE_UPLOAD_INPUT_SELECTOR,
@@ -52,9 +66,12 @@ from nnos.channels.bunjang.selectors import (
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
+    UNHIDDEN_STATUS_LABEL,
+    UNHIDE_PRODUCT_SELECTOR,
 )
 from nnos.config.paths import default_app_root
-from nnos.domain.entities import ChannelListing, kst_now_iso
+from nnos.domain.catalog_copy import build_bunjang_hashtags
+from nnos.domain.entities import ChannelListing, Sku, kst_now_iso
 from nnos.domain.enums import ChannelCode, ListingStatus
 from nnos.domain.normalization import normalize_product_title
 from nnos.transports.base import TransportHealth, TransportKind
@@ -644,7 +661,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             return MutationOutcome.quarantine_reconcile(
                 error_detail="번개장터 원격 상품번호가 없어 가격을 변경하지 않았습니다.",
             )
-
         attempted = False
         try:
             with self.transport.acquire_session("bunjang_update_price"):
@@ -707,6 +723,390 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 forensic_bundle=self._mutation_forensics("bunjang_update_price_failed"),
                 metadata={"requested_price_krw": new_price_krw},
             )
+
+    def update_listing_full(
+        self,
+        listing: ChannelListing,
+        sku: Sku,
+        media_paths: Sequence[str | Path],
+        *,
+        update_images: bool = True,
+    ) -> MutationOutcome:
+        """Update captured edit-form fields only; listing visibility is never changed here."""
+        remote_id = listing.remote_listing_id
+        if not remote_id or not remote_id.isdigit():
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail="번개장터 원격 상품번호가 없어 전체 수정을 진행하지 않았습니다.",
+            )
+        if sku.sku_id != listing.sku_id:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail="상품 원장 SKU와 번개장터 등록 SKU가 일치하지 않습니다.",
+            )
+
+        title = normalize_product_title(sku.title, max_length=40)
+        description = str(sku.description)
+        price = sku.base_list_price_krw
+        tags = build_bunjang_hashtags(
+            brand=sku.brand,
+            category=sku.category,
+            title=title,
+            material=sku.material,
+            features=sku.attributes.get("features", ()),
+            gender_target=sku.gender_target,
+            hashtags=sku.attributes.get("hashtags", ()),
+        )[:5]
+        image_paths = [Path(path) for path in media_paths] if update_images else []
+        if update_images and not image_paths:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail="사진 수정이 요청됐지만 업로드할 원장 사진이 없습니다.",
+            )
+        if update_images and image_paths:
+            if len(image_paths) > IMAGE_LIMIT_PER_PRODUCT:
+                return MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail=(
+                        f"번개장터 상품 사진은 최대 {IMAGE_LIMIT_PER_PRODUCT}장까지 "
+                        "수정할 수 있습니다."
+                    ),
+                )
+            missing = [path for path in image_paths if not path.is_file()]
+            if missing:
+                return MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail=f"업로드할 상품 사진을 찾을 수 없습니다: {missing[0]}",
+                )
+            unsupported = [
+                path
+                for path in image_paths
+                if path.suffix.casefold() not in {".jpg", ".jpeg", ".png"}
+            ]
+            if unsupported:
+                return MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail=(
+                        "번개장터 수정 화면에서 지원되지 않는 사진 형식입니다: "
+                        f"{unsupported[0]}"
+                    ),
+                )
+        if (
+            len(title) < 2
+            or not title
+            or price < 500
+            or not 10 <= len(description.strip()) <= 2_500
+        ):
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail=(
+                    "번개장터 상품명·가격·설명 원장 값이 수정 화면의 입력 기준에 "
+                    "맞지 않습니다."
+                ),
+            )
+
+        edit_url = BUNJANG_PRODUCT_EDIT_URL_TEMPLATE.format(pid=remote_id)
+        attempted = False
+        page: Any = None
+        try:
+            with self.transport.acquire_session("bunjang_update_listing_full"):
+                self.transport.ensure_single_tab()
+                page = self._acquire_page()
+                if page.url != edit_url:
+                    page.goto(edit_url)
+                title_input = page.locator(EDIT_TITLE_INPUT_SELECTOR)
+                price_input = page.locator(EDIT_PRICE_INPUT_SELECTOR)
+                description_input = page.locator(EDIT_DESCRIPTION_INPUT_SELECTOR)
+                tag_input = page.locator(EDIT_TAG_INPUT_SELECTOR)
+                for label, locator in (
+                    ("상품명", title_input),
+                    ("가격", price_input),
+                    ("설명", description_input),
+                    ("태그", tag_input),
+                ):
+                    if locator.count() != 1:
+                        raise RuntimeError(
+                            f"실제 상품 수정 화면의 {label} 입력란을 찾지 못했습니다."
+                        )
+                save_button = page.get_by_role("button", name=EDIT_SAVE_LABEL, exact=True)
+                if save_button.count() != 1:
+                    raise RuntimeError("실제 상품 수정 화면의 수정하기 버튼을 찾지 못했습니다.")
+
+                title_input.fill(title)
+                price_input.fill(f"{price:,}")
+                description_input.fill(description)
+                if (
+                    title_input.input_value() != title
+                    or self._parse_krw(price_input.input_value()) != price
+                    or description_input.input_value() != description
+                ):
+                    raise RuntimeError("상품명·가격·설명 입력값 검증에 실패했습니다.")
+
+                # Only the tag-specific remove controls have an aria-label ending
+                # in " 삭제"; media removal controls have their own captured label.
+                tag_removers = page.locator(EDIT_TAG_DELETE_SELECTOR)
+                for _ in range(tag_removers.count()):
+                    tag_removers.first.click()
+                if tag_removers.count() != 0:
+                    raise RuntimeError("기존 태그를 모두 지우지 못했습니다.")
+                for tag in tags:
+                    tag_input.fill(tag)
+                    tag_input.press("Enter")
+                tag_labels = tag_removers.evaluate_all(
+                    "elements => elements.map(element => "
+                    "element.getAttribute('aria-label').replace(/ 삭제$/, ''))"
+                )
+                if tag_labels != tags:
+                    raise RuntimeError("원장 태그를 수정 화면에 모두 입력하지 못했습니다.")
+
+                images_updated = bool(update_images and image_paths)
+                if images_updated:
+                    media_removers = page.locator(EDIT_MEDIA_DELETE_SELECTOR)
+                    for _ in range(media_removers.count()):
+                        media_removers.first.click()
+                    if media_removers.count() != 0:
+                        raise RuntimeError("기존 상품 사진을 모두 제거하지 못했습니다.")
+                    upload_input = page.locator(EDIT_MEDIA_INPUT_SELECTOR)
+                    if upload_input.count() != 1:
+                        raise RuntimeError(
+                            "실제 상품 수정 화면의 사진 업로드 입력란을 찾지 못했습니다."
+                        )
+                    upload_input.set_input_files([str(path) for path in image_paths])
+                    media_items = page.locator(EDIT_MEDIA_ITEMS_SELECTOR)
+                    if media_items.count() != len(image_paths):
+                        raise RuntimeError(
+                            "업로드한 상품 사진 개수를 화면에서 확인하지 못했습니다."
+                        )
+
+                # Deliberately do not touch hidden/unhidden controls on this form.
+                attempted = True
+                save_button.click()
+                page.goto(edit_url)
+                page.wait_for_load_state("domcontentloaded", timeout=30_000)
+                title_input = page.locator(EDIT_TITLE_INPUT_SELECTOR)
+                price_input = page.locator(EDIT_PRICE_INPUT_SELECTOR)
+                description_input = page.locator(EDIT_DESCRIPTION_INPUT_SELECTOR)
+                if (
+                    title_input.count() != 1
+                    or price_input.count() != 1
+                    or description_input.count() != 1
+                ):
+                    raise RuntimeError(
+                        "저장 후 상품 수정 화면을 다시 열어 값을 검증하지 못했습니다."
+                    )
+                persisted_tags = page.locator(EDIT_TAG_DELETE_SELECTOR)
+                persisted_tag_labels = persisted_tags.evaluate_all(
+                    "elements => elements.map(element => "
+                    "element.getAttribute('aria-label').replace(/ 삭제$/, ''))"
+                )
+                if (
+                    title_input.input_value() != title
+                    or self._parse_krw(price_input.input_value()) != price
+                    or description_input.input_value() != description
+                    or persisted_tag_labels != tags
+                ):
+                    raise RuntimeError(
+                        "저장 후 상품명·가격·설명·태그의 원격 반영을 확인하지 못했습니다."
+                    )
+                if (
+                    images_updated
+                    and page.locator(EDIT_MEDIA_ITEMS_SELECTOR).count() != len(image_paths)
+                ):
+                    raise RuntimeError("저장 후 원격 상품 사진 개수를 확인하지 못했습니다.")
+                return MutationOutcome.verified_ok(
+                    remote_listing_id=remote_id,
+                    updated_price_krw=price,
+                    detail="번개장터 전체 수정 저장 후 원격 편집 화면에서 반영을 확인했습니다.",
+                    metadata={"updated_images": images_updated, "updated_tag_count": len(tags)},
+                )
+        except Exception as exc:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail=(
+                    f"번개장터 전체 수정 {'후' if attempted else '전'} 검증 실패 "
+                    f"(현재 URL={self._page_url(page)}): {exc}"
+                ),
+                forensic_bundle=self._mutation_forensics("bunjang_update_listing_full_failed"),
+                metadata={"updated_images": bool(update_images and image_paths)},
+            )
+
+    def set_listing_hidden(
+        self, listing: ChannelListing, *, hidden: bool
+    ) -> MutationOutcome:
+        """Hide through the existing verified flow or unhide through the captured hidden filter."""
+        if hidden:
+            return self.delist(listing, reason="번개장터 상품숨김")
+        remote_id = listing.remote_listing_id
+        if not remote_id or not remote_id.isdigit():
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail="번개장터 원격 상품번호가 없어 숨김해제를 진행하지 않았습니다.",
+            )
+        return self._change_hidden_state(listing)
+
+    def delete_listing_remote(self, listing: ChannelListing) -> MutationOutcome:
+        """Delete one remote listing only after locating its exact row in the captured UI."""
+        remote_id = listing.remote_listing_id
+        if not remote_id or not remote_id.isdigit():
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail="번개장터 원격 상품번호가 없어 삭제를 진행하지 않았습니다.",
+            )
+        return self._change_hidden_state(listing, delete=True)
+
+    def _change_hidden_state(
+        self,
+        listing: ChannelListing,
+        *,
+        delete: bool = False,
+    ) -> MutationOutcome:
+        remote_id = listing.remote_listing_id
+        assert remote_id is not None
+        attempted = False
+        dialog_accepted = False
+        listener: Any = None
+        page: Any = None
+        label = "삭제" if delete else "숨김해제"
+        status_label = ALL_HIDDEN_STATUS_LABEL if delete else HIDDEN_STATUS_LABEL
+        try:
+            with self.transport.acquire_session(
+                "bunjang_delete_listing_remote" if delete else "bunjang_unhide_listing"
+            ):
+                self.transport.ensure_single_tab()
+                page = self._acquire_page()
+                if not self._is_manage_url(page.url):
+                    page.goto(BUNJANG_MANAGE_URL)
+                self._select_manage_hidden_filter(page, status_label)
+                row = self._find_manage_row_across_pages(page, remote_id)
+                if row is None:
+                    raise RuntimeError(
+                        f"{status_label} 상품 목록에서 상품번호 {remote_id}를 찾지 못했습니다."
+                    )
+                checkbox = row.locator(MANAGE_ROW_CHECKBOX_SELECTOR)
+                if checkbox.count() != 1:
+                    raise RuntimeError("대상 상품 행의 선택 체크박스를 찾지 못했습니다.")
+                if not checkbox.is_checked():
+                    checkbox.click()
+                if not checkbox.is_checked():
+                    raise RuntimeError("대상 상품 행 체크박스 선택을 확인하지 못했습니다.")
+
+                action = (
+                    page.locator(DELETE_PRODUCT_SELECTOR)
+                    if delete
+                    else page.locator(UNHIDE_PRODUCT_SELECTOR)
+                )
+                if action.count() != 1 or not action.is_enabled():
+                    raise RuntimeError(f"실제 프로상점 화면의 {label} 버튼을 사용할 수 없습니다.")
+                if hasattr(page, "on"):
+
+                    def accept_confirm(dialog: Any) -> None:
+                        nonlocal dialog_accepted
+                        if str(getattr(dialog, "type", "")) == "confirm":
+                            dialog.accept()
+                            dialog_accepted = True
+                        else:
+                            dialog.dismiss()
+
+                    listener = accept_confirm
+                    page.on("dialog", listener)
+                attempted = True
+                action.click()
+                if listener is not None and hasattr(page, "remove_listener"):
+                    page.remove_listener("dialog", listener)
+                    listener = None
+
+                verification_filter = (
+                    ALL_HIDDEN_STATUS_LABEL if delete else UNHIDDEN_STATUS_LABEL
+                )
+                self._select_manage_hidden_filter(page, verification_filter)
+                found = self._find_manage_row_across_pages(page, remote_id)
+                if delete and found is not None:
+                    raise RuntimeError("삭제 후에도 대상 상품이 전체 목록에 남아 있습니다.")
+                if not delete and found is None:
+                    raise RuntimeError("숨김해제 후 대상 상품이 숨김해제 목록에 나타나지 않습니다.")
+                return MutationOutcome.verified_ok(
+                    remote_listing_id=remote_id,
+                    detail=(
+                        "번개장터 상품 삭제 후 전체 목록에서 부재를 확인했습니다."
+                        if delete
+                        else "번개장터 숨김해제 후 숨김해제 목록에서 대상 상품을 확인했습니다."
+                    ),
+                    metadata={"dialog_accepted": dialog_accepted},
+                )
+        except Exception as exc:
+            return MutationOutcome.quarantine_reconcile(
+                remote_listing_id=remote_id,
+                error_detail=(
+                    f"번개장터 {label} {'후' if attempted else '전'} 검증 실패: {exc}"
+                ),
+                forensic_bundle=self._mutation_forensics(
+                    "bunjang_delete_listing_failed" if delete else "bunjang_unhide_listing_failed"
+                ),
+                metadata={"dialog_accepted": dialog_accepted},
+            )
+        finally:
+            if listener is not None and page is not None and hasattr(page, "remove_listener"):
+                page.remove_listener("dialog", listener)
+
+    @classmethod
+    def _select_manage_hidden_filter(cls, page: Any, label: str) -> None:
+        options = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR)
+        option = options.filter(has=page.get_by_text(label, exact=True))
+        if option.count() != 1:
+            raise RuntimeError(
+                f"실제 상품 관리 화면의 숨김상태 '{label}' 선택지를 찾지 못했습니다."
+            )
+        if option.get_attribute("data-selected") != "true":
+            option.click()
+        search_button = page.get_by_role("button", name="검색하기", exact=True)
+        if search_button.count() != 1:
+            raise RuntimeError("실제 상품 관리 화면의 검색하기 버튼을 찾지 못했습니다.")
+        search_button.click()
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        wait = getattr(rows, "first", rows)
+        wait_for = getattr(wait, "wait_for", None)
+        if callable(wait_for):
+            try:
+                wait_for(state="attached", timeout=10_000)
+            except Exception:
+                # Empty filters are valid, and will be reported by the page counter.
+                pass
+
+    @classmethod
+    def _find_manage_row_across_pages(cls, page: Any, remote_id: str) -> Any | None:
+        previous_signature: tuple[str, ...] | None = None
+        for page_number in range(MAX_MANAGE_PAGES):
+            if page.locator(MANAGE_TABLE_SELECTOR).count() == 0:
+                body = page.locator("body").inner_text()
+                if "데이터가 존재하지 않습니다" in body or "총 0개" in body:
+                    return None
+                raise RuntimeError("상품 관리 목록 테이블을 확인하지 못했습니다.")
+            columns = cls._manage_columns(page)
+            row = cls._find_manage_row(page, remote_id, columns)
+            if row is not None:
+                return row
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            signature = tuple(
+                rows.nth(index)
+                .locator(MANAGE_CELLS_SELECTOR)
+                .nth(columns["상품번호"])
+                .inner_text()
+                .strip()
+                for index in range(rows.count())
+            )
+            counter = cls._manage_page_counter(page)
+            if counter is None:
+                raise RuntimeError("상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다.")
+            total, _start, end, counter_text = counter
+            if end >= total:
+                return None
+            if not signature or signature == previous_signature:
+                raise RuntimeError("상품 관리 페이지가 반복되어 PID 검색을 중단했습니다.")
+            previous_signature = signature
+            cls._advance_manage_page(page, counter_text)
+            if page_number == MAX_MANAGE_PAGES - 1:
+                raise RuntimeError("상품 관리 PID 검색이 페이지 안전 한도에 도달했습니다.")
+        return None
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
         self._last_sync_sold_stats = {"scanned_pages": 0, "scanned_rows": 0}

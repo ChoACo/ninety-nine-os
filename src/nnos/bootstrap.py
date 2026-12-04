@@ -560,6 +560,252 @@ class NnosRuntime:
             "skipped_sku_ids": skipped,
         }
 
+    def push_bunjang_updates(
+        self,
+        sku_ids: list[str],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Push selected ledger fields to their linked Bunjang listings independently."""
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        selected = list(dict.fromkeys(sku_ids))
+        applied: list[str] = []
+        failed: list[dict[str, str]] = []
+        skipped: list[str] = []
+        for index, sku_id in enumerate(selected, start=1):
+            sku = skus.get_sku(sku_id)
+            sku_listings = [
+                listing
+                for listing in listings.list_for_sku(sku_id)
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.remote_listing_id
+            ]
+            if sku is None or not sku_listings:
+                skipped.append(sku_id)
+                if progress_callback is not None:
+                    progress_callback(index, len(selected), sku_id)
+                continue
+            listing = sku_listings[0]
+            adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+            if not isinstance(adapter, BunjangAdapter):
+                failed.append({"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."})
+                if progress_callback is not None:
+                    progress_callback(index, len(selected), sku_id)
+                continue
+
+            dirty_fields_raw = sku.attributes.get("bunjang_dirty_fields", [])
+            dirty_fields = (
+                [str(field) for field in dirty_fields_raw]
+                if isinstance(dirty_fields_raw, list)
+                else []
+            )
+            media_paths: list[Path] = []
+            if "images" in dirty_fields:
+                source_media = [
+                    item
+                    for item in skus.list_media(sku_id)
+                    if item.media_role != MediaRole.STUDIO_VTON
+                ]
+                media_paths = [
+                    Path(item.studio_path or item.original_path)
+                    for item in effective_media(source_media)
+                ]
+            outcome = adapter.update_listing_full(
+                listing,
+                sku,
+                media_paths,
+                update_images="images" in dirty_fields,
+            )
+            if not (outcome.succeeded and outcome.verified):
+                failed.append(
+                    {
+                        "sku_id": sku_id,
+                        "error": outcome.error_detail or outcome.detail or "전체 수정 검증 실패",
+                    }
+                )
+            else:
+                attributes = dict(sku.attributes)
+                attributes["bunjang_sync_dirty"] = False
+                attributes["bunjang_dirty_fields"] = []
+                try:
+                    with self.db.write_transaction():
+                        skus.update_sku(
+                            sku.sku_id,
+                            expected_lock_version=sku.lock_version,
+                            attributes=attributes,
+                        )
+                        listings.update_listing(
+                            listing.listing_id,
+                            listed_price_krw=sku.base_list_price_krw,
+                            last_synced_at=outcome.mutated_at,
+                        )
+                    applied.append(sku_id)
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": f"원장 동기화 상태 커밋 실패: {exc}"})
+            if progress_callback is not None:
+                progress_callback(index, len(selected), sku_id)
+        return {
+            "applied_count": len(applied),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "applied_sku_ids": applied,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+        }
+
+    def set_bunjang_hidden_batch(
+        self,
+        sku_ids: list[str],
+        *,
+        hidden: bool,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Hide or unhide selected remote listings and commit each verified result."""
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        selected = list(dict.fromkeys(sku_ids))
+        changed: list[str] = []
+        failed: list[dict[str, str]] = []
+        skipped: list[str] = []
+        expected_status = ListingStatus.ACTIVE if hidden else ListingStatus.DELISTED
+        target_listings = [
+            listing
+            for sku_id in selected
+            for listing in listings.list_for_sku(sku_id)
+            if listing.channel_code == ChannelCode.BUNJANG
+            and listing.remote_listing_id
+            and listing.listing_status == expected_status
+        ]
+        by_sku: dict[str, list[Any]] = {}
+        for listing in target_listings:
+            by_sku.setdefault(listing.sku_id, []).append(listing)
+
+        for index, sku_id in enumerate(selected, start=1):
+            sku = skus.get_sku(sku_id)
+            targets = by_sku.get(sku_id, [])
+            if sku is None or not targets:
+                skipped.append(sku_id)
+                if progress_callback is not None:
+                    progress_callback(index, len(selected), sku_id)
+                continue
+            succeeded_for_sku = False
+            for listing in targets:
+                adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+                if not isinstance(adapter, BunjangAdapter):
+                    failed.append(
+                        {"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."}
+                    )
+                    continue
+                outcome = adapter.set_listing_hidden(listing, hidden=hidden)
+                if not (outcome.succeeded and outcome.verified):
+                    failed.append(
+                        {
+                            "sku_id": sku_id,
+                            "error": (
+                                outcome.error_detail
+                                or outcome.detail
+                                or "숨김 상태 변경 검증 실패"
+                            ),
+                        }
+                    )
+                    continue
+                attributes = dict(sku.attributes)
+                attributes["bunjang_hidden"] = hidden
+                try:
+                    with self.db.write_transaction():
+                        listings.transition_listing(
+                            listing.listing_id,
+                            ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE,
+                            expected_from=expected_status,
+                            error_detail="",
+                        )
+                        sku = skus.update_sku(
+                            sku.sku_id,
+                            expected_lock_version=sku.lock_version,
+                            attributes=attributes,
+                        )
+                    succeeded_for_sku = True
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": f"원장 숨김 상태 커밋 실패: {exc}"})
+            if succeeded_for_sku:
+                changed.append(sku_id)
+            if progress_callback is not None:
+                progress_callback(index, len(selected), sku_id)
+        return {
+            "changed_count": len(changed),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "changed_sku_ids": changed,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+            "hidden": hidden,
+        }
+
+    def delete_bunjang_remote_and_ledger(
+        self,
+        sku_ids: list[str],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Delete the remote product first; remove only its ledger listing on verified success."""
+        listings = ListingRepository(self.db)
+        selected = list(dict.fromkeys(sku_ids))
+        deleted: list[str] = []
+        failed: list[dict[str, str]] = []
+        skipped: list[str] = []
+        for index, sku_id in enumerate(selected, start=1):
+            targets = [
+                listing
+                for listing in listings.list_for_sku(sku_id)
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.remote_listing_id
+            ]
+            if not targets:
+                skipped.append(sku_id)
+                if progress_callback is not None:
+                    progress_callback(index, len(selected), sku_id)
+                continue
+            removed_any = False
+            for listing in targets:
+                adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+                if not isinstance(adapter, BunjangAdapter):
+                    failed.append(
+                        {"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."}
+                    )
+                    continue
+                outcome = adapter.delete_listing_remote(listing)
+                if not (outcome.succeeded and outcome.verified):
+                    failed.append(
+                        {
+                            "sku_id": sku_id,
+                            "error": (
+                                outcome.error_detail
+                                or outcome.detail
+                                or "원격 삭제 검증 실패"
+                            ),
+                        }
+                    )
+                    continue
+                try:
+                    with self.db.write_transaction():
+                        listings.delete_listing(listing.listing_id)
+                    removed_any = True
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": f"원장 상품 연결 정리 실패: {exc}"})
+            if removed_any:
+                deleted.append(sku_id)
+            if progress_callback is not None:
+                progress_callback(index, len(selected), sku_id)
+        return {
+            "deleted_count": len(deleted),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "deleted_sku_ids": deleted,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+        }
+
     def reset_inventory_ledger(self) -> dict[str, int]:
         """Clear inventory, listing, shipping, exception, and checkpoint rows.
 
