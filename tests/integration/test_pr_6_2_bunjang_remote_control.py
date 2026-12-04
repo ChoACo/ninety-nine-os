@@ -95,6 +95,7 @@ class _ProshopPage:
         image_upload_delay_ms: int = 0,
         image_delete_delay_ms: int = 0,
         image_done_enable_delay_ms: int = 0,
+        image_initial_render_delay_ms: int = 0,
         clear_tag_display_after_save: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
@@ -160,6 +161,9 @@ class _ProshopPage:
         self.image_delete_remaining_ms = 0
         self.image_done_enable_delay_ms = image_done_enable_delay_ms
         self.image_done_remaining_ms = 0
+        self.image_initial_render_delay_ms = image_initial_render_delay_ms
+        self.image_initial_render_remaining_ms = 0
+        self.pending_existing_images: list[str] = []
         self.uploaded_file_order: list[str] = []
         self.clear_tag_display_after_save = clear_tag_display_after_save
         self.last_save_response: Any | None = None
@@ -235,6 +239,12 @@ class _ProshopPage:
         self.search_delay_remaining = max(
             0, self.search_delay_remaining - milliseconds
         )
+        if self.image_initial_render_remaining_ms > 0:
+            self.image_initial_render_remaining_ms -= milliseconds
+            if self.image_initial_render_remaining_ms <= 0:
+                self.modal_images.extend(self.pending_existing_images)
+                self.pending_existing_images.clear()
+                self.events.append("image-existing-rendered")
         if self.pending_image_delete:
             self.image_delete_remaining_ms -= milliseconds
             if self.image_delete_remaining_ms <= 0:
@@ -534,7 +544,14 @@ class _ProshopLocator:
         if self.kind == "이미지_edit":
             self.page.modal = "image"
             self.page.modal_row = self.target
-            self.page.modal_images = list(self.target.images)
+            if self.page.image_initial_render_delay_ms:
+                self.page.modal_images = []
+                self.page.pending_existing_images = list(self.target.images)
+                self.page.image_initial_render_remaining_ms = (
+                    self.page.image_initial_render_delay_ms
+                )
+            else:
+                self.page.modal_images = list(self.target.images)
             self.page.events.append("image-modal-open")
             return
         if self.kind == "상품 설명_edit":
@@ -756,7 +773,10 @@ class _ProshopLocator:
         while (
             state == "visible"
             and not present
-            and self.page.search_delay_remaining > 0
+            and (
+                self.page.search_delay_remaining > 0
+                or self.page.image_initial_render_remaining_ms > 0
+            )
         ):
             self.page.wait_for_timeout(100)
             present = self.count() > 0
@@ -1065,6 +1085,7 @@ def test_image_modal_upload_waits_for_each_file_in_source_order(
         image_upload_delay_ms=450,
         image_delete_delay_ms=250,
         image_done_enable_delay_ms=350,
+        image_initial_render_delay_ms=800,
     )
     adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
 
@@ -1074,6 +1095,12 @@ def test_image_modal_upload_waits_for_each_file_in_source_order(
     assert page.uploaded_file_order == [str(path) for path in image_paths]
     assert page.rows[0].images == [str(path) for path in image_paths]
     assert page.events.count("image-delete-complete") == 2
+    assert page.events.index("image-modal-open") < page.events.index(
+        "image-existing-rendered"
+    )
+    assert page.events.index("image-existing-rendered") < page.events.index(
+        "image-delete-start"
+    )
     selected = [
         event.removeprefix("image-file-selected:")
         for event in page.events

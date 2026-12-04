@@ -1457,15 +1457,25 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             image_edit.click()
             self._wait_for_visible_heading(page, PROSHOP_IMAGE_MODAL_HEADING)
             image_delete = page.locator(PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR)
-            while image_delete.count():
-                before = image_delete.count()
-                image_delete.first.click()
-                deadline = time.monotonic() + 5.0
-                while image_delete.count() >= before and time.monotonic() < deadline:
-                    page.wait_for_timeout(self._poll_interval_ms)
-                actual = image_delete.count()
-                if actual >= before:
-                    raise RuntimeError(f"PID {prepared.remote_id}의 기존 사진 삭제 실패")
+            if image_delete.count() == 0:
+                first_image_delete = getattr(image_delete, "first", image_delete)
+                wait_for = getattr(first_image_delete, "wait_for", None)
+                if callable(wait_for):
+                    try:
+                        wait_for(state="visible", timeout=3_000)
+                    except Exception:
+                        # Empty-image products are valid; otherwise the poll below
+                        # catches a late render that lands at the timeout boundary.
+                        pass
+            self._delete_proshop_modal_images(page, image_delete, prepared.remote_id)
+            page.wait_for_timeout(300)
+            # The modal can render late thumbnails after the initial deletion loop.
+            self._delete_proshop_modal_images(page, image_delete, prepared.remote_id)
+            if image_delete.count() != 0:
+                raise RuntimeError(
+                    f"PID {prepared.remote_id}의 기존 사진 삭제 후에도 "
+                    f"image_delete.count()={image_delete.count()}입니다."
+                )
             upload_input = page.locator(PROSHOP_IMAGE_FILE_INPUT_SELECTOR)
             if upload_input.count() != 1:
                 raise RuntimeError("상품 이미지 수정 모달의 파일 입력을 찾지 못했습니다.")
@@ -1497,6 +1507,22 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
             changed = True
         return changed
+
+    def _delete_proshop_modal_images(
+        self, page: Any, image_delete: Any, remote_id: str
+    ) -> None:
+        while image_delete.count():
+            before = image_delete.count()
+            image_delete.first.click()
+            deadline = time.monotonic() + 5.0
+            while image_delete.count() >= before and time.monotonic() < deadline:
+                page.wait_for_timeout(self._poll_interval_ms)
+            actual = image_delete.count()
+            if actual >= before:
+                raise RuntimeError(
+                    f"PID {remote_id}의 기존 사진 삭제 대기 시간 초과: "
+                    f"before={before}, actual={actual}"
+                )
 
     def _close_proshop_modal(self, page: Any, heading: str) -> None:
         close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
@@ -1737,6 +1763,12 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         edit.click()
         self._wait_for_visible_heading(page, PROSHOP_IMAGE_MODAL_HEADING)
         delete_buttons = page.locator(PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR)
+        deadline = time.monotonic() + 15.0
+        while (
+            delete_buttons.count() != len(prepared.image_paths)
+            and time.monotonic() < deadline
+        ):
+            page.wait_for_timeout(self._poll_interval_ms)
         if delete_buttons.count() != len(prepared.image_paths):
             raise RuntimeError(f"저장 후 PID {prepared.remote_id}의 사진 개수 검증 실패")
         close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
