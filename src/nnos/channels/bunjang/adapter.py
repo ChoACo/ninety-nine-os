@@ -1459,21 +1459,39 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             while image_delete.count():
                 before = image_delete.count()
                 image_delete.first.click()
-                if image_delete.count() >= before:
+                deadline = time.monotonic() + 5.0
+                while image_delete.count() >= before and time.monotonic() < deadline:
+                    page.wait_for_timeout(self._poll_interval_ms)
+                actual = image_delete.count()
+                if actual >= before:
                     raise RuntimeError(f"PID {prepared.remote_id}의 기존 사진 삭제 실패")
             upload_input = page.locator(PROSHOP_IMAGE_FILE_INPUT_SELECTOR)
             if upload_input.count() != 1:
                 raise RuntimeError("상품 이미지 수정 모달의 파일 입력을 찾지 못했습니다.")
-            upload_input.set_input_files([str(path) for path in prepared.image_paths])
-            if image_delete.count() != len(prepared.image_paths):
-                raise RuntimeError(
-                    f"PID {prepared.remote_id}의 업로드 사진 개수를 확인하지 못했습니다."
-                )
+            for expected_count, path in enumerate(prepared.image_paths, start=1):
+                upload_input.set_input_files(str(path))
+                deadline = time.monotonic() + 20.0
+                while (
+                    image_delete.count() != expected_count
+                    and time.monotonic() < deadline
+                ):
+                    page.wait_for_timeout(self._poll_interval_ms)
+                actual = image_delete.count()
+                if actual != expected_count:
+                    raise RuntimeError(
+                        f"PID {prepared.remote_id}의 사진 업로드 반영 대기 시간 초과: "
+                        f"expected={expected_count}, actual={actual}"
+                    )
             image_done = page.get_by_role(
                 "button", name=PROSHOP_IMAGE_DONE_LABEL, exact=True
             )
-            if image_done.count() != 1 or not image_done.is_enabled():
-                raise RuntimeError("업로드 완료하기 버튼을 사용할 수 없습니다.")
+            if image_done.count() != 1:
+                raise RuntimeError("업로드 완료하기 버튼을 찾지 못했습니다.")
+            deadline = time.monotonic() + 15.0
+            while not image_done.is_enabled() and time.monotonic() < deadline:
+                page.wait_for_timeout(self._poll_interval_ms)
+            if not image_done.is_enabled():
+                raise RuntimeError("업로드 완료하기 버튼이 15초 안에 활성화되지 않았습니다.")
             image_done.click()
             self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
             changed = True

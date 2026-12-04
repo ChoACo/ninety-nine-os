@@ -91,6 +91,9 @@ class _ProshopPage:
         search_delay_ms: int = 0,
         saved_tag_texts_transform: bool = False,
         tag_cells_require_scroll: bool = False,
+        image_upload_delay_ms: int = 0,
+        image_delete_delay_ms: int = 0,
+        image_done_enable_delay_ms: int = 0,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -147,6 +150,15 @@ class _ProshopPage:
         self.saved_tag_texts_transform = saved_tag_texts_transform
         self.tag_cells_require_scroll = tag_cells_require_scroll
         self.tag_cells_scrolled: set[str] = set()
+        self.image_upload_delay_ms = image_upload_delay_ms
+        self.image_delete_delay_ms = image_delete_delay_ms
+        self.pending_image_upload: str | None = None
+        self.image_upload_remaining_ms = 0
+        self.pending_image_delete = False
+        self.image_delete_remaining_ms = 0
+        self.image_done_enable_delay_ms = image_done_enable_delay_ms
+        self.image_done_remaining_ms = 0
+        self.uploaded_file_order: list[str] = []
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -219,6 +231,25 @@ class _ProshopPage:
         self.search_delay_remaining = max(
             0, self.search_delay_remaining - milliseconds
         )
+        if self.pending_image_delete:
+            self.image_delete_remaining_ms -= milliseconds
+            if self.image_delete_remaining_ms <= 0:
+                if self.modal_images:
+                    self.modal_images.pop(0)
+                self.pending_image_delete = False
+                self.events.append("image-delete-complete")
+        if self.pending_image_upload is not None:
+            self.image_upload_remaining_ms -= milliseconds
+            if self.image_upload_remaining_ms <= 0:
+                self.modal_images.append(self.pending_image_upload)
+                self.uploaded_file_order.append(self.pending_image_upload)
+                self.pending_image_upload = None
+                self.image_done_remaining_ms = self.image_done_enable_delay_ms
+                self.events.append("image-upload-complete")
+        elif self.image_done_remaining_ms > 0:
+            self.image_done_remaining_ms = max(
+                0, self.image_done_remaining_ms - milliseconds
+            )
 
     def wait_for_function(self, *_args: object, **_kwargs: object) -> None:
         return
@@ -475,8 +506,13 @@ class _ProshopLocator:
             return
         if self.kind == "image_delete_button":
             assert self.index is not None
-            self.page.modal_images.pop(self.index)
-            self.page.events.append("image-delete")
+            if self.page.image_delete_delay_ms:
+                self.page.pending_image_delete = True
+                self.page.image_delete_remaining_ms = self.page.image_delete_delay_ms
+                self.page.events.append("image-delete-start")
+            else:
+                self.page.modal_images.pop(self.index)
+                self.page.events.append("image-delete-complete")
             return
         if self.kind == "modal_close":
             self.page.modal = None
@@ -644,11 +680,22 @@ class _ProshopLocator:
             self.page.events.append(f"tag-enter:{tag}")
         self.page.tag_input_value = ""
 
-    def set_input_files(self, paths: Sequence[str]) -> None:
+    def set_input_files(self, paths: str | Sequence[str]) -> None:
         if self.kind != "image_file_input" or self.page.modal != "image":
             raise AssertionError("File upload requested outside the image edit modal")
-        self.page.modal_images = list(paths)
-        self.page.events.append("image-files-set")
+        selected = [paths] if isinstance(paths, str) else list(paths)
+        if len(selected) != 1:
+            raise AssertionError("PC Proshop fixture accepts images one at a time")
+        path = str(selected[0])
+        self.page.events.append(f"image-file-selected:{Path(path).name}")
+        if self.page.image_upload_delay_ms:
+            self.page.pending_image_upload = path
+            self.page.image_upload_remaining_ms = self.page.image_upload_delay_ms
+        else:
+            self.page.modal_images.append(path)
+            self.page.uploaded_file_order.append(path)
+            self.page.image_done_remaining_ms = self.page.image_done_enable_delay_ms
+            self.page.events.append("image-upload-complete")
 
     def get_attribute(self, name: str) -> str | None:
         if self.kind == "option" and name == "data-selected":
@@ -660,6 +707,12 @@ class _ProshopLocator:
         return None
 
     def is_enabled(self) -> bool:
+        if self.kind == "role_button" and self.target == PROSHOP_IMAGE_DONE_LABEL:
+            return (
+                self.page.modal == "image"
+                and self.page.pending_image_upload is None
+                and self.page.image_done_remaining_ms <= 0
+            )
         return self.count() == 1
 
     def is_visible(self) -> bool:
@@ -914,7 +967,9 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     assert page.events.index("tag-delete:브랜드") < page.events.index(
         f"tag-enter:{expected_tags[0]}"
     )
-    assert page.events.index("image-modal-open") < page.events.index("image-files-set")
+    assert page.events.index("image-modal-open") < page.events.index(
+        "image-file-selected:front.jpg"
+    )
     assert page.events.index("save-confirm-open") < page.events.index("save-complete")
     assert page.events[-1] == "navigate-manage" or page.events[-1].startswith("modal-close")
 
@@ -950,6 +1005,74 @@ def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:
     assert not any(event.startswith("image-") for event in page.events)
     assert page.rows[0].hidden is True
     assert page.unhide_clicks == 0
+
+
+def test_image_modal_upload_waits_for_each_file_in_source_order(
+    tmp_path: Path,
+) -> None:
+    image_paths = tuple(tmp_path / f"ordered-{index}.jpg" for index in range(3))
+    for path in image_paths:
+        path.write_bytes(b"fixture image")
+    sku = Sku(
+        sku_id="sku-proshop-ordered-images",
+        sku_code="BJ-PROSHOP-ORDERED-IMAGES",
+        content_uid="proshop-ordered-images-content",
+        state=SkuState.LISTED,
+        title="Ordered fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        description="Fixture ordered image description with enough characters.",
+        base_list_price_krw=31_000,
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-ordered-images",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELISTED,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        image_upload_delay_ms=450,
+        image_delete_delay_ms=250,
+        image_done_enable_delay_ms=350,
+    )
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, image_paths, update_images=True)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.uploaded_file_order == [str(path) for path in image_paths]
+    assert page.rows[0].images == [str(path) for path in image_paths]
+    assert page.events.count("image-delete-complete") == 2
+    selected = [
+        event.removeprefix("image-file-selected:")
+        for event in page.events
+        if event.startswith("image-file-selected:")
+    ]
+    assert selected == [path.name for path in image_paths]
+    completed_positions = [
+        index
+        for index, event in enumerate(page.events)
+        if event == "image-upload-complete"
+    ]
+    selected_positions = [
+        index
+        for index, event in enumerate(page.events)
+        if event.startswith("image-file-selected:")
+    ]
+    assert all(
+        selected_position < completed_position
+        for selected_position, completed_position in zip(
+            selected_positions, completed_positions, strict=True
+        )
+    )
+    assert page.events.index("image-upload-complete", completed_positions[-1]) < (
+        page.events.index("image-done")
+    )
+    assert page.waited_ms >= 3 * 450
 
 
 def test_unchanged_description_closes_modal_and_continues_to_dirty_images(
