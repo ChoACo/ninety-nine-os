@@ -1,0 +1,100 @@
+<!-- Sanitized snapshot of the authenticated PC Proshop edit-mode DOM verified for PR-6.4. -->
+<div id="root">
+  <table>
+    <thead>
+      <tr>
+        <th role="columnheader"></th>
+        <th role="columnheader">상품번호</th>
+        <th role="columnheader">상품명</th>
+        <th role="columnheader">이미지</th>
+        <th role="columnheader">가격</th>
+        <th role="columnheader">상품 설명</th>
+        <th role="columnheader">검색태그</th>
+        <th role="columnheader">상품숨김</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr role="row">
+        <td role="cell"><input type="checkbox" title="Toggle Row Selected"></td>
+        <td role="cell"><button type="button">900000001</button></td>
+        <td role="cell"><form><input type="text" name="name" maxlength="100" value="Fixture jacket"></form></td>
+        <td role="cell">
+          <button type="button" aria-label="이미지 보기"><img alt="" src="fixture-front.jpg"></button>
+          <button type="button">수정</button>
+        </td>
+        <td role="cell"><form><input type="text" name="price" maxlength="11" value="31,000"></form></td>
+        <td role="cell"><input type="text" value="Fixture description"><button type="button">수정</button></td>
+        <td role="cell">
+          <form><div>
+            <button type="button">#브랜드<svg aria-hidden="true"></svg></button>
+            <button type="button">#자켓<svg aria-hidden="true"></svg></button>
+            <button type="button">#남성의류<svg aria-hidden="true"></svg></button>
+            <button type="button">#베이지<svg aria-hidden="true"></svg></button>
+            <button type="button">#패션<svg aria-hidden="true"></svg></button>
+          </div></form>
+        </td>
+        <td role="cell"><button type="button" value="PRODUCT_UNHIDDEN">숨김해제</button></td>
+      </tr>
+      <tr role="row">
+        <td role="cell"><input type="checkbox" title="Toggle Row Selected"></td>
+        <td role="cell"><button type="button">900000002</button></td>
+        <td role="cell"><form><input type="text" name="name" maxlength="100" value="Visible fixture item"></form></td>
+        <td role="cell">
+          <button type="button" aria-label="이미지 보기"><img alt="" src="fixture-visible.jpg"></button>
+          <button type="button">수정</button>
+        </td>
+        <td role="cell"><form><input type="text" name="price" maxlength="11" value="20,000"></form></td>
+        <td role="cell"><input type="text" value="Visible description"><button type="button">수정</button></td>
+        <td role="cell">
+          <form><div>
+            <input autocomplete="off" maxlength="9" placeholder="태그입력" type="text" name="keyword" value="">
+          </div></form>
+        </td>
+        <td role="cell"><button type="button" value="PRODUCT_HIDDEN">상품숨김</button></td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="pagination">
+    <p>총 2개<span>중</span></p>
+    <p>1-2</p>
+    <button type="button" disabled>이전</button>
+    <button type="button" disabled>다음</button>
+  </div>
+  <button type="button">편집모드 나가기</button>
+  <button type="submit">선택한 상품 저장하기</button>
+</div>
+
+<!-- Verified modal fragments; test harness mounts one at a time after the row action. -->
+<div id="image-edit-modal" hidden>
+  <section>
+    <header>
+      <h1>상품 이미지 수정</h1>
+      <button type="button" area-label="닫기"></button>
+    </header>
+    <div>
+      <button type="button" aria-label="이미지 삭제"></button>
+      <button type="button" aria-label="이미지 삭제"></button>
+      <input accept="image/jpeg,image/png,image/gif" multiple type="file">
+    </div>
+    <footer><button type="submit">업로드 완료하기</button></footer>
+  </section>
+</div>
+
+<div id="description-edit-modal" hidden>
+  <section>
+    <header>
+      <h1>상품 설명 수정</h1>
+      <button type="button" area-label="닫기"></button>
+    </header>
+    <textarea name="description" maxlength="2500"></textarea>
+    <footer><button type="submit">수정 완료하기</button></footer>
+  </section>
+</div>
+
+<div id="save-confirmation-modal" hidden>
+  <section>
+    <p>선택하신 상품 1개의 수정/편집내용을 저장하시겠습니까?</p>
+    <button type="button">취소</button>
+    <button type="button">저장완료</button>
+  </section>
+</div>

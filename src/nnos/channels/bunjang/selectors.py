@@ -6,7 +6,6 @@ BULK_UPLOAD_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/uplo
 # Backwards-compatible name used by channel routing and existing integrations.
 DEFAULT_BUNJANG_URL = BULK_UPLOAD_URL
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
-BUNJANG_PRODUCT_EDIT_URL_TEMPLATE = "https://m.bunjang.co.kr/products/{pid}/edit"
 IMAGE_UPLOAD_POPUP_MARKER = "image-upload?from=after-excel"
 PROSHOP_BULK_NAV_SELECTOR = 'nav a[href="/proshop/feature/mass-upload"]'
 GRID_ROWS_SELECTOR = '.ht_master table.htCore tbody tr[role="row"]'
@@ -43,22 +42,28 @@ UNHIDDEN_STATUS_LABEL = "숨김해제"
 ALL_HIDDEN_STATUS_LABEL = "전체"
 UNHIDE_PRODUCT_SELECTOR = 'button[value="PRODUCT_UNHIDDEN"]'
 DELETE_PRODUCT_SELECTOR = 'button[value="PRODUCT_DELETE"]'
-EDIT_MEDIA_DELETE_SELECTOR = 'button[aria-label="미디어 삭제"]'
-EDIT_MEDIA_INPUT_SELECTOR = (
-    'input#media-input[type="file"][multiple][accept="image/jpeg, image/png"]'
+
+# Selectors below are captured from the authenticated PC Proshop edit-mode DOM.
+PROSHOP_DESCRIPTION_MODAL_HEADING = "상품 설명 수정"
+PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR = 'textarea[name="description"]'
+PROSHOP_DESCRIPTION_DONE_LABEL = "수정 완료하기"
+PROSHOP_IMAGE_MODAL_HEADING = "상품 이미지 수정"
+PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR = 'button[aria-label="이미지 삭제"]'
+PROSHOP_IMAGE_FILE_INPUT_SELECTOR = (
+    'input[type="file"][multiple][accept="image/jpeg,image/png,image/gif"]'
 )
-EDIT_MEDIA_ITEMS_SELECTOR = 'div[role="button"][aria-roledescription="sortable"] img[alt="media"]'
-EDIT_TITLE_INPUT_SELECTOR = 'input[name="common.name"]'
-EDIT_PRICE_INPUT_SELECTOR = 'input[placeholder="가격을 입력해 주세요"]'
-EDIT_DESCRIPTION_INPUT_SELECTOR = "textarea"
-EDIT_TAG_INPUT_SELECTOR = 'input[placeholder="태그를 입력해 주세요 (최대 5개)"]'
-EDIT_TAG_DELETE_SELECTOR = 'button[class*="_cancelButton_"][aria-label$=" 삭제"]'
-EDIT_SAVE_LABEL = "수정하기"
+PROSHOP_IMAGE_DONE_LABEL = "업로드 완료하기"
+PROSHOP_TAG_BUTTON_SELECTOR = 'button[type="button"]'
+PROSHOP_TAG_INPUT_SELECTOR = (
+    'input[type="text"][name="keyword"][placeholder="태그입력"][maxlength="9"]'
+)
+PROSHOP_MODAL_CLOSE_SELECTOR = 'button[area-label="닫기"]'
+PROSHOP_SAVE_DONE_LABEL = "저장완료"
+PROSHOP_HIDDEN_ACTION_COLUMN_LABEL = "상품숨김"
 
 __all__ = [
     "ADD_PHOTOS_LABEL",
     "BUNJANG_MANAGE_URL",
-    "BUNJANG_PRODUCT_EDIT_URL_TEMPLATE",
     "BULK_UPLOAD_URL",
     "DEFAULT_BUNJANG_URL",
     "EDIT_MODE_EXIT_LABEL",
@@ -81,15 +86,18 @@ __all__ = [
     "ALL_HIDDEN_STATUS_LABEL",
     "UNHIDE_PRODUCT_SELECTOR",
     "DELETE_PRODUCT_SELECTOR",
-    "EDIT_MEDIA_DELETE_SELECTOR",
-    "EDIT_MEDIA_INPUT_SELECTOR",
-    "EDIT_MEDIA_ITEMS_SELECTOR",
-    "EDIT_TITLE_INPUT_SELECTOR",
-    "EDIT_PRICE_INPUT_SELECTOR",
-    "EDIT_DESCRIPTION_INPUT_SELECTOR",
-    "EDIT_TAG_INPUT_SELECTOR",
-    "EDIT_TAG_DELETE_SELECTOR",
-    "EDIT_SAVE_LABEL",
+    "PROSHOP_DESCRIPTION_MODAL_HEADING",
+    "PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR",
+    "PROSHOP_DESCRIPTION_DONE_LABEL",
+    "PROSHOP_IMAGE_MODAL_HEADING",
+    "PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR",
+    "PROSHOP_IMAGE_FILE_INPUT_SELECTOR",
+    "PROSHOP_IMAGE_DONE_LABEL",
+    "PROSHOP_TAG_BUTTON_SELECTOR",
+    "PROSHOP_TAG_INPUT_SELECTOR",
+    "PROSHOP_MODAL_CLOSE_SELECTOR",
+    "PROSHOP_SAVE_DONE_LABEL",
+    "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",
     "MANAGE_CELLS_SELECTOR",
     "MANAGE_HEADERS_SELECTOR",
     "MANAGE_NAME_INPUT_SELECTOR",

@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,20 +27,10 @@ from nnos.channels.bunjang.selectors import (
     ALL_HIDDEN_STATUS_LABEL,
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
-    BUNJANG_PRODUCT_EDIT_URL_TEMPLATE,
     DEFAULT_BUNJANG_URL,
     DELETE_PRODUCT_SELECTOR,
-    EDIT_DESCRIPTION_INPUT_SELECTOR,
-    EDIT_MEDIA_DELETE_SELECTOR,
-    EDIT_MEDIA_INPUT_SELECTOR,
-    EDIT_MEDIA_ITEMS_SELECTOR,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
-    EDIT_PRICE_INPUT_SELECTOR,
-    EDIT_SAVE_LABEL,
-    EDIT_TAG_DELETE_SELECTOR,
-    EDIT_TAG_INPUT_SELECTOR,
-    EDIT_TITLE_INPUT_SELECTOR,
     EXCEL_UPLOAD_INPUT_SELECTOR,
     GRID_IMAGE_CELL_SELECTOR,
     GRID_ROWS_SELECTOR,
@@ -63,6 +53,18 @@ from nnos.channels.bunjang.selectors import (
     MASS_UPLOAD_HEADING,
     NEXT_PAGE_SELECTOR,
     POSSIBLE_LABEL,
+    PROSHOP_DESCRIPTION_DONE_LABEL,
+    PROSHOP_DESCRIPTION_MODAL_HEADING,
+    PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
+    PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+    PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR,
+    PROSHOP_IMAGE_DONE_LABEL,
+    PROSHOP_IMAGE_FILE_INPUT_SELECTOR,
+    PROSHOP_IMAGE_MODAL_HEADING,
+    PROSHOP_MODAL_CLOSE_SELECTOR,
+    PROSHOP_SAVE_DONE_LABEL,
+    PROSHOP_TAG_BUTTON_SELECTOR,
+    PROSHOP_TAG_INPUT_SELECTOR,
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
@@ -87,6 +89,28 @@ QUEUE_EMPTY_TIMEOUT_MS = 120_000
 IMPORT_POLL_INTERVAL_MS = 200
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BunjangEditItem:
+    """One ledger SKU and its already ordered media for a PC Proshop edit batch."""
+
+    listing: ChannelListing
+    sku: Sku
+    media_paths: tuple[Path, ...] = ()
+    update_images: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedBunjangEdit:
+    item: BunjangEditItem
+    remote_id: str
+    title: str
+    price_krw: int
+    description: str
+    tags: tuple[str, ...]
+    image_paths: tuple[Path, ...]
+    update_images: bool
 
 
 def image_chunks(
@@ -732,203 +756,618 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         *,
         update_images: bool = True,
     ) -> MutationOutcome:
-        """Update captured edit-form fields only; listing visibility is never changed here."""
-        remote_id = listing.remote_listing_id
-        if not remote_id or not remote_id.isdigit():
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail="번개장터 원격 상품번호가 없어 전체 수정을 진행하지 않았습니다.",
-            )
-        if sku.sku_id != listing.sku_id:
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail="상품 원장 SKU와 번개장터 등록 SKU가 일치하지 않습니다.",
-            )
+        """Keep the legacy single-item API on the verified page-save workflow."""
+        item = BunjangEditItem(
+            listing=listing,
+            sku=sku,
+            media_paths=tuple(Path(path) for path in media_paths),
+            update_images=update_images,
+        )
+        return self.update_listings_in_proshop_edit_mode((item,)).get(
+            sku.sku_id,
+            MutationOutcome.quarantine_reconcile(
+                remote_listing_id=listing.remote_listing_id,
+                error_detail="번개장터 편집 결과를 SKU와 연결하지 못했습니다.",
+            ),
+        )
 
-        title = normalize_product_title(sku.title, max_length=40)
-        description = str(sku.description)
-        price = sku.base_list_price_krw
-        tags = build_bunjang_hashtags(
-            brand=sku.brand,
-            category=sku.category,
-            title=title,
-            material=sku.material,
-            features=sku.attributes.get("features", ()),
-            gender_target=sku.gender_target,
-            hashtags=sku.attributes.get("hashtags", ()),
-        )[:5]
-        image_paths = [Path(path) for path in media_paths] if update_images else []
-        if update_images and not image_paths:
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail="사진 수정이 요청됐지만 업로드할 원장 사진이 없습니다.",
+    def update_listings_in_proshop_edit_mode(
+        self,
+        items: Sequence[BunjangEditItem],
+        *,
+        page_saved_callback: Callable[
+            [Sequence[BunjangEditItem], Mapping[str, MutationOutcome]],
+            Mapping[str, MutationOutcome] | None,
+        ]
+        | None = None,
+    ) -> dict[str, MutationOutcome]:
+        """Edit exact PID rows in PC Proshop and save each affected page once.
+
+        The status column is read only for a before/after invariant. This method
+        never clicks either row-level ``상품숨김`` or ``숨김해제`` controls.
+        """
+        if not items:
+            return {}
+        outcomes: dict[str, MutationOutcome] = {}
+        prepared_by_pid: dict[str, _PreparedBunjangEdit] = {}
+        for item in items:
+            sku_id = item.sku.sku_id
+            remote_id = item.listing.remote_listing_id
+            if not remote_id or not remote_id.isdigit():
+                outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail="번개장터 원격 상품번호가 없어 전체 수정을 진행하지 않았습니다.",
+                )
+                continue
+            if sku_id != item.listing.sku_id:
+                outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail="상품 원장 SKU와 번개장터 등록 SKU가 일치하지 않습니다.",
+                )
+                continue
+            if remote_id in prepared_by_pid:
+                outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail="한 번개장터 페이지 배치에 중복 PID가 있습니다.",
+                )
+                continue
+            title = normalize_product_title(item.sku.title, max_length=40)
+            description = str(item.sku.description)
+            price = item.sku.base_list_price_krw
+            tags = tuple(
+                build_bunjang_hashtags(
+                    brand=item.sku.brand,
+                    category=item.sku.category,
+                    title=title,
+                    material=item.sku.material,
+                    features=item.sku.attributes.get("features", ()),
+                    gender_target=item.sku.gender_target,
+                    hashtags=item.sku.attributes.get("hashtags", ()),
+                )[:5]
             )
-        if update_images and image_paths:
-            if len(image_paths) > IMAGE_LIMIT_PER_PRODUCT:
-                return MutationOutcome.quarantine_reconcile(
+            image_paths = tuple(Path(path) for path in item.media_paths)
+            if item.update_images and not image_paths:
+                outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=remote_id,
+                    error_detail="사진 수정이 요청됐지만 업로드할 원장 사진이 없습니다.",
+                )
+                continue
+            if item.update_images and image_paths:
+                if len(image_paths) > IMAGE_LIMIT_PER_PRODUCT:
+                    outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                        remote_listing_id=remote_id,
+                        error_detail=(
+                            f"번개장터 상품 사진은 최대 {IMAGE_LIMIT_PER_PRODUCT}장까지 "
+                            "수정할 수 있습니다."
+                        ),
+                    )
+                    continue
+                missing = [path for path in image_paths if not path.is_file()]
+                if missing:
+                    outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                        remote_listing_id=remote_id,
+                        error_detail=f"업로드할 상품 사진을 찾을 수 없습니다: {missing[0]}",
+                    )
+                    continue
+                unsupported = [
+                    path
+                    for path in image_paths
+                    if path.suffix.casefold() not in {".jpg", ".jpeg", ".png", ".gif"}
+                ]
+                if unsupported:
+                    outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
+                        remote_listing_id=remote_id,
+                        error_detail=(
+                            "번개장터 수정 화면에서 지원되지 않는 사진 형식입니다: "
+                            f"{unsupported[0]}"
+                        ),
+                    )
+                    continue
+            if (
+                len(title) < 2
+                or price < 500
+                or not 10 <= len(description.strip()) <= 2_500
+                or len(tags) > 5
+                or any(not tag or len(tag) > 9 for tag in tags)
+            ):
+                outcomes[sku_id] = MutationOutcome.quarantine_reconcile(
                     remote_listing_id=remote_id,
                     error_detail=(
-                        f"번개장터 상품 사진은 최대 {IMAGE_LIMIT_PER_PRODUCT}장까지 "
-                        "수정할 수 있습니다."
+                        "번개장터 상품명·가격·설명·태그 원장 값이 편집모드 입력 기준에 "
+                        "맞지 않습니다."
                     ),
                 )
-            missing = [path for path in image_paths if not path.is_file()]
-            if missing:
-                return MutationOutcome.quarantine_reconcile(
-                    remote_listing_id=remote_id,
-                    error_detail=f"업로드할 상품 사진을 찾을 수 없습니다: {missing[0]}",
-                )
-            unsupported = [
-                path
-                for path in image_paths
-                if path.suffix.casefold() not in {".jpg", ".jpeg", ".png"}
-            ]
-            if unsupported:
-                return MutationOutcome.quarantine_reconcile(
-                    remote_listing_id=remote_id,
-                    error_detail=(
-                        "번개장터 수정 화면에서 지원되지 않는 사진 형식입니다: "
-                        f"{unsupported[0]}"
-                    ),
-                )
-        if (
-            len(title) < 2
-            or not title
-            or price < 500
-            or not 10 <= len(description.strip()) <= 2_500
-        ):
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail=(
-                    "번개장터 상품명·가격·설명 원장 값이 수정 화면의 입력 기준에 "
-                    "맞지 않습니다."
-                ),
+                continue
+            prepared_by_pid[remote_id] = _PreparedBunjangEdit(
+                item=item,
+                remote_id=remote_id,
+                title=title,
+                price_krw=price,
+                description=description,
+                tags=tags,
+                image_paths=image_paths,
+                update_images=bool(item.update_images),
             )
 
-        edit_url = BUNJANG_PRODUCT_EDIT_URL_TEMPLATE.format(pid=remote_id)
-        attempted = False
-        page: Any = None
+        pending = dict(prepared_by_pid)
+        if not pending:
+            return outcomes
+
+        page: Any | None = None
+        page_save_attempted = False
         try:
-            with self.transport.acquire_session("bunjang_update_listing_full"):
+            with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                if page.url != edit_url:
-                    page.goto(edit_url)
-                title_input = page.locator(EDIT_TITLE_INPUT_SELECTOR)
-                price_input = page.locator(EDIT_PRICE_INPUT_SELECTOR)
-                description_input = page.locator(EDIT_DESCRIPTION_INPUT_SELECTOR)
-                tag_input = page.locator(EDIT_TAG_INPUT_SELECTOR)
-                for label, locator in (
-                    ("상품명", title_input),
-                    ("가격", price_input),
-                    ("설명", description_input),
-                    ("태그", tag_input),
-                ):
-                    if locator.count() != 1:
-                        raise RuntimeError(
-                            f"실제 상품 수정 화면의 {label} 입력란을 찾지 못했습니다."
-                        )
-                save_button = page.get_by_role("button", name=EDIT_SAVE_LABEL, exact=True)
-                if save_button.count() != 1:
-                    raise RuntimeError("실제 상품 수정 화면의 수정하기 버튼을 찾지 못했습니다.")
+                page.goto(BUNJANG_MANAGE_URL)
+                self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL)
+                columns = self._manage_edit_columns(page)
 
-                title_input.fill(title)
-                price_input.fill(f"{price:,}")
-                description_input.fill(description)
-                if (
-                    title_input.input_value() != title
-                    or self._parse_krw(price_input.input_value()) != price
-                    or description_input.input_value() != description
-                ):
-                    raise RuntimeError("상품명·가격·설명 입력값 검증에 실패했습니다.")
-
-                # Only the tag-specific remove controls have an aria-label ending
-                # in " 삭제"; media removal controls have their own captured label.
-                tag_removers = page.locator(EDIT_TAG_DELETE_SELECTOR)
-                for _ in range(tag_removers.count()):
-                    tag_removers.first.click()
-                if tag_removers.count() != 0:
-                    raise RuntimeError("기존 태그를 모두 지우지 못했습니다.")
-                for tag in tags:
-                    tag_input.fill(tag)
-                    tag_input.press("Enter")
-                tag_labels = tag_removers.evaluate_all(
-                    "elements => elements.map(element => "
-                    "element.getAttribute('aria-label').replace(/ 삭제$/, ''))"
+                edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+                exit_button = page.get_by_role(
+                    "button", name=EDIT_MODE_EXIT_LABEL, exact=True
                 )
-                if tag_labels != tags:
-                    raise RuntimeError("원장 태그를 수정 화면에 모두 입력하지 못했습니다.")
+                if edit_button.count() == 1:
+                    edit_button.click()
+                elif exit_button.count() != 1:
+                    raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
+                self._wait_for_visible_heading(page, "상품 등록/조회/수정")
+                self._wait_for_edit_mode(page)
 
-                images_updated = bool(update_images and image_paths)
-                if images_updated:
-                    media_removers = page.locator(EDIT_MEDIA_DELETE_SELECTOR)
-                    for _ in range(media_removers.count()):
-                        media_removers.first.click()
-                    if media_removers.count() != 0:
-                        raise RuntimeError("기존 상품 사진을 모두 제거하지 못했습니다.")
-                    upload_input = page.locator(EDIT_MEDIA_INPUT_SELECTOR)
-                    if upload_input.count() != 1:
+                previous_signature: tuple[str, ...] | None = None
+                for page_number in range(MAX_MANAGE_PAGES):
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
                         raise RuntimeError(
-                            "실제 상품 수정 화면의 사진 업로드 입력란을 찾지 못했습니다."
+                            "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
                         )
-                    upload_input.set_input_files([str(path) for path in image_paths])
-                    media_items = page.locator(EDIT_MEDIA_ITEMS_SELECTOR)
-                    if media_items.count() != len(image_paths):
-                        raise RuntimeError(
-                            "업로드한 상품 사진 개수를 화면에서 확인하지 못했습니다."
+                    total, _start, end, counter_text = counter
+                    rows = page.locator(MANAGE_ROWS_SELECTOR)
+                    visible_ids = [
+                        self._manage_row_id(rows.nth(index), columns)
+                        for index in range(rows.count())
+                    ]
+                    page_signature = tuple(visible_ids)
+                    if not page_signature or page_signature == previous_signature:
+                        raise RuntimeError("편집모드 페이지가 반복되어 PID 탐색을 중단했습니다.")
+                    previous_signature = page_signature
+                    page_items = [
+                        pending[remote_id]
+                        for remote_id in visible_ids
+                        if remote_id in pending
+                    ]
+                    if page_items:
+                        before_hidden = {
+                            prepared.remote_id: self._row_hidden_action(
+                                self._find_manage_row(page, prepared.remote_id, columns),
+                                columns,
+                            )
+                            for prepared in page_items
+                        }
+                        for prepared in page_items:
+                            row = self._find_manage_row(page, prepared.remote_id, columns)
+                            if row is None:
+                                raise RuntimeError(
+                                    f"현재 페이지의 PID {prepared.remote_id} 행을 "
+                                    "다시 찾지 못했습니다."
+                                )
+                            self._edit_proshop_row(
+                                page, row, columns, prepared
+                            )
+                        self._select_only_edit_rows(page, columns, page_items)
+                        page_save_attempted = True
+                        self._save_proshop_edit_page(page, len(page_items))
+                        self._verify_proshop_page(
+                            page, columns, page_items, before_hidden
                         )
+                        page_outcomes = {
+                            prepared.item.sku.sku_id: MutationOutcome.verified_ok(
+                                remote_listing_id=prepared.remote_id,
+                                updated_price_krw=prepared.price_krw,
+                                detail=(
+                                    "PC 프로상점 편집모드에서 페이지 단위 저장 및 "
+                                    "숨김 상태 유지를 확인했습니다."
+                                ),
+                                metadata={
+                                    "updated_images": prepared.update_images,
+                                    "updated_tag_count": len(prepared.tags),
+                                    "page_range": counter_text,
+                                    "hidden_action": before_hidden[prepared.remote_id],
+                                },
+                            )
+                            for prepared in page_items
+                        }
+                        if page_saved_callback is not None:
+                            callback_result = page_saved_callback(
+                                tuple(prepared.item for prepared in page_items),
+                                page_outcomes,
+                            )
+                            if callback_result is not None:
+                                page_outcomes = dict(callback_result)
+                        outcomes.update(page_outcomes)
+                        for prepared in page_items:
+                            pending.pop(prepared.remote_id, None)
+                        page_save_attempted = False
 
-                # Deliberately do not touch hidden/unhidden controls on this form.
-                attempted = True
-                save_button.click()
-                page.goto(edit_url)
-                page.wait_for_load_state("domcontentloaded", timeout=30_000)
-                title_input = page.locator(EDIT_TITLE_INPUT_SELECTOR)
-                price_input = page.locator(EDIT_PRICE_INPUT_SELECTOR)
-                description_input = page.locator(EDIT_DESCRIPTION_INPUT_SELECTOR)
-                if (
-                    title_input.count() != 1
-                    or price_input.count() != 1
-                    or description_input.count() != 1
-                ):
-                    raise RuntimeError(
-                        "저장 후 상품 수정 화면을 다시 열어 값을 검증하지 못했습니다."
-                    )
-                persisted_tags = page.locator(EDIT_TAG_DELETE_SELECTOR)
-                persisted_tag_labels = persisted_tags.evaluate_all(
-                    "elements => elements.map(element => "
-                    "element.getAttribute('aria-label').replace(/ 삭제$/, ''))"
-                )
-                if (
-                    title_input.input_value() != title
-                    or self._parse_krw(price_input.input_value()) != price
-                    or description_input.input_value() != description
-                    or persisted_tag_labels != tags
-                ):
-                    raise RuntimeError(
-                        "저장 후 상품명·가격·설명·태그의 원격 반영을 확인하지 못했습니다."
-                    )
-                if (
-                    images_updated
-                    and page.locator(EDIT_MEDIA_ITEMS_SELECTOR).count() != len(image_paths)
-                ):
-                    raise RuntimeError("저장 후 원격 상품 사진 개수를 확인하지 못했습니다.")
-                return MutationOutcome.verified_ok(
-                    remote_listing_id=remote_id,
-                    updated_price_krw=price,
-                    detail="번개장터 전체 수정 저장 후 원격 편집 화면에서 반영을 확인했습니다.",
-                    metadata={"updated_images": images_updated, "updated_tag_count": len(tags)},
-                )
+                    if not pending:
+                        break
+                    if end >= total:
+                        raise RuntimeError(
+                            "전체 관리 페이지를 순회했지만 일부 번개장터 PID를 찾지 못했습니다: "
+                            + ", ".join(item.remote_id for item in pending.values())
+                        )
+                    self._advance_manage_page(page, counter_text)
+                    if page_number == MAX_MANAGE_PAGES - 1:
+                        raise RuntimeError("편집모드 페이지 순회 안전 한도에 도달했습니다.")
         except Exception as exc:
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail=(
-                    f"번개장터 전체 수정 {'후' if attempted else '전'} 검증 실패 "
-                    f"(현재 URL={self._page_url(page)}): {exc}"
-                ),
-                forensic_bundle=self._mutation_forensics("bunjang_update_listing_full_failed"),
-                metadata={"updated_images": bool(update_images and image_paths)},
+            if page is not None:
+                self._dismiss_proshop_save_confirmation(page)
+                # Navigation is a GET and discards only unsaved browser-local edits.
+                # It never invokes the final 저장완료 action.
+                try:
+                    page.goto(BUNJANG_MANAGE_URL)
+                except Exception:
+                    pass
+            attempted_text = "저장 후" if page_save_attempted else "저장 전"
+            error = (
+                f"번개장터 프로상점 페이지 일괄 수정 {attempted_text} 검증 실패 "
+                f"(현재 URL={self._page_url(page)}): {exc}"
             )
+            for prepared in pending.values():
+                outcomes[prepared.item.sku.sku_id] = MutationOutcome.quarantine_reconcile(
+                    remote_listing_id=prepared.remote_id,
+                    error_detail=error,
+                    forensic_bundle=self._mutation_forensics(
+                        "bunjang_proshop_edit_mode_failed"
+                    ),
+                    metadata={"save_attempted": page_save_attempted},
+                )
+        return outcomes
+
+    @staticmethod
+    def _manage_edit_columns(page: Any) -> dict[str, int]:
+        if page.locator(MANAGE_TABLE_SELECTOR).count() != 1:
+            raise RuntimeError("편집모드 상품 관리 테이블을 정확히 하나 확인하지 못했습니다.")
+        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        labels = [
+            headers.nth(index).inner_text().strip()
+            for index in range(headers.count())
+        ]
+        required = (
+            "상품번호",
+            "상품명",
+            "이미지",
+            "가격",
+            "상품 설명",
+            "검색태그",
+            PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+        )
+        if any(labels.count(label) != 1 for label in required):
+            raise RuntimeError(
+                f"편집모드 관리 테이블 열이 확인된 DOM 계약과 다릅니다: {labels!r}"
+            )
+        return {label: labels.index(label) for label in required}
+
+    @staticmethod
+    def _manage_row_id(row: Any, columns: Mapping[str, int]) -> str:
+        cells = row.locator(MANAGE_CELLS_SELECTOR)
+        return str(cells.nth(columns["상품번호"]).inner_text()).strip()
+
+    @staticmethod
+    def _row_hidden_action(row: Any, columns: Mapping[str, int]) -> str:
+        if row is None:
+            raise RuntimeError("숨김 상태를 기록할 PID 행이 없습니다.")
+        cell = row.locator(MANAGE_CELLS_SELECTOR).nth(
+            columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL]
+        )
+        hidden = cell.locator(UNHIDE_PRODUCT_SELECTOR)
+        visible = cell.locator('button[value="PRODUCT_HIDDEN"]')
+        if hidden.count() == 1 and visible.count() == 0:
+            return "hidden"
+        if visible.count() == 1 and hidden.count() == 0:
+            return "visible"
+        raise RuntimeError("대상 행의 기존 숨김 상태 컨트롤을 명확히 읽지 못했습니다.")
+
+    @staticmethod
+    def _wait_for_edit_mode(page: Any) -> None:
+        exit_button = page.get_by_role("button", name=EDIT_MODE_EXIT_LABEL, exact=True)
+        wait_for = getattr(exit_button, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="visible", timeout=15_000)
+        elif exit_button.count() != 1:
+            raise RuntimeError("편집모드 활성 상태를 확인하지 못했습니다.")
+
+    @staticmethod
+    def _tag_button_values(tag_cell: Any) -> list[str]:
+        buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
+        return [
+            text.strip().removeprefix("#")
+            for text in buttons.all_text_contents()
+            if text.strip()
+        ]
+
+    @staticmethod
+    def _wait_for_modal_close(page: Any, heading: str) -> None:
+        locator = page.get_by_role("heading", name=heading, exact=True)
+        wait_for = getattr(locator, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="detached", timeout=20_000)
+        elif locator.count():
+            raise RuntimeError(f"{heading} 모달이 닫히지 않았습니다.")
+
+    def _edit_proshop_row(
+        self,
+        page: Any,
+        row: Any,
+        columns: Mapping[str, int],
+        prepared: _PreparedBunjangEdit,
+    ) -> None:
+        cells = row.locator(MANAGE_CELLS_SELECTOR)
+        title_cell = cells.nth(columns["상품명"])
+        price_cell = cells.nth(columns["가격"])
+        title_input = title_cell.locator(MANAGE_NAME_INPUT_SELECTOR)
+        price_input = price_cell.locator(MANAGE_PRICE_INPUT_SELECTOR)
+        if title_input.count() != 1 or price_input.count() != 1:
+            raise RuntimeError(
+                f"PID {prepared.remote_id}의 인라인 상품명/가격 입력칸을 확인하지 못했습니다."
+            )
+        title_input.fill(prepared.title)
+        price_input.fill(f"{prepared.price_krw:,}")
+        if (
+            title_input.input_value() != prepared.title
+            or self._parse_krw(price_input.input_value()) != prepared.price_krw
+        ):
+            raise RuntimeError(f"PID {prepared.remote_id}의 상품명/가격 입력 검증 실패")
+
+        description_cell = cells.nth(columns["상품 설명"])
+        description_edit = description_cell.get_by_role(
+            "button", name="수정", exact=True
+        )
+        if description_edit.count() != 1:
+            raise RuntimeError(f"PID {prepared.remote_id}의 상품 설명 수정 버튼을 찾지 못했습니다.")
+        description_edit.click()
+        self._wait_for_visible_heading(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+        description = page.locator(PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR)
+        if description.count() != 1:
+            raise RuntimeError("상품 설명 수정 모달의 textarea를 찾지 못했습니다.")
+        description.fill(prepared.description)
+        if description.input_value() != prepared.description:
+            raise RuntimeError(f"PID {prepared.remote_id}의 설명 입력 검증 실패")
+        description_done = page.get_by_role(
+            "button", name=PROSHOP_DESCRIPTION_DONE_LABEL, exact=True
+        )
+        if description_done.count() != 1 or not description_done.is_enabled():
+            raise RuntimeError("상품 설명 수정 완료하기 버튼을 사용할 수 없습니다.")
+        description_done.click()
+        self._wait_for_modal_close(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+
+        tag_cell = cells.nth(columns["검색태그"])
+        tag_buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
+        while tag_buttons.count():
+            before = tag_buttons.count()
+            tag_buttons.first.click()
+            if tag_buttons.count() >= before:
+                raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그 삭제 실패")
+        if tag_buttons.count() != 0:
+            raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그가 남아 있습니다.")
+        for tag_index, tag in enumerate(prepared.tags):
+            if len(tag) > 9:
+                raise RuntimeError("번개장터 검색태그는 9자 이하여야 합니다.")
+            tag_input = tag_cell.locator(PROSHOP_TAG_INPUT_SELECTOR)
+            if tag_input.count() != 1:
+                raise RuntimeError(
+                    f"PID {prepared.remote_id}의 태그 입력란을 찾지 못했습니다."
+                )
+            tag_input.fill(tag)
+            tag_input.press("Enter")
+            expected_prefix = list(prepared.tags[: tag_index + 1])
+            if self._tag_button_values(tag_cell) != expected_prefix:
+                raise RuntimeError(f"PID {prepared.remote_id}의 검색태그 Enter 확정 실패")
+        if self._tag_button_values(tag_cell) != list(prepared.tags):
+            raise RuntimeError(f"PID {prepared.remote_id}의 최종 검색태그 검증 실패")
+
+        if prepared.update_images:
+            image_cell = cells.nth(columns["이미지"])
+            image_edit = image_cell.get_by_role("button", name="수정", exact=True)
+            if image_edit.count() != 1:
+                raise RuntimeError(
+                    f"PID {prepared.remote_id}의 이미지 수정 버튼을 찾지 못했습니다."
+                )
+            image_edit.click()
+            self._wait_for_visible_heading(page, PROSHOP_IMAGE_MODAL_HEADING)
+            image_delete = page.locator(PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR)
+            while image_delete.count():
+                before = image_delete.count()
+                image_delete.first.click()
+                if image_delete.count() >= before:
+                    raise RuntimeError(f"PID {prepared.remote_id}의 기존 사진 삭제 실패")
+            upload_input = page.locator(PROSHOP_IMAGE_FILE_INPUT_SELECTOR)
+            if upload_input.count() != 1:
+                raise RuntimeError("상품 이미지 수정 모달의 파일 입력을 찾지 못했습니다.")
+            upload_input.set_input_files([str(path) for path in prepared.image_paths])
+            if image_delete.count() != len(prepared.image_paths):
+                raise RuntimeError(
+                    f"PID {prepared.remote_id}의 업로드 사진 개수를 확인하지 못했습니다."
+                )
+            image_done = page.get_by_role(
+                "button", name=PROSHOP_IMAGE_DONE_LABEL, exact=True
+            )
+            if image_done.count() != 1 or not image_done.is_enabled():
+                raise RuntimeError("업로드 완료하기 버튼을 사용할 수 없습니다.")
+            image_done.click()
+            self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
+
+    def _select_only_edit_rows(
+        self,
+        page: Any,
+        columns: Mapping[str, int],
+        page_items: Sequence[_PreparedBunjangEdit],
+    ) -> None:
+        target_ids = {item.remote_id for item in page_items}
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        selected = 0
+        for index in range(rows.count()):
+            row = rows.nth(index)
+            remote_id = self._manage_row_id(row, columns)
+            checkbox = row.locator(MANAGE_ROW_CHECKBOX_SELECTOR)
+            if checkbox.count() != 1:
+                raise RuntimeError(f"PID {remote_id} 행의 체크박스를 확인하지 못했습니다.")
+            should_select = remote_id in target_ids
+            if checkbox.is_checked() != should_select:
+                checkbox.click()
+            if checkbox.is_checked() != should_select:
+                raise RuntimeError(f"PID {remote_id} 행의 체크 선택 상태가 맞지 않습니다.")
+            selected += int(checkbox.is_checked())
+        if selected != len(page_items):
+            raise RuntimeError(
+                "현재 페이지 선택 행 수가 대상과 다릅니다: "
+                f"선택 {selected} / 대상 {len(page_items)}"
+            )
+
+    def _save_proshop_edit_page(self, page: Any, expected_count: int) -> None:
+        save_button = page.get_by_role("button", name=SAVE_SELECTED_LABEL, exact=True)
+        if save_button.count() != 1 or not save_button.is_enabled():
+            raise RuntimeError("선택한 상품 저장하기 버튼을 사용할 수 없습니다.")
+        save_button.click()
+        save_done = page.get_by_role(
+            "button", name=PROSHOP_SAVE_DONE_LABEL, exact=True
+        )
+        if save_done.count() != 1 or not save_done.is_enabled():
+            self._dismiss_proshop_save_confirmation(page)
+            raise RuntimeError("저장 확인 모달의 저장완료 버튼을 확인하지 못했습니다.")
+        body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
+        confirmation = (
+            f"선택하신 상품 {expected_count}개의 수정/편집내용을 저장하시겠습니까?"
+        )
+        if confirmation not in body:
+            self._dismiss_proshop_save_confirmation(page)
+            raise RuntimeError("선택 행 수와 일치하는 저장 확인 모달 문구를 확인하지 못했습니다.")
+        save_done.click()
+        wait_for = getattr(save_done, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="detached", timeout=30_000)
+        elif save_done.count():
+            raise RuntimeError("저장완료 클릭 후 확인 모달이 닫히지 않았습니다.")
+
+    @staticmethod
+    def _dismiss_proshop_save_confirmation(page: Any) -> None:
+        cancel = page.get_by_role("button", name="취소", exact=True)
+        try:
+            if cancel.count() == 1 and cancel.is_visible():
+                cancel.click()
+        except Exception:
+            pass
+
+    def _verify_proshop_page(
+        self,
+        page: Any,
+        columns: Mapping[str, int],
+        page_items: Sequence[_PreparedBunjangEdit],
+        before_hidden: Mapping[str, str],
+    ) -> None:
+        deadline = time.monotonic() + self._verify_timeout_ms / 1000
+        last_error: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                self._verify_proshop_inline_rows(
+                    page, columns, page_items, before_hidden
+                )
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                page.wait_for_timeout(self._poll_interval_ms)
+        if last_error is not None:
+            raise RuntimeError(
+                f"페이지 저장 완료 후 인라인 값을 확인하지 못했습니다: {last_error}"
+            ) from last_error
+        for prepared in page_items:
+            row = self._find_manage_row(page, prepared.remote_id, columns)
+            if row is None:
+                raise RuntimeError(
+                    f"저장 후 PID {prepared.remote_id} 행을 현재 페이지에서 찾지 못했습니다."
+                )
+            self._verify_saved_description(page, row, columns, prepared)
+            if prepared.update_images:
+                self._verify_saved_images(page, row, columns, prepared)
+
+    def _verify_proshop_inline_rows(
+        self,
+        page: Any,
+        columns: Mapping[str, int],
+        page_items: Sequence[_PreparedBunjangEdit],
+        before_hidden: Mapping[str, str],
+    ) -> None:
+        for prepared in page_items:
+            row = self._find_manage_row(page, prepared.remote_id, columns)
+            if row is None:
+                raise RuntimeError(
+                    f"저장 후 PID {prepared.remote_id} 행을 현재 페이지에서 찾지 못했습니다."
+                )
+            cells = row.locator(MANAGE_CELLS_SELECTOR)
+            title = cells.nth(columns["상품명"]).locator(MANAGE_NAME_INPUT_SELECTOR)
+            price = cells.nth(columns["가격"]).locator(MANAGE_PRICE_INPUT_SELECTOR)
+            if (
+                title.count() != 1
+                or title.input_value() != prepared.title
+                or price.count() != 1
+                or self._parse_krw(price.input_value()) != prepared.price_krw
+            ):
+                raise RuntimeError(
+                    f"저장 후 PID {prepared.remote_id}의 상품명/가격 반영 검증 실패"
+                )
+            tags = self._tag_button_values(cells.nth(columns["검색태그"]))
+            if tags != list(prepared.tags):
+                raise RuntimeError(
+                    f"저장 후 PID {prepared.remote_id}의 검색태그 반영 검증 실패"
+                )
+            hidden_after = self._row_hidden_action(row, columns)
+            if hidden_after != before_hidden[prepared.remote_id]:
+                raise RuntimeError(
+                    f"PID {prepared.remote_id} 저장 후 숨김 상태가 변경되었습니다."
+                )
+
+    def _verify_saved_description(
+        self,
+        page: Any,
+        row: Any,
+        columns: Mapping[str, int],
+        prepared: _PreparedBunjangEdit,
+    ) -> None:
+        edit = row.locator(MANAGE_CELLS_SELECTOR).nth(columns["상품 설명"]).get_by_role(
+            "button", name="수정", exact=True
+        )
+        edit.click()
+        self._wait_for_visible_heading(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+        textarea = page.locator(PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR)
+        if textarea.count() != 1 or textarea.input_value() != prepared.description:
+            raise RuntimeError(f"저장 후 PID {prepared.remote_id}의 설명 검증 실패")
+        close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
+        if close.count() != 1:
+            raise RuntimeError("상품 설명 확인 모달의 닫기 버튼을 찾지 못했습니다.")
+        close.click()
+        self._wait_for_modal_close(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+
+    def _verify_saved_images(
+        self,
+        page: Any,
+        row: Any,
+        columns: Mapping[str, int],
+        prepared: _PreparedBunjangEdit,
+    ) -> None:
+        edit = row.locator(MANAGE_CELLS_SELECTOR).nth(columns["이미지"]).get_by_role(
+            "button", name="수정", exact=True
+        )
+        edit.click()
+        self._wait_for_visible_heading(page, PROSHOP_IMAGE_MODAL_HEADING)
+        delete_buttons = page.locator(PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR)
+        if delete_buttons.count() != len(prepared.image_paths):
+            raise RuntimeError(f"저장 후 PID {prepared.remote_id}의 사진 개수 검증 실패")
+        close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
+        if close.count() != 1:
+            raise RuntimeError("상품 이미지 확인 모달의 닫기 버튼을 찾지 못했습니다.")
+        close.click()
+        self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
 
     def set_listing_hidden(
         self, listing: ChannelListing, *, hidden: bool

@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,8 +18,8 @@ from typing import Any
 from nnos.budget.governor import BudgetGovernor
 from nnos.channels.band.adapter import BandAdapter
 from nnos.channels.band.planner import next_band_schedule
-from nnos.channels.base import ChannelAdapter, PublishRequest
-from nnos.channels.bunjang.adapter import BunjangAdapter
+from nnos.channels.base import ChannelAdapter, MutationOutcome, PublishRequest
+from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.exporter import (
     CONDITION_CODES,
     IMAGE_LIMIT_PER_PRODUCT,
@@ -566,14 +566,32 @@ class NnosRuntime:
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Push selected ledger fields to their linked Bunjang listings independently."""
+        """Batch selected remote edits by Proshop page and commit each saved page."""
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
         selected = list(dict.fromkeys(sku_ids))
         applied: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
-        for index, sku_id in enumerate(selected, start=1):
+        batches: list[tuple[BunjangAdapter, list[BunjangEditItem]]] = []
+        outcomes: dict[str, MutationOutcome | str] = {}
+        completed_ids: set[str] = set()
+        completed = 0
+
+        def report_done(sku_id: str) -> None:
+            nonlocal completed
+            if sku_id in completed_ids:
+                return
+            completed_ids.add(sku_id)
+            completed += 1
+            if progress_callback is not None:
+                progress_callback(completed, len(selected), sku_id)
+
+        def fail(sku_id: str, detail: str) -> None:
+            outcomes[sku_id] = detail
+            failed.append({"sku_id": sku_id, "error": detail})
+
+        for sku_id in selected:
             sku = skus.get_sku(sku_id)
             sku_listings = [
                 listing
@@ -583,15 +601,13 @@ class NnosRuntime:
             ]
             if sku is None or not sku_listings:
                 skipped.append(sku_id)
-                if progress_callback is not None:
-                    progress_callback(index, len(selected), sku_id)
+                report_done(sku_id)
                 continue
             listing = sku_listings[0]
             adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
             if not isinstance(adapter, BunjangAdapter):
-                failed.append({"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."})
-                if progress_callback is not None:
-                    progress_callback(index, len(selected), sku_id)
+                fail(sku_id, "번개장터 어댑터를 찾을 수 없습니다.")
+                report_done(sku_id)
                 continue
 
             dirty_fields_raw = sku.attributes.get("bunjang_dirty_fields", [])
@@ -611,40 +627,103 @@ class NnosRuntime:
                     Path(item.studio_path or item.original_path)
                     for item in effective_media(source_media)
                 ]
-            outcome = adapter.update_listing_full(
-                listing,
-                sku,
-                media_paths,
+            item = BunjangEditItem(
+                listing=listing,
+                sku=sku,
+                media_paths=tuple(media_paths),
                 update_images="images" in dirty_fields,
             )
-            if not (outcome.succeeded and outcome.verified):
-                failed.append(
-                    {
-                        "sku_id": sku_id,
-                        "error": outcome.error_detail or outcome.detail or "전체 수정 검증 실패",
+            batch = next(
+                (items for current_adapter, items in batches if current_adapter is adapter),
+                None,
+            )
+            if batch is None:
+                batch = []
+                batches.append((adapter, batch))
+            batch.append(item)
+
+        for adapter, batch_items in batches:
+            def commit_saved_page(
+                page_items: Sequence[BunjangEditItem],
+                page_outcomes: Mapping[str, MutationOutcome],
+            ) -> Mapping[str, MutationOutcome] | None:
+                successful = [
+                    (item, page_outcomes.get(item.sku.sku_id))
+                    for item in page_items
+                    if page_outcomes.get(item.sku.sku_id) is not None
+                    and page_outcomes[item.sku.sku_id].succeeded
+                    and page_outcomes[item.sku.sku_id].verified
+                ]
+                commit_error: str | None = None
+                if successful:
+                    try:
+                        with self.db.write_transaction():
+                            for item, outcome in successful:
+                                attributes = dict(item.sku.attributes)
+                                attributes["bunjang_sync_dirty"] = False
+                                attributes["bunjang_dirty_fields"] = []
+                                skus.update_sku(
+                                    item.sku.sku_id,
+                                    expected_lock_version=item.sku.lock_version,
+                                    attributes=attributes,
+                                )
+                                if outcome is None:
+                                    raise RuntimeError(
+                                        f"페이지 결과에 SKU {item.sku.sku_id}의 "
+                                        "저장 확인이 없습니다."
+                                    )
+                                listings.update_listing(
+                                    item.listing.listing_id,
+                                    listed_price_krw=item.sku.base_list_price_krw,
+                                    last_synced_at=outcome.mutated_at,
+                                )
+                    except Exception as exc:
+                        commit_error = f"원장 페이지 동기화 상태 커밋 실패: {exc}"
+                for item in page_items:
+                    report_done(item.sku.sku_id)
+                if commit_error is not None:
+                    return {
+                        item.sku.sku_id: MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=item.listing.remote_listing_id,
+                            error_detail=commit_error,
+                            metadata={"remote_page_save_succeeded": True},
+                        )
+                        for item, _outcome in successful
                     }
+                return None
+
+            try:
+                outcomes.update(
+                    adapter.update_listings_in_proshop_edit_mode(
+                        batch_items,
+                        page_saved_callback=commit_saved_page,
+                    )
                 )
+            except Exception as exc:
+                for item in batch_items:
+                    if item.sku.sku_id not in outcomes:
+                        outcomes[item.sku.sku_id] = str(exc)
+                    report_done(item.sku.sku_id)
+
+        for sku_id in selected:
+            if sku_id not in completed_ids:
+                report_done(sku_id)
+            outcome = outcomes.get(sku_id)
+            if outcome is None:
+                continue
+            if getattr(outcome, "succeeded", False) and getattr(outcome, "verified", False):
+                applied.append(sku_id)
+                continue
+            if isinstance(outcome, str):
+                reason = outcome
             else:
-                attributes = dict(sku.attributes)
-                attributes["bunjang_sync_dirty"] = False
-                attributes["bunjang_dirty_fields"] = []
-                try:
-                    with self.db.write_transaction():
-                        skus.update_sku(
-                            sku.sku_id,
-                            expected_lock_version=sku.lock_version,
-                            attributes=attributes,
-                        )
-                        listings.update_listing(
-                            listing.listing_id,
-                            listed_price_krw=sku.base_list_price_krw,
-                            last_synced_at=outcome.mutated_at,
-                        )
-                    applied.append(sku_id)
-                except Exception as exc:
-                    failed.append({"sku_id": sku_id, "error": f"원장 동기화 상태 커밋 실패: {exc}"})
-            if progress_callback is not None:
-                progress_callback(index, len(selected), sku_id)
+                reason = (
+                    getattr(outcome, "error_detail", "")
+                    or getattr(outcome, "detail", "")
+                    or "전체 수정 검증 실패"
+                )
+            if not any(entry["sku_id"] == sku_id for entry in failed):
+                failed.append({"sku_id": sku_id, "error": reason})
         return {
             "applied_count": len(applied),
             "failed_count": len(failed),

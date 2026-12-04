@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -9,18 +11,33 @@ from bs4 import BeautifulSoup
 
 from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import MutationOutcome
-from nnos.channels.bunjang.adapter import BunjangAdapter
+from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.selectors import (
-    BUNJANG_PRODUCT_EDIT_URL_TEMPLATE,
-    EDIT_DESCRIPTION_INPUT_SELECTOR,
-    EDIT_MEDIA_DELETE_SELECTOR,
-    EDIT_MEDIA_INPUT_SELECTOR,
-    EDIT_MEDIA_ITEMS_SELECTOR,
-    EDIT_PRICE_INPUT_SELECTOR,
-    EDIT_SAVE_LABEL,
-    EDIT_TAG_DELETE_SELECTOR,
-    EDIT_TAG_INPUT_SELECTOR,
-    EDIT_TITLE_INPUT_SELECTOR,
+    ALL_HIDDEN_STATUS_LABEL,
+    BUNJANG_MANAGE_URL,
+    EDIT_MODE_EXIT_LABEL,
+    EDIT_MODE_LABEL,
+    HIDDEN_STATUS_OPTIONS_SELECTOR,
+    MANAGE_CELLS_SELECTOR,
+    MANAGE_HEADERS_SELECTOR,
+    MANAGE_NAME_INPUT_SELECTOR,
+    MANAGE_PRICE_INPUT_SELECTOR,
+    MANAGE_ROW_CHECKBOX_SELECTOR,
+    MANAGE_ROWS_SELECTOR,
+    MANAGE_TABLE_SELECTOR,
+    PROSHOP_DESCRIPTION_DONE_LABEL,
+    PROSHOP_DESCRIPTION_MODAL_HEADING,
+    PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
+    PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+    PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR,
+    PROSHOP_IMAGE_DONE_LABEL,
+    PROSHOP_IMAGE_FILE_INPUT_SELECTOR,
+    PROSHOP_IMAGE_MODAL_HEADING,
+    PROSHOP_MODAL_CLOSE_SELECTOR,
+    PROSHOP_SAVE_DONE_LABEL,
+    PROSHOP_TAG_BUTTON_SELECTOR,
+    PROSHOP_TAG_INPUT_SELECTOR,
+    SAVE_SELECTED_LABEL,
 )
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.catalog_copy import build_bunjang_hashtags
@@ -30,128 +47,512 @@ from nnos.domain.normalization import normalize_product_title
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 
-FIXTURE = Path(__file__).parents[1] / "fixtures" / "bunjang_product_edit_dom.html"
+FIXTURE = Path(__file__).parents[1] / "fixtures" / "bunjang_proshop_edit_modals.html"
+HEADERS = (
+    "",
+    "상품번호",
+    "상품명",
+    "이미지",
+    "가격",
+    "상품 설명",
+    "검색태그",
+    PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+)
 
 
-class _EditLocator:
-    def __init__(self, page: _EditPage, selector: str, index: int | None = None) -> None:
-        self.page = page
-        self.selector = selector
-        self.index = index
+@dataclass
+class _ProshopRow:
+    pid: str
+    title: str
+    price: str
+    description: str
+    tags: list[str]
+    images: list[str]
+    hidden: bool
+    selected: bool = False
+    dirty: bool = False
 
-    def count(self) -> int:
-        if self.selector == EDIT_TITLE_INPUT_SELECTOR:
-            return 1
-        if self.selector == EDIT_PRICE_INPUT_SELECTOR:
-            return 1
-        if self.selector == EDIT_DESCRIPTION_INPUT_SELECTOR:
-            return 1
-        if self.selector == EDIT_TAG_INPUT_SELECTOR:
-            return 1
-        if self.selector == EDIT_MEDIA_INPUT_SELECTOR:
-            return 1
-        if self.selector == EDIT_TAG_DELETE_SELECTOR:
-            return len(self.page.tags)
-        if self.selector == EDIT_MEDIA_DELETE_SELECTOR:
-            return len(self.page.media)
-        if self.selector == EDIT_MEDIA_ITEMS_SELECTOR:
-            return len(self.page.media)
-        if self.selector == "save":
-            return 1
-        return 0
+
+class _ProshopPage:
+    """Fixture-backed subset of the actual PC Proshop edit-mode locator contract."""
+
+    def __init__(self, fixture_html: str, *, page_size: int | None = None) -> None:
+        soup = BeautifulSoup(fixture_html, "html.parser")
+        self.url = BUNJANG_MANAGE_URL
+        self.all_rows: list[_ProshopRow] = []
+        for row in soup.select("table tbody tr[role='row']"):
+            cells = row.select("td[role='cell']")
+            self.all_rows.append(
+                _ProshopRow(
+                    pid=cells[1].get_text(strip=True),
+                    title=str(cells[2].select_one('input[name="name"]')["value"]),
+                    price=str(cells[4].select_one('input[name="price"]')["value"]),
+                    description=str(cells[5].select_one("input")["value"]),
+                    tags=[
+                        button.get_text(strip=True).removeprefix("#")
+                        for button in cells[6].select("button")
+                    ],
+                    images=[
+                        str(image.get("src") or "")
+                        for image in cells[3].select("img")
+                    ]
+                    + [
+                        f"fixture-existing-{index}.jpg"
+                        for index in range(
+                            len(
+                                soup.select(
+                                    '#image-edit-modal button[aria-label="이미지 삭제"]'
+                                )
+                            )
+                            - len(cells[3].select("img"))
+                        )
+                    ],
+                    hidden=cells[7].select_one('button[value="PRODUCT_UNHIDDEN"]')
+                    is not None,
+                )
+            )
+        self.server_rows = deepcopy(self.all_rows)
+        self.page_size = page_size or len(self.all_rows) or 1
+        self.page_index = 0
+        self.edit_mode = False
+        self.hidden_filter = "숨김해제"
+        self.modal: str | None = None
+        self.modal_row: _ProshopRow | None = None
+        self.modal_description = ""
+        self.modal_images: list[str] = []
+        self.tag_input_value = ""
+        self.save_clicks = 0
+        self.events: list[str] = []
+        self.unhide_clicks = 0
 
     @property
-    def first(self) -> _EditLocator:
-        return _EditLocator(self.page, self.selector, 0)
+    def rows(self) -> list[_ProshopRow]:
+        start = self.page_index * self.page_size
+        return self.all_rows[start : start + self.page_size]
 
-    def input_value(self) -> str:
-        return self.page.fields[self.selector]
+    def locator(self, selector: str) -> _ProshopLocator:
+        if selector == MANAGE_TABLE_SELECTOR:
+            return _ProshopLocator(self, "table")
+        if selector == MANAGE_HEADERS_SELECTOR:
+            return _ProshopLocator(self, "headers")
+        if selector == MANAGE_ROWS_SELECTOR:
+            return _ProshopLocator(self, "rows")
+        if selector == HIDDEN_STATUS_OPTIONS_SELECTOR:
+            return _ProshopLocator(self, "options")
+        if selector == "body":
+            return _ProshopLocator(self, "body")
+        if selector == PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR:
+            return _ProshopLocator(self, "description_textarea")
+        if selector == PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR:
+            return _ProshopLocator(self, "image_delete_buttons")
+        if selector == PROSHOP_IMAGE_FILE_INPUT_SELECTOR:
+            return _ProshopLocator(self, "image_file_input")
+        if selector == PROSHOP_MODAL_CLOSE_SELECTOR:
+            return _ProshopLocator(self, "modal_close")
+        raise AssertionError(f"Uncaptured page locator requested: {selector}")
 
-    def evaluate_all(self, _expression: str) -> list[str]:
-        if self.selector != EDIT_TAG_DELETE_SELECTOR:
-            raise AssertionError("evaluate_all used on an unexpected selector")
-        return list(self.page.tags)
+    def get_by_role(
+        self, role: str, *, name: str, exact: bool = False
+    ) -> _ProshopLocator:
+        if not exact:
+            raise AssertionError("Fixture interactions require exact accessible names")
+        if role == "button":
+            return _ProshopLocator(self, "role_button", name)
+        if role == "heading":
+            return _ProshopLocator(self, "role_heading", name)
+        raise AssertionError(f"Uncaptured role locator: {role=} {name=}")
 
-    def fill(self, value: str) -> None:
-        self.page.fields[self.selector] = value
+    def get_by_text(self, text: str, *, exact: bool = False) -> _ProshopLocator:
+        if not exact:
+            raise AssertionError("Fixture text locators require exact text")
+        return _ProshopLocator(self, "text", text)
 
-    def press(self, key: str) -> None:
-        if key == "Enter" and self.selector == EDIT_TAG_INPUT_SELECTOR:
-            value = self.page.fields[self.selector].strip().lstrip("#")
-            if value:
-                self.page.tags.append(value)
-                self.page.fields[self.selector] = ""
+    def wait_for_timeout(self, _milliseconds: int) -> None:
+        return
 
-    def set_input_files(self, paths: Sequence[str]) -> None:
-        if self.selector != EDIT_MEDIA_INPUT_SELECTOR:
-            raise AssertionError("set_input_files used on an unexpected selector")
-        self.page.media = list(paths)
-
-    def click(self) -> None:
-        if self.selector == EDIT_TAG_DELETE_SELECTOR:
-            if self.page.tags:
-                self.page.tags.pop(self.index or 0)
-            return
-        if self.selector == EDIT_MEDIA_DELETE_SELECTOR:
-            if self.page.media:
-                self.page.media.pop(self.index or 0)
-            return
-        if self.selector == "save":
-            self.page.persisted = self.page.snapshot()
-            self.page.save_clicks += 1
-            return
-        raise AssertionError(f"Unexpected fixture-backed click: {self.selector}")
-
-
-class _EditPage:
-    def __init__(self, fixture_html: str) -> None:
-        soup = BeautifulSoup(fixture_html, "html.parser")
-        self.url = "https://seller.bunjang.co.kr/proshop/feature/products"
-        self.fields = {
-            EDIT_TITLE_INPUT_SELECTOR: str(soup.select_one(EDIT_TITLE_INPUT_SELECTOR)["value"]),
-            EDIT_PRICE_INPUT_SELECTOR: str(soup.select_one(EDIT_PRICE_INPUT_SELECTOR)["value"]),
-            EDIT_DESCRIPTION_INPUT_SELECTOR: str(
-                soup.select_one(EDIT_DESCRIPTION_INPUT_SELECTOR).get_text()
-            ),
-            EDIT_TAG_INPUT_SELECTOR: "",
-        }
-        self.tags = [
-            str(button["aria-label"]).removesuffix(" 삭제").lstrip("#")
-            for button in soup.select(EDIT_TAG_DELETE_SELECTOR)
-        ]
-        self.media = [str(image.get("src", "")) for image in soup.select(EDIT_MEDIA_ITEMS_SELECTOR)]
-        self.persisted: dict[str, Any] | None = None
-        self.save_clicks = 0
-        self.hidden_actions = 0
-
-    def locator(self, selector: str) -> _EditLocator:
-        return _EditLocator(self, selector)
-
-    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _EditLocator:
-        if role != "button" or name != EDIT_SAVE_LABEL or not exact:
-            raise AssertionError(f"Unexpected role locator: {role=} {name=}")
-        return _EditLocator(self, "save")
-
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "fields": dict(self.fields),
-            "tags": list(self.tags),
-            "media": list(self.media),
-        }
+    def wait_for_function(self, *_args: object, **_kwargs: object) -> None:
+        return
 
     def goto(self, url: str) -> None:
         self.url = url
-        if self.persisted is not None:
-            self.fields = dict(self.persisted["fields"])
-            self.tags = list(self.persisted["tags"])
-            self.media = list(self.persisted["media"])
+        if url == BUNJANG_MANAGE_URL:
+            self.all_rows = deepcopy(self.server_rows)
+            self.page_index = 0
+            self.edit_mode = False
+            self.modal = None
+            self.events.append("navigate-manage")
 
-    def wait_for_load_state(self, *_args: object, **_kwargs: object) -> None:
-        return
+    def evaluate(self, expression: str, *_args: object) -> object:
+        if "targets[targets.length - 1]" in expression:
+            if (self.page_index + 1) * self.page_size >= len(self.all_rows):
+                return False
+            self.page_index += 1
+            self.events.append("next-page")
+            return True
+        if "const pattern" in expression:
+            start = self.page_index * self.page_size + 1
+            end = min(start + self.page_size - 1, len(self.all_rows))
+            return {
+                "total": len(self.all_rows),
+                "start": start,
+                "end": end,
+                "text": f"총 {len(self.all_rows)}개 중 {start} - {end}",
+            }
+        raise AssertionError("Uncaptured page evaluation")
 
 
-class _EditTransport:
-    def __init__(self, page: _EditPage) -> None:
+class _ProshopLocator:
+    def __init__(
+        self,
+        page: _ProshopPage,
+        kind: str,
+        target: Any = None,
+        index: int | None = None,
+    ) -> None:
+        self.page = page
+        self.kind = kind
+        self.target = target
+        self.index = index
+
+    @property
+    def first(self) -> _ProshopLocator:
+        return self.nth(0)
+
+    def nth(self, index: int) -> _ProshopLocator:
+        if self.kind == "headers":
+            return _ProshopLocator(self.page, "header", HEADERS[index])
+        if self.kind == "rows":
+            return _ProshopLocator(self.page, "row", self.page.rows[index])
+        if self.kind == "cells":
+            return _ProshopLocator(
+                self.page,
+                "cell",
+                self.target,
+                index,
+            )
+        if self.kind in {"tag_buttons", "image_delete_buttons"}:
+            return _ProshopLocator(self.page, self.kind[:-1], self.target, index)
+        raise AssertionError(f"nth unsupported for {self.kind}")
+
+    def count(self) -> int:
+        if self.kind in {"table", "body"}:
+            return 1
+        if self.kind == "headers":
+            return len(HEADERS)
+        if self.kind == "header":
+            return 1
+        if self.kind == "rows":
+            return len(self.page.rows)
+        if self.kind == "row":
+            return 1
+        if self.kind == "cells":
+            return len(HEADERS)
+        if self.kind == "cell":
+            return 1
+        if self.kind == "field":
+            return 1
+        if self.kind == "checkbox":
+            return 1
+        if self.kind == "tag_buttons":
+            return len(self.target.tags)
+        if self.kind == "tag_button":
+            return int(self.index is not None and self.index < len(self.target.tags))
+        if self.kind == "tag_input":
+            return int(len(self.target.tags) < 5)
+        if self.kind == "hidden_action":
+            return int(self.target.hidden)
+        if self.kind == "visible_action":
+            return int(not self.target.hidden)
+        if self.kind in {"이미지_edit", "상품 설명_edit"}:
+            return 1
+        if self.kind == "description_textarea":
+            return int(self.page.modal == "description")
+        if self.kind == "image_delete_buttons":
+            return len(self.page.modal_images) if self.page.modal == "image" else 0
+        if self.kind == "image_delete_button":
+            return int(
+                self.page.modal == "image"
+                and self.index is not None
+                and self.index < len(self.page.modal_images)
+            )
+        if self.kind == "image_file_input":
+            return int(self.page.modal == "image")
+        if self.kind == "modal_close":
+            return int(self.page.modal in {"image", "description"})
+        if self.kind == "options":
+            return 3
+        if self.kind == "option":
+            return 1
+        if self.kind == "role_heading":
+            if self.target == "상품 등록/조회/수정":
+                return int(self.page.edit_mode)
+            expected = {
+                "description": PROSHOP_DESCRIPTION_MODAL_HEADING,
+                "image": PROSHOP_IMAGE_MODAL_HEADING,
+            }.get(self.page.modal or "")
+            return int(expected == self.target)
+        if self.kind == "role_button":
+            return int(self._role_button_exists())
+        if self.kind == "text":
+            return 1
+        raise AssertionError(f"count unsupported for {self.kind}")
+
+    def _role_button_exists(self) -> bool:
+        name = str(self.target)
+        if name == EDIT_MODE_LABEL:
+            return not self.page.edit_mode
+        if name == EDIT_MODE_EXIT_LABEL:
+            return self.page.edit_mode
+        if name == "검색하기":
+            return True
+        if name == SAVE_SELECTED_LABEL:
+            return self.page.edit_mode
+        if name == PROSHOP_DESCRIPTION_DONE_LABEL:
+            return self.page.modal == "description"
+        if name == PROSHOP_IMAGE_DONE_LABEL:
+            return self.page.modal == "image"
+        if name == PROSHOP_SAVE_DONE_LABEL:
+            return self.page.modal == "save"
+        if name == "취소":
+            return self.page.modal == "save"
+        if name == "수정":
+            return self.page.modal in {None, "description", "image"}
+        return False
+
+    def filter(self, *, has: _ProshopLocator) -> _ProshopLocator:
+        if self.kind != "options" or has.kind != "text":
+            raise AssertionError("Unexpected fixture filter")
+        return _ProshopLocator(self.page, "option", has.target)
+
+    def locator(self, selector: str) -> _ProshopLocator:
+        if self.kind == "row" and selector == MANAGE_CELLS_SELECTOR:
+            return _ProshopLocator(self.page, "cells", self.target)
+        if self.kind == "row" and selector == MANAGE_ROW_CHECKBOX_SELECTOR:
+            return _ProshopLocator(self.page, "checkbox", self.target)
+        if self.kind == "cell":
+            row = self.target
+            label = HEADERS[self.index or 0]
+            if selector == MANAGE_NAME_INPUT_SELECTOR and label == "상품명":
+                return _ProshopLocator(self.page, "field", (row, "title"))
+            if selector == MANAGE_PRICE_INPUT_SELECTOR and label == "가격":
+                return _ProshopLocator(self.page, "field", (row, "price"))
+            if selector == PROSHOP_TAG_BUTTON_SELECTOR and label == "검색태그":
+                return _ProshopLocator(self.page, "tag_buttons", row)
+            if selector == PROSHOP_TAG_INPUT_SELECTOR and label == "검색태그":
+                return _ProshopLocator(self.page, "tag_input", row)
+            if (
+                selector == 'button[value="PRODUCT_UNHIDDEN"]'
+                and label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL
+            ):
+                return _ProshopLocator(self.page, "hidden_action", row)
+            if (
+                selector == 'button[value="PRODUCT_HIDDEN"]'
+                and label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL
+            ):
+                return _ProshopLocator(self.page, "visible_action", row)
+        if self.kind == "body":
+            raise AssertionError(f"Unexpected body child selector: {selector}")
+        raise AssertionError(f"Uncaptured scoped locator: {self.kind=} {selector=}")
+
+    def get_by_role(
+        self, role: str, *, name: str, exact: bool = False
+    ) -> _ProshopLocator:
+        if role != "button" or not exact or name != "수정" or self.kind != "cell":
+            raise AssertionError(f"Uncaptured scoped role locator: {role=} {name=}")
+        label = HEADERS[self.index or 0]
+        if label not in {"이미지", "상품 설명"}:
+            raise AssertionError(f"수정 button used in unexpected column {label}")
+        return _ProshopLocator(self.page, f"{label}_edit", self.target)
+
+    def click(self) -> None:
+        if self.kind == "option":
+            self.page.hidden_filter = str(self.target)
+            self.page.events.append(f"filter:{self.target}")
+            return
+        if self.kind == "checkbox":
+            self.target.selected = not self.target.selected
+            return
+        if self.kind == "tag_button":
+            assert self.index is not None
+            removed = self.target.tags.pop(self.index)
+            self.page.events.append(f"tag-delete:{removed}")
+            return
+        if self.kind == "image_delete_button":
+            assert self.index is not None
+            self.page.modal_images.pop(self.index)
+            self.page.events.append("image-delete")
+            return
+        if self.kind == "modal_close":
+            self.page.modal = None
+            self.page.events.append("modal-close")
+            return
+        if self.kind == "이미지_edit":
+            self.page.modal = "image"
+            self.page.modal_row = self.target
+            self.page.modal_images = list(self.target.images)
+            self.page.events.append("image-modal-open")
+            return
+        if self.kind == "상품 설명_edit":
+            self.page.modal = "description"
+            self.page.modal_row = self.target
+            self.page.modal_description = self.target.description
+            self.page.events.append("description-modal-open")
+            return
+        if self.kind != "role_button":
+            raise AssertionError(f"click unsupported for {self.kind}")
+        name = str(self.target)
+        if name == EDIT_MODE_LABEL:
+            self.page.edit_mode = True
+            self.page.events.append("edit-mode")
+        elif name == "검색하기":
+            self.page.events.append("search")
+        elif name == PROSHOP_DESCRIPTION_DONE_LABEL:
+            assert self.page.modal_row is not None
+            self.page.modal_row.description = self.page.modal_description
+            self.page.modal_row.dirty = True
+            self.page.modal = None
+            self.page.events.append("description-done")
+        elif name == PROSHOP_IMAGE_DONE_LABEL:
+            assert self.page.modal_row is not None
+            self.page.modal_row.images = list(self.page.modal_images)
+            self.page.modal_row.dirty = True
+            self.page.modal = None
+            self.page.events.append("image-done")
+        elif name == SAVE_SELECTED_LABEL:
+            self.page.modal = "save"
+            self.page.events.append("save-confirm-open")
+        elif name == PROSHOP_SAVE_DONE_LABEL:
+            for row in self.page.rows:
+                if row.selected:
+                    row.dirty = False
+            self.page.server_rows = deepcopy(self.page.all_rows)
+            self.page.save_clicks += 1
+            self.page.modal = None
+            self.page.events.append("save-complete")
+        elif name == "취소":
+            self.page.modal = None
+            self.page.events.append("save-cancel")
+        else:
+            raise AssertionError(f"Uncaptured button click: {name}")
+
+    def count_or_length(self) -> int:
+        return self.count()
+
+    def inner_text(self) -> str:
+        if self.kind == "header":
+            return str(self.target)
+        if self.kind == "row":
+            return self.target.pid
+        if self.kind == "cell":
+            row = self.target
+            label = HEADERS[self.index or 0]
+            if label == "상품번호":
+                return row.pid
+            if label == "상품명":
+                return row.title
+            if label == "가격":
+                return row.price
+            if label == "상품 설명":
+                return row.description
+            if label == "검색태그":
+                return " ".join(f"#{tag}" for tag in row.tags)
+            if label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL:
+                return "숨김해제" if row.hidden else "상품숨김"
+            return ""
+        if self.kind == "body":
+            if self.page.modal == "save":
+                selected = sum(row.selected for row in self.page.rows)
+                return f"선택하신 상품 {selected}개의 수정/편집내용을 저장하시겠습니까?"
+            return ""
+        if self.kind == "role_heading":
+            return str(self.target)
+        if self.kind == "text":
+            return str(self.target)
+        if self.kind == "tag_button":
+            assert self.index is not None
+            return f"#{self.target.tags[self.index]}"
+        raise AssertionError(f"inner_text unsupported for {self.kind}")
+
+    def all_text_contents(self) -> list[str]:
+        if self.kind == "headers":
+            return list(HEADERS)
+        if self.kind == "rows":
+            return [row.pid for row in self.page.rows]
+        if self.kind == "tag_buttons":
+            return [f"#{tag}" for tag in self.target.tags]
+        if self.kind == "image_delete_buttons":
+            return ["" for _ in self.page.modal_images]
+        raise AssertionError(f"all_text_contents unsupported for {self.kind}")
+
+    def input_value(self) -> str:
+        if self.kind == "field":
+            row, field_name = self.target
+            return str(getattr(row, field_name))
+        if self.kind == "tag_input":
+            return self.page.tag_input_value
+        if self.kind == "description_textarea":
+            return self.page.modal_description
+        raise AssertionError(f"input_value unsupported for {self.kind}")
+
+    def fill(self, value: str) -> None:
+        if self.kind == "field":
+            row, field_name = self.target
+            setattr(row, field_name, value)
+            row.dirty = True
+            return
+        if self.kind == "tag_input":
+            self.page.tag_input_value = value
+            return
+        if self.kind == "description_textarea":
+            self.page.modal_description = value
+            return
+        raise AssertionError(f"fill unsupported for {self.kind}")
+
+    def press(self, key: str) -> None:
+        if self.kind != "tag_input" or key != "Enter":
+            raise AssertionError(f"Uncaptured key input {self.kind=} {key=}")
+        tag = self.page.tag_input_value.strip().lstrip("#")
+        if tag:
+            self.target.tags.append(tag)
+            self.target.dirty = True
+            self.page.events.append(f"tag-enter:{tag}")
+        self.page.tag_input_value = ""
+
+    def set_input_files(self, paths: Sequence[str]) -> None:
+        if self.kind != "image_file_input" or self.page.modal != "image":
+            raise AssertionError("File upload requested outside the image edit modal")
+        self.page.modal_images = list(paths)
+        self.page.events.append("image-files-set")
+
+    def get_attribute(self, name: str) -> str | None:
+        if self.kind == "option" and name == "data-selected":
+            return str(self.page.hidden_filter == self.target).lower()
+        if self.kind == "hidden_action" and name == "value":
+            return "PRODUCT_UNHIDDEN"
+        if self.kind == "visible_action" and name == "value":
+            return "PRODUCT_HIDDEN"
+        return None
+
+    def is_enabled(self) -> bool:
+        return self.count() == 1
+
+    def is_visible(self) -> bool:
+        return self.count() > 0
+
+    def is_checked(self) -> bool:
+        if self.kind != "checkbox":
+            raise AssertionError("is_checked used on a non-checkbox")
+        return bool(self.target.selected)
+
+    def wait_for(self, *, state: str, timeout: int | None = None) -> None:
+        _ = timeout
+        present = self.count() > 0
+        if (state == "visible" and not present) or (state in {"detached", "hidden"} and present):
+            raise AssertionError(f"Locator state mismatch: {self.kind=} {state=}")
+
+
+class _ProshopTransport:
+    def __init__(self, page: _ProshopPage) -> None:
         self.page = page
 
     @contextmanager
@@ -161,7 +562,7 @@ class _EditTransport:
     def ensure_single_tab(self) -> None:
         return
 
-    def acquire_primary_page(self) -> _EditPage:
+    def acquire_primary_page(self) -> _ProshopPage:
         return self.page
 
 
@@ -188,6 +589,27 @@ class _RemoteOpsAdapter(BunjangAdapter):
             updated_price_krw=sku.base_list_price_krw,
         )
 
+    def update_listings_in_proshop_edit_mode(
+        self,
+        items: Sequence[BunjangEditItem],
+        *,
+        page_saved_callback: Any = None,
+    ) -> dict[str, MutationOutcome]:
+        results = {
+            item.sku.sku_id: self.update_listing_full(
+                item.listing,
+                item.sku,
+                item.media_paths,
+                update_images=item.update_images,
+            )
+            for item in items
+        }
+        if page_saved_callback is not None:
+            override = page_saved_callback(items, results)
+            if override is not None:
+                results.update(override)
+        return results
+
     def set_listing_hidden(
         self, listing: ChannelListing, *, hidden: bool
     ) -> MutationOutcome:
@@ -209,7 +631,7 @@ class _RemoteOpsAdapter(BunjangAdapter):
         )
 
 
-def _runtime(db: Any, adapter: _RemoteOpsAdapter) -> NnosRuntime:
+def _runtime(db: Any, adapter: BunjangAdapter) -> NnosRuntime:
     registry = ChannelRegistry()
     registry.register(adapter)
     runtime = NnosRuntime.__new__(NnosRuntime)
@@ -224,6 +646,7 @@ def _add_sku_and_listing(
     suffix: str,
     status: ListingStatus = ListingStatus.ACTIVE,
     dirty_fields: list[str] | None = None,
+    remote_id: str | None = None,
 ) -> tuple[str, ChannelListing]:
     attributes: dict[str, Any] = {
         "bunjang_hidden": status == ListingStatus.DELISTED,
@@ -232,69 +655,75 @@ def _add_sku_and_listing(
         "hashtags": ["데일리", "신상"],
     }
     sku = SkuRepository(db).create_sku(
-        sku_code=f"BJ-PR62-{suffix}",
-        content_uid=f"pr62-{suffix}",
+        sku_code=f"BJ-PR64-{suffix}",
+        content_uid=f"pr64-{suffix}",
         state=SkuState.LISTED,
         title=f"원장 상품 {suffix}",
         description="원장 상세 설명입니다. 사진과 상태를 확인해 주세요.",
         base_list_price_krw=31_000,
         attributes=attributes,
     )
+    assigned_remote_id = remote_id or f"900000{suffix[-2:]}"
     listing = ListingRepository(db).create_listing(
         sku_id=sku.sku_id,
         channel_code=ChannelCode.BUNJANG,
         account_id="default",
-        remote_listing_id=f"900000{suffix[-2:]}",
-        remote_url=f"https://m.bunjang.co.kr/products/900000{suffix[-2:]}",
+        remote_listing_id=assigned_remote_id,
+        remote_url=f"https://m.bunjang.co.kr/products/{assigned_remote_id}",
         listed_price_krw=20_000,
         listing_status=status,
     )
     return sku.sku_id, listing
 
 
-def test_update_listing_full_uses_captured_edit_dom_without_changing_visibility(
+def test_fixture_captures_verified_pc_proshop_edit_modals() -> None:
+    soup = BeautifulSoup(FIXTURE.read_text(encoding="utf-8"), "html.parser")
+    assert len(soup.select(MANAGE_NAME_INPUT_SELECTOR)) == 2
+    assert len(soup.select(MANAGE_PRICE_INPUT_SELECTOR)) == 2
+    assert len(soup.select(PROSHOP_TAG_INPUT_SELECTOR)) == 1
+    assert len(soup.select('#image-edit-modal input[type="file"][multiple]')) == 1
+    assert len(soup.select('#image-edit-modal button[aria-label="이미지 삭제"]')) == 2
+    assert soup.select_one("#description-edit-modal textarea[name='description']") is not None
+    description_done = soup.select_one("#description-edit-modal button[type='submit']")
+    assert description_done is not None
+    assert description_done.get_text(strip=True) == PROSHOP_DESCRIPTION_DONE_LABEL
+    image_done = soup.select_one("#image-edit-modal button[type='submit']")
+    assert image_done is not None
+    assert image_done.get_text(strip=True) == PROSHOP_IMAGE_DONE_LABEL
+    assert soup.select_one("#save-confirmation-modal").get_text(" ", strip=True).endswith(
+        PROSHOP_SAVE_DONE_LABEL
+    )
+
+
+def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_state(
     tmp_path: Path,
 ) -> None:
-    html = FIXTURE.read_text(encoding="utf-8")
-    soup = BeautifulSoup(html, "html.parser")
-    assert len(soup.select(EDIT_MEDIA_DELETE_SELECTOR)) == 5
-    assert len(soup.select(EDIT_MEDIA_INPUT_SELECTOR)) == 1
-    assert len(soup.select(EDIT_TITLE_INPUT_SELECTOR)) == 1
-    assert len(soup.select(EDIT_PRICE_INPUT_SELECTOR)) == 1
-    assert len(soup.select(EDIT_DESCRIPTION_INPUT_SELECTOR)) == 1
-    assert len(soup.select(EDIT_TAG_INPUT_SELECTOR)) == 1
-    assert len(soup.select(EDIT_TAG_DELETE_SELECTOR)) == 4
-    save_buttons = sum(
-        button.get_text(strip=True) == EDIT_SAVE_LABEL for button in soup.select("button")
-    )
-    assert save_buttons == 1
-
     image_paths = (tmp_path / "front.jpg", tmp_path / "back.jpg")
     for path in image_paths:
         path.write_bytes(b"fixture image")
     sku = Sku(
-        sku_id="sku-full-edit",
-        sku_code="BJ-FULL-EDIT",
-        content_uid="full-edit-content",
+        sku_id="sku-proshop-hidden",
+        sku_code="BJ-PROSHOP-HIDDEN",
+        content_uid="proshop-hidden-content",
         state=SkuState.LISTED,
-        title="  [M] 나이키 긴팔 맨투맨 추가 설명이 이어지는 긴 제목입니다  ",
-        brand="나이키",
-        category="맨투맨",
+        title="  [M] 테스트 코트 네이비 및 추가 문구가 포함된 긴 제목입니다  ",
+        brand="테스트브랜드",
+        category="코트",
         description="원장에 기록된 상세 설명입니다. 상태와 치수를 확인해 주세요.",
         base_list_price_krw=37_000,
         attributes={"hashtags": ["남성의류", "코튼"]},
     )
     listing = ChannelListing(
-        listing_id="listing-full-edit",
+        listing_id="listing-proshop-hidden",
         sku_id=sku.sku_id,
         channel_code=ChannelCode.BUNJANG,
         account_id="default",
         listed_price_krw=20_000,
         listing_status=ListingStatus.DELISTED,
-        remote_listing_id="456217261",
+        remote_listing_id="900000001",
     )
-    page = _EditPage(html)
-    adapter = BunjangAdapter(transport=cast(Any, _EditTransport(page)))
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
 
     outcome = adapter.update_listing_full(listing, sku, image_paths, update_images=True)
 
@@ -308,40 +737,146 @@ def test_update_listing_full_uses_captured_edit_dom_without_changing_visibility(
         gender_target=sku.gender_target,
         hashtags=sku.attributes.get("hashtags", ()),
     )[:5]
+    saved = page.rows[0]
+    assert outcome.succeeded and outcome.verified
+    assert page.hidden_filter == ALL_HIDDEN_STATUS_LABEL
+    assert page.save_clicks == 1
+    assert saved.title == expected_title and len(saved.title) <= 40
+    assert saved.price == "37,000"
+    assert saved.description == sku.description
+    assert saved.tags == expected_tags
+    assert saved.images == [str(path) for path in image_paths]
+    assert saved.hidden is True
+    assert page.rows[1].selected is False
+    assert page.unhide_clicks == 0
+    assert page.events.index("description-modal-open") < page.events.index("description-done")
+    assert page.events.index("tag-delete:브랜드") < page.events.index(
+        f"tag-enter:{expected_tags[0]}"
+    )
+    assert page.events.index("image-modal-open") < page.events.index("image-files-set")
+    assert page.events.index("save-confirm-open") < page.events.index("save-complete")
+    assert page.events[-1] == "navigate-manage" or page.events[-1].startswith("modal-close")
+
+
+def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-no-images",
+        sku_code="BJ-PROSHOP-NO-IMAGES",
+        content_uid="proshop-no-images-content",
+        state=SkuState.LISTED,
+        title="테스트 상품명",
+        brand="테스트브랜드",
+        category="코트",
+        description="원장에 기록된 상세 설명입니다. 상태와 치수를 확인해 주세요.",
+        base_list_price_krw=29_000,
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-no-images",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELISTED,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
     assert outcome.succeeded and outcome.verified
     assert page.save_clicks == 1
-    assert page.fields[EDIT_TITLE_INPUT_SELECTOR] == expected_title
-    assert len(expected_title) <= 40
-    assert page.fields[EDIT_PRICE_INPUT_SELECTOR] == f"{sku.base_list_price_krw:,}"
-    assert page.fields[EDIT_DESCRIPTION_INPUT_SELECTOR] == sku.description
-    assert page.tags == expected_tags
-    assert page.media == [str(path) for path in image_paths]
-    assert page.hidden_actions == 0
-    assert page.url == BUNJANG_PRODUCT_EDIT_URL_TEMPLATE.format(pid=listing.remote_listing_id)
+    assert not any(event.startswith("image-") for event in page.events)
+    assert page.rows[0].hidden is True
+    assert page.unhide_clicks == 0
 
 
-def test_push_bunjang_updates_clears_dirty_state_and_skips_clean_images(
+def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
     ledger_db: Any,
 ) -> None:
-    sku_id, listing = _add_sku_and_listing(
-        ledger_db, suffix="PUSH-01", dirty_fields=["title", "description"]
+    first_id, first_listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="BATCH-01",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
     )
-    adapter = _RemoteOpsAdapter()
-    runtime = _runtime(ledger_db, adapter)
-
-    result = runtime.push_bunjang_updates([sku_id])
-
-    updated = SkuRepository(ledger_db).get_sku(sku_id)
-    saved_listing = ListingRepository(ledger_db).get_listing(listing.listing_id)
-    assert result["applied_sku_ids"] == [sku_id]
-    assert updated is not None
-    assert updated.attributes["bunjang_sync_dirty"] is False
-    assert updated.attributes["bunjang_dirty_fields"] == []
-    assert (
-        saved_listing is not None
-        and saved_listing.listed_price_krw == updated.base_list_price_krw
+    second_id, second_listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="BATCH-02",
+        dirty_fields=["price"],
+        remote_id="900000002",
     )
-    assert adapter.full_update_calls == [(sku_id, False, ())]
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=1)
+    page_commit_states: list[tuple[str, bool]] = []
+
+    class ObservePageCommitAdapter(BunjangAdapter):
+        def update_listings_in_proshop_edit_mode(
+            self,
+            items: Sequence[BunjangEditItem],
+            *,
+            page_saved_callback: Any = None,
+        ) -> dict[str, MutationOutcome]:
+            if page_saved_callback is None:
+                return super().update_listings_in_proshop_edit_mode(items)
+
+            def commit_and_observe(
+                page_items: Sequence[BunjangEditItem],
+                page_outcomes: Mapping[str, MutationOutcome],
+            ) -> Mapping[str, MutationOutcome] | None:
+                result = page_saved_callback(page_items, page_outcomes)
+                for item in page_items:
+                    current = SkuRepository(ledger_db).get_sku(item.sku.sku_id)
+                    page_commit_states.append(
+                        (
+                            item.sku.sku_id,
+                            current is not None
+                            and current.attributes["bunjang_sync_dirty"] is False,
+                        )
+                    )
+                return result
+
+            return super().update_listings_in_proshop_edit_mode(
+                items,
+                page_saved_callback=commit_and_observe,
+            )
+
+    runtime = _runtime(
+        ledger_db,
+        ObservePageCommitAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+    progress: list[tuple[int, int, str]] = []
+
+    result = runtime.push_bunjang_updates(
+        [first_id, second_id],
+        progress_callback=lambda current, total, sku_id: progress.append(
+            (current, total, sku_id)
+        ),
+    )
+
+    repository = SkuRepository(ledger_db)
+    updated_first = repository.get_sku(first_id)
+    updated_second = repository.get_sku(second_id)
+    assert result["applied_sku_ids"] == [first_id, second_id]
+    assert result["failed_count"] == 0
+    assert updated_first is not None
+    assert updated_first.attributes["bunjang_sync_dirty"] is False
+    assert updated_first.attributes["bunjang_dirty_fields"] == []
+    assert updated_second is not None
+    assert updated_second.attributes["bunjang_sync_dirty"] is False
+    assert updated_second.attributes["bunjang_dirty_fields"] == []
+    assert ListingRepository(ledger_db).get_listing(first_listing.listing_id).listed_price_krw == (
+        updated_first.base_list_price_krw
+    )
+    assert ListingRepository(ledger_db).get_listing(second_listing.listing_id).listed_price_krw == (
+        updated_second.base_list_price_krw
+    )
+    assert page.save_clicks == 2
+    assert page.events.count("next-page") == 1
+    assert page.all_rows[0].hidden is True and page.all_rows[1].hidden is False
+    assert page.unhide_clicks == 0
+    assert progress == [(1, 2, first_id), (2, 2, second_id)]
+    assert page_commit_states == [(first_id, True), (second_id, True)]
 
 
 def test_unhide_and_remote_delete_keep_per_sku_failures_isolated(ledger_db: Any) -> None:
