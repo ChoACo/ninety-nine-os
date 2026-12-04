@@ -576,6 +576,7 @@ class StudioWorkspace(QWidget):
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
         manual_bunjang_export_command: ManualBunjangExportCommand | None = None,
+        show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
@@ -590,6 +591,7 @@ class StudioWorkspace(QWidget):
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
         self._manual_bunjang_export_command = manual_bunjang_export_command
+        self._show_vton_controls = show_vton_controls
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
         self._task_success_handler: Callable[[object], None] | None = None
@@ -664,6 +666,7 @@ class StudioWorkspace(QWidget):
         toolbar.addWidget(self.studio_all_button)
         self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
         self.vton_button.clicked.connect(self._request_premium_tryon)
+        self.vton_button.setVisible(self._show_vton_controls)
         self._job_buttons.append(self.vton_button)
         toolbar.addWidget(self.vton_button)
         self.manual_bunjang_export_button = QPushButton("📦 번개 50벌씩 내보내기")
@@ -744,7 +747,7 @@ class StudioWorkspace(QWidget):
         self.preview_title = QLabel("대표 사진")
         header.addWidget(self.preview_title)
         header.addStretch(1)
-        self.compare_button = QPushButton("원본 ↔ 스튜디오 ↔ 착샷")
+        self.compare_button = QPushButton("원본 ↔ 스튜디오")
         self.compare_button.clicked.connect(self._cycle_preview_mode)
         header.addWidget(self.compare_button)
         self.delete_photo_button = QPushButton("🗑 선택 사진 삭제")
@@ -2436,6 +2439,10 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _render_media(self) -> None:
+        if self._preview_mode == "vton" and not any(
+            item.media_role == MediaRole.STUDIO_VTON for item in self._media
+        ):
+            self._preview_mode = "original"
         self._shadow_sources = studio_shadow_original_map(self._media)
         visible_media = effective_media(self._media, preserve_order=True)
         visible_ids = {item.media_id for item in visible_media}
@@ -2638,12 +2645,16 @@ class StudioWorkspace(QWidget):
         return media.original_path
 
     def _cycle_preview_mode(self, *_args: object) -> None:
-        modes = ("original", "studio", "vton")
+        modes = ["original", "studio"]
+        if any(item.media_role == MediaRole.STUDIO_VTON for item in self._media):
+            modes.append("vton")
+        if self._preview_mode not in modes:
+            self._preview_mode = "original"
         current_index = modes.index(self._preview_mode)
         self._preview_mode = modes[(current_index + 1) % len(modes)]
         if self._preview_mode == "vton":
             vton_media = next(
-                (item for item in self._media if item.media_role.value == "STUDIO_VTON"),
+                (item for item in self._media if item.media_role == MediaRole.STUDIO_VTON),
                 None,
             )
             if vton_media is not None:

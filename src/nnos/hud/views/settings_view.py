@@ -46,6 +46,7 @@ class SettingsView(QWidget):
         parent: QWidget | None = None,
         *,
         login_command: LoginCommand | None = None,
+        show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._storage = storage
@@ -74,7 +75,8 @@ class SettingsView(QWidget):
         self.key_status = QLabel("저장된 키 상태를 확인하세요.")
         key_layout.addWidget(self.key_status)
 
-        key_layout.addWidget(QLabel("fal.ai API 키 (프리미엄 착샷 전용)"))
+        self.fal_api_key_label = QLabel("fal.ai API 키 (프리미엄 착샷 전용)")
+        key_layout.addWidget(self.fal_api_key_label)
         fal_key_row = QHBoxLayout()
         self.fal_api_key_input = QLineEdit()
         self.fal_api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
@@ -154,13 +156,30 @@ class SettingsView(QWidget):
         )
         storage_paths.addRow("model_cache_root", self.model_cache_path)
         storage_paths.addRow("cold_archive_root", self.cold_archive_path)
-        storage_paths.addRow("vton_templates", self.vton_templates_path)
+        self.vton_templates_label = QLabel("vton_templates")
+        storage_paths.addRow(self.vton_templates_label, self.vton_templates_path)
         storage_layout.addLayout(storage_paths)
         self.open_vton_templates_button = QPushButton("📁 착샷 모델 폴더 열기")
         self.open_vton_templates_button.clicked.connect(self._open_vton_templates)
         storage_layout.addWidget(self.open_vton_templates_button)
         root.addWidget(storage_card)
         root.addStretch(1)
+
+        if not show_vton_controls:
+            # Keep the dormant premium try-on widgets and their signals intact
+            # for callers that opt in, but focus the default settings screen on
+            # OpenRouter and channel logins.
+            for widget in (
+                self.fal_api_key_label,
+                self.fal_api_key_input,
+                self.save_fal_key_button,
+                self.verify_fal_key_button,
+                self.fal_key_status,
+                self.vton_templates_label,
+                self.vton_templates_path,
+                self.open_vton_templates_button,
+            ):
+                widget.setVisible(False)
 
     def _open_vton_templates(self) -> None:
         directory = default_vton_templates_dir()

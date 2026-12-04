@@ -50,6 +50,10 @@ VISION_STANDARD_JPEG_QUALITY = 80
 # Tag, care-label, and defect shots need enough resolution to read small print.
 VISION_LABEL_MAX_EDGE_PX = 1_536
 VISION_LABEL_JPEG_QUALITY = 88
+# Shot classification only needs a cheap visual cue; keep these well below the
+# product-analysis profile so folder imports do not burn image tokens.
+SHOT_CLASSIFICATION_MAX_EDGE_PX = 512
+SHOT_CLASSIFICATION_JPEG_QUALITY = 78
 # Backwards-compatible aliases for callers that imported the original constants.
 VISION_MAX_IMAGE_EDGE_PX = VISION_STANDARD_MAX_EDGE_PX
 VISION_IMAGE_JPEG_QUALITY = VISION_STANDARD_JPEG_QUALITY
@@ -405,6 +409,68 @@ def _encode_vision_jpeg(data: bytes, *, shot_type: str | None = None) -> bytes |
             return output.getvalue()
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
+
+
+def _encode_shot_classification_thumbnail(data: bytes) -> bytes | None:
+    """Encode a tiny padded JPEG for batch shot classification."""
+    try:
+        with Image.open(BytesIO(data)) as source:
+            source.draft(
+                "RGB",
+                (
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                ),
+            )
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.thumbnail(
+                (
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                ),
+                Image.Resampling.LANCZOS,
+            )
+            canvas = Image.new(
+                "RGB",
+                (
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                    SHOT_CLASSIFICATION_MAX_EDGE_PX,
+                ),
+                "#d4d4d4",
+            )
+            canvas.paste(
+                image,
+                (
+                    (SHOT_CLASSIFICATION_MAX_EDGE_PX - image.width) // 2,
+                    (SHOT_CLASSIFICATION_MAX_EDGE_PX - image.height) // 2,
+                ),
+            )
+            output = BytesIO()
+            canvas.save(
+                output,
+                format="JPEG",
+                quality=SHOT_CLASSIFICATION_JPEG_QUALITY,
+                optimize=True,
+            )
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def _shot_classification_payload(path: Path) -> ImagePayload:
+    """Load one capture as a lightweight JPEG for folder-level shot ordering."""
+    raw = path.read_bytes()
+    thumbnail = _encode_shot_classification_thumbnail(raw)
+    if thumbnail is None:
+        return ImagePayload.from_bytes(
+            raw,
+            mime_type=_mime_type_for_path(path),
+        )
+    return ImagePayload(
+        data_url="data:image/jpeg;base64,"
+        + base64.b64encode(thumbnail).decode("ascii"),
+        sha256_hex=hashlib.sha256(raw).hexdigest(),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1100,6 +1166,7 @@ class OpenRouterClient:
         references: Sequence[ReferenceImage] = (),
         allow_web_plugin: bool = False,
         max_tokens: int = 1_800,
+        max_images: int = VISION_MAX_IMAGE_COUNT,
         sku_id: str | None = None,
         extra_cache_context: Mapping[str, Any] | str | None = None,
     ) -> OpenRouterCallResult:
@@ -1112,7 +1179,7 @@ class OpenRouterClient:
             BudgetBucket(bucket) if bucket is not None else resolve_default_bucket(validated_role)
         )
         schema = role_schema(validated_role)
-        images = select_vision_images(images)
+        images = select_vision_images(images, limit=max(0, max_images))
 
         image_sha256s = [img.sha256_hex for img in images]
         phash_values = [img.phash_hex for img in images if img.phash_hex]
@@ -1416,25 +1483,18 @@ class OpenRouterClient:
         *,
         bucket: BudgetBucket | str = BudgetBucket.INTAKE,
     ) -> dict[str, str]:
-        """Classify folder captures in low-cost batches for FRONT-based grouping."""
+        """Classify folder captures in low-cost thumbnail batches for FRONT grouping.
+
+        The ``grouping`` role is the Flash-Lite vision shot classifier in the
+        curated routing table. Each request carries a padded 512 px JPEG so a
+        folder import stays cheap and never touches the local SigLIP GPU model.
+        """
         if not paths:
             return {}
         classified: dict[str, str] = {}
         for offset in range(0, len(paths), 6):
             chunk = [Path(path) for path in paths[offset : offset + 6]]
-            payloads = [
-                ImagePayload.from_bytes(
-                    path.read_bytes(),
-                    mime_type=(
-                        "image/png"
-                        if path.suffix.casefold() == ".png"
-                        else "image/webp"
-                        if path.suffix.casefold() == ".webp"
-                        else "image/jpeg"
-                    ),
-                )
-                for path in chunk
-            ]
+            payloads = [_shot_classification_payload(path) for path in chunk]
             result = self.call_role(
                 "grouping",
                 (
@@ -1451,6 +1511,7 @@ class OpenRouterClient:
                 bucket=bucket,
                 images=payloads,
                 max_tokens=900,
+                max_images=len(chunk),
                 extra_cache_context={
                     "batch_offset": offset,
                     "paths": [str(path.resolve()) for path in chunk],

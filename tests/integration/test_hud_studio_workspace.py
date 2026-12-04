@@ -12,6 +12,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QFileDialog, QLabel, QListWidget, QMessageBox
 
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
+from nnos.config.paths import StorageConfig
 from nnos.domain.entities import LiquidateTransitionCommand
 from nnos.domain.enums import (
     BudgetBucket,
@@ -31,6 +32,7 @@ from nnos.gpu._studio_types import (
 )
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.hud.views.intake_review import IntakeReviewView
+from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.grouping import group_images_by_capture_time
@@ -41,10 +43,49 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 
-def test_intake_tryon_option_is_disabled_by_default(qapp: object) -> None:
+def test_intake_tryon_option_is_disabled_and_hidden_by_default(qapp: object) -> None:
     view = IntakeReviewView()
     assert not view.enable_vton.isChecked()
+    assert view.enable_vton.isHidden()
     view.close()
+    _ = qapp
+
+
+def test_studio_workspace_hides_dormant_vton_controls_by_default(
+    qapp: object, ledger_db: object
+) -> None:
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    assert workspace.vton_button.isHidden()
+    assert workspace.compare_button.text() == "원본 ↔ 스튜디오"
+
+    visible = StudioWorkspace(ledger_db, show_vton_controls=True)  # type: ignore[arg-type]
+    assert not visible.vton_button.isHidden()
+    visible.close()
+    workspace.close()
+    _ = qapp
+
+
+def test_settings_hides_dormant_vton_sections_until_requested(
+    qapp: object, tmp_path: Path
+) -> None:
+    storage = StorageConfig.load(app_root=tmp_path)
+    store = SimpleNamespace(get=lambda _key: "")
+
+    settings = SettingsView(storage, store)  # type: ignore[arg-type]
+    assert settings.fal_api_key_input.isHidden()
+    assert settings.open_vton_templates_button.isHidden()
+    assert settings.vton_templates_path.isHidden()
+
+    enabled = SettingsView(
+        storage,
+        store,  # type: ignore[arg-type]
+        show_vton_controls=True,
+    )
+    assert not enabled.fal_api_key_input.isHidden()
+    assert not enabled.open_vton_templates_button.isHidden()
+    assert not enabled.vton_templates_path.isHidden()
+    enabled.close()
+    settings.close()
     _ = qapp
 
 
@@ -756,6 +797,7 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
     runtime.gpu_worker = GpuWithoutOptionalDeps()
     runtime.openrouter_client = OpenRouter()
+    runtime.use_local_siglip = True
 
     assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
 
@@ -769,6 +811,138 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     assert "Measurements" not in updated.description
     assert updated.base_list_price_krw == 42_000
     assert runtime.openrouter_client.calls[0]["bucket"] == BudgetBucket.INTAKE
+
+
+def test_default_studio_flow_uses_flash_lite_and_skips_local_gpu_and_reclassification(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    _write_photo(tmp_path / "capture_20260101_120000_front.jpg")
+    _write_photo(tmp_path / "capture_20260101_120030_back.jpg")
+
+    class GpuMustNotRun:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def perceive_product(self, _paths: object) -> object:
+            self.calls.append("perceive_product")
+            raise AssertionError("default mode must not load local SigLIP")
+
+        def classify_shots(self, _paths: object) -> object:
+            self.calls.append("classify_shots")
+            raise AssertionError("default mode must not load local SigLIP")
+
+    class FlashLiteClient:
+        def __init__(self) -> None:
+            self.classification_calls: list[tuple[list[Path], object]] = []
+            self.roles: list[str] = []
+
+        def classify_shots(
+            self, paths: object, *, bucket: object = BudgetBucket.INTAKE
+        ) -> dict[str, str]:
+            chunk = [Path(str(path)) for path in paths]  # type: ignore[union-attr]
+            self.classification_calls.append((chunk, bucket))
+            return {
+                str(path): ("FRONT" if index == 0 else "BACK")
+                for index, path in enumerate(chunk)
+            }
+
+        def call_role(
+            self, role: str, _prompt: str, **_kwargs: object
+        ) -> SimpleNamespace:
+            self.roles.append(role)
+            return SimpleNamespace(
+                data={
+                    "seo_title": "플래시라이트 테스트 코트 M",
+                    "brand": "Flash Brand",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "WOMEN",
+                    "condition": "사용감 적음",
+                    "color": "네이비",
+                    "material": "울",
+                    "measurements": None,
+                    "measurement_source": "none",
+                    "description": "상태 좋은 테스트 코트입니다.",
+                    "ai_suggested_price": 39_000,
+                },
+                usage_id="usage-flash-lite",
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+    gpu = GpuMustNotRun()
+    client = FlashLiteClient()
+    runtime.gpu_worker = gpu
+    runtime.openrouter_client = client
+    runtime.use_local_siglip = False
+
+    imported = runtime.import_studio_folder(tmp_path)
+
+    assert len(imported.created_sku_ids) == 1
+    sku_id = imported.created_sku_ids[0]
+    media = SkuRepository(ledger_db).list_media(sku_id)
+    assert [item.shot_type for item in media] == [ShotType.FRONT, ShotType.BACK]
+    assert len(client.classification_calls) == 1
+    assert client.classification_calls[0][1] == BudgetBucket.INTAKE
+    assert gpu.calls == []
+
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+
+    # Persisted shot types are reused: analysis must not pay for classification twice.
+    assert len(client.classification_calls) == 1
+    assert client.roles == ["writing"]
+    assert gpu.calls == []
+    updated = SkuRepository(ledger_db).get_sku(sku_id)
+    assert updated is not None
+    assert updated.state == SkuState.ANALYZED
+    assert updated.brand == "Flash Brand"
+    assert updated.base_list_price_krw == 39_000
+
+
+def test_import_studio_folder_uses_local_siglip_only_when_opted_in(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    _write_photo(tmp_path / "capture_20260101_130000_front.jpg")
+    _write_photo(tmp_path / "capture_20260101_130030_back.jpg")
+
+    class LocalSiglip:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def classify_shots(self, paths: object) -> object:
+            self.calls += 1
+            return tuple(
+                (Path(str(path)), ShotType.FRONT if index == 0 else ShotType.BACK, 0.9)
+                for index, path in enumerate(paths)  # type: ignore[union-attr]
+            )
+
+        def perceive_product(self, _paths: object) -> object:
+            raise AssertionError("folder import must not run product perception")
+
+    class RemoteMustNotRun:
+        def classify_shots(self, _paths: object, **_kwargs: object) -> object:
+            raise AssertionError("opted-in local import must not call OpenRouter")
+
+        def call_role(self, *_args: object, **_kwargs: object) -> object:
+            raise AssertionError("folder import must not run catalog analysis")
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "media")
+    gpu = LocalSiglip()
+    runtime.gpu_worker = gpu
+    runtime.openrouter_client = RemoteMustNotRun()
+    runtime.use_local_siglip = True
+
+    imported = runtime.import_studio_folder(tmp_path)
+
+    assert len(imported.created_sku_ids) == 1
+    media = SkuRepository(ledger_db).list_media(imported.created_sku_ids[0])
+    assert [item.shot_type for item in media] == [ShotType.FRONT, ShotType.BACK]
+    assert gpu.calls == 1
 
 
 def test_auto_regroup_button_splits_filename_timestamp_groups_and_liquidates_source(
@@ -935,6 +1109,7 @@ def test_premium_tryon_button_requires_explicit_cost_confirmation_and_cancel_ski
     workspace = StudioWorkspace(
         ledger_db,  # type: ignore[arg-type]
         tryon_command=lambda sku_id: calls.append(sku_id),
+        show_vton_controls=True,
     )
     messages: list[str] = []
     workspace.status_message.connect(messages.append)
@@ -979,6 +1154,7 @@ def test_premium_tryon_approval_runs_only_the_selected_single_item(
     workspace = StudioWorkspace(
         ledger_db,  # type: ignore[arg-type]
         tryon_command=fake_tryon,
+        show_vton_controls=True,
     )
     target_row = next(
         row

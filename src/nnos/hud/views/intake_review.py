@@ -51,6 +51,7 @@ class IntakeReviewView(QWidget):
         form.addRow("대상 채널", channels)
         self.enable_vton = QCheckBox("☐ 선택형 CatVTON 모델 착샷 생성")
         self.enable_vton.setChecked(False)
+        self.enable_vton.setVisible(False)
         form.addRow("선택 옵션", self.enable_vton)
         root.addLayout(form)
         root.addStretch(1)

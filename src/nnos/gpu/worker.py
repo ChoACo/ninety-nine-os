@@ -252,15 +252,21 @@ class LocalGPUWorker:
         self,
         *,
         perception_engine: SiglipShotAndRagEngine,
-        label_ocr_engine: PaddleLabelOcrEngine,
+        label_ocr_engine: PaddleLabelOcrEngine | None = None,
     ) -> None:
-        """Attach and register the Tier-A perception engines on the GPU worker thread."""
+        """Attach and register the Tier-A perception engines on the GPU worker thread.
+
+        ``label_ocr_engine`` is optional so environments without the optional
+        ``paddleocr`` runtime can keep SigLIP shot classification without
+        constructing a permanently unavailable OCR handle.
+        """
         self._perception_engine = perception_engine
         self._label_ocr_engine = label_ocr_engine
 
         def _register() -> None:
             self._orchestrator.register_model(perception_engine)
-            self._orchestrator.register_model(label_ocr_engine)
+            if label_ocr_engine is not None:
+                self._orchestrator.register_model(label_ocr_engine)
 
         if self._on_worker_thread():
             _register()

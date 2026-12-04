@@ -57,7 +57,7 @@ from nnos.domain.normalization import (
     remove_title_color_words,
 )
 from nnos.domain.uid import compute_item_uid
-from nnos.gpu.label_ocr import PaddleLabelOcrEngine
+from nnos.gpu.label_ocr import PaddleLabelOcrEngine, PaddleOcrBackend
 from nnos.gpu.shot_and_rag import EmbeddingRepository, SiglipShotAndRagEngine
 from nnos.gpu.studio.vton_catvton import (
     CatVTONPlugin,
@@ -73,7 +73,7 @@ from nnos.gpu.studio.vton_fashn_fal import (
     resolve_fal_api_key,
 )
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
-from nnos.gpu.worker import LocalGPUWorker
+from nnos.gpu.worker import LocalGPUWorker, LocalPerceptionResult
 from nnos.intelligence.grouping import (
     capture_time_for_path,
     group_images_by_capture_time,
@@ -153,6 +153,7 @@ class NnosRuntime:
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
     fal_vton_backend: FalFashnVtonBackend | None = None
+    use_local_siglip: bool = False
 
     def export_bunjang_manual_batches(
         self,
@@ -322,21 +323,35 @@ class NnosRuntime:
         )
         return {"intake": result, "dispatch_reports": reports}
 
+    def _local_siglip_enabled(self) -> bool:
+        """Return whether the optional local Tier-A SigLIP pipeline is enabled."""
+        return bool(getattr(self, "use_local_siglip", False))
+
     def _classify_studio_shots(
         self, paths: list[Path]
     ) -> dict[str, str] | None:
-        """Prefer local SigLIP, then governed low-cost OpenRouter batch classification."""
-        worker = getattr(self, "gpu_worker", None)
-        classifier = getattr(worker, "classify_shots", None)
-        if callable(classifier):
-            try:
-                local_results = classifier(paths)
-                return {str(Path(path)): shot_type.value for path, shot_type, _ in local_results}
-            except Exception as exc:
-                logger.warning(
-                    "Local SigLIP shot classification unavailable; trying OpenRouter: %s",
-                    exc,
-                )
+        """Classify thumbnails through the governed Flash-Lite vision path.
+
+        Local SigLIP is opt-in (``NNOS_USE_LOCAL_SIGLIP=1``) so the default
+        folder import never loads the multi-gigabyte GPU model. The remote
+        ``grouping`` role is the curated Flash-Lite vision shot classifier and
+        runs through ``BudgetGovernor`` plus ``AiCacheStore``.
+        """
+        if self._local_siglip_enabled():
+            worker = getattr(self, "gpu_worker", None)
+            classifier = getattr(worker, "classify_shots", None)
+            if callable(classifier):
+                try:
+                    local_results = classifier(paths)
+                    return {
+                        str(Path(path)): shot_type.value
+                        for path, shot_type, _ in local_results
+                    }
+                except Exception as exc:
+                    logger.warning(
+                        "Local SigLIP shot classification unavailable; trying OpenRouter: %s",
+                        exc,
+                    )
         client = getattr(self, "openrouter_client", None)
         remote_classifier = getattr(client, "classify_shots", None)
         if callable(remote_classifier):
@@ -462,7 +477,7 @@ class NnosRuntime:
                         shutil.copy2(source, destination)
                         digest = _sha256_path(destination)
                         shot_type = ShotType(
-                            classified_shots.get(str(source), ShotType.ETC.value)
+                            classified_shots.get(str(source), ShotType.UNKNOWN.value)
                         )
                         first_front_index = next(
                             (
@@ -502,11 +517,12 @@ class NnosRuntime:
         )
 
     def analyze_studio_skus(self, sku_ids: tuple[str, ...]) -> tuple[str, ...]:
-        """Run local shot classification and budget-governed product analysis."""
+        """Classify missing shots cheaply, then run budget-governed catalog analysis."""
         if self.openrouter_client is None:
             raise RuntimeError("OpenRouter API 키를 설정한 뒤 분석을 실행하세요.")
         repository = SkuRepository(self.db)
         updated_ids: list[str] = []
+        use_local_siglip = self._local_siglip_enabled()
         for sku_id in sku_ids:
             sku = repository.get_sku(sku_id)
             if sku is None:
@@ -516,93 +532,171 @@ class NnosRuntime:
             if not originals:
                 raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
             paths = [Path(item.original_path) for item in originals]
-            gpu_fallback = False
-            try:
-                local_results = self.gpu_worker.perceive_product(paths)
-            except GpuError as exc:
-                gpu_fallback = True
-                logger.warning(
-                    "Local GPU perception unavailable for studio SKU %s; "
-                    "falling back to OpenRouter INTAKE analysis: %s",
-                    sku_id,
-                    exc,
-                )
-                local_results = ()
-            result_by_path = {str(Path(item.image_path)): item for item in local_results}
-            primary_result = next(
-                (result for result in local_results if result.shot_type == ShotType.FRONT),
-                None,
-            )
-            primary_path = (
-                Path(primary_result.image_path)
-                if primary_result is not None
-                else Path(
-                    next(
-                        (
-                            item.original_path
-                            for item in originals
-                            if item.is_primary
-                        ),
-                        originals[0].original_path,
-                    )
-                )
-            )
-            updated_originals: list[SkuMedia] = []
-            for item in originals:
-                local = result_by_path.get(str(Path(item.original_path)))
-                if local is None:
-                    updated_originals.append(item)
-                    continue
-                updated_originals.append(
-                    repository.update_media(
-                        item.media_id,
-                        shot_type=local.shot_type,
-                        local_ocr_text=local.ocr_text,
-                        rotation_degrees=local.rotation_degrees,
-                        phash_hex=local.phash_hex,
-                        is_primary=Path(local.image_path) == primary_path,
-                    )
-                )
-            ordered_originals = sort_media_standard(updated_originals)
-            for sort_order, item in enumerate(ordered_originals):
-                repository.update_media(item.media_id, sort_order=sort_order)
+            local_results: tuple[LocalPerceptionResult, ...] = ()
+            result_by_path: dict[str, LocalPerceptionResult] = {}
+            ocr_texts: list[str] = []
+            facts: list[dict[str, object]] = []
+            analysis_bucket = BudgetBucket.INTAKE
 
-            shot_types = [
-                local.shot_type.value
-                if (local := result_by_path.get(str(Path(item.original_path)))) is not None
-                else item.shot_type.value
-                for item in originals
-            ]
-            selected_indices = select_vision_image_indices(shot_types)
-            payloads = []
-            for index in selected_indices:
-                item = originals[index]
-                path = Path(item.original_path)
-                local = result_by_path.get(str(path))
-                payloads.append(
-                    ImagePayload.from_file(
-                        path,
-                        shot_type=(
-                            local.shot_type.value
-                            if local is not None
-                            else item.shot_type.value
-                        ),
+            if use_local_siglip:
+                gpu_fallback = False
+                try:
+                    local_results = self.gpu_worker.perceive_product(paths)
+                except GpuError as exc:
+                    gpu_fallback = True
+                    logger.warning(
+                        "Local GPU perception unavailable for studio SKU %s; "
+                        "falling back to OpenRouter INTAKE analysis: %s",
+                        sku_id,
+                        exc,
+                    )
+                    local_results = ()
+                result_by_path = {
+                    str(Path(item.image_path)): item for item in local_results
+                }
+                primary_result = next(
+                    (result for result in local_results if result.shot_type == ShotType.FRONT),
+                    None,
+                )
+                primary_path = (
+                    Path(primary_result.image_path)
+                    if primary_result is not None
+                    else Path(
+                        next(
+                            (
+                                item.original_path
+                                for item in originals
+                                if item.is_primary
+                            ),
+                            originals[0].original_path,
+                        )
                     )
                 )
-            facts = [
-                {
-                    "shot_type": result.shot_type.value,
-                    "brand_hint": result.detected_brand_hint,
-                    "size_hint": result.detected_size_hint,
-                    "category_hint": result.detected_category_hint,
-                    "material_hint": result.detected_material_hint,
-                    "ocr": result.ocr_text,
-                }
-                for result in local_results
-            ]
-            analysis_bucket = (
-                BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
-            )
+                updated_originals: list[SkuMedia] = []
+                for item in originals:
+                    local = result_by_path.get(str(Path(item.original_path)))
+                    if local is None:
+                        updated_originals.append(item)
+                        continue
+                    updated_originals.append(
+                        repository.update_media(
+                            item.media_id,
+                            shot_type=local.shot_type,
+                            local_ocr_text=local.ocr_text,
+                            rotation_degrees=local.rotation_degrees,
+                            phash_hex=local.phash_hex,
+                            is_primary=Path(local.image_path) == primary_path,
+                        )
+                    )
+                ordered_originals = sort_media_standard(updated_originals)
+                for sort_order, item in enumerate(ordered_originals):
+                    repository.update_media(item.media_id, sort_order=sort_order)
+
+                shot_types = [
+                    local.shot_type.value
+                    if (local := result_by_path.get(str(Path(item.original_path)))) is not None
+                    else item.shot_type.value
+                    for item in originals
+                ]
+                payloads: list[ImagePayload] = []
+                for index in select_vision_image_indices(shot_types):
+                    item = originals[index]
+                    local = result_by_path.get(str(Path(item.original_path)))
+                    payloads.append(
+                        ImagePayload.from_file(
+                            Path(item.original_path),
+                            shot_type=(
+                                local.shot_type.value
+                                if local is not None
+                                else item.shot_type.value
+                            ),
+                        )
+                    )
+                facts = [
+                    {
+                        "shot_type": result.shot_type.value,
+                        "brand_hint": result.detected_brand_hint,
+                        "size_hint": result.detected_size_hint,
+                        "category_hint": result.detected_category_hint,
+                        "material_hint": result.detected_material_hint,
+                        "ocr": result.ocr_text,
+                    }
+                    for result in local_results
+                ]
+                ocr_texts = [result.ocr_text for result in local_results if result.ocr_text]
+                analysis_bucket = (
+                    BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
+                )
+            else:
+                # The import step already persisted Flash-Lite shot types. Only
+                # unclassified rows are retried so a second click never bills
+                # the same folder classification twice.
+                unclassified = [
+                    item for item in originals if item.shot_type == ShotType.UNKNOWN
+                ]
+                if unclassified:
+                    classified = self._classify_studio_shots(
+                        [Path(item.original_path) for item in unclassified]
+                    )
+                    if classified:
+                        remote_by_path = {
+                            str(Path(path)): str(value)
+                            for path, value in classified.items()
+                        }
+                        refreshed: list[SkuMedia] = []
+                        for item in originals:
+                            value = remote_by_path.get(str(Path(item.original_path)))
+                            if value is None:
+                                value = remote_by_path.get(
+                                    str(Path(item.original_path).resolve())
+                                )
+                            if value is None:
+                                refreshed.append(item)
+                                continue
+                            try:
+                                shot_type = ShotType(value)
+                            except ValueError:
+                                refreshed.append(item)
+                                continue
+                            refreshed.append(
+                                repository.update_media(item.media_id, shot_type=shot_type)
+                            )
+                        originals = refreshed
+                        ordered_originals = sort_media_standard(originals)
+                        front_media = next(
+                            (
+                                item
+                                for item in ordered_originals
+                                if item.shot_type == ShotType.FRONT
+                            ),
+                            None,
+                        )
+                        primary_id = (
+                            front_media.media_id
+                            if front_media is not None
+                            else next(
+                                (item.media_id for item in originals if item.is_primary),
+                                originals[0].media_id,
+                            )
+                        )
+                        for sort_order, item in enumerate(ordered_originals):
+                            repository.update_media(
+                                item.media_id,
+                                sort_order=sort_order,
+                                is_primary=item.media_id == primary_id,
+                            )
+                        originals = ordered_originals
+
+                shot_types = [item.shot_type.value for item in originals]
+                payloads = [
+                    ImagePayload.from_file(
+                        Path(originals[index].original_path),
+                        shot_type=originals[index].shot_type.value,
+                    )
+                    for index in select_vision_image_indices(shot_types)
+                ]
+                facts = [{"shot_type": item.shot_type.value} for item in originals]
+
             response = self.openrouter_client.call_role(
                 "writing",
                 KOREAN_COPY_REQUIREMENT
@@ -637,7 +731,7 @@ class NnosRuntime:
                 if data.get("size_source") == "none"
                 else normalize_size(
                     str(data.get("size") or current.size),
-                    evidence=[result.ocr_text for result in local_results if result.ocr_text],
+                    evidence=ocr_texts,
                     category=category,
                 )
             )
@@ -1524,16 +1618,25 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
     apply_model_cache_environment(storage)
     db = LedgerDatabase(storage.ledger_db_path)
     gpu: LocalGPUWorker | None = None
+    use_local_siglip = os.environ.get("NNOS_USE_LOCAL_SIGLIP", "").strip() == "1"
     try:
         uow = LedgerUnitOfWork(db)
         budget = BudgetGovernor(db)
         gpu = LocalGPUWorker()
-        gpu.configure_perception_engines(
-            perception_engine=SiglipShotAndRagEngine(
-                embedding_repository=EmbeddingRepository(db)
-            ),
-            label_ocr_engine=PaddleLabelOcrEngine(),
-        )
+        if use_local_siglip:
+            # Local SigLIP/PaddleOCR are opt-in. When PaddleOCR is not
+            # installed, leave the OCR handle unconfigured instead of emitting
+            # the same unavailable warning on every perception run.
+            gpu.configure_perception_engines(
+                perception_engine=SiglipShotAndRagEngine(
+                    embedding_repository=EmbeddingRepository(db)
+                ),
+                label_ocr_engine=(
+                    PaddleLabelOcrEngine()
+                    if PaddleOcrBackend.is_available()
+                    else None
+                ),
+            )
         registry = ChannelRegistry()
         urls = {
             ChannelCode.BUNJANG: DEFAULT_BUNJANG_URL,
@@ -1636,6 +1739,7 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             intake_pipeline=intake,
             openrouter_client=openrouter,
             fal_vton_backend=fal_backend,
+            use_local_siglip=use_local_siglip,
         )
     except BaseException:
         if gpu is not None:
