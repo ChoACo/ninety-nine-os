@@ -25,6 +25,9 @@ from nnos.channels.bunjang.exporter import (
 )
 from nnos.channels.bunjang.selectors import (
     ALL_HIDDEN_STATUS_LABEL,
+    BULK_DELETE_PRODUCT_SELECTOR,
+    BULK_HIDE_PRODUCT_SELECTOR,
+    BULK_UNHIDE_PRODUCT_SELECTOR,
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
@@ -1800,6 +1803,310 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 error_detail="번개장터 원격 상품번호가 없어 삭제를 진행하지 않았습니다.",
             )
         return self._change_hidden_state(listing, delete=True)
+
+    def set_listings_hidden_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        hidden: bool,
+        page_callback: Callable[
+            [Sequence[ChannelListing], Mapping[str, MutationOutcome]],
+            Mapping[str, MutationOutcome] | None,
+        ]
+        | None = None,
+    ) -> dict[str, MutationOutcome]:
+        """Change hidden state for exact PIDs, issuing one selected action per page."""
+        return self._change_listing_state_batch(
+            listings, hidden=hidden, delete=False, page_callback=page_callback
+        )
+
+    def delete_listings_remote_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        page_callback: Callable[
+            [Sequence[ChannelListing], Mapping[str, MutationOutcome]],
+            Mapping[str, MutationOutcome] | None,
+        ]
+        | None = None,
+    ) -> dict[str, MutationOutcome]:
+        """Delete exact remote PIDs, issuing one selected action per page."""
+        return self._change_listing_state_batch(
+            listings, hidden=None, delete=True, page_callback=page_callback
+        )
+
+    def _change_listing_state_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        hidden: bool | None,
+        delete: bool,
+        page_callback: Callable[
+            [Sequence[ChannelListing], Mapping[str, MutationOutcome]],
+            Mapping[str, MutationOutcome] | None,
+        ]
+        | None,
+    ) -> dict[str, MutationOutcome]:
+        by_pid: dict[str, ChannelListing] = {}
+        outcomes: dict[str, MutationOutcome] = {}
+        for listing in listings:
+            remote_id = listing.remote_listing_id
+            if not remote_id or not remote_id.isdigit():
+                outcomes[listing.listing_id] = MutationOutcome(
+                    succeeded=False,
+                    verified=False,
+                    remote_listing_id=remote_id,
+                    error_detail="번개장터 원격 상품번호가 없어 일괄 작업을 진행하지 않았습니다.",
+                    metadata={"mutation_attempted": False},
+                )
+                continue
+            by_pid[remote_id] = listing
+
+        if not by_pid:
+            return outcomes
+
+        source_filter = (
+            ALL_HIDDEN_STATUS_LABEL
+            if delete
+            else UNHIDDEN_STATUS_LABEL
+            if hidden
+            else HIDDEN_STATUS_LABEL
+        )
+        action_selector = (
+            BULK_DELETE_PRODUCT_SELECTOR
+            if delete
+            else BULK_HIDE_PRODUCT_SELECTOR
+            if hidden
+            else BULK_UNHIDE_PRODUCT_SELECTOR
+        )
+        action_label = "삭제" if delete else "상품숨김" if hidden else "숨김해제"
+        completed_pids: set[str] = set()
+        previous_signature: tuple[str, ...] | None = None
+        page_number = 0
+        page: Any = None
+        listener: Any = None
+        dialog_accepted = False
+        try:
+            with self.transport.acquire_session("bunjang_manage_batch_mutation"):
+                self.transport.ensure_single_tab()
+                page = self._acquire_page()
+                if not self._is_manage_url(page.url):
+                    page.goto(BUNJANG_MANAGE_URL)
+                self._select_manage_hidden_filter(page, source_filter)
+
+                while page_number < MAX_MANAGE_PAGES:
+                    if page.locator(MANAGE_TABLE_SELECTOR).count() == 0:
+                        body = str(page.locator("body").inner_text())
+                        if self._is_empty_manage_result(body):
+                            break
+                        raise RuntimeError("상품 관리 목록 테이블을 확인하지 못했습니다.")
+
+                    columns = self._manage_columns(page)
+                    rows = page.locator(MANAGE_ROWS_SELECTOR)
+                    current_rows: list[tuple[str, Any]] = []
+                    signature: list[str] = []
+                    for index in range(rows.count()):
+                        row = rows.nth(index)
+                        pid = (
+                            row.locator(MANAGE_CELLS_SELECTOR)
+                            .nth(columns["상품번호"])
+                            .inner_text()
+                            .strip()
+                        )
+                        signature.append(pid)
+                        if pid in by_pid and pid not in completed_pids:
+                            current_rows.append((pid, row))
+
+                    if current_rows:
+                        selected_listings: list[ChannelListing] = []
+                        for pid, row in current_rows:
+                            checkbox = row.locator(MANAGE_ROW_CHECKBOX_SELECTOR)
+                            if checkbox.count() != 1:
+                                outcomes[by_pid[pid].listing_id] = (
+                                    MutationOutcome(
+                                        succeeded=False,
+                                        verified=False,
+                                        remote_listing_id=pid,
+                                        error_detail=(
+                                            "대상 상품 행의 선택 체크박스를 찾지 못했습니다."
+                                        ),
+                                        metadata={"mutation_attempted": False},
+                                    )
+                                )
+                                completed_pids.add(pid)
+                                continue
+                            if not checkbox.is_checked():
+                                checkbox.click()
+                            if not checkbox.is_checked():
+                                outcomes[by_pid[pid].listing_id] = (
+                                    MutationOutcome(
+                                        succeeded=False,
+                                        verified=False,
+                                        remote_listing_id=pid,
+                                        error_detail=(
+                                            "대상 상품 행 체크박스 선택을 확인하지 못했습니다."
+                                        ),
+                                        metadata={"mutation_attempted": False},
+                                    )
+                                )
+                                completed_pids.add(pid)
+                                continue
+                            selected_listings.append(by_pid[pid])
+
+                        page_outcomes: dict[str, MutationOutcome] = {}
+                        if selected_listings:
+                            attempted = False
+                            try:
+                                action = page.locator(action_selector)
+                                if action.count() != 1 or not action.is_enabled():
+                                    raise RuntimeError(
+                                        "실제 프로상점 화면의 일괄 "
+                                        f"{action_label} 버튼을 사용할 수 없습니다."
+                                    )
+                                if hasattr(page, "on"):
+
+                                    def accept_confirm(dialog: Any) -> None:
+                                        nonlocal dialog_accepted
+                                        if str(getattr(dialog, "type", "")) == "confirm":
+                                            dialog.accept()
+                                            dialog_accepted = True
+                                        else:
+                                            dialog.dismiss()
+
+                                    listener = accept_confirm
+                                    page.on("dialog", listener)
+                                attempted = True
+                                action.click()
+                                if listener is not None and hasattr(page, "remove_listener"):
+                                    page.remove_listener("dialog", listener)
+                                    listener = None
+
+                                # A successful selected action removes its rows from this
+                                # filter; verify exact PIDs in the destination filter.
+                                destination_filter = (
+                                    ALL_HIDDEN_STATUS_LABEL
+                                    if delete
+                                    else HIDDEN_STATUS_LABEL
+                                    if hidden
+                                    else UNHIDDEN_STATUS_LABEL
+                                )
+                                for listing in selected_listings:
+                                    self._select_manage_hidden_filter(page, destination_filter)
+                                    pid = listing.remote_listing_id or ""
+                                    found = self._find_manage_row_across_pages(page, pid)
+                                    verified = found is None if delete else found is not None
+                                    if verified:
+                                        page_outcomes[listing.listing_id] = (
+                                            MutationOutcome.verified_ok(
+                                                remote_listing_id=pid,
+                                                detail=(
+                                                    f"번개장터 일괄 {action_label} "
+                                                    "결과를 확인했습니다."
+                                                ),
+                                                metadata={"dialog_accepted": dialog_accepted},
+                                            )
+                                        )
+                                    else:
+                                        page_outcomes[listing.listing_id] = (
+                                            MutationOutcome.quarantine_reconcile(
+                                                remote_listing_id=pid,
+                                                error_detail=(
+                                                    f"번개장터 일괄 {action_label} 후 "
+                                                    "상태를 확인하지 못했습니다."
+                                                ),
+                                                forensic_bundle=self._mutation_forensics(
+                                                    "bunjang_manage_batch_mutation_failed"
+                                                ),
+                                                metadata={"mutation_attempted": True},
+                                            )
+                                        )
+                                self._select_manage_hidden_filter(page, source_filter)
+                            except Exception as exc:
+                                for listing in selected_listings:
+                                    pid = listing.remote_listing_id or ""
+                                    page_outcomes[listing.listing_id] = (
+                                        MutationOutcome.quarantine_reconcile(
+                                            remote_listing_id=pid,
+                                            error_detail=(
+                                                f"번개장터 일괄 {action_label} "
+                                                f"{'후' if attempted else '전'} 확인 실패: {exc}"
+                                            ),
+                                            forensic_bundle=self._mutation_forensics(
+                                                "bunjang_manage_batch_mutation_failed"
+                                            ),
+                                            metadata={"mutation_attempted": attempted},
+                                        )
+                                    )
+                                    completed_pids.add(pid)
+                            finally:
+                                if (
+                                    listener is not None
+                                    and page is not None
+                                    and hasattr(page, "remove_listener")
+                                ):
+                                    page.remove_listener("dialog", listener)
+                                    listener = None
+
+                            if page_callback is not None and page_outcomes:
+                                override = page_callback(selected_listings, page_outcomes)
+                                if override is not None:
+                                    page_outcomes.update(override)
+                            outcomes.update(page_outcomes)
+                            completed_pids.update(
+                                listing.remote_listing_id or "" for listing in selected_listings
+                            )
+                            # Filtering mutations can pull later rows onto this page.
+                            # Re-read it before advancing so none are skipped.
+                            previous_signature = None
+                            continue
+
+                    page_signature = tuple(signature)
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
+                        raise RuntimeError(
+                            "상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다."
+                        )
+                    total, _start, end, counter_text = counter
+                    if end >= total:
+                        break
+                    if not page_signature or page_signature == previous_signature:
+                        raise RuntimeError(
+                            "상품 관리 페이지가 반복되어 일괄 PID 검색을 중단했습니다."
+                        )
+                    previous_signature = page_signature
+                    self._advance_manage_page(page, counter_text)
+                    page_number += 1
+
+                # Requested PIDs not found before any action are ordinary misses;
+                # callers must not quarantine these rows.
+                for pid, listing in by_pid.items():
+                    if pid not in completed_pids:
+                        outcomes[listing.listing_id] = MutationOutcome(
+                            succeeded=False,
+                            verified=False,
+                            remote_listing_id=pid,
+                            error_detail=(
+                                f"{source_filter} 목록에서 상품번호 {pid}를 찾지 못했습니다."
+                            ),
+                            metadata={"mutation_attempted": False, "pid_not_found": True},
+                        )
+        except Exception as exc:
+            for pid, listing in by_pid.items():
+                if pid not in outcomes:
+                    outcomes[listing.listing_id] = MutationOutcome(
+                        succeeded=False,
+                        verified=False,
+                        remote_listing_id=pid,
+                        error_detail=f"번개장터 일괄 {action_label} 전 확인 실패: {exc}",
+                        forensic_bundle=self._mutation_forensics(
+                            "bunjang_manage_batch_mutation_failed"
+                        ),
+                        metadata={"mutation_attempted": False},
+                    )
+        finally:
+            if listener is not None and page is not None and hasattr(page, "remove_listener"):
+                page.remove_listener("dialog", listener)
+        return outcomes
 
     def _change_hidden_state(
         self,

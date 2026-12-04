@@ -43,6 +43,7 @@ from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
@@ -302,16 +303,37 @@ class MissionControlWindow(QMainWindow):
         if action == "release_all_unlisted":
             released = 0
             failures: list[str] = []
-            for bulk_entry in self._exception_items.values():
-                if not bulk_entry.reconcile_required or bulk_entry.kind != "outbox":
+            bulk_entries = tuple(self._exception_items.values())
+            # Process outbox jobs first: releasing one can also remove its
+            # reconciled channel listing. Remaining independent listings follow.
+            ordered_entries = sorted(
+                bulk_entries,
+                key=lambda item: 0 if item.kind == "outbox" else 1,
+            )
+            for bulk_entry in ordered_entries:
+                if (
+                    not bulk_entry.reconcile_required
+                    or bulk_entry.kind not in {"listing", "outbox"}
+                    or bulk_entry.channel_code is None
+                ):
                     continue
-                if bulk_entry.channel_code is None or bulk_entry.job_id is None:
+                if bulk_entry.kind == "outbox" and bulk_entry.job_id is None:
+                    continue
+                if bulk_entry.kind == "listing" and bulk_entry.listing_id is None:
+                    continue
+                if (
+                    bulk_entry.kind == "listing"
+                    and ListingRepository(self._db).get_listing(bulk_entry.listing_id or "") is None
+                ):
                     continue
                 try:
                     SkuRepository(self._db).release_unlisted_reconcile(
                         bulk_entry.sku_id,
                         ChannelCode(bulk_entry.channel_code),
-                        job_id=bulk_entry.job_id,
+                        listing_id=(
+                            bulk_entry.listing_id if bulk_entry.kind == "listing" else None
+                        ),
+                        job_id=(bulk_entry.job_id if bulk_entry.kind == "outbox" else None),
                         actor="mission_control_hud_bulk_release",
                     )
                     released += 1

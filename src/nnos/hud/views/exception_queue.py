@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -29,13 +30,16 @@ class ExceptionQueueView(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(24, 22, 24, 22)
         self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
         self.list_widget.setMinimumWidth(340)
         root.addWidget(self.list_widget, 1)
         list_actions = QVBoxLayout()
         list_actions.addWidget(QLabel("일괄 정리"))
         self.release_all_button = QPushButton("전체 보류 해제")
         self.release_all_button.setToolTip(
-            "예외 승인함의 미등록 PUBLISH 보류를 한 번에 작업 대기로 되돌립니다."
+            "예외 승인함의 미등록 확인필요 상품과 PUBLISH 보류를 작업 대기로 되돌립니다."
         )
         self.release_all_button.clicked.connect(self._confirm_release_all)
         self.release_all_button.setEnabled(False)
@@ -100,7 +104,7 @@ class ExceptionQueueView(QWidget):
             self._set_actions_enabled(False)
         self.release_all_button.setEnabled(
             any(
-                entry.reconcile_required and entry.kind == "outbox"
+                entry.reconcile_required and entry.kind in {"listing", "outbox"}
                 for entry in entries
             )
         )
@@ -170,7 +174,7 @@ class ExceptionQueueView(QWidget):
 
     def _confirm_release_all(self) -> None:
         count = sum(
-            entry.reconcile_required and entry.kind == "outbox"
+            entry.reconcile_required and entry.kind in {"listing", "outbox"}
             for entry in self._entries.values()
         )
         if not count:
@@ -178,7 +182,10 @@ class ExceptionQueueView(QWidget):
         answer = QMessageBox.question(
             self,
             "전체 보류 해제",
-            f"미등록 PUBLISH 보류 {count}건을 모두 작업 대기로 되돌립니다. 진행하시겠습니까?",
+            (
+                f"미등록 확인필요 상품/PUBLISH 보류 {count}건을 모두 "
+                "작업 대기로 되돌립니다. 진행하시겠습니까?"
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

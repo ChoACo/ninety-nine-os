@@ -192,6 +192,12 @@ class _ProshopPage:
         return len(self.all_rows)
 
     def locator(self, selector: str) -> _ProshopLocator:
+        if selector in {
+            'button[value="PRODUCT_HIDDEN"]:not(tr button)',
+            'button[value="PRODUCT_UNHIDDEN"]:not(tr button)',
+            'button[value="PRODUCT_DELETE"]:not(tr button)',
+        }:
+            return _ProshopLocator(self, "bulk_action", selector)
         if selector == MANAGE_TABLE_SELECTOR:
             return _ProshopLocator(self, "generic_tables")
         if selector == MANAGE_PRODUCT_TABLE_SELECTOR:
@@ -379,6 +385,8 @@ class _ProshopLocator:
             return 1
         if self.kind == "checkbox":
             return 1
+        if self.kind == "bulk_action":
+            return 1
         if self.kind == "tag_buttons":
             if (
                 self.page.tag_cells_require_scroll
@@ -521,6 +529,30 @@ class _ProshopLocator:
             return
         if self.kind == "checkbox":
             self.target.selected = not self.target.selected
+            return
+        if self.kind == "bulk_action":
+            operation = {
+                'button[value="PRODUCT_HIDDEN"]:not(tr button)': "hide",
+                'button[value="PRODUCT_UNHIDDEN"]:not(tr button)': "unhide",
+                'button[value="PRODUCT_DELETE"]:not(tr button)': "delete",
+            }[str(self.target)]
+            selected = [row for row in self.page.rows if row.selected]
+            if not selected:
+                raise AssertionError("Batch action requires selected rows")
+            for row in selected:
+                if operation == "hide":
+                    row.hidden = True
+                elif operation == "unhide":
+                    row.hidden = False
+                else:
+                    self.page.all_rows.remove(row)
+                    self.page.server_rows = [
+                        server_row
+                        for server_row in self.page.server_rows
+                        if server_row.pid != row.pid
+                    ]
+                row.selected = False
+            self.page.events.append(f"batch-{operation}:{','.join(row.pid for row in selected)}")
             return
         if self.kind == "tag_button":
             assert self.index is not None
@@ -854,6 +886,23 @@ class _RemoteOpsAdapter(BunjangAdapter):
             error_detail="injected hidden-state failure",
         )
 
+    def set_listings_hidden_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        hidden: bool,
+        page_callback: Any = None,
+    ) -> dict[str, MutationOutcome]:
+        results = {
+            listing.listing_id: self.set_listing_hidden(listing, hidden=hidden)
+            for listing in listings
+        }
+        if page_callback is not None:
+            override = page_callback(listings, results)
+            if override is not None:
+                results.update(override)
+        return results
+
     def delete_listing_remote(self, listing: ChannelListing) -> MutationOutcome:
         success = self.delete_results.get(listing.remote_listing_id or "", True)
         if success:
@@ -862,6 +911,25 @@ class _RemoteOpsAdapter(BunjangAdapter):
             remote_listing_id=listing.remote_listing_id,
             error_detail="injected remote-delete failure",
         )
+
+
+    def delete_listings_remote_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        page_callback: Any = None,
+    ) -> dict[str, MutationOutcome]:
+        results = {listing.listing_id: self.delete_listing_remote(listing) for listing in listings}
+        if page_callback is not None:
+            override = page_callback(listings, results)
+            if override is not None:
+                results.update(override)
+        return results
+
+class _FixtureBatchAdapter(BunjangAdapter):
+    @staticmethod
+    def _manage_columns(_page: Any) -> dict[str, int]:
+        return {"상품번호": 1, "상품명": 2, "가격": 4, "판매상태": 7}
 
 
 def _runtime(db: Any, adapter: BunjangAdapter) -> NnosRuntime:
@@ -1445,6 +1513,80 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
     assert page.unhide_clicks == 0
     assert progress == [(1, 2, first_id), (2, 2, second_id)]
     assert page_commit_states == [(first_id, True), (second_id, True)]
+
+
+def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) -> None:
+    pids = ("900000001", "900000002", "900000003")
+    listings = [
+        _add_sku_and_listing(
+            ledger_db,
+            suffix=f"PAGE-HIDE-{index}",
+            remote_id=pid,
+        )[1]
+        for index, pid in enumerate(pids, start=1)
+    ]
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=1,
+        auxiliary_table=False,
+    )
+    for row in page.all_rows:
+        row.hidden = False
+    # The leading non-target row forces the scan to advance before finding the
+    # requested PIDs; subsequent mutations shift rows into the current page.
+    page.all_rows[0].pid = "900000000"
+    page.all_rows[1].pid = pids[0]
+    for pid in pids[1:]:
+        extra_row = deepcopy(page.all_rows[1])
+        extra_row.pid = pid
+        page.all_rows.append(extra_row)
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+    committed_pages: list[tuple[str, ...]] = []
+
+    outcomes = adapter.set_listings_hidden_batch(
+        listings,
+        hidden=True,
+        page_callback=lambda page_listings, page_outcomes: committed_pages.append(
+            tuple(item.listing_id for item in page_listings)
+        ),
+    )
+
+    assert set(outcomes) == {listing.listing_id for listing in listings}
+    assert all(outcome.succeeded and outcome.verified for outcome in outcomes.values()), (
+        outcomes,
+        page.events,
+    )
+    assert len(committed_pages) == 3
+    assert len(set(committed_pages)) == 3
+    assert [event for event in page.events if event.startswith("batch-hide:")] == [
+        f"batch-hide:{pid}" for pid in pids
+    ]
+    assert all(row.hidden for row in page.all_rows if row.pid in pids)
+    assert 1 <= page.events.count("next-page") <= 10
+
+
+def test_bunjang_batch_pid_miss_is_not_a_reconciliation_quarantine(
+    ledger_db: Any,
+) -> None:
+    _sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="PAGE-MISS",
+        remote_id="900000099",
+    )
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        auxiliary_table=False,
+    )
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcomes = adapter.set_listings_hidden_batch([listing], hidden=True)
+
+    outcome = outcomes[listing.listing_id]
+    assert not outcome.succeeded
+    assert not outcome.reconcile_required
+    assert outcome.metadata["pid_not_found"] is True
+    assert not any(event.startswith("batch-hide:") for event in page.events)
 
 
 def test_unhide_and_remote_delete_keep_per_sku_failures_isolated(ledger_db: Any) -> None:

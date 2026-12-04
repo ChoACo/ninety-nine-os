@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from conftest import create_exception_listing, create_sku
-from PyQt6.QtWidgets import QListWidgetItem, QMessageBox
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QAbstractItemView, QListWidgetItem, QMessageBox
 
 from nnos.domain.enums import ChannelCode, OutboxJobType, SkuState
 from nnos.hud.app import MissionControlWindow
@@ -142,5 +144,39 @@ def test_exception_queue_bulk_release_clears_legacy_publish_holds(
         assert ListingRepository(ledger_db).get_listing(listing_id) is None
         sku = SkuRepository(ledger_db).get_sku(sku_id)
         assert sku is not None and sku.state == SkuState.ANALYZED
+    finally:
+        window.close()
+
+
+def test_exception_queue_bulk_release_restores_three_reconciled_listings(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    entries = [
+        create_exception_listing(ledger_db, f"BULK-LISTING-{index}") for index in range(1, 4)
+    ]
+    vm = MissionControlViewModel(ledger_db)
+    window = MissionControlWindow(ledger_db, view_model=vm)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    try:
+        window._bind_snapshot(vm.read_snapshot())
+        listing_widget = window.exceptions.list_widget
+        assert listing_widget.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
+        assert window.exceptions.release_all_button.isEnabled()
+        listing_widget.setFocus()
+        QTest.keyClick(listing_widget, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        assert len(listing_widget.selectedItems()) == 3
+
+        window.exceptions.release_all_button.click()
+
+        listings = ListingRepository(ledger_db)
+        skus = SkuRepository(ledger_db)
+        for sku_id, listing_id in entries:
+            assert listings.get_listing(listing_id) is None
+            sku = skus.get_sku(sku_id)
+            assert sku is not None and sku.state == SkuState.ANALYZED
     finally:
         window.close()

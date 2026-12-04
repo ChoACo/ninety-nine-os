@@ -511,53 +511,14 @@ class NnosRuntime:
 
     def hide_bunjang_skus(self, sku_ids: list[str]) -> dict[str, Any]:
         """Hide selected active Bunjang listings; never alter sale status."""
-        listings = ListingRepository(self.db)
-        selected = list(dict.fromkeys(sku_ids))
-        targets = [
-            listing
-            for sku_id in selected
-            for listing in listings.list_for_sku(sku_id)
-            if listing.channel_code == ChannelCode.BUNJANG
-            and listing.listing_status == ListingStatus.ACTIVE
-        ]
-        hidden: list[str] = []
-        failed: list[dict[str, str]] = []
-        for listing in targets:
-            adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
-            if not isinstance(adapter, BunjangAdapter):
-                failed.append(
-                    {
-                        "sku_id": listing.sku_id,
-                        "error": "번개장터 어댑터를 찾을 수 없습니다.",
-                    }
-                )
-                continue
-            outcome = adapter.delist(listing, reason="HUD 선택 상품숨김")
-            if outcome.succeeded and outcome.verified:
-                listings.transition_listing(
-                    listing.listing_id,
-                    ListingStatus.DELISTED,
-                    expected_from=ListingStatus.ACTIVE,
-                )
-                hidden.append(listing.sku_id)
-            else:
-                detail = outcome.error_detail or outcome.detail or "상품숨김 확인 실패"
-                listings.transition_listing(
-                    listing.listing_id,
-                    ListingStatus.RECONCILE_REQUIRED,
-                    expected_from=ListingStatus.ACTIVE,
-                    error_detail=detail,
-                )
-                failed.append({"sku_id": listing.sku_id, "error": detail})
-        targeted_skus = {listing.sku_id for listing in targets}
-        skipped = [sku_id for sku_id in selected if sku_id not in targeted_skus]
+        result = self.set_bunjang_hidden_batch(sku_ids, hidden=True)
         return {
-            "hidden_count": len(hidden),
-            "failed_count": len(failed),
-            "skipped_count": len(skipped),
-            "hidden_sku_ids": hidden,
-            "failed": failed,
-            "skipped_sku_ids": skipped,
+            "hidden_count": result["changed_count"],
+            "failed_count": result["failed_count"],
+            "skipped_count": result["skipped_count"],
+            "hidden_sku_ids": result["changed_sku_ids"],
+            "failed": result["failed"],
+            "skipped_sku_ids": result["skipped_sku_ids"],
         }
 
     def push_bunjang_updates(
@@ -743,7 +704,7 @@ class NnosRuntime:
         hidden: bool,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Hide or unhide selected remote listings and commit each verified result."""
+        """Hide/unhide selected remote listings in page batches and commit each page."""
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
         selected = list(dict.fromkeys(sku_ids))
@@ -762,16 +723,14 @@ class NnosRuntime:
         by_sku: dict[str, list[Any]] = {}
         for listing in target_listings:
             by_sku.setdefault(listing.sku_id, []).append(listing)
-
-        for index, sku_id in enumerate(selected, start=1):
+        outcomes: dict[str, MutationOutcome] = {}
+        adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
+        for sku_id in selected:
             sku = skus.get_sku(sku_id)
             targets = by_sku.get(sku_id, [])
             if sku is None or not targets:
                 skipped.append(sku_id)
-                if progress_callback is not None:
-                    progress_callback(index, len(selected), sku_id)
                 continue
-            succeeded_for_sku = False
             for listing in targets:
                 adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
                 if not isinstance(adapter, BunjangAdapter):
@@ -779,40 +738,100 @@ class NnosRuntime:
                         {"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."}
                     )
                     continue
-                outcome = adapter.set_listing_hidden(listing, hidden=hidden)
-                if not (outcome.succeeded and outcome.verified):
-                    failed.append(
-                        {
-                            "sku_id": sku_id,
-                            "error": (
-                                outcome.error_detail
-                                or outcome.detail
-                                or "숨김 상태 변경 검증 실패"
-                            ),
-                        }
-                    )
+                batch = next(
+                    (
+                        items
+                        for current_adapter, items in adapter_batches
+                        if current_adapter is adapter
+                    ),
+                    None,
+                )
+                if batch is None:
+                    batch = []
+                    adapter_batches.append((adapter, batch))
+                batch.append(listing)
+
+        def commit_hidden_page(
+            page_listings: Sequence[Any],
+            page_outcomes: Mapping[str, MutationOutcome],
+        ) -> Mapping[str, MutationOutcome] | None:
+            replacements: dict[str, MutationOutcome] = {}
+            for listing in page_listings:
+                outcome = page_outcomes.get(listing.listing_id)
+                if outcome is None:
                     continue
-                attributes = dict(sku.attributes)
-                attributes["bunjang_hidden"] = hidden
-                try:
-                    with self.db.write_transaction():
-                        listings.transition_listing(
-                            listing.listing_id,
-                            ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE,
-                            expected_from=expected_status,
-                            error_detail="",
+                if outcome.succeeded and outcome.verified:
+                    try:
+                        with self.db.write_transaction():
+                            listings.transition_listing(
+                                listing.listing_id,
+                                ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE,
+                                expected_from=expected_status,
+                                error_detail="",
+                            )
+                            current_sku = skus.get_sku(listing.sku_id)
+                            if current_sku is None:
+                                raise RuntimeError(f"SKU {listing.sku_id}를 찾을 수 없습니다.")
+                            attributes = dict(current_sku.attributes)
+                            attributes["bunjang_hidden"] = hidden
+                            skus.update_sku(
+                                current_sku.sku_id,
+                                expected_lock_version=current_sku.lock_version,
+                                attributes=attributes,
+                            )
+                    except Exception as exc:
+                        replacements[listing.listing_id] = MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=listing.remote_listing_id,
+                            error_detail=f"원장 숨김 상태 페이지 커밋 실패: {exc}",
+                            metadata={"mutation_attempted": True, "remote_mutation_verified": True},
                         )
-                        sku = skus.update_sku(
-                            sku.sku_id,
-                            expected_lock_version=sku.lock_version,
-                            attributes=attributes,
-                        )
-                    succeeded_for_sku = True
-                except Exception as exc:
-                    failed.append({"sku_id": sku_id, "error": f"원장 숨김 상태 커밋 실패: {exc}"})
-            if succeeded_for_sku:
-                changed.append(sku_id)
-            if progress_callback is not None:
+                        continue
+                elif outcome.metadata.get("mutation_attempted") is True:
+                    try:
+                        with self.db.write_transaction():
+                            listings.transition_listing(
+                                listing.listing_id,
+                                ListingStatus.RECONCILE_REQUIRED,
+                                expected_from=expected_status,
+                                error_detail=outcome.error_detail or outcome.detail,
+                            )
+                    except Exception:
+                        pass
+            outcomes.update(page_outcomes)
+            outcomes.update(replacements)
+            return replacements
+
+        for adapter, batch in adapter_batches:
+            try:
+                outcomes.update(
+                    adapter.set_listings_hidden_batch(
+                        batch, hidden=hidden, page_callback=commit_hidden_page
+                    )
+                )
+            except Exception as exc:
+                for listing in batch:
+                    outcomes.setdefault(
+                        listing.listing_id,
+                        MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=listing.remote_listing_id,
+                            error_detail=f"번개장터 일괄 숨김 작업 실패: {exc}",
+                            metadata={"mutation_attempted": False},
+                        ),
+                    )
+
+        changed_skus: set[str] = set()
+        for listing in target_listings:
+            outcome = outcomes.get(listing.listing_id)
+            if outcome is None:
+                continue
+            if outcome.succeeded and outcome.verified:
+                changed_skus.add(listing.sku_id)
+            else:
+                detail = outcome.error_detail or outcome.detail or "숨김 상태 변경 검증 실패"
+                failed.append({"sku_id": listing.sku_id, "error": detail})
+        changed = [sku_id for sku_id in selected if sku_id in changed_skus]
+        if progress_callback is not None:
+            for index, sku_id in enumerate(selected, start=1):
                 progress_callback(index, len(selected), sku_id)
         return {
             "changed_count": len(changed),
@@ -830,25 +849,27 @@ class NnosRuntime:
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Delete the remote product first; remove only its ledger listing on verified success."""
+        """Delete remote PIDs in page batches and remove only verified ledger rows."""
         listings = ListingRepository(self.db)
         selected = list(dict.fromkeys(sku_ids))
         deleted: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
-        for index, sku_id in enumerate(selected, start=1):
-            targets = [
+        targets_by_sku = {
+            sku_id: [
                 listing
                 for listing in listings.list_for_sku(sku_id)
-                if listing.channel_code == ChannelCode.BUNJANG
-                and listing.remote_listing_id
+                if listing.channel_code == ChannelCode.BUNJANG and listing.remote_listing_id
             ]
+            for sku_id in selected
+        }
+        outcomes: dict[str, MutationOutcome] = {}
+        adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
+        for sku_id in selected:
+            targets = targets_by_sku[sku_id]
             if not targets:
                 skipped.append(sku_id)
-                if progress_callback is not None:
-                    progress_callback(index, len(selected), sku_id)
                 continue
-            removed_any = False
             for listing in targets:
                 adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
                 if not isinstance(adapter, BunjangAdapter):
@@ -856,28 +877,89 @@ class NnosRuntime:
                         {"sku_id": sku_id, "error": "번개장터 어댑터를 찾을 수 없습니다."}
                     )
                     continue
-                outcome = adapter.delete_listing_remote(listing)
-                if not (outcome.succeeded and outcome.verified):
+                batch = next(
+                    (
+                        items
+                        for current_adapter, items in adapter_batches
+                        if current_adapter is adapter
+                    ),
+                    None,
+                )
+                if batch is None:
+                    batch = []
+                    adapter_batches.append((adapter, batch))
+                batch.append(listing)
+
+        def commit_deleted_page(
+            page_listings: Sequence[Any],
+            page_outcomes: Mapping[str, MutationOutcome],
+        ) -> Mapping[str, MutationOutcome] | None:
+            replacements: dict[str, MutationOutcome] = {}
+            for listing in page_listings:
+                outcome = page_outcomes.get(listing.listing_id)
+                if outcome is None:
+                    continue
+                if outcome.succeeded and outcome.verified:
+                    try:
+                        with self.db.write_transaction():
+                            listings.delete_listing(listing.listing_id)
+                    except Exception as exc:
+                        replacements[listing.listing_id] = MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=listing.remote_listing_id,
+                            error_detail=f"원장 상품 연결 페이지 정리 실패: {exc}",
+                            metadata={"mutation_attempted": True, "remote_mutation_verified": True},
+                        )
+                elif outcome.metadata.get("mutation_attempted") is True:
+                    try:
+                        with self.db.write_transaction():
+                            listings.transition_listing(
+                                listing.listing_id,
+                                ListingStatus.RECONCILE_REQUIRED,
+                                expected_from=listing.listing_status,
+                                error_detail=outcome.error_detail or outcome.detail,
+                            )
+                    except Exception:
+                        pass
+            outcomes.update(page_outcomes)
+            outcomes.update(replacements)
+            return replacements
+
+        for adapter, batch in adapter_batches:
+            try:
+                outcomes.update(
+                    adapter.delete_listings_remote_batch(batch, page_callback=commit_deleted_page)
+                )
+            except Exception as exc:
+                for listing in batch:
+                    outcomes.setdefault(
+                        listing.listing_id,
+                        MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=listing.remote_listing_id,
+                            error_detail=f"번개장터 일괄 삭제 작업 실패: {exc}",
+                            metadata={"mutation_attempted": False},
+                        ),
+                    )
+
+        deleted_skus: set[str] = set()
+        for sku_id in selected:
+            for listing in targets_by_sku[sku_id]:
+                outcome = outcomes.get(listing.listing_id)
+                if outcome is None:
+                    continue
+                if outcome.succeeded and outcome.verified:
+                    deleted_skus.add(sku_id)
+                else:
                     failed.append(
                         {
                             "sku_id": sku_id,
-                            "error": (
-                                outcome.error_detail
-                                or outcome.detail
-                                or "원격 삭제 검증 실패"
-                            ),
+                            "error": outcome.error_detail
+                            or outcome.detail
+                            or "원격 삭제 검증 실패",
                         }
                     )
-                    continue
-                try:
-                    with self.db.write_transaction():
-                        listings.delete_listing(listing.listing_id)
-                    removed_any = True
-                except Exception as exc:
-                    failed.append({"sku_id": sku_id, "error": f"원장 상품 연결 정리 실패: {exc}"})
-            if removed_any:
-                deleted.append(sku_id)
-            if progress_callback is not None:
+        deleted = [sku_id for sku_id in selected if sku_id in deleted_skus]
+        if progress_callback is not None:
+            for index, sku_id in enumerate(selected, start=1):
                 progress_callback(index, len(selected), sku_id)
         return {
             "deleted_count": len(deleted),

@@ -52,6 +52,23 @@ class _OpsAdapter(BunjangAdapter):
         self.hidden.append(listing.listing_id)
         return MutationOutcome.verified_ok(remote_listing_id=listing.remote_listing_id)
 
+    def set_listings_hidden_batch(
+        self,
+        listings: Sequence[ChannelListing],
+        *,
+        hidden: bool,
+        page_callback: Any = None,
+    ) -> dict[str, MutationOutcome]:
+        _ = hidden
+        outcomes = {
+            listing.listing_id: self.delist(listing, reason="test batch") for listing in listings
+        }
+        if page_callback is not None:
+            override = page_callback(listings, outcomes)
+            if override is not None:
+                outcomes.update(override)
+        return outcomes
+
 
 def _runtime(db: LedgerDatabase, uow: LedgerUnitOfWork, adapter: _OpsAdapter) -> NnosRuntime:
     registry = ChannelRegistry()
