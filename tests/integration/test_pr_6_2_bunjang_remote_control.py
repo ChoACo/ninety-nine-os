@@ -13,10 +13,11 @@ from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import MutationOutcome
 from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.selectors import (
-    ALL_HIDDEN_STATUS_LABEL,
     BUNJANG_MANAGE_URL,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
+    HIDDEN_STATUS_FILTER_SELECTOR,
+    HIDDEN_STATUS_LABEL,
     HIDDEN_STATUS_OPTIONS_SELECTOR,
     MANAGE_CELLS_SELECTOR,
     MANAGE_HEADERS_SELECTOR,
@@ -38,6 +39,7 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     SAVE_SELECTED_LABEL,
+    UNHIDDEN_STATUS_LABEL,
 )
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.catalog_copy import build_bunjang_hashtags
@@ -127,8 +129,22 @@ class _ProshopPage:
 
     @property
     def rows(self) -> list[_ProshopRow]:
+        if self.hidden_filter == "숨김":
+            filtered = [row for row in self.all_rows if row.hidden]
+        elif self.hidden_filter == "숨김해제":
+            filtered = [row for row in self.all_rows if not row.hidden]
+        else:
+            filtered = list(self.all_rows)
         start = self.page_index * self.page_size
-        return self.all_rows[start : start + self.page_size]
+        return filtered[start : start + self.page_size]
+
+    @property
+    def filtered_row_count(self) -> int:
+        if self.hidden_filter == "숨김":
+            return sum(row.hidden for row in self.all_rows)
+        if self.hidden_filter == "숨김해제":
+            return sum(not row.hidden for row in self.all_rows)
+        return len(self.all_rows)
 
     def locator(self, selector: str) -> _ProshopLocator:
         if selector == MANAGE_TABLE_SELECTOR:
@@ -139,6 +155,8 @@ class _ProshopPage:
             return _ProshopLocator(self, "rows")
         if selector == HIDDEN_STATUS_OPTIONS_SELECTOR:
             return _ProshopLocator(self, "options")
+        if selector == HIDDEN_STATUS_FILTER_SELECTOR:
+            return _ProshopLocator(self, "hidden_filter_area")
         if selector == "body":
             return _ProshopLocator(self, "body")
         if selector == PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR:
@@ -184,19 +202,19 @@ class _ProshopPage:
 
     def evaluate(self, expression: str, *_args: object) -> object:
         if "targets[targets.length - 1]" in expression:
-            if (self.page_index + 1) * self.page_size >= len(self.all_rows):
+            if (self.page_index + 1) * self.page_size >= self.filtered_row_count:
                 return False
             self.page_index += 1
             self.events.append("next-page")
             return True
         if "const pattern" in expression:
             start = self.page_index * self.page_size + 1
-            end = min(start + self.page_size - 1, len(self.all_rows))
+            end = min(start + self.page_size - 1, self.filtered_row_count)
             return {
-                "total": len(self.all_rows),
+                "total": self.filtered_row_count,
                 "start": start,
                 "end": end,
-                "text": f"총 {len(self.all_rows)}개 중 {start} - {end}",
+                "text": f"총 {self.filtered_row_count}개 중 {start} - {end}",
             }
         raise AssertionError("Uncaptured page evaluation")
 
@@ -236,6 +254,8 @@ class _ProshopLocator:
 
     def count(self) -> int:
         if self.kind in {"table", "body"}:
+            return 1
+        if self.kind == "hidden_filter_area":
             return 1
         if self.kind == "headers":
             return len(HEADERS)
@@ -405,6 +425,9 @@ class _ProshopLocator:
             self.page.edit_mode = True
             self.page.events.append("edit-mode")
         elif name == "검색하기":
+            self.page.page_index = 0
+            for row in self.page.all_rows:
+                row.selected = False
             self.page.events.append("search")
         elif name == PROSHOP_DESCRIPTION_DONE_LABEL:
             assert self.page.modal_row is not None
@@ -681,6 +704,13 @@ def test_fixture_captures_verified_pc_proshop_edit_modals() -> None:
     assert len(soup.select(MANAGE_NAME_INPUT_SELECTOR)) == 2
     assert len(soup.select(MANAGE_PRICE_INPUT_SELECTOR)) == 2
     assert len(soup.select(PROSHOP_TAG_INPUT_SELECTOR)) == 1
+    assert soup.select_one(HIDDEN_STATUS_FILTER_SELECTOR) is not None
+    hidden_labels = [
+        option.get_text(strip=True)
+        for option in soup.select(HIDDEN_STATUS_OPTIONS_SELECTOR)
+    ]
+    assert HIDDEN_STATUS_LABEL in hidden_labels
+    assert UNHIDDEN_STATUS_LABEL in hidden_labels
     assert len(soup.select('#image-edit-modal input[type="file"][multiple]')) == 1
     assert len(soup.select('#image-edit-modal button[aria-label="이미지 삭제"]')) == 2
     assert soup.select_one("#description-edit-modal textarea[name='description']") is not None
@@ -739,7 +769,7 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     )[:5]
     saved = page.rows[0]
     assert outcome.succeeded and outcome.verified
-    assert page.hidden_filter == ALL_HIDDEN_STATUS_LABEL
+    assert page.hidden_filter == "숨김"
     assert page.save_clicks == 1
     assert saved.title == expected_title and len(saved.title) <= 40
     assert saved.price == "37,000"
@@ -747,7 +777,7 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     assert saved.tags == expected_tags
     assert saved.images == [str(path) for path in image_paths]
     assert saved.hidden is True
-    assert page.rows[1].selected is False
+    assert page.all_rows[1].selected is False
     assert page.unhide_clicks == 0
     assert page.events.index("description-modal-open") < page.events.index("description-done")
     assert page.events.index("tag-delete:브랜드") < page.events.index(
@@ -872,7 +902,9 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
         updated_second.base_list_price_krw
     )
     assert page.save_clicks == 2
-    assert page.events.count("next-page") == 1
+    assert page.events.count("next-page") == 0
+    assert page.events.count("filter:숨김") == 1
+    assert page.events.count("filter:숨김해제") == 1
     assert page.all_rows[0].hidden is True and page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
     assert progress == [(1, 2, first_id), (2, 2, second_id)]

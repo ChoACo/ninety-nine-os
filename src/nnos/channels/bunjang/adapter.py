@@ -36,6 +36,7 @@ from nnos.channels.bunjang.selectors import (
     GRID_ROWS_SELECTOR,
     GRID_STATUS_CELL_SELECTOR,
     GRID_TITLE_CELL_SELECTOR,
+    HIDDEN_STATUS_FILTER_SELECTOR,
     HIDDEN_STATUS_LABEL,
     HIDDEN_STATUS_OPTIONS_SELECTOR,
     HIDE_PRODUCT_LABEL,
@@ -889,116 +890,182 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 update_images=bool(item.update_images),
             )
 
-        pending = dict(prepared_by_pid)
-        if not pending:
+        pending_by_hidden: dict[bool, dict[str, _PreparedBunjangEdit]] = {
+            True: {},
+            False: {},
+        }
+        for remote_id, prepared in prepared_by_pid.items():
+            # Old/partial ledger rows without this attribute are conservatively
+            # treated as hidden, matching the historical default.
+            hidden = prepared.item.sku.attributes.get("bunjang_hidden", True) is not False
+            pending_by_hidden[hidden][remote_id] = prepared
+        if not any(pending_by_hidden.values()):
             return outcomes
 
         page: Any | None = None
-        page_save_attempted = False
         try:
             with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                page.goto(BUNJANG_MANAGE_URL)
-                self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL)
-                columns = self._manage_edit_columns(page)
-
-                edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
-                exit_button = page.get_by_role(
-                    "button", name=EDIT_MODE_EXIT_LABEL, exact=True
-                )
-                if edit_button.count() == 1:
-                    edit_button.click()
-                elif exit_button.count() != 1:
-                    raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
-                self._wait_for_visible_heading(page, "상품 등록/조회/수정")
-                self._wait_for_edit_mode(page)
-
-                previous_signature: tuple[str, ...] | None = None
-                for page_number in range(MAX_MANAGE_PAGES):
-                    counter = self._manage_page_counter(page)
-                    if counter is None:
-                        raise RuntimeError(
-                            "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
-                        )
-                    total, _start, end, counter_text = counter
-                    rows = page.locator(MANAGE_ROWS_SELECTOR)
-                    visible_ids = [
-                        self._manage_row_id(rows.nth(index), columns)
-                        for index in range(rows.count())
-                    ]
-                    page_signature = tuple(visible_ids)
-                    if not page_signature or page_signature == previous_signature:
-                        raise RuntimeError("편집모드 페이지가 반복되어 PID 탐색을 중단했습니다.")
-                    previous_signature = page_signature
-                    page_items = [
-                        pending[remote_id]
-                        for remote_id in visible_ids
-                        if remote_id in pending
-                    ]
-                    if page_items:
-                        before_hidden = {
-                            prepared.remote_id: self._row_hidden_action(
-                                self._find_manage_row(page, prepared.remote_id, columns),
-                                columns,
-                            )
-                            for prepared in page_items
-                        }
-                        for prepared in page_items:
-                            row = self._find_manage_row(page, prepared.remote_id, columns)
-                            if row is None:
-                                raise RuntimeError(
-                                    f"현재 페이지의 PID {prepared.remote_id} 행을 "
-                                    "다시 찾지 못했습니다."
-                                )
-                            self._edit_proshop_row(
-                                page, row, columns, prepared
-                            )
-                        self._select_only_edit_rows(page, columns, page_items)
-                        page_save_attempted = True
-                        self._save_proshop_edit_page(page, len(page_items))
-                        self._verify_proshop_page(
-                            page, columns, page_items, before_hidden
-                        )
-                        page_outcomes = {
-                            prepared.item.sku.sku_id: MutationOutcome.verified_ok(
-                                remote_listing_id=prepared.remote_id,
-                                updated_price_krw=prepared.price_krw,
-                                detail=(
-                                    "PC 프로상점 편집모드에서 페이지 단위 저장 및 "
-                                    "숨김 상태 유지를 확인했습니다."
-                                ),
-                                metadata={
-                                    "updated_images": prepared.update_images,
-                                    "updated_tag_count": len(prepared.tags),
-                                    "page_range": counter_text,
-                                    "hidden_action": before_hidden[prepared.remote_id],
-                                },
-                            )
-                            for prepared in page_items
-                        }
-                        if page_saved_callback is not None:
-                            callback_result = page_saved_callback(
-                                tuple(prepared.item for prepared in page_items),
-                                page_outcomes,
-                            )
-                            if callback_result is not None:
-                                page_outcomes = dict(callback_result)
-                        outcomes.update(page_outcomes)
-                        for prepared in page_items:
-                            pending.pop(prepared.remote_id, None)
-                        page_save_attempted = False
-
+                for hidden_state in (True, False):
+                    pending = pending_by_hidden[hidden_state]
                     if not pending:
-                        break
-                    if end >= total:
-                        raise RuntimeError(
-                            "전체 관리 페이지를 순회했지만 일부 번개장터 PID를 찾지 못했습니다: "
-                            + ", ".join(item.remote_id for item in pending.values())
+                        continue
+                    page_save_attempted = False
+                    status_label = (
+                        HIDDEN_STATUS_LABEL if hidden_state else UNHIDDEN_STATUS_LABEL
+                    )
+                    try:
+                        # The seller page must be fully rendered before selecting
+                        # the explicit hidden/unhidden radio and searching.
+                        page.goto(BUNJANG_MANAGE_URL)
+                        self._wait_for_hidden_status_filter(page)
+                        self._select_manage_hidden_filter(page, status_label)
+                        columns = self._manage_edit_columns(page)
+
+                        edit_button = page.get_by_role(
+                            "button", name=EDIT_MODE_LABEL, exact=True
                         )
-                    self._advance_manage_page(page, counter_text)
-                    if page_number == MAX_MANAGE_PAGES - 1:
-                        raise RuntimeError("편집모드 페이지 순회 안전 한도에 도달했습니다.")
+                        exit_button = page.get_by_role(
+                            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+                        )
+                        if edit_button.count() == 1:
+                            edit_button.click()
+                        elif exit_button.count() != 1:
+                            raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
+                        self._wait_for_visible_heading(page, "상품 등록/조회/수정")
+                        self._wait_for_edit_mode(page)
+
+                        previous_signature: tuple[str, ...] | None = None
+                        for page_number in range(MAX_MANAGE_PAGES):
+                            counter = self._manage_page_counter(page)
+                            if counter is None:
+                                raise RuntimeError(
+                                    "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
+                                )
+                            total, _start, end, counter_text = counter
+                            rows = page.locator(MANAGE_ROWS_SELECTOR)
+                            visible_ids = [
+                                self._manage_row_id(rows.nth(index), columns)
+                                for index in range(rows.count())
+                            ]
+                            page_signature = tuple(visible_ids)
+                            if not page_signature or page_signature == previous_signature:
+                                raise RuntimeError(
+                                    "편집모드 페이지가 반복되어 PID 탐색을 중단했습니다."
+                                )
+                            previous_signature = page_signature
+                            page_items = [
+                                pending[remote_id]
+                                for remote_id in visible_ids
+                                if remote_id in pending
+                            ]
+                            if page_items:
+                                before_hidden = {
+                                    prepared.remote_id: self._row_hidden_action(
+                                        self._find_manage_row(
+                                            page, prepared.remote_id, columns
+                                        ),
+                                        columns,
+                                    )
+                                    for prepared in page_items
+                                }
+                                expected_hidden_action = (
+                                    "hidden" if hidden_state else "visible"
+                                )
+                                if any(
+                                    state != expected_hidden_action
+                                    for state in before_hidden.values()
+                                ):
+                                    raise RuntimeError(
+                                        f"숨김상태 '{status_label}' 결과와 대상 행 상태가 다릅니다."
+                                    )
+                                for prepared in page_items:
+                                    row = self._find_manage_row(
+                                        page, prepared.remote_id, columns
+                                    )
+                                    if row is None:
+                                        raise RuntimeError(
+                                            f"현재 페이지의 PID {prepared.remote_id} 행을 "
+                                            "다시 찾지 못했습니다."
+                                        )
+                                    self._edit_proshop_row(
+                                        page, row, columns, prepared
+                                    )
+                                self._select_only_edit_rows(page, columns, page_items)
+                                page_save_attempted = True
+                                self._save_proshop_edit_page(page, len(page_items))
+                                self._verify_proshop_page(
+                                    page, columns, page_items, before_hidden
+                                )
+                                page_outcomes = {
+                                    prepared.item.sku.sku_id: MutationOutcome.verified_ok(
+                                        remote_listing_id=prepared.remote_id,
+                                        updated_price_krw=prepared.price_krw,
+                                        detail=(
+                                            "PC 프로상점 편집모드에서 페이지 단위 저장 및 "
+                                            "숨김 상태 유지를 확인했습니다."
+                                        ),
+                                        metadata={
+                                            "updated_images": prepared.update_images,
+                                            "updated_tag_count": len(prepared.tags),
+                                            "page_range": counter_text,
+                                            "hidden_action": before_hidden[
+                                                prepared.remote_id
+                                            ],
+                                        },
+                                    )
+                                    for prepared in page_items
+                                }
+                                if page_saved_callback is not None:
+                                    callback_result = page_saved_callback(
+                                        tuple(prepared.item for prepared in page_items),
+                                        page_outcomes,
+                                    )
+                                    if callback_result is not None:
+                                        page_outcomes = dict(callback_result)
+                                outcomes.update(page_outcomes)
+                                for prepared in page_items:
+                                    pending.pop(prepared.remote_id, None)
+                                page_save_attempted = False
+
+                            if not pending:
+                                break
+                            if end >= total:
+                                raise RuntimeError(
+                                    "전체 관리 페이지를 순회했지만 일부 번개장터 PID를 "
+                                    "찾지 못했습니다: "
+                                    + ", ".join(item.remote_id for item in pending.values())
+                                )
+                            self._advance_manage_page(page, counter_text)
+                            if page_number == MAX_MANAGE_PAGES - 1:
+                                raise RuntimeError(
+                                    "편집모드 페이지 순회 안전 한도에 도달했습니다."
+                                )
+                    except Exception as exc:
+                        if page is not None:
+                            self._dismiss_proshop_save_confirmation(page)
+                            try:
+                                page.goto(BUNJANG_MANAGE_URL)
+                            except Exception:
+                                pass
+                        attempted_text = "저장 후" if page_save_attempted else "저장 전"
+                        error = (
+                            f"번개장터 '{status_label}' 프로상점 페이지 일괄 수정 "
+                            f"{attempted_text} 검증 실패 (현재 URL={self._page_url(page)}): {exc}"
+                        )
+                        for prepared in pending.values():
+                            outcomes[prepared.item.sku.sku_id] = (
+                                MutationOutcome.quarantine_reconcile(
+                                    remote_listing_id=prepared.remote_id,
+                                    error_detail=error,
+                                    forensic_bundle=self._mutation_forensics(
+                                        "bunjang_proshop_edit_mode_failed"
+                                    ),
+                                    metadata={"save_attempted": page_save_attempted},
+                                )
+                            )
+                        pending.clear()
         except Exception as exc:
             if page is not None:
                 self._dismiss_proshop_save_confirmation(page)
@@ -1008,20 +1075,22 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     page.goto(BUNJANG_MANAGE_URL)
                 except Exception:
                     pass
-            attempted_text = "저장 후" if page_save_attempted else "저장 전"
             error = (
-                f"번개장터 프로상점 페이지 일괄 수정 {attempted_text} 검증 실패 "
+                "번개장터 프로상점 연결 실패 "
                 f"(현재 URL={self._page_url(page)}): {exc}"
             )
-            for prepared in pending.values():
-                outcomes[prepared.item.sku.sku_id] = MutationOutcome.quarantine_reconcile(
-                    remote_listing_id=prepared.remote_id,
-                    error_detail=error,
-                    forensic_bundle=self._mutation_forensics(
-                        "bunjang_proshop_edit_mode_failed"
-                    ),
-                    metadata={"save_attempted": page_save_attempted},
-                )
+            for pending in pending_by_hidden.values():
+                for prepared in pending.values():
+                    outcomes[prepared.item.sku.sku_id] = (
+                        MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=prepared.remote_id,
+                            error_detail=error,
+                            forensic_bundle=self._mutation_forensics(
+                                "bunjang_proshop_edit_mode_failed"
+                            ),
+                        )
+                    )
+                pending.clear()
         return outcomes
 
     @staticmethod
@@ -1052,6 +1121,17 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
     def _manage_row_id(row: Any, columns: Mapping[str, int]) -> str:
         cells = row.locator(MANAGE_CELLS_SELECTOR)
         return str(cells.nth(columns["상품번호"]).inner_text()).strip()
+
+    @staticmethod
+    def _wait_for_hidden_status_filter(page: Any) -> None:
+        filter_area = page.locator(HIDDEN_STATUS_FILTER_SELECTOR)
+        wait_for = getattr(filter_area, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="visible", timeout=15_000)
+            return
+        is_visible = getattr(filter_area, "is_visible", None)
+        if filter_area.count() != 1 or (callable(is_visible) and not is_visible()):
+            raise RuntimeError("상품 관리 화면의 숨김상태 필터가 렌더링되지 않았습니다.")
 
     @staticmethod
     def _row_hidden_action(row: Any, columns: Mapping[str, int]) -> str:
