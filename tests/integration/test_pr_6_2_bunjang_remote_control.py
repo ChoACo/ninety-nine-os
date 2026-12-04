@@ -604,12 +604,14 @@ class _ProshopLocator:
             row, field_name = self.target
             setattr(row, field_name, value)
             row.dirty = True
+            self.page.events.append(f"{field_name}-fill")
             return
         if self.kind == "tag_input":
             self.page.tag_input_value = value
             return
         if self.kind == "description_textarea":
             self.page.modal_description = value
+            self.page.events.append("description-fill")
             return
         raise AssertionError(f"fill unsupported for {self.kind}")
 
@@ -929,6 +931,123 @@ def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:
     assert not any(event.startswith("image-") for event in page.events)
     assert page.rows[0].hidden is True
     assert page.unhide_clicks == 0
+
+
+def test_unchanged_description_closes_modal_and_continues_to_dirty_images(
+    tmp_path: Path,
+) -> None:
+    image_paths = (tmp_path / "same-front.jpg", tmp_path / "same-back.jpg")
+    for path in image_paths:
+        path.write_bytes(b"fixture image")
+    sku = Sku(
+        sku_id="sku-proshop-same-description",
+        sku_code="BJ-PROSHOP-SAME-DESCRIPTION",
+        content_uid="proshop-same-description-content",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        description="Fixture description already stored on the remote product.",
+        base_list_price_krw=31_000,
+        attributes={"hashtags": ["태그하나", "태그둘"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-same-description",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELISTED,
+        remote_listing_id="900000001",
+    )
+    title = normalize_product_title(sku.title, max_length=40)
+    tags = build_bunjang_hashtags(
+        brand=sku.brand,
+        category=sku.category,
+        title=title,
+        material=sku.material,
+        features=sku.attributes.get("features", ()),
+        gender_target=sku.gender_target,
+        hashtags=sku.attributes.get("hashtags", ()),
+    )[:5]
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].title = title
+    page.all_rows[0].price = f"{sku.base_list_price_krw:,}"
+    page.all_rows[0].description = sku.description
+    page.all_rows[0].tags = tags
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, image_paths, update_images=True)
+
+    assert outcome.succeeded and outcome.verified
+    assert "description-modal-open" in page.events
+    assert "modal-close" in page.events
+    assert "description-done" not in page.events
+    assert "title-fill" not in page.events
+    assert "price-fill" not in page.events
+    assert "description-fill" not in page.events
+    assert not any(event.startswith("tag-delete:") for event in page.events)
+    assert not any(event.startswith("tag-enter:") for event in page.events)
+    assert "image-modal-open" in page.events
+    assert "image-done" in page.events
+    assert page.save_clicks == 1
+    assert page.rows[0].description == sku.description
+    assert page.rows[0].images == [str(path) for path in image_paths]
+    assert page.rows[0].hidden is True
+
+
+def test_fully_unchanged_proshop_row_skips_inputs_and_page_save() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-noop",
+        sku_code="BJ-PROSHOP-NOOP",
+        content_uid="proshop-noop-content",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        description="Fixture description",
+        base_list_price_krw=31_000,
+        attributes={"hashtags": ["태그하나", "태그둘"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-noop",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.DELISTED,
+        remote_listing_id="900000001",
+    )
+    title = normalize_product_title(sku.title, max_length=40)
+    tags = build_bunjang_hashtags(
+        brand=sku.brand,
+        category=sku.category,
+        title=title,
+        material=sku.material,
+        features=sku.attributes.get("features", ()),
+        gender_target=sku.gender_target,
+        hashtags=sku.attributes.get("hashtags", ()),
+    )[:5]
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].title = title
+    page.all_rows[0].price = f"{sku.base_list_price_krw:,}"
+    page.all_rows[0].description = sku.description
+    page.all_rows[0].tags = tags
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert outcome.metadata["no_op"] is True
+    assert page.save_clicks == 0
+    assert "title-fill" not in page.events
+    assert "price-fill" not in page.events
+    assert "description-done" not in page.events
+    assert not any(event.startswith("tag-delete:") for event in page.events)
+    assert not any(event.startswith("tag-enter:") for event in page.events)
+    assert page.rows[0].hidden is True
 
 
 def test_saved_proshop_tags_compare_without_order_case_or_close_glyph(

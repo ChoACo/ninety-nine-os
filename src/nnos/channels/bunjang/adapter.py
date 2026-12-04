@@ -1007,6 +1007,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     prepared.remote_id: observed_hidden[prepared.remote_id]
                                     for prepared in page_items
                                 }
+                                changed_page_items: list[_PreparedBunjangEdit] = []
                                 for prepared in page_items:
                                     row = self._find_manage_row(
                                         page, prepared.remote_id, columns
@@ -1016,22 +1017,39 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                             f"현재 페이지의 PID {prepared.remote_id} 행을 "
                                             "다시 찾지 못했습니다."
                                         )
-                                    self._edit_proshop_row(
+                                    if self._edit_proshop_row(
                                         page, row, columns, prepared
-                                    )
-                                self._select_only_edit_rows(page, columns, page_items)
-                                page_save_attempted = True
-                                self._save_proshop_edit_page(page, len(page_items))
-                                self._verify_proshop_page(
-                                    page, columns, page_items, before_hidden
+                                    ):
+                                        changed_page_items.append(prepared)
+                                self._select_only_edit_rows(
+                                    page, columns, changed_page_items
                                 )
+                                if changed_page_items:
+                                    page_save_attempted = True
+                                    self._save_proshop_edit_page(
+                                        page, len(changed_page_items)
+                                    )
+                                    self._verify_proshop_page(
+                                        page, columns, page_items, before_hidden
+                                    )
+                                else:
+                                    self._verify_proshop_inline_rows(
+                                        page, columns, page_items, before_hidden
+                                    )
+                                changed_remote_ids = {
+                                    prepared.remote_id
+                                    for prepared in changed_page_items
+                                }
                                 page_outcomes = {
                                     prepared.item.sku.sku_id: MutationOutcome.verified_ok(
                                         remote_listing_id=prepared.remote_id,
                                         updated_price_krw=prepared.price_krw,
                                         detail=(
-                                            "PC 프로상점 편집모드에서 페이지 단위 저장 및 "
-                                            "숨김 상태 유지를 확인했습니다."
+                                            "PC 프로상점 편집모드 페이지 저장 및 숨김 상태 유지를 "
+                                            "확인했습니다."
+                                            if prepared.remote_id in changed_remote_ids
+                                            else "PC 프로상점 원격 값이 이미 일치하고 숨김 상태가 "
+                                            "유지됨을 확인했습니다."
                                         ),
                                         metadata={
                                             "updated_images": prepared.update_images,
@@ -1044,6 +1062,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                                 before_hidden[prepared.remote_id]
                                                 == "hidden"
                                             ),
+                                            "no_op": prepared.remote_id
+                                            not in changed_remote_ids,
                                         },
                                     )
                                     for prepared in page_items
@@ -1313,7 +1333,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         row: Any,
         columns: Mapping[str, int],
         prepared: _PreparedBunjangEdit,
-    ) -> None:
+    ) -> bool:
+        changed = False
         cells = row.locator(MANAGE_CELLS_SELECTOR)
         title_cell = cells.nth(columns["상품명"])
         price_cell = cells.nth(columns["가격"])
@@ -1323,8 +1344,16 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError(
                 f"PID {prepared.remote_id}의 인라인 상품명/가격 입력칸을 확인하지 못했습니다."
             )
-        title_input.fill(prepared.title)
-        price_input.fill(f"{prepared.price_krw:,}")
+        if title_input.input_value() != prepared.title:
+            title_input.fill(prepared.title)
+            changed = True
+        try:
+            current_price = self._parse_krw(price_input.input_value())
+        except ValueError:
+            current_price = None
+        if current_price != prepared.price_krw:
+            price_input.fill(f"{prepared.price_krw:,}")
+            changed = True
         if (
             title_input.input_value() != prepared.title
             or self._parse_krw(price_input.input_value()) != prepared.price_krw
@@ -1342,41 +1371,55 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         description = page.locator(PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR)
         if description.count() != 1:
             raise RuntimeError("상품 설명 수정 모달의 textarea를 찾지 못했습니다.")
-        description.fill(prepared.description)
-        if description.input_value() != prepared.description:
-            raise RuntimeError(f"PID {prepared.remote_id}의 설명 입력 검증 실패")
-        description_done = page.get_by_role(
-            "button", name=PROSHOP_DESCRIPTION_DONE_LABEL, exact=True
-        )
-        if description_done.count() != 1 or not description_done.is_enabled():
-            raise RuntimeError("상품 설명 수정 완료하기 버튼을 사용할 수 없습니다.")
-        description_done.click()
-        self._wait_for_modal_close(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+        description_before = description.input_value()
+        if description_before.strip() == prepared.description.strip():
+            self._close_proshop_modal(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+        else:
+            description.fill(prepared.description)
+            description_after = description.input_value()
+            if description_after.strip() != prepared.description.strip():
+                raise RuntimeError(f"PID {prepared.remote_id}의 설명 입력 검증 실패")
+            description_done = page.get_by_role(
+                "button", name=PROSHOP_DESCRIPTION_DONE_LABEL, exact=True
+            )
+            if description_done.count() != 1:
+                raise RuntimeError("상품 설명 수정 완료하기 버튼을 찾지 못했습니다.")
+            if not description_done.is_enabled():
+                self._close_proshop_modal(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+            else:
+                description_done.click()
+                self._wait_for_modal_close(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
+                changed = True
 
         tag_cell = cells.nth(columns["검색태그"])
-        tag_buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
-        while tag_buttons.count():
-            before = tag_buttons.count()
-            tag_buttons.first.click()
-            if tag_buttons.count() >= before:
-                raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그 삭제 실패")
-        if tag_buttons.count() != 0:
-            raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그가 남아 있습니다.")
-        for tag_index, tag in enumerate(prepared.tags):
-            if len(tag) > 9:
-                raise RuntimeError("번개장터 검색태그는 9자 이하여야 합니다.")
-            tag_input = tag_cell.locator(PROSHOP_TAG_INPUT_SELECTOR)
-            if tag_input.count() != 1:
-                raise RuntimeError(
-                    f"PID {prepared.remote_id}의 태그 입력란을 찾지 못했습니다."
-                )
-            tag_input.fill(tag)
-            tag_input.press("Enter")
-            expected_prefix = list(prepared.tags[: tag_index + 1])
-            if self._tag_button_values(tag_cell) != expected_prefix:
-                raise RuntimeError(f"PID {prepared.remote_id}의 검색태그 Enter 확정 실패")
-        if self._tag_button_values(tag_cell) != list(prepared.tags):
-            raise RuntimeError(f"PID {prepared.remote_id}의 최종 검색태그 검증 실패")
+        current_tags = self._tag_button_values(tag_cell)
+        if {tag.casefold() for tag in current_tags} != {
+            tag.casefold() for tag in prepared.tags
+        }:
+            tag_buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
+            while tag_buttons.count():
+                before = tag_buttons.count()
+                tag_buttons.first.click()
+                if tag_buttons.count() >= before:
+                    raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그 삭제 실패")
+            if tag_buttons.count() != 0:
+                raise RuntimeError(f"PID {prepared.remote_id}의 기존 검색태그가 남아 있습니다.")
+            for tag_index, tag in enumerate(prepared.tags):
+                if len(tag) > 9:
+                    raise RuntimeError("번개장터 검색태그는 9자 이하여야 합니다.")
+                tag_input = tag_cell.locator(PROSHOP_TAG_INPUT_SELECTOR)
+                if tag_input.count() != 1:
+                    raise RuntimeError(
+                        f"PID {prepared.remote_id}의 태그 입력란을 찾지 못했습니다."
+                    )
+                tag_input.fill(tag)
+                tag_input.press("Enter")
+                expected_prefix = list(prepared.tags[: tag_index + 1])
+                if self._tag_button_values(tag_cell) != expected_prefix:
+                    raise RuntimeError(f"PID {prepared.remote_id}의 검색태그 Enter 확정 실패")
+            if self._tag_button_values(tag_cell) != list(prepared.tags):
+                raise RuntimeError(f"PID {prepared.remote_id}의 최종 검색태그 검증 실패")
+            changed = True
 
         if prepared.update_images:
             image_cell = cells.nth(columns["이미지"])
@@ -1408,6 +1451,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 raise RuntimeError("업로드 완료하기 버튼을 사용할 수 없습니다.")
             image_done.click()
             self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
+            changed = True
+        return changed
+
+    def _close_proshop_modal(self, page: Any, heading: str) -> None:
+        close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
+        if close.count() != 1:
+            raise RuntimeError(f"{heading} 모달의 닫기 버튼을 찾지 못했습니다.")
+        close.click()
+        self._wait_for_modal_close(page, heading)
 
     def _select_only_edit_rows(
         self,
@@ -1555,7 +1607,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         edit.click()
         self._wait_for_visible_heading(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
         textarea = page.locator(PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR)
-        if textarea.count() != 1 or textarea.input_value() != prepared.description:
+        if (
+            textarea.count() != 1
+            or textarea.input_value().strip() != prepared.description.strip()
+        ):
             raise RuntimeError(f"저장 후 PID {prepared.remote_id}의 설명 검증 실패")
         close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
         if close.count() != 1:
