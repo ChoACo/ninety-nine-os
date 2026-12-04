@@ -35,6 +35,7 @@ from nnos.hud.views.intake_review import IntakeReviewView
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
+from nnos.intelligence.bunjang_market_pricing import BunjangPriceEstimate
 from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
@@ -1855,3 +1856,140 @@ def test_selected_studio_cutout_processes_only_selected_skus(
     assert calls == list(selected_ids[:2])
     workspace.close()
     _ = qapp
+
+
+def test_studio_shows_bunjang_price_evidence_and_applies_final_recommendation(
+    qapp: object, ledger_db: object
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "PRICE-EVIDENCE")
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        base_list_price_krw=10_000,
+        attributes={
+            "ai_suggested_price_krw": 24_000,
+            "ai_recommended_price_krw": 24_000,
+            "bunjang_price_evidence": {
+                "recommended_krw": 24_000,
+                "min_krw": 15_000,
+                "median_krw": 24_000,
+                "max_krw": 38_000,
+                "sample_count": 18,
+                "query": "테스트 브랜드 코트",
+                "source": "bunjang_live",
+            },
+        },
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert workspace.price_evidence_label.text() == (
+        "번개 시세: 24,000원 (표본 18건 · 15,000~38,000원)"
+    )
+    workspace.ai_price_button.click()
+    assert workspace.price_input.value() == 24_000
+
+    current = repository.get_sku(sku_id)
+    assert current is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=current.lock_version,
+        base_list_price_krw=10_000,
+        attributes={
+            "ai_suggested_price_krw": 25_000,
+            "ai_recommended_price_krw": 25_000,
+            "bunjang_price_evidence": {
+                "recommended_krw": 25_000,
+                "min_krw": 0,
+                "median_krw": 0,
+                "max_krw": 0,
+                "sample_count": 0,
+                "query": "",
+                "source": "llm_fallback",
+            },
+        },
+    )
+    workspace.refresh()
+
+    assert workspace.price_evidence_label.text() == (
+        "AI 추정가: 25,000원 (번개 시세 표본 없음)"
+    )
+    workspace.ai_price_button.click()
+    assert workspace.price_input.value() == 25_000
+    workspace.close()
+    _ = qapp
+
+
+def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    photo = _write_photo(tmp_path / "market-live.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "MARKET-LIVE", (photo,))
+
+    class OpenRouter:
+        def call_role(
+            self, role: str, _prompt: str, **_kwargs: object
+        ) -> SimpleNamespace:
+            assert role == "writing"
+            return SimpleNamespace(
+                data={
+                    "seo_title": "테스트 빈티지 코트 M",
+                    "brand": "Test Brand",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "WOMEN",
+                    "condition": "사용감 적음",
+                    "color": "네이비",
+                    "material": "울",
+                    "measurements": None,
+                    "measurement_source": "none",
+                    "description": "상태 좋은 테스트 코트입니다.",
+                    "ai_suggested_price": 50_000,
+                    "vintage_tier": "semi_vintage",
+                    "vintage_signals": ["1990s"],
+                    "features": ["울"],
+                    "search_keywords": ["테스트"],
+                    "clean_search_query": "테스트브랜드 코트",
+                },
+                usage_id="usage-market-live",
+            )
+
+    class MarketClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def estimate(self, **kwargs: object) -> BunjangPriceEstimate:
+            self.calls.append(dict(kwargs))
+            return BunjangPriceEstimate(
+                recommended_krw=12_000,
+                min_krw=10_000,
+                median_krw=12_000,
+                max_krw=14_000,
+                sample_count=5,
+                query="테스트브랜드 코트",
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.openrouter_client = OpenRouter()
+    runtime.use_local_siglip = False
+    market = MarketClient()
+    runtime.bunjang_price_client = market  # type: ignore[assignment]
+
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+
+    updated = SkuRepository(ledger_db).get_sku(sku_id)
+    assert updated is not None
+    assert updated.base_list_price_krw == 30_000
+    assert updated.attributes["ai_recommended_price_krw"] == 30_000
+    evidence = updated.attributes["bunjang_price_evidence"]
+    assert isinstance(evidence, dict)
+    assert evidence["source"] == "bunjang_live"
+    assert evidence["recommended_krw"] == 30_000
+    assert evidence["market_recommended_krw"] == 12_000
+    assert evidence["sample_count"] == 5
+    assert market.calls[0]["brand"] == "Test Brand"
+    assert market.calls[0]["category"] == "코트"

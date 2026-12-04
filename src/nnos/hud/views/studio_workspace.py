@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -471,6 +471,12 @@ class _FilmstripThumbnail(QFrame):
         self.update()
 
 
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 def _capture_datetime(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -861,6 +867,13 @@ class StudioWorkspace(QWidget):
             )
             price_row.addWidget(button)
         form.addRow("가격", price_row)
+        self.price_evidence_label = QLabel("AI 추정가: - (번개 시세 표본 없음)")
+        self.price_evidence_label.setObjectName("priceEvidence")
+        self.price_evidence_label.setWordWrap(True)
+        self.price_evidence_label.setStyleSheet(
+            "QLabel#priceEvidence { color: #9a9aa2; font-size: 11px; padding-left: 2px; }"
+        )
+        form.addRow(self.price_evidence_label)
 
         self.title_input = QLineEdit()
         self.brand_input = QLineEdit()
@@ -2238,11 +2251,16 @@ class StudioWorkspace(QWidget):
 
     def _bind_sku(self, sku: Sku) -> None:
         self.price_input.setValue(sku.base_list_price_krw)
-        suggested = sku.attributes.get("ai_suggested_price_krw")
-        self._ai_recommended_price = (
-            suggested
-            if isinstance(suggested, int) and not isinstance(suggested, bool) and suggested >= 0
-            else None
+        evidence = sku.attributes.get("bunjang_price_evidence")
+        recommended = _non_negative_int(sku.attributes.get("ai_recommended_price_krw"))
+        if recommended is None:
+            recommended = _non_negative_int(sku.attributes.get("ai_suggested_price_krw"))
+        if recommended is None and isinstance(evidence, Mapping):
+            recommended = _non_negative_int(evidence.get("recommended_krw"))
+        self._ai_recommended_price = recommended
+        self.price_evidence_label.setText(self._price_evidence_text(evidence))
+        self.price_evidence_label.setToolTip(
+            str(evidence.get("query") or "") if isinstance(evidence, Mapping) else ""
         )
         self.ai_price_button.setEnabled(self._ai_recommended_price is not None)
         self.ai_price_button.setText(
@@ -2262,6 +2280,32 @@ class StudioWorkspace(QWidget):
         self.description_input.setPlainText(sku.description)
         self._update_readiness_badges(sku)
         self._refresh_reconcile_controls(sku.sku_id)
+
+    def _price_evidence_text(self, evidence: object) -> str:
+        recommended = self._ai_recommended_price
+        if isinstance(evidence, Mapping):
+            sample_count = _non_negative_int(evidence.get("sample_count")) or 0
+            source = str(evidence.get("source") or "")
+            market_recommended = _non_negative_int(evidence.get("recommended_krw"))
+            if market_recommended is not None and market_recommended > 0:
+                recommended = market_recommended
+            min_krw = _non_negative_int(evidence.get("min_krw")) or 0
+            max_krw = _non_negative_int(evidence.get("max_krw")) or 0
+            if source == "bunjang_live" and sample_count > 0 and recommended is not None:
+                return (
+                    f"번개 시세: {recommended:,}원 "
+                    f"(표본 {sample_count}건 · {min_krw:,}~{max_krw:,}원)"
+                )
+            if sample_count > 0:
+                prefix = (
+                    f"AI 추정가: {recommended:,}원"
+                    if recommended is not None
+                    else "AI 추정가: -"
+                )
+                return f"{prefix} (번개 시세 표본 부족: {sample_count}건)"
+        if recommended is not None and recommended > 0:
+            return f"AI 추정가: {recommended:,}원 (번개 시세 표본 없음)"
+        return "AI 추정가: - (번개 시세 표본 없음)"
 
     def _refresh_reconcile_controls(self, sku_id: str) -> None:
         channels = self._reconcile_channels.get(sku_id, ())

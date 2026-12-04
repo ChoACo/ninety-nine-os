@@ -74,6 +74,12 @@ from nnos.gpu.studio.vton_fashn_fal import (
 )
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.gpu.worker import LocalGPUWorker, LocalPerceptionResult
+from nnos.intelligence.bunjang_market_pricing import (
+    BunjangMarketPriceClient,
+    BunjangPriceEstimate,
+    BunjangPriceProvider,
+    resolve_market_recommended_price,
+)
 from nnos.intelligence.grouping import (
     capture_time_for_path,
     group_images_by_capture_time,
@@ -105,6 +111,16 @@ from nnos.transports.web_cdp import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _live_market_pricing_disabled() -> bool:
+    """Keep automated tests deterministic and allow an explicit offline switch."""
+
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return os.environ.get(
+        "NNOS_DISABLE_LIVE_MARKET_PRICING", ""
+    ).strip().casefold() in {"1", "true", "yes", "on"}
 
 
 def _sha256_path(path: Path) -> str:
@@ -154,6 +170,7 @@ class NnosRuntime:
     openrouter_client: OpenRouterClient | None
     fal_vton_backend: FalFashnVtonBackend | None = None
     use_local_siglip: bool = False
+    bunjang_price_client: BunjangMarketPriceClient | None = None
 
     def export_bunjang_manual_batches(
         self,
@@ -326,6 +343,42 @@ class NnosRuntime:
     def _local_siglip_enabled(self) -> bool:
         """Return whether the optional local Tier-A SigLIP pipeline is enabled."""
         return bool(getattr(self, "use_local_siglip", False))
+
+    def _market_price_provider(self) -> BunjangPriceProvider | None:
+        """Return an injected live-pricing provider, or a bounded default client."""
+        injected = getattr(self, "bunjang_price_client", None)
+        if isinstance(injected, BunjangPriceProvider):
+            return injected
+        if _live_market_pricing_disabled():
+            return None
+        return BunjangMarketPriceClient()
+
+    def _bunjang_market_estimate(
+        self,
+        *,
+        brand: str,
+        category: str,
+        search_keywords: str | list[str] | None,
+        style_code: str,
+        features: list[str] | None,
+        gender_target: str,
+    ) -> BunjangPriceEstimate:
+        """Fetch live Bunjang evidence without ever failing catalog analysis."""
+        provider = self._market_price_provider()
+        if provider is None:
+            return BunjangPriceEstimate()
+        try:
+            return provider.estimate(
+                brand=brand,
+                category=category,
+                search_keywords=search_keywords,
+                style_code=style_code,
+                features=features,
+                gender_target=gender_target,
+            )
+        except Exception as exc:
+            logger.warning("Bunjang market pricing unavailable: %s", exc)
+            return BunjangPriceEstimate()
 
     def _classify_studio_shots(
         self, paths: list[Path]
@@ -756,6 +809,67 @@ class NnosRuntime:
             )
             condition = str(data.get("condition") or current.condition_grade)
             material = str(data.get("material") or "")
+            llm_price = (
+                price
+                if isinstance(price, int) and not isinstance(price, bool) and price >= 0
+                else current.attributes.get("ai_suggested_price_krw")
+            )
+            llm_price_krw = (
+                llm_price
+                if isinstance(llm_price, int) and not isinstance(llm_price, bool)
+                else 0
+            )
+            raw_keywords = (
+                data.get("clean_search_query")
+                or data.get("search_keywords")
+                or title
+            )
+            if isinstance(raw_keywords, list):
+                search_keywords: str | list[str] | None = [
+                    str(item) for item in raw_keywords
+                ]
+            elif isinstance(raw_keywords, str):
+                search_keywords = raw_keywords
+            else:
+                search_keywords = title
+            raw_features = data.get("features")
+            features = (
+                [str(item) for item in raw_features]
+                if isinstance(raw_features, list)
+                else None
+            )
+            market_estimate = self._bunjang_market_estimate(
+                brand=brand,
+                category=category,
+                search_keywords=search_keywords,
+                style_code=str(data.get("style_code") or ""),
+                features=features,
+                gender_target=str(
+                    data.get("gender_target") or current.gender_target.value
+                ),
+            )
+            price_decision = resolve_market_recommended_price(
+                estimate=market_estimate,
+                llm_price_krw=llm_price_krw,
+                vintage_tier=vintage_tier,
+            )
+            suggested_price: int | None = (
+                price_decision.recommended_krw
+                if price_decision.recommended_krw > 0
+                else None
+            )
+            price_evidence: dict[str, object] = {
+                "recommended_krw": price_decision.recommended_krw,
+                "market_recommended_krw": market_estimate.recommended_krw,
+                "min_krw": market_estimate.min_krw,
+                "median_krw": market_estimate.median_krw,
+                "max_krw": market_estimate.max_krw,
+                "sample_count": market_estimate.sample_count,
+                "query": market_estimate.query,
+                "source": price_decision.source,
+                "llm_suggested_price_krw": llm_price_krw,
+                "vintage_tier": vintage_tier,
+            }
             measurements = data.get("measurements")
             if data.get("measurement_source") == "none" or not isinstance(
                 measurements, dict
@@ -772,13 +886,6 @@ class NnosRuntime:
                 vintage_tier=vintage_tier,
                 vintage_signals=vintage_signals,
             )
-            suggested_price = (
-                price
-                if isinstance(price, int) and not isinstance(price, bool) and price >= 0
-                else current.attributes.get("ai_suggested_price_krw")
-            )
-            if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
-                suggested_price = protect_vintage_price(suggested_price, vintage_tier)
             fields: dict[str, object] = {
                 "title": title,
                 "seo_title": seo_title,
@@ -794,6 +901,8 @@ class NnosRuntime:
                 "attributes": {
                     **current.attributes,
                     "ai_suggested_price_krw": suggested_price,
+                    "ai_recommended_price_krw": suggested_price,
+                    "bunjang_price_evidence": price_evidence,
                     "vintage_tier": vintage_tier,
                     "vintage_signals": vintage_signals,
                     "bunjang_category_id": category_id,
