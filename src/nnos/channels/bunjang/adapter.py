@@ -590,7 +590,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     # submitted and confirmed empty. This intentionally fails
                     # closed if a pre-existing identical listing makes matching
                     # ambiguous; never leave the upload screen before submit.
-                    after_managed = self._managed_product_rows(page, wait_for_rows=True)
+                    after_managed = self._managed_product_rows(
+                        page, wait_for_rows=True, max_rows=len(requests) + 20
+                    )
                     if after_managed is None:
                         raise RuntimeError("번개장터 등록 결과의 상품번호를 확인하지 못했습니다.")
                     remote_ids = self._match_new_product_ids(
@@ -891,13 +893,17 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @classmethod
     def _managed_product_rows(
-        cls, page: Any, *, wait_for_rows: bool = False
+        cls, page: Any, *, wait_for_rows: bool = False, max_rows: int | None = None
     ) -> list[tuple[str, str, int]] | None:
         """Read exact seller IDs/title/prices; ``None`` only for minimal test doubles."""
+        if max_rows is not None and max_rows < 0:
+            raise ValueError("max_rows must be >= 0")
         if not callable(getattr(page, "goto", None)) or not callable(
             getattr(page, "wait_for_selector", None)
         ):
             return None
+        if max_rows == 0:
+            return []
         page.goto(BUNJANG_MANAGE_URL)
         table = page.locator(MANAGE_TABLE_SELECTOR)
         table_wait = getattr(table, "wait_for", None)
@@ -941,6 +947,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 title = cls._row_input_value(row, MANAGE_NAME_INPUT_SELECTOR)
                 price = cls._parse_krw(cls._row_input_value(row, MANAGE_PRICE_INPUT_SELECTOR))
                 products.append((remote_id, title, price))
+                if max_rows is not None and len(products) >= max_rows:
+                    break
+            if max_rows is not None and len(products) >= max_rows:
+                break
             page_signature = tuple(signature)
             if not pagination_supported:
                 break

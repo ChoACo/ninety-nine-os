@@ -84,6 +84,7 @@ class MissionControlWindow(QMainWindow):
         shutdown_command: Callable[[], None] | None = None,
         runtime: NnosRuntime | None = None,
         storage: StorageConfig | None = None,
+        show_intake_tab: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -173,6 +174,7 @@ class MissionControlWindow(QMainWindow):
                 lambda api_key: runtime.set_fal_api_key(api_key)
             )
         self._select_view(0)
+        self.nav_buttons[3].setVisible(show_intake_tab)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5_000)

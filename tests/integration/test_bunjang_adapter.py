@@ -418,13 +418,17 @@ def test_submit_reads_manage_ids_only_after_bulk_upload_and_registration(
     transport = _FakeTransport()
     # Starting from the product-management view must not trigger an early read.
     transport.page.url = BUNJANG_MANAGE_URL
-    reads: list[tuple[str, int, int]] = []
+    reads: list[tuple[str, int, int, int | None]] = []
 
     def managed_rows(
-        _adapter: BunjangAdapter, page: _Page, *, wait_for_rows: bool = False
+        _adapter: BunjangAdapter,
+        page: _Page,
+        *,
+        wait_for_rows: bool = False,
+        max_rows: int | None = None,
     ) -> list[tuple[str, str, int]]:
         _ = wait_for_rows
-        reads.append((page.url, page.total, page.register_clicks))
+        reads.append((page.url, page.total, page.register_clicks, max_rows))
         page.goto(BUNJANG_MANAGE_URL)
         return [("registered-1", "통합 테스트 맨투맨", 12_000)]
 
@@ -432,7 +436,7 @@ def test_submit_reads_manage_ids_only_after_bulk_upload_and_registration(
     outcomes = _adapter(tmp_path, transport).publish_batch((_request(image),), submit=True)
 
     assert outcomes[0].succeeded and outcomes[0].verified
-    assert reads == [(BULK_UPLOAD_URL, 0, 1)]
+    assert reads == [(BULK_UPLOAD_URL, 0, 1, 21)]
     assert transport.page.navigation == [BULK_UPLOAD_URL, BUNJANG_MANAGE_URL]
 
 
@@ -831,6 +835,43 @@ def test_registered_bunjang_ids_are_resolved_from_new_exact_title_price_rows() -
     assert resolved == ("new-101", "new-102", "new-103")
     assert first_id and first_title and first_price > 0
     assert second_id and second_title and second_price > 0
+
+
+def test_managed_product_rows_stops_at_max_rows_before_old_duplicate_page() -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
+    page.rows = [
+        {
+            "상품번호": f"new-{index}",
+            "상품명": "상단 신상품" if index == 0 else f"상단 상품 {index}",
+            "가격": "20000" if index == 0 else str(30_000 + index),
+            "판매상태": "판매중",
+            "selected": False,
+        }
+        for index in range(25)
+    ] + [
+        {
+            "상품번호": "old-duplicate",
+            "상품명": "상단 신상품",
+            "가격": "20000",
+            "판매상태": "판매중",
+            "selected": False,
+        }
+    ]
+    evaluate_calls: list[str] = []
+
+    def evaluate(expression: str) -> object:
+        evaluate_calls.append(expression)
+        return {"total": 308, "start": 1, "end": 25, "text": "총 308개 중 1 - 25"}
+
+    page.evaluate = evaluate  # type: ignore[attr-defined]
+    products = BunjangAdapter._managed_product_rows(page, max_rows=25)
+
+    assert products is not None and len(products) == 25
+    assert evaluate_calls == []
+    expected = [(title, price) for _remote_id, title, price in products]
+    matched_ids = BunjangAdapter._match_new_product_ids(expected, (), products)
+    assert matched_ids[0] == "new-0"
+    assert "old-duplicate" not in matched_ids
 
 
 def test_registered_bunjang_duplicate_title_price_cannot_be_guessed_to_a_sku() -> None:

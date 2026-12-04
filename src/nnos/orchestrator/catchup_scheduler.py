@@ -42,6 +42,8 @@ from nnos.orchestrator.cross_channel_lock import (
 )
 from nnos.transports.sleep_guard import PowerEvent
 
+DEFAULT_MIN_MARKDOWN_PRICE_KRW: int = 15_000
+
 
 @dataclass(frozen=True, slots=True)
 class MarkdownRule:
@@ -334,7 +336,10 @@ class WakeCatchUpScheduler:
                     base_price,
                     cost_floor_krw=sku.sourcing_cost_krw,
                     minimum_price_krw=max(
-                        self._minimum_sale_price_krw, rule.minimum_price_krw or 0
+                        DEFAULT_MIN_MARKDOWN_PRICE_KRW,
+                        self._minimum_sale_price_krw,
+                        sku.sourcing_cost_krw,
+                        rule.minimum_price_krw or 0,
                     ),
                 )
                 if target_price >= listing.listed_price_krw:
@@ -469,6 +474,7 @@ class WakeCatchUpScheduler:
 __all__ = [
     "CatchUpReport",
     "DEFAULT_MARKDOWN_RULES",
+    "DEFAULT_MIN_MARKDOWN_PRICE_KRW",
     "MarkdownRule",
     "WakeCatchUpScheduler",
 ]

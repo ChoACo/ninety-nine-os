@@ -170,7 +170,9 @@ def _listing(
         channel_code=channel,
         account_id="default",
         remote_listing_id=f"{channel.value}-{suffix}",
-        listed_price_krw=10_000 if channel == ChannelCode.BAND else 30_000,
+        listed_price_krw=(
+            10_000 if channel == ChannelCode.BAND else sku.base_list_price_krw
+        ),
         listing_status=ListingStatus.ACTIVE,
     )
 
@@ -238,10 +240,34 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
         markdown_listing = _listing(
             uow, markdown_sku, ChannelCode.BUNJANG, f"markdown-{sleep_hours}"
         )
+        floor_markdown_sku = _sku(
+            uow,
+            suffix=f"markdown-floor-{sleep_hours}",
+            now=wake_now,
+            state=SkuState.LISTED,
+            price=16_000,
+        )
+        floor_markdown_listing = _listing(
+            uow, floor_markdown_sku, ChannelCode.BUNJANG, f"markdown-floor-{sleep_hours}"
+        )
+        at_floor_sku = _sku(
+            uow,
+            suffix=f"markdown-at-floor-{sleep_hours}",
+            now=wake_now,
+            state=SkuState.LISTED,
+            price=15_000,
+        )
+        at_floor_listing = _listing(
+            uow, at_floor_sku, ChannelCode.BUNJANG, f"markdown-at-floor-{sleep_hours}"
+        )
         with db.write_transaction() as conn:
-            conn.execute(
+            conn.executemany(
                 "UPDATE skus SET first_listed_at = ? WHERE sku_id = ?;",
-                ((wake_now - timedelta(days=12)).isoformat(), markdown_sku.sku_id),
+                (
+                    ((wake_now - timedelta(days=12)).isoformat(), markdown_sku.sku_id),
+                    ((wake_now - timedelta(days=3)).isoformat(), floor_markdown_sku.sku_id),
+                    ((wake_now - timedelta(days=3)).isoformat(), at_floor_sku.sku_id),
+                ),
             )
 
         candidate_sku = _sku(uow, suffix=f"reserve-{sleep_hours}", now=wake_now)
@@ -348,6 +374,18 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
             if item.listing_id == markdown_listing.listing_id
         )
         assert updated_markdown.listed_price_krw == 25_000
+        updated_floor = next(
+            item
+            for item in uow.list_channel_listings(floor_markdown_sku.sku_id)
+            if item.listing_id == floor_markdown_listing.listing_id
+        )
+        unchanged_floor = next(
+            item
+            for item in uow.list_channel_listings(at_floor_sku.sku_id)
+            if item.listing_id == at_floor_listing.listing_id
+        )
+        assert updated_floor.listed_price_krw == 15_000
+        assert unchanged_floor.listed_price_krw == 15_000
         assert sold_sku.sku_id not in bunjang.published_sku_ids
         assert sold_sku.sku_id not in band.published_sku_ids
 

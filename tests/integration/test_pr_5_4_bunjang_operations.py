@@ -209,6 +209,46 @@ def test_runtime_bunjang_markdown_preview_and_apply_preserve_cumulative_policy(
         assert ListingRepository(db).get_listing(day6_listing.listing_id).listed_price_krw == 30_000  # type: ignore[union-attr]
 
 
+def test_runtime_bunjang_markdowns_clamp_at_15000_and_skip_floor_price(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from nnos import bootstrap
+
+    now = datetime(2026, 12, 4, 12, tzinfo=KST)
+    monkeypatch.setattr(bootstrap, "kst_now", lambda: now)
+    with LedgerDatabase(tmp_path / "markdown-floor.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        adapter = _OpsAdapter()
+        clamp_id, clamp_listing = _active_sku(
+            uow, suffix="floor-clamp", price=16_000, age_days=3
+        )
+        floor_id, floor_listing = _active_sku(
+            uow, suffix="already-at-floor", price=15_000, age_days=3
+        )
+        with db.write_transaction() as conn:
+            conn.executemany(
+                "UPDATE skus SET first_listed_at = ? WHERE sku_id = ?;",
+                (
+                    ((now - timedelta(days=3)).isoformat(), clamp_id),
+                    ((now - timedelta(days=3)).isoformat(), floor_id),
+                ),
+            )
+        runtime = _runtime(db, uow, adapter)
+
+        candidates = runtime.preview_bunjang_markdowns()
+        assert [(item["sku_id"], item["target_price_krw"]) for item in candidates] == [
+            (clamp_id, 15_000)
+        ]
+        result = runtime.apply_bunjang_markdowns()
+
+        assert result["applied_sku_ids"] == [clamp_id]
+        assert adapter.prices == [(clamp_listing.listing_id, 15_000)]
+        clamped_listing = ListingRepository(db).get_listing(clamp_listing.listing_id)
+        unchanged_listing = ListingRepository(db).get_listing(floor_listing.listing_id)
+        assert clamped_listing is not None and clamped_listing.listed_price_krw == 15_000
+        assert unchanged_listing is not None and unchanged_listing.listed_price_krw == 15_000
+
+
 def test_runtime_hide_calls_only_bunjang_delist_and_keeps_other_channels_active(
     tmp_path: Path,
 ) -> None:

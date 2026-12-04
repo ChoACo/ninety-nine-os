@@ -109,6 +109,7 @@ from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
 from nnos.orchestrator.catchup_scheduler import (
     DEFAULT_MARKDOWN_RULES,
+    DEFAULT_MIN_MARKDOWN_PRICE_KRW,
     WakeCatchUpScheduler,
 )
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock, OutboxDispatcher
@@ -392,7 +393,11 @@ class NnosRuntime:
             target_price = rule.price_after_markdown(
                 base_price,
                 cost_floor_krw=sku.sourcing_cost_krw,
-                minimum_price_krw=max(10_000, rule.minimum_price_krw or 0),
+                minimum_price_krw=max(
+                    DEFAULT_MIN_MARKDOWN_PRICE_KRW,
+                    sku.sourcing_cost_krw,
+                    rule.minimum_price_krw or 0,
+                ),
             )
             if target_price >= listing.listed_price_krw:
                 continue
@@ -431,6 +436,12 @@ class NnosRuntime:
             if listing is None or listing.listing_status != ListingStatus.ACTIVE:
                 skipped.append(str(candidate["sku_id"]))
                 continue
+            sku = skus.get_sku(listing.sku_id)
+            if sku is None:
+                failed.append(
+                    {"sku_id": listing.sku_id, "error": "원장에서 SKU를 찾을 수 없습니다."}
+                )
+                continue
             adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
             if not isinstance(adapter, BunjangAdapter):
                 failed.append(
@@ -440,7 +451,11 @@ class NnosRuntime:
                     }
                 )
                 continue
-            new_price = int(candidate["target_price_krw"])
+            minimum_price = max(DEFAULT_MIN_MARKDOWN_PRICE_KRW, sku.sourcing_cost_krw)
+            new_price = max(int(candidate["target_price_krw"]), minimum_price)
+            if new_price >= listing.listed_price_krw:
+                skipped.append(listing.sku_id)
+                continue
             outcome = adapter.update_price(listing, new_price)
             if not (
                 outcome.succeeded
@@ -457,12 +472,6 @@ class NnosRuntime:
                 failed.append({"sku_id": listing.sku_id, "error": detail})
                 continue
 
-            sku = skus.get_sku(listing.sku_id)
-            if sku is None:
-                failed.append(
-                    {"sku_id": listing.sku_id, "error": "원장에서 SKU를 찾을 수 없습니다."}
-                )
-                continue
             attributes = dict(sku.attributes)
             attributes.setdefault("bunjang_markdown_base_price_krw", sku.base_list_price_krw)
             with self.db.write_transaction():
