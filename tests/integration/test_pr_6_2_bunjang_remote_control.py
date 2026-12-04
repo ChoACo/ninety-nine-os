@@ -90,6 +90,7 @@ class _ProshopPage:
         supports_product_table_has: bool = True,
         search_delay_ms: int = 0,
         saved_tag_texts_transform: bool = False,
+        tag_cells_require_scroll: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -144,6 +145,8 @@ class _ProshopPage:
         self.search_delay_remaining = 0
         self.waited_ms = 0
         self.saved_tag_texts_transform = saved_tag_texts_transform
+        self.tag_cells_require_scroll = tag_cells_require_scroll
+        self.tag_cells_scrolled: set[str] = set()
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -323,10 +326,20 @@ class _ProshopLocator:
         if self.kind == "checkbox":
             return 1
         if self.kind == "tag_buttons":
+            if (
+                self.page.tag_cells_require_scroll
+                and self.target.pid not in self.page.tag_cells_scrolled
+            ):
+                return 0
             return len(self.target.tags)
         if self.kind == "tag_button":
             return int(self.index is not None and self.index < len(self.target.tags))
         if self.kind == "tag_input":
+            if (
+                self.page.tag_cells_require_scroll
+                and self.target.pid not in self.page.tag_cells_scrolled
+            ):
+                return 0
             return int(len(self.target.tags) < 5)
         if self.kind == "hidden_action":
             return int(self.target.hidden)
@@ -530,6 +543,12 @@ class _ProshopLocator:
             self.page.events.append("save-cancel")
         else:
             raise AssertionError(f"Uncaptured button click: {name}")
+
+    def scroll_into_view_if_needed(self) -> None:
+        if self.kind != "cell" or HEADERS[self.index or 0] != "검색태그":
+            raise AssertionError("Scroll requested for a non-search-tag cell")
+        self.page.tag_cells_scrolled.add(self.target.pid)
+        self.page.events.append(f"tag-cell-scrolled:{self.target.pid}")
 
     def count_or_length(self) -> int:
         return self.count()
@@ -1065,6 +1084,7 @@ def test_saved_proshop_tags_compare_without_order_case_or_close_glyph(
     page = _ProshopPage(
         FIXTURE.read_text(encoding="utf-8"),
         saved_tag_texts_transform=True,
+        tag_cells_require_scroll=True,
     )
     adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
 
@@ -1084,6 +1104,7 @@ def test_saved_proshop_tags_compare_without_order_case_or_close_glyph(
         hashtags=sku.attributes.get("hashtags", ()),
     )[:5]
     assert {tag.casefold() for tag in actual} == {tag.casefold() for tag in expected}
+    assert any(event.startswith("tag-cell-scrolled:") for event in page.events)
     assert page.rows[0].display_tag_texts is not None
     assert any("×" in tag or "✕" in tag for tag in page.rows[0].display_tag_texts)
 

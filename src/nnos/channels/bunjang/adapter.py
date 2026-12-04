@@ -1310,13 +1310,38 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @staticmethod
     def _tag_button_values(tag_cell: Any) -> list[str]:
+        scroll_into_view = getattr(tag_cell, "scroll_into_view_if_needed", None)
+        if callable(scroll_into_view):
+            scroll_into_view()
         buttons = tag_cell.locator(PROSHOP_TAG_BUTTON_SELECTOR)
-        values: list[str] = []
-        for raw_text in buttons.all_text_contents():
-            value = raw_text.strip().lstrip("#").strip().rstrip("×✕").strip()
-            if value:
-                values.append(value)
-        return values
+        tag_input = tag_cell.locator(PROSHOP_TAG_INPUT_SELECTOR)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if buttons.count():
+                first_button = getattr(buttons, "first", buttons)
+                wait_for = getattr(first_button, "wait_for", None)
+                if callable(wait_for):
+                    try:
+                        wait_for(state="visible", timeout=750)
+                    except Exception:
+                        pass
+                values = [
+                    value
+                    for raw_text in buttons.all_text_contents()
+                    if (
+                        value := raw_text.strip()
+                        .lstrip("#")
+                        .strip()
+                        .rstrip("×✕")
+                        .strip()
+                    )
+                ]
+                if values:
+                    return values
+            if tag_input.count() == 1:
+                return []
+            time.sleep(0.1)
+        return []
 
     @staticmethod
     def _wait_for_modal_close(page: Any, heading: str) -> None:
