@@ -207,6 +207,129 @@ class SkuRepository:
             ).fetchone()
         return row_to_sku(row) if row is not None else None
 
+    def import_bunjang_recovery_sku(
+        self,
+        *,
+        pid: str,
+        title: str,
+        price_krw: int,
+        description: str,
+        images: Sequence[tuple[str, str]],
+    ) -> str | None:
+        """Atomically create one listed SKU, its photos, and Bunjang listing.
+
+        ``images`` contains (source path, SHA-256) pairs. Source files are never
+        moved or modified. A pre-existing Bunjang remote ID returns ``None``.
+        """
+        if not pid.isdigit():
+            raise ValueError("Bunjang PID must contain only digits")
+        if not images:
+            raise ValueError("At least one recovery image is required")
+
+        from nnos.ledger.listing_repo import ListingRepository
+
+        with self.db.write_transaction() as conn:
+            existing = conn.execute(
+                """
+                SELECT 1 FROM channel_listings
+                WHERE channel_code = ? AND remote_listing_id = ?
+                LIMIT 1;
+                """,
+                (ChannelCode.BUNJANG.value, pid),
+            ).fetchone()
+            if existing is not None:
+                return None
+
+            sku = self.create_sku(
+                sku_code=f"BJ-{pid}",
+                content_uid=f"bunjang-pid-{pid}",
+                state=SkuState.LISTED,
+                title=title,
+                description=description,
+                base_list_price_krw=price_krw,
+                band_list_price_krw=price_krw,
+                attributes={
+                    "bunjang_pid": pid,
+                    "bunjang_hidden": True,
+                    "bunjang_sync_dirty": False,
+                    "bunjang_dirty_fields": [],
+                    "imported_from_bunjang": True,
+                },
+            )
+            for sort_order, (source_path, digest) in enumerate(images):
+                self.add_media(
+                    sku_id=sku.sku_id,
+                    original_path=source_path,
+                    original_sha256=digest,
+                    sort_order=sort_order,
+                    is_primary=sort_order == 0,
+                )
+            ListingRepository(self.db).create_listing(
+                sku_id=sku.sku_id,
+                channel_code=ChannelCode.BUNJANG,
+                account_id="default",
+                remote_listing_id=pid,
+                remote_url=f"https://m.bunjang.co.kr/products/{pid}",
+                listed_price_krw=price_krw,
+                listing_status=ListingStatus.ACTIVE,
+            )
+            return sku.sku_id
+
+    def mark_bunjang_sync_dirty(
+        self, sku_id: str, changed_fields: Sequence[str]
+    ) -> bool:
+        """Record unique changed areas only for SKUs linked to a Bunjang PID."""
+        fields = tuple(dict.fromkeys(field for field in changed_fields if field))
+        if not fields:
+            return False
+        with self.db.write_transaction() as conn:
+            return self._mark_bunjang_sync_dirty_with_conn(conn, sku_id, fields)
+
+    def _mark_bunjang_sync_dirty_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        sku_id: str,
+        changed_fields: Sequence[str],
+    ) -> bool:
+        row = conn.execute(
+            "SELECT * FROM skus WHERE sku_id = ?;", (sku_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        listing = conn.execute(
+            """
+            SELECT remote_listing_id FROM channel_listings
+            WHERE sku_id = ? AND channel_code = ?
+              AND remote_listing_id IS NOT NULL AND remote_listing_id != ''
+            ORDER BY updated_at DESC LIMIT 1;
+            """,
+            (sku_id, ChannelCode.BUNJANG.value),
+        ).fetchone()
+        if listing is None:
+            return False
+
+        sku = row_to_sku(row)
+        attributes = dict(sku.attributes)
+        remote_pid = str(listing["remote_listing_id"])
+        attributes.setdefault("bunjang_pid", remote_pid)
+        existing_fields = attributes.get("bunjang_dirty_fields", [])
+        dirty_fields = (
+            [str(field) for field in existing_fields]
+            if isinstance(existing_fields, list)
+            else []
+        )
+        for field in changed_fields:
+            if field not in dirty_fields:
+                dirty_fields.append(field)
+        attributes["bunjang_sync_dirty"] = True
+        attributes["bunjang_dirty_fields"] = dirty_fields
+        self.update_sku(
+            sku_id,
+            expected_lock_version=sku.lock_version,
+            attributes=attributes,
+        )
+        return True
+
     def content_uid_exists(self, content_uid: str) -> bool:
         with self.db.read_connection() as conn:
             row = conn.execute(
@@ -813,11 +936,17 @@ class SkuRepository:
         with self.db.write_transaction() as conn:
             self._fetch_sku_row(conn, sku_id)
             rows = conn.execute(
-                "SELECT media_id FROM sku_media WHERE sku_id = ?;", (sku_id,)
+                "SELECT media_id, is_primary FROM sku_media WHERE sku_id = ? "
+                "ORDER BY sort_order ASC, media_id ASC;",
+                (sku_id,),
             ).fetchall()
             existing_ids = {str(row["media_id"]) for row in rows}
             if set(media_ids) != existing_ids:
                 raise ValueError("사진 순서에는 해당 상품의 모든 사진만 포함되어야 합니다.")
+            changed = tuple(str(row["media_id"]) for row in rows) != media_ids or not any(
+                str(row["media_id"]) == media_ids[0] and bool(row["is_primary"])
+                for row in rows
+            )
             conn.execute(
                 "UPDATE sku_media SET is_primary = 0 WHERE sku_id = ?;", (sku_id,)
             )
@@ -827,6 +956,8 @@ class SkuRepository:
                     "WHERE media_id = ? AND sku_id = ?;",
                     (sort_order, int(sort_order == 0), media_id, sku_id),
                 )
+            if changed:
+                self._mark_bunjang_sync_dirty_with_conn(conn, sku_id, ("images",))
             updated = conn.execute(
                 "SELECT * FROM sku_media WHERE sku_id = ? "
                 "ORDER BY is_primary DESC, sort_order ASC, media_id ASC;",
@@ -887,6 +1018,7 @@ class SkuRepository:
                     "UPDATE sku_media SET sort_order = ? WHERE media_id = ?;",
                     (sort_order, str(row["media_id"])),
                 )
+            self._mark_bunjang_sync_dirty_with_conn(conn, sku_id, ("images",))
             updated = conn.execute(
                 """
                 SELECT * FROM sku_media

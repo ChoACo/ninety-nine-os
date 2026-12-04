@@ -410,7 +410,7 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
     )
 
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    assert workspace.state_filter.count() == 4
+    assert workspace.state_filter.count() == 5
     workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
     assert {
         workspace.inventory_list.item(row).data(256)

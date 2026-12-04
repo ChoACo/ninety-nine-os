@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+from PIL import Image
+
+from nnos.bootstrap import NnosRuntime
+from nnos.domain.enums import ChannelCode, ListingStatus, MediaRole, SkuState
+from nnos.gpu._studio_types import (
+    StudioAssetBundle,
+    StudioRenderResult,
+    VtonRenderOutcome,
+)
+from nnos.gpu.vram_orchestrator import GPUTier
+from nnos.hud.views.studio_workspace import StudioWorkspace
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+def _runtime(db: LedgerDatabase) -> NnosRuntime:
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = db
+    return runtime
+
+
+def _write_image(path: Path, color: tuple[int, int, int] = (150, 90, 80)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (32, 32), color).save(path)
+    return path
+
+
+def _create_linked_listed_sku(
+    db: LedgerDatabase, tmp_path: Path, suffix: str
+) -> str:
+    photo = _write_image(tmp_path / f"{suffix}.jpg")
+    repository = SkuRepository(db)
+    sku = repository.create_sku(
+        sku_code=f"BJ-TEST-{suffix}",
+        content_uid=f"bunjang-test-{suffix}",
+        state=SkuState.LISTED,
+        title=f"테스트 상품 {suffix}",
+        description="기존 상품 상세 설명입니다.",
+        base_list_price_krw=20_000,
+        band_list_price_krw=20_000,
+        attributes={
+            "bunjang_pid": f"900{suffix[-1]}",
+            "bunjang_hidden": True,
+            "bunjang_sync_dirty": False,
+            "bunjang_dirty_fields": [],
+        },
+    )
+    repository.add_media(
+        sku_id=sku.sku_id,
+        original_path=str(photo),
+        original_sha256=hashlib.sha256(photo.read_bytes()).hexdigest(),
+        is_primary=True,
+    )
+    ListingRepository(db).create_listing(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        remote_listing_id=f"900{suffix[-1]}",
+        remote_url=f"https://m.bunjang.co.kr/products/900{suffix[-1]}",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+    )
+    return sku.sku_id
+
+
+def test_recovery_folders_import_one_to_one_and_are_idempotent(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    root = tmp_path / "bunjang_photo_recovery"
+    expected_pids = ("12345601", "12345602", "12345603")
+    for index, pid in enumerate(expected_pids):
+        folder = root / f"{pid}_상품 {index + 1}"
+        for image_number in range(1, 4):
+            _write_image(
+                folder / f"{image_number:02d}.jpg",
+                (50 + index * 60, image_number * 70, 40),
+            )
+        (folder / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "pid": pid,
+                    "title": f"메타 상품 {index + 1}",
+                    "price": 25_000 + index,
+                    "description": f"상세 설명 {index + 1}",
+                    "status": "hidden",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    runtime = _runtime(ledger_db)
+    result = runtime.import_bunjang_recovery_folder(root)
+    assert result["imported_count"] == 3
+    assert result["skipped_existing"] == 0
+    assert result["skipped_invalid"] == 0
+    sku_ids = result["sku_ids"]
+    assert isinstance(sku_ids, tuple) and len(sku_ids) == 3
+
+    repository = SkuRepository(ledger_db)
+    listings = ListingRepository(ledger_db)
+    for pid, sku_id in zip(expected_pids, sku_ids, strict=True):
+        sku = repository.get_sku(str(sku_id))
+        assert sku is not None
+        assert sku.state == SkuState.LISTED
+        assert sku.attributes["bunjang_pid"] == pid
+        assert sku.attributes["bunjang_hidden"] is True
+        assert sku.attributes["bunjang_sync_dirty"] is False
+        matching = [
+            listing
+            for listing in listings.list_for_sku(sku.sku_id)
+            if listing.channel_code == ChannelCode.BUNJANG
+        ]
+        assert len(matching) == 1
+        assert matching[0].remote_listing_id == pid
+        assert matching[0].listing_status == ListingStatus.ACTIVE
+        media = repository.list_media(sku.sku_id)
+        assert [Path(item.original_path).name for item in media] == [
+            "01.jpg",
+            "02.jpg",
+            "03.jpg",
+        ]
+        assert [item.sort_order for item in media] == [0, 1, 2]
+        assert media[0].is_primary
+
+    rerun = runtime.import_bunjang_recovery_folder(root)
+    assert rerun["imported_count"] == 0
+    assert rerun["skipped_existing"] == 3
+    assert rerun["skipped_invalid"] == 0
+
+
+def test_listed_bunjang_sku_stays_listed_and_tracks_studio_changes(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    sku_id = _create_linked_listed_sku(ledger_db, tmp_path, "DIRTY-1")
+    runtime = _runtime(ledger_db)
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.storage = SimpleNamespace(hot_media_root=tmp_path / "renders")
+    runtime.use_local_siglip = False
+
+    class FakeStudioWorker:
+        def render_studio_assets(
+            self, current_sku_id: str, paths: object, spec: object, **_kwargs: object
+        ) -> StudioAssetBundle:
+            spec.output_dir.mkdir(parents=True, exist_ok=True)  # type: ignore[attr-defined]
+            output = spec.output_dir / "cutout.jpg"  # type: ignore[attr-defined]
+            _write_image(output, (20, 140, 60))
+            return StudioAssetBundle(
+                sku_id=current_sku_id,
+                studio_results=(
+                    StudioRenderResult(
+                        output_image_path=output,
+                        output_sha256=hashlib.sha256(output.read_bytes()).hexdigest(),
+                        media_role=MediaRole.STUDIO_SHADOW,
+                        plugin_id="test",
+                        tier=GPUTier.TIER_B_STUDIO,
+                    ),
+                ),
+                vton_outcome=VtonRenderOutcome(succeeded=False, skipped=True),
+            )
+
+    class FakeOpenRouter:
+        def call_role(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                data={
+                    "seo_title": "테스트 코트 M",
+                    "brand": "테스트 브랜드",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "UNISEX",
+                    "condition": "사용감 적음",
+                    "color": "검정",
+                    "material": "울",
+                    "description": "상태 좋은 테스트 코트입니다.",
+                    "ai_suggested_price": 30_000,
+                    "features": ["테스트"],
+                },
+                usage_id="test-usage",
+            )
+
+    runtime.gpu_worker = FakeStudioWorker()
+    runtime.openrouter_client = FakeOpenRouter()
+
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    runtime.save_studio_sku(
+        sku_id,
+        sku.lock_version,
+        {"title": "수정된 테스트 상품", "base_list_price_krw": 31_000},
+    )
+    runtime.render_studio_sku(sku_id, "shadow")
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+
+    updated = repository.get_sku(sku_id)
+    assert updated is not None
+    assert updated.state == SkuState.LISTED
+    assert updated.attributes["bunjang_sync_dirty"] is True
+    assert {
+        "title",
+        "price",
+        "images",
+        "description",
+        "tags",
+        "category",
+        "brand",
+    }.issubset(set(cast(list[str], updated.attributes["bunjang_dirty_fields"])))
+
+
+def test_bunjang_dirty_filter_shows_only_dirty_linked_skus(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    dirty_id = _create_linked_listed_sku(ledger_db, tmp_path, "DIRTY-2")
+    clean_id = _create_linked_listed_sku(ledger_db, tmp_path, "CLEAN-3")
+    SkuRepository(ledger_db).mark_bunjang_sync_dirty(dirty_id, ("title",))
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace.state_filter.setCurrentIndex(
+        workspace.state_filter.findData("BUNJANG_DIRTY")
+    )
+    visible_ids = {
+        str(workspace.inventory_list.item(row).data(256))
+        for row in range(workspace.inventory_list.count())
+    }
+    assert visible_ids == {dirty_id}
+    assert clean_id not in visible_ids
+    workspace.close()
+    _ = qapp

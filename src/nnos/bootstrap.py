@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -123,6 +125,17 @@ from nnos.transports.web_cdp import (
 )
 
 logger = logging.getLogger(__name__)
+_BUNJANG_FOLDER_NAME = re.compile(r"^(\d+)_(.+)$")
+_BUNJANG_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _recovery_image_sort_key(path: Path) -> tuple[tuple[int, object], ...]:
+    """Sort recovery filenames naturally, including zero-padded numeric names."""
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", path.name)
+        if part
+    )
 
 
 def _live_market_pricing_disabled() -> bool:
@@ -718,6 +731,112 @@ class NnosRuntime:
             shot_types,
         )
 
+    def import_bunjang_recovery_folder(self, root_dir: Path) -> dict[str, object]:
+        """Import immediate Bunjang recovery subfolders as PID-linked SKUs."""
+        root = Path(root_dir)
+        if not root.is_dir():
+            raise NotADirectoryError(f"복구 폴더를 찾을 수 없습니다: {root}")
+
+        repository = SkuRepository(self.db)
+        imported_ids: list[str] = []
+        skipped_existing = 0
+        skipped_invalid = 0
+
+        for product_dir in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+            if not product_dir.is_dir():
+                continue
+            folder_match = _BUNJANG_FOLDER_NAME.fullmatch(product_dir.name)
+            folder_pid = folder_match.group(1) if folder_match else None
+            folder_title = folder_match.group(2).strip() if folder_match else ""
+
+            metadata: dict[str, object] = {}
+            metadata_path = product_dir / "metadata.json"
+            if metadata_path.is_file():
+                try:
+                    loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    loaded = None
+                if isinstance(loaded, dict):
+                    metadata = loaded
+
+            metadata_pid = metadata.get("pid")
+            pid = (
+                metadata_pid
+                if isinstance(metadata_pid, str) and metadata_pid.isdigit()
+                else folder_pid
+            )
+            if not pid:
+                skipped_invalid += 1
+                continue
+
+            images = sorted(
+                (
+                    path
+                    for path in product_dir.iterdir()
+                    if path.is_file() and path.suffix.casefold() in _BUNJANG_IMAGE_SUFFIXES
+                ),
+                key=_recovery_image_sort_key,
+            )
+            if not images:
+                skipped_invalid += 1
+                continue
+
+            with self.db.read_connection() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM channel_listings
+                    WHERE channel_code = ? AND remote_listing_id = ? LIMIT 1;
+                    """,
+                    (ChannelCode.BUNJANG.value, pid),
+                ).fetchone()
+            if existing is not None:
+                skipped_existing += 1
+                continue
+
+            metadata_title = metadata.get("title")
+            title = (
+                metadata_title.strip()
+                if isinstance(metadata_title, str) and metadata_title.strip()
+                else folder_title
+            )
+            raw_price = metadata.get("price")
+            if (
+                not title
+                or isinstance(raw_price, bool)
+                or not isinstance(raw_price, int)
+                or raw_price < 0
+            ):
+                skipped_invalid += 1
+                continue
+            raw_description = metadata.get("description")
+            description = raw_description if isinstance(raw_description, str) else ""
+
+            try:
+                image_data = tuple(
+                    (str(path), _sha256_path(path)) for path in images
+                )
+            except OSError:
+                skipped_invalid += 1
+                continue
+            sku_id = repository.import_bunjang_recovery_sku(
+                pid=pid,
+                title=title,
+                price_krw=raw_price,
+                description=description,
+                images=image_data,
+            )
+            if sku_id is None:
+                skipped_existing += 1
+            else:
+                imported_ids.append(sku_id)
+
+        return {
+            "imported_count": len(imported_ids),
+            "skipped_existing": skipped_existing,
+            "skipped_invalid": skipped_invalid,
+            "sku_ids": tuple(imported_ids),
+        }
+
     def import_studio_folder(self, directory: Path) -> StudioFolderImportResult:
         """Group and register photos as PHOTOGRAPHED SKUs without publishing them."""
         if not directory.is_dir():
@@ -1212,6 +1331,10 @@ class NnosRuntime:
             repository.update_sku(
                 sku_id, expected_lock_version=current.lock_version, **fields
             )
+            repository.mark_bunjang_sync_dirty(
+                sku_id,
+                ("title", "price", "description", "tags", "category", "brand"),
+            )
             current = repository.get_sku(sku_id)
             if current is not None and current.state == SkuState.PHOTOGRAPHED:
                 self.unit_of_work.transition_sku_state(
@@ -1254,11 +1377,38 @@ class NnosRuntime:
             price = fields.get(price_field)
             if isinstance(price, int) and not isinstance(price, bool):
                 fields[price_field] = protect_vintage_price(price, tier)
-        return SkuRepository(self.db).update_sku(
-            sku_id,
-            expected_lock_version=expected_lock_version,
-            **fields,
-        )
+        changed_fields: list[str] = []
+        field_aliases = {
+            "base_list_price_krw": "price",
+            "band_list_price_krw": "price",
+        }
+        current_values = {
+            "measurements": current.measurements,
+            "attributes": current.attributes,
+        }
+        for name, value in fields.items():
+            old_value = current_values.get(name, getattr(current, name, None))
+            if old_value != value:
+                changed_fields.append(field_aliases.get(name, name))
+        if "attributes" in fields:
+            old_attributes = current.attributes
+            new_attributes = fields["attributes"]
+            if (
+                isinstance(new_attributes, dict)
+                and old_attributes.get("hashtags") != new_attributes.get("hashtags")
+            ):
+                changed_fields.append("tags")
+
+        repository = SkuRepository(self.db)
+        with self.db.write_transaction():
+            updated = repository.update_sku(
+                sku_id,
+                expected_lock_version=expected_lock_version,
+                **fields,
+            )
+            repository.mark_bunjang_sync_dirty(sku_id, changed_fields)
+            refreshed = repository.get_sku(sku_id)
+            return refreshed or updated
 
     def update_studio_shot_type(self, media_id: str, shot_type: ShotType) -> SkuMedia:
         """Persist a manually reviewed media shot classification."""
@@ -1498,6 +1648,7 @@ class NnosRuntime:
             current_media.append(added)
             shadow_sources = studio_shadow_original_map(current_media)
             created.append(str(output_path))
+        repository.mark_bunjang_sync_dirty(sku_id, ("images",))
         if (
             mode == "vton"
             and bundle.vton_outcome.error_type == "ModelTemplateNotFoundError"

@@ -132,6 +132,9 @@ class MissionControlWindow(QMainWindow):
             manual_bunjang_export_command=(
                 runtime.export_bunjang_manual_batches if runtime is not None else None
             ),
+            bunjang_recovery_import=(
+                runtime.import_bunjang_recovery_folder if runtime is not None else None
+            ),
             hide_bunjang_command=(
                 runtime.hide_bunjang_skus if runtime is not None else None
             ),
