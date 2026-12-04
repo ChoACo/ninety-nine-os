@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1396,8 +1397,24 @@ class NnosRuntime:
         state_label = state.state.value if state is not None else "확인 필요"
         return f"{channel_code.value} 출고 완료 · {state_label} · {remote}"
 
-    def publish_bunjang_batch(self, sku_ids: list[str]) -> str:
-        """Submit all eligible selected SKUs in exactly one Bunjang batch."""
+    def publish_bunjang_batch(
+        self,
+        sku_ids: list[str],
+        *,
+        batch_size: int = 50,
+        submit: bool = True,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> str:
+        """Publish eligible SKUs in sequential ``batch_size`` chunks.
+
+        Each chunk is committed immediately, so a later network/session failure
+        never loses listings that already verified in an earlier chunk. With
+        ``submit=False`` the adapter performs the official Excel/image upload and
+        full row inspection without pressing the final registration button, and
+        no database state is changed.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size는 1 이상이어야 합니다.")
         requested = tuple(dict.fromkeys(sku_ids))
         if not requested:
             return "번개장터 일괄 등록 대상이 없습니다."
@@ -1405,125 +1422,177 @@ class NnosRuntime:
         listings = ListingRepository(self.db)
         failures: list[tuple[str, str]] = []
         already_active = 0
-        requests: list[PublishRequest] = []
-        draft_listings: dict[str, str] = {}
+        succeeded = 0
+        prepared = 0
+        publish_batch_callable: Any | None = None
+        chunks = [
+            requested[offset : offset + batch_size]
+            for offset in range(0, len(requested), batch_size)
+        ]
 
-        for sku_id in requested:
-            sku = repository.get_sku(sku_id)
-            if sku is None:
-                failures.append((sku_id, "상품을 찾을 수 없습니다."))
-                continue
-            channel_rows = [
-                listing
-                for listing in listings.list_for_sku(sku_id)
-                if listing.channel_code == ChannelCode.BUNJANG
-                and listing.account_id == "default"
-            ]
-            active = next(
-                (item for item in channel_rows if item.listing_status == ListingStatus.ACTIVE),
-                None,
+        for chunk_index, chunk in enumerate(chunks, start=1):
+            action = "등록" if submit else "준비 테스트"
+            label = (
+                f"[배치 {chunk_index}/{len(chunks)}] "
+                f"{len(chunk)}벌 {action} 중..."
             )
-            if active is not None:
-                already_active += 1
-                continue
-            try:
-                repository.supersede_publish_attempts(sku_id, ChannelCode.BUNJANG)
-            except ValueError as exc:
-                failures.append((sku.sku_code, str(exc)))
-                continue
-            if sku.state not in {SkuState.ANALYZED, SkuState.LISTED, SkuState.ROTATING}:
-                failures.append(
-                    (sku.sku_code, f"등록할 수 없는 상품 상태입니다: {sku.state.value}")
-                )
-                continue
-            title = sku.title.strip()
-            price = sku.base_list_price_krw
-            if not title:
-                failures.append((sku.sku_code, "상품명이 없습니다."))
-                continue
-            if price <= 0:
-                failures.append((sku.sku_code, "등록 가격이 없습니다."))
-                continue
-            if not sku.category.strip():
-                failures.append((sku.sku_code, "번개장터 카테고리가 없습니다."))
-                continue
-            try:
-                resolve_category_id(sku.category, sku.gender_target)
-            except (KeyError, ValueError) as exc:
-                failures.append((sku.sku_code, f"번개장터 카테고리를 확인할 수 없습니다: {exc}"))
-                continue
-            media_paths = tuple(
-                Path(item.original_path)
-                for item in effective_media(
-                    [
-                        media
-                        for media in repository.list_media(sku_id)
-                        if media.media_role != MediaRole.STUDIO_VTON
-                    ]
-                )
-            )
-            if (
-                not media_paths
-                or len(media_paths) > IMAGE_LIMIT_PER_PRODUCT
-                or any(not path.is_file() for path in media_paths)
-            ):
-                failures.append(
+            logger.info(label)
+            if progress_callback is not None:
+                progress_callback(chunk_index, len(chunks), label)
+
+            requests: list[PublishRequest] = []
+            draft_listings: dict[str, str] = {}
+            for sku_id in chunk:
+                sku = repository.get_sku(sku_id)
+                if sku is None:
+                    failures.append((sku_id, "상품을 찾을 수 없습니다."))
+                    continue
+                channel_rows = [
+                    listing
+                    for listing in listings.list_for_sku(sku_id)
+                    if listing.channel_code == ChannelCode.BUNJANG
+                    and listing.account_id == "default"
+                ]
+                active = next(
                     (
-                        sku.sku_code,
-                        "사진이 없거나 파일을 찾을 수 없거나 상품당 사진 제한을 초과했습니다.",
+                        item
+                        for item in channel_rows
+                        if item.listing_status == ListingStatus.ACTIVE
+                    ),
+                    None,
+                )
+                if active is not None:
+                    already_active += 1
+                    continue
+                if submit:
+                    try:
+                        repository.supersede_publish_attempts(
+                            sku_id, ChannelCode.BUNJANG
+                        )
+                    except ValueError as exc:
+                        failures.append((sku.sku_code, str(exc)))
+                        continue
+                if sku.state not in {
+                    SkuState.ANALYZED,
+                    SkuState.LISTED,
+                    SkuState.ROTATING,
+                }:
+                    failures.append(
+                        (sku.sku_code, f"등록할 수 없는 상품 상태입니다: {sku.state.value}")
+                    )
+                    continue
+                title = sku.title.strip()
+                price = sku.base_list_price_krw
+                if not title:
+                    failures.append((sku.sku_code, "상품명이 없습니다."))
+                    continue
+                if price <= 0:
+                    failures.append((sku.sku_code, "등록 가격이 없습니다."))
+                    continue
+                if not sku.category.strip():
+                    failures.append((sku.sku_code, "번개장터 카테고리가 없습니다."))
+                    continue
+                try:
+                    resolve_category_id(sku.category, sku.gender_target)
+                except (KeyError, ValueError) as exc:
+                    failures.append(
+                        (sku.sku_code, f"번개장터 카테고리를 확인할 수 없습니다: {exc}")
+                    )
+                    continue
+                media_paths = tuple(
+                    Path(item.original_path)
+                    for item in effective_media(
+                        [
+                            media
+                            for media in repository.list_media(sku_id)
+                            if media.media_role != MediaRole.STUDIO_VTON
+                        ]
                     )
                 )
-                continue
-            listing = listings.create_listing(
-                sku_id=sku_id,
-                channel_code=ChannelCode.BUNJANG,
-                account_id="default",
-                listed_price_krw=price,
-                listing_status=ListingStatus.DRAFT,
-                channel_payload={"batch_publish": True},
-            )
-            draft_listings[sku_id] = listing.listing_id
-            requests.append(
-                PublishRequest(
-                    sku=sku,
-                    channel_code=ChannelCode.BUNJANG,
-                    account_id="default",
-                    price_krw=price,
-                    media_paths=media_paths,
-                    idempotency_key=f"publish:{listing.listing_id}",
-                    title_override=title,
-                    body_override=sku.description,
-                    extra_payload={**sku.attributes, "dry_run": False},
+                if (
+                    not media_paths
+                    or len(media_paths) > IMAGE_LIMIT_PER_PRODUCT
+                    or any(not path.is_file() for path in media_paths)
+                ):
+                    failures.append(
+                        (
+                            sku.sku_code,
+                            "사진이 없거나 파일을 찾을 수 없거나 상품당 사진 제한을 초과했습니다.",
+                        )
+                    )
+                    continue
+                idempotency_key = f"prepare:{sku_id}"
+                if submit:
+                    listing = listings.create_listing(
+                        sku_id=sku_id,
+                        channel_code=ChannelCode.BUNJANG,
+                        account_id="default",
+                        listed_price_krw=price,
+                        listing_status=ListingStatus.DRAFT,
+                        channel_payload={"batch_publish": True},
+                    )
+                    draft_listings[sku_id] = listing.listing_id
+                    idempotency_key = f"publish:{listing.listing_id}"
+                requests.append(
+                    PublishRequest(
+                        sku=sku,
+                        channel_code=ChannelCode.BUNJANG,
+                        account_id="default",
+                        price_krw=price,
+                        media_paths=media_paths,
+                        idempotency_key=idempotency_key,
+                        title_override=title,
+                        body_override=sku.description,
+                        extra_payload={**sku.attributes, "dry_run": not submit},
+                    )
                 )
-            )
 
-        succeeded = 0
-        if requests:
-            adapter = self.channel_registry.get(ChannelCode.BUNJANG, "default")
-            publish_batch = getattr(adapter, "publish_batch", None)
-            if not callable(publish_batch):
-                raise RuntimeError("번개장터 일괄 등록 어댑터가 연결되지 않았습니다.")
+            if not requests:
+                continue
+            if publish_batch_callable is None:
+                adapter = self.channel_registry.get(ChannelCode.BUNJANG, "default")
+                candidate = getattr(adapter, "publish_batch", None)
+                if not callable(candidate):
+                    raise RuntimeError("번개장터 일괄 등록 어댑터가 연결되지 않았습니다.")
+                publish_batch_callable = candidate
             try:
-                outcomes = publish_batch(tuple(requests), dry_run=False)
+                outcomes = publish_batch_callable(
+                    tuple(requests), dry_run=False, submit=submit
+                )
                 if len(outcomes) != len(requests):
                     raise RuntimeError("번개장터 일괄 등록 결과 건수가 요청과 다릅니다.")
             except Exception as exc:
-                outcomes = ()
                 batch_error = f"{type(exc).__name__}: {exc}"
-            else:
-                batch_error = ""
-            if not batch_error:
-                for request, outcome in zip(requests, outcomes, strict=True):
-                    sku_id = request.sku.sku_id
-                    listing_id = draft_listings[sku_id]
+                for request in requests:
+                    failures.append((request.sku.sku_code, batch_error))
+                continue
+
+            for request, outcome in zip(requests, outcomes, strict=True):
+                sku_id = request.sku.sku_id
+                if not submit:
                     if (
-                        outcome.succeeded
-                        and outcome.verified
+                        outcome.verified
                         and not outcome.reconcile_required
-                        and outcome.listing_status == ListingStatus.ACTIVE
-                        and outcome.remote_listing_id
-                        and outcome.remote_listing_id.strip()
+                        and outcome.listing_status == ListingStatus.DRAFT
                     ):
+                        prepared += 1
+                    else:
+                        detail = (
+                            outcome.error_detail
+                            or "번개장터 준비 테스트 검수 결과를 확인하지 못했습니다."
+                        )
+                        failures.append((request.sku.sku_code, detail))
+                    continue
+                listing_id = draft_listings[sku_id]
+                if (
+                    outcome.succeeded
+                    and outcome.verified
+                    and not outcome.reconcile_required
+                    and outcome.listing_status == ListingStatus.ACTIVE
+                    and outcome.remote_listing_id
+                    and outcome.remote_listing_id.strip()
+                ):
+                    try:
                         with self.db.write_transaction():
                             listings.transition_listing(
                                 listing_id,
@@ -1536,7 +1605,9 @@ class NnosRuntime:
                             )
                             current = repository.get_sku(sku_id)
                             if current is None:
-                                raise ValueError(f"등록 완료 상품이 사라졌습니다: {sku_id}")
+                                raise ValueError(
+                                    f"등록 완료 상품이 사라졌습니다: {sku_id}"
+                                )
                             target_state = (
                                 SkuState.ROTATING
                                 if current.state == SkuState.ROTATING
@@ -1560,17 +1631,31 @@ class NnosRuntime:
                                     },
                                 )
                         succeeded += 1
-                    else:
-                        detail = outcome.error_detail or "마켓 상품번호를 확인하지 못했습니다."
-                        failures.append((request.sku.sku_code, detail))
-            if batch_error:
-                for request in requests:
-                    failures.append((request.sku.sku_code, batch_error))
+                    except Exception as exc:
+                        failures.append(
+                            (
+                                request.sku.sku_code,
+                                f"등록 결과 DB 커밋 실패: {type(exc).__name__}: {exc}",
+                            )
+                        )
+                else:
+                    detail = (
+                        outcome.error_detail or "마켓 상품번호를 확인하지 못했습니다."
+                    )
+                    failures.append((request.sku.sku_code, detail))
 
-        message = (
-            f"번개장터 일괄 등록 완료 · 성공 {succeeded}벌 · "
-            f"실패/미준비 {len(failures)}벌 · 기존 등록 건너뜀 {already_active}벌"
-        )
+        if submit:
+            message = (
+                f"번개장터 일괄 등록 완료 · 성공 {succeeded}벌 · "
+                f"실패/미준비 {len(failures)}벌 · 기존 등록 건너뜀 {already_active}벌"
+            )
+        else:
+            message = (
+                f"번개장터 준비 테스트 완료 · 검수 통과 {prepared}벌 · "
+                f"실패/미준비 {len(failures)}벌 · 기존 등록 건너뜀 {already_active}벌"
+            )
+        if len(chunks) > 1:
+            message += f" · 배치 {len(chunks)}개"
         if failures:
             detail = " / ".join(f"{sku}: {reason}" for sku, reason in failures[:5])
             if len(failures) > 5:

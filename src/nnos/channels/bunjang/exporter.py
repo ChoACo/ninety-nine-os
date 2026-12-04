@@ -78,12 +78,17 @@ class UploadBundle:
         excel_path: Path,
         image_paths: list[Path],
         skus: list[Sku],
+        image_paths_by_sku: Mapping[str, Sequence[Path]] | None = None,
     ) -> None:
         self.batch_id = batch_id
         self.root = root
         self.excel_path = excel_path
         self.image_paths = image_paths
         self.skus = skus
+        self.image_paths_by_sku = {
+            sku_id: list(paths)
+            for sku_id, paths in (image_paths_by_sku or {}).items()
+        }
 
 
 def default_template_path() -> Path:
@@ -619,6 +624,7 @@ def stage_upload_bundle(
         excel_path=excel,
         image_paths=staged,
         skus=skus,
+        image_paths_by_sku=paths_by_sku,
     )
 
 

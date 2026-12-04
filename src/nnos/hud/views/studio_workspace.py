@@ -78,7 +78,7 @@ SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
-BatchBunjangCommand = Callable[[list[str]], object]
+BatchBunjangCommand = Callable[..., object]
 ManualBunjangExportCommand = Callable[[list[str], Path], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
@@ -939,6 +939,13 @@ class StudioWorkspace(QWidget):
         self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
         self._job_buttons.append(self.bunjang_all_button)
         channels.addWidget(self.bunjang_all_button)
+        self.bunjang_test_button = QPushButton("🧪 번개 준비 테스트")
+        self.bunjang_test_button.setToolTip(
+            "실제 등록 없이 번개장터 엑셀·이미지 업로드와 전체 행 검수까지만 확인합니다."
+        )
+        self.bunjang_test_button.clicked.connect(self._publish_bunjang_test)
+        self._job_buttons.append(self.bunjang_test_button)
+        channels.addWidget(self.bunjang_test_button)
         self.fruits_selected_button = QPushButton("🍎 후루츠 선택 등록")
         self.fruits_selected_button.clicked.connect(
             lambda: self._request_channel_batch("fruits", self._selected_sku_ids())
@@ -1885,6 +1892,36 @@ class StudioWorkspace(QWidget):
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
 
+    def _publish_bunjang_test(self) -> None:
+        selected = list(self._selected_sku_ids())
+        has_selection = bool(selected)
+        if not selected:
+            current_id = (
+                self._current_sku.sku_id if self._current_sku is not None else None
+            )
+            selected = [current_id] if current_id else self._unlisted_sku_ids()[:3]
+        ready_ids = self._ready_bunjang_ids(selected)
+        if not has_selection:
+            ready_ids = ready_ids[:3]
+        if not ready_ids:
+            self.status_message.emit("번개장터 준비 테스트에 사용할 준비 완료 상품이 없습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "번개장터 준비 테스트",
+            f"선택한 {len(ready_ids)}벌로 엑셀·이미지 업로드와 전체 행 검수까지만 진행합니다.\n"
+            "실제 등록 버튼은 누르지 않으며 DB 상태도 변경하지 않습니다. 계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        command = self._bunjang_batch_command
+        if command is None:
+            self.status_message.emit("번개장터 일괄 등록 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_batch(command, ready_ids, submit=False)
+
     def _choose_bunjang_manual_export(self) -> None:
         selected_ids = list(
             dict.fromkeys(
@@ -2001,16 +2038,30 @@ class StudioWorkspace(QWidget):
         self._start_bunjang_batch(command, ready_ids)
 
     def _start_bunjang_batch(
-        self, command: BatchBunjangCommand, sku_ids: Sequence[str]
+        self,
+        command: BatchBunjangCommand,
+        sku_ids: Sequence[str],
+        *,
+        submit: bool = True,
     ) -> None:
         ids = tuple(dict.fromkeys(sku_ids))
+        stage_label = (
+            "번개장터 일괄 등록 중..." if submit else "번개장터 준비 테스트 중..."
+        )
 
         def operation(progress: ProgressReporter) -> object:
-            del progress
             for sku_id in ids:
-                self.sku_progress.emit(sku_id, "번개장터 일괄 등록 중...")
+                self.sku_progress.emit(sku_id, stage_label)
+
+            def report(current: int, total: int, label: str) -> None:
+                progress(current, total, label)
+
             try:
-                return command(list(ids))
+                return command(
+                    list(ids),
+                    submit=submit,
+                    progress_callback=report,
+                )
             finally:
                 for sku_id in ids:
                     self.sku_progress.emit(sku_id, "")
@@ -2019,8 +2070,9 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(str(result))
             self.refresh()
 
+        action_label = "일괄 등록" if submit else "준비 테스트"
         self._start_background_task(
-            f"번개장터 {len(ids)}벌 일괄 등록 중...",
+            f"번개장터 {len(ids)}벌 {action_label} 중...",
             operation,
             finish_batch,
         )

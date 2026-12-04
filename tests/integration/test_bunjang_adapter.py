@@ -8,14 +8,17 @@ from typing import Any
 
 import pytest
 from bs4 import BeautifulSoup
+from openpyxl import load_workbook
 
 from nnos.channels.base import PublishRequest
+from nnos.channels.bunjang import adapter as adapter_module
 from nnos.channels.bunjang.adapter import (
     CDP_FILE_TRANSFER_MAX_BYTES,
     IMAGE_BATCH_MAX_BYTES,
     BunjangAdapter,
     image_chunks,
 )
+from nnos.channels.bunjang.exporter import stage_upload_bundle
 from nnos.channels.bunjang.selectors import (
     BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
@@ -129,8 +132,23 @@ class _Locator:
 
     def click(self) -> None:
         if self.role == "button" and self.name == "전체 상품 등록":
+            self.page.register_clicks += 1
             if self.page.transport.submit_empties_queue:
                 self.page.total = 0
+
+
+class _CounterLocator(_Locator):
+    def __init__(self, page: _Page):
+        super().__init__(page, "p")
+
+    def filter(self, **_kwargs: object) -> _CounterLocator:
+        return self
+
+    def count(self) -> int:
+        return 1
+
+    def inner_text(self) -> str:
+        return f"총 {self.page.total}개 중"
 
 
 class _PopupInfo:
@@ -167,12 +185,18 @@ class _Page:
         self.closed = False
         self.context = self
         self.pages: list[_Page] = [self] if is_main else []
+        self.register_clicks = 0
 
     def content(self) -> str:
         return f"<p>총 {self.total}개</p>"
 
-    def locator(self, selector: str) -> _Locator:
+    def locator(self, selector: str, **_kwargs: object) -> _Locator:
+        if selector == "p":
+            return _CounterLocator(self)
         return _Locator(self, selector)
+
+    def on(self, _event: str, _handler: object) -> None:
+        return None
 
     def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _Locator:
         _ = exact
@@ -201,6 +225,9 @@ class _Page:
     def set_default_timeout(self, timeout: float) -> None:
         _ = timeout
 
+    def goto(self, url: str) -> None:
+        self.url = url
+
 
 class _FakeTransport:
     kind = TransportKind.WEB_CDP
@@ -215,6 +242,7 @@ class _FakeTransport:
         submit_empties_queue: bool = True,
     ) -> None:
         self.submit_empties_queue = submit_empties_queue
+        self.session_count = 0
         self.page = _Page(
             transport=self,
             total=total,
@@ -225,6 +253,7 @@ class _FakeTransport:
     @contextmanager
     def acquire_session(self, purpose: str):
         _ = purpose
+        self.session_count += 1
         yield object()
 
     def ensure_single_tab(self) -> None:
@@ -278,6 +307,9 @@ def _adapter(tmp_path: Path, transport: _FakeTransport) -> BunjangAdapter:
         output_root=tmp_path / "staged",
         verify_timeout_ms=100,
         poll_interval_ms=10,
+        import_timeout_ms=100,
+        image_upload_timeout_ms=100,
+        queue_empty_timeout_ms=100,
     )
 
 
@@ -353,6 +385,60 @@ def test_dry_run_never_clicks_register_button(tmp_path: Path) -> None:
     assert outcome.listing_status == ListingStatus.DRAFT
     assert outcome.channel_payload["dry_run"] is True
     assert transport.page.total == 1
+    assert transport.page.register_clicks == 0
+
+
+def test_submit_false_uploads_verifies_and_never_clicks_register_button(
+    tmp_path: Path,
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    outcomes = _adapter(tmp_path, transport).publish_batch(
+        (_request(image),), submit=False
+    )
+
+    assert len(outcomes) == 1
+    assert outcomes[0].verified
+    assert not outcomes[0].succeeded
+    assert outcomes[0].listing_status == ListingStatus.DRAFT
+    assert outcomes[0].channel_payload["submit"] is False
+    assert transport.page.total == 1
+    assert transport.page.register_clicks == 0
+
+
+@pytest.mark.parametrize("tamper", ["rows", "ah_filename"])
+def test_validate_staged_excel_blocks_bad_workbook_before_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    request = _request(image)
+    bundle = stage_upload_bundle(
+        (request,),
+        output_root=tmp_path / "staged",
+    )
+    workbook = load_workbook(bundle.excel_path)
+    try:
+        sheet = workbook.active
+        if tamper == "rows":
+            sheet.delete_rows(6, 1)
+        else:
+            sheet.cell(6, 34).value = "missing-staged-image.jpg"
+        workbook.save(bundle.excel_path)
+    finally:
+        workbook.close()
+
+    transport = _FakeTransport()
+    monkeypatch.setattr(adapter_module, "stage_upload_bundle", lambda *_a, **_kw: bundle)
+
+    with pytest.raises(RuntimeError, match="불일치"):
+        _adapter(tmp_path, transport).publish_batch((request,), submit=False)
+
+    assert transport.session_count == 0
+    assert transport.page.register_clicks == 0
 
 
 def test_submit_without_verified_product_number_is_not_reported_active(tmp_path: Path) -> None:

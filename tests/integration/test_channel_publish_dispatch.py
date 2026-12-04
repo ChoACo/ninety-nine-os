@@ -114,24 +114,115 @@ class _BatchBunjangAdapter(_PublishAdapter):
     def __init__(self) -> None:
         super().__init__(ChannelCode.BUNJANG)
         self.batch_calls: list[tuple[PublishRequest, ...]] = []
+        self.batch_submit_flags: list[bool] = []
 
     def publish_batch(
-        self, requests: tuple[PublishRequest, ...], *, dry_run: bool = False
+        self,
+        requests: tuple[PublishRequest, ...],
+        *,
+        dry_run: bool = False,
+        submit: bool = True,
     ) -> tuple[PublishOutcome, ...]:
         assert not dry_run
         self.batch_calls.append(requests)
-        return (
+        self.batch_submit_flags.append(submit)
+        if not submit:
+            return tuple(
+                PublishOutcome(
+                    succeeded=False,
+                    verified=True,
+                    listing_status=ListingStatus.DRAFT,
+                    channel_payload={"submit": False},
+                )
+                for _ in requests
+            )
+        outcomes: list[PublishOutcome] = []
+        for index, _request in enumerate(requests):
+            if index == 0:
+                outcomes.append(
+                    PublishOutcome.verified_active(
+                        remote_listing_id="bulk-remote-1",
+                        remote_url="https://bunjang.example/item/bulk-1",
+                    )
+                )
+            else:
+                outcomes.append(
+                    PublishOutcome(
+                        succeeded=False,
+                        verified=False,
+                        listing_status=ListingStatus.DRAFT,
+                        error_detail="두 번째 상품 검증 실패",
+                    )
+                )
+        return tuple(outcomes)
+
+
+class _ChunkSuccessBunjangAdapter(_BatchBunjangAdapter):
+    def publish_batch(
+        self,
+        requests: tuple[PublishRequest, ...],
+        *,
+        dry_run: bool = False,
+        submit: bool = True,
+    ) -> tuple[PublishOutcome, ...]:
+        assert not dry_run
+        self.batch_calls.append(requests)
+        self.batch_submit_flags.append(submit)
+        return tuple(
             PublishOutcome.verified_active(
-                remote_listing_id="bulk-remote-1",
-                remote_url="https://bunjang.example/item/bulk-1",
-            ),
-            PublishOutcome(
-                succeeded=False,
-                verified=False,
-                listing_status=ListingStatus.DRAFT,
-                error_detail="두 번째 상품 검증 실패",
-            ),
+                remote_listing_id=f"chunk-remote-{request.sku.sku_code}",
+                remote_url=f"https://bunjang.example/item/{request.sku.sku_code}",
+            )
+            for request in requests
         )
+
+
+def _create_analyzed_bunjang_skus(
+    db: LedgerDatabase,
+    uow: LedgerUnitOfWork,
+    tmp_path: Path,
+    count: int,
+    *,
+    prefix: str = "CHUNK",
+) -> list[str]:
+    repository = SkuRepository(db)
+    sku_ids: list[str] = []
+    for index in range(count):
+        sku = uow.register_sku(
+            sku_code=f"NN-{prefix}-{index}",
+            content_uid=f"content-{prefix.lower()}-{index}",
+            title=f"{prefix} 코트 {index}",
+            brand="테스트",
+            size="M",
+            category="코트",
+            gender_target=GenderTarget.UNISEX,
+            base_list_price_krw=25_000 + index * 1_000,
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.PHOTOGRAPHED,
+            event_type="TEST_PHOTOGRAPHED",
+            actor="test",
+        )
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.ANALYZED,
+            event_type="TEST_ANALYZED",
+            actor="test",
+        )
+        photo = tmp_path / f"{prefix.lower()}-{index}.jpg"
+        photo.write_bytes(b"front")
+        repository.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(photo),
+            original_sha256=f"{index:064d}",
+            shot_type=ShotType.FRONT,
+            media_role=MediaRole.ORIGINAL,
+            sort_order=0,
+            is_primary=True,
+        )
+        sku_ids.append(sku.sku_id)
+    return sku_ids
 
 
 @pytest.mark.parametrize(
@@ -633,6 +724,72 @@ def test_publish_bunjang_batch_calls_adapter_once_and_lists_only_verified_items(
         assert saved[0][0].remote_listing_id == "bulk-remote-1"
         assert saved[1][0].listing_status == ListingStatus.DRAFT
         assert "성공 1벌" in message and "실패/미준비 1벌" in message
+
+
+def test_publish_bunjang_batch_chunks_and_commits_each_chunk_success(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "bunjang-chunks.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku_ids = _create_analyzed_bunjang_skus(db, uow, tmp_path, 5)
+        adapter = _ChunkSuccessBunjangAdapter()
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.channel_registry = registry
+        progress: list[tuple[int, int, str]] = []
+
+        message = runtime.publish_bunjang_batch(
+            sku_ids,
+            batch_size=2,
+            progress_callback=lambda current, total, label: progress.append(
+                (current, total, label)
+            ),
+        )
+
+        assert [len(call) for call in adapter.batch_calls] == [2, 2, 1]
+        assert [label for _current, _total, label in progress] == [
+            "[배치 1/3] 2벌 등록 중...",
+            "[배치 2/3] 2벌 등록 중...",
+            "[배치 3/3] 1벌 등록 중...",
+        ]
+        repository = SkuRepository(db)
+        for sku_id in sku_ids:
+            sku = repository.get_sku(sku_id)
+            assert sku is not None and sku.state == SkuState.LISTED
+            listings = ListingRepository(db).list_for_sku(sku_id)
+            assert len(listings) == 1
+            assert listings[0].listing_status == ListingStatus.ACTIVE
+            assert listings[0].remote_listing_id == f"chunk-remote-{sku.sku_code}"
+        assert "성공 5벌" in message and "배치 3개" in message
+
+
+def test_publish_bunjang_batch_submit_false_prepares_without_changing_db_state(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "bunjang-prepare.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku_ids = _create_analyzed_bunjang_skus(db, uow, tmp_path, 2, prefix="PREP")
+        adapter = _BatchBunjangAdapter()
+        registry = ChannelRegistry()
+        registry.register(adapter)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = uow
+        runtime.channel_registry = registry
+
+        message = runtime.publish_bunjang_batch(sku_ids, submit=False)
+
+        assert adapter.batch_submit_flags == [False]
+        assert len(adapter.batch_calls) == 1
+        repository = SkuRepository(db)
+        for sku_id in sku_ids:
+            sku = repository.get_sku(sku_id)
+            assert sku is not None and sku.state == SkuState.ANALYZED
+            assert ListingRepository(db).list_for_sku(sku_id) == []
+        assert "준비 테스트 완료" in message and "검수 통과 2벌" in message
 
 
 def test_new_intake_screen_dispatches_its_created_publish_jobs(tmp_path: Path) -> None:

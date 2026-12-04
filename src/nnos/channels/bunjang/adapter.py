@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -9,8 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-
-from bs4 import BeautifulSoup
 
 from nnos.channels.base import (
     ChannelAdapter,
@@ -49,7 +48,6 @@ from nnos.channels.bunjang.selectors import (
     MASS_UPLOAD_HEADING,
     NEXT_PAGE_SELECTOR,
     POSSIBLE_LABEL,
-    PROSHOP_BULK_NAV_SELECTOR,
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
@@ -65,6 +63,12 @@ IMAGE_BATCH_LIMIT = 500
 IMAGE_BATCH_MAX_BYTES = 35 * 1024 * 1024
 CDP_FILE_TRANSFER_MAX_BYTES = 50 * 1024 * 1024
 MAX_MANAGE_PAGES = 1_000
+IMPORT_TIMEOUT_MS = 90_000
+IMAGE_UPLOAD_TIMEOUT_MS = 90_000
+QUEUE_EMPTY_TIMEOUT_MS = 120_000
+IMPORT_POLL_INTERVAL_MS = 200
+
+logger = logging.getLogger(__name__)
 
 
 def image_chunks(
@@ -108,6 +112,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         template_path: str | Path | None = None,
         verify_timeout_ms: float = 30_000,
         poll_interval_ms: float = 200,
+        import_timeout_ms: float = IMPORT_TIMEOUT_MS,
+        image_upload_timeout_ms: float = IMAGE_UPLOAD_TIMEOUT_MS,
+        queue_empty_timeout_ms: float = QUEUE_EMPTY_TIMEOUT_MS,
     ) -> None:
         super().__init__(
             channel_code=ChannelCode.BUNJANG,
@@ -123,6 +130,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._template_path = Path(template_path) if template_path else None
         self._verify_timeout_ms = max(100.0, float(verify_timeout_ms))
         self._poll_interval_ms = max(10.0, float(poll_interval_ms))
+        self._import_timeout_ms = max(100.0, float(import_timeout_ms))
+        self._image_upload_timeout_ms = max(100.0, float(image_upload_timeout_ms))
+        self._queue_empty_timeout_ms = max(100.0, float(queue_empty_timeout_ms))
 
     @staticmethod
     def _raw_page(handle: CdpPageHandle) -> Any:
@@ -135,23 +145,22 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         handle = self.transport.acquire_primary_page()
         page = self._raw_page(handle)
         if hasattr(page, "set_default_timeout"):
-            page.set_default_timeout(15_000)
+            page.set_default_timeout(20_000)
         return page
 
     @staticmethod
     def _queue_total(page: Any) -> int | None:
-        soup = BeautifulSoup(str(page.content()), "html.parser")
-        text = " ".join(soup.stripped_strings)
+        """Read the verified ``총 N개`` counter exactly like the working shell publisher."""
+        counter = page.locator("p").filter(has=page.locator("span", has_text="중"))
+        if counter.count() != 1:
+            return None
+        text = str(counter.inner_text())
         match = re.search(r"총\s*(\d+)\s*개", text)
         return int(match.group(1)) if match else None
 
     @staticmethod
     def _row_count(page: Any) -> int:
         return int(page.locator(GRID_ROWS_SELECTOR).count())
-
-    @classmethod
-    def _queue_is_empty(cls, page: Any) -> bool:
-        return cls._queue_total(page) == 0 and cls._row_count(page) == 0
 
     @staticmethod
     def _is_upload_url(url: str) -> bool:
@@ -162,6 +171,54 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             and actual.netloc.casefold() == target.netloc.casefold()
             and actual.path.rstrip("/") == target.path.rstrip("/")
         )
+
+    @staticmethod
+    def _validate_staged_excel(bundle: UploadBundle) -> None:
+        """Fail before browser upload unless rows and AH image names match exactly."""
+        from openpyxl import load_workbook  # type: ignore[import-untyped]
+
+        workbook = load_workbook(bundle.excel_path, read_only=True, data_only=True)
+        try:
+            sheet = workbook.active
+            data_rows = list(range(6, sheet.max_row + 1))
+            if len(data_rows) != len(bundle.skus):
+                raise RuntimeError(
+                    f"번개장터 엑셀 행 수 불일치: 상품 {len(bundle.skus)}개 / "
+                    f"엑셀 {len(data_rows)}행"
+                )
+            images_root = bundle.root / "images"
+            staged_names = {
+                path.name for path in images_root.iterdir() if path.is_file()
+            }
+            workbook_names: set[str] = set()
+            for row_number, sku in zip(data_rows, bundle.skus, strict=True):
+                value = sheet.cell(row_number, 34).value
+                names = [
+                    name.strip()
+                    for name in str(value or "").split(",")
+                    if name.strip()
+                ]
+                expected = {
+                    path.name
+                    for path in bundle.image_paths_by_sku.get(sku.sku_id, ())
+                }
+                if not names or len(names) != len(expected) or set(names) != expected:
+                    raise RuntimeError(
+                        f"번개장터 엑셀 AH{row_number} 이미지 파일명 불일치: "
+                        f"엑셀 {names!r} / 스테이징 {sorted(expected)!r}"
+                    )
+                workbook_names.update(names)
+            if workbook_names != staged_names:
+                raise RuntimeError(
+                    "번개장터 엑셀 AH열과 스테이징 images 폴더의 파일명이 일치하지 않습니다: "
+                    f"엑셀 {sorted(workbook_names)!r} / 스테이징 {sorted(staged_names)!r}"
+                )
+            if workbook_names != {path.name for path in bundle.image_paths}:
+                raise RuntimeError(
+                    "번개장터 엑셀 AH열과 업로드 이미지 목록의 파일명이 일치하지 않습니다."
+                )
+        finally:
+            workbook.close()
 
     @staticmethod
     def _has_heading(page: Any, heading: str) -> bool:
@@ -179,11 +236,20 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @classmethod
     def _wait_for_bulk_page(cls, page: Any) -> None:
-        """Require the authenticated pro-shop bulk page, matching the working shell flow."""
-        cls._wait_for_visible_heading(page, MASS_UPLOAD_HEADING)
-        nav = page.locator(PROSHOP_BULK_NAV_SELECTOR)
-        if nav.count() != 1:
-            raise RuntimeError("프로상점 로그인/상품 일괄등록 메뉴를 확인하지 못했습니다.")
+        """Require only the authenticated bulk heading, matching the working shell flow."""
+        try:
+            cls._wait_for_visible_heading(page, MASS_UPLOAD_HEADING)
+        except Exception as exc:
+            current_url = str(getattr(page, "url", ""))
+            if "login" in current_url.casefold() or not cls._is_upload_url(current_url):
+                raise RuntimeError(
+                    "번개장터 프로상점 로그인 필요: 전용 크롬에서 프로상점 로그인 후 "
+                    f"다시 시도하세요 (현재 URL={current_url})."
+                ) from exc
+            raise RuntimeError(
+                "번개장터 상품 일괄등록 화면을 확인하지 못했습니다 "
+                f"(현재 URL={current_url})."
+            ) from exc
 
     def _page_url(self, page: Any | None) -> str:
         try:
@@ -251,18 +317,52 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._wait_for_visible_heading(popup, IMAGE_UPLOAD_HEADING)
         return popup
 
-    def _upload_images(self, page: Any, bundle: UploadBundle) -> None:
+    def _upload_images(
+        self,
+        page: Any,
+        bundle: UploadBundle,
+        *,
+        dialog_handler: Any | None = None,
+    ) -> None:
         chunks = image_chunks(bundle.image_paths)
-        for chunk in chunks:
+        for chunk_index, chunk in enumerate(chunks, start=1):
+            chunk_mb = sum(path.stat().st_size for path in chunk) / (1024 * 1024)
+            logger.info(
+                "이미지 통합 업로드 %d/%d · %d장 (%.1fMB)",
+                chunk_index,
+                len(chunks),
+                len(chunk),
+                chunk_mb,
+            )
             popup = self._get_or_open_popup(page)
+            if dialog_handler is not None and hasattr(popup, "on"):
+                popup.on("dialog", dialog_handler)
             popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR).set_input_files(
                 [str(path) for path in chunk]
             )
-            deadline = time.monotonic() + self._verify_timeout_ms / 1000
+            # The captured popup has no submit/close button. Its own closure is
+            # the only observed upload completion signal.
+            deadline = time.monotonic() + self._image_upload_timeout_ms / 1000
             while time.monotonic() < deadline and not popup.is_closed():
                 popup.wait_for_timeout(self._poll_interval_ms)
             if not popup.is_closed():
-                raise TimeoutError("이미지 업로드 완료 후 팝업 닫힘을 확인하지 못했습니다.")
+                raise TimeoutError(
+                    "이미지 통합 업로드 팝업이 닫히지 않았습니다. "
+                    "업로드 상태를 확인하고 다시 시도하세요."
+                )
+
+    def _wait_for_import(self, page: Any, expected: int) -> None:
+        deadline = time.monotonic() + self._import_timeout_ms / 1000
+        while time.monotonic() < deadline:
+            total = self._queue_total(page)
+            rows = self._row_count(page)
+            if total == expected and rows > 0:
+                return
+            page.wait_for_timeout(self._poll_interval_ms)
+        raise TimeoutError(
+            "엑셀 업로드 후 대기 건수를 확인하지 못했습니다. "
+            f"예상 {expected}개, 확인 {self._queue_total(page)}개"
+        )
 
     def _inspect_grid(self, page: Any, expected_rows: int) -> list[str]:
         failures: list[str] = []
@@ -292,18 +392,19 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             next_button.click()
             page.wait_for_timeout(250)
         total = self._queue_total(page)
-        if total != expected_rows:
-            failures.append(f"요청 {expected_rows}개 / 화면 총 {total!r}개")
-        if collected != expected_rows:
-            failures.append(f"요청 {expected_rows}개 / 검수 행 {collected}개")
+        if total is not None and total != expected_rows:
+            failures.append(f"요청 {expected_rows}개 / 화면 총 {total}개")
+        if collected != expected_rows and total is None:
+            failures.append(f"요청 {expected_rows}개 / 확인 행 {collected}개")
         return failures
 
     def _wait_for_empty_queue(self, page: Any) -> bool:
-        deadline = time.monotonic() + self._verify_timeout_ms / 1000
+        deadline = time.monotonic() + self._queue_empty_timeout_ms / 1000
         while time.monotonic() < deadline:
-            if self._queue_is_empty(page) or (
-                self._queue_total(page) is None and self._row_count(page) == 0
-            ):
+            total = self._queue_total(page)
+            if total == 0:
+                return True
+            if total is None and self._row_count(page) == 0:
                 return True
             page.wait_for_timeout(self._poll_interval_ms)
         return False
@@ -331,16 +432,28 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             },
         )
 
-    def publish(self, request: PublishRequest, *, dry_run: bool = False) -> PublishOutcome:
-        return self.publish_batch((request,), dry_run=dry_run)[0]
+    def publish(
+        self,
+        request: PublishRequest,
+        *,
+        dry_run: bool = False,
+        submit: bool = True,
+    ) -> PublishOutcome:
+        return self.publish_batch((request,), dry_run=dry_run, submit=submit)[0]
 
     def publish_batch(
         self,
         requests: Sequence[PublishRequest],
         *,
         dry_run: bool = False,
+        submit: bool = True,
     ) -> tuple[PublishOutcome, ...]:
-        """Prepare one official multi-product batch and submit only after full row verification."""
+        """Prepare one official multi-product batch and submit only after full row verification.
+
+        ``submit=False`` is the safe "Bunjang preparation test": it performs the
+        official Excel upload, every image chunk upload, and full paginated row
+        inspection, then stops before the final registration button.
+        """
         if not requests:
             raise ValueError("번개장터 일괄 등록 요청이 비어 있습니다.")
         for request in requests:
@@ -359,6 +472,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             media_by_sku=self._media_by_sku,
             template_path=self._template_path,
         )
+        # Same preflight contract as the verified shell publisher: never upload a
+        # workbook whose row count or AH image list differs from the staged files.
+        self._validate_staged_excel(bundle)
+        effective_submit = bool(submit) and not dry_run
         submitted = False
         existing_managed: list[tuple[str, str, int]] | None = None
         page: Any | None = None
@@ -367,21 +484,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             with self.transport.acquire_session("bunjang_publish"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                phase = "프로상점 로그인 및 일괄등록 화면 진입"
-                if not self._is_upload_url(page.url):
-                    page.goto(DEFAULT_BUNJANG_URL)
-                wait_for_load_state = getattr(page, "wait_for_load_state", None)
-                if callable(wait_for_load_state):
-                    wait_for_load_state("domcontentloaded", timeout=20_000)
-                self._wait_for_bulk_page(page)
-                if not dry_run:
-                    phase = "기존 상품번호 사전 확인"
-                    existing_managed = self._managed_product_rows(page)
-                    if existing_managed is not None:
-                        phase = "일괄등록 화면 재진입"
-                        page.goto(DEFAULT_BUNJANG_URL)
-                        self._wait_for_bulk_page(page)
                 submit_phase = {"value": False}
+                dialog_handler: Any | None = None
                 if hasattr(page, "on"):
 
                     def handle_dialog(dialog: Any) -> None:
@@ -394,24 +498,39 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         else:
                             dialog.dismiss()
 
-                    page.on("dialog", handle_dialog)
+                    dialog_handler = handle_dialog
+                    page.on("dialog", dialog_handler)
+                phase = "프로상점 로그인 및 일괄등록 화면 진입"
+                page.goto(DEFAULT_BUNJANG_URL)
+                wait_for_load_state = getattr(page, "wait_for_load_state", None)
+                if callable(wait_for_load_state):
+                    wait_for_load_state("domcontentloaded", timeout=20_000)
+                self._wait_for_bulk_page(page)
+                if effective_submit:
+                    phase = "기존 상품번호 사전 확인"
+                    existing_managed = self._managed_product_rows(page)
+                    if existing_managed is not None:
+                        phase = "일괄등록 화면 재진입"
+                        page.goto(DEFAULT_BUNJANG_URL)
+                        self._wait_for_bulk_page(page)
                 total = self._queue_total(page)
                 rows = self._row_count(page)
-                if total != 0 or rows != 0:
+                if total not in (None, 0) or rows > 0:
                     raise RuntimeError(
                         f"기존 등록 대기 행이 남아 있어 차단했습니다 (총={total!r}, 행={rows})."
                     )
                 phase = "엑셀 파일 업로드"
-                page.locator(EXCEL_UPLOAD_INPUT_SELECTOR).set_input_files(str(bundle.excel_path))
-                deadline = time.monotonic() + self._verify_timeout_ms / 1000
-                while time.monotonic() < deadline:
-                    if self._queue_total(page) == len(requests) and self._row_count(page) > 0:
-                        break
-                    page.wait_for_timeout(self._poll_interval_ms)
-                else:
-                    raise TimeoutError("엑셀 업로드 후 대기 행 수를 확인하지 못했습니다.")
+                logger.info("공식 엑셀 업로드 시작 · %d개", len(requests))
+                page.locator(EXCEL_UPLOAD_INPUT_SELECTOR).set_input_files(
+                    str(bundle.excel_path)
+                )
+                self._wait_for_import(page, len(requests))
                 phase = "이미지 청크 업로드"
-                self._upload_images(page, bundle)
+                self._upload_images(
+                    page,
+                    bundle,
+                    dialog_handler=dialog_handler,
+                )
                 phase = "전체 상품 페이지네이션 검수"
                 failures = self._inspect_grid(page, len(requests))
                 if failures:
@@ -419,7 +538,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 preview_path = bundle.root / "prepare-preview.png"
                 phase = "검수 미리보기 저장"
                 page.screenshot(path=str(preview_path), full_page=True)
-                if dry_run:
+                if not effective_submit:
                     return tuple(
                         PublishOutcome(
                             succeeded=False,
@@ -427,6 +546,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             listing_status=ListingStatus.DRAFT,
                             channel_payload={
                                 "dry_run": True,
+                                "submit": False,
                                 "excel_path": str(bundle.excel_path),
                                 "preview_path": str(preview_path),
                                 "batch_id": bundle.batch_id,
@@ -757,7 +877,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         cls, page: Any, *, wait_for_rows: bool = False
     ) -> list[tuple[str, str, int]] | None:
         """Read exact seller IDs/title/prices; ``None`` only for minimal test doubles."""
-        if not callable(getattr(page, "goto", None)):
+        if not callable(getattr(page, "goto", None)) or not callable(
+            getattr(page, "wait_for_selector", None)
+        ):
             return None
         page.goto(BUNJANG_MANAGE_URL)
         table = page.locator(MANAGE_TABLE_SELECTOR)
@@ -928,7 +1050,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
     def _expected_workbook_products(
         excel_path: Path, expected_count: int
     ) -> list[tuple[str, int]]:
-        from openpyxl import load_workbook  # type: ignore[import-untyped]
+        from openpyxl import load_workbook
 
         workbook = load_workbook(excel_path, read_only=True, data_only=True)
         try:
