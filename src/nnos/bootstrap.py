@@ -659,19 +659,22 @@ class NnosRuntime:
                     try:
                         with self.db.write_transaction():
                             for item, outcome in successful:
-                                attributes = dict(item.sku.attributes)
-                                attributes["bunjang_sync_dirty"] = False
-                                attributes["bunjang_dirty_fields"] = []
-                                skus.update_sku(
-                                    item.sku.sku_id,
-                                    expected_lock_version=item.sku.lock_version,
-                                    attributes=attributes,
-                                )
                                 if outcome is None:
                                     raise RuntimeError(
                                         f"페이지 결과에 SKU {item.sku.sku_id}의 "
                                         "저장 확인이 없습니다."
                                     )
+                                attributes = dict(item.sku.attributes)
+                                attributes["bunjang_sync_dirty"] = False
+                                attributes["bunjang_dirty_fields"] = []
+                                actual_hidden = outcome.metadata.get("actual_hidden")
+                                if isinstance(actual_hidden, bool):
+                                    attributes["bunjang_hidden"] = actual_hidden
+                                skus.update_sku(
+                                    item.sku.sku_id,
+                                    expected_lock_version=item.sku.lock_version,
+                                    attributes=attributes,
+                                )
                                 listings.update_listing(
                                     item.listing.listing_id,
                                     listed_price_krw=item.sku.base_list_price_krw,

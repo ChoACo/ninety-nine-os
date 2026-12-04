@@ -2325,3 +2325,74 @@ def test_bunjang_unhide_and_remote_delete_require_approval(
     assert delete_confirmation[-1] == QMessageBox.StandardButton.No
     workspace.close()
     _ = qapp
+
+
+def test_bunjang_hide_controls_allow_remote_pid_when_local_hidden_flag_is_stale(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    hide_id = _create_linked_bunjang_sku(ledger_db, "STALE-HIDE", hidden=True)
+    unhide_id = _create_linked_bunjang_sku(ledger_db, "STALE-UNHIDE", hidden=False)
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    for sku_id, stale_hidden in ((hide_id, False), (unhide_id, True)):
+        sku = repository.get_sku(sku_id)
+        assert sku is not None
+        attributes = dict(sku.attributes)
+        attributes["bunjang_hidden"] = stale_hidden
+        repository.update_sku(
+            sku_id,
+            expected_lock_version=sku.lock_version,
+            attributes=attributes,
+        )
+    hide_calls: list[list[str]] = []
+    unhide_calls: list[tuple[list[str], bool]] = []
+
+    def hide(ids: list[str]) -> dict[str, object]:
+        hide_calls.append(list(ids))
+        return {
+            "hidden_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+        }
+
+    def set_hidden(
+        ids: list[str], *, hidden: bool, **kwargs: object
+    ) -> dict[str, object]:
+        unhide_calls.append((list(ids), hidden))
+        callback = kwargs.get("progress_callback")
+        if callable(callback):
+            for index, sku_id in enumerate(ids, start=1):
+                callback(index, len(ids), sku_id)
+        return {
+            "changed_count": len(ids),
+            "failed_count": 0,
+            "skipped_count": 0,
+        }
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        hide_bunjang_command=hide,
+        set_bunjang_hidden_batch_command=set_hidden,
+    )
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, hide_id))
+    assert workspace.hide_bunjang_button.isEnabled()
+    assert workspace.unhide_bunjang_button.isEnabled()
+    workspace.hide_bunjang_button.click()
+    _wait_for_background_task(workspace)
+    assert hide_calls == [[hide_id]]
+
+    workspace.inventory_list.clearSelection()
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, unhide_id))
+    assert workspace.unhide_bunjang_button.isEnabled()
+    workspace.unhide_bunjang_button.click()
+    _wait_for_background_task(workspace)
+    assert unhide_calls == [([unhide_id], False)]
+    workspace.close()
+    _ = qapp

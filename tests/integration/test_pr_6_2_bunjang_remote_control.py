@@ -537,6 +537,11 @@ class _ProshopLocator:
             if self.page.modal == "save":
                 selected = sum(row.selected for row in self.page.rows)
                 return f"선택하신 상품 {selected}개의 수정/편집내용을 저장하시겠습니까?"
+            if (
+                self.page.search_delay_remaining == 0
+                and self.page.filtered_row_count == 0
+            ):
+                return "데이터가 존재하지 않습니다 총 0개"
             return ""
         if self.kind == "role_heading":
             return str(self.target)
@@ -891,6 +896,40 @@ def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:
     assert page.save_clicks == 1
     assert not any(event.startswith("image-") for event in page.events)
     assert page.rows[0].hidden is True
+    assert page.unhide_clicks == 0
+
+
+def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_flag(
+    ledger_db: Any,
+) -> None:
+    sku_id, _listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="CROSS-FILTER",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000002",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    repaired = SkuRepository(ledger_db).get_sku(sku_id)
+    assert result["applied_sku_ids"] == [sku_id]
+    assert result["failed_count"] == 0
+    assert repaired is not None
+    assert repaired.attributes["bunjang_hidden"] is False
+    assert repaired.attributes["bunjang_sync_dirty"] is False
+    assert repaired.attributes["bunjang_dirty_fields"] == []
+    assert page.events.count("filter:숨김") == 1
+    assert page.events.count("filter:숨김해제") == 1
+    assert page.events.index("filter:숨김") < page.events.index("filter:숨김해제")
+    assert page.events.count("search") == 2
+    assert page.save_clicks == 1
+    assert page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
 
 

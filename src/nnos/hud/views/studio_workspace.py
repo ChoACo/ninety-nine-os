@@ -750,6 +750,7 @@ class StudioWorkspace(QWidget):
             self._sync_inventory_card_selection
         )
         self.inventory_list.itemSelectionChanged.connect(self._update_restore_button)
+        self.inventory_list.itemSelectionChanged.connect(self._update_bunjang_hide_button)
         self.inventory_list.delete_pressed.connect(self.delete_selected_skus)
         layout.addWidget(self.inventory_list, 1)
         actions = QHBoxLayout()
@@ -1260,41 +1261,30 @@ class StudioWorkspace(QWidget):
     def _update_bunjang_hide_button(self) -> None:
         if not hasattr(self, "hide_bunjang_button"):
             return
-        self.hide_bunjang_button.setEnabled(
-            self.state_filter.currentData() == "LISTED_ACTIVE"
-            and self._active_task is None
+        enabled = bool(
+            self._active_task is None
+            and self._linked_bunjang_sku_ids(self._selected_sku_ids())
         )
+        self.hide_bunjang_button.setEnabled(enabled)
+        if hasattr(self, "unhide_bunjang_button"):
+            self.unhide_bunjang_button.setEnabled(enabled)
 
     def _hide_bunjang_selected(self) -> None:
-        sku_ids = self._selected_sku_ids()
+        sku_ids = self._linked_bunjang_sku_ids(self._selected_sku_ids())
         if not sku_ids:
-            self.status_message.emit("숨길 상품을 선택하세요.")
-            return
-        repository = ListingRepository(self._repository.db)
-        active_by_sku = {
-            sku_id: [
-                listing
-                for listing in repository.list_for_sku(sku_id)
-                if listing.channel_code == ChannelCode.BUNJANG
-                and listing.listing_status.value == "ACTIVE"
-            ]
-            for sku_id in sku_ids
-        }
-        targeted = [sku_id for sku_id, items in active_by_sku.items() if items]
-        if not targeted:
             QMessageBox.information(
                 self,
                 "번개 상품숨김",
-                "선택 상품 중 번개장터에 등록된 ACTIVE 상품이 없습니다.",
+                "선택 상품 중 원격 PID가 연결된 번개장터 상품이 없습니다.",
             )
             return
         names: list[str] = []
-        for sku_id in targeted:
+        for sku_id in sku_ids:
             sku = self._repository.get_sku(sku_id)
             if sku is not None:
                 names.append(sku.title or sku_id)
         warning = (
-            f"번개장터 ACTIVE 상품 {len(targeted)}건을 상품숨김 처리합니다.\n"
+            f"원격 PID가 연결된 번개장터 상품 {len(sku_ids)}건을 상품숨김 처리합니다.\n"
             "판매상태를 판매완료로 바꾸지 않습니다.\n\n"
             + "\n".join(f"• {name}" for name in names[:8])
         )
@@ -1315,7 +1305,7 @@ class StudioWorkspace(QWidget):
             return
         self._start_background_task(
             "번개장터 선택 상품숨김 중...",
-            lambda _progress: command(targeted),
+            lambda _progress: command(sku_ids),
             self._finish_bunjang_hide,
         )
 
@@ -1329,9 +1319,7 @@ class StudioWorkspace(QWidget):
             f"미등록/건너뜀 {result.get('skipped_count', 0)}건"
         )
 
-    def _linked_bunjang_sku_ids(
-        self, sku_ids: Sequence[str], *, hidden: bool | None = None
-    ) -> list[str]:
+    def _linked_bunjang_sku_ids(self, sku_ids: Sequence[str]) -> list[str]:
         repository = ListingRepository(self._repository.db)
         linked: list[str] = []
         for sku_id in dict.fromkeys(sku_ids):
@@ -1340,11 +1328,6 @@ class StudioWorkspace(QWidget):
                 for listing in repository.list_for_sku(sku_id)
                 if listing.channel_code == ChannelCode.BUNJANG
                 and bool(listing.remote_listing_id)
-                and (
-                    hidden is None
-                    or listing.listing_status.value
-                    == ("DELISTED" if hidden else "ACTIVE")
-                )
             ]
             if listings:
                 linked.append(sku_id)
@@ -1419,12 +1402,12 @@ class StudioWorkspace(QWidget):
         )
 
     def _unhide_bunjang_selected(self) -> None:
-        sku_ids = self._linked_bunjang_sku_ids(
-            self._selected_sku_ids(), hidden=True
-        )
+        sku_ids = self._linked_bunjang_sku_ids(self._selected_sku_ids())
         if not sku_ids:
             QMessageBox.information(
-                self, "번개 숨김 해제", "선택 상품 중 숨김 상태의 번개 연결 상품이 없습니다."
+                self,
+                "번개 숨김 해제",
+                "선택 상품 중 원격 PID가 연결된 번개장터 상품이 없습니다.",
             )
             return
         answer = QMessageBox.question(

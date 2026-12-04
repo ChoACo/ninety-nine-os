@@ -908,20 +908,30 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                for hidden_state in (True, False):
-                    pending = pending_by_hidden[hidden_state]
+                pass_specs = (
+                    (True, True),
+                    (False, False),
+                    (True, False),
+                    (False, True),
+                )
+                for pending_hint, filter_hidden in pass_specs:
+                    pending = pending_by_hidden[pending_hint]
                     if not pending:
                         continue
                     page_save_attempted = False
                     status_label = (
-                        HIDDEN_STATUS_LABEL if hidden_state else UNHIDDEN_STATUS_LABEL
+                        HIDDEN_STATUS_LABEL if filter_hidden else UNHIDDEN_STATUS_LABEL
                     )
                     try:
                         # The seller page must be fully rendered before selecting
                         # the explicit hidden/unhidden radio and searching.
                         page.goto(BUNJANG_MANAGE_URL)
                         self._wait_for_hidden_status_filter(page)
-                        self._select_manage_hidden_filter(page, status_label)
+                        has_results = self._select_manage_hidden_filter(
+                            page, status_label
+                        )
+                        if not has_results:
+                            continue
 
                         edit_button = page.get_by_role(
                             "button", name=EDIT_MODE_LABEL, exact=True
@@ -962,7 +972,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 if remote_id in pending
                             ]
                             if page_items:
-                                before_hidden = {
+                                observed_hidden = {
                                     prepared.remote_id: self._row_hidden_action(
                                         self._find_manage_row(
                                             page, prepared.remote_id, columns
@@ -972,15 +982,30 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     for prepared in page_items
                                 }
                                 expected_hidden_action = (
-                                    "hidden" if hidden_state else "visible"
+                                    "hidden" if filter_hidden else "visible"
                                 )
-                                if any(
-                                    state != expected_hidden_action
-                                    for state in before_hidden.values()
-                                ):
-                                    raise RuntimeError(
-                                        f"숨김상태 '{status_label}' 결과와 대상 행 상태가 다릅니다."
-                                    )
+                                # A manual seller-side visibility change can make
+                                # the ledger hint stale. Leave mismatches pending
+                                # for the opposite filter pass instead of failing.
+                                page_items = [
+                                    prepared
+                                    for prepared in page_items
+                                    if observed_hidden[prepared.remote_id]
+                                    == expected_hidden_action
+                                ]
+                                if not page_items:
+                                    if end >= total:
+                                        break
+                                    self._advance_manage_page(page, counter_text)
+                                    if page_number == MAX_MANAGE_PAGES - 1:
+                                        raise RuntimeError(
+                                            "편집모드 페이지 순회 안전 한도에 도달했습니다."
+                                        )
+                                    continue
+                                before_hidden = {
+                                    prepared.remote_id: observed_hidden[prepared.remote_id]
+                                    for prepared in page_items
+                                }
                                 for prepared in page_items:
                                     row = self._find_manage_row(
                                         page, prepared.remote_id, columns
@@ -1014,6 +1039,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                             "hidden_action": before_hidden[
                                                 prepared.remote_id
                                             ],
+                                            "actual_hidden": (
+                                                before_hidden[prepared.remote_id]
+                                                == "hidden"
+                                            ),
                                         },
                                     )
                                     for prepared in page_items
@@ -1033,11 +1062,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             if not pending:
                                 break
                             if end >= total:
-                                raise RuntimeError(
-                                    "전체 관리 페이지를 순회했지만 일부 번개장터 PID를 "
-                                    "찾지 못했습니다: "
-                                    + ", ".join(item.remote_id for item in pending.values())
-                                )
+                                # The opposite hidden-status pass may contain
+                                # these remaining PIDs after a manual status change.
+                                break
                             self._advance_manage_page(page, counter_text)
                             if page_number == MAX_MANAGE_PAGES - 1:
                                 raise RuntimeError(
@@ -1067,6 +1094,21 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 )
                             )
                         pending.clear()
+                for pending in pending_by_hidden.values():
+                    for prepared in pending.values():
+                        outcomes[prepared.item.sku.sku_id] = (
+                            MutationOutcome.quarantine_reconcile(
+                                remote_listing_id=prepared.remote_id,
+                                error_detail=(
+                                    "숨김 및 숨김해제 프로상점 목록 모두에서 PID를 "
+                                    "찾지 못했습니다."
+                                ),
+                                forensic_bundle=self._mutation_forensics(
+                                    "bunjang_proshop_pid_not_found"
+                                ),
+                            )
+                        )
+                    pending.clear()
         except Exception as exc:
             if page is not None:
                 self._dismiss_proshop_save_confirmation(page)
@@ -1637,7 +1679,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 page.remove_listener("dialog", listener)
 
     @classmethod
-    def _select_manage_hidden_filter(cls, page: Any, label: str) -> None:
+    def _select_manage_hidden_filter(cls, page: Any, label: str) -> bool:
         options = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR)
         option = options.filter(has=page.get_by_text(label, exact=True))
         if option.count() != 1:
@@ -1650,31 +1692,59 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         if search_button.count() != 1:
             raise RuntimeError("실제 상품 관리 화면의 검색하기 버튼을 찾지 못했습니다.")
         search_button.click()
-        cls._wait_for_manage_search_results(page)
+        return cls._wait_for_manage_search_results(page)
 
     @staticmethod
-    def _wait_for_manage_search_results(page: Any) -> None:
-        """Wait past the React search transition and for a stable result state."""
+    def _wait_for_manage_search_results(page: Any) -> bool:
+        """Return False immediately for a stable empty filter; otherwise await rows."""
         page.wait_for_timeout(400)
         headers = page.locator(MANAGE_HEADERS_SELECTOR)
         first_header = getattr(headers, "first", headers)
-        wait_for = getattr(first_header, "wait_for", None)
-        try:
-            if callable(wait_for):
-                wait_for(state="visible", timeout=15_000)
-            elif headers.count() == 0:
-                raise TimeoutError("상품 테이블 헤더가 아직 렌더링되지 않았습니다.")
-        except Exception as exc:
-            raise RuntimeError(
-                f"검색 후 상품 테이블 헤더를 15초 안에 확인하지 못했습니다: {exc}"
-            ) from exc
-
         deadline = time.monotonic() + 15.0
+        header_visible = False
+        while time.monotonic() < deadline:
+            body = str(page.locator("body").inner_text())
+            if BunjangAdapter._is_empty_manage_result(body):
+                return False
+            is_visible = getattr(first_header, "is_visible", None)
+            try:
+                header_visible = (
+                    bool(is_visible())
+                    if callable(is_visible)
+                    else first_header.count() > 0
+                )
+            except Exception:
+                header_visible = False
+            if header_visible:
+                break
+            page.wait_for_timeout(200)
+        if not header_visible:
+            try:
+                table_count = page.locator(MANAGE_TABLE_SELECTOR).count()
+            except Exception:
+                table_count = -1
+            raise RuntimeError(
+                "검색 후 상품 테이블 헤더 또는 빈 결과 문구를 15초 안에 확인하지 못했습니다 "
+                f"(table_count={table_count})."
+            )
+
         previous: tuple[str, ...] | None = None
         stable_observations = 0
         while time.monotonic() < deadline:
+            body = str(page.locator("body").inner_text())
+            if BunjangAdapter._is_empty_manage_result(body):
+                return False
             rows = page.locator(MANAGE_ROWS_SELECTOR)
-            if rows.count():
+            first_row = getattr(rows, "first", rows)
+            is_visible = getattr(first_row, "is_visible", None)
+            try:
+                rows_visible = rows.count() > 0 and (
+                    bool(is_visible()) if callable(is_visible) else True
+                )
+            except Exception:
+                rows_visible = False
+            if rows_visible:
+                header_visible = True
                 marker = (
                     "rows",
                     *(
@@ -1683,17 +1753,11 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     ),
                 )
             else:
-                body = str(page.locator("body").inner_text())
-                if "데이터가 존재하지 않습니다" in body:
-                    marker = ("empty", "데이터가 존재하지 않습니다")
-                elif re.search(r"총\s*0개(?:\s*중)?", body):
-                    marker = ("empty", "총 0개")
-                else:
-                    marker = None
+                marker = None
             if marker is not None and marker == previous:
                 stable_observations += 1
                 if stable_observations >= 2:
-                    return
+                    return True
             elif marker is not None:
                 previous = marker
                 stable_observations = 0
@@ -1703,6 +1767,12 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             page.wait_for_timeout(200)
         raise RuntimeError(
             "검색 후 상품 행 또는 빈 결과 문구가 안정적으로 렌더링되지 않았습니다."
+        )
+
+    @staticmethod
+    def _is_empty_manage_result(body: str) -> bool:
+        return "데이터가 존재하지 않습니다" in body or bool(
+            re.search(r"총\s*0개(?:\s*중)?", body)
         )
 
     @classmethod
