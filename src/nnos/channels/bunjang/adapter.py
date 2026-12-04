@@ -72,6 +72,7 @@ from nnos.channels.bunjang.selectors import (
     SUBMIT_LABEL,
     UNHIDDEN_STATUS_LABEL,
     UNHIDE_PRODUCT_SELECTOR,
+    VISIBLE_PRODUCT_HIDE_BUTTON_LABEL,
 )
 from nnos.config.paths import default_app_root
 from nnos.domain.catalog_copy import build_bunjang_hashtags
@@ -1251,13 +1252,32 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         cell = row.locator(MANAGE_CELLS_SELECTOR).nth(
             columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL]
         )
-        hidden = cell.locator(UNHIDE_PRODUCT_SELECTOR)
-        visible = cell.locator('button[value="PRODUCT_HIDDEN"]')
-        if hidden.count() == 1 and visible.count() == 0:
+        hidden_selector = cell.locator(UNHIDE_PRODUCT_SELECTOR)
+        hidden_text = cell.get_by_role(
+            "button", name=UNHIDDEN_STATUS_LABEL, exact=True
+        )
+        visible_text = cell.get_by_role(
+            "button", name=VISIBLE_PRODUCT_HIDE_BUTTON_LABEL, exact=True
+        )
+        fallback_visible_text = cell.get_by_role(
+            "button", name=HIDDEN_STATUS_LABEL, exact=True
+        )
+        hidden_present = hidden_selector.count() == 1 or hidden_text.count() == 1
+        visible_present = (
+            visible_text.count() == 1 or fallback_visible_text.count() == 1
+        )
+        if hidden_present and not visible_present:
             return "hidden"
-        if visible.count() == 1 and hidden.count() == 0:
+        if visible_present and not hidden_present:
             return "visible"
-        raise RuntimeError("대상 행의 기존 숨김 상태 컨트롤을 명확히 읽지 못했습니다.")
+        try:
+            button_texts = cell.locator("button").all_text_contents()
+        except Exception:
+            button_texts = []
+        raise RuntimeError(
+            "대상 행의 기존 숨김 상태 컨트롤을 명확히 읽지 못했습니다. "
+            f"상품숨김 셀 텍스트={cell.inner_text()!r}, 버튼 텍스트={button_texts!r}"
+        )
 
     @staticmethod
     def _wait_for_edit_mode(page: Any) -> None:

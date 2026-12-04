@@ -41,6 +41,7 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_TAG_INPUT_SELECTOR,
     SAVE_SELECTED_LABEL,
     UNHIDDEN_STATUS_LABEL,
+    VISIBLE_PRODUCT_HIDE_BUTTON_LABEL,
 )
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.catalog_copy import build_bunjang_hashtags
@@ -328,6 +329,10 @@ class _ProshopLocator:
             return int(self.target.hidden)
         if self.kind == "visible_action":
             return int(not self.target.hidden)
+        if self.kind == "hidden_text_action":
+            return int(self.target.hidden)
+        if self.kind == "visible_text_action":
+            return int(not self.target.hidden)
         if self.kind in {"이미지_edit", "상품 설명_edit"}:
             return 1
         if self.kind == "description_textarea":
@@ -415,11 +420,6 @@ class _ProshopLocator:
                 and label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL
             ):
                 return _ProshopLocator(self.page, "hidden_action", row)
-            if (
-                selector == 'button[value="PRODUCT_HIDDEN"]'
-                and label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL
-            ):
-                return _ProshopLocator(self.page, "visible_action", row)
         if self.kind == "body":
             raise AssertionError(f"Unexpected body child selector: {selector}")
         raise AssertionError(f"Uncaptured scoped locator: {self.kind=} {selector=}")
@@ -427,9 +427,19 @@ class _ProshopLocator:
     def get_by_role(
         self, role: str, *, name: str, exact: bool = False
     ) -> _ProshopLocator:
-        if role != "button" or not exact or name != "수정" or self.kind != "cell":
+        if role != "button" or not exact or self.kind != "cell":
             raise AssertionError(f"Uncaptured scoped role locator: {role=} {name=}")
         label = HEADERS[self.index or 0]
+        if label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL:
+            if name == UNHIDDEN_STATUS_LABEL:
+                return _ProshopLocator(self.page, "hidden_text_action", self.target)
+            if name == VISIBLE_PRODUCT_HIDE_BUTTON_LABEL:
+                return _ProshopLocator(self.page, "visible_text_action", self.target)
+            if name == HIDDEN_STATUS_LABEL:
+                return _ProshopLocator(self.page, "visible_text_action", self.target)
+            raise AssertionError(f"Uncaptured hidden-action button name: {name}")
+        if name != "수정":
+            raise AssertionError(f"Uncaptured scoped button name: {name}")
         if label not in {"이미지", "상품 설명"}:
             raise AssertionError(f"수정 button used in unexpected column {label}")
         return _ProshopLocator(self.page, f"{label}_edit", self.target)
@@ -782,6 +792,12 @@ def test_fixture_captures_verified_pc_proshop_edit_modals() -> None:
     ]
     assert HIDDEN_STATUS_LABEL in hidden_labels
     assert UNHIDDEN_STATUS_LABEL in hidden_labels
+    visible_action = soup.select("table tbody tr[role='row']")[1].select(
+        "td[role='cell']"
+    )[7].select_one("button")
+    assert visible_action is not None
+    assert visible_action.get("value") is None
+    assert visible_action.get_text(strip=True) == VISIBLE_PRODUCT_HIDE_BUTTON_LABEL
     assert len(soup.select('#image-edit-modal input[type="file"][multiple]')) == 1
     assert len(soup.select('#image-edit-modal button[aria-label="이미지 삭제"]')) == 2
     assert soup.select_one("#description-edit-modal textarea[name='description']") is not None
