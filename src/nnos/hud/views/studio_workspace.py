@@ -1263,18 +1263,41 @@ class StudioWorkspace(QWidget):
         if any(sku is None for sku in selected_skus):
             self.status_message.emit("선택한 상품을 원장에서 찾을 수 없습니다.")
             return
-        if any(sku.state in {SkuState.SOLD, SkuState.LIQUIDATED} for sku in selected_skus if sku):
-            self.status_message.emit("판매 완료/폐기된 상품은 다시 삭제할 수 없습니다.")
+        if any(sku.state == SkuState.SOLD for sku in selected_skus if sku):
+            self.status_message.emit("판매 완료 상품은 삭제할 수 없습니다.")
             return
+        liquidated_ids = tuple(
+            sku_id
+            for sku_id, sku in zip(sku_ids, selected_skus, strict=True)
+            if sku is not None and sku.state == SkuState.LIQUIDATED
+        )
+        if len(liquidated_ids) == len(sku_ids):
+            confirmation = (
+                f"선택한 폐기 상품 {len(liquidated_ids)}건을 원장 DB에서 영구 삭제합니다.\n"
+                "(원본 사진 파일은 유지되며 같은 폴더를 다시 불러올 수 있습니다)\n\n"
+                "계속하시겠습니까?"
+            )
+        else:
+            confirmation = ""
         unlisted_ids: list[str] = []
         for sku_id, sku in zip(sku_ids, selected_skus, strict=True):
             assert sku is not None
+            if sku.state == SkuState.LIQUIDATED:
+                continue
             has_listing = self._sku_has_listing(sku_id)
             if sku.state in _DRAFT_STATES and not has_listing:
                 unlisted_ids.append(sku_id)
         unlisted_count = len(unlisted_ids)
-        registered_count = len(sku_ids) - unlisted_count
-        if unlisted_count and not registered_count:
+        registered_count = len(sku_ids) - unlisted_count - len(liquidated_ids)
+        if confirmation:
+            pass
+        elif liquidated_ids:
+            confirmation = (
+                f"폐기 {len(liquidated_ids)}건은 원장 DB에서 영구 삭제하고, "
+                f"미등록 {unlisted_count}건은 완전 삭제, 등록 완료 {registered_count}건은 "
+                "폐기 처리합니다. 진행하시겠습니까?"
+            )
+        elif unlisted_count and not registered_count:
             confirmation = (
                 f"선택한 미등록 상품 {unlisted_count}건을 완전히 삭제합니다"
                 "(원본 사진 파일은 유지되며 재작업 가능). 진행하시겠습니까?"
@@ -1301,8 +1324,13 @@ class StudioWorkspace(QWidget):
         try:
             deleted_count = 0
             liquidated_count = 0
+            hard_deleted_count = 0
             with self._uow.db.write_transaction():
+                if liquidated_ids:
+                    hard_deleted_count = self._repository.hard_delete_skus(liquidated_ids)
                 for sku_id in sku_ids:
+                    if sku_id in liquidated_ids:
+                        continue
                     outcome = self._uow.delete_or_liquidate_sku(
                         sku_id,
                         actor="studio_workspace",
@@ -1312,9 +1340,10 @@ class StudioWorkspace(QWidget):
                         deleted_count += 1
                     else:
                         liquidated_count += 1
-            self.status_message.emit(
-                f"완전 삭제 {deleted_count}건 · 폐기 {liquidated_count}건"
-            )
+            message = f"완전 삭제 {deleted_count}건 · 폐기 {liquidated_count}건"
+            if liquidated_ids:
+                message = f"원장 영구 삭제 {hard_deleted_count}건 · {message}"
+            self.status_message.emit(message)
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")

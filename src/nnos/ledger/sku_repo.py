@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from nnos.domain.entities import Sku, SkuMedia, generate_id, kst_now_iso
@@ -332,6 +332,118 @@ class SkuRepository:
             conn.execute("DELETE FROM outbox_jobs WHERE sku_id = ?;", (sku_id,))
             cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
             return cursor.rowcount == 1
+
+    def hard_delete_skus(self, sku_ids: Sequence[str]) -> int:
+        """Permanently remove draft or explicitly selected liquidated SKUs.
+
+        Only ledger rows are deleted. Original and generated media files are never
+        touched. SOLD and currently listed/rotating inventory remain protected.
+        """
+        unique_ids = tuple(dict.fromkeys(sku_ids))
+        if not unique_ids:
+            return 0
+
+        allowed_states = {
+            SkuState.SOURCED.value,
+            SkuState.PHOTOGRAPHED.value,
+            SkuState.ANALYZED.value,
+            SkuState.LIQUIDATED.value,
+        }
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with self.db.write_transaction() as conn:
+            rows = conn.execute(
+                f"SELECT sku_id, state FROM skus WHERE sku_id IN ({placeholders});",
+                unique_ids,
+            ).fetchall()
+            states = {str(row["sku_id"]): str(row["state"]) for row in rows}
+            invalid = {
+                sku_id: states[sku_id]
+                for sku_id in unique_ids
+                if sku_id in states and states[sku_id] not in allowed_states
+            }
+            if invalid:
+                detail = ", ".join(f"{sku_id}={state}" for sku_id, state in invalid.items())
+                raise ValueError(f"SKU 상태는 영구 삭제할 수 없습니다: {detail}")
+
+            for sku_id, state in states.items():
+                if state not in {
+                    SkuState.SOURCED.value,
+                    SkuState.PHOTOGRAPHED.value,
+                    SkuState.ANALYZED.value,
+                }:
+                    continue
+                listing_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM channel_listings WHERE sku_id = ?;",
+                        (sku_id,),
+                    ).fetchone()[0]
+                )
+                if listing_count:
+                    raise ValueError(
+                        f"SKU {sku_id} has {listing_count} channel listing record(s)"
+                    )
+                active_jobs = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM outbox_jobs
+                        WHERE sku_id = ?
+                          AND (job_type != 'PUBLISH'
+                               OR status IN ('IN_FLIGHT', 'RECONCILE_REQUIRED'));
+                        """,
+                        (sku_id,),
+                    ).fetchone()[0]
+                )
+                if active_jobs:
+                    raise ValueError(
+                        f"SKU {sku_id} has active or non-publication outbox jobs"
+                    )
+
+            existing_ids = tuple(sku_id for sku_id in unique_ids if sku_id in states)
+            if not existing_ids:
+                return 0
+            selected_placeholders = ", ".join("?" for _ in existing_ids)
+            params: tuple[object, ...] = existing_ids
+
+            # Child references use RESTRICT FKs, so remove them in dependency order.
+            conn.execute(
+                f"DELETE FROM outbox_jobs WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            conn.execute(
+                f"DELETE FROM channel_listings WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            rotation_tables = conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name LIKE 'band_rotation%';"
+            ).fetchall()
+            for table_row in rotation_tables:
+                table = str(table_row["name"])
+                quoted_table = '"' + table.replace('"', '""') + '"'
+                columns = conn.execute(f"PRAGMA table_info({quoted_table});").fetchall()
+                if any(str(column["name"]) == "sku_id" for column in columns):
+                    conn.execute(
+                        f"DELETE FROM {quoted_table} "
+                        f"WHERE sku_id IN ({selected_placeholders});",
+                        params,
+                    )
+            conn.execute(
+                f"DELETE FROM sku_media WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            conn.execute(
+                f"DELETE FROM sku_embeddings WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            conn.execute(
+                f"DELETE FROM sku_events WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            cursor = conn.execute(
+                f"DELETE FROM skus WHERE sku_id IN ({selected_placeholders});",
+                params,
+            )
+            return cursor.rowcount
 
     def release_unlisted_reconcile(
         self,

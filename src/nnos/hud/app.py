@@ -118,6 +118,9 @@ class MissionControlWindow(QMainWindow):
             effective_storage,
             SecureStore(default_secure_store_path(effective_storage)),
             login_command=runtime.open_channel_login if runtime is not None else None,
+            reset_ledger_command=(
+                runtime.reset_inventory_ledger if runtime is not None else None
+            ),
         )
         self.stack.addWidget(self.dashboard)
         self.stack.addWidget(self.studio)
@@ -131,6 +134,7 @@ class MissionControlWindow(QMainWindow):
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
         self.settings.status_message.connect(self._show_error)
+        self.settings.inventory_ledger_reset.connect(self._refresh_after_ledger_reset)
         if runtime is not None:
             self.settings.api_key_saved.connect(
                 lambda api_key: runtime.set_openrouter_api_key(api_key)
@@ -379,6 +383,10 @@ class MissionControlWindow(QMainWindow):
             self._refresh_after_command()
 
     def _refresh_after_command(self) -> None:
+        self.view_model.refresh()
+
+    def _refresh_after_ledger_reset(self, _counts: object) -> None:
+        self.studio.refresh()
         self.view_model.refresh()
 
     def _show_error(self, message: str) -> None:

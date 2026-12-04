@@ -299,6 +299,43 @@ class NnosRuntime:
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
 
+    def reset_inventory_ledger(self) -> dict[str, int]:
+        """Clear inventory, listing, shipping, exception, and checkpoint rows.
+
+        Credential files, browser profiles, source media, AI cache, and weekly
+        API usage records are intentionally outside the reset scope.
+        """
+        deleted: dict[str, int] = {}
+        with self.db.write_transaction() as conn:
+            # Find current and future Band-rotation ledger tables without touching
+            # unrelated tables. The current schema's table is band_rotation_state.
+            rotation_tables = [
+                str(row["name"])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name LIKE 'band_rotation%';"
+                ).fetchall()
+            ]
+            table_order = [
+                "outbox_jobs",
+                *rotation_tables,
+                "channel_listings",
+                "sku_media",
+                "sku_embeddings",
+                "sku_events",
+                "skus",
+                "scheduler_checkpoints",
+            ]
+            # The immutable-event trigger permits event deletion only for draft and
+            # liquidated states. Move rows to an allowed transient state inside this
+            # transaction; no intermediate state is ever visible to readers.
+            conn.execute("UPDATE skus SET state = 'ANALYZED';")
+            for table in dict.fromkeys(table_order):
+                quoted_table = '"' + table.replace('"', '""') + '"'
+                cursor = conn.execute(f"DELETE FROM {quoted_table};")
+                deleted[table] = cursor.rowcount
+        return deleted
+
     def run_intake(self, payload: dict[str, Any]) -> object:
         directory = Path(str(payload.get("photo_directory", ""))).expanduser()
         if not directory.is_dir():

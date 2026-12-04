@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -23,6 +24,7 @@ from nnos.config.secure_store import SecureStore
 from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
 
 LoginCommand = Callable[[str, str], str]
+LedgerResetCommand = Callable[[], dict[str, int]]
 
 _CHANNELS = (
     ("bunjang", "default", "번개장터 로그인"),
@@ -38,6 +40,7 @@ class SettingsView(QWidget):
     status_message = pyqtSignal(str, arguments=())
     api_key_saved = pyqtSignal(str, arguments=())
     fal_api_key_saved = pyqtSignal(str, arguments=())
+    inventory_ledger_reset = pyqtSignal(object, arguments=())
 
     def __init__(
         self,
@@ -46,12 +49,14 @@ class SettingsView(QWidget):
         parent: QWidget | None = None,
         *,
         login_command: LoginCommand | None = None,
+        reset_ledger_command: LedgerResetCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._storage = storage
         self._secure_store = secure_store
         self._login_command = login_command
+        self._reset_ledger_command = reset_ledger_command
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(14)
@@ -163,6 +168,21 @@ class SettingsView(QWidget):
         self.open_vton_templates_button.clicked.connect(self._open_vton_templates)
         storage_layout.addWidget(self.open_vton_templates_button)
         root.addWidget(storage_card)
+
+        data_card = QFrame()
+        data_card.setObjectName("card")
+        data_layout = QVBoxLayout(data_card)
+        data_layout.addWidget(QLabel("데이터 관리"))
+        data_layout.addWidget(
+            QLabel(
+                "상품 목록·리스팅·출고 큐·예외 승인함만 초기화합니다. "
+                "API 키, Chrome 로그인 세션, 원본 사진 파일은 유지됩니다."
+            )
+        )
+        self.reset_inventory_button = QPushButton("🧹 상품 원장 전체 초기화")
+        self.reset_inventory_button.clicked.connect(self._reset_inventory_ledger)
+        data_layout.addWidget(self.reset_inventory_button)
+        root.addWidget(data_card)
         root.addStretch(1)
 
         if not show_vton_controls:
@@ -180,6 +200,28 @@ class SettingsView(QWidget):
                 self.open_vton_templates_button,
             ):
                 widget.setVisible(False)
+
+    def _reset_inventory_ledger(self) -> None:
+        if self._reset_ledger_command is None:
+            self.status_message.emit("상품 원장 초기화 서비스가 연결되지 않았습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "상품 원장 전체 초기화",
+            "상품 목록·리스팅·출고 큐·예외 승인함을 모두 초기화합니다.\n"
+            "API 키, Chrome 로그인 세션, 원본 사진 파일은 유지됩니다.\n\n"
+            "계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            counts = self._reset_ledger_command()
+            self.inventory_ledger_reset.emit(counts)
+            self.status_message.emit("상품 원장을 초기화했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _open_vton_templates(self) -> None:
         directory = default_vton_templates_dir()
