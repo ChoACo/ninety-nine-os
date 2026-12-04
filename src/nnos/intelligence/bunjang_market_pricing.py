@@ -1,15 +1,15 @@
-"""Live Bunjang market pricing ported from the proven Ninety-Nine Shell engine.
+"""Live cascading marketplace pricing ported from Ninety-Nine Shell.
 
-The module is deliberately stdlib-only.  ``BunjangMarketPriceClient`` talks to
-Bunjang's public ``find_v2.json`` search endpoint through an injectable
-``HttpTransport`` so production keeps a bounded network dependency while tests
-can supply deterministic fixtures.  Every transport/parse failure degrades to an
-empty estimate instead of raising into the catalog analysis pipeline.
+The module is deliberately stdlib-only. ``BunjangMarketPriceClient`` uses
+Bunjang's current public search API, then the public Karrot and Joongna search
+pages if domestic samples remain insufficient. An injectable ``HttpTransport``
+keeps tests deterministic, and every request failure degrades to the next tier.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import statistics
@@ -17,15 +17,21 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from html import unescape
+from html.parser import HTMLParser
 from typing import Any, Literal, Protocol, cast, runtime_checkable
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urljoin
 from urllib.request import Request, urlopen
 
 from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
 from nnos.domain.normalization import canonical_brand
 
-BUNJANG_FIND_URL = "https://api.bunjang.co.kr/api/1/find_v2.json"
+# Keep the historical constant name as a compatibility alias; find_v2 itself
+# returned 404 during the direct live verification on 2026-12-04.
+BUNJANG_SEARCH_URL = "https://api.bunjang.co.kr/api/search/v8/web/search"
+BUNJANG_FIND_URL = BUNJANG_SEARCH_URL
+KARROT_SEARCH_URL = "https://www.daangn.com/kr/buy-sell/"
+JOONGNA_SEARCH_URL = "https://web.joongna.com/search/"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_USER_AGENT = "NinetyNineOS/2.1 (local desktop app)"
 MIN_VALID_PRICE_KRW = 501
@@ -203,7 +209,14 @@ _MIXED_MAN_RE = re.compile(
     r"(?P<man>\d+(?:\.\d+)?)\s*만\s*(?P<thousand>\d+(?:\.\d+)?)?\s*천?\s*원"
 )
 
-PriceSource = Literal["bunjang_live", "llm_fallback"]
+PriceSource = Literal[
+    "bunjang_live",
+    "karrot_live",
+    "joongna_live",
+    "multi_kr_live",
+    "global_ai_fallback",
+]
+logger = logging.getLogger(__name__)
 
 
 class ListingStatus(StrEnum):
@@ -216,13 +229,14 @@ class ListingStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class MarketListing:
-    """One normalized comparable listing from ``find_v2.json``."""
+    """One normalized comparable listing from a public marketplace search."""
 
     title: str
     price: int
     status: ListingStatus = ListingStatus.UNKNOWN
     url: str = ""
     query: str = ""
+    platform: str = "bunjang"
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +255,8 @@ class BunjangPriceEstimate:
     max_krw: int = 0
     sample_count: int = 0
     query: str = ""
+    source: PriceSource = "global_ai_fallback"
+    platforms_used: tuple[str, ...] = ()
     raw_count: int = 0
     sold_count: int = 0
     outlier_count: int = 0
@@ -258,7 +274,7 @@ class PriceDecision:
 
 @runtime_checkable
 class HttpTransport(Protocol):
-    """Injectable synchronous GET transport for Bunjang search JSON."""
+    """Injectable synchronous GET transport for live marketplace data."""
 
     def get_json(
         self,
@@ -268,6 +284,16 @@ class HttpTransport(Protocol):
         timeout_sec: float,
     ) -> Mapping[str, Any]:
         """Execute an HTTP GET and return a decoded JSON mapping."""
+        ...
+
+    def get_text(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_sec: float,
+    ) -> str:
+        """Execute a GET and return a bounded decoded HTML document."""
         ...
 
 
@@ -301,6 +327,20 @@ class UrllibHttpTransport:
         if not isinstance(decoded, Mapping):
             raise ValueError("번개장터 응답이 JSON 객체가 아닙니다.")
         return cast(Mapping[str, Any], decoded)
+
+    def get_text(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_sec: float,
+    ) -> str:
+        request = Request(url, headers=dict(headers), method="GET")
+        with urlopen(request, timeout=max(0.1, float(timeout_sec))) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("마켓 검색 응답이 5MB 제한을 초과했습니다.")
+        return bytes(raw).decode("utf-8", errors="replace")
 
 
 @runtime_checkable
@@ -577,8 +617,11 @@ def _is_advertisement_title(title: str) -> bool:
 
 
 def _row_is_advertisement(row: Mapping[Any, Any]) -> bool:
+    if str(row.get("type") or "").strip().casefold() in {"ext_ad", "advertisement"}:
+        return True
     for key in (
         "ad",
+        "adText",
         "is_ad",
         "advertisement",
         "is_advertisement",
@@ -636,7 +679,7 @@ def _listing_rejection_reason(
 
     aliases = market_brand_aliases(brand)
     if brand and aliases and not any(
-        _contains_title_term(compact_title, alias) for alias in aliases
+        _contains_title_term(title, alias) for alias in aliases
     ):
         return "brand_mismatch"
     core_category = _core_category(category)
@@ -779,6 +822,8 @@ def _calculate_statistics(
     listings: Sequence[MarketListing],
     *,
     query: str,
+    source: PriceSource,
+    platforms_used: tuple[str, ...],
 ) -> BunjangPriceEstimate:
     raw_samples = [
         (
@@ -795,6 +840,8 @@ def _calculate_statistics(
     if not valid_prices:
         return BunjangPriceEstimate(
             query=query,
+            source=source,
+            platforms_used=platforms_used,
             raw_count=len(raw_samples),
             sold_count=sum(is_sold for _price, is_sold, _weight in raw_samples),
         )
@@ -844,6 +891,8 @@ def _calculate_statistics(
         max_krw=effective_prices[-1],
         sample_count=len(valid_prices),
         query=query,
+        source=source,
+        platforms_used=platforms_used,
         raw_count=len(raw_samples),
         sold_count=sold_count,
         outlier_count=len(cleaned_prices) - len(valid_prices),
@@ -857,6 +906,7 @@ def _parse_rows(
     brand: str,
     category: str,
     gender_target: GenderTarget,
+    platform: str = "bunjang",
 ) -> list[MarketListing]:
     listings: list[MarketListing] = []
     for row in rows:
@@ -869,11 +919,7 @@ def _parse_rows(
         if not title or price is None:
             continue
         status_code = str(row.get("status") or "").strip()
-        status = (
-            ListingStatus.AVAILABLE
-            if status_code in {"", "0", "1"}
-            else ListingStatus.SOLD
-        )
+        status = _platform_status(status_code)
         product_id = _compact_text(row.get("pid"))
         listing = MarketListing(
             title=title[:240],
@@ -885,6 +931,7 @@ def _parse_rows(
                 else ""
             ),
             query=query,
+            platform=platform,
         )
         if _listing_rejection_reason(
             listing,
@@ -897,8 +944,326 @@ def _parse_rows(
     return _deduplicate_listings(listings)
 
 
+def _platform_status(value: object) -> ListingStatus:
+    text = _compact_text(value).casefold()
+    if text in {"", "0", "1", "selling", "available", "instock"}:
+        return ListingStatus.AVAILABLE
+    inferred = infer_status(text)
+    if inferred != ListingStatus.UNKNOWN:
+        return inferred
+    if text in {"2", "sold", "soldout", "sold_out", "completed", "closed", "거래완료"}:
+        return ListingStatus.SOLD
+    return ListingStatus.UNKNOWN
+
+
+class _HtmlNode:
+    """Small stdlib-only HTML tree node used for public listing cards."""
+
+    __slots__ = ("tag", "attrs", "parent", "children", "parts")
+
+    def __init__(
+        self,
+        tag: str,
+        attrs: Mapping[str, str | None] | None = None,
+        parent: _HtmlNode | None = None,
+    ) -> None:
+        self.tag = tag
+        self.attrs = dict(attrs or {})
+        self.parent = parent
+        self.children: list[_HtmlNode] = []
+        self.parts: list[str] = []
+
+    def text(self) -> str:
+        chunks = list(self.parts)
+        for child in self.children:
+            chunks.append(child.text())
+        return _compact_text(" ".join(chunks))
+
+    def descendants(self) -> Iterable[_HtmlNode]:
+        yield self
+        for child in self.children:
+            yield from child.descendants()
+
+
+class _ListingHtmlParser(HTMLParser):
+    """Build only the small tree needed for JSON-LD and anchor card parsing."""
+
+    _VOID_TAGS = frozenset(
+        {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _HtmlNode("document")
+        self._stack = [self.root]
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        parent = self._stack[-1]
+        node = _HtmlNode(tag.casefold(), dict(attrs), parent)
+        parent.children.append(node)
+        if tag.casefold() not in self._VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        parent = self._stack[-1]
+        parent.children.append(_HtmlNode(tag.casefold(), dict(attrs), parent))
+
+    def handle_endtag(self, tag: str) -> None:
+        target = tag.casefold()
+        for index in range(len(self._stack) - 1, 0, -1):
+            if self._stack[index].tag == target:
+                del self._stack[index:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        self._stack[-1].parts.append(data)
+
+
+def _walk_mappings(value: object) -> Iterable[Mapping[str, Any]]:
+    if isinstance(value, Mapping):
+        yield cast(Mapping[str, Any], value)
+        for child in value.values():
+            yield from _walk_mappings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_mappings(child)
+
+
+def _mapping_price(mapping: Mapping[str, Any]) -> int | None:
+    raw = next(
+        (
+            mapping.get(key)
+            for key in ("price", "salePrice", "productPrice", "amount", "sellPrice")
+            if mapping.get(key) is not None
+        ),
+        None,
+    )
+    if raw is None and isinstance(mapping.get("offers"), Mapping):
+        offer = cast(Mapping[str, Any], mapping["offers"])
+        currency = str(offer.get("priceCurrency") or "KRW").upper()
+        if currency != "KRW":
+            return None
+        raw = next(
+            (
+                offer.get(key)
+                for key in ("price", "lowPrice", "amount")
+                if offer.get(key) is not None
+            ),
+            None,
+        )
+    return parse_price(raw)
+
+
+def _parse_json_market_listings(
+    payload: object,
+    *,
+    query: str,
+    platform: str,
+    brand: str,
+    category: str,
+    gender_target: GenderTarget,
+) -> list[MarketListing]:
+    listings: list[MarketListing] = []
+    for mapping in _walk_mappings(payload):
+        candidate = mapping.get("item") if isinstance(mapping.get("item"), Mapping) else mapping
+        if not isinstance(candidate, Mapping):
+            continue
+        title_value = next(
+            (
+                candidate.get(key)
+                for key in ("title", "name", "productName", "subject")
+                if candidate.get(key)
+            ),
+            None,
+        )
+        price = _mapping_price(candidate)
+        if not title_value or price is None or _row_is_advertisement(candidate):
+            continue
+        title = _compact_text(title_value)
+        status_value = next(
+            (
+                candidate.get(key)
+                for key in ("status", "state", "saleStatus", "availability", "soldOut")
+                if candidate.get(key) is not None
+            ),
+            None,
+        )
+        offer = candidate.get("offers")
+        if status_value is None and isinstance(offer, Mapping):
+            status_value = offer.get("availability")
+        if isinstance(status_value, bool):
+            status = ListingStatus.SOLD if status_value else ListingStatus.AVAILABLE
+        else:
+            status = _platform_status(status_value)
+        url_value = next(
+            (
+                candidate.get(key)
+                for key in ("url", "link", "productUrl", "path")
+                if candidate.get(key)
+            ),
+            None,
+        )
+        if not url_value and platform == "bunjang" and candidate.get("pid"):
+            url_value = (
+                f"https://m.bunjang.co.kr/products/"
+                f"{_compact_text(candidate.get('pid'))}"
+            )
+        listing = MarketListing(
+            title=title[:240],
+            price=price,
+            status=status,
+            url=str(url_value or ""),
+            query=query,
+            platform=platform,
+        )
+        if not _listing_rejection_reason(
+            listing,
+            brand=brand,
+            category=category,
+            gender_target=gender_target,
+        ):
+            listings.append(listing)
+    return _deduplicate_listings(listings)
+
+
+def _parse_html_market_listings(
+    html: str,
+    *,
+    base_url: str,
+    query: str,
+    platform: str,
+    brand: str,
+    category: str,
+    gender_target: GenderTarget,
+) -> list[MarketListing]:
+    parser = _ListingHtmlParser()
+    parser.feed(html)
+    listings: list[MarketListing] = []
+    for script in parser.root.descendants():
+        script_type = str(script.attrs.get("type") or "").casefold()
+        if script.tag != "script" or script_type != "application/ld+json":
+            continue
+        try:
+            payload: object = json.loads(" ".join(script.parts).strip())
+        except (TypeError, json.JSONDecodeError):
+            continue
+        listings.extend(
+            _parse_json_market_listings(
+                payload,
+                query=query,
+                platform=platform,
+                brand=brand,
+                category=category,
+                gender_target=gender_target,
+            )
+        )
+
+    marker = "/kr/buy-sell/" if platform == "karrot" else "/product/"
+    for anchor in parser.root.descendants():
+        href = str(anchor.attrs.get("href") or "")
+        absolute_url = urljoin(base_url, href)
+        path = absolute_url.split("?", maxsplit=1)[0]
+        if marker not in path or (
+            platform == "joongna" and not re.search(r"/product/\d+/?$", path)
+        ):
+            continue
+        card = anchor
+        price = parse_price(anchor.text())
+        while (
+            price is None
+            and card.parent is not None
+            and card.parent.tag not in {"body", "html", "document"}
+        ):
+            card = card.parent
+            price = parse_price(card.text())
+        if price is None:
+            continue
+        text = card.text()
+        title = _compact_text(anchor.attrs.get("aria-label") or anchor.attrs.get("title"))
+        if not title:
+            image = next((node for node in anchor.descendants() if node.tag == "img"), None)
+            if image is not None:
+                title = _compact_text(image.attrs.get("alt"))
+        if not title:
+            match = _PRICE_RE.search(text)
+            title = _compact_text(text[: match.start()] if match else text)
+        title = re.sub(r"\s*(?:이미지|상품 이미지)$", "", title).strip()
+        listing = MarketListing(
+            title=title[:240],
+            price=price,
+            status=infer_status(text),
+            url=absolute_url,
+            query=query,
+            platform=platform,
+        )
+        if title and not _listing_rejection_reason(
+            listing,
+            brand=brand,
+            category=category,
+            gender_target=gender_target,
+        ):
+            listings.append(listing)
+    return _deduplicate_listings(listings)
+
+
+def _platforms_in_order(listings: Sequence[MarketListing]) -> tuple[str, ...]:
+    order = ("bunjang", "karrot", "joongna")
+    found = {listing.platform for listing in listings}
+    return tuple(platform for platform in order if platform in found)
+
+
+def _market_source(listings: Sequence[MarketListing]) -> PriceSource:
+    platforms = _platforms_in_order(listings)
+    if len(platforms) > 1:
+        return "multi_kr_live"
+    if platforms == ("bunjang",):
+        return "bunjang_live"
+    if platforms == ("karrot",):
+        return "karrot_live"
+    if platforms == ("joongna",):
+        return "joongna_live"
+    return "global_ai_fallback"
+
+
+def _bunjang_search_rows(payload: Mapping[str, Any]) -> list[object] | None:
+    """Select only primary grid results, excluding related/recommended blocks."""
+
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        responses = data.get("responses")
+        if isinstance(responses, Mapping):
+            main_grid = responses.get("mainGrid")
+            if isinstance(main_grid, Mapping):
+                search_response = main_grid.get("searchResponse")
+                if isinstance(search_response, Mapping):
+                    rows = search_response.get("data")
+                    if isinstance(rows, list):
+                        return rows
+    legacy_rows = payload.get("list")
+    return legacy_rows if isinstance(legacy_rows, list) else None
+
+
 class BunjangMarketPriceClient:
-    """Fetch live Bunjang comparables and produce a guarded price estimate."""
+    """Cascade through public domestic searches, then use a global AI estimate."""
 
     def __init__(
         self,
@@ -906,7 +1271,7 @@ class BunjangMarketPriceClient:
         transport: HttpTransport | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
-        page_size: int = 20,
+        page_size: int = 60,
         min_samples: int = MIN_MARKET_SAMPLE_COUNT,
     ) -> None:
         if timeout_seconds <= 0:
@@ -923,6 +1288,8 @@ class BunjangMarketPriceClient:
             "User-Agent": user_agent,
             "Accept": "application/json",
             "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+            "Origin": "https://m.bunjang.co.kr",
+            "Referer": "https://m.bunjang.co.kr/",
         }
 
     @property
@@ -940,7 +1307,7 @@ class BunjangMarketPriceClient:
         features: Sequence[str] | None = None,
         gender_target: GenderTarget | str = GenderTarget.MEN,
     ) -> BunjangPriceEstimate:
-        """Return live price evidence, falling back once to a wide query."""
+        """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
         target = _normalize_gender_target(gender_target)
         narrow_query = build_search_query(
@@ -951,78 +1318,202 @@ class BunjangMarketPriceClient:
             features=features,
             gender_target=target,
         )
-        narrow = (
-            self._fetch_estimate(
-                narrow_query,
-                brand=brand,
-                category=category,
-                gender_target=target,
-            )
-            if narrow_query
-            else BunjangPriceEstimate()
-        )
-        if narrow.sample_count >= self._min_samples:
-            return narrow
-
         wide_query = build_wide_search_query(
             brand=brand,
             category=category,
             features=features,
             gender_target=target,
         )
-        if wide_query and wide_query.casefold() != narrow_query.casefold():
-            wide = self._fetch_estimate(
+        listings: list[MarketListing] = []
+        effective_query = narrow_query
+        if narrow_query:
+            listings.extend(
+                self._fetch_bunjang(
+                    narrow_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+            )
+        bunjang_listings = _deduplicate_listings(listings)
+        bunjang_estimate = _calculate_statistics(
+            bunjang_listings,
+            query=narrow_query,
+            source="bunjang_live",
+            platforms_used=("bunjang",) if bunjang_listings else (),
+        )
+        if bunjang_estimate.sample_count >= self._min_samples:
+            return bunjang_estimate
+
+        used_wide_query = False
+        if bunjang_estimate.sample_count < self._min_samples and (
+            wide_query and wide_query.casefold() != narrow_query.casefold()
+        ):
+            wide_listings = self._fetch_bunjang(
                 wide_query,
                 brand=brand,
                 category=category,
                 gender_target=target,
             )
-            if wide.sample_count > 0:
-                return replace(wide, used_wide_query=True)
-        return narrow
+            listings.extend(wide_listings)
+            if wide_listings:
+                used_wide_query = True
+                effective_query = wide_query
 
-    def _build_url(self, query: str) -> str:
+        listings = _deduplicate_listings(listings)
+        bunjang_estimate = _calculate_statistics(
+            listings,
+            query=effective_query,
+            source="bunjang_live",
+            platforms_used=("bunjang",) if listings else (),
+        )
+        if bunjang_estimate.sample_count >= self._min_samples:
+            return replace(bunjang_estimate, used_wide_query=used_wide_query)
+
+        fallback_query = wide_query or narrow_query
+        if fallback_query:
+            listings.extend(
+                self._fetch_html_platform(
+                    "karrot",
+                    fallback_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+            )
+        listings = _deduplicate_listings(listings)
+        estimate = _calculate_statistics(
+            listings,
+            query=fallback_query,
+            source=_market_source(listings),
+            platforms_used=_platforms_in_order(listings),
+        )
+        if estimate.sample_count >= self._min_samples:
+            return replace(estimate, used_wide_query=used_wide_query)
+
+        if fallback_query:
+            listings.extend(
+                self._fetch_html_platform(
+                    "joongna",
+                    fallback_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+            )
+        listings = _deduplicate_listings(listings)
+        platforms = _platforms_in_order(listings)
+        estimate = _calculate_statistics(
+            listings,
+            query=fallback_query,
+            source=_market_source(listings),
+            platforms_used=platforms,
+        )
+        if estimate.sample_count >= self._min_samples:
+            return replace(
+                estimate,
+                used_wide_query=used_wide_query,
+            )
+
+        # Fewer than three domestic comparables are not a live-market quote.
+        # The writing-stage LLM suggestion is treated as the global resale
+        # fallback (KREAM/eBay/Grailed-style comparables), then vintage-guarded.
+        return replace(
+            _calculate_statistics(
+                listings,
+                query=fallback_query,
+                source="global_ai_fallback",
+                platforms_used=platforms,
+            ),
+            used_wide_query=used_wide_query,
+        )
+
+    def _build_bunjang_url(self, query: str) -> str:
         params = urlencode(
             {
                 "q": query,
-                "order": "date",
-                "page": 0,
-                "n": self._page_size,
-                "stat_device": "w",
-                "stat_category_required": 1,
-                "req_ref": "search",
-                "version": 4,
+                "size": min(self._page_size, 60),
+                "policyKey": "pw.product.keyword",
             }
         )
-        return f"{BUNJANG_FIND_URL}?{params}"
+        return f"{BUNJANG_SEARCH_URL}?{params}"
 
-    def _fetch_estimate(
+    def _fetch_bunjang(
         self,
         query: str,
         *,
         brand: str,
         category: str,
         gender_target: GenderTarget,
-    ) -> BunjangPriceEstimate:
+    ) -> list[MarketListing]:
         try:
             payload = self._transport.get_json(
-                self._build_url(query),
+                self._build_bunjang_url(query),
                 headers=self._headers,
                 timeout_sec=self._timeout_seconds,
             )
-        except Exception:
-            return BunjangPriceEstimate(query=query)
-        rows = payload.get("list")
-        if not isinstance(rows, list):
-            return BunjangPriceEstimate(query=query)
-        listings = _parse_rows(
-            rows,
-            query=query,
-            brand=brand,
-            category=category,
-            gender_target=gender_target,
-        )
-        return _calculate_statistics(listings, query=query)
+            rows = _bunjang_search_rows(payload)
+            if rows is not None:
+                payload = {"list": rows}
+            return _parse_json_market_listings(
+                payload,
+                query=query,
+                platform="bunjang",
+                brand=brand,
+                category=category,
+                gender_target=gender_target,
+            )
+        except Exception as exc:
+            logger.warning("Bunjang market search failed (query=%r): %s", query, exc)
+            return []
+
+    def _fetch_html_platform(
+        self,
+        platform: Literal["karrot", "joongna"],
+        query: str,
+        *,
+        brand: str,
+        category: str,
+        gender_target: GenderTarget,
+    ) -> list[MarketListing]:
+        if platform == "karrot":
+            url = f"{KARROT_SEARCH_URL}?{urlencode({'search': query})}"
+            origin = "https://www.daangn.com"
+        else:
+            url = f"{JOONGNA_SEARCH_URL}{quote(query, safe='')}"
+            origin = "https://web.joongna.com"
+        headers = {
+            "User-Agent": self._headers["User-Agent"],
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+            "Referer": f"{origin}/",
+        }
+        try:
+            get_text = getattr(self._transport, "get_text", None)
+            if not callable(get_text):
+                raise TypeError("HTTP transport does not support public HTML GET")
+            html = get_text(
+                url,
+                headers=headers,
+                timeout_sec=self._timeout_seconds,
+            )
+            return _parse_html_market_listings(
+                html,
+                base_url=url,
+                query=query,
+                platform=platform,
+                brand=brand,
+                category=category,
+                gender_target=gender_target,
+            )
+        except Exception as exc:
+            logger.warning(
+                "%s market search failed (query=%r): %s",
+                "Karrot" if platform == "karrot" else "Joongna",
+                query,
+                exc,
+            )
+            return []
 
 
 def resolve_market_recommended_price(
@@ -1034,19 +1525,16 @@ def resolve_market_recommended_price(
 ) -> PriceDecision:
     """Combine live evidence with the LLM fallback and vintage price guard."""
 
-    if (
-        estimate.sample_count >= max(1, int(min_samples))
-        and estimate.recommended_krw > 0
-    ):
+    if estimate.sample_count >= max(1, int(min_samples)) and estimate.recommended_krw > 0:
         base_price = estimate.recommended_krw
-        source: PriceSource = "bunjang_live"
+        source = estimate.source
     else:
         base_price = (
             0
             if isinstance(llm_price_krw, bool)
             else max(0, int(llm_price_krw))
         )
-        source = "llm_fallback"
+        source = "global_ai_fallback"
     guarded_price = (
         protect_vintage_price(base_price, vintage_tier) if base_price > 0 else 0
     )
@@ -1060,6 +1548,7 @@ def resolve_market_recommended_price(
 __all__ = [
     "AVAILABLE_WORDS",
     "BUNJANG_FIND_URL",
+    "BUNJANG_SEARCH_URL",
     "BunjangMarketPriceClient",
     "BunjangPriceEstimate",
     "BunjangPriceProvider",
@@ -1068,6 +1557,8 @@ __all__ = [
     "DEFAULT_USER_AGENT",
     "GENDER_EXCLUSION_TERMS",
     "HttpTransport",
+    "JOONGNA_SEARCH_URL",
+    "KARROT_SEARCH_URL",
     "ListingStatus",
     "MarketListing",
     "MIN_APPAREL_PRICE_KRW",

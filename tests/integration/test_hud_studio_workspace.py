@@ -1984,6 +1984,31 @@ def test_studio_shows_bunjang_price_evidence_and_applies_final_recommendation(
     repository.update_sku(
         sku_id,
         expected_lock_version=current.lock_version,
+        attributes={
+            "ai_suggested_price_krw": 32_000,
+            "ai_recommended_price_krw": 32_000,
+            "bunjang_price_evidence": {
+                "recommended_krw": 32_000,
+                "min_krw": 20_000,
+                "median_krw": 32_000,
+                "max_krw": 45_000,
+                "sample_count": 7,
+                "query": "테스트 브랜드 코트",
+                "source": "multi_kr_live",
+                "platforms_used": ["karrot", "joongna"],
+            },
+        },
+    )
+    workspace.refresh()
+    assert workspace.price_evidence_label.text() == (
+        "당근·중고나라 시세: 32,000원 (표본 7건 · 20,000~45,000원)"
+    )
+
+    current = repository.get_sku(sku_id)
+    assert current is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=current.lock_version,
         base_list_price_krw=10_000,
         attributes={
             "ai_suggested_price_krw": 25_000,
@@ -1995,14 +2020,14 @@ def test_studio_shows_bunjang_price_evidence_and_applies_final_recommendation(
                 "max_krw": 0,
                 "sample_count": 0,
                 "query": "",
-                "source": "llm_fallback",
+                "source": "global_ai_fallback",
             },
         },
     )
     workspace.refresh()
 
     assert workspace.price_evidence_label.text() == (
-        "AI 추정가: 25,000원 (번개 시세 표본 없음)"
+        "글로벌/AI 추정가: 25,000원 (국내 시세 표본 부족 · 해외/아카이브 기준)"
     )
     workspace.ai_price_button.click()
     assert workspace.price_input.value() == 25_000
@@ -2057,6 +2082,7 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
                 max_krw=14_000,
                 sample_count=5,
                 query="테스트브랜드 코트",
+                source="bunjang_live",
             )
 
     runtime = NnosRuntime.__new__(NnosRuntime)

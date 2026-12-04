@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -24,10 +24,15 @@ class _FakeTransport:
         responses: Mapping[str, Mapping[str, Any]] | None = None,
         *,
         error: Exception | None = None,
+        errors_by_query: Mapping[str, Exception] | None = None,
+        html_by_platform: Mapping[str, str] | None = None,
     ) -> None:
         self.responses = dict(responses or {})
         self.error = error
+        self.errors_by_query = dict(errors_by_query or {})
+        self.html_by_platform = dict(html_by_platform or {})
         self.calls: list[str] = []
+        self.html_calls: list[str] = []
 
     def get_json(
         self,
@@ -38,10 +43,31 @@ class _FakeTransport:
     ) -> Mapping[str, Any]:
         del headers, timeout_sec
         self.calls.append(url)
+        query = parse_qs(urlparse(url).query)["q"][0]
+        if query in self.errors_by_query:
+            raise self.errors_by_query[query]
         if self.error is not None:
             raise self.error
-        query = parse_qs(urlparse(url).query)["q"][0]
-        return self.responses[query]
+        return self.responses.get(query, {"list": []})
+
+    def get_text(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_sec: float,
+    ) -> str:
+        del headers, timeout_sec
+        self.html_calls.append(url)
+        host = urlparse(url).netloc
+        platform = (
+            "karrot"
+            if "daangn.com" in host
+            else "joongna"
+            if "joongna.com" in host
+            else host
+        )
+        return self.html_by_platform.get(platform, "")
 
 
 def _row(
@@ -154,7 +180,7 @@ def test_transport_failures_never_raise_and_return_llm_fallback(
         vintage_tier="standard",
     )
 
-    assert decision.source == "llm_fallback"
+    assert decision.source == "global_ai_fallback"
     assert decision.recommended_krw == 25_000
 
 
@@ -166,6 +192,7 @@ def test_semi_vintage_guard_survives_low_live_market_estimate() -> None:
         max_krw=15_000,
         sample_count=5,
         query="저가 코트",
+        source="bunjang_live",
     )
 
     decision = resolve_market_recommended_price(
@@ -184,3 +211,147 @@ def test_semi_vintage_guard_survives_low_live_market_estimate() -> None:
         vintage_tier="standard",
     )
     assert standard.recommended_krw == 12_000
+
+
+def _jsonld_karrot_rows(*rows: tuple[str, int]) -> str:
+    import json
+
+    items = [
+        {
+            "@type": "Product",
+            "name": title,
+            "url": f"https://www.daangn.com/kr/buy-sell/{index}/",
+            "offers": {
+                "@type": "Offer",
+                "price": str(price),
+                "priceCurrency": "KRW",
+                "availability": "https://schema.org/InStock",
+            },
+        }
+        for index, (title, price) in enumerate(rows, start=1)
+    ]
+    return '<script type="application/ld+json">' + json.dumps(items) + "</script>"
+
+
+def _joongna_cards(*rows: tuple[str, int]) -> str:
+    return "".join(
+        f'<a href="/product/{index}"><img alt="{title} 이미지">'
+        f"<span>{price:,}원</span></a>"
+        for index, (title, price) in enumerate(rows, start=1)
+    )
+
+
+def test_bunjang_three_samples_skip_karrot_and_joongna() -> None:
+    narrow = build_search_query(brand="Test Brand", category="코트")
+    transport = _FakeTransport(
+        {
+            narrow: {
+                "data": {
+                    "responses": {
+                        "mainGrid": {
+                            "searchResponse": {
+                                "data": [
+                                    _row("Test Brand 코트 A", 20_000, status="SELLING", pid="a"),
+                                    _row("Test Brand 코트 B", 30_000, status="SELLING", pid="b"),
+                                    _row("Test Brand 코트 C", 40_000, status="SELLING", pid="c"),
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        html_by_platform={
+            "karrot": _jsonld_karrot_rows(("Test Brand 코트 D", 35_000)),
+            "joongna": _joongna_cards(("Test Brand 코트 E", 36_000)),
+        },
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트"
+    )
+
+    assert estimate.sample_count == 3
+    assert estimate.source == "bunjang_live"
+    assert estimate.platforms_used == ("bunjang",)
+    assert transport.html_calls == []
+    assert len(transport.calls) == 1
+
+
+def test_bunjang_404_falls_through_to_karrot_success() -> None:
+    narrow = build_search_query(brand="Test Brand", category="코트")
+    wide = build_wide_search_query(brand="Test Brand", category="코트")
+    not_found = HTTPError("https://api.bunjang.co.kr", 404, "Not Found", {}, None)
+    transport = _FakeTransport(
+        errors_by_query={narrow: not_found, wide: not_found},
+        html_by_platform={
+            "karrot": _jsonld_karrot_rows(
+                ("Test Brand 코트 A", 20_000),
+                ("Test Brand 코트 B", 30_000),
+                ("Test Brand 코트 C", 40_000),
+            )
+        },
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트"
+    )
+
+    assert estimate.sample_count == 3
+    assert estimate.source == "karrot_live"
+    assert estimate.platforms_used == ("karrot",)
+    assert len(transport.html_calls) == 1
+    assert "daangn.com/kr/buy-sell/" in transport.html_calls[0]
+
+
+def test_insufficient_bunjang_and_karrot_samples_add_joongna() -> None:
+    narrow = build_search_query(brand="Test Brand", category="코트")
+    transport = _FakeTransport(
+        {
+            narrow: {"list": [_row("Test Brand 코트 Bunjang", 20_000, pid="b1")]},
+        },
+        html_by_platform={
+            "karrot": _jsonld_karrot_rows(("Test Brand 코트 Karrot", 30_000)),
+            "joongna": _joongna_cards(
+                ("Test Brand 코트 Joongna A", 40_000),
+                ("Test Brand 코트 Joongna B", 50_000),
+            ),
+        },
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트"
+    )
+
+    assert estimate.sample_count == 4
+    assert estimate.source == "multi_kr_live"
+    assert estimate.platforms_used == ("bunjang", "karrot", "joongna")
+    assert len(transport.html_calls) == 2
+
+
+def test_all_domestic_platforms_shortfall_uses_global_ai_and_vintage_floor() -> None:
+    narrow = build_search_query(brand="Test Brand", category="코트")
+    transport = _FakeTransport(
+        {
+            narrow: {"list": [_row("Test Brand 코트 Bunjang", 12_000, pid="b1")]},
+        },
+        html_by_platform={
+            "karrot": _jsonld_karrot_rows(("Test Brand 코트 Karrot", 14_000)),
+            "joongna": "<main>검색 결과가 없습니다.</main>",
+        },
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트"
+    )
+    decision = resolve_market_recommended_price(
+        estimate=estimate,
+        llm_price_krw=20_000,
+        vintage_tier="semi_vintage",
+    )
+
+    assert estimate.sample_count == 2
+    assert estimate.source == "global_ai_fallback"
+    assert estimate.platforms_used == ("bunjang", "karrot")
+    assert decision.source == "global_ai_fallback"
+    assert decision.recommended_krw == 30_000

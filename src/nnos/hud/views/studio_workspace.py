@@ -2372,9 +2372,42 @@ class StudioWorkspace(QWidget):
                 recommended = market_recommended
             min_krw = _non_negative_int(evidence.get("min_krw")) or 0
             max_krw = _non_negative_int(evidence.get("max_krw")) or 0
-            if source == "bunjang_live" and sample_count > 0 and recommended is not None:
+            platforms_raw = evidence.get("platforms_used")
+            platforms = (
+                [str(value) for value in platforms_raw]
+                if isinstance(platforms_raw, (tuple, list))
+                else []
+            )
+            platform_labels = {
+                "bunjang": "번개",
+                "karrot": "당근",
+                "joongna": "중고나라",
+            }
+            if source == "global_ai_fallback":
+                amount = f"{recommended:,}원" if recommended is not None else "-"
                 return (
-                    f"번개 시세: {recommended:,}원 "
+                    f"글로벌/AI 추정가: {amount} "
+                    "(국내 시세 표본 부족 · 해외/아카이브 기준)"
+                )
+            if source in {
+                "bunjang_live",
+                "karrot_live",
+                "joongna_live",
+                "multi_kr_live",
+            } and sample_count > 0 and recommended is not None:
+                used_labels = [
+                    platform_labels[name]
+                    for name in platforms
+                    if name in platform_labels
+                ]
+                label = "·".join(used_labels) if used_labels else {
+                    "bunjang_live": "번개",
+                    "karrot_live": "당근",
+                    "joongna_live": "중고나라",
+                    "multi_kr_live": "국내 통합",
+                }[source]
+                return (
+                    f"{label} 시세: {recommended:,}원 "
                     f"(표본 {sample_count}건 · {min_krw:,}~{max_krw:,}원)"
                 )
             if sample_count > 0:

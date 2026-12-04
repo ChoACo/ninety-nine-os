@@ -898,13 +898,19 @@ class NnosRuntime:
             )
             price_evidence: dict[str, object] = {
                 "recommended_krw": price_decision.recommended_krw,
-                "market_recommended_krw": market_estimate.recommended_krw,
+                "market_recommended_krw": (
+                    market_estimate.recommended_krw
+                    if market_estimate.sample_count >= 3
+                    else 0
+                ),
                 "min_krw": market_estimate.min_krw,
                 "median_krw": market_estimate.median_krw,
                 "max_krw": market_estimate.max_krw,
                 "sample_count": market_estimate.sample_count,
                 "query": market_estimate.query,
                 "source": price_decision.source,
+                "platforms_used": list(market_estimate.platforms_used),
+                "global_ai_estimated_price_krw": llm_price_krw,
                 "llm_suggested_price_krw": llm_price_krw,
                 "vintage_tier": vintage_tier,
             }
