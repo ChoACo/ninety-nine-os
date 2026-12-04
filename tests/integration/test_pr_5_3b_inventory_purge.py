@@ -70,7 +70,7 @@ def test_liquidated_sku_hard_delete_allows_same_folder_reimport(
     assert runtime.unit_of_work.list_events(sku_id) == []
     assert ListingRepository(ledger_db).list_for_sku(sku_id) == []
     assert OutboxRepository(ledger_db).list_jobs(sku_id=sku_id) == []
-    assert stored_photo.is_file()
+    assert not stored_photo.exists()
     assert source_photo.is_file()
 
     reimported = runtime.import_studio_folder(folder)

@@ -140,6 +140,8 @@ class WakeCatchUpScheduler:
         *,
         clock: Callable[[], datetime] = kst_now,
         archive_hook: Callable[[], object] | None = None,
+        sold_media_cleanup_hook: Callable[[], object] | None = None,
+        orphan_media_cleanup_hook: Callable[[], object] | None = None,
         markdown_rules: tuple[MarkdownRule, ...] = DEFAULT_MARKDOWN_RULES,
         minimum_sale_price_krw: int = 10_000,
         reserve_buffer_days: int = 1,
@@ -164,6 +166,8 @@ class WakeCatchUpScheduler:
         self._dispatcher = outbox_dispatcher
         self._clock = clock
         self._archive_hook = archive_hook
+        self._sold_media_cleanup_hook = sold_media_cleanup_hook
+        self._orphan_media_cleanup_hook = orphan_media_cleanup_hook
         self._markdown_rules = tuple(sorted(markdown_rules, key=lambda rule: rule.after_days))
         self._minimum_sale_price_krw = minimum_sale_price_krw
         self._reserve_buffer_days = reserve_buffer_days
@@ -444,6 +448,10 @@ class WakeCatchUpScheduler:
         )
 
     def _step_5(self, _now: str, _wake_epoch_id: str, _state: dict[str, Any]) -> None:
+        if self._sold_media_cleanup_hook is not None:
+            self._sold_media_cleanup_hook()
+        if self._orphan_media_cleanup_hook is not None:
+            self._orphan_media_cleanup_hook()
         if self._archive_hook is not None:
             self._archive_hook()
         self._uow.db.wal_checkpoint("PASSIVE")

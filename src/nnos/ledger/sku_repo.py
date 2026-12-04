@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, cast
 
 from nnos.domain.entities import Sku, SkuMedia, generate_id, kst_now_iso
@@ -30,6 +31,7 @@ from nnos.ledger.errors import (
     SkuNotFoundError,
 )
 from nnos.ledger.mappers import row_to_sku, row_to_sku_media
+from nnos.media.working_master import managed_roots_for_db, safe_delete_managed_files
 
 
 def _non_negative_int(value: object, *, field: str) -> int:
@@ -84,6 +86,15 @@ class SkuRepository:
 
     def __init__(self, db: LedgerDatabase) -> None:
         self.db = db
+
+    def _schedule_managed_media_cleanup(self, paths: Sequence[str | None]) -> None:
+        candidates = tuple(Path(path) for path in paths if path)
+        if not candidates:
+            return
+        roots = managed_roots_for_db(self.db)
+        self.db.after_commit(
+            lambda: safe_delete_managed_files(candidates, roots, db=self.db)
+        )
 
     # ------------------------------------------------------------------ SKUs
 
@@ -468,11 +479,11 @@ class SkuRepository:
             return cursor.rowcount == 1
 
     def purge_unlisted_sku(self, sku_id: str) -> bool:
-        """Hard-delete an unpublished draft while retaining its original files.
+        """Hard-delete an unpublished draft and clean unreferenced managed files.
 
         Listing history is authoritative: even a draft-looking SKU with one or
         more channel listing rows must be retained for audited liquidation.
-        This method removes only ledger rows and never touches filesystem data.
+        User-owned source files are never removed; only guarded managed roots are.
         """
         draft_states = (
             SkuState.SOURCED.value,
@@ -514,6 +525,18 @@ class SkuRepository:
                     f"SKU {sku_id} has active or non-publication outbox jobs"
                 )
 
+            media_rows = conn.execute(
+                "SELECT original_path, studio_path FROM sku_media WHERE sku_id = ?;",
+                (sku_id,),
+            ).fetchall()
+            self._schedule_managed_media_cleanup(
+                tuple(
+                    str(row[field]) if row[field] else None
+                    for row in media_rows
+                    for field in ("original_path", "studio_path")
+                )
+            )
+
             # The migration permits deleting events only while the parent is a
             # draft. Delete references before the SKU because the schema uses
             # RESTRICT rather than cascading foreign keys.
@@ -528,8 +551,8 @@ class SkuRepository:
     def hard_delete_skus(self, sku_ids: Sequence[str]) -> int:
         """Permanently remove draft or explicitly selected liquidated SKUs.
 
-        Only ledger rows are deleted. Original and generated media files are never
-        touched. SOLD and currently listed/rotating inventory remain protected.
+        Managed media is cleaned after commit; external source files are protected.
+        SOLD and currently listed/rotating inventory remain protected.
         """
         unique_ids = tuple(dict.fromkeys(sku_ids))
         if not unique_ids:
@@ -595,6 +618,18 @@ class SkuRepository:
                 return 0
             selected_placeholders = ", ".join("?" for _ in existing_ids)
             params: tuple[object, ...] = existing_ids
+            media_rows = conn.execute(
+                f"SELECT original_path, studio_path FROM sku_media "
+                f"WHERE sku_id IN ({selected_placeholders});",
+                params,
+            ).fetchall()
+            self._schedule_managed_media_cleanup(
+                tuple(
+                    str(row[field]) if row[field] else None
+                    for row in media_rows
+                    for field in ("original_path", "studio_path")
+                )
+            )
 
             # Child references use RESTRICT FKs, so remove them in dependency order.
             conn.execute(
@@ -1036,9 +1071,20 @@ class SkuRepository:
 
     def delete_media(self, media_id: str) -> bool:
         with self.db.write_transaction() as conn:
+            target = conn.execute(
+                "SELECT original_path, studio_path FROM sku_media WHERE media_id = ?;",
+                (media_id,),
+            ).fetchone()
             cursor = conn.execute(
                 "DELETE FROM sku_media WHERE media_id = ?;", (media_id,)
             )
+            if cursor.rowcount == 1 and target is not None:
+                self._schedule_managed_media_cleanup(
+                    tuple(
+                        str(target[field]) if target[field] else None
+                        for field in ("original_path", "studio_path")
+                    )
+                )
             return cursor.rowcount == 1
 
     def delete_media_and_reorder(
@@ -1046,9 +1092,8 @@ class SkuRepository:
     ) -> tuple[SkuMedia, ...]:
         """Remove one media row, renumber the rest from 1, and keep a primary.
 
-        Original files on disk are deliberately left untouched: the ledger row
-        is the source of truth for catalog membership, while the import cache
-        remains available for recovery and de-duplication.
+        Unreferenced files are cleaned after commit only when they reside below
+        an OS-managed root; source folders are never modified.
         """
         with self.db.write_transaction() as conn:
             self._fetch_sku_row(conn, sku_id)
@@ -1058,6 +1103,12 @@ class SkuRepository:
             ).fetchone()
             if target is None:
                 raise SkuNotFoundError(f"Media not found for {sku_id}: {media_id}")
+            self._schedule_managed_media_cleanup(
+                tuple(
+                    str(target[field]) if target[field] else None
+                    for field in ("original_path", "studio_path")
+                )
+            )
             count = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM sku_media WHERE sku_id = ?;", (sku_id,)

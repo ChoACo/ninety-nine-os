@@ -109,6 +109,13 @@ from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
+from nnos.media.working_master import (
+    MediaVaultMaintenance,
+    ingest_paths_to_vault_parallel,
+    managed_media_roots,
+    managed_roots_for_db,
+    safe_delete_managed_files,
+)
 from nnos.orchestrator.catchup_scheduler import (
     DEFAULT_MARKDOWN_RULES,
     DEFAULT_MIN_MARKDOWN_PRICE_KRW,
@@ -196,6 +203,47 @@ class NnosRuntime:
     fal_vton_backend: FalFashnVtonBackend | None = None
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
+
+    def _managed_media_roots(self) -> tuple[Path, ...]:
+        """Register the runtime's strictly managed filesystem roots on the DB."""
+        roots: tuple[Path, ...]
+        storage = getattr(self, "storage", None)
+        if storage is not None and hasattr(storage, "app_root"):
+            roots = managed_media_roots(storage)
+        else:
+            inferred = list(managed_roots_for_db(self.db))
+            hot_root = getattr(storage, "hot_media_root", None)
+            if hot_root is not None:
+                inferred.extend(
+                    path.resolve(strict=False)
+                    for path in Path(hot_root).glob("*/studio")
+                    if path.is_dir()
+                )
+            roots = tuple(dict.fromkeys(inferred))
+        self.db.managed_media_roots = roots
+        hot_root = getattr(storage, "hot_media_root", None)
+        self.db.managed_hot_media_root = Path(hot_root) if hot_root is not None else None
+        return roots
+
+    def _media_vault_dir(self) -> Path:
+        storage = getattr(self, "storage", None)
+        configured = getattr(storage, "media_vault_dir", None)
+        if configured is not None:
+            return Path(configured)
+        roots = self._managed_media_roots()
+        return next(root for root in roots if root.name == "media_vault")
+
+    def cleanup_sold_media_vault(
+        self, retention_days: int = 7
+    ) -> dict[str, int]:
+        self._managed_media_roots()
+        return MediaVaultMaintenance(self.db, self.storage).cleanup_sold_media_vault(
+            retention_days
+        )
+
+    def cleanup_orphan_vault_files(self) -> int:
+        self._managed_media_roots()
+        return MediaVaultMaintenance(self.db, self.storage).cleanup_orphan_vault_files()
 
     def export_bunjang_manual_batches(
         self,
@@ -1057,9 +1105,17 @@ class NnosRuntime:
     def reset_inventory_ledger(self) -> dict[str, int]:
         """Clear inventory, listing, shipping, exception, and checkpoint rows.
 
-        Credential files, browser profiles, source media, AI cache, and weekly
-        API usage records are intentionally outside the reset scope.
+        Credential files, browser profiles, external source media, AI cache, and
+        weekly API usage records are intentionally outside the reset scope.
         """
+        roots = self._managed_media_roots()
+        managed_files = tuple(
+            path
+            for root in roots
+            if root.is_dir()
+            for path in root.rglob("*")
+            if path.is_file()
+        )
         deleted: dict[str, int] = {}
         with self.db.write_transaction() as conn:
             # Find current and future Band-rotation ledger tables without touching
@@ -1089,6 +1145,11 @@ class NnosRuntime:
                 quoted_table = '"' + table.replace('"', '""') + '"'
                 cursor = conn.execute(f"DELETE FROM {quoted_table};")
                 deleted[table] = cursor.rowcount
+            self.db.after_commit(
+                lambda: safe_delete_managed_files(
+                    managed_files, roots, db=self.db
+                )
+            )
         return deleted
 
     def run_intake(self, payload: dict[str, Any]) -> object:
@@ -1231,6 +1292,7 @@ class NnosRuntime:
         if not root.is_dir():
             raise NotADirectoryError(f"복구 폴더를 찾을 수 없습니다: {root}")
 
+        self._managed_media_roots()
         repository = SkuRepository(self.db)
         imported_ids: list[str] = []
         skipped_existing = 0
@@ -1312,6 +1374,19 @@ class NnosRuntime:
             except OSError:
                 skipped_invalid += 1
                 continue
+            try:
+                vault_paths = ingest_paths_to_vault_parallel(
+                    images, self._media_vault_dir()
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning("Recovery image vault ingest failed for %s: %s", pid, exc)
+                skipped_invalid += 1
+                continue
+            image_data = tuple(
+                (str(vault_paths[path]), digest) for path, (_source, digest) in zip(
+                    images, image_data, strict=True
+                )
+            )
             sku_id = repository.import_bunjang_recovery_sku(
                 pid=pid,
                 title=title,
@@ -1388,6 +1463,7 @@ class NnosRuntime:
         if not groups:
             raise ValueError("촬영 폴더에 지원되는 이미지가 없습니다.")
 
+        self._managed_media_roots()
         repository = SkuRepository(self.db)
         created: list[str] = []
         duplicate_count = 0
@@ -1403,6 +1479,9 @@ class NnosRuntime:
                         liquidated_duplicate_count += 1
                     continue
                 sku_code = f"NN-{uid.upper()}"
+                vault_paths = ingest_paths_to_vault_parallel(
+                    photos, self._media_vault_dir()
+                )
                 with self.db.write_transaction():
                     sku = self.unit_of_work.register_sku(
                         sku_code=sku_code,
@@ -1414,19 +1493,8 @@ class NnosRuntime:
                         ),
                         actor="studio_folder_import",
                     )
-                    product_dir = self.storage.hot_media_root / sku_code / "originals"
-                    product_dir.mkdir(parents=True, exist_ok=True)
                     for index, source in enumerate(photos):
-                        # Keep numeric source names intact so a later automatic
-                        # regroup can still apply the strict numeric boundary rule.
-                        destination = (
-                            product_dir / source.name
-                            if source.stem.isdigit()
-                            else product_dir / f"{index:03d}_{source.name}"
-                        )
-                        if destination.exists():
-                            destination = product_dir / f"{index:03d}_{source.name}"
-                        shutil.copy2(source, destination)
+                        destination = vault_paths[source]
                         digest = _sha256_path(destination)
                         shot_type = ShotType(
                             classified_shots.get(str(source), ShotType.UNKNOWN.value)
@@ -2786,6 +2854,8 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
     storage.ensure_directories()
     apply_model_cache_environment(storage)
     db = LedgerDatabase(storage.ledger_db_path)
+    db.managed_media_roots = managed_media_roots(storage)
+    db.managed_hot_media_root = storage.hot_media_root
     gpu: LocalGPUWorker | None = None
     use_local_siglip = os.environ.get("NNOS_USE_LOCAL_SIGLIP", "").strip() == "1"
     try:
@@ -2861,6 +2931,12 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             registry,
             cross_channel,
             dispatcher,
+            sold_media_cleanup_hook=lambda: MediaVaultMaintenance(
+                db, storage
+            ).cleanup_sold_media_vault(retention_days=7),
+            orphan_media_cleanup_hook=lambda: MediaVaultMaintenance(
+                db, storage
+            ).cleanup_orphan_vault_files(),
             archive_hook=lambda: lifecycle.archive_terminal_skus(
                 archive_after_days=storage.archive_after_days
             ),

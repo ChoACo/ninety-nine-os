@@ -7,7 +7,6 @@ import io
 import json
 import logging
 import re
-import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -67,6 +66,7 @@ from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.media.working_master import ingest_paths_to_vault_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -313,14 +313,14 @@ class IntakePipeline:
             raise
 
         product_dir = self._storage.hot_media_root / sku_code
-        originals_dir = product_dir / "originals"
-        originals_dir.mkdir(parents=True, exist_ok=True)
+        product_dir.mkdir(parents=True, exist_ok=True)
+        vault_paths = ingest_paths_to_vault_parallel(
+            photos, self._storage.media_vault_dir
+        )
         stored_paths: list[Path] = []
         media_ids: list[str] = []
         for index, source in enumerate(photos):
-            safe_name = source.name or f"photo_{index + 1}.jpg"
-            destination = originals_dir / f"{index:03d}_{safe_name}"
-            shutil.copy2(source, destination)
+            destination = vault_paths[source]
             stored_paths.append(destination)
             media = self._skus.add_media(
                 sku_id=sku.sku_id,

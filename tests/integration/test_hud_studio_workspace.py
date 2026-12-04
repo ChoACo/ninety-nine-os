@@ -609,16 +609,16 @@ def test_import_preserves_each_numeric_product_subfolder(
     assert len(result.created_sku_ids) == 3
     repository = SkuRepository(ledger_db)
     imported = {
-        repository.get_sku(sku_id).title: [
-            Path(media.original_path).name
-            for media in repository.list_media(sku_id)
-        ]
+        repository.get_sku(sku_id).title: repository.list_media(sku_id)
         for sku_id in result.created_sku_ids
     }
-    assert imported == {
-        folder_name: [f"{index:02d}.jpg" for index in range(1, photo_count + 1)]
-        for folder_name, photo_count in product_sizes.items()
-    }
+    assert {title: len(media) for title, media in imported.items()} == product_sizes
+    assert all(
+        Path(item.original_path).parent.name == "media_vault"
+        and Path(item.original_path).is_file()
+        for media in imported.values()
+        for item in media
+    )
 
 
 def test_import_keeps_numeric_root_sequence_as_one_ordered_product(
@@ -638,11 +638,11 @@ def test_import_keeps_numeric_root_sequence_as_one_ordered_product(
 
     assert len(result.created_sku_ids) == 1
     media = SkuRepository(ledger_db).list_media(result.created_sku_ids[0])
-    assert [Path(item.original_path).name for item in media] == [
-        "01.jpg",
-        "02.jpg",
-        "03.jpg",
-    ]
+    assert len(media) == 3
+    assert all(Path(item.original_path).parent.name == "media_vault" for item in media)
+    assert [item.captured_at for item in media] == sorted(
+        item.captured_at for item in media
+    )
 
 
 def test_import_metadata_marks_root_images_as_one_product(
@@ -777,7 +777,7 @@ def test_deleted_folder_import_can_be_reloaded_with_same_uid(
     workspace.delete_selected_skus()
 
     assert SkuRepository(ledger_db).get_sku(first_id) is None
-    assert retained_copy.is_file()
+    assert not retained_copy.exists()
     assert source_photo.is_file()
     reimported = runtime.import_studio_folder(folder)
     assert len(reimported.created_sku_ids) == 1

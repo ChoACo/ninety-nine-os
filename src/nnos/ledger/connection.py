@@ -13,16 +13,19 @@ Key concurrency design:
 from __future__ import annotations
 
 import hashlib
+import logging
 import random
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 from nnos.domain.entities import kst_now_iso
+
+logger = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 CheckpointMode = Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"]
@@ -43,6 +46,8 @@ class LedgerDatabase:
         busy_timeout_ms: int = 10_000,
     ) -> None:
         self.db_path = Path(db_path).expanduser().resolve(strict=False)
+        self.managed_media_roots: tuple[Path, ...] = ()
+        self.managed_hot_media_root: Path | None = None
         self.busy_timeout_ms = max(1_000, int(busy_timeout_ms))
         self._write_lock = threading.RLock()
         self._registry_lock = threading.Lock()
@@ -104,6 +109,20 @@ class LedgerDatabase:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         return bool(conn is not None and conn.in_transaction)
 
+    def after_commit(self, callback: Callable[[], object]) -> None:
+        """Run a callback after the outermost transaction commits successfully."""
+        conn = self._get_thread_connection()
+        if not conn.in_transaction:
+            callback()
+            return
+        callbacks: list[Callable[[], object]] | None = getattr(
+            self._local, "after_commit_callbacks", None
+        )
+        if callbacks is None:
+            callbacks = []
+            self._local.after_commit_callbacks = callbacks
+        callbacks.append(callback)
+
     @contextmanager
     def write_transaction(self, *, max_retries: int = 8) -> Iterator[sqlite3.Connection]:
         """Acquire serialized ``BEGIN IMMEDIATE`` write transaction."""
@@ -112,12 +131,17 @@ class LedgerDatabase:
             if conn.in_transaction:
                 # Nested call within same thread's active write_transaction: use SAVEPOINT.
                 savepoint = f"sp_{ time.monotonic_ns() }"
+                callbacks: list[Callable[[], object]] = getattr(
+                    self._local, "after_commit_callbacks", []
+                )
+                callback_count = len(callbacks)
                 conn.execute(f"SAVEPOINT {savepoint};")
                 try:
                     yield conn
                 except BaseException:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
                     conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                    del callbacks[callback_count:]
                     raise
                 else:
                     conn.execute(f"RELEASE SAVEPOINT {savepoint};")
@@ -140,10 +164,20 @@ class LedgerDatabase:
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
+                self._local.after_commit_callbacks = []
                 raise
             else:
                 if conn.in_transaction:
                     conn.execute("COMMIT;")
+                commit_callbacks: list[Callable[[], object]] = getattr(
+                    self._local, "after_commit_callbacks", []
+                )
+                self._local.after_commit_callbacks = []
+                for callback in commit_callbacks:
+                    try:
+                        callback()
+                    except Exception:
+                        logger.exception("Post-commit callback failed")
 
     def migrate(self, migrations_dir: Path | None = None) -> list[str]:
         """Apply pending versioned SQL migrations idempotently and verify checksums."""

@@ -182,11 +182,17 @@ class StorageConfig:
     def ensure_directories(self) -> None:
         """Create required storage directories on their configured drives."""
         self.app_root.mkdir(parents=True, exist_ok=True)
+        (self.app_root / "media_vault").mkdir(parents=True, exist_ok=True)
         self.ledger_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.model_cache_root.mkdir(parents=True, exist_ok=True)
         self.hot_media_root.mkdir(parents=True, exist_ok=True)
         self.cold_archive_root.mkdir(parents=True, exist_ok=True)
         self.forensics_root.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def media_vault_dir(self) -> Path:
+        """OS-owned working-master directory, independent of source folders."""
+        return self.app_root / "media_vault"
 
     def model_cache_env_map(self) -> dict[str, str]:
         """Compute deterministic environment variables confining all AI weights."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -305,6 +306,7 @@ def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
         ("back", ShotType.BACK),
         ("front", ShotType.FRONT),
     )
+    shot_by_digest: dict[str, ShotType] = {}
 
     class OutOfOrderGpu(FakeGpuWorker):
         def perceive_product(
@@ -315,12 +317,9 @@ def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
             min_similarity: float = 0.8,
             timeout_sec: float | None = None,
         ) -> tuple[LocalPerceptionResult, ...]:
-            by_name = {name: shot for name, shot in shot_sequence}
             result: list[LocalPerceptionResult] = []
             for path in image_paths:
-                shot = next(
-                    value for name, value in by_name.items() if name in Path(path).name
-                )
+                shot = shot_by_digest[Path(path).stem.removesuffix("_1200")]
                 is_front = shot == ShotType.FRONT
                 result.append(
                     LocalPerceptionResult(
@@ -340,18 +339,23 @@ def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
 
     with LedgerDatabase(tmp_path / "shot-order.sqlite3") as db:
         gpu = OutOfOrderGpu()
+        photos = [
+            _write_named_photo(tmp_path / "incoming", f"{name}.jpg", index)
+            for index, (name, _shot) in enumerate(shot_sequence)
+        ]
+        shot_by_digest.update(
+            {
+                hashlib.sha256(photo.read_bytes()).hexdigest()[:16]: shot
+                for photo, (_name, shot) in zip(photos, shot_sequence, strict=True)
+            }
+        )
         result = IntakePipeline(
             db,
             _storage(tmp_path),
             gpu,
             FakeOpenRouter(),  # type: ignore[arg-type]
         ).ingest_garment_groups(
-            [
-                [
-                    _write_named_photo(tmp_path / "incoming", f"{name}.jpg", index)
-                    for index, (name, _shot) in enumerate(shot_sequence)
-                ]
-            ],
+            [photos],
             enable_studio=True,
         )
 

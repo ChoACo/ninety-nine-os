@@ -128,11 +128,12 @@ def test_recovery_folders_import_one_to_one_and_are_idempotent(
         assert matching[0].remote_listing_id == pid
         assert matching[0].listing_status == ListingStatus.ACTIVE
         media = repository.list_media(sku.sku_id)
-        assert [Path(item.original_path).name for item in media] == [
-            "01.jpg",
-            "02.jpg",
-            "03.jpg",
-        ]
+        assert len(media) == 3
+        assert all(
+            Path(item.original_path).parent.name == "media_vault"
+            and Path(item.original_path).is_file()
+            for item in media
+        )
         assert [item.sort_order for item in media] == [0, 1, 2]
         assert media[0].is_primary
 

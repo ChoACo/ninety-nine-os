@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import zipfile
 from collections.abc import Sequence
@@ -19,6 +20,9 @@ from nnos.domain.enums import MediaRole, SkuState
 from nnos.gpu.shot_and_rag import EmbeddingRepository, encode_f16_vector
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.media.working_master import managed_roots_for_db, safe_delete_managed_files
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingGenerator(Protocol):
@@ -302,13 +306,20 @@ class StorageLifecycleManager:
                     *(Path(item.original_path) for item in originals),
                     *derived_paths,
                 }
-                for path in cleanup_paths:
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError as exc:
-                        errors.append(
-                            (sku_code, f"핫 미디어 정리 실패 ({path}): {exc}")
-                        )
+                # Never unlink a legacy/external source path. The same guarded
+                # roots used by explicit inventory deletion apply to archiving.
+                remaining = safe_delete_managed_files(
+                    cleanup_paths,
+                    managed_roots_for_db(self._db),
+                    db=self._db,
+                    allow_referenced_by_skus=(sku_id,),
+                )
+                if remaining < len(cleanup_paths):
+                    logger.warning(
+                        "Some media for %s was retained because it is outside managed roots "
+                        "or remains referenced by another SKU",
+                        sku_code,
+                    )
             except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
                 errors.append((sku_code, f"{type(exc).__name__}: {exc}"))
 

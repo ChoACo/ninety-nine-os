@@ -110,7 +110,9 @@ def test_archive_only_after_30_days_and_retain_rag_embedding_and_thumbnail(
             media = skus.list_media(sku_id)[0]
             assert media.storage_tier.value == "COLD_ARCHIVED"
             assert media.archive_pack_path is not None
-            assert not source_paths[skus.get_sku(sku_id).sku_code].exists()  # type: ignore[union-attr]
+            # Legacy hot-media locations are not a managed deletion root. Archive
+            # may read them, but must never unlink outside the vault/studio roots.
+            assert source_paths[skus.get_sku(sku_id).sku_code].is_file()  # type: ignore[union-attr]
             with zipfile.ZipFile(media.archive_pack_path) as zipped:
                 assert zipped.testzip() is None
                 assert len(zipped.namelist()) == 1
