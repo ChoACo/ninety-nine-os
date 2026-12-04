@@ -6,9 +6,52 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from scripts.qa_bunjang_golden import ProductRecord, validate_product
+from scripts.qa_bunjang_golden import main as qa_main
+
+from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.ledger import LedgerDatabase, LedgerUnitOfWork
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "qa_bunjang_golden.py"
+
+
+def _make_db_product(
+    uow: LedgerUnitOfWork, *, suffix: str, state: SkuState
+) -> str:
+    sku = uow.register_sku(
+        sku_code=f"NN-QA-{suffix}",
+        content_uid=f"qa-content-{suffix}",
+        title=f"Vintage Coat {suffix}",
+        brand="Ninety Nine",
+        category="여성의류 코트",
+        base_list_price_krw=20_000,
+    )
+    for next_state in (SkuState.PHOTOGRAPHED, SkuState.ANALYZED):
+        uow.transition_sku_state(
+            sku.sku_id,
+            next_state,
+            event_type=f"QA_{next_state.value}",
+            actor="qa_test",
+        )
+    if state == SkuState.LISTED:
+        uow.transition_sku_state(
+            sku.sku_id,
+            SkuState.LISTED,
+            event_type="QA_LISTED",
+            actor="qa_test",
+        )
+        uow.upsert_channel_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            listed_price_krw=20_000,
+            listing_status=ListingStatus.ACTIVE,
+        )
+    with uow.db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE skus SET description = ? WHERE sku_id = ?;",
+            ("[ STYLING ]\n니트와 함께 연출해 주세요.", sku.sku_id),
+        )
+    return sku.sku_id
 
 
 def _write_workbook(
@@ -74,6 +117,7 @@ def test_bunjang_golden_cli_help_and_xlsx_pass_fail(tmp_path: Path) -> None:
     )
     assert help_result.returncode == 0
     assert "--xlsx" in help_result.stdout
+    assert "--include-analyzed" in help_result.stdout
 
     valid_path = tmp_path / "valid.xlsx"
     _write_workbook(
@@ -111,3 +155,39 @@ def test_bunjang_golden_cli_help_and_xlsx_pass_fail(tmp_path: Path) -> None:
     assert invalid_result.returncode != 0
     assert "FAIL" in invalid_result.stdout
     assert "15,000원" in invalid_result.stdout
+
+
+def test_bunjang_db_qa_falls_back_to_analyzed_when_no_active_listings(
+    tmp_path: Path, capsys: object
+) -> None:
+    db_path = tmp_path / "analyzed-only.sqlite3"
+    with LedgerDatabase(db_path) as db:
+        sku_id = _make_db_product(
+            LedgerUnitOfWork(db), suffix="analyzed-only", state=SkuState.ANALYZED
+        )
+        assert qa_main(["--db", str(db_path)]) == 0
+        output = capsys.readouterr().out  # type: ignore[attr-defined]
+        assert "ACTIVE 번개장터 리스팅이 없어 ANALYZED" in output
+        assert f"{sku_id} / ANALYZED" in output
+        assert "위반 0건" in output
+
+
+def test_bunjang_db_qa_include_analyzed_adds_pending_products(
+    tmp_path: Path, capsys: object
+) -> None:
+    db_path = tmp_path / "active-and-analyzed.sqlite3"
+    with LedgerDatabase(db_path) as db:
+        uow = LedgerUnitOfWork(db)
+        active_id = _make_db_product(uow, suffix="active", state=SkuState.LISTED)
+        analyzed_id = _make_db_product(uow, suffix="pending", state=SkuState.ANALYZED)
+
+        assert qa_main(["--db", str(db_path)]) == 0
+        active_output = capsys.readouterr().out  # type: ignore[attr-defined]
+        assert f"{active_id} / listing" in active_output
+        assert analyzed_id not in active_output
+
+        assert qa_main(["--db", str(db_path), "--include-analyzed"]) == 0
+        included_output = capsys.readouterr().out  # type: ignore[attr-defined]
+        assert f"{active_id} / listing" in included_output
+        assert f"{analyzed_id} / ANALYZED" in included_output
+        assert "검사 상품 2건" in included_output

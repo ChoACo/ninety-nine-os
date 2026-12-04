@@ -141,13 +141,15 @@ def _workbook_products(path: Path) -> list[ProductRecord]:
         workbook.close()
 
 
-def _database_products(path: Path) -> list[ProductRecord]:
-    """Read active Bunjang listings with SQLite's read-only mode."""
+def _database_products(
+    path: Path, *, include_analyzed: bool = False
+) -> list[ProductRecord]:
+    """Read active listings and, when requested or needed, analyzed SKUs read-only."""
     uri = f"{path.resolve().as_uri()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     try:
-        rows = connection.execute(
+        active_rows = connection.execute(
             """
             SELECT s.sku_id, s.title, s.description, s.brand, s.category,
                    s.material, s.gender_target, s.attributes_json,
@@ -159,32 +161,70 @@ def _database_products(path: Path) -> list[ProductRecord]:
             """
         ).fetchall()
         products: list[ProductRecord] = []
-        for row in rows:
-            attributes = json.loads(str(row["attributes_json"]))
-            if not isinstance(attributes, dict):
-                raise ValueError(f"SKU {row['sku_id']}의 attributes_json이 객체가 아닙니다.")
-            tags = build_bunjang_hashtags(
-                brand=row["brand"],
-                category=row["category"],
-                title=row["title"],
-                material=row["material"],
-                features=attributes.get("features", ()),
-                gender_target=row["gender_target"],
-                hashtags=attributes.get("hashtags", ()),
-            )
+        active_sku_ids = {str(row["sku_id"]) for row in active_rows}
+        for row in active_rows:
             products.append(
-                ProductRecord(
-                    product_id=f"{row['sku_id']} / listing {row['listing_id']}",
-                    title=str(row["title"]),
-                    description=str(row["description"]),
-                    price_krw=int(row["listed_price_krw"]),
-                    tags=" ".join(f"#{tag}" for tag in tags),
-                    brand=str(row["brand"]),
+                _product_from_row(
+                    row,
+                    price=int(row["listed_price_krw"]),
+                    listing_id=str(row["listing_id"]),
                 )
             )
+
+        if include_analyzed or not active_rows:
+            if not active_rows:
+                print(
+                    "안내: ACTIVE 번개장터 리스팅이 없어 ANALYZED 등록 대기 상품을 검사합니다."
+                )
+            analyzed_rows = connection.execute(
+                """
+                SELECT sku_id, title, description, brand, category,
+                       material, gender_target, attributes_json,
+                       base_list_price_krw
+                FROM skus
+                WHERE state = 'ANALYZED'
+                ORDER BY sku_code;
+                """
+            ).fetchall()
+            for row in analyzed_rows:
+                if str(row["sku_id"]) in active_sku_ids:
+                    continue
+                products.append(
+                    _product_from_row(
+                        row,
+                        price=int(row["base_list_price_krw"]),
+                        listing_id=None,
+                    )
+                )
         return products
     finally:
         connection.close()
+
+
+def _product_from_row(
+    row: sqlite3.Row, *, price: int, listing_id: str | None
+) -> ProductRecord:
+    attributes = json.loads(str(row["attributes_json"]))
+    if not isinstance(attributes, dict):
+        raise ValueError(f"SKU {row['sku_id']}의 attributes_json이 객체가 아닙니다.")
+    tags = build_bunjang_hashtags(
+        brand=row["brand"],
+        category=row["category"],
+        title=row["title"],
+        material=row["material"],
+        features=attributes.get("features", ()),
+        gender_target=row["gender_target"],
+        hashtags=attributes.get("hashtags", ()),
+    )
+    suffix = f" / listing {listing_id}" if listing_id is not None else " / ANALYZED"
+    return ProductRecord(
+        product_id=f"{row['sku_id']}{suffix}",
+        title=str(row["title"]),
+        description=str(row["description"]),
+        price_krw=price,
+        tags=" ".join(f"#{tag}" for tag in tags),
+        brand=str(row["brand"]),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -194,6 +234,11 @@ def _build_parser() -> argparse.ArgumentParser:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--db", type=Path, help="검사할 SQLite 원장 DB 경로")
     source.add_argument("--xlsx", type=Path, help="검사할 번개장터 배치 .xlsx 경로")
+    parser.add_argument(
+        "--include-analyzed",
+        action="store_true",
+        help="ACTIVE 리스팅과 함께 ANALYZED 등록 대기 SKU도 검사",
+    )
     return parser
 
 
@@ -209,7 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             db_path = args.db or StorageConfig.load().ledger_db_path
             if not db_path.is_file():
                 parser.error(f"원장 DB를 찾을 수 없습니다: {db_path}")
-            products = _database_products(db_path)
+            products = _database_products(db_path, include_analyzed=args.include_analyzed)
     except (OSError, sqlite3.Error, ValueError, OverflowError, json.JSONDecodeError) as exc:
         print(f"QA 실행 실패: {exc}", file=sys.stderr)
         return 2
@@ -218,12 +263,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("검사할 번개장터 상품 데이터가 없습니다.", file=sys.stderr)
         return 2
 
-    print(f"{'상품':<42} | {'결과':<4} | 사유")
-    print("-" * 100)
+    print(f"{'상품':<60} | {'결과':<4} | 사유")
+    print("-" * 118)
     violation_count = 0
     for product in products:
         issues = validate_product(product)
-        label = product.product_id[:42]
+        label = product.product_id[:60]
         if issues:
             violation_count += len(issues)
             for issue in issues:

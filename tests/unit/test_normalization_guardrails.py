@@ -70,6 +70,14 @@ def test_product_title_removes_category_paths_duplicate_size_and_truncates_by_wo
     assert "130사이즈" not in normalized
     assert normalized.count("130") == 1
     assert normalize_product_title("[M] 럭키슈에뜨 반팔 티셔츠 M") == "[M] 럭키슈에뜨 반팔 티셔츠"
+    assert normalize_product_title(
+        "[M] 럭키슈에뜨 여성 반팔 티셔츠 M 상의"
+    ) == "[M] 럭키슈에뜨 여성 반팔 티셔츠 상의"
+    assert normalize_product_title(
+        "[L] Boxfresh L 사이즈 필드 재킷"
+    ) == "[L] Boxfresh 필드 재킷"
+    assert normalize_product_title("[M] MCM M 필드 재킷 110") == "[M] MCM 필드 재킷 110"
+    assert normalize_product_title("[100] 아동 재킷 110 1000 100") == "[100] 아동 재킷 110 1000"
     assert normalize_product_title("[11-12세] 키즈 점퍼 11-12세") == "[11-12세] 키즈 점퍼"
     assert normalize_product_title("[100] 아동 티셔츠 100사이즈") == "[100] 아동 티셔츠"
 

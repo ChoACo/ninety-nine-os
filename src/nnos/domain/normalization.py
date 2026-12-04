@@ -156,19 +156,16 @@ def normalize_product_title(value: object, *, max_length: int = 40) -> str:
         text = text.split(">", 1)[0].rstrip(" \t-–|/,·:")
         text = _CATEGORY_PATH_ROOT_RE.sub("", text).strip(" \t-–|/,·:")
 
-    # Keep a leading editorial size marker, but remove the same terminal size
-    # token when the source title duplicated it (e.g. ``[M] ... M``).
+    # Keep a leading editorial size marker, but remove repeated copies of that
+    # exact standalone size anywhere else in the title (e.g. ``[M] ... M``).
     leading_size = re.match(r"^\[\s*([^\]]+)\s*\]\s+", text)
     if leading_size:
-        marker = _title_size_key(leading_size.group(1))
-        suffix = re.search(
-            r"\s+((?:\d{1,3}\s*[-–]\s*\d{1,3}\s*세)|"
-            r"(?:\d{2,3}\s*사이즈)|(?:2XS|XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)|\d{1,3})\s*$",
-            text,
-            re.IGNORECASE,
-        )
-        if suffix and marker and _title_size_key(suffix.group(1)) == marker:
-            text = text[: suffix.start()].rstrip()
+        duplicate_pattern = _marked_size_token_pattern(leading_size.group(1))
+        if duplicate_pattern is not None:
+            text = (
+                text[: leading_size.end()]
+                + duplicate_pattern.sub(" ", text[leading_size.end() :])
+            )
 
     numbered_sizes = {match.group(1) for match in _NUMBERED_SIZE_LABEL_RE.finditer(text)}
     for number in numbered_sizes:
@@ -200,6 +197,40 @@ def _title_size_key(value: str) -> str:
     compact = re.sub(r"\s+", "", value).casefold()
     compact = re.sub(r"사이즈$", "", compact)
     return compact
+
+
+def _marked_size_token_pattern(value: str) -> re.Pattern[str] | None:
+    """Build a whole-token matcher only for recognized garment-size markers."""
+    marker = _title_size_key(value)
+    age_range = re.fullmatch(r"(\d{1,3})[-–~](\d{1,3})세", marker)
+    if age_range:
+        token = (
+            rf"{age_range.group(1)}\s*[-–~]\s*{age_range.group(2)}\s*세"
+        )
+    elif re.fullmatch(r"\d{1,3}", marker):
+        token = re.escape(marker)
+    elif marker in {
+        "2xs",
+        "xxs",
+        "xs",
+        "s",
+        "m",
+        "l",
+        "xl",
+        "xxl",
+        "2xl",
+        "3xl",
+        "4xl",
+        "free",
+        "onesize",
+    }:
+        token = re.escape(marker)
+    else:
+        return None
+    return re.compile(
+        rf"(?<![\w])(?:{token})(?:\s*사이즈)?(?![\w])",
+        re.IGNORECASE,
+    )
 
 
 def preserve_printed_size(value: object, source: object) -> str:
