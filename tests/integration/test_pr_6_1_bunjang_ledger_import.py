@@ -171,6 +171,41 @@ def test_reconcile_bunjang_sku_codes_updates_only_without_pid_collision(
     assert result["conflict_count"] == 1
 
 
+def test_legacy_bunjang_title_is_backfilled_from_media_metadata(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    media_dir = tmp_path / "456217261_recovered"
+    image = _write_image(media_dir / "01.jpg")
+    (media_dir / "metadata.json").write_text(
+        json.dumps({"pid": "456217261", "title": "원래 번개장터 상품명"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.create_sku(
+        sku_code="NN-LEGACY-TITLE",
+        content_uid="legacy-title-content",
+        state=SkuState.LISTED,
+        title="편집된 마스터 상품명",
+    )
+    repository.add_media(
+        sku_id=sku.sku_id,
+        original_path=str(image),
+        original_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+        is_primary=True,
+    )
+    runtime = _runtime(ledger_db)
+
+    resolved_sku, search_title = runtime._resolve_bunjang_remote_title(
+        sku, repository
+    )
+
+    saved = repository.get_sku(sku.sku_id)
+    assert search_title == "원래 번개장터 상품명"
+    assert resolved_sku.attributes["bunjang_remote_title"] == search_title
+    assert saved is not None
+    assert saved.attributes["bunjang_remote_title"] == search_title
+
+
 def test_listed_bunjang_sku_stays_listed_and_tracks_studio_changes(
     ledger_db: LedgerDatabase, tmp_path: Path
 ) -> None:

@@ -564,6 +564,7 @@ class NnosRuntime:
                 skipped.append(sku_id)
                 report_done(sku_id)
                 continue
+            sku, _remote_title = self._resolve_bunjang_remote_title(sku, skus)
             listing = sku_listings[0]
             adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
             if not isinstance(adapter, BunjangAdapter):
@@ -698,6 +699,57 @@ class NnosRuntime:
             "skipped_sku_ids": skipped,
         }
 
+    @staticmethod
+    def _resolve_bunjang_remote_title(
+        sku: Sku, repository: SkuRepository
+    ) -> tuple[Sku, str]:
+        """Resolve a safe Proshop title-search term and persist recovered metadata."""
+        current = sku.attributes.get("bunjang_remote_title")
+        if isinstance(current, str) and current.strip():
+            return sku, current.strip()
+
+        metadata_title: str | None = None
+        checked_metadata: set[Path] = set()
+        for media in repository.list_media(sku.sku_id):
+            for raw_path in (media.original_path, media.studio_path):
+                if not raw_path:
+                    continue
+                metadata_path = Path(raw_path).parent / "metadata.json"
+                if metadata_path in checked_metadata:
+                    continue
+                checked_metadata.add(metadata_path)
+                if not metadata_path.is_file():
+                    continue
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(metadata, dict):
+                    continue
+                raw_title = metadata.get("title")
+                if isinstance(raw_title, str) and raw_title.strip():
+                    metadata_title = raw_title.strip()
+                    break
+            if metadata_title is not None:
+                break
+
+        if metadata_title is not None:
+            attributes = dict(sku.attributes)
+            attributes["bunjang_remote_title"] = metadata_title
+            updated = repository.update_sku(
+                sku.sku_id,
+                expected_lock_version=sku.lock_version,
+                attributes=attributes,
+            )
+            return updated, metadata_title
+
+        fallback_title = sku.brand.strip() or sku.title.strip()
+        if fallback_title:
+            attributes = dict(sku.attributes)
+            attributes["bunjang_remote_title"] = fallback_title
+            sku = replace(sku, attributes=attributes)
+        return sku, fallback_title
+
     def set_bunjang_hidden_batch(
         self,
         sku_ids: list[str],
@@ -732,6 +784,7 @@ class NnosRuntime:
             if sku is None or not targets:
                 skipped.append(sku_id)
                 continue
+            sku, remote_title = self._resolve_bunjang_remote_title(sku, skus)
             for listing in targets:
                 adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
                 if not isinstance(adapter, BunjangAdapter):
@@ -750,7 +803,6 @@ class NnosRuntime:
                 if batch is None:
                     batch = []
                     adapter_batches.append((adapter, batch))
-                remote_title = sku.attributes.get("bunjang_remote_title")
                 batch.append(
                     replace(
                         listing,
@@ -904,9 +956,10 @@ class NnosRuntime:
                     batch = []
                     adapter_batches.append((adapter, batch))
                 sku = skus.get_sku(sku_id)
-                remote_title = (
-                    sku.attributes.get("bunjang_remote_title") if sku is not None else None
-                )
+                if sku is not None:
+                    sku, remote_title = self._resolve_bunjang_remote_title(sku, skus)
+                else:
+                    remote_title = None
                 batch.append(
                     replace(
                         listing,

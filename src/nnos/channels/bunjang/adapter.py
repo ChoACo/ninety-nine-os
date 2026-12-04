@@ -2886,7 +2886,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 "(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() "
                 "!== previous && /총\\s*\\d+\\s*개\\s*중\\s*\\d+\\s*[-–]\\s*\\d+/.test("
                 "el.innerText || el.textContent || ''))",
-                counter_text,
+                arg=counter_text,
                 timeout=8_000,
             )
         else:

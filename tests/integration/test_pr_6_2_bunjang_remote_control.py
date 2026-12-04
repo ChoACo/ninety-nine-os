@@ -283,8 +283,12 @@ class _ProshopPage:
                 0, self.image_done_remaining_ms - milliseconds
             )
 
-    def wait_for_function(self, *_args: object, **_kwargs: object) -> None:
-        return
+    def wait_for_function(
+        self, _expression: str, *, arg: object, timeout: int
+    ) -> None:
+        assert isinstance(arg, str)
+        assert timeout == 8_000
+        self.events.append(f"wait-for-function:{arg}")
 
     @contextmanager
     def expect_response(self, predicate: Any, *, timeout: int) -> Iterator[Any]:
@@ -1457,7 +1461,7 @@ def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_fla
     assert page.events.count("filter:숨김") == 1
     assert page.events.count("filter:숨김해제") == 1
     assert page.events.index("filter:숨김") < page.events.index("filter:숨김해제")
-    assert page.events.count("search") == 2
+    assert page.events.count("search") == 6
     assert page.save_clicks == 1
     assert page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
@@ -1584,6 +1588,43 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     assert page.all_rows[0].title == "원장 상품 TITLE-01"
     assert page.all_rows[1].title == remote_title
     assert f"title-search-fill:{remote_title}" in page.events
+
+
+def test_legacy_sku_brand_is_used_as_transient_title_search_fallback(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TITLE-BRAND-FALLBACK",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        brand="브랜드 검색 폴백",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = "브랜드 검색 폴백 원격 상품명"
+    page.all_rows[0].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    saved = repository.get_sku(sku_id)
+    assert result["applied_sku_ids"] == [sku_id]
+    assert "title-search-fill:브랜드 검색 폴백" in page.events
+    assert saved is not None
+    assert saved.attributes["bunjang_remote_title"] == saved.title
 
 
 def test_title_search_zero_results_clears_filter_and_falls_back_to_pages(
@@ -1750,6 +1791,9 @@ def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) ->
     ]
     assert all(row.hidden for row in page.all_rows if row.pid in pids)
     assert 1 <= page.events.count("next-page") <= 10
+    assert sum(
+        event.startswith("wait-for-function:") for event in page.events
+    ) == page.events.count("next-page")
 
 
 def test_bunjang_batch_pid_miss_is_not_a_reconciliation_quarantine(

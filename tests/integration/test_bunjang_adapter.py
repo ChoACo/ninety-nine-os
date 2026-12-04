@@ -919,7 +919,9 @@ def test_sync_sold_scans_all_management_pages() -> None:
         return {"total": 4, "start": start, "end": end, "text": f"총 4개 중 {start} - {end}"}
 
     page.evaluate = evaluate  # type: ignore[attr-defined]
-    page.wait_for_function = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    page.wait_for_function = (  # type: ignore[attr-defined]
+        lambda _expression, *, arg, timeout: None
+    )
     page.wait_for_timeout = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
     adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
 
