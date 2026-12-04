@@ -718,6 +718,8 @@ def test_publish_bunjang_batch_calls_adapter_once_and_lists_only_verified_items(
         first = repository.get_sku(sku_ids[0])
         second = repository.get_sku(sku_ids[1])
         assert first is not None and first.state == SkuState.LISTED
+        assert first.sku_code == "bulk-remote-1"
+        assert first.attributes["bunjang_remote_title"] == first.title
         assert second is not None and second.state == SkuState.ANALYZED
         saved = [ListingRepository(db).list_for_sku(sku_id) for sku_id in sku_ids]
         assert saved[0][0].listing_status == ListingStatus.ACTIVE
@@ -762,7 +764,8 @@ def test_publish_bunjang_batch_chunks_and_commits_each_chunk_success(
             listings = ListingRepository(db).list_for_sku(sku_id)
             assert len(listings) == 1
             assert listings[0].listing_status == ListingStatus.ACTIVE
-            assert listings[0].remote_listing_id == f"chunk-remote-{sku.sku_code}"
+            assert listings[0].remote_listing_id == sku.sku_code
+            assert sku.attributes["bunjang_remote_title"] == sku.title
         assert "성공 5벌" in message and "배치 3개" in message
 
 

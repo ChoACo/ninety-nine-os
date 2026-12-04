@@ -2190,7 +2190,12 @@ def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
             confirmation_texts.append(text), next(answers)
         )[1],
     )
-    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+    completion_messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, text: completion_messages.append(text),
+    )
 
     workspace.push_bunjang_selected_button.click()
     assert calls == []
@@ -2203,7 +2208,50 @@ def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
     assert "숨김 상태는 유지됩니다" in confirmation_texts[0]
     assert workspace.inventory_cards[selected_id].state_label.text() == "동기화됨"
     assert "동기화됨" in workspace.bunjang_sync_label.text()
+    assert "PID remote-PUSH-SELECTED · Studio item BUNJANG-PUSH-SELECTED" in completion_messages[0]
+    assert selected_id not in completion_messages[0]
     assert workspace.inventory_cards[other_id].state_label.text() == "미반영"
+    workspace.close()
+    _ = qapp
+
+
+def test_bunjang_failure_popup_uses_pid_and_title_not_internal_sku_id(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_linked_bunjang_sku(ledger_db, "PUSH-FAIL")
+
+    def fail_push(ids: list[str], **_kwargs: object) -> dict[str, object]:
+        return {
+            "applied_count": 0,
+            "failed_count": 1,
+            "skipped_count": 0,
+            "failed": [{"sku_id": ids[0], "error": "원격 검증 실패"}],
+        }
+
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        push_bunjang_updates_command=fail_push,
+    )
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, sku_id))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    completion_messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, text: completion_messages.append(text),
+    )
+
+    workspace.push_bunjang_selected_button.click()
+    _wait_for_background_task(workspace)
+
+    assert "PID remote-PUSH-FAIL · Studio item BUNJANG-PUSH-FAIL" in completion_messages[0]
+    assert "원격 검증 실패" in completion_messages[0]
+    assert sku_id not in completion_messages[0]
     workspace.close()
     _ = qapp
 

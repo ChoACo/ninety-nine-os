@@ -1280,9 +1280,7 @@ class StudioWorkspace(QWidget):
             return
         names: list[str] = []
         for sku_id in sku_ids:
-            sku = self._repository.get_sku(sku_id)
-            if sku is not None:
-                names.append(sku.title or sku_id)
+            names.append(self._bunjang_operator_label(sku_id))
         warning = (
             f"원격 PID가 연결된 번개장터 상품 {len(sku_ids)}건을 상품숨김 처리합니다.\n"
             "판매상태를 판매완료로 바꾸지 않습니다.\n\n"
@@ -1493,13 +1491,32 @@ class StudioWorkspace(QWidget):
             skipped = int(result.get("skipped_count", 0))
             failed = int(result.get("failed_count", 0))
             message = f"성공 {succeeded}건 · 스킵 {skipped}건 · 실패 {failed}건"
+            success_ids_key = {
+                "applied_count": "applied_sku_ids",
+                "changed_count": "changed_sku_ids",
+                "hidden_count": "hidden_sku_ids",
+                "deleted_count": "deleted_sku_ids",
+            }.get(success_key)
+            success_ids = result.get(success_ids_key, ()) if success_ids_key else ()
+            if isinstance(success_ids, (tuple, list)) and success_ids:
+                labels = [
+                    f"• {self._bunjang_operator_label(str(sku_id))}"
+                    for sku_id in success_ids[:10]
+                ]
+                if len(success_ids) > 10:
+                    labels.append(f"외 {len(success_ids) - 10}건")
+                message += "\n\n완료 상품:\n" + "\n".join(labels)
             failures = result.get("failed", ())
             if isinstance(failures, (tuple, list)) and failures:
-                reasons = [
-                    f"• {item.get('sku_id', '?')}: {item.get('error', '알 수 없는 오류')}"
-                    for item in failures[:10]
-                    if isinstance(item, Mapping)
-                ]
+                reasons: list[str] = []
+                for item in failures[:10]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    sku_id = str(item.get("sku_id", ""))
+                    label = self._bunjang_operator_label(sku_id) if sku_id else "?"
+                    reasons.append(
+                        f"• {label}: {item.get('error', '알 수 없는 오류')}"
+                    )
                 if len(failures) > 10:
                     reasons.append(f"외 {len(failures) - 10}건")
                 if reasons:
@@ -1509,6 +1526,24 @@ class StudioWorkspace(QWidget):
         self._start_background_task(
             f"{action_label} 대상 {len(ids)}벌 준비 중...", operation, finish
         )
+
+    def _bunjang_operator_label(self, sku_id: str) -> str:
+        sku = self._repository.get_sku(sku_id)
+        if sku is None:
+            return sku_id or "?"
+        remote_pid = next(
+            (
+                listing.remote_listing_id
+                for listing in ListingRepository(self._repository.db).list_for_sku(
+                    sku_id
+                )
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.remote_listing_id
+            ),
+            None,
+        )
+        pid = remote_pid or sku.attributes.get("bunjang_pid") or sku.sku_code
+        return f"PID {pid} · {sku.title}" if sku.title else f"PID {pid}"
 
     def _choose_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "촬영 폴더 불러오기")

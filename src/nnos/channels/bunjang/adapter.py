@@ -71,6 +71,7 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_SAVE_DONE_LABEL,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
+    PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
     SAVE_SELECTED_LABEL,
     SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
@@ -953,7 +954,67 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         columns = self._manage_edit_columns(page)
 
                         previous_signature: tuple[str, ...] | None = None
-                        for page_number in range(MAX_MANAGE_PAGES):
+                        title_searches = list(
+                            dict.fromkeys(
+                                str(
+                                    prepared.item.sku.attributes.get(
+                                        "bunjang_remote_title", ""
+                                    )
+                                ).strip()
+                                for prepared in pending.values()
+                                if str(
+                                    prepared.item.sku.attributes.get(
+                                        "bunjang_remote_title", ""
+                                    )
+                                ).strip()
+                            )
+                        ) if len(pending) <= 15 else []
+                        title_search_index = 0
+                        title_search_active = bool(title_searches)
+                        pagination_steps = 0
+                        if len(pending) >= 16:
+                            self._clear_manage_product_title_search(page)
+                        for _iteration in range(
+                            MAX_MANAGE_PAGES + len(title_searches) + 1
+                        ):
+                            used_title_search = False
+                            if title_search_active:
+                                if title_search_index >= len(title_searches):
+                                    self._clear_manage_product_title_search(page)
+                                    title_search_active = False
+                                    previous_signature = None
+                                    continue
+                                search_title = title_searches[title_search_index]
+                                title_search_index += 1
+                                has_small_result = self._search_manage_product_title(
+                                    page, search_title
+                                )
+                                rows = page.locator(MANAGE_ROWS_SELECTOR)
+                                visible_ids = [
+                                    self._manage_row_id(rows.nth(index), columns)
+                                    for index in range(rows.count())
+                                ]
+                                expected_title_pids = {
+                                    remote_id
+                                    for remote_id, prepared in pending.items()
+                                    if str(
+                                        prepared.item.sku.attributes.get(
+                                            "bunjang_remote_title", ""
+                                        )
+                                    ).strip()
+                                    == search_title
+                                }
+                                if (
+                                    not has_small_result
+                                    or not expected_title_pids.issubset(visible_ids)
+                                ):
+                                    self._clear_manage_product_title_search(page)
+                                    title_search_active = False
+                                    title_search_index = len(title_searches)
+                                    previous_signature = None
+                                    continue
+                                used_title_search = True
+
                             counter = self._manage_page_counter(page)
                             if counter is None:
                                 raise RuntimeError(
@@ -999,10 +1060,13 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     == expected_hidden_action
                                 ]
                                 if not page_items:
+                                    if used_title_search:
+                                        continue
                                     if end >= total:
                                         break
                                     self._advance_manage_page(page, counter_text)
-                                    if page_number == MAX_MANAGE_PAGES - 1:
+                                    pagination_steps += 1
+                                    if pagination_steps >= MAX_MANAGE_PAGES:
                                         raise RuntimeError(
                                             "편집모드 페이지 순회 안전 한도에 도달했습니다."
                                         )
@@ -1086,12 +1150,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
                             if not pending:
                                 break
+                            if used_title_search:
+                                continue
                             if end >= total:
                                 # The opposite hidden-status pass may contain
                                 # these remaining PIDs after a manual status change.
                                 break
                             self._advance_manage_page(page, counter_text)
-                            if page_number == MAX_MANAGE_PAGES - 1:
+                            pagination_steps += 1
+                            if pagination_steps >= MAX_MANAGE_PAGES:
                                 raise RuntimeError(
                                     "편집모드 페이지 순회 안전 한도에 도달했습니다."
                                 )
@@ -1255,8 +1322,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @staticmethod
     def _manage_row_id(row: Any, columns: Mapping[str, int]) -> str:
-        cells = row.locator(MANAGE_CELLS_SELECTOR)
-        return str(cells.nth(columns["상품번호"]).inner_text()).strip()
+        cell = BunjangAdapter._scroll_manage_cell(row, columns["상품번호"])
+        return str(cell.inner_text()).strip()
 
     @staticmethod
     def _wait_for_hidden_status_filter(page: Any) -> None:
@@ -1273,8 +1340,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
     def _row_hidden_action(row: Any, columns: Mapping[str, int]) -> str:
         if row is None:
             raise RuntimeError("숨김 상태를 기록할 PID 행이 없습니다.")
-        cell = row.locator(MANAGE_CELLS_SELECTOR).nth(
-            columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL]
+        cell = BunjangAdapter._scroll_manage_cell(
+            row, columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL]
         )
         hidden_selector = cell.locator(UNHIDE_PRODUCT_SELECTOR)
         hidden_text = cell.get_by_role(
@@ -1661,6 +1728,19 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         page_items: Sequence[_PreparedBunjangEdit],
         before_hidden: Mapping[str, str],
     ) -> None:
+        exit_button = page.get_by_role(
+            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+        )
+        try:
+            edit_mode_visible = exit_button.count() == 1 and bool(
+                exit_button.is_visible()
+            )
+        except Exception:
+            edit_mode_visible = False
+        if not edit_mode_visible:
+            self._verify_proshop_normal_view(page, page_items)
+            return
+
         deadline = time.monotonic() + self._verify_timeout_ms / 1000
         last_error: Exception | None = None
         while time.monotonic() < deadline:
@@ -1702,9 +1782,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 raise RuntimeError(
                     f"저장 후 PID {prepared.remote_id} 행을 현재 페이지에서 찾지 못했습니다."
                 )
-            cells = row.locator(MANAGE_CELLS_SELECTOR)
-            title = cells.nth(columns["상품명"]).locator(MANAGE_NAME_INPUT_SELECTOR)
-            price = cells.nth(columns["가격"]).locator(MANAGE_PRICE_INPUT_SELECTOR)
+            title_cell = self._scroll_manage_cell(row, columns["상품명"])
+            price_cell = self._scroll_manage_cell(row, columns["가격"])
+            title = title_cell.locator(MANAGE_NAME_INPUT_SELECTOR)
+            price = price_cell.locator(MANAGE_PRICE_INPUT_SELECTOR)
             if (
                 title.count() != 1
                 or title.input_value() != prepared.title
@@ -1715,7 +1796,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     f"저장 후 PID {prepared.remote_id}의 상품명/가격 반영 검증 실패"
                 )
             if verify_tags:
-                tags = self._tag_button_values(cells.nth(columns["검색태그"]))
+                tags = self._tag_button_values(
+                    self._scroll_manage_cell(row, columns["검색태그"])
+                )
                 expected_tag_set = {tag.casefold() for tag in prepared.tags}
                 actual_tag_set = {tag.casefold() for tag in tags}
                 if actual_tag_set != expected_tag_set:
@@ -1736,7 +1819,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         columns: Mapping[str, int],
         prepared: _PreparedBunjangEdit,
     ) -> None:
-        edit = row.locator(MANAGE_CELLS_SELECTOR).nth(columns["상품 설명"]).get_by_role(
+        cell = self._scroll_manage_cell(row, columns["상품 설명"])
+        edit = cell.get_by_role(
             "button", name="수정", exact=True
         )
         edit.click()
@@ -1760,7 +1844,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         columns: Mapping[str, int],
         prepared: _PreparedBunjangEdit,
     ) -> None:
-        edit = row.locator(MANAGE_CELLS_SELECTOR).nth(columns["이미지"]).get_by_role(
+        cell = self._scroll_manage_cell(row, columns["이미지"])
+        edit = cell.get_by_role(
             "button", name="수정", exact=True
         )
         edit.click()
@@ -1779,6 +1864,55 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError("상품 이미지 확인 모달의 닫기 버튼을 찾지 못했습니다.")
         close.click()
         self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
+
+    def _verify_proshop_normal_view(
+        self, page: Any, page_items: Sequence[_PreparedBunjangEdit]
+    ) -> None:
+        """Verify saved values from the read-only table after edit mode exits."""
+        headers = page.locator(MANAGE_HEADERS_SELECTOR)
+        if headers.count() == 0:
+            raise RuntimeError("저장 후 일반 보기 상품 테이블의 열을 확인하지 못했습니다.")
+        labels = [
+            headers.nth(index).inner_text().strip()
+            for index in range(headers.count())
+        ]
+        required = ("상품번호", "상품명", "가격", "상품 설명")
+        if any(labels.count(label) != 1 for label in required):
+            raise RuntimeError(
+                f"일반 보기 테이블의 검증 열을 확인하지 못했습니다: {labels!r}"
+            )
+        columns = {label: labels.index(label) for label in required}
+        for prepared in page_items:
+            row = self._find_manage_row(page, prepared.remote_id, columns)
+            if row is None:
+                raise RuntimeError(
+                    f"일반 보기에서 PID {prepared.remote_id} 행을 찾지 못했습니다."
+                )
+            title_cell = self._scroll_manage_cell(row, columns["상품명"])
+            price_cell = self._scroll_manage_cell(row, columns["가격"])
+            description_cell = self._scroll_manage_cell(row, columns["상품 설명"])
+            actual_title = " ".join(title_cell.inner_text().split())
+            actual_price = self._parse_krw(price_cell.inner_text())
+            actual_description = " ".join(description_cell.inner_text().split())
+            expected_description = " ".join(prepared.description.split())
+            if (
+                actual_title != prepared.title
+                or actual_price != prepared.price_krw
+                or actual_description != expected_description
+            ):
+                raise RuntimeError(
+                    f"일반 보기 저장값 불일치 PID {prepared.remote_id}: "
+                    f"상품명={actual_title!r}, 가격={actual_price}, "
+                    f"상품 설명 일치={actual_description == expected_description}"
+                )
+
+    @staticmethod
+    def _scroll_manage_cell(row: Any, index: int) -> Any:
+        cell = row.locator(MANAGE_CELLS_SELECTOR).nth(index)
+        scroll = getattr(cell, "scroll_into_view_if_needed", None)
+        if callable(scroll):
+            scroll()
+        return cell
 
     def set_listing_hidden(
         self, listing: ChannelListing, *, hidden: bool
@@ -1883,6 +2017,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         completed_pids: set[str] = set()
         previous_signature: tuple[str, ...] | None = None
         page_number = 0
+        title_pids: dict[str, set[str]] = {}
+        if len(by_pid) <= 15:
+            for pid, listing in by_pid.items():
+                title = listing.channel_payload.get("bunjang_remote_title")
+                if isinstance(title, str) and title.strip():
+                    title_pids.setdefault(title.strip(), set()).add(pid)
+        title_searches = list(title_pids)
+        title_search_index = 0
+        title_search_active = bool(title_searches)
         page: Any = None
         listener: Any = None
         dialog_accepted = False
@@ -1893,8 +2036,42 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 if not self._is_manage_url(page.url):
                     page.goto(BUNJANG_MANAGE_URL)
                 self._select_manage_hidden_filter(page, source_filter)
+                if len(by_pid) >= 16:
+                    self._clear_manage_product_title_search(page)
 
                 while page_number < MAX_MANAGE_PAGES:
+                    if completed_pids.issuperset(by_pid):
+                        break
+                    used_title_search = False
+                    if title_search_active:
+                        if title_search_index >= len(title_searches):
+                            self._clear_manage_product_title_search(page)
+                            title_search_active = False
+                            previous_signature = None
+                            continue
+                        search_title = title_searches[title_search_index]
+                        title_search_index += 1
+                        has_small_result = self._search_manage_product_title(
+                            page, search_title
+                        )
+                        search_rows = page.locator(MANAGE_ROWS_SELECTOR)
+                        search_columns = self._manage_columns(page)
+                        found_pids = {
+                            self._manage_row_id(search_rows.nth(index), search_columns)
+                            for index in range(search_rows.count())
+                        }
+                        if (
+                            not has_small_result
+                            or not title_pids[search_title].issubset(found_pids)
+                        ):
+                            self._clear_manage_product_title_search(page)
+                            title_search_active = False
+                            title_search_index = len(title_searches)
+                            previous_signature = None
+                            continue
+                        used_title_search = True
+                        previous_signature = None
+
                     if page.locator(MANAGE_TABLE_SELECTOR).count() == 0:
                         body = str(page.locator("body").inner_text())
                         if self._is_empty_manage_result(body):
@@ -2060,6 +2237,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             previous_signature = None
                             continue
 
+                    if used_title_search:
+                        continue
                     page_signature = tuple(signature)
                     counter = self._manage_page_counter(page)
                     if counter is None:
@@ -2217,6 +2396,48 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError("실제 상품 관리 화면의 검색하기 버튼을 찾지 못했습니다.")
         search_button.click()
         return cls._wait_for_manage_search_results(page)
+
+    @classmethod
+    def _search_manage_product_title(cls, page: Any, title: str) -> bool:
+        """Use the DOM-confirmed title filter; accept only 1-3 result rows."""
+        title_input = page.locator(PROSHOP_TITLE_SEARCH_INPUT_SELECTOR)
+        if title_input.count() != 1:
+            raise RuntimeError("프로상점 상품명 검색 입력칸을 정확히 하나 찾지 못했습니다.")
+        title_input.fill(title)
+        search_button = page.get_by_role("button", name="검색하기", exact=True)
+        if search_button.count() != 1:
+            raise RuntimeError("프로상점 검색하기 버튼을 정확히 하나 찾지 못했습니다.")
+        search_button.click()
+        if not cls._wait_for_manage_title_search_results(page):
+            return False
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        counter = cls._manage_page_counter(page)
+        total_matches = counter[0] if counter is not None else rows.count()
+        return 1 <= rows.count() <= 3 and total_matches <= 3
+
+    @classmethod
+    def _clear_manage_product_title_search(cls, page: Any) -> None:
+        title_input = page.locator(PROSHOP_TITLE_SEARCH_INPUT_SELECTOR)
+        if title_input.count() != 1:
+            raise RuntimeError("프로상점 상품명 검색 입력칸을 비우지 못했습니다.")
+        title_input.fill("")
+        search_button = page.get_by_role("button", name="검색하기", exact=True)
+        if search_button.count() != 1:
+            raise RuntimeError("프로상점 검색하기 버튼을 정확히 하나 찾지 못했습니다.")
+        search_button.click()
+        cls._wait_for_manage_title_search_results(page)
+
+    @staticmethod
+    def _wait_for_manage_title_search_results(page: Any) -> bool:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            body = str(page.locator("body").inner_text())
+            if BunjangAdapter._is_empty_manage_result(body):
+                return False
+            if page.locator(MANAGE_ROWS_SELECTOR).count() > 0:
+                return True
+            page.wait_for_timeout(200)
+        raise RuntimeError("상품명 검색 결과가 15초 안에 표시되지 않았습니다.")
 
     @staticmethod
     def _wait_for_manage_search_results(page: Any) -> bool:
@@ -2758,8 +2979,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         rows = page.locator(MANAGE_ROWS_SELECTOR)
         for index in range(rows.count()):
             row = rows.nth(index)
-            cells = row.locator(MANAGE_CELLS_SELECTOR)
-            if cells.nth(columns["상품번호"]).inner_text().strip() == remote_id:
+            cell = BunjangAdapter._scroll_manage_cell(row, columns["상품번호"])
+            if cell.inner_text().strip() == remote_id:
                 return row
         return None
 

@@ -40,6 +40,7 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_SAVE_DONE_LABEL,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
+    PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
     SAVE_SELECTED_LABEL,
     UNHIDDEN_STATUS_LABEL,
     VISIBLE_PRODUCT_HIDE_BUTTON_LABEL,
@@ -97,6 +98,7 @@ class _ProshopPage:
         image_done_enable_delay_ms: int = 0,
         image_initial_render_delay_ms: int = 0,
         clear_tag_display_after_save: bool = False,
+        exit_edit_mode_after_save: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -166,7 +168,10 @@ class _ProshopPage:
         self.pending_existing_images: list[str] = []
         self.uploaded_file_order: list[str] = []
         self.clear_tag_display_after_save = clear_tag_display_after_save
+        self.exit_edit_mode_after_save = exit_edit_mode_after_save
         self.last_save_response: Any | None = None
+        self.title_query = ""
+        self.search_result_pids: set[str] | None = None
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -178,6 +183,8 @@ class _ProshopPage:
             filtered = [row for row in self.all_rows if not row.hidden]
         else:
             filtered = list(self.all_rows)
+        if self.search_result_pids is not None:
+            filtered = [row for row in filtered if row.pid in self.search_result_pids]
         start = self.page_index * self.page_size
         return filtered[start : start + self.page_size]
 
@@ -185,11 +192,14 @@ class _ProshopPage:
     def filtered_row_count(self) -> int:
         if self.search_delay_remaining:
             return 0
+        rows = self.all_rows
         if self.hidden_filter == "숨김":
-            return sum(row.hidden for row in self.all_rows)
-        if self.hidden_filter == "숨김해제":
-            return sum(not row.hidden for row in self.all_rows)
-        return len(self.all_rows)
+            rows = [row for row in rows if row.hidden]
+        elif self.hidden_filter == "숨김해제":
+            rows = [row for row in rows if not row.hidden]
+        if self.search_result_pids is not None:
+            rows = [row for row in rows if row.pid in self.search_result_pids]
+        return len(rows)
 
     def locator(self, selector: str) -> _ProshopLocator:
         if selector in {
@@ -212,6 +222,8 @@ class _ProshopPage:
             return _ProshopLocator(self, "options")
         if selector == HIDDEN_STATUS_FILTER_SELECTOR:
             return _ProshopLocator(self, "hidden_filter_area")
+        if selector == PROSHOP_TITLE_SEARCH_INPUT_SELECTOR:
+            return _ProshopLocator(self, "title_search")
         if selector == "body":
             return _ProshopLocator(self, "body")
         if selector == PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR:
@@ -290,6 +302,8 @@ class _ProshopPage:
             self.page_index = 0
             self.edit_mode = False
             self.modal = None
+            self.title_query = ""
+            self.search_result_pids = None
             self.events.append("navigate-manage")
 
     def evaluate(self, expression: str, *_args: object) -> object:
@@ -368,6 +382,8 @@ class _ProshopLocator:
                 and self.page.search_delay_remaining == 0
             ) * len(HEADERS)
         if self.kind == "hidden_filter_area":
+            return 1
+        if self.kind == "title_search":
             return 1
         if self.kind == "headers":
             return int(self.page.search_delay_remaining == 0) * len(HEADERS)
@@ -602,6 +618,16 @@ class _ProshopLocator:
             self.page.page_index = 0
             for row in self.page.all_rows:
                 row.selected = False
+            filtered = self.page.all_rows
+            if self.page.hidden_filter == "숨김":
+                filtered = [row for row in filtered if row.hidden]
+            elif self.page.hidden_filter == "숨김해제":
+                filtered = [row for row in filtered if not row.hidden]
+            if self.page.title_query:
+                filtered = [
+                    row for row in filtered if self.page.title_query in row.title
+                ]
+            self.page.search_result_pids = {row.pid for row in filtered}
             self.page.search_delay_remaining = self.page.search_delay_ms
             self.page.events.append("search")
         elif name == PROSHOP_DESCRIPTION_DONE_LABEL:
@@ -649,6 +675,8 @@ class _ProshopLocator:
             self.page.server_rows = deepcopy(self.page.all_rows)
             self.page.save_clicks += 1
             self.page.modal = None
+            if self.page.exit_edit_mode_after_save:
+                self.page.edit_mode = False
             self.page.events.append("save-complete")
         elif name == "취소":
             self.page.modal = None
@@ -657,10 +685,13 @@ class _ProshopLocator:
             raise AssertionError(f"Uncaptured button click: {name}")
 
     def scroll_into_view_if_needed(self) -> None:
-        if self.kind != "cell" or HEADERS[self.index or 0] != "검색태그":
-            raise AssertionError("Scroll requested for a non-search-tag cell")
-        self.page.tag_cells_scrolled.add(self.target.pid)
-        self.page.events.append(f"tag-cell-scrolled:{self.target.pid}")
+        if self.kind != "cell":
+            raise AssertionError("Scroll requested for a non-cell locator")
+        label = HEADERS[self.index or 0]
+        self.page.events.append(f"cell-scrolled:{self.target.pid}:{label}")
+        if label == "검색태그":
+            self.page.tag_cells_scrolled.add(self.target.pid)
+            self.page.events.append(f"tag-cell-scrolled:{self.target.pid}")
 
     def count_or_length(self) -> int:
         return self.count()
@@ -731,6 +762,10 @@ class _ProshopLocator:
         raise AssertionError(f"input_value unsupported for {self.kind}")
 
     def fill(self, value: str) -> None:
+        if self.kind == "title_search":
+            self.page.title_query = value
+            self.page.events.append(f"title-search-fill:{value}")
+            return
         if self.kind == "field":
             row, field_name = self.target
             setattr(row, field_name, value)
@@ -948,6 +983,7 @@ def _add_sku_and_listing(
     status: ListingStatus = ListingStatus.ACTIVE,
     dirty_fields: list[str] | None = None,
     remote_id: str | None = None,
+    remote_title: str | None = None,
 ) -> tuple[str, ChannelListing]:
     attributes: dict[str, Any] = {
         "bunjang_hidden": status == ListingStatus.DELISTED,
@@ -955,6 +991,8 @@ def _add_sku_and_listing(
         "bunjang_dirty_fields": list(dirty_fields or []),
         "hashtags": ["데일리", "신상"],
     }
+    if remote_title is not None:
+        attributes["bunjang_remote_title"] = remote_title
     sku = SkuRepository(db).create_sku(
         sku_code=f"BJ-PR64-{suffix}",
         content_uid=f"pr64-{suffix}",
@@ -1513,6 +1551,154 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
     assert page.unhide_clicks == 0
     assert progress == [(1, 2, first_id), (2, 2, second_id)]
     assert page_commit_states == [(first_id, True), (second_id, True)]
+
+
+def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
+    ledger_db: Any,
+) -> None:
+    remote_title = "동일한 원격 상품명"
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TITLE-01",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+        remote_title=remote_title,
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = remote_title
+    page.all_rows[0].hidden = True
+    page.all_rows[1].pid = "900000099"
+    page.all_rows[1].title = remote_title
+    page.all_rows[1].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    assert result["applied_sku_ids"] == [sku_id]
+    assert page.all_rows[0].title == "원장 상품 TITLE-01"
+    assert page.all_rows[1].title == remote_title
+    assert f"title-search-fill:{remote_title}" in page.events
+
+
+def test_title_search_zero_results_clears_filter_and_falls_back_to_pages(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TITLE-FALLBACK",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+        remote_title="판매자가 바꾼 과거 상품명",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = "웹에서 수동으로 바뀐 이름"
+    page.all_rows[0].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    assert result["applied_sku_ids"] == [sku_id]
+    assert page.all_rows[0].title == "원장 상품 TITLE-FALLBACK"
+    assert "title-search-fill:판매자가 바꾼 과거 상품명" in page.events
+    assert "title-search-fill:" in page.events
+
+
+def test_hidden_batch_uses_remote_title_search_with_exact_pid(
+    ledger_db: Any,
+) -> None:
+    remote_title = "숨김 검색 대상 상품"
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="HIDE-TITLE",
+        status=ListingStatus.ACTIVE,
+        remote_id="900000001",
+        remote_title=remote_title,
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = remote_title
+    page.all_rows[0].hidden = False
+    page.all_rows[1].pid = "900000099"
+    page.all_rows[1].title = remote_title
+    page.all_rows[1].hidden = False
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.set_bunjang_hidden_batch([sku_id], hidden=True)
+
+    assert result["changed_count"] == 1
+    assert page.all_rows[0].hidden is True
+    assert page.all_rows[1].hidden is False
+    assert f"title-search-fill:{remote_title}" in page.events
+
+
+def test_delete_batch_clears_zero_result_title_search_and_falls_back(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="DELETE-TITLE",
+        remote_id="900000001",
+        remote_title="판매자가 바꾼 삭제 대상의 예전 제목",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = "웹에서 변경된 현재 제목"
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.delete_bunjang_remote_and_ledger([sku_id])
+
+    assert result["deleted_count"] == 1
+    assert all(row.pid != listing.remote_listing_id for row in page.all_rows)
+    assert "title-search-fill:판매자가 바꾼 삭제 대상의 예전 제목" in page.events
+    assert "title-search-fill:" in page.events
+
+
+def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="VIEW-01",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+    )
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert sku is not None
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        exit_edit_mode_after_save=True,
+    )
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.edit_mode is False
+    assert page.save_clicks == 1
+    assert page.all_rows[0].title == normalize_product_title(sku.title, max_length=40)
+    assert page.all_rows[0].price == f"{sku.base_list_price_krw:,}"
+    assert page.all_rows[0].description == sku.description
 
 
 def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) -> None:

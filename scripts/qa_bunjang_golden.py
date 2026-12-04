@@ -151,9 +151,9 @@ def _database_products(
     try:
         active_rows = connection.execute(
             """
-            SELECT s.sku_id, s.title, s.description, s.brand, s.category,
+            SELECT s.sku_id, s.sku_code, s.title, s.description, s.brand, s.category,
                    s.material, s.gender_target, s.attributes_json,
-                   l.listing_id, l.listed_price_krw
+                   l.remote_listing_id, l.listed_price_krw
             FROM channel_listings AS l
             JOIN skus AS s ON s.sku_id = l.sku_id
             WHERE l.channel_code = 'bunjang' AND l.listing_status = 'ACTIVE'
@@ -167,7 +167,12 @@ def _database_products(
                 _product_from_row(
                     row,
                     price=int(row["listed_price_krw"]),
-                    listing_id=str(row["listing_id"]),
+                    listing_id=(
+                        str(row["remote_listing_id"])
+                        if row["remote_listing_id"] is not None
+                        else None
+                    ),
+                    analyzed=False,
                 )
             )
 
@@ -178,7 +183,7 @@ def _database_products(
                 )
             analyzed_rows = connection.execute(
                 """
-                SELECT sku_id, title, description, brand, category,
+                SELECT sku_id, sku_code, title, description, brand, category,
                        material, gender_target, attributes_json,
                        base_list_price_krw
                 FROM skus
@@ -194,6 +199,7 @@ def _database_products(
                         row,
                         price=int(row["base_list_price_krw"]),
                         listing_id=None,
+                        analyzed=True,
                     )
                 )
         return products
@@ -202,7 +208,11 @@ def _database_products(
 
 
 def _product_from_row(
-    row: sqlite3.Row, *, price: int, listing_id: str | None
+    row: sqlite3.Row,
+    *,
+    price: int,
+    listing_id: str | None,
+    analyzed: bool,
 ) -> ProductRecord:
     attributes = json.loads(str(row["attributes_json"]))
     if not isinstance(attributes, dict):
@@ -216,9 +226,14 @@ def _product_from_row(
         gender_target=row["gender_target"],
         hashtags=attributes.get("hashtags", ()),
     )
-    suffix = f" / listing {listing_id}" if listing_id is not None else " / ANALYZED"
+    if listing_id is not None:
+        product_label = f"PID {listing_id} · {row['title']}"
+    elif analyzed:
+        product_label = f"{row['sku_code']} · {row['title']} / ANALYZED"
+    else:
+        product_label = f"{row['sku_code']} · {row['title']} / listing"
     return ProductRecord(
-        product_id=f"{row['sku_id']}{suffix}",
+        product_id=product_label,
         title=str(row["title"]),
         description=str(row["description"]),
         price_krw=price,

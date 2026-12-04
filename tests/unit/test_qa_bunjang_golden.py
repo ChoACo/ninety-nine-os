@@ -168,7 +168,8 @@ def test_bunjang_db_qa_falls_back_to_analyzed_when_no_active_listings(
         assert qa_main(["--db", str(db_path)]) == 0
         output = capsys.readouterr().out  # type: ignore[attr-defined]
         assert "ACTIVE 번개장터 리스팅이 없어 ANALYZED" in output
-        assert f"{sku_id} / ANALYZED" in output
+        assert "NN-QA-analyzed-only · Vintage Coat analyzed-only / ANALYZED" in output
+        assert sku_id not in output
         assert "위반 0건" in output
 
 
@@ -183,11 +184,13 @@ def test_bunjang_db_qa_include_analyzed_adds_pending_products(
 
         assert qa_main(["--db", str(db_path)]) == 0
         active_output = capsys.readouterr().out  # type: ignore[attr-defined]
-        assert f"{active_id} / listing" in active_output
+        assert "NN-QA-active · Vintage Coat active / listing" in active_output
+        assert active_id not in active_output
         assert analyzed_id not in active_output
 
         assert qa_main(["--db", str(db_path), "--include-analyzed"]) == 0
         included_output = capsys.readouterr().out  # type: ignore[attr-defined]
-        assert f"{active_id} / listing" in included_output
-        assert f"{analyzed_id} / ANALYZED" in included_output
+        assert "NN-QA-active · Vintage Coat active / listing" in included_output
+        assert "NN-QA-pending · Vintage Coat pending / ANALYZED" in included_output
+        assert active_id not in included_output and analyzed_id not in included_output
         assert "검사 상품 2건" in included_output

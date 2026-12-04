@@ -10,7 +10,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -628,6 +628,7 @@ class NnosRuntime:
                                 attributes = dict(item.sku.attributes)
                                 attributes["bunjang_sync_dirty"] = False
                                 attributes["bunjang_dirty_fields"] = []
+                                attributes["bunjang_remote_title"] = item.sku.title
                                 actual_hidden = outcome.metadata.get("actual_hidden")
                                 if isinstance(actual_hidden, bool):
                                     attributes["bunjang_hidden"] = actual_hidden
@@ -749,7 +750,20 @@ class NnosRuntime:
                 if batch is None:
                     batch = []
                     adapter_batches.append((adapter, batch))
-                batch.append(listing)
+                remote_title = sku.attributes.get("bunjang_remote_title")
+                batch.append(
+                    replace(
+                        listing,
+                        channel_payload={
+                            **listing.channel_payload,
+                            **(
+                                {"bunjang_remote_title": remote_title}
+                                if isinstance(remote_title, str) and remote_title.strip()
+                                else {}
+                            ),
+                        },
+                    )
+                )
 
         def commit_hidden_page(
             page_listings: Sequence[Any],
@@ -851,6 +865,7 @@ class NnosRuntime:
     ) -> dict[str, Any]:
         """Delete remote PIDs in page batches and remove only verified ledger rows."""
         listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
         selected = list(dict.fromkeys(sku_ids))
         deleted: list[str] = []
         failed: list[dict[str, str]] = []
@@ -888,7 +903,23 @@ class NnosRuntime:
                 if batch is None:
                     batch = []
                     adapter_batches.append((adapter, batch))
-                batch.append(listing)
+                sku = skus.get_sku(sku_id)
+                remote_title = (
+                    sku.attributes.get("bunjang_remote_title") if sku is not None else None
+                )
+                batch.append(
+                    replace(
+                        listing,
+                        channel_payload={
+                            **listing.channel_payload,
+                            **(
+                                {"bunjang_remote_title": remote_title}
+                                if isinstance(remote_title, str) and remote_title.strip()
+                                else {}
+                            ),
+                        },
+                    )
+                )
 
         def commit_deleted_page(
             page_listings: Sequence[Any],
@@ -2474,6 +2505,24 @@ class NnosRuntime:
                                 raise ValueError(
                                     f"등록 완료 상품이 사라졌습니다: {sku_id}"
                                 )
+                            attributes = dict(current.attributes)
+                            attributes["bunjang_pid"] = outcome.remote_listing_id
+                            attributes["bunjang_remote_title"] = current.title
+                            existing_pid_owner = repository.get_by_sku_code(
+                                outcome.remote_listing_id
+                            )
+                            target_sku_code = (
+                                current.sku_code
+                                if existing_pid_owner is not None
+                                and existing_pid_owner.sku_id != current.sku_id
+                                else outcome.remote_listing_id
+                            )
+                            repository.update_sku(
+                                sku_id,
+                                expected_lock_version=current.lock_version,
+                                sku_code=target_sku_code,
+                                attributes=attributes,
+                            )
                             target_state = (
                                 SkuState.ROTATING
                                 if current.state == SkuState.ROTATING
@@ -2523,7 +2572,14 @@ class NnosRuntime:
         if len(chunks) > 1:
             message += f" · 배치 {len(chunks)}개"
         if failures:
-            detail = " / ".join(f"{sku}: {reason}" for sku, reason in failures[:5])
+            details: list[str] = []
+            for sku_code, reason in failures[:5]:
+                sku = repository.get_by_sku_code(sku_code)
+                display = (
+                    f"{sku_code} · {sku.title}" if sku is not None and sku.title else sku_code
+                )
+                details.append(f"{display}: {reason}")
+            detail = " / ".join(details)
             if len(failures) > 5:
                 detail += f" / 외 {len(failures) - 5}건"
             message += f" · {detail}"

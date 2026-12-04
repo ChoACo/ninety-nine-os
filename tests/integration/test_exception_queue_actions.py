@@ -70,6 +70,9 @@ def test_manual_sold_confirmation_commits_and_hides_reconciled_listing(
     window = MissionControlWindow(ledger_db, view_model=vm)
     try:
         window._bind_snapshot(vm.read_snapshot())
+        visible_title = window.exceptions.list_widget.item(0).text()
+        assert "PID remote-RECON · HUD item RECON" in visible_title
+        assert sku_id not in visible_title
         _select_entry(window, f"listing:{listing_id}")
         window.exceptions.mark_sold_button.click()
         sold = SkuRepository(ledger_db).get_sku(sku_id)

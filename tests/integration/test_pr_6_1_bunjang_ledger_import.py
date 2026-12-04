@@ -108,11 +108,15 @@ def test_recovery_folders_import_one_to_one_and_are_idempotent(
 
     repository = SkuRepository(ledger_db)
     listings = ListingRepository(ledger_db)
-    for pid, sku_id in zip(expected_pids, sku_ids, strict=True):
+    for index, (pid, sku_id) in enumerate(
+        zip(expected_pids, sku_ids, strict=True), start=1
+    ):
         sku = repository.get_sku(str(sku_id))
         assert sku is not None
         assert sku.state == SkuState.LISTED
+        assert sku.sku_code == pid
         assert sku.attributes["bunjang_pid"] == pid
+        assert sku.attributes["bunjang_remote_title"] == f"메타 상품 {index}"
         assert sku.attributes["bunjang_hidden"] is True
         assert sku.attributes["bunjang_sync_dirty"] is False
         matching = [
@@ -136,6 +140,35 @@ def test_recovery_folders_import_one_to_one_and_are_idempotent(
     assert rerun["imported_count"] == 0
     assert rerun["skipped_existing"] == 3
     assert rerun["skipped_invalid"] == 0
+
+
+def test_reconcile_bunjang_sku_codes_updates_only_without_pid_collision(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    linked_id = _create_linked_listed_sku(ledger_db, tmp_path, "SYNC-1")
+    safe_linked_id = _create_linked_listed_sku(ledger_db, tmp_path, "SYNC-3")
+    repository = SkuRepository(ledger_db)
+    collision_owner = repository.create_sku(
+        sku_code="9002",
+        content_uid="bunjang-pid-collision-owner",
+        title="Existing owner",
+    )
+    # A code already owned by another row remains unchanged instead of
+    # violating the unique index.
+    with ledger_db.write_transaction() as conn:
+        conn.execute(
+            "UPDATE channel_listings SET remote_listing_id = '9002' "
+            "WHERE sku_id = ? AND channel_code = 'bunjang';",
+            (linked_id,),
+        )
+    result = repository.reconcile_bunjang_sku_codes()
+    linked = repository.get_sku(linked_id)
+    safe_linked = repository.get_sku(safe_linked_id)
+    assert linked is not None and linked.sku_code == "BJ-TEST-SYNC-1"
+    assert safe_linked is not None and safe_linked.sku_code == "9003"
+    assert repository.get_sku(collision_owner.sku_id).sku_code == "9002"  # type: ignore[union-attr]
+    assert result["updated_count"] == 1
+    assert result["conflict_count"] == 1
 
 
 def test_listed_bunjang_sku_stays_listed_and_tracks_studio_changes(

@@ -41,6 +41,7 @@ def _non_negative_int(value: object, *, field: str) -> int:
 
 
 _TEXT_FIELDS: dict[str, str] = {
+    "sku_code": "sku_code",
     "title": "title",
     "seo_title": "seo_title",
     "brand": "brand",
@@ -241,7 +242,7 @@ class SkuRepository:
                 return None
 
             sku = self.create_sku(
-                sku_code=f"BJ-{pid}",
+                sku_code=pid,
                 content_uid=f"bunjang-pid-{pid}",
                 state=SkuState.LISTED,
                 title=title,
@@ -250,6 +251,7 @@ class SkuRepository:
                 band_list_price_krw=price_krw,
                 attributes={
                     "bunjang_pid": pid,
+                    "bunjang_remote_title": title,
                     "bunjang_hidden": True,
                     "bunjang_sync_dirty": False,
                     "bunjang_dirty_fields": [],
@@ -274,6 +276,73 @@ class SkuRepository:
                 listing_status=ListingStatus.ACTIVE,
             )
             return sku.sku_id
+
+    def reconcile_bunjang_sku_codes(self) -> dict[str, int]:
+        """Align linked Bunjang SKU codes with unique remote PIDs when safe.
+
+        A SKU linked to multiple distinct PIDs is ambiguous and is left alone.
+        A PID already used as another SKU's master code is also left unchanged
+        to preserve the unique ``sku_code`` constraint and the existing record.
+        """
+        updated_count = 0
+        conflict_count = 0
+        ambiguous_count = 0
+        with self.db.write_transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.sku_id, s.sku_code, s.lock_version,
+                       l.remote_listing_id
+                FROM skus AS s
+                JOIN channel_listings AS l ON l.sku_id = s.sku_id
+                WHERE l.channel_code = ?
+                  AND l.remote_listing_id IS NOT NULL
+                  AND l.remote_listing_id != ''
+                ORDER BY s.sku_id, l.updated_at DESC, l.listing_id;
+                """,
+                (ChannelCode.BUNJANG.value,),
+            ).fetchall()
+            pids_by_sku: dict[str, set[str]] = {}
+            sku_rows: dict[str, sqlite3.Row] = {}
+            for row in rows:
+                sku_id = str(row["sku_id"])
+                pid = str(row["remote_listing_id"])
+                if pid.isdigit():
+                    pids_by_sku.setdefault(sku_id, set()).add(pid)
+                    sku_rows[sku_id] = row
+
+            for sku_id, pids in pids_by_sku.items():
+                if len(pids) != 1:
+                    ambiguous_count += 1
+                    continue
+                pid = next(iter(pids))
+                row = sku_rows[sku_id]
+                if str(row["sku_code"]) == pid:
+                    continue
+                collision = conn.execute(
+                    "SELECT 1 FROM skus WHERE sku_code = ? AND sku_id != ? LIMIT 1;",
+                    (pid, sku_id),
+                ).fetchone()
+                if collision is not None:
+                    conflict_count += 1
+                    continue
+                cursor = conn.execute(
+                    """
+                    UPDATE skus
+                    SET sku_code = ?, lock_version = lock_version + 1, updated_at = ?
+                    WHERE sku_id = ? AND lock_version = ?;
+                    """,
+                    (pid, kst_now_iso(), sku_id, int(row["lock_version"])),
+                )
+                if cursor.rowcount != 1:
+                    raise OptimisticLockError(
+                        f"Concurrent modification detected while reconciling {sku_id}"
+                    )
+                updated_count += 1
+        return {
+            "updated_count": updated_count,
+            "conflict_count": conflict_count,
+            "ambiguous_count": ambiguous_count,
+        }
 
     def mark_bunjang_sync_dirty(
         self, sku_id: str, changed_fields: Sequence[str]

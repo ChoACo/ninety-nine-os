@@ -30,6 +30,7 @@ MANAGE_ROWS_SELECTOR = 'table tbody tr[role="row"]'
 MANAGE_CELLS_SELECTOR = 'td[role="cell"]'
 MANAGE_ROW_CHECKBOX_SELECTOR = 'input[type="checkbox"][title="Toggle Row Selected"]'
 MANAGE_PRODUCT_ID_BUTTON_SELECTOR = 'td[role="cell"]:nth-child(2) button'
+PROSHOP_TITLE_SEARCH_INPUT_SELECTOR = 'input#name[placeholder="상품명을 입력하세요."]'
 MANAGE_NAME_INPUT_SELECTOR = 'input[name="name"]'
 MANAGE_PRICE_INPUT_SELECTOR = 'input[name="price"]'
 EDIT_MODE_LABEL = "편집모드"
@@ -110,6 +111,7 @@ __all__ = [
     "PROSHOP_TAG_INPUT_SELECTOR",
     "PROSHOP_MODAL_CLOSE_SELECTOR",
     "PROSHOP_SAVE_DONE_LABEL",
+    "PROSHOP_TITLE_SEARCH_INPUT_SELECTOR",
     "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",
     "PROSHOP_BULK_SAVE_API_PATH",
     "MANAGE_CELLS_SELECTOR",

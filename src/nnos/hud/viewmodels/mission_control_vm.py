@@ -280,7 +280,8 @@ class MissionControlViewModel(QObject):
             """
             SELECT l.listing_id, l.sku_id, l.channel_code, l.listed_price_krw,
                    l.listing_status,
-                   l.error_detail, l.channel_payload_json, s.sku_code
+                   l.error_detail, l.channel_payload_json, l.remote_listing_id,
+                   s.sku_code, s.title
             FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
             WHERE l.listing_status = 'RECONCILE_REQUIRED'
                OR (l.error_detail != '' AND l.listing_status NOT IN ('SOLD_HERE', 'DELISTED')
@@ -296,8 +297,9 @@ class MissionControlViewModel(QObject):
             """
             SELECT o.job_id, o.sku_id, o.listing_id, o.channel_code, o.job_type,
                    o.status,
-                   o.last_error, s.sku_code
+                   o.last_error, l.remote_listing_id, s.sku_code, s.title
             FROM outbox_jobs AS o JOIN skus AS s ON s.sku_id = o.sku_id
+            LEFT JOIN channel_listings AS l ON l.listing_id = o.listing_id
             WHERE (o.job_type IN ('DELIST', 'LIQUIDATE_DELIST')
                    AND (o.status = 'RECONCILE_REQUIRED' OR o.status = 'DEAD'
                         OR o.last_error != ''))
@@ -308,7 +310,7 @@ class MissionControlViewModel(QObject):
         bid_rows = conn.execute(
             """
             SELECT b.sku_id, b.highest_bid_krw, b.winning_bidder_name,
-                   b.winning_comment_text, b.winning_post_url, s.sku_code
+                   b.winning_comment_text, b.winning_post_url, s.sku_code, s.title
             FROM band_rotation_state AS b JOIN skus AS s ON s.sku_id = b.sku_id
             WHERE b.highest_bid_krw IS NOT NULL
               AND s.state NOT IN ('SOLD', 'LIQUIDATED')
@@ -326,11 +328,23 @@ class MissionControlViewModel(QObject):
                 if isinstance(payload, dict)
                 else ""
             )
+            sku_code = str(row["sku_code"])
+            title = str(row["title"] or "").strip()
+            operator_code = (
+                str(row["remote_listing_id"] or sku_code)
+                if str(row["channel_code"]) == "bunjang"
+                else sku_code
+            )
+            display_title = (
+                f"PID {operator_code} · {title}"
+                if str(row["channel_code"]) == "bunjang"
+                else f"{operator_code} · {title}"
+            ).strip(" ·")
             items.append(
                 ExceptionItem(
                     item_id=f"listing:{row['listing_id']}",
                     kind="listing",
-                    title=f"{row['sku_code']} · {row['channel_code']} listing",
+                    title=f"{display_title} · {row['channel_code']} listing",
                     sku_id=str(row["sku_id"]),
                     sku_code=str(row["sku_code"]),
                     listing_id=str(row["listing_id"]),
@@ -344,11 +358,18 @@ class MissionControlViewModel(QObject):
                 )
             )
         for row in outbox_rows:
+            title = str(row["title"] or "").strip()
+            code = str(row["sku_code"])
+            if str(row["channel_code"]) == "bunjang":
+                code = str(row["remote_listing_id"] or code)
+                display_title = f"PID {code} · {title}" if title else f"PID {code}"
+            else:
+                display_title = f"{code} · {title}" if title else code
             items.append(
                 ExceptionItem(
                     item_id=f"outbox:{row['job_id']}",
                     kind="outbox",
-                    title=f"{row['sku_code']} · {row['job_type']} job",
+                    title=f"{display_title} · {row['job_type']} job",
                     sku_id=str(row["sku_id"]),
                     sku_code=str(row["sku_code"]),
                     listing_id=(
@@ -368,11 +389,14 @@ class MissionControlViewModel(QObject):
             comment = str(row["winning_comment_text"] or "")
             post_url = str(row["winning_post_url"] or "")
             evidence = "\n".join(part for part in (bidder, comment, post_url) if part)
+            title = str(row["title"] or "").strip()
+            code = str(row["sku_code"])
+            display_title = f"{code} · {title}" if title else code
             items.append(
                 ExceptionItem(
                     item_id=f"bid:{row['sku_id']}",
                     kind="bid",
-                    title=f"{row['sku_code']} · 미확정 밴드 입찰",
+                    title=f"{display_title} · 미확정 밴드 입찰",
                     sku_id=str(row["sku_id"]),
                     sku_code=str(row["sku_code"]),
                     channel_code="band",
