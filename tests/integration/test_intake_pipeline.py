@@ -135,7 +135,15 @@ class FakeOpenRouter:
                 "gender_target": "MEN",
                 "category": "자켓",
                 "size": "L",
+                "size_source": "neck_tag",
                 "material": "면",
+                "measurements": {"chest_cm": 99, "length_cm": 88},
+                "measurement_source": "tape_measure",
+                "item_comment": (
+                    "카라와 포켓 플랩 디테일이 보입니다. "
+                    "균형 잡힌 실루엣이 돋보입니다."
+                ),
+                "styling": "데님 팬츠와 로퍼를 매치해 단정하게 연출할 수 있습니다.",
                 "condition": "사용감 적음",
                 "condition_notes": "양호",
                 "seo_title": "바버 자켓 L",
@@ -198,6 +206,9 @@ def test_intake_runs_local_then_intake_bucket_and_enqueues_all_channels(
         assert sku.state == SkuState.ANALYZED
         assert sku.base_list_price_krw == 55_000
         assert sku.title.startswith("[L] BARBOUR")
+        assert sku.measurements == {}
+        assert "Measurements" not in sku.description
+        assert "[ STYLING ]" in sku.description
         assert sku.attributes["ai_suggested_price_krw"] == 55_000
         assert sku.attributes["bunjang_category_id"] == 320300400
         listings = ListingRepository(db).list_for_sku(sku_id)

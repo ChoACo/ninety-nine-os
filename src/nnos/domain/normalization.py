@@ -156,6 +156,20 @@ def normalize_product_title(value: object, *, max_length: int = 40) -> str:
         text = text.split(">", 1)[0].rstrip(" \t-–|/,·:")
         text = _CATEGORY_PATH_ROOT_RE.sub("", text).strip(" \t-–|/,·:")
 
+    # Keep a leading editorial size marker, but remove the same terminal size
+    # token when the source title duplicated it (e.g. ``[M] ... M``).
+    leading_size = re.match(r"^\[\s*([^\]]+)\s*\]\s+", text)
+    if leading_size:
+        marker = _title_size_key(leading_size.group(1))
+        suffix = re.search(
+            r"\s+((?:\d{1,3}\s*[-–]\s*\d{1,3}\s*세)|"
+            r"(?:\d{2,3}\s*사이즈)|(?:2XS|XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)|\d{1,3})\s*$",
+            text,
+            re.IGNORECASE,
+        )
+        if suffix and marker and _title_size_key(suffix.group(1)) == marker:
+            text = text[: suffix.start()].rstrip()
+
     numbered_sizes = {match.group(1) for match in _NUMBERED_SIZE_LABEL_RE.finditer(text)}
     for number in numbered_sizes:
         if re.search(rf"(?<!\d){re.escape(number)}(?!\d)", _NUMBERED_SIZE_LABEL_RE.sub("", text)):
@@ -180,6 +194,20 @@ def normalize_product_title(value: object, *, max_length: int = 40) -> str:
     if shortened:
         return shortened.rstrip(" \t-–|/,·:")
     return text[:max_length].rstrip(" \t-–|/,·:")
+
+
+def _title_size_key(value: str) -> str:
+    compact = re.sub(r"\s+", "", value).casefold()
+    compact = re.sub(r"사이즈$", "", compact)
+    return compact
+
+
+def preserve_printed_size(value: object, source: object) -> str:
+    """Keep a legible printed garment size verbatim; never infer a replacement."""
+    if source not in {"neck_tag", "care_tag", "garment_print"}:
+        return "확인 필요"
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text or "확인 필요"
 
 
 def _brand_key(value: object) -> str:
@@ -421,7 +449,6 @@ def normalize_size(
     ):
         return "Free"
     evidence_text = " ".join(str(item or "") for item in evidence).upper()
-    current_text = str(current or "").strip().upper()
     if _is_bottom_category(category) and not re.search(
         r"\d+(?:[.,]\d+)?\s*(?:INCH|인치|[\"″])", raw, re.IGNORECASE
     ):
@@ -532,9 +559,6 @@ def normalize_size(
     }:
         return "Free"
     upper = raw.upper().replace("２", "2")
-    if "2XL" in current_text or re.search(r"(?<![A-Z0-9])2XL(?![A-Z0-9])", evidence_text):
-        if upper in {"XXL", "2XL", "2 XL"}:
-            return "2XL"
     alpha = re.search(
         r"(?<![A-Z0-9])(3XL|XXXL|2XL|XXL|XL|L|M|S|XS|XXS)(?![A-Z0-9])",
         upper,
@@ -657,5 +681,6 @@ __all__ = [
     "is_luxury_brand",
     "normalize_size",
     "normalize_product_title",
+    "preserve_printed_size",
     "remove_title_color_words",
 ]

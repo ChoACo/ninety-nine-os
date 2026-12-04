@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-DEFAULT_BUNJANG_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+BULK_UPLOAD_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+# Backwards-compatible name used by channel routing and existing integrations.
+DEFAULT_BUNJANG_URL = BULK_UPLOAD_URL
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
 IMAGE_UPLOAD_POPUP_MARKER = "image-upload?from=after-excel"
 PROSHOP_BULK_NAV_SELECTOR = 'nav a[href="/proshop/feature/mass-upload"]'
@@ -38,6 +40,7 @@ SOLD_STATUS_LABEL = "판매완료"
 __all__ = [
     "ADD_PHOTOS_LABEL",
     "BUNJANG_MANAGE_URL",
+    "BULK_UPLOAD_URL",
     "DEFAULT_BUNJANG_URL",
     "EDIT_MODE_EXIT_LABEL",
     "EDIT_MODE_LABEL",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -134,7 +135,21 @@ def test_manual_batch_export_splits_workbooks_and_matches_images(
         assert len(workbooks) == 1
         assert images_dir.is_dir()
         workbook_names = _image_names(workbooks[0])
+        workbook = load_workbook(workbooks[0], read_only=True, data_only=True)
+        try:
+            tag_rows = [
+                str(workbook.active.cell(row, 33).value or "").split()
+                for row in range(6, workbook.active.max_row + 1)
+            ]
+        finally:
+            workbook.close()
         assert len(workbook_names) == expected_size
+        assert len(tag_rows) == expected_size
+        assert all(
+            len(tags) == 5
+            and all(re.fullmatch(r"#[0-9A-Za-z가-힣]{1,9}", tag) for tag in tags)
+            for tags in tag_rows
+        )
         for names in workbook_names:
             assert names
             assert all((images_dir / name).is_file() for name in names)

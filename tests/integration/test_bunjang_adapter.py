@@ -20,6 +20,7 @@ from nnos.channels.bunjang.adapter import (
 )
 from nnos.channels.bunjang.exporter import stage_upload_bundle
 from nnos.channels.bunjang.selectors import (
+    BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
     EDIT_MODE_LABEL,
@@ -186,6 +187,7 @@ class _Page:
         self.context = self
         self.pages: list[_Page] = [self] if is_main else []
         self.register_clicks = 0
+        self.navigation: list[str] = []
 
     def content(self) -> str:
         return f"<p>총 {self.total}개</p>"
@@ -227,6 +229,7 @@ class _Page:
 
     def goto(self, url: str) -> None:
         self.url = url
+        self.navigation.append(url)
 
 
 class _FakeTransport:
@@ -405,6 +408,32 @@ def test_submit_false_uploads_verifies_and_never_clicks_register_button(
     assert outcomes[0].channel_payload["submit"] is False
     assert transport.page.total == 1
     assert transport.page.register_clicks == 0
+
+
+def test_submit_reads_manage_ids_only_after_bulk_upload_and_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    # Starting from the product-management view must not trigger an early read.
+    transport.page.url = BUNJANG_MANAGE_URL
+    reads: list[tuple[str, int, int]] = []
+
+    def managed_rows(
+        _adapter: BunjangAdapter, page: _Page, *, wait_for_rows: bool = False
+    ) -> list[tuple[str, str, int]]:
+        _ = wait_for_rows
+        reads.append((page.url, page.total, page.register_clicks))
+        page.goto(BUNJANG_MANAGE_URL)
+        return [("registered-1", "통합 테스트 맨투맨", 12_000)]
+
+    monkeypatch.setattr(BunjangAdapter, "_managed_product_rows", managed_rows)
+    outcomes = _adapter(tmp_path, transport).publish_batch((_request(image),), submit=True)
+
+    assert outcomes[0].succeeded and outcomes[0].verified
+    assert reads == [(BULK_UPLOAD_URL, 0, 1)]
+    assert transport.page.navigation == [BULK_UPLOAD_URL, BUNJANG_MANAGE_URL]
 
 
 @pytest.mark.parametrize("tamper", ["rows", "ah_filename"])

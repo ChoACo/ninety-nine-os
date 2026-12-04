@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
 from nnos.domain.normalization import remove_title_color_words
+from nnos.intelligence.openrouter_client import ensure_korean_catalog_copy
 from nnos.orchestrator.intake_pipeline import _catalog_title
 
 
@@ -57,6 +58,59 @@ def test_description_prints_only_confirmed_material_measurements_and_detected_ch
     assert "• Check : 왼쪽 소매에 작은 얼룩이 확인됩니다." in description
     assert "합배송 가능" not in description
     assert "검수 완료" not in description
+
+
+def test_ai_measurements_are_discarded_and_only_explicit_manual_values_print() -> None:
+    ai_data = ensure_korean_catalog_copy(
+        {
+            "measurements": {"chest_cm": 99, "length_cm": 88},
+            "measurement_source": "tape_measure",
+        }
+    )
+    assert ai_data["measurements"] is None
+    assert ai_data["measurement_source"] == "none"
+    description = format_ninety_nine_description(
+        brand="브랜드",
+        size="M",
+        condition="사용감 적음",
+        measurements=ai_data["measurements"],
+        item_comment=(
+            "사진에서 확인되는 카라와 단추 디테일이 돋보입니다. "
+            "정돈된 실루엣이 인상적입니다."
+        ),
+    )
+    assert "Measurements" not in description
+    manual = format_ninety_nine_description(
+        brand="브랜드",
+        size="M",
+        condition="사용감 적음",
+        measurements={"chest_cm": 51},
+        item_comment=(
+            "사진에서 확인되는 카라와 단추 디테일이 돋보입니다. "
+            "정돈된 실루엣이 인상적입니다."
+        ),
+    )
+    assert "• Measurements : 가슴단면 51cm" in manual
+
+
+def test_forbidden_model_and_notice_copy_is_filtered_and_styling_is_added() -> None:
+    description = format_ninety_nine_description(
+        brand="럭키슈에뜨",
+        size="M",
+        condition="사용감 적음",
+        item_comment=(
+            "사진 속 모델은 옷을 착용하고 있습니다. "
+            "둥근 카라와 프릴 디테일이 사진에서 확인됩니다. "
+            "2010년대 제품으로 보입니다."
+        ),
+        styling_comment="데님 팬츠와 로퍼를 매치해 단정하게 연출할 수 있습니다.",
+    )
+    item_comment = description.split("[ ITEM COMMENT ]", 1)[1].split("[ STYLING ]", 1)[0]
+    assert "사진 속 모델은" not in item_comment
+    assert "2010년대" not in item_comment
+    assert "[ STYLING ]\n데님 팬츠와 로퍼" in description
+    assert "사진상으로 확인되는 부분은 없으나" not in description
+    assert "중고 의류 특성상 사용감이 있을 수 있습니다" not in description
 
 
 def test_description_wrapping_is_idempotent_and_vintage_signal_is_editorialized() -> None:

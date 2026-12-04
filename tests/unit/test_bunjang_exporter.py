@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -104,6 +105,11 @@ def test_official_workbook_has_35_columns_and_sorted_ah_filenames(tmp_path: Path
         assert sheet.cell(DATA_START_ROW, 2).value == 320210500
         assert sheet.cell(DATA_START_ROW, 25).value == 12500
         assert sheet.cell(DATA_START_ROW, 34).value == "front.jpg,detail.jpg"
+        tag_text = str(sheet.cell(DATA_START_ROW, 33).value)
+        tags = tag_text.split()
+        assert len(tags) == 5
+        assert all(tag.startswith("#") and 1 <= len(tag[1:]) <= 9 for tag in tags)
+        assert all(re.fullmatch(r"#[0-9A-Za-z가-힣]{1,9}", tag) for tag in tags)
         assert sheet.cell(DATA_START_ROW, 35).value == 1
         assert "\x01" not in str(sheet.cell(DATA_START_ROW, 24).value)
         assert len([sheet.cell(DATA_START_ROW, column).value for column in range(1, 36)]) == (
@@ -163,6 +169,7 @@ def test_stage_bundle_copies_files_and_ah_exactly_matches_staging(tmp_path: Path
     assert ah_names == {path.name for path in bundle.image_paths}
     assert {path.name: path.read_bytes() for path in (first, second)} == before
     assert all(path.parent == bundle.root / "images" for path in bundle.image_paths)
+    assert len(bundle.skus[0].attributes["hashtags"]) == 5
 
 
 def test_studio_shadow_front_is_first_exported_image_even_if_original_is_primary(

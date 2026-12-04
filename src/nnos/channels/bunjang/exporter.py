@@ -9,10 +9,12 @@ import sys
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
+from nnos.domain.catalog_copy import build_bunjang_hashtags
 from nnos.domain.categories import (
     BUNJANG_LEAVES_BY_ID,
     is_size_exempt_category,
@@ -183,8 +185,7 @@ def _format_sizes(
     unknown = bool(re.search(r"확인\s*(?:바람|필요|요망)|미확인|미상|^기타$", raw, re.I))
     if unknown and not exempt:
         raw = "기타"
-    aliases = {"XXS": "2XS", "XXL": "2XL", "XXXL": "3XL", "F": "Free", "FREE": "Free"}
-    tokens = [aliases.get(token.upper(), token) for token in re.split(r"[/()\s]+", raw) if token]
+    tokens = [token for token in re.split(r"[/()\s]+", raw) if token]
     for column, (category_ids, allowed) in size_options.items():
         if category_id in category_ids:
             result[column] = next((token for token in tokens if token in allowed), "기타")
@@ -201,7 +202,7 @@ def _tags(value: object) -> str:
     result: list[str] = []
     seen: set[str] = set()
     for item in values:
-        tag = re.sub(r"\s+", "", item.strip().lstrip("#"))[:9]
+        tag = re.sub(r"[^0-9A-Za-z가-힣]", "", item.strip().lstrip("#"))[:9]
         if tag and tag.casefold() not in seen:
             result.append(f"#{tag}")
             seen.add(tag.casefold())
@@ -270,6 +271,15 @@ def _official_row(
             title,
             flags=re.I,
         )
+    generated_tags = build_bunjang_hashtags(
+        brand=sku.brand,
+        category=sku.category,
+        title=title,
+        material=sku.material,
+        features=sku.attributes.get("features", ()),
+        gender_target=sku.gender_target,
+        hashtags=sku.attributes.get("hashtags", ()),
+    )
     filenames = [path.name for path, _ in _media_order(media, explicit_paths)]
     condition = sku.condition_grade.strip()
     if condition == "확인 필요" or condition not in CONDITION_CODES:
@@ -296,7 +306,7 @@ def _official_row(
         26: "별도",
         27: 3_500,
         30: "불가능",
-        33: _tags(sku.attributes.get("hashtags", [])),
+        33: _tags(generated_tags),
         34: _safe_text(",".join(dict.fromkeys(filenames))),
         35: 1,
     }
@@ -581,7 +591,21 @@ def stage_upload_bundle(
                 raise ValueError(f"사진은 10MB 이하여야 합니다: {candidate.name}")
             staged.append(candidate)
             product_paths.append(candidate)
-        skus.append(request.sku)
+        generated_tags = build_bunjang_hashtags(
+            brand=request.sku.brand,
+            category=request.sku.category,
+            title=request.title_override or request.sku.title,
+            material=request.sku.material,
+            features=request.sku.attributes.get("features", ()),
+            gender_target=request.sku.gender_target,
+            hashtags=request.sku.attributes.get("hashtags", ()),
+        )
+        skus.append(
+            replace(
+                request.sku,
+                attributes={**request.sku.attributes, "hashtags": generated_tags},
+            )
+        )
         paths_by_sku[request.sku.sku_id] = product_paths
         prices[request.sku.sku_id] = request.price_krw
         titles[request.sku.sku_id] = request.title_override or request.sku.title

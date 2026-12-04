@@ -24,6 +24,7 @@ from nnos.channels.bunjang.exporter import (
     stage_upload_bundle,
 )
 from nnos.channels.bunjang.selectors import (
+    BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
     DEFAULT_BUNJANG_URL,
     EDIT_MODE_EXIT_LABEL,
@@ -201,6 +202,16 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             }
             workbook_names: set[str] = set()
             for row_number, sku in zip(data_rows, bundle.skus, strict=True):
+                raw_tags = str(sheet.cell(row_number, 33).value or "").strip()
+                tags = raw_tags.split()
+                if (
+                    len(tags) != 5
+                    or any(re.fullmatch(r"#[0-9A-Za-z가-힣]{1,9}", tag) is None for tag in tags)
+                    or len({tag.casefold() for tag in tags}) != len(tags)
+                ):
+                    raise RuntimeError(
+                        f"번개장터 엑셀 AG{row_number} 태그 형식이 올바르지 않습니다: {raw_tags!r}"
+                    )
                 value = sheet.cell(row_number, 34).value
                 names = [
                     name.strip()
@@ -486,7 +497,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._validate_staged_excel(bundle)
         effective_submit = bool(submit) and not dry_run
         submitted = False
-        existing_managed: list[tuple[str, str, int]] | None = None
         page: Any | None = None
         phase = "전용 브라우저 연결"
         try:
@@ -510,18 +520,11 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     dialog_handler = handle_dialog
                     page.on("dialog", dialog_handler)
                 phase = "프로상점 로그인 및 일괄등록 화면 진입"
-                page.goto(DEFAULT_BUNJANG_URL)
+                page.goto(BULK_UPLOAD_URL)
                 wait_for_load_state = getattr(page, "wait_for_load_state", None)
                 if callable(wait_for_load_state):
                     wait_for_load_state("domcontentloaded", timeout=20_000)
                 self._wait_for_bulk_page(page)
-                if effective_submit:
-                    phase = "기존 상품번호 사전 확인"
-                    existing_managed = self._managed_product_rows(page)
-                    if existing_managed is not None:
-                        phase = "일괄등록 화면 재진입"
-                        page.goto(DEFAULT_BUNJANG_URL)
-                        self._wait_for_bulk_page(page)
                 total = self._queue_total(page)
                 rows = self._row_count(page)
                 if total not in (None, 0) or rows > 0:
@@ -582,13 +585,17 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         candidate.close()
                 published_at = kst_now_iso()
                 remote_ids: tuple[str, ...] | None = None
-                if existing_managed is not None:
+                if effective_submit:
+                    # Product IDs are read only after the bulk queue has been
+                    # submitted and confirmed empty. This intentionally fails
+                    # closed if a pre-existing identical listing makes matching
+                    # ambiguous; never leave the upload screen before submit.
                     after_managed = self._managed_product_rows(page, wait_for_rows=True)
                     if after_managed is None:
                         raise RuntimeError("번개장터 등록 결과의 상품번호를 확인하지 못했습니다.")
                     remote_ids = self._match_new_product_ids(
                         self._expected_workbook_products(bundle.excel_path, len(requests)),
-                        existing_managed,
+                        (),
                         after_managed,
                     )
                 if remote_ids is None:

@@ -123,6 +123,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
             "enum": ["tape_measure", "printed_size_chart", "none"],
         },
         "item_comment": {"type": "string", "maxLength": 600},
+        "styling": {"type": "string", "maxLength": 400},
         "vintage_tier": {"type": "string", "enum": ["standard", "semi_vintage", "archive"]},
         "vintage_signals": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
         "condition": {
@@ -167,6 +168,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "measurements",
         "measurement_source",
         "item_comment",
+        "styling",
         "vintage_tier",
         "vintage_signals",
         "condition",
@@ -231,9 +233,12 @@ INTAKE_CATALOG_PROMPT = (
     "치수표를 직접 읽을 수 있을 때만 수치를 기입하세요. 그 외에는 measurement_source를 'none', "
     "measurements를 null로 반환하고 눈대중으로 cm 실측을 절대 만들지 마세요. 근거가 줄자면 "
     "'tape_measure', 읽히는 인쇄 치수표면 'printed_size_chart'로 표시하세요. "
-    "절대 신체 치수나 핏만 보고 실측을 추정하지 마세요. item_comment는 사진으로 확인되는 "
-    "실루엣·봉제·로고·핏·스타일 무드 중심의 2~3문장 편집샵 코멘트로 작성하고, 소재를 "
-    "확인하지 못했으면 소재 언급을 하지 마세요. 상투 문구와 색상 설명은 금지합니다.\n"
+    "writing 분석 결과에는 measurements 수치를 절대 출력하지 말고 항상 null, "
+    "measurement_source는 none으로 설정하세요. 줄자 수동 입력은 작업실에서만 반영합니다. "
+    "item_comment는 사진에서 실제로 보이는 실루엣·패턴·카라·프릴·자수·단추 등 디자인 디테일 "
+    "중심으로 정확히 2문장 작성하세요. 옷걸이 촬영이므로 모델 언급, 사진에서 보이지 않는 소재, "
+    "사용감 공지 반복, 사진상 확인되지 않는다는 상투 문구, 근거 없는 제조 연도 추정은 금지합니다. "
+    "styling에는 하의·이너·아우터·신발을 활용한 실전 코디를 1~2문장 제안하세요.\n"
     "vintage_tier는 standard/semi_vintage/archive 중 고르고 vintage_signals에는 사진/OCR에서 "
     "확인한 근거만 기재합니다. 구형 목택·올드 로고·90s~00s 폰트·USA/Japan/Italy/UK/France "
     "원산지 택·울/캐시미어/모헤어/리얼 레더/구스다운/셀비지·헤리티지 아웃도어·디자이너 및 "
@@ -965,6 +970,7 @@ def _parse_strict_completion(
         # no evidence. Never infer provenance from the generated values themselves.
         parsed.setdefault("size_source", "none")
         parsed.setdefault("measurement_source", "none")
+        parsed.setdefault("styling", "")
 
     validate_against_schema(parsed, role_schema(role))
     if role in {"vision", "anchor", "writing"}:
@@ -983,6 +989,17 @@ def _is_korean_dominant(value: str) -> bool:
     latin_count = sum(("a" <= char.casefold() <= "z") for char in value)
     letter_count = hangul_count + latin_count
     return hangul_count >= 2 and letter_count > 0 and hangul_count / letter_count >= 0.25
+
+
+def _remove_forbidden_copy(value: object) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    prohibited = (
+        r"모델|사진상으로\s*확인되는\s*부분은\s*없으나|"
+        r"중고\s*의류\s*특성상\s*사용감이\s*있을\s*수\s*있습니다|(?:19|20)\d{2}\s*년대"
+    )
+    return re.sub(
+        rf"[^.!?。]*?(?:{prohibited})[^.!?。]*[.!?。]?", " ", text, flags=re.IGNORECASE
+    ).strip()
 
 
 def ensure_korean_catalog_copy(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -1021,6 +1038,26 @@ def ensure_korean_catalog_copy(data: Mapping[str, Any]) -> dict[str, Any]:
             "사진에서 확인되는 실루엣과 봉제 디테일을 중심으로 구성했습니다. "
             "실제 디테일은 등록 사진에서 확인해 주세요."
         )
+    if "item_comment" in normalized:
+        normalized["item_comment"] = _remove_forbidden_copy(normalized["item_comment"])
+        if not normalized["item_comment"]:
+            normalized["item_comment"] = (
+                "사진에서 실제로 보이는 실루엣과 패턴이 돋보입니다. "
+                "카라와 봉제 디테일이 아이템의 인상을 정돈합니다."
+            )
+    if "styling" in normalized and not _is_korean_dominant(str(normalized["styling"])):
+        normalized["styling"] = "데님 팬츠와 심플한 이너를 매치하면 디테일이 자연스럽게 살아납니다."
+    if "styling" in normalized:
+        normalized["styling"] = _remove_forbidden_copy(normalized["styling"])
+        if not normalized["styling"]:
+            normalized["styling"] = (
+                "데님 팬츠와 심플한 이너를 매치해 균형 있는 코디를 완성해 보세요."
+            )
+    # Writing analysis has no physical measurement tool. Ignore even schema-valid
+    # AI values here; only explicit studio edits may be used downstream.
+    if "measurements" in normalized:
+        normalized["measurements"] = None
+        normalized["measurement_source"] = "none"
     return normalized
 
 

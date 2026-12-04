@@ -96,9 +96,14 @@ def test_all_seven_role_schemas_are_strict_and_valid() -> None:
     assert "brand" in anchor_props
     assert "brand_evidence" in anchor_props
     assert set(band_props) == {"brand", "size", "size_evidence", "category"}
-    assert {"material", "measurements", "item_comment", "vintage_tier", "vintage_signals"} <= set(
-        writing_props
-    )
+    assert {
+        "material",
+        "measurements",
+        "item_comment",
+        "styling",
+        "vintage_tier",
+        "vintage_signals",
+    } <= set(writing_props)
     assert {"size_source", "measurement_source"} <= set(writing_props)
     assert writing_props["size_source"]["enum"] == [
         "neck_tag",

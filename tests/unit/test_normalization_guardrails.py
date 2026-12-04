@@ -21,6 +21,7 @@ from nnos.domain.normalization import (
     is_luxury_brand,
     normalize_product_title,
     normalize_size,
+    preserve_printed_size,
 )
 
 
@@ -68,6 +69,9 @@ def test_product_title_removes_category_paths_duplicate_size_and_truncates_by_wo
     assert "아동복" not in normalized
     assert "130사이즈" not in normalized
     assert normalized.count("130") == 1
+    assert normalize_product_title("[M] 럭키슈에뜨 반팔 티셔츠 M") == "[M] 럭키슈에뜨 반팔 티셔츠"
+    assert normalize_product_title("[11-12세] 키즈 점퍼 11-12세") == "[11-12세] 키즈 점퍼"
+    assert normalize_product_title("[100] 아동 티셔츠 100사이즈") == "[100] 아동 티셔츠"
 
     long_title = normalize_product_title(
         "브랜드 빈티지 아웃도어 기능성 바람막이 상품 상세 설명",
@@ -304,7 +308,7 @@ def test_unknown_size_on_a_garment_is_not_forced_to_free() -> None:
         ("프리사이즈", "", (), "Free"),
         ("FREE SIZE", "", (), "Free"),
         ("2XL", "2XL", (), "2XL"),
-        ("XXL", "2XL", (), "2XL"),
+        ("XXL", "2XL", (), "XXL"),
         ("XXL", "", (), "XXL"),
         ("L", "", (), "L"),
         ("34", "", (), "34"),
@@ -316,6 +320,12 @@ def test_general_size_normalization(
     raw: str, current: str, evidence: tuple[str, ...], expected: str
 ) -> None:
     assert normalize_size(raw, current=current, evidence=evidence) == expected
+
+
+def test_verified_printed_size_is_preserved_and_missing_tag_size_is_unknown() -> None:
+    assert preserve_printed_size("XXL", "neck_tag") == "XXL"
+    assert preserve_printed_size("M", "care_tag") == "M"
+    assert preserve_printed_size("XL", "none") == "확인 필요"
 
 
 @pytest.mark.parametrize(

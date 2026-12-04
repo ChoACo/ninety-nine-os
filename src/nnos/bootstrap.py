@@ -27,7 +27,11 @@ from nnos.channels.fruits.adapter import FruitsAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
 from nnos.config.secure_store import SecureStore, default_secure_store_path
-from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
+from nnos.domain.catalog_copy import (
+    build_bunjang_hashtags,
+    format_ninety_nine_description,
+    protect_vintage_price,
+)
 from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import (
     KST,
@@ -57,7 +61,7 @@ from nnos.domain.normalization import (
     canonical_brand,
     enforce_size_measurement_evidence,
     normalize_product_title,
-    normalize_size,
+    preserve_printed_size,
     remove_title_color_words,
 )
 from nnos.domain.uid import compute_item_uid
@@ -860,7 +864,6 @@ class NnosRuntime:
             paths = [Path(item.original_path) for item in originals]
             local_results: tuple[LocalPerceptionResult, ...] = ()
             result_by_path: dict[str, LocalPerceptionResult] = {}
-            ocr_texts: list[str] = []
             facts: list[dict[str, object]] = []
             analysis_bucket = BudgetBucket.INTAKE
 
@@ -949,7 +952,6 @@ class NnosRuntime:
                     }
                     for result in local_results
                 ]
-                ocr_texts = [result.ocr_text for result in local_results if result.ocr_text]
                 analysis_bucket = (
                     BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
                 )
@@ -1052,15 +1054,7 @@ class NnosRuntime:
             price = data.get("ai_suggested_price")
             brand = canonical_brand(str(data.get("brand") or current.brand))
             category = str(data.get("category") or current.category)
-            size = (
-                "확인 필요"
-                if data.get("size_source") == "none"
-                else normalize_size(
-                    str(data.get("size") or current.size),
-                    evidence=ocr_texts,
-                    category=category,
-                )
-            )
+            size = preserve_printed_size(data.get("size"), data.get("size_source"))
             category_id = resolve_category_id(
                 category, data.get("gender_target") or current.gender_target
             )
@@ -1149,11 +1143,23 @@ class NnosRuntime:
                 "llm_suggested_price_krw": llm_price_krw,
                 "vintage_tier": vintage_tier,
             }
-            measurements = data.get("measurements")
-            if data.get("measurement_source") == "none" or not isinstance(
-                measurements, dict
-            ):
-                measurements = None
+            # Only workroom-entered measurements have an approved provenance.
+            measurements = (
+                current.measurements
+                if current.attributes.get("measurements_source") == "manual"
+                else None
+            )
+            features_value = data.get("features")
+            features = features_value if isinstance(features_value, list) else []
+            hashtags = build_bunjang_hashtags(
+                brand=brand,
+                category=category,
+                title=title,
+                material=material,
+                features=features,
+                gender_target=data.get("gender_target") or current.gender_target,
+                hashtags=data.get("hashtags", current.attributes.get("hashtags", [])),
+            )
             description = format_ninety_nine_description(
                 brand=brand,
                 size=size,
@@ -1162,6 +1168,7 @@ class NnosRuntime:
                 measurements=measurements,
                 check=current.condition_notes,
                 item_comment=data.get("item_comment", ""),
+                styling_comment=data.get("styling", ""),
                 vintage_tier=vintage_tier,
                 vintage_signals=vintage_signals,
             )
@@ -1184,6 +1191,8 @@ class NnosRuntime:
                     "bunjang_price_evidence": price_evidence,
                     "vintage_tier": vintage_tier,
                     "vintage_signals": vintage_signals,
+                    "hashtags": hashtags,
+                    "measurements_source": current.attributes.get("measurements_source"),
                     "bunjang_category_id": category_id,
                     "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
                 },
@@ -1218,6 +1227,15 @@ class NnosRuntime:
         if current is None:
             raise ValueError(f"SKU not found: {sku_id}")
         fields = dict(fields)
+        if "measurements" in fields:
+            attributes_value = fields.get("attributes")
+            attributes = (
+                dict(attributes_value)
+                if isinstance(attributes_value, dict)
+                else dict(current.attributes)
+            )
+            attributes["measurements_source"] = "manual"
+            fields["attributes"] = attributes
         if "title" in fields:
             fields["title"] = remove_title_color_words(
                 fields["title"], fields.get("brand", current.brand)

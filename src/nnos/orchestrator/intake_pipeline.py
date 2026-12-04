@@ -18,7 +18,11 @@ from PIL import Image
 
 from nnos.channels.band.planner import next_band_schedule
 from nnos.config.paths import StorageConfig
-from nnos.domain.catalog_copy import format_ninety_nine_description, protect_vintage_price
+from nnos.domain.catalog_copy import (
+    build_bunjang_hashtags,
+    format_ninety_nine_description,
+    protect_vintage_price,
+)
 from nnos.domain.categories import (
     BUNJANG_LEAVES_BY_ID,
     is_size_exempt_category,
@@ -45,6 +49,7 @@ from nnos.domain.normalization import (
     canonical_brand,
     normalize_product_title,
     normalize_size,
+    preserve_printed_size,
     remove_title_color_words,
 )
 from nnos.domain.uid import compute_item_uid
@@ -599,10 +604,14 @@ class IntakePipeline:
         )
         brand = canonical_brand(_nonempty(ai_data.get("brand"), fallback_brand))
         category = _nonempty(ai_data.get("category"), fallback_category)
-        size = normalize_size(
-            _nonempty(ai_data.get("size"), fallback_size),
-            evidence=[item.ocr_text for item in perception if item.ocr_text],
-            category=category,
+        size = (
+            preserve_printed_size(ai_data.get("size"), ai_data.get("size_source"))
+            if paid_call
+            else normalize_size(
+                _nonempty(ai_data.get("size"), fallback_size),
+                evidence=[item.ocr_text for item in perception if item.ocr_text],
+                category=category,
+            )
         )
         gender = _gender_target(
             ai_data.get("gender_target"),
@@ -615,15 +624,23 @@ class IntakePipeline:
         condition = _nonempty(ai_data.get("condition"), "사용감 적음")
         condition_notes = _nonempty(ai_data.get("condition_notes"), "사진 기준 상태 확인")
         material = _nonempty(ai_data.get("material"), "")
-        measurements = (
-            ai_data.get("measurements", {})
-            if isinstance(ai_data.get("measurements", {}), Mapping)
-            else {}
-        )
+        # Writing-role vision has no physical ruler; ignore any AI measurements.
+        measurements: dict[str, Any] = {}
         vintage_tier = _nonempty(ai_data.get("vintage_tier"), "standard")
         vintage_signals = ai_data.get("vintage_signals", [])
         if not isinstance(vintage_signals, Sequence) or isinstance(vintage_signals, str):
             vintage_signals = []
+        features_value = ai_data.get("features")
+        features = features_value if isinstance(features_value, list) else []
+        hashtags = build_bunjang_hashtags(
+            brand=brand,
+            category=category,
+            title=title,
+            material=material,
+            features=features,
+            gender_target=gender,
+            hashtags=ai_data.get("hashtags", ()),
+        )
         description = format_ninety_nine_description(
             brand=brand,
             size=size,
@@ -632,6 +649,7 @@ class IntakePipeline:
             measurements=measurements,
             check=condition_notes,
             item_comment=ai_data.get("item_comment", ""),
+            styling_comment=ai_data.get("styling", ""),
             vintage_tier=vintage_tier,
             vintage_signals=vintage_signals,
         )
@@ -672,6 +690,8 @@ class IntakePipeline:
                 "intake_ai_skipped": skip_paid,
                 "vintage_tier": vintage_tier,
                 "vintage_signals": list(vintage_signals),
+                "hashtags": hashtags,
+                "measurements_source": None,
                 "ai_suggested_price_krw": recommended_price if paid_call else None,
                 "bunjang_category_id": resolve_category_id(category, gender),
                 "bunjang_category_path": (
