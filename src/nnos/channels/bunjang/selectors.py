@@ -63,6 +63,8 @@ PROSHOP_TAG_INPUT_SELECTOR = (
 PROSHOP_MODAL_CLOSE_SELECTOR = 'button[area-label="닫기"]'
 PROSHOP_SAVE_DONE_LABEL = "저장완료"
 PROSHOP_HIDDEN_ACTION_COLUMN_LABEL = "상품숨김"
+# PATCH payload path observed from the authenticated Proshop Save Complete flow.
+PROSHOP_BULK_SAVE_API_PATH = "/api/pms/v2/products-bulk"
 
 __all__ = [
     "ADD_PHOTOS_LABEL",
@@ -103,6 +105,7 @@ __all__ = [
     "PROSHOP_MODAL_CLOSE_SELECTOR",
     "PROSHOP_SAVE_DONE_LABEL",
     "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",
+    "PROSHOP_BULK_SAVE_API_PATH",
     "MANAGE_CELLS_SELECTOR",
     "MANAGE_HEADERS_SELECTOR",
     "MANAGE_PRODUCT_TABLE_SELECTOR",

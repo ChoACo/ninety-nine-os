@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from bs4 import BeautifulSoup
@@ -94,6 +95,7 @@ class _ProshopPage:
         image_upload_delay_ms: int = 0,
         image_delete_delay_ms: int = 0,
         image_done_enable_delay_ms: int = 0,
+        clear_tag_display_after_save: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -159,6 +161,8 @@ class _ProshopPage:
         self.image_done_enable_delay_ms = image_done_enable_delay_ms
         self.image_done_remaining_ms = 0
         self.uploaded_file_order: list[str] = []
+        self.clear_tag_display_after_save = clear_tag_display_after_save
+        self.last_save_response: Any | None = None
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -253,6 +257,15 @@ class _ProshopPage:
 
     def wait_for_function(self, *_args: object, **_kwargs: object) -> None:
         return
+
+    @contextmanager
+    def expect_response(self, predicate: Any, *, timeout: int) -> Iterator[Any]:
+        _ = timeout
+        response_info = SimpleNamespace(value=None)
+        yield response_info
+        response_info.value = self.last_save_response
+        if response_info.value is None or not predicate(response_info.value):
+            raise AssertionError("Expected Proshop bulk save PATCH response was not observed")
 
     def goto(self, url: str) -> None:
         self.url = url
@@ -561,7 +574,9 @@ class _ProshopLocator:
             for row in self.page.rows:
                 if row.selected:
                     row.dirty = False
-                    if self.page.saved_tag_texts_transform:
+                    if self.page.clear_tag_display_after_save:
+                        row.display_tag_texts = []
+                    elif self.page.saved_tag_texts_transform:
                         row.display_tag_texts = [
                             f"  #{tag.swapcase()} {symbol} "
                             for tag, symbol in zip(
@@ -570,6 +585,18 @@ class _ProshopLocator:
                                 strict=False,
                             )
                         ]
+            payload = [
+                {"pid": row.pid, "keywords": list(row.tags)}
+                for row in self.page.rows
+                if row.selected
+            ]
+            request = SimpleNamespace(method="PATCH", post_data_json=payload)
+            self.page.last_save_response = SimpleNamespace(
+                url="https://api.bunjang.co.kr/api/pms/v2/products-bulk",
+                request=request,
+                ok=True,
+                status=200,
+            )
             self.page.server_rows = deepcopy(self.page.all_rows)
             self.page.save_clicks += 1
             self.page.modal = None
@@ -1230,6 +1257,43 @@ def test_saved_proshop_tags_compare_without_order_case_or_close_glyph(
     assert any(event.startswith("tag-cell-scrolled:") for event in page.events)
     assert page.rows[0].display_tag_texts is not None
     assert any("×" in tag or "✕" in tag for tag in page.rows[0].display_tag_texts)
+
+
+def test_save_payload_verifies_tags_when_proshop_edit_grid_clears_optimistic_tags(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TAG-GRID-CLEAR",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+    )
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert sku is not None
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        clear_tag_display_after_save=True,
+    )
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    expected_tags = build_bunjang_hashtags(
+        brand=sku.brand,
+        category=sku.category,
+        title=normalize_product_title(sku.title, max_length=40),
+        material=sku.material,
+        features=sku.attributes.get("features", ()),
+        gender_target=sku.gender_target,
+        hashtags=sku.attributes.get("hashtags", ()),
+    )[:5]
+    assert outcome.succeeded and outcome.verified
+    assert page.rows[0].display_tag_texts == []
+    assert page.rows[0].tags == expected_tags
+    assert page.last_save_response is not None
+    saved_request = page.last_save_response.request.post_data_json
+    assert saved_request[0]["keywords"] == expected_tags
 
 
 def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_flag(

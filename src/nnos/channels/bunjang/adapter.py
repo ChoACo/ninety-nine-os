@@ -55,6 +55,7 @@ from nnos.channels.bunjang.selectors import (
     MASS_UPLOAD_HEADING,
     NEXT_PAGE_SELECTOR,
     POSSIBLE_LABEL,
+    PROSHOP_BULK_SAVE_API_PATH,
     PROSHOP_DESCRIPTION_DONE_LABEL,
     PROSHOP_DESCRIPTION_MODAL_HEADING,
     PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
@@ -1027,7 +1028,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 if changed_page_items:
                                     page_save_attempted = True
                                     self._save_proshop_edit_page(
-                                        page, len(changed_page_items)
+                                        page, changed_page_items
                                     )
                                     self._verify_proshop_page(
                                         page, columns, page_items, before_hidden
@@ -1531,7 +1532,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 f"선택 {selected} / 대상 {len(page_items)}"
             )
 
-    def _save_proshop_edit_page(self, page: Any, expected_count: int) -> None:
+    def _save_proshop_edit_page(
+        self, page: Any, page_items: Sequence[_PreparedBunjangEdit]
+    ) -> None:
         save_button = page.get_by_role("button", name=SAVE_SELECTED_LABEL, exact=True)
         if save_button.count() != 1 or not save_button.is_enabled():
             raise RuntimeError("선택한 상품 저장하기 버튼을 사용할 수 없습니다.")
@@ -1544,17 +1547,74 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError("저장 확인 모달의 저장완료 버튼을 확인하지 못했습니다.")
         body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
         confirmation = (
-            f"선택하신 상품 {expected_count}개의 수정/편집내용을 저장하시겠습니까?"
+            f"선택하신 상품 {len(page_items)}개의 수정/편집내용을 저장하시겠습니까?"
         )
         if confirmation not in body:
             self._dismiss_proshop_save_confirmation(page)
             raise RuntimeError("선택 행 수와 일치하는 저장 확인 모달 문구를 확인하지 못했습니다.")
-        save_done.click()
+        expect_response = getattr(page, "expect_response", None)
+        if not callable(expect_response):
+            raise RuntimeError("상품 일괄 저장 PATCH 응답을 검증할 수 없습니다.")
+        with expect_response(
+            self._is_proshop_bulk_save_response,
+            timeout=30_000,
+        ) as response_info:
+            save_done.click()
+        response = response_info.value
+        if not bool(getattr(response, "ok", False)):
+            raise RuntimeError(
+                "상품 일괄 저장 요청이 성공 응답을 반환하지 않았습니다: "
+                f"status={getattr(response, 'status', 'unknown')}"
+            )
+        self._verify_proshop_save_payload(response, page_items)
         wait_for = getattr(save_done, "wait_for", None)
         if callable(wait_for):
             wait_for(state="detached", timeout=30_000)
         elif save_done.count():
             raise RuntimeError("저장완료 클릭 후 확인 모달이 닫히지 않았습니다.")
+
+    @staticmethod
+    def _is_proshop_bulk_save_response(response: Any) -> bool:
+        request = getattr(response, "request", None)
+        if request is None or str(getattr(request, "method", "")).upper() != "PATCH":
+            return False
+        return urlsplit(str(getattr(response, "url", ""))).path == (
+            PROSHOP_BULK_SAVE_API_PATH
+        )
+
+    def _verify_proshop_save_payload(
+        self,
+        response: Any,
+        page_items: Sequence[_PreparedBunjangEdit],
+    ) -> None:
+        request = getattr(response, "request", None)
+        if request is None:
+            raise RuntimeError("상품 일괄 저장 응답에서 PATCH 요청을 확인하지 못했습니다.")
+        try:
+            payload = request.post_data_json
+        except Exception as exc:
+            raise RuntimeError(f"상품 일괄 저장 PATCH payload를 읽지 못했습니다: {exc}") from exc
+        records = payload if isinstance(payload, list) else [payload]
+        by_pid = {
+            str(record.get("pid")): record
+            for record in records
+            if isinstance(record, Mapping) and record.get("pid") is not None
+        }
+        for prepared in page_items:
+            record = by_pid.get(prepared.remote_id)
+            raw_keywords = record.get("keywords") if record is not None else None
+            actual = (
+                [str(tag) for tag in raw_keywords]
+                if isinstance(raw_keywords, list | tuple)
+                else []
+            )
+            expected_set = {tag.casefold() for tag in prepared.tags}
+            actual_set = {tag.strip().lstrip("#").casefold() for tag in actual}
+            if actual_set != expected_set:
+                raise RuntimeError(
+                    f"저장 PATCH payload 검색태그 불일치 PID {prepared.remote_id}: "
+                    f"expected={list(prepared.tags)!r}, actual={actual!r}"
+                )
 
     @staticmethod
     def _dismiss_proshop_save_confirmation(page: Any) -> None:
@@ -1577,7 +1637,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         while time.monotonic() < deadline:
             try:
                 self._verify_proshop_inline_rows(
-                    page, columns, page_items, before_hidden
+                    page, columns, page_items, before_hidden, verify_tags=False
                 )
                 last_error = None
                 break
@@ -1604,6 +1664,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         columns: Mapping[str, int],
         page_items: Sequence[_PreparedBunjangEdit],
         before_hidden: Mapping[str, str],
+        *,
+        verify_tags: bool = True,
     ) -> None:
         for prepared in page_items:
             row = self._find_manage_row(page, prepared.remote_id, columns)
@@ -1623,14 +1685,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 raise RuntimeError(
                     f"저장 후 PID {prepared.remote_id}의 상품명/가격 반영 검증 실패"
                 )
-            tags = self._tag_button_values(cells.nth(columns["검색태그"]))
-            expected_tag_set = {tag.casefold() for tag in prepared.tags}
-            actual_tag_set = {tag.casefold() for tag in tags}
-            if actual_tag_set != expected_tag_set:
-                raise RuntimeError(
-                    f"저장 후 PID {prepared.remote_id}의 검색태그 반영 검증 실패: "
-                    f"expected={list(prepared.tags)!r}, actual={tags!r}"
-                )
+            if verify_tags:
+                tags = self._tag_button_values(cells.nth(columns["검색태그"]))
+                expected_tag_set = {tag.casefold() for tag in prepared.tags}
+                actual_tag_set = {tag.casefold() for tag in tags}
+                if actual_tag_set != expected_tag_set:
+                    raise RuntimeError(
+                        f"저장 후 PID {prepared.remote_id}의 검색태그 반영 검증 실패: "
+                        f"expected={list(prepared.tags)!r}, actual={tags!r}"
+                    )
             hidden_after = self._row_hidden_action(row, columns)
             if hidden_after != before_hidden[prepared.remote_id]:
                 raise RuntimeError(
