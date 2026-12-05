@@ -1602,12 +1602,14 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._wait_for_visible_heading(page, PROSHOP_SIZE_MODAL_HEADING)
 
         trigger = page.locator(PROSHOP_SIZE_TRIGGER_SELECTOR)
+        trigger.first.wait_for(state="visible", timeout=10_000)
         if trigger.count() != 1:
             raise RuntimeError("상세 정보 입력 모달의 사이즈 드롭다운을 찾지 못했습니다.")
         listbox = page.locator(PROSHOP_SIZE_LISTBOX_SELECTOR)
+        options = page.locator(PROSHOP_SIZE_OPTIONS_SELECTOR)
         if listbox.count() != 1 or not listbox.is_visible():
             trigger.click()
-        options = page.locator(PROSHOP_SIZE_OPTIONS_SELECTOR)
+        options.first.wait_for(state="visible", timeout=5_000)
         if options.count() == 0:
             raise RuntimeError("사이즈 드롭다운의 옵션을 확인하지 못했습니다.")
 

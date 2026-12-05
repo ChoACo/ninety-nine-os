@@ -117,6 +117,8 @@ class _ProshopPage:
         normal_view_price_blank_polls: int = 0,
         normal_view_title_truncate: bool = False,
         normal_view_description_truncate: bool = False,
+        size_trigger_render_delay_ms: int = 0,
+        size_options_render_delay_ms: int = 0,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -205,6 +207,10 @@ class _ProshopPage:
         self.normal_view_description_truncate = normal_view_description_truncate
         self.modal_size = ""
         self.pending_modal_size = ""
+        self.size_trigger_render_delay_ms = size_trigger_render_delay_ms
+        self.size_options_render_delay_ms = size_options_render_delay_ms
+        self.size_trigger_remaining_ms = 0
+        self.size_options_remaining_ms = 0
         self.size_options = (
             "Free",
             "2XS",
@@ -316,6 +322,12 @@ class _ProshopPage:
 
     def wait_for_timeout(self, milliseconds: int) -> None:
         self.waited_ms += milliseconds
+        self.size_trigger_remaining_ms = max(
+            0, self.size_trigger_remaining_ms - milliseconds
+        )
+        self.size_options_remaining_ms = max(
+            0, self.size_options_remaining_ms - milliseconds
+        )
         if self.normal_view_price_blank_remaining > 0:
             self.normal_view_price_blank_remaining -= 1
         self.search_delay_remaining = max(
@@ -433,6 +445,8 @@ class _ProshopLocator:
                 self.target,
                 index,
             )
+        if self.kind in {"size_trigger", "size_listbox"}:
+            return self
         if self.kind in {"tag_buttons", "image_delete_buttons", "size_options"}:
             return _ProshopLocator(self.page, self.kind[:-1], self.target, index)
         raise AssertionError(f"nth unsupported for {self.kind}")
@@ -522,13 +536,25 @@ class _ProshopLocator:
         if self.kind == "modal_close":
             return int(self.page.modal in {"image", "description", "size"})
         if self.kind == "size_trigger":
-            return int(self.page.modal == "size")
+            return int(
+                self.page.modal == "size"
+                and self.page.size_trigger_remaining_ms == 0
+            )
         if self.kind == "size_listbox":
-            return int(self.page.modal == "size")
+            return int(
+                self.page.modal == "size"
+                and self.page.size_options_remaining_ms == 0
+            )
         if self.kind == "size_options":
-            return int(self.page.modal == "size") * len(self.page.size_options)
+            return int(
+                self.page.modal == "size"
+                and self.page.size_options_remaining_ms == 0
+            ) * len(self.page.size_options)
         if self.kind == "size_option":
-            return int(self.page.modal == "size")
+            return int(
+                self.page.modal == "size"
+                and self.page.size_options_remaining_ms == 0
+            )
         if self.kind == "options":
             return 3
         if self.kind == "option":
@@ -717,6 +743,12 @@ class _ProshopLocator:
             self.page.modal_row = self.target
             self.page.modal_size = self.target.size
             self.page.pending_modal_size = self.target.size
+            self.page.size_trigger_remaining_ms = (
+                self.page.size_trigger_render_delay_ms
+            )
+            self.page.size_options_remaining_ms = (
+                self.page.size_options_render_delay_ms
+            )
             self.page.events.append("size-modal-open")
             return
         if self.kind != "role_button":
@@ -997,6 +1029,8 @@ class _ProshopLocator:
             and (
                 self.page.search_delay_remaining > 0
                 or self.page.image_initial_render_remaining_ms > 0
+                or self.page.size_trigger_remaining_ms > 0
+                or self.page.size_options_remaining_ms > 0
             )
         ):
             self.page.wait_for_timeout(100)
@@ -2119,7 +2153,11 @@ def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
         listing_status=ListingStatus.ACTIVE,
         remote_listing_id="900000001",
     )
-    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        size_trigger_render_delay_ms=300,
+        size_options_render_delay_ms=700,
+    )
     adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
 
     outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
@@ -2129,6 +2167,7 @@ def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
     assert page.events.index("size-modal-open") < page.events.index("size-option:2XL")
     assert page.events.index("size-option:2XL") < page.events.index("size-pick-done")
     assert page.events.index("size-pick-done") < page.events.index("size-done")
+    assert page.waited_ms >= 1_000
 
 
 def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) -> None:
