@@ -39,6 +39,7 @@ from nnos.hud.viewmodels.mission_control_vm import (
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.hud.views.intake_review import IntakeReviewView
+from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
@@ -166,11 +167,29 @@ class MissionControlWindow(QMainWindow):
                 runtime.reset_inventory_ledger if runtime is not None else None
             ),
         )
+        self.optimization = OptimizationCenter(
+            db,
+            diagnose_command=(
+                runtime.diagnose_bunjang_optimizations if runtime is not None else None
+            ),
+            approve_command=(
+                runtime.approve_optimization_proposal if runtime is not None else None
+            ),
+            reject_command=(
+                runtime.reject_optimization_proposal if runtime is not None else None
+            ),
+            apply_approved_command=(
+                runtime.apply_approved_optimization_proposals
+                if runtime is not None
+                else None
+            ),
+        )
         self.stack.addWidget(self.dashboard)
         self.stack.addWidget(self.studio)
         self.stack.addWidget(self.exceptions)
         self.stack.addWidget(self.intake)
         self.stack.addWidget(self.settings)
+        self.stack.addWidget(self.optimization)
         outer.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self.dashboard.catchup_requested.connect(self._run_catchup)
@@ -183,6 +202,10 @@ class MissionControlWindow(QMainWindow):
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
+        self.optimization.status_message.connect(self._show_error)
+        self.optimization.pending_count_changed.connect(
+            self._set_optimization_pending_count
+        )
         self.settings.status_message.connect(self._show_error)
         self.settings.inventory_ledger_reset.connect(self._refresh_after_ledger_reset)
         if runtime is not None:
@@ -194,10 +217,14 @@ class MissionControlWindow(QMainWindow):
             )
         self._select_view(0)
         self.nav_buttons[3].setVisible(show_intake_tab)
+        self._set_optimization_pending_count(
+            self.optimization.optimization_pending_count
+        )
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5_000)
         self._refresh_timer.timeout.connect(self.view_model.refresh)
+        self._refresh_timer.timeout.connect(self.optimization.refresh_pending_count)
         self._refresh_timer.start()
         self.view_model.refresh()
 
@@ -243,6 +270,7 @@ class MissionControlWindow(QMainWindow):
                 "예외 승인함 (0)",
                 "신규 사입 출고",
                 "⚙ 설정 · 로그인",
+                "가격 · 노출 관리 (0)",
             )
         ):
             button = QPushButton(text)
@@ -251,6 +279,10 @@ class MissionControlWindow(QMainWindow):
             self.nav_buttons.append(button)
             layout.addWidget(button)
         return bar
+
+    def _set_optimization_pending_count(self, count: int) -> None:
+        if len(self.nav_buttons) > 5:
+            self.nav_buttons[5].setText(f"가격 · 노출 관리 ({count})")
 
     def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
         if self._runtime is None:

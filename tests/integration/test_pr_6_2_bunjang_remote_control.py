@@ -2472,6 +2472,7 @@ def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku
     assert synced_listing.channel_payload["bunjang_registered_at"] == "2026-08-26"
     assert synced_listing.channel_payload["bunjang_modified_at"] == "2026-12-04"
     assert synced_listing.channel_payload["bunjang_views"] == 87
+    assert synced_listing.channel_payload["bunjang_likes"] is None
     assert synced_listing.channel_payload["bunjang_metrics_synced_at"].endswith(
         "+00:00"
     )
@@ -2485,8 +2486,65 @@ def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku
         "Remote title observed live"
     )
     assert synced_sku.attributes["bunjang_views"] == 87
+    assert synced_sku.attributes["bunjang_likes"] is None
     assert synced_sku.attributes["bunjang_hidden"] is True
     assert ListingRepository(ledger_db).get_listing(missing_listing.listing_id) is not None
+
+
+def test_live_proshop_sync_persists_likes_only_when_api_payload_has_integer_count(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="LIVE-SYNC-LIKES",
+        remote_id="900000051",
+    )
+
+    class SnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": listing.remote_listing_id,
+                        "bunjang_hidden": False,
+                        "bunjang_remote_title": "API record title",
+                        "bunjang_remote_price_krw": 31_000,
+                        "bunjang_views": 12,
+                        "bunjang_likes": 6,
+                        "bunjang_registered_at": "2026-11-20",
+                        "bunjang_modified_at": "2026-12-05",
+                    }
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 1,
+            }
+
+    _runtime(ledger_db, SnapshotAdapter()).sync_bunjang_live_listings()
+    synced_listing = ListingRepository(ledger_db).get_listing(listing.listing_id)
+    synced_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert synced_listing is not None
+    assert synced_sku is not None
+    assert synced_listing.channel_payload["bunjang_likes"] == 6
+    assert synced_sku.attributes["bunjang_likes"] == 6
+
+
+def test_proshop_row_reads_only_integer_like_counts_from_actual_api_record() -> None:
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+    columns = {label: index for index, label in enumerate(HEADERS) if label}
+    row = page.locator(MANAGE_ROWS_SELECTOR).nth(0)
+
+    with_like_count = adapter._read_proshop_listing_row(
+        row, columns, {"pid": page.all_rows[0].pid, "favoriteCount": 4}
+    )
+    without_like_count = adapter._read_proshop_listing_row(
+        row, columns, {"pid": page.all_rows[0].pid, "favoriteCount": "4"}
+    )
+    assert with_like_count["bunjang_likes"] == 4
+    assert without_like_count["bunjang_likes"] is None
 
 
 def test_live_proshop_sync_waits_for_short_last_page_rows_to_replace() -> None:

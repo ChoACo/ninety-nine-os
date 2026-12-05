@@ -100,6 +100,7 @@ from nnos.intelligence.openrouter_client import (
     ensure_korean_catalog_copy,
     select_vision_image_indices,
 )
+from nnos.intelligence.optimization_advisor import OptimizationAdvisor
 from nnos.intelligence.pricing_engine_v2 import (
     PublicWebRetailPriceClient,
     RetailPriceProvider,
@@ -110,6 +111,11 @@ from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.optimization_repo import (
+    OptimizationProposal,
+    OptimizationProposalRepository,
+    ProposalStatus,
+)
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
@@ -495,6 +501,12 @@ class NnosRuntime:
                 views = raw_product.get("bunjang_views")
                 if isinstance(views, int) and not isinstance(views, bool):
                     payload["bunjang_views"] = views
+                likes = raw_product.get("bunjang_likes")
+                payload["bunjang_likes"] = (
+                    likes
+                    if isinstance(likes, int) and not isinstance(likes, bool) and likes >= 0
+                    else None
+                )
                 registered = raw_product.get("bunjang_registered_at")
                 if isinstance(registered, str) and registered:
                     payload["bunjang_registered_at"] = registered
@@ -537,6 +549,7 @@ class NnosRuntime:
                             attributes["bunjang_remote_title"] = remote_title.strip()
                         if isinstance(views, int) and not isinstance(views, bool):
                             attributes["bunjang_views"] = views
+                        attributes["bunjang_likes"] = payload["bunjang_likes"]
                         if isinstance(registered, str) and registered:
                             attributes["bunjang_registered_at"] = registered
                         if isinstance(modified, str) and modified:
@@ -859,6 +872,10 @@ class NnosRuntime:
                                 attributes["bunjang_sync_dirty"] = False
                                 attributes["bunjang_dirty_fields"] = []
                                 attributes["bunjang_remote_title"] = item.sku.title
+                                channel_payload = dict(item.listing.channel_payload)
+                                if outcome.mutated_at:
+                                    attributes["bunjang_modified_at"] = outcome.mutated_at
+                                    channel_payload["bunjang_modified_at"] = outcome.mutated_at
                                 actual_hidden = outcome.metadata.get("actual_hidden")
                                 if isinstance(actual_hidden, bool):
                                     attributes["bunjang_hidden"] = actual_hidden
@@ -871,6 +888,7 @@ class NnosRuntime:
                                     item.listing.listing_id,
                                     listed_price_krw=item.sku.base_list_price_krw,
                                     last_synced_at=outcome.mutated_at,
+                                    channel_payload=channel_payload,
                                 )
                     except Exception as exc:
                         commit_error = f"원장 페이지 동기화 상태 커밋 실패: {exc}"
@@ -927,6 +945,150 @@ class NnosRuntime:
             "failed": failed,
             "skipped_sku_ids": skipped,
         }
+
+    def diagnose_bunjang_optimizations(self) -> list[OptimizationProposal]:
+        """Run deterministic zero-AI-cost diagnostics for active Proshop listings."""
+        return OptimizationAdvisor(self.db).diagnose()
+
+    def list_optimization_proposals(
+        self, status: ProposalStatus | str | None = None
+    ) -> list[OptimizationProposal]:
+        return OptimizationProposalRepository(self.db).list_proposals(status)
+
+    def optimization_pending_count(self) -> int:
+        return OptimizationProposalRepository(self.db).pending_count()
+
+    def approve_optimization_proposal(
+        self,
+        proposal_id: str,
+        edited_payload: Mapping[str, Any] | None = None,
+        *,
+        apply_immediately: bool = False,
+    ) -> dict[str, Any]:
+        """Persist approved edits, mark the SKU dirty, and optionally push immediately."""
+        proposals = OptimizationProposalRepository(self.db)
+        proposal = proposals.get_proposal(proposal_id)
+        if proposal is None or proposal.status != "PENDING":
+            raise ValueError(f"Pending optimization proposal not found: {proposal_id}")
+        skus = SkuRepository(self.db)
+        sku = skus.get_sku(proposal.sku_id)
+        if sku is None:
+            raise ValueError(f"Optimization proposal SKU not found: {proposal.sku_id}")
+
+        values: dict[str, object] = dict(proposal.proposed_payload)
+        if edited_payload is not None:
+            for key in ("title", "description", "hashtags", "base_list_price_krw"):
+                if key in edited_payload:
+                    values[key] = edited_payload[key]
+        fields: dict[str, object] = {}
+        changed: list[str] = []
+        title = values.get("title", sku.title)
+        if isinstance(title, str) and title.strip():
+            safe_title = remove_title_color_words(title.strip(), sku.brand)
+            if safe_title and safe_title != sku.title:
+                fields["title"] = safe_title
+                changed.append("title")
+        description = values.get("description", sku.description)
+        if isinstance(description, str) and description != sku.description:
+            fields["description"] = description[:2_000]
+            changed.append("description")
+        raw_tags = values.get("hashtags", sku.attributes.get("hashtags", []))
+        if isinstance(raw_tags, str):
+            hashtags = [tag.strip().removeprefix("#") for tag in raw_tags.split(",") if tag.strip()]
+        elif isinstance(raw_tags, (list, tuple)):
+            hashtags = [str(tag).strip().removeprefix("#") for tag in raw_tags if str(tag).strip()]
+        else:
+            current_tags = sku.attributes.get("hashtags", [])
+            hashtags = (
+                [str(tag) for tag in current_tags]
+                if isinstance(current_tags, (list, tuple))
+                else []
+            )
+        if sku.attributes.get("hashtags", []) != hashtags:
+            changed.append("tags")
+        target_price = values.get("base_list_price_krw", sku.base_list_price_krw)
+        if isinstance(target_price, bool) or not isinstance(target_price, int):
+            raise ValueError("제안 가격은 정수 KRW여야 합니다.")
+        if target_price != sku.base_list_price_krw and target_price < 15_000:
+            raise ValueError("번개 가격 제안은 15,000원 미만으로 승인할 수 없습니다.")
+        if target_price != sku.base_list_price_krw:
+            target_price = ((target_price + 500) // 1_000) * 1_000
+            target_price = max(15_000, target_price)
+        if target_price != sku.base_list_price_krw:
+            fields["base_list_price_krw"] = target_price
+            fields["band_list_price_krw"] = target_price
+            changed.append("price")
+
+        attributes = dict(sku.attributes)
+        attributes["hashtags"] = hashtags
+        attributes["bunjang_sync_dirty"] = True
+        dirty_fields_raw = attributes.get("bunjang_dirty_fields", [])
+        dirty_fields = (
+            [str(field) for field in dirty_fields_raw]
+            if isinstance(dirty_fields_raw, list)
+            else []
+        )
+        attributes["bunjang_dirty_fields"] = list(
+            dict.fromkeys([*dirty_fields, *changed])
+        )
+        fields["attributes"] = attributes
+
+        with self.db.write_transaction():
+            skus.update_sku(
+                sku.sku_id,
+                expected_lock_version=sku.lock_version,
+                **fields,
+            )
+            approved = proposals.approve_proposal(proposal_id, values)
+
+        result: dict[str, Any] = {
+            "proposal": approved,
+            "applied": False,
+        }
+        if apply_immediately:
+            applied = self.apply_approved_optimization_proposals([proposal_id])
+            result["apply_result"] = applied
+            result["applied"] = proposal_id in applied["applied_proposal_ids"]
+        return result
+
+    def reject_optimization_proposal(
+        self, proposal_id: str, reason: str = ""
+    ) -> OptimizationProposal:
+        return OptimizationProposalRepository(self.db).reject_proposal(
+            proposal_id, reason
+        )
+
+    def apply_approved_optimization_proposals(
+        self, proposal_ids: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Use the verified Proshop edit-mode pipeline for approved SKU changes."""
+        proposals_repo = OptimizationProposalRepository(self.db)
+        approved = proposals_repo.list_proposals("APPROVED")
+        requested = None if proposal_ids is None else set(proposal_ids)
+        candidates = [
+            proposal
+            for proposal in approved
+            if requested is None or proposal.proposal_id in requested
+        ]
+        sku_ids = list(dict.fromkeys(proposal.sku_id for proposal in candidates))
+        if not sku_ids:
+            return {
+                "applied_count": 0,
+                "failed_count": 0,
+                "skipped_count": 0,
+                "applied_sku_ids": [],
+                "applied_proposal_ids": [],
+                "failed": [],
+                "skipped_sku_ids": [],
+            }
+        result = self.push_bunjang_updates(sku_ids)
+        applied_skus = set(str(sku_id) for sku_id in result["applied_sku_ids"])
+        applied_proposal_ids: list[str] = []
+        for proposal in candidates:
+            if proposal.sku_id in applied_skus:
+                proposals_repo.mark_applied(proposal.proposal_id)
+                applied_proposal_ids.append(proposal.proposal_id)
+        return {**result, "applied_proposal_ids": applied_proposal_ids}
 
     @staticmethod
     def _resolve_bunjang_remote_title(

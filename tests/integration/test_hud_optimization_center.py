@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from PyQt6.QtTest import QTest
+
+from nnos.bootstrap import NnosRuntime
+from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.hud.app import MissionControlWindow
+from nnos.hud.views.optimization_center import OptimizationCenter
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.optimization_repo import OptimizationProposalRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+def test_mission_control_adds_optimization_tab_without_shifting_existing_tabs(
+    qapp: object, ledger_db: object
+) -> None:
+    window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
+
+    assert window.nav_buttons[0].text() == "관제 대시보드"
+    assert window.nav_buttons[1].text() == "상품 작업실"
+    assert window.nav_buttons[2].text().startswith("예외 승인함")
+    assert window.nav_buttons[3].isHidden()
+    assert window.nav_buttons[4].text() == "⚙ 설정 · 로그인"
+    assert window.nav_buttons[5].text() == "가격 · 노출 관리 (0)"
+    assert window.stack.widget(5) is window.optimization
+    window.close()
+    _ = qapp
+
+
+def test_optimization_center_edits_and_approves_proposal_to_dirty_sku(
+    qapp: object, ledger_db: object
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    sku = uow.register_sku(
+        sku_code="NN-OPT-CENTER",
+        content_uid="optimization-center-content",
+        title="Brand 자켓 M",
+        brand="Brand",
+        size="M",
+        category="자켓",
+        base_list_price_krw=30_000,
+    )
+    for state in (SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED):
+        uow.transition_sku_state(
+            sku.sku_id,
+            state,
+            event_type=f"TEST_{state.value}",
+            actor="optimization_center_test",
+        )
+    sku_repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = sku_repository.get_sku(sku.sku_id)
+    assert sku is not None
+    sku = sku_repository.update_sku(
+        sku.sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={"hashtags": ["기존태그"], "bunjang_sync_dirty": False},
+    )
+    ListingRepository(ledger_db).create_listing(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        remote_listing_id="900000777",
+        listed_price_krw=30_000,
+        listing_status=ListingStatus.ACTIVE,
+    )
+    proposal = OptimizationProposalRepository(ledger_db).upsert_pending_proposal(
+        sku_id=sku.sku_id,
+        proposal_type="COMBINED",
+        diagnosis_code="LOW_CONVERSION",
+        reason_text="조회 40회 · 찜 0회 · 등록 12일",
+        current_payload={
+            "title": sku.title,
+            "description": sku.description,
+            "hashtags": ["기존태그"],
+            "base_list_price_krw": 30_000,
+            "metrics": {
+                "age_days": 12,
+                "views": 40,
+                "likes": 0,
+                "market_tier": "MAINSTREAM",
+                "garment_season": "ALL_SEASON",
+                "season_status": "SHOULDER",
+            },
+        },
+        proposed_payload={
+            "title": sku.title,
+            "description": "[구매 포인트] Brand · 자켓 · M\n\n" + sku.description,
+            "hashtags": ["기존태그", "Brand", "자켓"],
+            "base_list_price_krw": 28_000,
+        },
+    )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    center = OptimizationCenter(
+        ledger_db,  # type: ignore[arg-type]
+        diagnose_command=runtime.diagnose_bunjang_optimizations,
+        approve_command=runtime.approve_optimization_proposal,
+        reject_command=runtime.reject_optimization_proposal,
+        apply_approved_command=runtime.apply_approved_optimization_proposals,
+    )
+    center.proposal_list.setCurrentRow(0)
+    center.title_input.setText("Brand 자켓 M · 검색 강화")
+    center.price_input.setValue(27_000)
+    center.tags_input.setText("Brand, 자켓, M, 검색강화")
+    center.description_input.setPlainText("[구매 포인트] 검색 강화\n상태 좋은 상품입니다.")
+    center.approve_button.click()
+
+    for _ in range(500):
+        QTest.qWait(10)
+        if center._active_task is None:
+            break
+    else:
+        raise AssertionError("Optimization approval task did not finish")
+
+    updated = SkuRepository(ledger_db).get_sku(sku.sku_id)  # type: ignore[arg-type]
+    saved_proposal = OptimizationProposalRepository(ledger_db).get_proposal(
+        proposal.proposal_id
+    )
+    assert updated is not None
+    assert updated.title == "Brand 자켓 M· 검색 강화"
+    assert updated.description == "[구매 포인트] 검색 강화\n상태 좋은 상품입니다."
+    assert updated.base_list_price_krw == 27_000
+    assert updated.attributes["hashtags"] == ["Brand", "자켓", "M", "검색강화"]
+    assert updated.attributes["bunjang_sync_dirty"] is True
+    assert set(updated.attributes["bunjang_dirty_fields"]) == {
+        "title",
+        "description",
+        "tags",
+        "price",
+    }
+    assert saved_proposal is not None and saved_proposal.status == "APPROVED"
+    assert saved_proposal.proposed_payload["base_list_price_krw"] == 27_000
+    center.close()
+    _ = qapp

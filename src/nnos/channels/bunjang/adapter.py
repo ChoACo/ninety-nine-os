@@ -3265,6 +3265,18 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             digits = re.sub(r"\D", "", view_text)
             views = int(digits) if digits else None
 
+        likes: int | None = None
+        if api_record is not None:
+            for key in ("favoriteCount", "likeCount", "zzimCount", "wishCount"):
+                api_likes = api_record.get(key)
+                if (
+                    isinstance(api_likes, int)
+                    and not isinstance(api_likes, bool)
+                    and api_likes >= 0
+                ):
+                    likes = api_likes
+                    break
+
         registered = cls._proshop_date(
             api_record.get("createdAt")
             if api_record is not None and api_record.get("createdAt")
@@ -3292,6 +3304,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             "bunjang_registered_at": registered,
             "bunjang_modified_at": modified,
             "bunjang_views": views,
+            "bunjang_likes": likes,
             "sale_status": cls._manage_cell_value(
                 cells.nth(columns["판매상태"])
             ),
