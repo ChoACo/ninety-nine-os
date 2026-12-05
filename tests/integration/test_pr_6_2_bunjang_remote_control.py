@@ -16,7 +16,6 @@ from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.selectors import (
     BULK_DELETE_PRODUCT_SELECTOR,
     BULK_HIDE_PRODUCT_SELECTOR,
-    BULK_UNHIDE_PRODUCT_SELECTOR,
     BUNJANG_MANAGE_URL,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
@@ -28,13 +27,17 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_NAME_INPUT_SELECTOR,
     MANAGE_PRICE_INPUT_SELECTOR,
     MANAGE_PRODUCT_TABLE_SELECTOR,
+    MANAGE_ROW_CHECKBOX_LABEL_SELECTOR,
     MANAGE_ROW_CHECKBOX_SELECTOR,
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
+    PROSHOP_ALL_DATE_RANGE_SELECTOR,
     PROSHOP_DESCRIPTION_DONE_LABEL,
     PROSHOP_DESCRIPTION_MODAL_HEADING,
     PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
     PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+    PROSHOP_HIDDEN_STATE_API_PATH,
+    PROSHOP_HIDE_CONFIRM_LABEL,
     PROSHOP_IMAGE_DELETE_BUTTON_SELECTOR,
     PROSHOP_IMAGE_DONE_LABEL,
     PROSHOP_IMAGE_FILE_INPUT_SELECTOR,
@@ -50,6 +53,7 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
+    PROSHOP_TITLE_SEARCH_MAX_ITEMS,
     SAVE_SELECTED_LABEL,
     UNHIDDEN_STATUS_LABEL,
     VISIBLE_PRODUCT_HIDE_BUTTON_LABEL,
@@ -73,6 +77,10 @@ HEADERS = (
     "검색태그",
     PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
     "상세정보",
+    "조회수",
+    "상품 등록일",
+    "상품 수정일",
+    "판매상태",
 )
 
 
@@ -86,6 +94,10 @@ class _ProshopRow:
     images: list[str]
     hidden: bool
     size: str = "Free"
+    views: int = 0
+    registered_at: str = ""
+    modified_at: str = ""
+    sale_status: str = "판매중"
     selected: bool = False
     dirty: bool = False
     display_tag_texts: list[str] | None = None
@@ -121,6 +133,7 @@ class _ProshopPage:
         size_trigger_render_delay_ms: int = 0,
         size_options_render_delay_ms: int = 0,
         leave_confirmation_on_close: bool = False,
+        leave_confirmation_on_hide: bool = True,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -152,8 +165,7 @@ class _ProshopPage:
                             - len(cells[3].select("img"))
                         )
                     ],
-                    hidden=cells[7].select_one('button[value="PRODUCT_UNHIDDEN"]')
-                    is not None,
+                    hidden=cells[7].get_text(strip=True) == "숨김해제",
                     size=(
                         cells[8].get_text(" ", strip=True)
                         .removeprefix("사이즈:")
@@ -161,6 +173,17 @@ class _ProshopPage:
                         .strip()
                         if len(cells) > 8
                         else "Free"
+                    ),
+                    views=(
+                        int(cells[9].get_text(strip=True))
+                        if len(cells) > 9 and cells[9].get_text(strip=True).isdigit()
+                        else 0
+                    ),
+                    registered_at=(
+                        cells[10].get_text(strip=True) if len(cells) > 10 else ""
+                    ),
+                    modified_at=(
+                        cells[11].get_text(strip=True) if len(cells) > 11 else ""
                     ),
                 )
             )
@@ -215,6 +238,7 @@ class _ProshopPage:
         self.size_trigger_remaining_ms = 0
         self.size_options_remaining_ms = 0
         self.leave_confirmation_on_close = leave_confirmation_on_close
+        self.leave_confirmation_on_hide = leave_confirmation_on_hide
         self.leave_confirm_visible = False
         self.size_options = (
             "Free",
@@ -237,8 +261,11 @@ class _ProshopPage:
             "기타 (상품설명에 작성)",
         )
         self.last_save_response: Any | None = None
+        self.last_state_response: Any | None = None
+        self.pending_hidden_rows: list[_ProshopRow] = []
         self.title_query = ""
         self.search_result_pids: set[str] | None = None
+        self.date_range_all_selected = False
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -271,7 +298,6 @@ class _ProshopPage:
     def locator(self, selector: str) -> _ProshopLocator:
         if selector in {
             BULK_HIDE_PRODUCT_SELECTOR,
-            BULK_UNHIDE_PRODUCT_SELECTOR,
             BULK_DELETE_PRODUCT_SELECTOR,
         }:
             return _ProshopLocator(self, "bulk_action", selector)
@@ -287,6 +313,8 @@ class _ProshopPage:
             return _ProshopLocator(self, "rows")
         if selector == HIDDEN_STATUS_OPTIONS_SELECTOR:
             return _ProshopLocator(self, "options")
+        if selector == PROSHOP_ALL_DATE_RANGE_SELECTOR:
+            return _ProshopLocator(self, "date_range_all")
         if selector == HIDDEN_STATUS_FILTER_SELECTOR:
             return _ProshopLocator(self, "hidden_filter_area")
         if selector == PROSHOP_TITLE_SEARCH_INPUT_SELECTOR:
@@ -301,6 +329,8 @@ class _ProshopPage:
             return _ProshopLocator(self, "image_file_input")
         if selector == PROSHOP_MODAL_CLOSE_SELECTOR:
             return _ProshopLocator(self, "modal_close")
+        if selector == MANAGE_ROW_CHECKBOX_LABEL_SELECTOR:
+            return _ProshopLocator(self, "checkbox_label")
         if selector == PROSHOP_SIZE_TRIGGER_SELECTOR:
             return _ProshopLocator(self, "size_trigger")
         if selector == PROSHOP_SIZE_LISTBOX_SELECTOR:
@@ -380,9 +410,42 @@ class _ProshopPage:
         _ = timeout
         response_info = SimpleNamespace(value=None)
         yield response_info
-        response_info.value = self.last_save_response
-        if response_info.value is None or not predicate(response_info.value):
+        response_info.value = next(
+            (
+                response
+                for response in (self.last_state_response, self.last_save_response)
+                if response is not None and predicate(response)
+            ),
+            None,
+        )
+        if response_info.value is None:
             raise AssertionError("Expected Proshop bulk save PATCH response was not observed")
+
+    def set_hidden_response(self, rows: Sequence[_ProshopRow], *, hidden: bool) -> None:
+        payload = [
+            {
+                "pid": int(row.pid) if row.pid.isdigit() else row.pid,
+                "isHidden": hidden,
+            }
+            for row in rows
+        ]
+        response_body = {
+            "data": {
+                "updatedProducts": [
+                    {"pid": item["pid"], "name": row.title}
+                    for item, row in zip(payload, rows, strict=True)
+                ],
+                "failedUpdateProducts": [],
+            }
+        }
+        request = SimpleNamespace(method="PATCH", post_data_json=payload)
+        self.last_state_response = SimpleNamespace(
+            url=f"https://api.bunjang.co.kr{PROSHOP_HIDDEN_STATE_API_PATH}",
+            request=request,
+            ok=True,
+            status=200,
+            json=lambda: response_body,
+        )
 
     def goto(self, url: str) -> None:
         self.url = url
@@ -393,6 +456,7 @@ class _ProshopPage:
             self.modal = None
             self.title_query = ""
             self.search_result_pids = None
+            self.date_range_all_selected = False
             self.events.append("navigate-manage")
 
     def evaluate(self, expression: str, *_args: object) -> object:
@@ -452,6 +516,8 @@ class _ProshopLocator:
             )
         if self.kind in {"size_trigger", "size_listbox"}:
             return self
+        if self.kind == "role_button":
+            return self
         if self.kind in {"tag_buttons", "image_delete_buttons", "size_options"}:
             return _ProshopLocator(self.page, self.kind[:-1], self.target, index)
         raise AssertionError(f"nth unsupported for {self.kind}")
@@ -476,6 +542,8 @@ class _ProshopLocator:
             return 1
         if self.kind == "title_search":
             return 1
+        if self.kind == "date_range_all":
+            return 1
         if self.kind == "headers":
             return int(self.page.search_delay_remaining == 0) * len(HEADERS)
         if self.kind == "header":
@@ -496,7 +564,11 @@ class _ProshopLocator:
                 (field_name == "title" and self.page.normal_view_title_input)
                 or (field_name == "price" and self.page.normal_view_price_input)
             )
+        if self.kind == "no_inputs":
+            return 0
         if self.kind == "checkbox":
+            return 1
+        if self.kind == "checkbox_label":
             return 1
         if self.kind == "bulk_action":
             return 1
@@ -516,10 +588,6 @@ class _ProshopLocator:
             ):
                 return 0
             return int(len(self.target.tags) < 5)
-        if self.kind == "hidden_action":
-            return int(self.target.hidden)
-        if self.kind == "visible_action":
-            return int(not self.target.hidden)
         if self.kind == "hidden_text_action":
             return int(self.target.hidden)
         if self.kind == "visible_text_action":
@@ -599,6 +667,8 @@ class _ProshopLocator:
             return self.page.modal == "size"
         if name == PROSHOP_SIZE_DONE_LABEL:
             return self.page.modal == "size"
+        if name == PROSHOP_HIDE_CONFIRM_LABEL:
+            return self.page.modal == "hide-confirm"
         if name == PROSHOP_SAVE_DONE_LABEL:
             return self.page.modal == "save"
         if name == "취소":
@@ -624,9 +694,15 @@ class _ProshopLocator:
             return _ProshopLocator(self.page, "cells", self.target)
         if self.kind == "row" and selector == MANAGE_ROW_CHECKBOX_SELECTOR:
             return _ProshopLocator(self.page, "checkbox", self.target)
+        if self.kind == "row" and selector == MANAGE_ROW_CHECKBOX_LABEL_SELECTOR:
+            return _ProshopLocator(self.page, "checkbox_label", self.target)
+        if self.kind == "row" and selector == MANAGE_ROW_CHECKBOX_LABEL_SELECTOR:
+            return _ProshopLocator(self.page, "checkbox_label", self.target)
         if self.kind == "cell":
             row = self.target
             label = HEADERS[self.index or 0]
+            if selector == "input":
+                return _ProshopLocator(self.page, "no_inputs")
             if selector == MANAGE_NAME_INPUT_SELECTOR and label == "상품명":
                 return _ProshopLocator(self.page, "field", (row, "title"))
             if selector == MANAGE_PRICE_INPUT_SELECTOR and label == "가격":
@@ -635,11 +711,6 @@ class _ProshopLocator:
                 return _ProshopLocator(self.page, "tag_buttons", row)
             if selector == PROSHOP_TAG_INPUT_SELECTOR and label == "검색태그":
                 return _ProshopLocator(self.page, "tag_input", row)
-            if (
-                selector == 'button[value="PRODUCT_UNHIDDEN"]'
-                and label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL
-            ):
-                return _ProshopLocator(self.page, "hidden_action", row)
         if self.kind == "body":
             raise AssertionError(f"Unexpected body child selector: {selector}")
         raise AssertionError(f"Uncaptured scoped locator: {self.kind=} {selector=}")
@@ -671,7 +742,18 @@ class _ProshopLocator:
             self.page.hidden_filter = str(self.target)
             self.page.events.append(f"filter:{self.target}")
             return
+        if self.kind == "date_range_all":
+            self.page.date_range_all_selected = True
+            self.page.events.append("date-range:ALL")
+            return
         if self.kind == "checkbox":
+            self.target.selected = not self.target.selected
+            if self.target.selected:
+                self.page.bulk_action_remaining_ms = (
+                    self.page.bulk_action_enable_delay_ms
+                )
+            return
+        if self.kind == "checkbox_label":
             self.target.selected = not self.target.selected
             if self.target.selected:
                 self.page.bulk_action_remaining_ms = (
@@ -681,24 +763,23 @@ class _ProshopLocator:
         if self.kind == "bulk_action":
             operation = {
                 BULK_HIDE_PRODUCT_SELECTOR: "hide",
-                BULK_UNHIDE_PRODUCT_SELECTOR: "unhide",
                 BULK_DELETE_PRODUCT_SELECTOR: "delete",
             }[str(self.target)]
             selected = [row for row in self.page.rows if row.selected]
             if not selected:
                 raise AssertionError("Batch action requires selected rows")
+            if operation == "hide":
+                self.page.pending_hidden_rows = selected
+                self.page.modal = "hide-confirm"
+                self.page.events.append("hide-confirm-open")
+                return
             for row in selected:
-                if operation == "hide":
-                    row.hidden = True
-                elif operation == "unhide":
-                    row.hidden = False
-                else:
-                    self.page.all_rows.remove(row)
-                    self.page.server_rows = [
-                        server_row
-                        for server_row in self.page.server_rows
-                        if server_row.pid != row.pid
-                    ]
+                self.page.all_rows.remove(row)
+                self.page.server_rows = [
+                    server_row
+                    for server_row in self.page.server_rows
+                    if server_row.pid != row.pid
+                ]
                 row.selected = False
             self.page.events.append(f"batch-{operation}:{','.join(row.pid for row in selected)}")
             return
@@ -731,6 +812,19 @@ class _ProshopLocator:
             return
         if self.kind == "size_trigger":
             self.page.events.append("size-dropdown-open")
+            return
+        if self.kind == "hidden_text_action":
+            self.target.hidden = False
+            self.target.dirty = True
+            self.page.unhide_clicks += 1
+            self.page.set_hidden_response([self.target], hidden=False)
+            self.page.events.append(f"row-unhide:{self.target.pid}")
+            return
+        if self.kind == "visible_text_action":
+            self.target.hidden = True
+            self.target.dirty = True
+            self.page.set_hidden_response([self.target], hidden=True)
+            self.page.events.append(f"row-hide:{self.target.pid}")
             return
         if self.kind == "이미지_edit":
             self.page.modal = "image"
@@ -809,6 +903,19 @@ class _ProshopLocator:
             self.page.modal_row.dirty = True
             self.page.modal = None
             self.page.events.append("size-done")
+        elif name == PROSHOP_HIDE_CONFIRM_LABEL:
+            changed_rows = list(self.page.pending_hidden_rows)
+            for row in changed_rows:
+                row.hidden = True
+                row.selected = False
+                row.dirty = True
+            self.page.set_hidden_response(changed_rows, hidden=True)
+            self.page.pending_hidden_rows.clear()
+            self.page.server_rows = deepcopy(self.page.all_rows)
+            self.page.modal = None
+            self.page.events.append(
+                f"batch-hide:{','.join(row.pid for row in changed_rows)}"
+            )
         elif name == SAVE_SELECTED_LABEL:
             self.page.modal = "save"
             self.page.events.append("save-confirm-open")
@@ -902,6 +1009,14 @@ class _ProshopLocator:
                 return row.description
             if label == "상세정보":
                 return f"사이즈: {row.size}"
+            if label == "조회수":
+                return str(row.views)
+            if label == "상품 등록일":
+                return row.registered_at
+            if label == "상품 수정일":
+                return row.modified_at
+            if label == "판매상태":
+                return row.sale_status
             if label == "검색태그":
                 return " ".join(f"#{tag}" for tag in row.tags)
             if label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL:
@@ -1011,10 +1126,6 @@ class _ProshopLocator:
     def get_attribute(self, name: str) -> str | None:
         if self.kind == "option" and name == "data-selected":
             return str(self.page.hidden_filter == self.target).lower()
-        if self.kind == "hidden_action" and name == "value":
-            return "PRODUCT_UNHIDDEN"
-        if self.kind == "visible_action" and name == "value":
-            return "PRODUCT_HIDDEN"
         return None
 
     def is_enabled(self) -> bool:
@@ -1174,7 +1285,13 @@ class _RemoteOpsAdapter(BunjangAdapter):
 class _FixtureBatchAdapter(BunjangAdapter):
     @staticmethod
     def _manage_columns(_page: Any) -> dict[str, int]:
-        return {"상품번호": 1, "상품명": 2, "가격": 4, "판매상태": 7}
+        return {
+            "상품번호": 1,
+            "상품명": 2,
+            "가격": 4,
+            PROSHOP_HIDDEN_ACTION_COLUMN_LABEL: 7,
+            "판매상태": 12,
+        }
 
 
 def _runtime(db: Any, adapter: BunjangAdapter) -> NnosRuntime:
@@ -2031,14 +2148,85 @@ def test_hidden_batch_uses_remote_title_search_with_exact_pid(
 
     result = runtime.set_bunjang_hidden_batch([sku_id], hidden=True)
 
-    assert result["changed_count"] == 1
+    assert result["changed_count"] == 1, (result, page.events, result["failed"])
     assert page.all_rows[0].hidden is True
     assert page.all_rows[1].hidden is False
     assert f"title-search-fill:{remote_title}" in page.events
     assert page.events.count("filter:숨김해제") == 1
+    assert page.events.count("hide-confirm-open") == 1
+    assert page.events.count("batch-hide:900000001") == 1
+    assert page.last_state_response is not None
+    assert page.last_state_response.request.post_data_json == [
+        {"pid": 900000001, "isHidden": True}
+    ]
+    assert page.last_state_response.json()["data"]["updatedProducts"] == [
+        {"pid": 900000001, "name": remote_title}
+    ]
 
 
-def test_unhide_batch_waits_for_toolbar_enablement_and_uses_hidden_filter(
+def test_hidden_batch_search_threshold_and_large_page_early_stop() -> None:
+    fixture_html = FIXTURE.read_text(encoding="utf-8")
+    remote_title = "Shared remote title for threshold test"
+
+    def run_batch(count: int) -> tuple[_ProshopPage, dict[str, MutationOutcome]]:
+        page = _ProshopPage(
+            fixture_html,
+            page_size=16 if count > PROSHOP_TITLE_SEARCH_MAX_ITEMS else 20,
+            auxiliary_table=False,
+        )
+        template = deepcopy(page.all_rows[0])
+        target_rows: list[_ProshopRow] = []
+        listings: list[ChannelListing] = []
+        for index in range(count):
+            pid = f"930000{index:03d}"
+            row = deepcopy(template)
+            row.pid = pid
+            row.title = remote_title
+            row.hidden = False
+            row.selected = False
+            target_rows.append(row)
+            listing = ChannelListing(
+                listing_id=f"listing-threshold-{count}-{index}",
+                sku_id=f"sku-threshold-{count}-{index}",
+                channel_code=ChannelCode.BUNJANG,
+                account_id="default",
+                listed_price_krw=31_000,
+                listing_status=ListingStatus.ACTIVE,
+                remote_listing_id=pid,
+                channel_payload={"bunjang_remote_title": remote_title},
+            )
+            listings.append(listing)
+        if count > PROSHOP_TITLE_SEARCH_MAX_ITEMS:
+            extra = deepcopy(template)
+            extra.pid = "939999999"
+            extra.title = "Unrequested trailing page row"
+            extra.hidden = False
+            target_rows.append(extra)
+        page.all_rows = target_rows
+        page.server_rows = deepcopy(target_rows)
+        page.page_size = 16 if count > PROSHOP_TITLE_SEARCH_MAX_ITEMS else 20
+        adapter = _FixtureBatchAdapter(
+            transport=cast(Any, _ProshopTransport(page))
+        )
+        return page, adapter.set_listings_hidden_batch(listings, hidden=True)
+
+    searched_page, searched_outcomes = run_batch(PROSHOP_TITLE_SEARCH_MAX_ITEMS)
+    assert all(item.succeeded and item.verified for item in searched_outcomes.values())
+    assert f"title-search-fill:{remote_title}" in searched_page.events
+    assert all(row.hidden for row in searched_page.all_rows)
+
+    page_first, page_outcomes = run_batch(PROSHOP_TITLE_SEARCH_MAX_ITEMS + 1)
+    assert all(item.succeeded and item.verified for item in page_outcomes.values())
+    assert not any(
+        event.startswith("title-search-fill:") and event != "title-search-fill:"
+        for event in page_first.events
+    )
+    assert "next-page" not in page_first.events
+    assert all(row.hidden for row in page_first.all_rows[:-1])
+    assert page_first.all_rows[-1].hidden is False
+
+
+def test_unhide_batch_uses_real_row_action_and_waits_for_api(
     ledger_db: Any,
 ) -> None:
     _sku_id, listing = _add_sku_and_listing(
@@ -2050,7 +2238,6 @@ def test_unhide_batch_waits_for_toolbar_enablement_and_uses_hidden_filter(
     page = _ProshopPage(
         FIXTURE.read_text(encoding="utf-8"),
         auxiliary_table=False,
-        bulk_action_enable_delay_ms=250,
     )
     page.all_rows[0].pid = listing.remote_listing_id or ""
     page.all_rows[0].hidden = True
@@ -2064,8 +2251,11 @@ def test_unhide_batch_waits_for_toolbar_enablement_and_uses_hidden_filter(
     assert page.all_rows[0].hidden is False
     assert page.events.count("filter:숨김") == 2
     assert page.events.count("filter:숨김해제") == 1
-    assert page.events.count("batch-unhide:900000001") == 1
-    assert page.waited_ms >= 250
+    assert page.events.count("row-unhide:900000001") == 1
+    assert page.last_state_response is not None
+    assert page.last_state_response.request.post_data_json == [
+        {"pid": 900000001, "isHidden": False}
+    ]
 
 
 def test_delete_batch_clears_zero_result_title_search_and_falls_back(
@@ -2182,6 +2372,90 @@ def test_normal_view_description_ellipsis_ignores_collapsed_whitespace() -> None
     )
 
     adapter._verify_proshop_normal_view(page, [prepared])
+
+
+def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="LIVE-SYNC-DIRTY",
+        dirty_fields=["title", "price", "description", "tags"],
+        remote_id="900000001",
+        remote_title="Previous remote title",
+    )
+    _missing_sku_id, missing_listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="LIVE-SYNC-MISSING",
+        remote_id="900000099",
+    )
+    original_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert original_sku is not None
+    ListingRepository(ledger_db).update_listing(
+        listing.listing_id,
+        channel_payload={"existing_key": "preserve-me"},
+    )
+
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        auxiliary_table=False,
+    )
+    matched = page.all_rows[0]
+    matched.pid = listing.remote_listing_id or ""
+    matched.title = "Remote title observed live"
+    matched.price = "36,500"
+    matched.hidden = True
+    matched.views = 87
+    matched.registered_at = "2026.08.26"
+    matched.modified_at = "2026.12.04"
+    unregistered = deepcopy(page.all_rows[1])
+    unregistered.pid = "990000001"
+    unregistered.title = "Seller listing not in ledger"
+    unregistered.hidden = False
+    page.all_rows = [matched, unregistered]
+    page.server_rows = deepcopy(page.all_rows)
+    page.page_size = 20
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.sync_bunjang_live_listings()
+
+    synced_listing = ListingRepository(ledger_db).get_listing(listing.listing_id)
+    synced_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert page.date_range_all_selected is True
+    assert result["matched_count"] == 1
+    assert result["visible_count"] == 0
+    assert result["hidden_count"] == 1
+    assert result["unregistered_count"] == 1
+    assert result["unconfirmed_count"] == 1
+    assert synced_listing is not None
+    assert synced_listing.listing_status == ListingStatus.DELISTED
+    assert synced_listing.channel_payload["existing_key"] == "preserve-me"
+    assert synced_listing.channel_payload["bunjang_remote_title"] == (
+        "Remote title observed live"
+    )
+    assert synced_listing.channel_payload["bunjang_remote_price_krw"] == 36_500
+    assert synced_listing.channel_payload["bunjang_hidden"] is True
+    assert synced_listing.channel_payload["bunjang_registered_at"] == "2026-08-26"
+    assert synced_listing.channel_payload["bunjang_modified_at"] == "2026-12-04"
+    assert synced_listing.channel_payload["bunjang_views"] == 87
+    assert synced_listing.channel_payload["bunjang_metrics_synced_at"].endswith(
+        "+00:00"
+    )
+    assert synced_sku is not None
+    assert synced_sku.attributes["bunjang_sync_dirty"] is True
+    assert synced_sku.title == original_sku.title
+    assert synced_sku.description == original_sku.description
+    assert synced_sku.base_list_price_krw == original_sku.base_list_price_krw
+    assert synced_sku.attributes["hashtags"] == original_sku.attributes["hashtags"]
+    assert synced_sku.attributes["bunjang_remote_title"] == (
+        "Remote title observed live"
+    )
+    assert synced_sku.attributes["bunjang_views"] == 87
+    assert synced_sku.attributes["bunjang_hidden"] is True
+    assert ListingRepository(ledger_db).get_listing(missing_listing.listing_id) is not None
 
 
 def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:

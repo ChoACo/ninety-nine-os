@@ -66,6 +66,76 @@ def test_studio_workspace_hides_dormant_vton_controls_by_default(
     _ = qapp
 
 
+def test_studio_bunjang_live_sync_button_runs_background_and_refreshes_badges(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_linked_bunjang_sku(
+        ledger_db, "LIVE-SYNC-BUTTON", dirty=True, hidden=False
+    )
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    messages: list[str] = []
+    calls: list[bool] = []
+
+    def sync() -> dict[str, int]:
+        calls.append(True)
+        sku = repository.get_sku(sku_id)
+        assert sku is not None
+        attributes = dict(sku.attributes)
+        attributes.update(
+            {
+                "bunjang_hidden": True,
+                "bunjang_registered_at": "2026-08-26",
+                "bunjang_views": 87,
+            }
+        )
+        repository.update_sku(
+            sku_id, expected_lock_version=sku.lock_version, attributes=attributes
+        )
+        return {
+            "matched_count": 1,
+            "visible_count": 0,
+            "hidden_count": 1,
+            "unregistered_count": 2,
+            "unconfirmed_count": 3,
+        }
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, message: messages.append(message),
+    )  # type: ignore[attr-defined]
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        bunjang_live_list_sync_command=sync,
+    )
+    dirty_index = workspace.state_filter.findData("BUNJANG_DIRTY")
+    assert dirty_index >= 0
+    workspace.state_filter.setCurrentIndex(dirty_index)
+    workspace.status_message.connect(messages.append)
+
+    assert workspace.bunjang_live_sync_button.text() == "🔄 번개 리스트 동기화"
+    assert workspace.bunjang_live_sync_button.parentWidget() is (
+        workspace.bunjang_recovery_button.parentWidget()
+    )
+    workspace.bunjang_live_sync_button.click()
+    _wait_for_background_task(workspace)
+
+    card = workspace.inventory_cards[sku_id]
+    assert "숨김" in card.state_label.text()
+    assert "2026-08-26" in card.state_label.text()
+    assert "87" in card.state_label.text()
+    assert "숨김" in workspace.bunjang_sync_label.text()
+    assert "2026-08-26" in workspace.bunjang_sync_label.text()
+    assert "87" in workspace.bunjang_sync_label.text()
+    assert calls == [True]
+    assert messages[-1] == (
+        "동기화 완료 · 매칭 1건 (노출 0건 / 숨김 1건) · 원장 미등록 번개 상품 2건 · "
+        "번개 미확인(판매/삭제 추정) 3건"
+    )
+    workspace.close()
+    _ = qapp
+
+
 def test_settings_hides_dormant_vton_sections_until_requested(
     qapp: object, tmp_path: Path
 ) -> None:
@@ -2206,11 +2276,17 @@ def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
     assert calls == [[selected_id]]
     assert "선택한 1벌의 수정 내용(제목·가격·설명·태그·변경된 사진)" in confirmation_texts[0]
     assert "숨김 상태는 유지됩니다" in confirmation_texts[0]
-    assert workspace.inventory_cards[selected_id].state_label.text() == "동기화됨"
+    refreshed_sku = repository.get_sku(selected_id)
+    assert refreshed_sku is not None
+    assert refreshed_sku.attributes["bunjang_sync_dirty"] is False
+    assert selected_id in [sku.sku_id for sku in workspace._skus]
+    refreshed_card_sku = next(sku for sku in workspace._skus if sku.sku_id == selected_id)
+    assert refreshed_card_sku.attributes["bunjang_sync_dirty"] is False
+    assert workspace.inventory_cards[selected_id].state_label.text() == "노출중"
     assert "동기화됨" in workspace.bunjang_sync_label.text()
     assert "PID remote-PUSH-SELECTED · Studio item BUNJANG-PUSH-SELECTED" in completion_messages[0]
     assert selected_id not in completion_messages[0]
-    assert workspace.inventory_cards[other_id].state_label.text() == "미반영"
+    assert workspace.inventory_cards[other_id].state_label.text() == "미반영 · 노출중"
     workspace.close()
     _ = qapp
 

@@ -86,6 +86,7 @@ HideBunjangCommand = Callable[[list[str]], object]
 PushBunjangUpdatesCommand = Callable[..., object]
 SetBunjangHiddenBatchCommand = Callable[..., object]
 DeleteBunjangRemoteCommand = Callable[..., object]
+BunjangLiveListSyncCommand = Callable[[], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
 
@@ -344,6 +345,9 @@ class _InventoryCard(QFrame):
         shipping_hold: bool = False,
         bunjang_dirty: bool = False,
         bunjang_synced: bool = False,
+        bunjang_hidden: bool | None = None,
+        bunjang_registered_at: str | None = None,
+        bunjang_views: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -389,7 +393,7 @@ class _InventoryCard(QFrame):
         self.price_label.setObjectName("inventoryPrice")
         meta.addWidget(self.price_label)
         meta.addStretch(1)
-        self.state_label = QLabel(
+        state_text = (
             "미반영"
             if bunjang_dirty
             else "출고 확인필요"
@@ -398,6 +402,18 @@ class _InventoryCard(QFrame):
             if bunjang_synced
             else _STATE_LABELS[sku.state]
         )
+        if bunjang_hidden is not None:
+            state_text = (
+                f"{state_text} · " if bunjang_dirty or shipping_hold else ""
+            ) + ("숨김" if bunjang_hidden else "노출중")
+        remote_details = []
+        if bunjang_registered_at:
+            remote_details.append(f"등록 {bunjang_registered_at}")
+        if bunjang_views is not None:
+            remote_details.append(f"조회 {bunjang_views:,}")
+        if remote_details:
+            state_text += " · " + " · ".join(remote_details)
+        self.state_label = QLabel(state_text)
         self.state_label.setObjectName("inventoryState")
         self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         meta.addWidget(self.state_label)
@@ -602,6 +618,7 @@ class StudioWorkspace(QWidget):
         push_bunjang_updates_command: PushBunjangUpdatesCommand | None = None,
         set_bunjang_hidden_batch_command: SetBunjangHiddenBatchCommand | None = None,
         delete_bunjang_remote_command: DeleteBunjangRemoteCommand | None = None,
+        bunjang_live_list_sync_command: BunjangLiveListSyncCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -622,6 +639,7 @@ class StudioWorkspace(QWidget):
         self._push_bunjang_updates_command = push_bunjang_updates_command
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
+        self._bunjang_live_list_sync_command = bunjang_live_list_sync_command
         self._show_vton_controls = show_vton_controls
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
@@ -675,10 +693,19 @@ class StudioWorkspace(QWidget):
 
     def _build_toolbar(self) -> QWidget:
         toolbar = QHBoxLayout()
+        recovery_group = QWidget()
+        recovery_row = QHBoxLayout(recovery_group)
+        recovery_row.setContentsMargins(0, 0, 0, 0)
+        recovery_row.setSpacing(6)
         self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기")
         self.bunjang_recovery_button.clicked.connect(self._choose_bunjang_recovery_folder)
         self._job_buttons.append(self.bunjang_recovery_button)
-        toolbar.addWidget(self.bunjang_recovery_button)
+        recovery_row.addWidget(self.bunjang_recovery_button)
+        self.bunjang_live_sync_button = QPushButton("🔄 번개 리스트 동기화")
+        self.bunjang_live_sync_button.clicked.connect(self._sync_bunjang_live_list)
+        self._job_buttons.append(self.bunjang_live_sync_button)
+        recovery_row.addWidget(self.bunjang_live_sync_button)
+        toolbar.addWidget(recovery_group)
         self.import_button = QPushButton("📁 촬영 폴더 불러오기")
         self.import_button.clicked.connect(self._choose_folder)
         self._job_buttons.append(self.import_button)
@@ -1191,6 +1218,22 @@ class StudioWorkspace(QWidget):
             )
             hold_channels = self._reconcile_channels.get(sku.sku_id, ())
             bunjang_dirty = sku.attributes.get("bunjang_sync_dirty") is True
+            bunjang_hidden_value = sku.attributes.get("bunjang_hidden")
+            bunjang_hidden = (
+                bunjang_hidden_value
+                if isinstance(bunjang_hidden_value, bool)
+                else None
+            )
+            registered_at = sku.attributes.get("bunjang_registered_at")
+            bunjang_registered_at = (
+                registered_at if isinstance(registered_at, str) else None
+            )
+            views_value = sku.attributes.get("bunjang_views")
+            bunjang_views = (
+                views_value
+                if isinstance(views_value, int) and not isinstance(views_value, bool)
+                else None
+            )
             card = _InventoryCard(
                 sku,
                 len(visible_media),
@@ -1200,6 +1243,9 @@ class StudioWorkspace(QWidget):
                 bunjang_synced=(
                     sku.sku_id in linked_bunjang_skus and not bunjang_dirty
                 ),
+                bunjang_hidden=bunjang_hidden,
+                bunjang_registered_at=bunjang_registered_at,
+                bunjang_views=bunjang_views,
             )
             busy_label = self._busy_skus.get(sku.sku_id)
             if busy_label:
@@ -1214,6 +1260,12 @@ class StudioWorkspace(QWidget):
                 if sku.sku_id in linked_bunjang_skus
                 else _STATE_LABELS[sku.state]
             )
+            if bunjang_hidden is not None:
+                inventory_state += " · 숨김" if bunjang_hidden else " · 노출중"
+            if bunjang_registered_at:
+                inventory_state += f" · 등록 {bunjang_registered_at}"
+            if bunjang_views is not None:
+                inventory_state += f" · 조회 {bunjang_views:,}"
             item = QListWidgetItem(
                 f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {len(visible_media)}장 · "
                 f"{inventory_state}"
@@ -1577,6 +1629,42 @@ class StudioWorkspace(QWidget):
             lambda _progress: command(Path(folder)),
             self._finish_bunjang_recovery_import,
         )
+
+    def _sync_bunjang_live_list(self) -> None:
+        command = self._bunjang_live_list_sync_command
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "번개 리스트 동기화",
+                "번개장터 실시간 목록 동기화 서비스가 연결되지 않았습니다.",
+            )
+            return
+
+        def run(progress: ProgressReporter) -> object:
+            progress(0, 0, "번개장터 전체 목록 스캔 중...")
+            return command()
+
+        self._start_background_task(
+            "번개장터 실시간 목록 동기화 중...",
+            run,
+            self._finish_bunjang_live_list_sync,
+        )
+
+    def _finish_bunjang_live_list_sync(self, result: object) -> None:
+        data = result if isinstance(result, Mapping) else {}
+        matched = int(data.get("matched_count", 0))
+        visible = int(data.get("visible_count", 0))
+        hidden = int(data.get("hidden_count", 0))
+        unregistered = int(data.get("unregistered_count", 0))
+        unconfirmed = int(data.get("unconfirmed_count", 0))
+        message = (
+            f"동기화 완료 · 매칭 {matched}건 (노출 {visible}건 / 숨김 {hidden}건) · "
+            f"원장 미등록 번개 상품 {unregistered}건 · "
+            f"번개 미확인(판매/삭제 추정) {unconfirmed}건"
+        )
+        self.refresh()
+        self.status_message.emit(message)
+        QMessageBox.information(self, "번개 리스트 동기화", message)
 
     def _finish_bunjang_recovery_import(self, result: object) -> None:
         data = result if isinstance(result, Mapping) else {}
@@ -2781,9 +2869,14 @@ class StudioWorkspace(QWidget):
                 if sku.attributes.get("bunjang_sync_dirty") is True
                 else "동기화됨"
             )
-            self.bunjang_sync_label.setText(
-                f"번개 PID: {bunjang_pid} · {exposure} · {sync_state}"
-            )
+            details = [f"번개 PID: {bunjang_pid}", exposure, sync_state]
+            registered = sku.attributes.get("bunjang_registered_at")
+            if isinstance(registered, str) and registered:
+                details.append(f"등록 {registered}")
+            views = sku.attributes.get("bunjang_views")
+            if isinstance(views, int) and not isinstance(views, bool):
+                details.append(f"조회 {views:,}")
+            self.bunjang_sync_label.setText(" · ".join(details))
             self.bunjang_sync_label.setVisible(True)
         else:
             self.bunjang_sync_label.setText("번개 연결 정보 없음")

@@ -29,6 +29,9 @@ MANAGE_HEADERS_SELECTOR = 'table thead th[role="columnheader"]'
 MANAGE_ROWS_SELECTOR = 'table tbody tr[role="row"]'
 MANAGE_CELLS_SELECTOR = 'td[role="cell"]'
 MANAGE_ROW_CHECKBOX_SELECTOR = 'input[type="checkbox"][title="Toggle Row Selected"]'
+MANAGE_ROW_CHECKBOX_LABEL_SELECTOR = (
+    'label:has(input[type="checkbox"][title="Toggle Row Selected"])'
+)
 MANAGE_PRODUCT_ID_BUTTON_SELECTOR = 'td[role="cell"]:nth-child(2) button'
 PROSHOP_TITLE_SEARCH_INPUT_SELECTOR = 'input#name[placeholder="상품명을 입력하세요."]'
 MANAGE_NAME_INPUT_SELECTOR = 'input[name="name"]'
@@ -40,14 +43,15 @@ HIDE_PRODUCT_LABEL = "상품숨김"
 SOLD_STATUS_LABEL = "판매완료"
 HIDDEN_STATUS_OPTIONS_SELECTOR = '#hidden-status [role="option"]'
 HIDDEN_STATUS_FILTER_SELECTOR = "#hidden-status"
+PROSHOP_ALL_DATE_RANGE_SELECTOR = (
+    '[role="listbox"]:has(button[value="YEAR"]) button[value="ALL"]'
+)
 HIDDEN_STATUS_LABEL = "숨김"
 UNHIDDEN_STATUS_LABEL = "숨김해제"
 VISIBLE_PRODUCT_HIDE_BUTTON_LABEL = "상품숨김"
 ALL_HIDDEN_STATUS_LABEL = "전체"
-UNHIDE_PRODUCT_SELECTOR = 'button[value="PRODUCT_UNHIDDEN"]'
 DELETE_PRODUCT_SELECTOR = 'button[value="PRODUCT_DELETE"]'
 BULK_HIDE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_HIDDEN"]:not(tr button)'
-BULK_UNHIDE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_UNHIDDEN"]:not(tr button)'
 BULK_DELETE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_DELETE"]:not(tr button)'
 
 # Selectors below are captured from the authenticated PC Proshop edit-mode DOM.
@@ -77,6 +81,11 @@ PROSHOP_SAVE_DONE_LABEL = "저장완료"
 PROSHOP_HIDDEN_ACTION_COLUMN_LABEL = "상품숨김"
 # PATCH payload path observed from the authenticated Proshop Save Complete flow.
 PROSHOP_BULK_SAVE_API_PATH = "/api/pms/v2/products-bulk"
+# API paths and confirmation label observed in the live authenticated Proshop session.
+PROSHOP_PRODUCTS_API_PATH = "/api/pms/v2/my-products"
+PROSHOP_HIDDEN_STATE_API_PATH = "/api/pms/v2/products-bulk"
+PROSHOP_HIDE_CONFIRM_LABEL = "숨기기"
+PROSHOP_TITLE_SEARCH_MAX_ITEMS = 15
 
 __all__ = [
     "ADD_PHOTOS_LABEL",
@@ -99,14 +108,13 @@ __all__ = [
     "HIDE_PRODUCT_LABEL",
     "HIDDEN_STATUS_OPTIONS_SELECTOR",
     "HIDDEN_STATUS_FILTER_SELECTOR",
+    "PROSHOP_ALL_DATE_RANGE_SELECTOR",
     "HIDDEN_STATUS_LABEL",
     "VISIBLE_PRODUCT_HIDE_BUTTON_LABEL",
     "UNHIDDEN_STATUS_LABEL",
     "ALL_HIDDEN_STATUS_LABEL",
-    "UNHIDE_PRODUCT_SELECTOR",
     "DELETE_PRODUCT_SELECTOR",
     "BULK_HIDE_PRODUCT_SELECTOR",
-    "BULK_UNHIDE_PRODUCT_SELECTOR",
     "BULK_DELETE_PRODUCT_SELECTOR",
     "PROSHOP_DESCRIPTION_MODAL_HEADING",
     "PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR",
@@ -128,6 +136,10 @@ __all__ = [
     "PROSHOP_TITLE_SEARCH_INPUT_SELECTOR",
     "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",
     "PROSHOP_BULK_SAVE_API_PATH",
+    "PROSHOP_PRODUCTS_API_PATH",
+    "PROSHOP_HIDDEN_STATE_API_PATH",
+    "PROSHOP_HIDE_CONFIRM_LABEL",
+    "PROSHOP_TITLE_SEARCH_MAX_ITEMS",
     "MANAGE_CELLS_SELECTOR",
     "MANAGE_HEADERS_SELECTOR",
     "MANAGE_PRODUCT_TABLE_SELECTOR",
@@ -135,6 +147,7 @@ __all__ = [
     "MANAGE_PRICE_INPUT_SELECTOR",
     "MANAGE_PRODUCT_ID_BUTTON_SELECTOR",
     "MANAGE_ROW_CHECKBOX_SELECTOR",
+    "MANAGE_ROW_CHECKBOX_LABEL_SELECTOR",
     "MANAGE_ROWS_SELECTOR",
     "MANAGE_TABLE_SELECTOR",
     "MASS_UPLOAD_HEADING",

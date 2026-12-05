@@ -266,6 +266,47 @@ def test_runtime_bunjang_markdowns_clamp_at_15000_and_skip_floor_price(
         assert unchanged_listing is not None and unchanged_listing.listed_price_krw == 15_000
 
 
+def test_markdown_uses_remote_registered_date_and_skips_modified_today(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from nnos import bootstrap
+
+    now = datetime(2026, 12, 4, 12, tzinfo=KST)
+    monkeypatch.setattr(bootstrap, "kst_now", lambda: now)
+    with LedgerDatabase(tmp_path / "remote-markdown-date.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        adapter = _OpsAdapter()
+        remote_anchor_sku, remote_anchor_listing = _active_sku(
+            uow, suffix="remote-anchor", price=25_000, age_days=1
+        )
+        modified_today_sku, modified_today_listing = _active_sku(
+            uow, suffix="modified-today", price=30_000, age_days=10
+        )
+        listings = ListingRepository(db)
+        listings.update_listing(
+            remote_anchor_listing.listing_id,
+            channel_payload={
+                "bunjang_registered_at": "2026-12-01",
+                "bunjang_modified_at": "2026-12-02",
+            },
+        )
+        listings.update_listing(
+            modified_today_listing.listing_id,
+            channel_payload={
+                "bunjang_registered_at": "2026-11-28",
+                "bunjang_modified_at": now.date().isoformat(),
+            },
+        )
+        runtime = _runtime(db, uow, adapter)
+
+        preview = runtime.preview_bunjang_markdowns()
+
+        assert [item["sku_id"] for item in preview] == [remote_anchor_sku]
+        assert preview[0]["age_days"] == 3
+        assert preview[0]["target_price_krw"] == 23_000
+        assert modified_today_sku not in {item["sku_id"] for item in preview}
+
+
 def test_runtime_hide_calls_only_bunjang_delist_and_keeps_other_channels_active(
     tmp_path: Path,
 ) -> None:

@@ -11,7 +11,7 @@ import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -414,6 +414,158 @@ class NnosRuntime:
             "newly_sold_titles": newly_sold_titles,
         }
 
+    def sync_bunjang_live_listings(self) -> dict[str, Any]:
+        """Refresh Bunjang remote references/status without replacing local edits."""
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter)
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 실시간 목록 어댑터가 연결되지 않았습니다.")
+
+        matched_count = 0
+        visible_count = 0
+        hidden_count = 0
+        unregistered_count = 0
+        unconfirmed_count = 0
+        scanned_pages = 0
+        scanned_rows = 0
+        synced_sku_ids: set[str] = set()
+        for adapter in adapters:
+            live = adapter.sync_proshop_listings()
+            products = live.get("listings", ())
+            scanned_pages += int(live.get("scanned_pages", 0))
+            scanned_rows += int(live.get("scanned_rows", 0))
+            if not isinstance(products, (list, tuple)):
+                raise RuntimeError("번개장터 목록 스캔 결과 형식이 올바르지 않습니다.")
+
+            account_listings = listings.list_sync_targets(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=adapter.account_id,
+                statuses=frozenset(ListingStatus),
+            )
+            by_pid = {
+                item.remote_listing_id: item
+                for item in account_listings
+                if item.remote_listing_id
+            }
+            remote_pids: set[str] = set()
+            for raw_product in products:
+                if not isinstance(raw_product, Mapping):
+                    continue
+                remote_id = str(raw_product.get("remote_listing_id") or "").strip()
+                if not remote_id:
+                    continue
+                remote_pids.add(remote_id)
+                listing = by_pid.get(remote_id)
+                if listing is None:
+                    unregistered_count += 1
+                    continue
+                hidden = raw_product.get("bunjang_hidden")
+                if not isinstance(hidden, bool):
+                    continue
+                matched_count += 1
+                hidden_count += int(hidden)
+                visible_count += int(not hidden)
+                synced_sku_ids.add(listing.sku_id)
+
+                synced_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+                payload = dict(listing.channel_payload)
+                payload.update(
+                    {
+                        "bunjang_hidden": hidden,
+                        "bunjang_metrics_synced_at": synced_at,
+                    }
+                )
+                remote_title = raw_product.get("bunjang_remote_title")
+                if isinstance(remote_title, str) and remote_title.strip():
+                    payload["bunjang_remote_title"] = remote_title.strip()
+                remote_price = raw_product.get("bunjang_remote_price_krw")
+                if isinstance(remote_price, int) and not isinstance(remote_price, bool):
+                    payload["bunjang_remote_price_krw"] = remote_price
+                views = raw_product.get("bunjang_views")
+                if isinstance(views, int) and not isinstance(views, bool):
+                    payload["bunjang_views"] = views
+                registered = raw_product.get("bunjang_registered_at")
+                if isinstance(registered, str) and registered:
+                    payload["bunjang_registered_at"] = registered
+                modified = raw_product.get("bunjang_modified_at")
+                if isinstance(modified, str) and modified:
+                    payload["bunjang_modified_at"] = modified
+
+                with self.db.write_transaction():
+                    current = listings.get_listing(listing.listing_id)
+                    if current is None:
+                        continue
+                    listings.update_listing(
+                        current.listing_id,
+                        channel_payload=payload,
+                        last_synced_at=synced_at,
+                    )
+                    target_status = (
+                        ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
+                    )
+                    if current.listing_status in {
+                        ListingStatus.ACTIVE,
+                        ListingStatus.DELISTED,
+                    } and current.listing_status != target_status:
+                        listings.transition_listing(
+                            current.listing_id,
+                            target_status,
+                            expected_from=current.listing_status,
+                            error_detail="",
+                        )
+                    sku = skus.get_sku(current.sku_id)
+                    if sku is not None:
+                        attributes = dict(sku.attributes)
+                        attributes.update(
+                            {
+                                "bunjang_hidden": hidden,
+                                "bunjang_metrics_synced_at": synced_at,
+                            }
+                        )
+                        if isinstance(remote_title, str) and remote_title.strip():
+                            attributes["bunjang_remote_title"] = remote_title.strip()
+                        if isinstance(views, int) and not isinstance(views, bool):
+                            attributes["bunjang_views"] = views
+                        if isinstance(registered, str) and registered:
+                            attributes["bunjang_registered_at"] = registered
+                        if isinstance(modified, str) and modified:
+                            attributes["bunjang_modified_at"] = modified
+                        if isinstance(remote_price, int) and not isinstance(
+                            remote_price, bool
+                        ):
+                            attributes["bunjang_remote_price_krw"] = remote_price
+                        # Local title/price/description/tags are deliberately not
+                        # replaced, regardless of the dirty marker.
+                        skus.update_sku(
+                            sku.sku_id,
+                            expected_lock_version=sku.lock_version,
+                            attributes=attributes,
+                        )
+
+            unconfirmed_count += sum(
+                1
+                for remote_id, listing in by_pid.items()
+                if remote_id not in remote_pids
+                and listing.listing_status
+                in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+            )
+
+        return {
+            "matched_count": matched_count,
+            "visible_count": visible_count,
+            "hidden_count": hidden_count,
+            "unregistered_count": unregistered_count,
+            "unconfirmed_count": unconfirmed_count,
+            "scanned_pages": scanned_pages,
+            "scanned_rows": scanned_rows,
+            "synced_sku_ids": sorted(synced_sku_ids),
+        }
+
     def preview_bunjang_markdowns(self) -> list[dict[str, Any]]:
         """Preview D+3/D+6 markdowns for currently active Bunjang listings."""
         listings = ListingRepository(self.db)
@@ -428,19 +580,33 @@ class NnosRuntime:
             sku = skus.get_sku(listing.sku_id)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue
+            remote_modified = listing.channel_payload.get("bunjang_modified_at")
+            if isinstance(remote_modified, str) and remote_modified[:10] == now.date().isoformat():
+                continue
             rotation = rotations.get_rotation(sku.sku_id)
-            anchor = sku.first_listed_at or (
-                rotation.first_posted_at if rotation is not None else None
-            )
-            if not anchor:
-                continue
-            try:
-                anchor_dt = datetime.fromisoformat(anchor)
-            except ValueError:
-                continue
-            if anchor_dt.tzinfo is None:
-                anchor_dt = anchor_dt.replace(tzinfo=KST)
-            age_days = (now.date() - anchor_dt.astimezone(KST).date()).days
+            remote_registered = listing.channel_payload.get("bunjang_registered_at")
+            registered_date: date | None = None
+            if isinstance(remote_registered, str) and remote_registered.strip():
+                try:
+                    registered_date = date.fromisoformat(remote_registered[:10])
+                except ValueError:
+                    registered_date = None
+            if registered_date is not None:
+                anchor_date = registered_date
+            else:
+                anchor = sku.first_listed_at or (
+                    rotation.first_posted_at if rotation is not None else None
+                )
+                if not anchor:
+                    continue
+                try:
+                    anchor_dt = datetime.fromisoformat(anchor)
+                except ValueError:
+                    continue
+                if anchor_dt.tzinfo is None:
+                    anchor_dt = anchor_dt.replace(tzinfo=KST)
+                anchor_date = anchor_dt.astimezone(KST).date()
+            age_days = (now.date() - anchor_date).days
             applicable = [rule for rule in DEFAULT_MARKDOWN_RULES if age_days >= rule.after_days]
             if not applicable:
                 continue
@@ -535,11 +701,14 @@ class NnosRuntime:
 
             attributes = dict(sku.attributes)
             attributes.setdefault("bunjang_markdown_base_price_krw", sku.base_list_price_krw)
+            channel_payload = dict(listing.channel_payload)
+            channel_payload["bunjang_remote_price_krw"] = new_price
             with self.db.write_transaction():
                 listings.update_listing(
                     listing.listing_id,
                     listed_price_krw=new_price,
                     last_synced_at=outcome.mutated_at,
+                    channel_payload=channel_payload,
                 )
                 skus.update_sku(
                     sku.sku_id,

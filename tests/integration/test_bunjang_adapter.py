@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -531,9 +532,13 @@ def test_publish_pre_submit_failures_are_retryable_not_reconcile(
 class _ManageDialog:
     def __init__(self, page: _ManagePage) -> None:
         self.page = page
+        self.type = "confirm"
 
     def accept(self) -> None:
         self.page.dialog_accepted = True
+
+    def dismiss(self) -> None:
+        self.page.dialog_accepted = False
 
 
 class _ManageLocator:
@@ -679,6 +684,32 @@ class _ManageLocator:
             self.page.hide_clicks += 1
             for listener in tuple(self.page.dialog_listeners):
                 listener(_ManageDialog(self.page))
+            row = self.page.rows[self.row_index]
+            pid = str(row["상품번호"])
+            request = SimpleNamespace(
+                method="PATCH",
+                post_data_json=[
+                    {"pid": int(pid) if pid.isdigit() else pid, "isHidden": True}
+                ],
+            )
+            response_body = {
+                "data": {
+                    "updatedProducts": [
+                        {
+                            "pid": request.post_data_json[0]["pid"],
+                            "name": row["상품명"],
+                        }
+                    ],
+                    "failedUpdateProducts": [],
+                }
+            }
+            self.page.last_state_response = SimpleNamespace(
+                url="https://api.bunjang.co.kr/api/pms/v2/products-bulk",
+                request=request,
+                ok=True,
+                status=200,
+                json=lambda: response_body,
+            )
             self.page.rows.pop(self.row_index)
 
 
@@ -716,6 +747,7 @@ class _ManagePage:
         self.dialog_listeners: list[Any] = []
         self.status_change_clicks = 0
         self.waits: list[tuple[str, int]] = []
+        self.last_state_response: Any | None = None
 
     def locator(self, selector: str) -> _ManageLocator:
         return _ManageLocator(self, selector)
@@ -740,6 +772,15 @@ class _ManagePage:
     ) -> None:
         assert state == "attached"
         self.waits.append((selector, timeout))
+
+    @contextmanager
+    def expect_response(self, predicate: Any, *, timeout: int):
+        _ = timeout
+        response_info = SimpleNamespace(value=None)
+        yield response_info
+        response_info.value = self.last_state_response
+        if response_info.value is None or not predicate(response_info.value):
+            raise AssertionError("Expected Bunjang hidden-state PATCH response")
 
 
 class _ManageTransport:
@@ -977,7 +1018,7 @@ def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None
 
     outcome = adapter.delist(_managed_listing(remote_id), reason="다른 채널 판매완료")
 
-    assert outcome.succeeded and outcome.verified
+    assert outcome.succeeded and outcome.verified, outcome.error_detail
     assert page.hide_clicks == 1
     assert page.dialog_accepted
     assert page.status_change_clicks == 0

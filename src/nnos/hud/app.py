@@ -150,6 +150,9 @@ class MissionControlWindow(QMainWindow):
                 if runtime is not None
                 else None
             ),
+            bunjang_live_list_sync_command=(
+                runtime.sync_bunjang_live_listings if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
