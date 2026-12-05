@@ -946,21 +946,25 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         columns = self._manage_edit_columns(page)
 
                         previous_signature: tuple[str, ...] | None = None
-                        title_searches = list(
-                            dict.fromkeys(
-                                str(
+                        title_search_pids: dict[str, set[str]] = {}
+                        if len(pending) <= 15:
+                            for remote_id, prepared in pending.items():
+                                remote_title = str(
                                     prepared.item.sku.attributes.get(
                                         "bunjang_remote_title", ""
                                     )
                                 ).strip()
-                                for prepared in pending.values()
-                                if str(
-                                    prepared.item.sku.attributes.get(
-                                        "bunjang_remote_title", ""
-                                    )
-                                ).strip()
-                            )
-                        ) if len(pending) <= 15 else []
+                                if remote_title:
+                                    title_search_pids.setdefault(
+                                        remote_title, set()
+                                    ).add(remote_id)
+                            for remote_id, prepared in pending.items():
+                                current_title = prepared.title.strip()
+                                if current_title:
+                                    title_search_pids.setdefault(
+                                        current_title, set()
+                                    ).add(remote_id)
+                        title_searches = list(title_search_pids)
                         title_search_index = 0
                         title_search_active = bool(title_searches)
                         pagination_steps = 0
@@ -986,23 +990,17 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     self._manage_row_id(rows.nth(index), columns)
                                     for index in range(rows.count())
                                 ]
-                                expected_title_pids = {
-                                    remote_id
-                                    for remote_id, prepared in pending.items()
-                                    if str(
-                                        prepared.item.sku.attributes.get(
-                                            "bunjang_remote_title", ""
-                                        )
-                                    ).strip()
-                                    == search_title
-                                }
+                                expected_title_pids = title_search_pids[
+                                    search_title
+                                ].intersection(pending)
                                 if (
                                     not has_small_result
                                     or not expected_title_pids.issubset(visible_ids)
                                 ):
                                     self._clear_manage_product_title_search(page)
-                                    title_search_active = False
-                                    title_search_index = len(title_searches)
+                                    title_search_active = (
+                                        title_search_index < len(title_searches)
+                                    )
                                     previous_signature = None
                                     continue
                                 used_title_search = True
@@ -1290,8 +1288,19 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @staticmethod
     def _manage_row_id(row: Any, columns: Mapping[str, int]) -> str:
-        cell = BunjangAdapter._scroll_manage_cell(row, columns["상품번호"])
-        return str(cell.inner_text()).strip()
+        for attempt in range(3):
+            try:
+                cell = row.locator(MANAGE_CELLS_SELECTOR).nth(
+                    columns["상품번호"]
+                )
+                return str(cell.inner_text()).strip()
+            except Exception as exc:
+                message = str(exc).casefold()
+                detached = "not attached to the dom" in message or "detached" in message
+                if not detached or attempt == 2:
+                    raise
+                time.sleep(0.05)
+        raise RuntimeError("상품번호 셀을 읽지 못했습니다.")
 
     @staticmethod
     def _wait_for_hidden_status_filter(page: Any) -> None:

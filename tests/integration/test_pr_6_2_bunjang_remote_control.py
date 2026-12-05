@@ -1770,6 +1770,84 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     assert f"title-search-fill:{remote_title}" in page.events
 
 
+def test_title_search_tries_current_sku_title_after_stale_remote_title(
+    ledger_db: Any,
+) -> None:
+    remote_title = "직전 실행의 예전 원격 상품명"
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="TITLE-CURRENT-FALLBACK",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["description"],
+        remote_id="900000001",
+        remote_title=remote_title,
+    )
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert sku is not None
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = sku.title
+    page.all_rows[0].hidden = True
+    page.page_size = 20
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    searches = [
+        event.removeprefix("title-search-fill:")
+        for event in page.events
+        if event.startswith("title-search-fill:")
+        and event.removeprefix("title-search-fill:")
+    ]
+    assert result["applied_sku_ids"] == [sku_id]
+    assert searches[:2] == [remote_title, sku.title]
+    assert "next-page" not in page.events
+
+
+def test_manage_row_id_reads_fixed_pid_cell_and_retries_detached_dom() -> None:
+    class Cell:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def inner_text(self) -> str:
+            self.reads += 1
+            if self.reads < 3:
+                raise RuntimeError("Element is not attached to the DOM")
+            return "  900000123  "
+
+        def scroll_into_view_if_needed(self) -> None:
+            raise AssertionError("Fixed PID cell must not be scrolled")
+
+    class Cells:
+        def __init__(self, cell: Cell) -> None:
+            self.cell = cell
+
+        def nth(self, index: int) -> Cell:
+            assert index == 1
+            return self.cell
+
+    class Row:
+        def __init__(self, cell: Cell) -> None:
+            self.cells = Cells(cell)
+
+        def locator(self, selector: str) -> Cells:
+            assert selector == MANAGE_CELLS_SELECTOR
+            return self.cells
+
+    cell = Cell()
+
+    remote_id = BunjangAdapter._manage_row_id(
+        Row(cell), {"상품번호": 1}
+    )
+
+    assert remote_id == "900000123"
+    assert cell.reads == 3
+
+
 def test_title_search_waits_for_delayed_rows_and_restores_edit_mode() -> None:
     page = _ProshopPage(
         FIXTURE.read_text(encoding="utf-8"),
