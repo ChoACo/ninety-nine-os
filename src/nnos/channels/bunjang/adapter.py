@@ -974,6 +974,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             MAX_MANAGE_PAGES + len(title_searches) + 1
                         ):
                             used_title_search = False
+                            search_title: str | None = None
                             if title_search_active:
                                 if title_search_index >= len(title_searches):
                                     self._clear_manage_product_title_search(page)
@@ -1063,6 +1064,33 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     self._save_proshop_edit_page(
                                         page, changed_page_items
                                     )
+                                    if used_title_search and search_title is not None:
+                                        changed_titles = {
+                                            prepared.title
+                                            for prepared in changed_page_items
+                                            if prepared.title != search_title
+                                        }
+                                        if changed_titles:
+                                            page_titles = {
+                                                prepared.title
+                                                for prepared in page_items
+                                            }
+                                            if len(changed_titles) == 1 and (
+                                                page_titles == changed_titles
+                                            ):
+                                                updated_title = next(
+                                                    iter(changed_titles)
+                                                )
+                                                if not self._search_manage_product_title(
+                                                    page, updated_title
+                                                ):
+                                                    self._clear_manage_product_title_search(
+                                                        page
+                                                    )
+                                            else:
+                                                self._clear_manage_product_title_search(
+                                                    page
+                                                )
                                     self._verify_proshop_page(
                                         page, columns, page_items, before_hidden
                                     )
@@ -1676,6 +1704,21 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         if close.count() != 1:
             raise RuntimeError(f"{heading} 모달의 닫기 버튼을 찾지 못했습니다.")
         close.click()
+        warning_text = page.get_by_text(
+            "이대로 나가면 입력한 정보가 모두 사라져요.", exact=True
+        )
+        leave_button = page.get_by_role("button", name="나가기", exact=True)
+        for attempt in range(31):
+            if leave_button.count() == 1 and leave_button.is_visible():
+                leave_button.click()
+                self._wait_for_modal_close(page, heading)
+                return
+            warning_visible = warning_text.count() == 1 and warning_text.is_visible()
+            modal_heading = page.get_by_role("heading", name=heading, exact=True)
+            if not warning_visible and modal_heading.count() == 0:
+                break
+            if attempt < 30:
+                page.wait_for_timeout(50)
         self._wait_for_modal_close(page, heading)
 
     def _select_only_edit_rows(

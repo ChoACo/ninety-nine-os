@@ -120,6 +120,7 @@ class _ProshopPage:
         normal_view_description_text: str | None = None,
         size_trigger_render_delay_ms: int = 0,
         size_options_render_delay_ms: int = 0,
+        leave_confirmation_on_close: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -213,6 +214,8 @@ class _ProshopPage:
         self.size_options_render_delay_ms = size_options_render_delay_ms
         self.size_trigger_remaining_ms = 0
         self.size_options_remaining_ms = 0
+        self.leave_confirmation_on_close = leave_confirmation_on_close
+        self.leave_confirm_visible = False
         self.size_options = (
             "Free",
             "2XS",
@@ -573,6 +576,8 @@ class _ProshopLocator:
         if self.kind == "role_button":
             return int(self._role_button_exists())
         if self.kind == "text":
+            if self.target == "이대로 나가면 입력한 정보가 모두 사라져요.":
+                return int(self.page.leave_confirm_visible)
             return 1
         raise AssertionError(f"count unsupported for {self.kind}")
 
@@ -598,6 +603,8 @@ class _ProshopLocator:
             return self.page.modal == "save"
         if name == "취소":
             return self.page.modal == "save"
+        if name == "나가기":
+            return self.page.leave_confirm_visible
         if name == "수정":
             return self.page.modal in {None, "description", "image", "size"}
         return False
@@ -715,8 +722,12 @@ class _ProshopLocator:
                 self.page.events.append("image-delete-complete")
             return
         if self.kind == "modal_close":
-            self.page.modal = None
-            self.page.events.append("modal-close")
+            if self.page.leave_confirmation_on_close:
+                self.page.leave_confirm_visible = True
+                self.page.events.append("leave-confirm-open")
+            else:
+                self.page.modal = None
+                self.page.events.append("modal-close")
             return
         if self.kind == "size_trigger":
             self.page.events.append("size-dropdown-open")
@@ -837,6 +848,10 @@ class _ProshopLocator:
         elif name == "취소":
             self.page.modal = None
             self.page.events.append("save-cancel")
+        elif name == "나가기":
+            self.page.leave_confirm_visible = False
+            self.page.modal = None
+            self.page.events.append("leave-confirm-click")
         else:
             raise AssertionError(f"Uncaptured button click: {name}")
 
@@ -1809,6 +1824,9 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     assert len(page.all_rows) == 9
     assert all(row.title == remote_title for row in page.all_rows[1:])
     assert f"title-search-fill:{remote_title}" in page.events
+    new_title_search = "title-search-fill:원장 상품 TITLE-01"
+    assert new_title_search in page.events
+    assert page.events.index("save-complete") < page.events.index(new_title_search)
 
 
 def test_title_search_tries_current_sku_title_after_stale_remote_title(
@@ -2204,6 +2222,22 @@ def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
     assert page.events.index("size-option:2XL") < page.events.index("size-pick-done")
     assert page.events.index("size-pick-done") < page.events.index("size-done")
     assert page.waited_ms >= 1_000
+
+
+def test_size_modal_close_confirms_discard_with_leave_button() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        leave_confirmation_on_close=True,
+    )
+    page.modal = "size"
+    page.modal_row = page.all_rows[0]
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    adapter._close_proshop_modal(page, PROSHOP_SIZE_MODAL_HEADING)
+
+    assert page.modal is None
+    assert page.leave_confirm_visible is False
+    assert page.events == ["leave-confirm-open", "leave-confirm-click"]
 
 
 def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) -> None:
