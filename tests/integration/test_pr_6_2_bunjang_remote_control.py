@@ -91,6 +91,7 @@ class _ProshopPage:
         auxiliary_table: bool = True,
         supports_product_table_has: bool = True,
         search_delay_ms: int = 0,
+        exit_edit_mode_after_search: bool = False,
         saved_tag_texts_transform: bool = False,
         tag_cells_require_scroll: bool = False,
         image_upload_delay_ms: int = 0,
@@ -150,6 +151,7 @@ class _ProshopPage:
         self.auxiliary_table = auxiliary_table
         self.supports_product_table_has = supports_product_table_has
         self.search_delay_ms = search_delay_ms
+        self.exit_edit_mode_after_search = exit_edit_mode_after_search
         self.search_delay_remaining = 0
         self.waited_ms = 0
         self.saved_tag_texts_transform = saved_tag_texts_transform
@@ -633,6 +635,8 @@ class _ProshopLocator:
                 ]
             self.page.search_result_pids = {row.pid for row in filtered}
             self.page.search_delay_remaining = self.page.search_delay_ms
+            if self.page.exit_edit_mode_after_search:
+                self.page.edit_mode = False
             self.page.events.append("search")
         elif name == PROSHOP_DESCRIPTION_DONE_LABEL:
             assert self.page.modal_row is not None
@@ -1576,6 +1580,14 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     page.all_rows[1].pid = "900000099"
     page.all_rows[1].title = remote_title
     page.all_rows[1].hidden = True
+    for index in range(3, 10):
+        duplicate = deepcopy(page.all_rows[index % len(page.all_rows)])
+        duplicate.pid = f"9000000{index:02d}"
+        duplicate.title = remote_title
+        duplicate.hidden = True
+        page.all_rows.append(duplicate)
+    page.all_rows[2].title = remote_title
+    page.page_size = 20
     page.server_rows = deepcopy(page.all_rows)
     runtime = _runtime(
         ledger_db,
@@ -1587,7 +1599,41 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     assert result["applied_sku_ids"] == [sku_id]
     assert page.all_rows[0].title == "원장 상품 TITLE-01"
     assert page.all_rows[1].title == remote_title
+    assert len(page.all_rows) == 9
+    assert all(row.title == remote_title for row in page.all_rows[1:])
     assert f"title-search-fill:{remote_title}" in page.events
+
+
+def test_title_search_waits_for_delayed_rows_and_restores_edit_mode() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        search_delay_ms=2_000,
+        exit_edit_mode_after_search=True,
+    )
+    page.edit_mode = True
+    page.all_rows[0].hidden = False
+    page.server_rows = deepcopy(page.all_rows)
+
+    assert BunjangAdapter._search_manage_product_title(page, page.all_rows[0].title)
+
+    assert page.waited_ms >= 2_000
+    assert page.edit_mode is True
+    assert page.events.count("search") == 1
+    assert page.events.index("search") < page.events.index("edit-mode")
+
+
+def test_title_search_same_single_result_waits_for_stability() -> None:
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows = [page.all_rows[0]]
+    page.all_rows[0].hidden = False
+    page.server_rows = deepcopy(page.all_rows)
+    page.page_size = 20
+    page.edit_mode = True
+
+    assert BunjangAdapter._search_manage_product_title(page, page.all_rows[0].title)
+
+    assert page.waited_ms >= 1_200
+    assert page.edit_mode is True
 
 
 def test_legacy_sku_brand_is_used_as_transient_title_search_fallback(

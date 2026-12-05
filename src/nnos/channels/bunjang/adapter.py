@@ -2399,7 +2399,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @classmethod
     def _search_manage_product_title(cls, page: Any, title: str) -> bool:
-        """Use the DOM-confirmed title filter; accept only 1-3 result rows."""
+        """Use title as a bounded prefilter; callers still match exact PID."""
         title_input = page.locator(PROSHOP_TITLE_SEARCH_INPUT_SELECTOR)
         if title_input.count() != 1:
             raise RuntimeError("프로상점 상품명 검색 입력칸을 정확히 하나 찾지 못했습니다.")
@@ -2407,13 +2407,19 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         search_button = page.get_by_role("button", name="검색하기", exact=True)
         if search_button.count() != 1:
             raise RuntimeError("프로상점 검색하기 버튼을 정확히 하나 찾지 못했습니다.")
+        before_counter = cls._manage_page_counter(page)
+        before_first_pid = cls._manage_first_pid(page)
         search_button.click()
-        if not cls._wait_for_manage_title_search_results(page):
+        if not cls._wait_for_manage_title_search_results(
+            page,
+            before_counter=before_counter,
+            before_first_pid=before_first_pid,
+        ):
             return False
         rows = page.locator(MANAGE_ROWS_SELECTOR)
         counter = cls._manage_page_counter(page)
         total_matches = counter[0] if counter is not None else rows.count()
-        return 1 <= rows.count() <= 3 and total_matches <= 3
+        return 1 <= rows.count() <= 20 and total_matches <= 20
 
     @classmethod
     def _clear_manage_product_title_search(cls, page: Any) -> None:
@@ -2424,20 +2430,103 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         search_button = page.get_by_role("button", name="검색하기", exact=True)
         if search_button.count() != 1:
             raise RuntimeError("프로상점 검색하기 버튼을 정확히 하나 찾지 못했습니다.")
+        before_counter = cls._manage_page_counter(page)
+        before_first_pid = cls._manage_first_pid(page)
         search_button.click()
-        cls._wait_for_manage_title_search_results(page)
+        cls._wait_for_manage_title_search_results(
+            page,
+            before_counter=before_counter,
+            before_first_pid=before_first_pid,
+        )
 
-    @staticmethod
-    def _wait_for_manage_title_search_results(page: Any) -> bool:
-        deadline = time.monotonic() + 15.0
+    @classmethod
+    def _wait_for_manage_title_search_results(
+        cls,
+        page: Any,
+        *,
+        before_counter: tuple[int, int, int, str] | None,
+        before_first_pid: str | None,
+    ) -> bool:
+        started_at = time.monotonic()
+        deadline = started_at + 15.0
+        stable_after = started_at + 1.2
+        # A button click can leave the old table attached while the server request
+        # is in flight. Do not inspect that stale table immediately.
+        page.wait_for_timeout(400)
+        previous_snapshot: tuple[object, ...] | None = None
+        stable_observations = 0
         while time.monotonic() < deadline:
-            body = str(page.locator("body").inner_text())
-            if BunjangAdapter._is_empty_manage_result(body):
+            try:
+                body = str(page.locator("body").inner_text())
+            except Exception:
+                body = ""
+            if cls._is_empty_manage_result(body):
+                cls._ensure_manage_edit_mode(page)
                 return False
-            if page.locator(MANAGE_ROWS_SELECTOR).count() > 0:
+            try:
+                after_counter = cls._manage_page_counter(page)
+                after_first_pid = cls._manage_first_pid(page)
+                row_count = page.locator(MANAGE_ROWS_SELECTOR).count()
+            except Exception:
+                after_counter = None
+                after_first_pid = None
+                row_count = 0
+
+            changed = (
+                after_counter != before_counter
+                or after_first_pid != before_first_pid
+            )
+            if changed and row_count > 0:
+                cls._ensure_manage_edit_mode(page)
                 return True
+
+            snapshot = (after_counter, after_first_pid, row_count)
+            if row_count > 0 and time.monotonic() >= stable_after:
+                if snapshot == previous_snapshot:
+                    stable_observations += 1
+                else:
+                    previous_snapshot = snapshot
+                    stable_observations = 1
+                # Identical single-result searches do not change either marker;
+                # require a real stabilization period before accepting them.
+                if stable_observations >= 2:
+                    cls._ensure_manage_edit_mode(page)
+                    return True
+            else:
+                previous_snapshot = snapshot if row_count > 0 else None
+                stable_observations = 0
             page.wait_for_timeout(200)
         raise RuntimeError("상품명 검색 결과가 15초 안에 표시되지 않았습니다.")
+
+    @classmethod
+    def _manage_first_pid(cls, page: Any) -> str | None:
+        """Read the current first row PID, tolerating transient detached DOMs."""
+        try:
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            if rows.count() == 0:
+                return None
+            columns = cls._manage_columns(page)
+            pid = (
+                rows.first.locator(MANAGE_CELLS_SELECTOR)
+                .nth(columns["상품번호"])
+                .inner_text()
+            )
+            return str(pid).strip()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ensure_manage_edit_mode(page: Any) -> None:
+        exit_button = page.get_by_role(
+            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+        )
+        if exit_button.count() == 1:
+            return
+        edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+        if edit_button.count() != 1:
+            raise RuntimeError("검색 결과 갱신 후 편집모드 상태를 확인하지 못했습니다.")
+        edit_button.click()
+        BunjangAdapter._wait_for_edit_mode(page)
 
     @staticmethod
     def _wait_for_manage_search_results(page: Any) -> bool:
