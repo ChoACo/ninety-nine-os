@@ -22,6 +22,7 @@
         <th role="columnheader">상품 설명</th>
         <th role="columnheader">검색태그</th>
         <th role="columnheader">상품숨김</th>
+        <th role="columnheader">상세정보</th>
       </tr>
     </thead>
     <tbody>
@@ -45,6 +46,7 @@
           </div></form>
         </td>
         <td role="cell"><button type="button" value="PRODUCT_UNHIDDEN">숨김해제</button></td>
+        <td role="cell">사이즈: Free<button type="button">수정</button></td>
       </tr>
       <tr role="row">
         <td role="cell"><input type="checkbox" title="Toggle Row Selected"></td>
@@ -62,6 +64,7 @@
           </div></form>
         </td>
         <td role="cell"><button type="button">상품숨김</button></td>
+        <td role="cell">사이즈: Free<button type="button">수정</button></td>
       </tr>
     </tbody>
   </table>
@@ -99,6 +102,32 @@
     </header>
     <textarea name="description" maxlength="2500"></textarea>
     <footer><button type="submit">수정 완료하기</button></footer>
+  </section>
+</div>
+
+<div id="size-edit-modal" hidden>
+  <section>
+    <header>
+      <h1>상세 정보 입력</h1>
+      <button type="button" area-label="닫기"></button>
+    </header>
+    <div id="option-modal-form">
+      <label for="size">사이즈<span> *</span></label>
+      <div id="select-size">
+        <div id="trigger-size" aria-controls="option-list-size" aria-haspopup="true">
+          <button type="button" class="select-trigger-button">Free</button>
+        </div>
+        <div id="option-list-size" role="listbox">
+          <label class="checkbox"><input type="checkbox" value="62" name="multi"><span class="label">Free</span></label>
+          <label class="checkbox"><input type="checkbox" value="68" name="multi"><span class="label">2XL</span></label>
+          <label class="checkbox"><input type="checkbox" value="69" name="multi"><span class="label">3XL</span></label>
+          <label class="checkbox"><input type="checkbox" value="970" name="multi"><span class="label">2XS</span></label>
+          <label class="checkbox"><input type="checkbox" value="other" name="multi"><span class="label">기타 (상품설명에 작성)</span></label>
+          <button type="submit">선택 완료</button>
+        </div>
+      </div>
+    </div>
+    <footer><button type="button" disabled>수정 완료</button></footer>
   </section>
 </div>
 

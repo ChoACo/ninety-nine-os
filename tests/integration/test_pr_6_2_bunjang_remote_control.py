@@ -41,6 +41,12 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_IMAGE_MODAL_HEADING,
     PROSHOP_MODAL_CLOSE_SELECTOR,
     PROSHOP_SAVE_DONE_LABEL,
+    PROSHOP_SIZE_DONE_LABEL,
+    PROSHOP_SIZE_LISTBOX_SELECTOR,
+    PROSHOP_SIZE_MODAL_HEADING,
+    PROSHOP_SIZE_OPTIONS_SELECTOR,
+    PROSHOP_SIZE_PICK_DONE_LABEL,
+    PROSHOP_SIZE_TRIGGER_SELECTOR,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
@@ -66,6 +72,7 @@ HEADERS = (
     "상품 설명",
     "검색태그",
     PROSHOP_HIDDEN_ACTION_COLUMN_LABEL,
+    "상세정보",
 )
 
 
@@ -78,6 +85,7 @@ class _ProshopRow:
     tags: list[str]
     images: list[str]
     hidden: bool
+    size: str = "Free"
     selected: bool = False
     dirty: bool = False
     display_tag_texts: list[str] | None = None
@@ -104,6 +112,11 @@ class _ProshopPage:
         image_initial_render_delay_ms: int = 0,
         clear_tag_display_after_save: bool = False,
         exit_edit_mode_after_save: bool = False,
+        normal_view_title_input: bool = False,
+        normal_view_price_input: bool = False,
+        normal_view_price_blank_polls: int = 0,
+        normal_view_title_truncate: bool = False,
+        normal_view_description_truncate: bool = False,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -137,6 +150,14 @@ class _ProshopPage:
                     ],
                     hidden=cells[7].select_one('button[value="PRODUCT_UNHIDDEN"]')
                     is not None,
+                    size=(
+                        cells[8].get_text(" ", strip=True)
+                        .removeprefix("사이즈:")
+                        .removesuffix(" 수정")
+                        .strip()
+                        if len(cells) > 8
+                        else "Free"
+                    ),
                 )
             )
         self.server_rows = deepcopy(self.all_rows)
@@ -177,6 +198,33 @@ class _ProshopPage:
         self.uploaded_file_order: list[str] = []
         self.clear_tag_display_after_save = clear_tag_display_after_save
         self.exit_edit_mode_after_save = exit_edit_mode_after_save
+        self.normal_view_price_input = normal_view_price_input
+        self.normal_view_title_input = normal_view_title_input
+        self.normal_view_price_blank_remaining = normal_view_price_blank_polls
+        self.normal_view_title_truncate = normal_view_title_truncate
+        self.normal_view_description_truncate = normal_view_description_truncate
+        self.modal_size = ""
+        self.pending_modal_size = ""
+        self.size_options = (
+            "Free",
+            "2XS",
+            "XS",
+            "S",
+            "M",
+            "L",
+            "XL",
+            "2XL",
+            "3XL",
+            "80",
+            "85",
+            "90",
+            "95",
+            "100",
+            "105",
+            "110",
+            "115",
+            "기타 (상품설명에 작성)",
+        )
         self.last_save_response: Any | None = None
         self.title_query = ""
         self.search_result_pids: set[str] | None = None
@@ -242,6 +290,12 @@ class _ProshopPage:
             return _ProshopLocator(self, "image_file_input")
         if selector == PROSHOP_MODAL_CLOSE_SELECTOR:
             return _ProshopLocator(self, "modal_close")
+        if selector == PROSHOP_SIZE_TRIGGER_SELECTOR:
+            return _ProshopLocator(self, "size_trigger")
+        if selector == PROSHOP_SIZE_LISTBOX_SELECTOR:
+            return _ProshopLocator(self, "size_listbox")
+        if selector == PROSHOP_SIZE_OPTIONS_SELECTOR:
+            return _ProshopLocator(self, "size_options")
         raise AssertionError(f"Uncaptured page locator requested: {selector}")
 
     def get_by_role(
@@ -262,6 +316,8 @@ class _ProshopPage:
 
     def wait_for_timeout(self, milliseconds: int) -> None:
         self.waited_ms += milliseconds
+        if self.normal_view_price_blank_remaining > 0:
+            self.normal_view_price_blank_remaining -= 1
         self.search_delay_remaining = max(
             0, self.search_delay_remaining - milliseconds
         )
@@ -377,7 +433,7 @@ class _ProshopLocator:
                 self.target,
                 index,
             )
-        if self.kind in {"tag_buttons", "image_delete_buttons"}:
+        if self.kind in {"tag_buttons", "image_delete_buttons", "size_options"}:
             return _ProshopLocator(self.page, self.kind[:-1], self.target, index)
         raise AssertionError(f"nth unsupported for {self.kind}")
 
@@ -414,7 +470,13 @@ class _ProshopLocator:
         if self.kind == "cell":
             return 1
         if self.kind == "field":
-            return 1
+            _row, field_name = self.target
+            if self.page.edit_mode:
+                return 1
+            return int(
+                (field_name == "title" and self.page.normal_view_title_input)
+                or (field_name == "price" and self.page.normal_view_price_input)
+            )
         if self.kind == "checkbox":
             return 1
         if self.kind == "bulk_action":
@@ -443,7 +505,7 @@ class _ProshopLocator:
             return int(self.target.hidden)
         if self.kind == "visible_text_action":
             return int(not self.target.hidden)
-        if self.kind in {"이미지_edit", "상품 설명_edit"}:
+        if self.kind in {"이미지_edit", "상품 설명_edit", "상세정보_edit"}:
             return 1
         if self.kind == "description_textarea":
             return int(self.page.modal == "description")
@@ -458,7 +520,15 @@ class _ProshopLocator:
         if self.kind == "image_file_input":
             return int(self.page.modal == "image")
         if self.kind == "modal_close":
-            return int(self.page.modal in {"image", "description"})
+            return int(self.page.modal in {"image", "description", "size"})
+        if self.kind == "size_trigger":
+            return int(self.page.modal == "size")
+        if self.kind == "size_listbox":
+            return int(self.page.modal == "size")
+        if self.kind == "size_options":
+            return int(self.page.modal == "size") * len(self.page.size_options)
+        if self.kind == "size_option":
+            return int(self.page.modal == "size")
         if self.kind == "options":
             return 3
         if self.kind == "option":
@@ -469,6 +539,7 @@ class _ProshopLocator:
             expected = {
                 "description": PROSHOP_DESCRIPTION_MODAL_HEADING,
                 "image": PROSHOP_IMAGE_MODAL_HEADING,
+                "size": PROSHOP_SIZE_MODAL_HEADING,
             }.get(self.page.modal or "")
             return int(expected == self.target)
         if self.kind == "role_button":
@@ -491,12 +562,16 @@ class _ProshopLocator:
             return self.page.modal == "description"
         if name == PROSHOP_IMAGE_DONE_LABEL:
             return self.page.modal == "image"
+        if name == PROSHOP_SIZE_PICK_DONE_LABEL:
+            return self.page.modal == "size"
+        if name == PROSHOP_SIZE_DONE_LABEL:
+            return self.page.modal == "size"
         if name == PROSHOP_SAVE_DONE_LABEL:
             return self.page.modal == "save"
         if name == "취소":
             return self.page.modal == "save"
         if name == "수정":
-            return self.page.modal in {None, "description", "image"}
+            return self.page.modal in {None, "description", "image", "size"}
         return False
 
     def filter(self, *, has: _ProshopLocator) -> _ProshopLocator:
@@ -548,6 +623,8 @@ class _ProshopLocator:
             if name == HIDDEN_STATUS_LABEL:
                 return _ProshopLocator(self.page, "visible_text_action", self.target)
             raise AssertionError(f"Uncaptured hidden-action button name: {name}")
+        if label == "상세정보" and name == "수정":
+            return _ProshopLocator(self.page, "상세정보_edit", self.target)
         if name != "수정":
             raise AssertionError(f"Uncaptured scoped button name: {name}")
         if label not in {"이미지", "상품 설명"}:
@@ -595,6 +672,10 @@ class _ProshopLocator:
             removed = self.target.tags.pop(self.index)
             self.page.events.append(f"tag-delete:{removed}")
             return
+        if self.kind == "size_option":
+            self.page.pending_modal_size = self.page.size_options[self.index or 0]
+            self.page.events.append(f"size-option:{self.page.pending_modal_size}")
+            return
         if self.kind == "image_delete_button":
             assert self.index is not None
             if self.page.image_delete_delay_ms:
@@ -608,6 +689,9 @@ class _ProshopLocator:
         if self.kind == "modal_close":
             self.page.modal = None
             self.page.events.append("modal-close")
+            return
+        if self.kind == "size_trigger":
+            self.page.events.append("size-dropdown-open")
             return
         if self.kind == "이미지_edit":
             self.page.modal = "image"
@@ -627,6 +711,13 @@ class _ProshopLocator:
             self.page.modal_row = self.target
             self.page.modal_description = self.target.description
             self.page.events.append("description-modal-open")
+            return
+        if self.kind == "상세정보_edit":
+            self.page.modal = "size"
+            self.page.modal_row = self.target
+            self.page.modal_size = self.target.size
+            self.page.pending_modal_size = self.target.size
+            self.page.events.append("size-modal-open")
             return
         if self.kind != "role_button":
             raise AssertionError(f"click unsupported for {self.kind}")
@@ -664,6 +755,15 @@ class _ProshopLocator:
             self.page.modal_row.dirty = True
             self.page.modal = None
             self.page.events.append("image-done")
+        elif name == PROSHOP_SIZE_PICK_DONE_LABEL:
+            self.page.modal_size = self.page.pending_modal_size
+            self.page.events.append("size-pick-done")
+        elif name == PROSHOP_SIZE_DONE_LABEL:
+            assert self.page.modal_row is not None
+            self.page.modal_row.size = self.page.modal_size
+            self.page.modal_row.dirty = True
+            self.page.modal = None
+            self.page.events.append("size-done")
         elif name == SAVE_SELECTED_LABEL:
             self.page.modal = "save"
             self.page.events.append("save-confirm-open")
@@ -729,11 +829,25 @@ class _ProshopLocator:
             if label == "상품번호":
                 return row.pid
             if label == "상품명":
+                if (
+                    not self.page.edit_mode
+                    and self.page.normal_view_title_truncate
+                    and len(row.title) > 16
+                ):
+                    return f"{row.title[:16]}..."
                 return row.title
             if label == "가격":
                 return row.price
             if label == "상품 설명":
+                if (
+                    not self.page.edit_mode
+                    and self.page.normal_view_description_truncate
+                    and len(row.description) > 24
+                ):
+                    return f"{row.description[:24]}..."
                 return row.description
+            if label == "상세정보":
+                return f"사이즈: {row.size}"
             if label == "검색태그":
                 return " ".join(f"#{tag}" for tag in row.tags)
             if label == PROSHOP_HIDDEN_ACTION_COLUMN_LABEL:
@@ -756,6 +870,8 @@ class _ProshopLocator:
         if self.kind == "tag_button":
             assert self.index is not None
             return f"#{self.target.tags[self.index]}"
+        if self.kind == "size_option":
+            return str(self.target)
         raise AssertionError(f"inner_text unsupported for {self.kind}")
 
     def all_text_contents(self) -> list[str]:
@@ -771,11 +887,19 @@ class _ProshopLocator:
             )
         if self.kind == "image_delete_buttons":
             return ["" for _ in self.page.modal_images]
+        if self.kind == "size_options":
+            return list(self.page.size_options)
         raise AssertionError(f"all_text_contents unsupported for {self.kind}")
 
     def input_value(self) -> str:
         if self.kind == "field":
             row, field_name = self.target
+            if (
+                field_name == "price"
+                and not self.page.edit_mode
+                and self.page.normal_view_price_blank_remaining > 0
+            ):
+                return ""
             return str(getattr(row, field_name))
         if self.kind == "tag_input":
             return self.page.tag_input_value
@@ -847,6 +971,12 @@ class _ProshopLocator:
                 self.page.modal == "image"
                 and self.page.pending_image_upload is None
                 and self.page.image_done_remaining_ms <= 0
+            )
+        if self.kind == "role_button" and self.target == PROSHOP_SIZE_DONE_LABEL:
+            return (
+                self.page.modal == "size"
+                and self.page.modal_row is not None
+                and self.page.modal_size != self.page.modal_row.size
             )
         return self.count() == 1
 
@@ -1074,6 +1204,20 @@ def test_fixture_captures_verified_pc_proshop_edit_modals() -> None:
     image_done = soup.select_one("#image-edit-modal button[type='submit']")
     assert image_done is not None
     assert image_done.get_text(strip=True) == PROSHOP_IMAGE_DONE_LABEL
+    assert soup.select_one(
+        f"#size-edit-modal {PROSHOP_SIZE_TRIGGER_SELECTOR}"
+    ) is not None
+    size_options = soup.select(PROSHOP_SIZE_OPTIONS_SELECTOR)
+    assert {option.get_text(strip=True) for option in size_options} >= {
+        "2XL",
+        "기타 (상품설명에 작성)",
+    }
+    size_done = soup.select_one("#size-edit-modal button[type='submit']")
+    assert size_done is not None
+    assert size_done.get_text(strip=True) == PROSHOP_SIZE_PICK_DONE_LABEL
+    assert soup.select_one("#size-edit-modal footer button").get_text(strip=True) == (
+        PROSHOP_SIZE_DONE_LABEL
+    )
     assert soup.select_one("#save-confirmation-modal").get_text(" ", strip=True).endswith(
         PROSHOP_SAVE_DONE_LABEL
     )
@@ -1840,6 +1984,73 @@ def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
     assert page.all_rows[0].title == normalize_product_title(sku.title, max_length=40)
     assert page.all_rows[0].price == f"{sku.base_list_price_krw:,}"
     assert page.all_rows[0].description == sku.description
+
+
+def test_normal_view_verification_polls_empty_price_and_accepts_inputs_and_ellipses() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        normal_view_title_input=True,
+        normal_view_price_input=True,
+        normal_view_price_blank_polls=1,
+        normal_view_title_truncate=True,
+        normal_view_description_truncate=True,
+    )
+    page.edit_mode = False
+    page.hidden_filter = "전체"
+    row = page.all_rows[0]
+    row.title = "A product title that is clipped in the normal view"
+    row.price = "31,000"
+    row.description = "A long product description that is ellipsized in normal view."
+    prepared = SimpleNamespace(
+        remote_id=row.pid,
+        title=row.title,
+        price_krw=31_000,
+        description=row.description,
+    )
+    adapter = BunjangAdapter(
+        transport=cast(Any, _ProshopTransport(page)),
+        verify_timeout_ms=2_000,
+        poll_interval_ms=100,
+    )
+
+    adapter._verify_proshop_normal_view(page, [prepared])
+
+    assert page.waited_ms >= 100
+
+
+def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-size-xxl",
+        sku_code="BJ-PROSHOP-SIZE-XXL",
+        content_uid="proshop-size-xxl-content",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        size="XXL",
+        description="Fixture product description, long enough for Proshop.",
+        base_list_price_krw=31_000,
+        attributes={"hashtags": ["태그하나", "태그둘"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-size-xxl",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].size == "2XL"
+    assert page.events.index("size-modal-open") < page.events.index("size-option:2XL")
+    assert page.events.index("size-option:2XL") < page.events.index("size-pick-done")
+    assert page.events.index("size-pick-done") < page.events.index("size-done")
 
 
 def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) -> None:

@@ -65,6 +65,14 @@ PROSHOP_TAG_INPUT_SELECTOR = (
     'input[type="text"][name="keyword"][placeholder="태그입력"][maxlength="9"]'
 )
 PROSHOP_MODAL_CLOSE_SELECTOR = 'button[area-label="닫기"]'
+PROSHOP_SIZE_MODAL_HEADING = "상세 정보 입력"
+PROSHOP_SIZE_TRIGGER_SELECTOR = '#option-modal-form button.select-trigger-button'
+PROSHOP_SIZE_LISTBOX_SELECTOR = '#option-modal-form [role="listbox"]'
+PROSHOP_SIZE_OPTIONS_SELECTOR = (
+    '#option-modal-form [role="listbox"] label.checkbox'
+)
+PROSHOP_SIZE_PICK_DONE_LABEL = "선택 완료"
+PROSHOP_SIZE_DONE_LABEL = "수정 완료"
 PROSHOP_SAVE_DONE_LABEL = "저장완료"
 PROSHOP_HIDDEN_ACTION_COLUMN_LABEL = "상품숨김"
 # PATCH payload path observed from the authenticated Proshop Save Complete flow.
@@ -110,6 +118,12 @@ __all__ = [
     "PROSHOP_TAG_BUTTON_SELECTOR",
     "PROSHOP_TAG_INPUT_SELECTOR",
     "PROSHOP_MODAL_CLOSE_SELECTOR",
+    "PROSHOP_SIZE_DONE_LABEL",
+    "PROSHOP_SIZE_LISTBOX_SELECTOR",
+    "PROSHOP_SIZE_MODAL_HEADING",
+    "PROSHOP_SIZE_OPTIONS_SELECTOR",
+    "PROSHOP_SIZE_PICK_DONE_LABEL",
+    "PROSHOP_SIZE_TRIGGER_SELECTOR",
     "PROSHOP_SAVE_DONE_LABEL",
     "PROSHOP_TITLE_SEARCH_INPUT_SELECTOR",
     "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",

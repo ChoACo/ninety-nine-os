@@ -69,6 +69,12 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_IMAGE_MODAL_HEADING,
     PROSHOP_MODAL_CLOSE_SELECTOR,
     PROSHOP_SAVE_DONE_LABEL,
+    PROSHOP_SIZE_DONE_LABEL,
+    PROSHOP_SIZE_LISTBOX_SELECTOR,
+    PROSHOP_SIZE_MODAL_HEADING,
+    PROSHOP_SIZE_OPTIONS_SELECTOR,
+    PROSHOP_SIZE_PICK_DONE_LABEL,
+    PROSHOP_SIZE_TRIGGER_SELECTOR,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
@@ -1277,7 +1283,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError(
                 f"편집모드 관리 테이블 열이 확인된 DOM 계약과 다릅니다: {labels!r}"
             )
-        return {label: labels.index(label) for label in required}
+        columns = {label: labels.index(label) for label in required}
+        if labels.count("상세정보") == 1:
+            columns["상세정보"] = labels.index("상세정보")
+        return columns
 
     @staticmethod
     def _manage_row_id(row: Any, columns: Mapping[str, int]) -> str:
@@ -1446,6 +1455,14 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 self._wait_for_modal_close(page, PROSHOP_DESCRIPTION_MODAL_HEADING)
                 changed = True
 
+        if "상세정보" in columns:
+            size_cell = self._scroll_manage_cell(row, columns["상세정보"])
+            current_size = self._displayed_proshop_size(size_cell.inner_text())
+            expected_size = self._normalize_proshop_size(prepared.item.sku.size)
+            if current_size != expected_size:
+                if self._edit_proshop_size(page, size_cell, expected_size):
+                    changed = True
+
         tag_cell = cells.nth(columns["검색태그"])
         current_tags = self._tag_button_values(tag_cell)
         if {tag.casefold() for tag in current_tags} != {
@@ -1536,6 +1553,96 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             self._wait_for_modal_close(page, PROSHOP_IMAGE_MODAL_HEADING)
             changed = True
         return changed
+
+    @staticmethod
+    def _normalize_proshop_size(value: str) -> str:
+        """Map ledger size labels to the exact PC Proshop option label."""
+        normalized = " ".join(str(value).split())
+        aliases = {
+            "xxl": "2XL",
+            "xxxl": "3XL",
+            "xxs": "2XS",
+            "free": "Free",
+        }
+        fallback = "기타 (상품설명에 작성)"
+        if normalized.casefold() == "확인 필요" or not normalized:
+            return fallback
+        return aliases.get(normalized.casefold(), normalized)
+
+    @classmethod
+    def _displayed_proshop_size(cls, value: str) -> str:
+        """Read the size summary, accounting for its clipped fallback label."""
+        summary = " ".join(str(value).split())
+        match = re.search(r"사이즈\s*[:：]\s*(.+)$", summary)
+        if match is None:
+            return ""
+        displayed = match.group(1).strip()
+        if displayed.casefold().startswith("기타 (상품설명"):
+            return "기타 (상품설명에 작성)"
+        if displayed.endswith("..."):
+            displayed = displayed[:-3].rstrip()
+        elif displayed.endswith("…"):
+            displayed = displayed[:-1].rstrip()
+        return cls._normalize_proshop_size(displayed)
+
+    def _edit_proshop_size(self, page: Any, size_cell: Any, expected_size: str) -> bool:
+        edit = size_cell.get_by_role("button", name="수정", exact=True)
+        if edit.count() != 1:
+            raise RuntimeError("상세정보 열의 사이즈 수정 버튼을 찾지 못했습니다.")
+        edit.click()
+        self._wait_for_visible_heading(page, PROSHOP_SIZE_MODAL_HEADING)
+
+        trigger = page.locator(PROSHOP_SIZE_TRIGGER_SELECTOR)
+        if trigger.count() != 1:
+            raise RuntimeError("상세 정보 입력 모달의 사이즈 드롭다운을 찾지 못했습니다.")
+        listbox = page.locator(PROSHOP_SIZE_LISTBOX_SELECTOR)
+        if listbox.count() != 1 or not listbox.is_visible():
+            trigger.click()
+        options = page.locator(PROSHOP_SIZE_OPTIONS_SELECTOR)
+        if options.count() == 0:
+            raise RuntimeError("사이즈 드롭다운의 옵션을 확인하지 못했습니다.")
+
+        option_labels = [text.strip() for text in options.all_text_contents()]
+        target_index = next(
+            (
+                index
+                for index, label in enumerate(option_labels)
+                if label.casefold() == expected_size.casefold()
+            ),
+            None,
+        )
+        if target_index is None:
+            fallback = "기타 (상품설명에 작성)"
+            target_index = next(
+                (
+                    index
+                    for index, label in enumerate(option_labels)
+                    if label.casefold() == fallback.casefold()
+                ),
+                None,
+            )
+        if target_index is None:
+            raise RuntimeError("사이즈 옵션과 기타 사이즈 옵션을 모두 찾지 못했습니다.")
+        options.nth(target_index).click()
+
+        pick_done = page.get_by_role(
+            "button", name=PROSHOP_SIZE_PICK_DONE_LABEL, exact=True
+        )
+        if pick_done.count() != 1 or not pick_done.is_enabled():
+            raise RuntimeError("사이즈 선택 완료 버튼을 사용할 수 없습니다.")
+        pick_done.click()
+
+        size_done = page.get_by_role(
+            "button", name=PROSHOP_SIZE_DONE_LABEL, exact=True
+        )
+        if size_done.count() != 1:
+            raise RuntimeError("상세 정보 입력 모달의 수정 완료 버튼을 찾지 못했습니다.")
+        if not size_done.is_enabled():
+            self._close_proshop_modal(page, PROSHOP_SIZE_MODAL_HEADING)
+            return False
+        size_done.click()
+        self._wait_for_modal_close(page, PROSHOP_SIZE_MODAL_HEADING)
+        return True
 
     def _delete_proshop_modal_images(
         self, page: Any, image_delete: Any, remote_id: str
@@ -1828,42 +1935,97 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self, page: Any, page_items: Sequence[_PreparedBunjangEdit]
     ) -> None:
         """Verify saved values from the read-only table after edit mode exits."""
-        headers = page.locator(MANAGE_HEADERS_SELECTOR)
-        if headers.count() == 0:
-            raise RuntimeError("저장 후 일반 보기 상품 테이블의 열을 확인하지 못했습니다.")
-        labels = [
-            headers.nth(index).inner_text().strip()
-            for index in range(headers.count())
-        ]
-        required = ("상품번호", "상품명", "가격", "상품 설명")
-        if any(labels.count(label) != 1 for label in required):
-            raise RuntimeError(
-                f"일반 보기 테이블의 검증 열을 확인하지 못했습니다: {labels!r}"
-            )
-        columns = {label: labels.index(label) for label in required}
-        for prepared in page_items:
-            row = self._find_manage_row(page, prepared.remote_id, columns)
-            if row is None:
-                raise RuntimeError(
-                    f"일반 보기에서 PID {prepared.remote_id} 행을 찾지 못했습니다."
-                )
-            title_cell = self._scroll_manage_cell(row, columns["상품명"])
-            price_cell = self._scroll_manage_cell(row, columns["가격"])
-            description_cell = self._scroll_manage_cell(row, columns["상품 설명"])
-            actual_title = " ".join(title_cell.inner_text().split())
-            actual_price = self._parse_krw(price_cell.inner_text())
-            actual_description = " ".join(description_cell.inner_text().split())
-            expected_description = " ".join(prepared.description.split())
-            if (
-                actual_title != prepared.title
-                or actual_price != prepared.price_krw
-                or actual_description != expected_description
-            ):
-                raise RuntimeError(
-                    f"일반 보기 저장값 불일치 PID {prepared.remote_id}: "
-                    f"상품명={actual_title!r}, 가격={actual_price}, "
-                    f"상품 설명 일치={actual_description == expected_description}"
-                )
+        deadline = time.monotonic() + self._verify_timeout_ms / 1000
+        last_error: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                headers = page.locator(MANAGE_HEADERS_SELECTOR)
+                if headers.count() == 0:
+                    raise RuntimeError(
+                        "저장 후 일반 보기 상품 테이블의 열을 확인하지 못했습니다."
+                    )
+                labels = [
+                    headers.nth(index).inner_text().strip()
+                    for index in range(headers.count())
+                ]
+                required = ("상품번호", "상품명", "가격", "상품 설명")
+                if any(labels.count(label) != 1 for label in required):
+                    raise RuntimeError(
+                        f"일반 보기 테이블의 검증 열을 확인하지 못했습니다: {labels!r}"
+                    )
+                columns = {label: labels.index(label) for label in required}
+                for prepared in page_items:
+                    row = self._find_manage_row(page, prepared.remote_id, columns)
+                    if row is None:
+                        raise RuntimeError(
+                            f"일반 보기에서 PID {prepared.remote_id} 행을 찾지 못했습니다."
+                        )
+                    title_cell = self._scroll_manage_cell(row, columns["상품명"])
+                    price_cell = self._scroll_manage_cell(row, columns["가격"])
+                    description_cell = self._scroll_manage_cell(
+                        row, columns["상품 설명"]
+                    )
+                    title_input = title_cell.locator(MANAGE_NAME_INPUT_SELECTOR)
+                    price_input = price_cell.locator(MANAGE_PRICE_INPUT_SELECTOR)
+                    if title_input.count() > 1 or price_input.count() > 1:
+                        raise RuntimeError(
+                            f"일반 보기 PID {prepared.remote_id}에 중복 입력칸이 있습니다."
+                        )
+                    title_text = (
+                        title_input.input_value()
+                        if title_input.count() == 1
+                        else title_cell.inner_text()
+                    )
+                    price_text = (
+                        price_input.input_value()
+                        if price_input.count() == 1
+                        else price_cell.inner_text()
+                    )
+                    actual_title = " ".join(str(title_text).split())
+                    actual_price = self._parse_krw(str(price_text))
+                    actual_description = " ".join(
+                        description_cell.inner_text().split()
+                    )
+                    expected_title = " ".join(prepared.title.split())
+                    expected_description = " ".join(prepared.description.split())
+                    title_matches = self._matches_proshop_truncated_value(
+                        actual_title, expected_title
+                    )
+                    description_matches = self._matches_proshop_truncated_value(
+                        actual_description, expected_description
+                    )
+                    if (
+                        not title_matches
+                        or actual_price != prepared.price_krw
+                        or not description_matches
+                    ):
+                        raise RuntimeError(
+                            f"일반 보기 저장값 불일치 PID {prepared.remote_id}: "
+                            f"상품명={actual_title!r}, 가격={actual_price}, "
+                            f"상품 설명 일치={description_matches}"
+                        )
+                return
+            except Exception as exc:
+                last_error = exc
+                page.wait_for_timeout(self._poll_interval_ms)
+
+        raise RuntimeError(
+            "저장 후 일반 보기 값을 제한 시간 안에 확인하지 못했습니다: "
+            f"{last_error}"
+        ) from last_error
+
+    @staticmethod
+    def _matches_proshop_truncated_value(actual: str, expected: str) -> bool:
+        """Accept a normal-view ellipsis only when its visible prefix is exact."""
+        if actual == expected:
+            return True
+        if actual.endswith("..."):
+            prefix = actual[:-3].rstrip()
+        elif actual.endswith("…"):
+            prefix = actual[:-1].rstrip()
+        else:
+            return False
+        return bool(prefix) and expected.startswith(prefix)
 
     @staticmethod
     def _scroll_manage_cell(row: Any, index: int) -> Any:
