@@ -897,16 +897,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 update_images=bool(item.update_images),
             )
 
-        pending_by_hidden: dict[bool, dict[str, _PreparedBunjangEdit]] = {
-            True: {},
-            False: {},
-        }
-        for remote_id, prepared in prepared_by_pid.items():
-            # Old/partial ledger rows without this attribute are conservatively
-            # treated as hidden, matching the historical default.
-            hidden = prepared.item.sku.attributes.get("bunjang_hidden", True) is not False
-            pending_by_hidden[hidden][remote_id] = prepared
-        if not any(pending_by_hidden.values()):
+        # Never partition edits by ledger visibility hints: the remote page's
+        # "전체" result is authoritative for both hidden and visible products.
+        pending_by_pass = {"all": dict(prepared_by_pid)}
+        if not pending_by_pass["all"]:
             return outcomes
 
         page: Any | None = None
@@ -914,23 +908,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                pass_specs = (
-                    (True, True),
-                    (False, False),
-                    (True, False),
-                    (False, True),
-                )
-                for pending_hint, filter_hidden in pass_specs:
-                    pending = pending_by_hidden[pending_hint]
+                pass_specs = (("all", ALL_HIDDEN_STATUS_LABEL),)
+                for pass_name, status_label in pass_specs:
+                    pending = pending_by_pass[pass_name]
                     if not pending:
                         continue
                     page_save_attempted = False
-                    status_label = (
-                        HIDDEN_STATUS_LABEL if filter_hidden else UNHIDDEN_STATUS_LABEL
-                    )
                     try:
-                        # The seller page must be fully rendered before selecting
-                        # the explicit hidden/unhidden radio and searching.
+                        # Select the actual all-status option exactly once. It
+                        # exposes hidden and visible products in one PID scan.
                         page.goto(BUNJANG_MANAGE_URL)
                         self._wait_for_hidden_status_filter(page)
                         has_results = self._select_manage_hidden_filter(
@@ -1047,30 +1033,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     )
                                     for prepared in page_items
                                 }
-                                expected_hidden_action = (
-                                    "hidden" if filter_hidden else "visible"
-                                )
-                                # A manual seller-side visibility change can make
-                                # the ledger hint stale. Leave mismatches pending
-                                # for the opposite filter pass instead of failing.
-                                page_items = [
-                                    prepared
-                                    for prepared in page_items
-                                    if observed_hidden[prepared.remote_id]
-                                    == expected_hidden_action
-                                ]
-                                if not page_items:
-                                    if used_title_search:
-                                        continue
-                                    if end >= total:
-                                        break
-                                    self._advance_manage_page(page, counter_text)
-                                    pagination_steps += 1
-                                    if pagination_steps >= MAX_MANAGE_PAGES:
-                                        raise RuntimeError(
-                                            "편집모드 페이지 순회 안전 한도에 도달했습니다."
-                                        )
-                                    continue
                                 before_hidden = {
                                     prepared.remote_id: observed_hidden[prepared.remote_id]
                                     for prepared in page_items
@@ -1153,8 +1115,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             if used_title_search:
                                 continue
                             if end >= total:
-                                # The opposite hidden-status pass may contain
-                                # these remaining PIDs after a manual status change.
                                 break
                             self._advance_manage_page(page, counter_text)
                             pagination_steps += 1
@@ -1186,14 +1146,13 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 )
                             )
                         pending.clear()
-                for pending in pending_by_hidden.values():
+                for pending in pending_by_pass.values():
                     for prepared in pending.values():
                         outcomes[prepared.item.sku.sku_id] = (
                             MutationOutcome.quarantine_reconcile(
                                 remote_listing_id=prepared.remote_id,
                                 error_detail=(
-                                    "숨김 및 숨김해제 프로상점 목록 모두에서 PID를 "
-                                    "찾지 못했습니다."
+                                    "숨김상태 전체 프로상점 목록에서 PID를 찾지 못했습니다."
                                 ),
                                 forensic_bundle=self._mutation_forensics(
                                     "bunjang_proshop_pid_not_found"
@@ -1214,7 +1173,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 "번개장터 프로상점 연결 실패 "
                 f"(현재 URL={self._page_url(page)}): {exc}"
             )
-            for pending in pending_by_hidden.values():
+            for pending in pending_by_pass.values():
                 for prepared in pending.values():
                     outcomes[prepared.item.sku.sku_id] = (
                         MutationOutcome.quarantine_reconcile(
@@ -2035,6 +1994,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 page = self._acquire_page()
                 if not self._is_manage_url(page.url):
                     page.goto(BUNJANG_MANAGE_URL)
+                self._wait_for_hidden_status_filter(page)
                 self._select_manage_hidden_filter(page, source_filter)
                 if len(by_pid) >= 16:
                     self._clear_manage_product_title_search(page)
@@ -2135,6 +2095,14 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             attempted = False
                             try:
                                 action = page.locator(action_selector)
+                                action_deadline = time.monotonic() + 5.0
+                                while action.count() == 1 and not action.is_enabled():
+                                    remaining_ms = int(
+                                        (action_deadline - time.monotonic()) * 1_000
+                                    )
+                                    if remaining_ms <= 0:
+                                        break
+                                    page.wait_for_timeout(min(100, remaining_ms))
                                 if action.count() != 1 or not action.is_enabled():
                                     raise RuntimeError(
                                         "실제 프로상점 화면의 일괄 "

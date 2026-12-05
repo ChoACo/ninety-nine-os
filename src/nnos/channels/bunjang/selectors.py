@@ -46,9 +46,9 @@ VISIBLE_PRODUCT_HIDE_BUTTON_LABEL = "상품숨김"
 ALL_HIDDEN_STATUS_LABEL = "전체"
 UNHIDE_PRODUCT_SELECTOR = 'button[value="PRODUCT_UNHIDDEN"]'
 DELETE_PRODUCT_SELECTOR = 'button[value="PRODUCT_DELETE"]'
-BULK_HIDE_PRODUCT_SELECTOR = 'button[value="PRODUCT_HIDDEN"]:not(tr button)'
-BULK_UNHIDE_PRODUCT_SELECTOR = 'button[value="PRODUCT_UNHIDDEN"]:not(tr button)'
-BULK_DELETE_PRODUCT_SELECTOR = 'button[value="PRODUCT_DELETE"]:not(tr button)'
+BULK_HIDE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_HIDDEN"]:not(tr button)'
+BULK_UNHIDE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_UNHIDDEN"]:not(tr button)'
+BULK_DELETE_PRODUCT_SELECTOR = 'button[type="button"][value="PRODUCT_DELETE"]:not(tr button)'
 
 # Selectors below are captured from the authenticated PC Proshop edit-mode DOM.
 PROSHOP_DESCRIPTION_MODAL_HEADING = "상품 설명 수정"

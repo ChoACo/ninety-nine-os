@@ -14,6 +14,9 @@ from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import MutationOutcome
 from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.selectors import (
+    BULK_DELETE_PRODUCT_SELECTOR,
+    BULK_HIDE_PRODUCT_SELECTOR,
+    BULK_UNHIDE_PRODUCT_SELECTOR,
     BUNJANG_MANAGE_URL,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
@@ -97,6 +100,7 @@ class _ProshopPage:
         image_upload_delay_ms: int = 0,
         image_delete_delay_ms: int = 0,
         image_done_enable_delay_ms: int = 0,
+        bulk_action_enable_delay_ms: int = 0,
         image_initial_render_delay_ms: int = 0,
         clear_tag_display_after_save: bool = False,
         exit_edit_mode_after_save: bool = False,
@@ -165,6 +169,8 @@ class _ProshopPage:
         self.image_delete_remaining_ms = 0
         self.image_done_enable_delay_ms = image_done_enable_delay_ms
         self.image_done_remaining_ms = 0
+        self.bulk_action_enable_delay_ms = bulk_action_enable_delay_ms
+        self.bulk_action_remaining_ms = 0
         self.image_initial_render_delay_ms = image_initial_render_delay_ms
         self.image_initial_render_remaining_ms = 0
         self.pending_existing_images: list[str] = []
@@ -205,9 +211,9 @@ class _ProshopPage:
 
     def locator(self, selector: str) -> _ProshopLocator:
         if selector in {
-            'button[value="PRODUCT_HIDDEN"]:not(tr button)',
-            'button[value="PRODUCT_UNHIDDEN"]:not(tr button)',
-            'button[value="PRODUCT_DELETE"]:not(tr button)',
+            BULK_HIDE_PRODUCT_SELECTOR,
+            BULK_UNHIDE_PRODUCT_SELECTOR,
+            BULK_DELETE_PRODUCT_SELECTOR,
         }:
             return _ProshopLocator(self, "bulk_action", selector)
         if selector == MANAGE_TABLE_SELECTOR:
@@ -265,6 +271,10 @@ class _ProshopPage:
                 self.modal_images.extend(self.pending_existing_images)
                 self.pending_existing_images.clear()
                 self.events.append("image-existing-rendered")
+        if self.bulk_action_remaining_ms > 0:
+            self.bulk_action_remaining_ms = max(
+                0, self.bulk_action_remaining_ms - milliseconds
+            )
         if self.pending_image_delete:
             self.image_delete_remaining_ms -= milliseconds
             if self.image_delete_remaining_ms <= 0:
@@ -551,12 +561,16 @@ class _ProshopLocator:
             return
         if self.kind == "checkbox":
             self.target.selected = not self.target.selected
+            if self.target.selected:
+                self.page.bulk_action_remaining_ms = (
+                    self.page.bulk_action_enable_delay_ms
+                )
             return
         if self.kind == "bulk_action":
             operation = {
-                'button[value="PRODUCT_HIDDEN"]:not(tr button)': "hide",
-                'button[value="PRODUCT_UNHIDDEN"]:not(tr button)': "unhide",
-                'button[value="PRODUCT_DELETE"]:not(tr button)': "delete",
+                BULK_HIDE_PRODUCT_SELECTOR: "hide",
+                BULK_UNHIDE_PRODUCT_SELECTOR: "unhide",
+                BULK_DELETE_PRODUCT_SELECTOR: "delete",
             }[str(self.target)]
             selected = [row for row in self.page.rows if row.selected]
             if not selected:
@@ -826,6 +840,8 @@ class _ProshopLocator:
         return None
 
     def is_enabled(self) -> bool:
+        if self.kind == "bulk_action":
+            return self.count() == 1 and self.page.bulk_action_remaining_ms <= 0
         if self.kind == "role_button" and self.target == PROSHOP_IMAGE_DONE_LABEL:
             return (
                 self.page.modal == "image"
@@ -1114,7 +1130,10 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     assert outcome.succeeded and outcome.verified
     assert page.waited_ms >= 1_000
     assert page.auxiliary_table is True
-    assert page.hidden_filter == "숨김"
+    assert page.hidden_filter == "전체"
+    assert page.events.count("filter:전체") == 1
+    assert "filter:숨김" not in page.events
+    assert "filter:숨김해제" not in page.events
     assert page.save_clicks == 1
     assert saved.title == expected_title and len(saved.title) <= 40
     assert saved.price == "37,000"
@@ -1437,7 +1456,7 @@ def test_save_payload_verifies_tags_when_proshop_edit_grid_clears_optimistic_tag
     assert saved_request[0]["keywords"] == expected_tags
 
 
-def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_flag(
+def test_push_bunjang_uses_all_filter_and_repairs_actual_hidden_flag(
     ledger_db: Any,
 ) -> None:
     sku_id, _listing = _add_sku_and_listing(
@@ -1462,10 +1481,10 @@ def test_push_bunjang_falls_back_from_empty_hidden_filter_and_repairs_hidden_fla
     assert repaired.attributes["bunjang_hidden"] is False
     assert repaired.attributes["bunjang_sync_dirty"] is False
     assert repaired.attributes["bunjang_dirty_fields"] == []
-    assert page.events.count("filter:숨김") == 1
-    assert page.events.count("filter:숨김해제") == 1
-    assert page.events.index("filter:숨김") < page.events.index("filter:숨김해제")
-    assert page.events.count("search") == 6
+    assert page.events.count("filter:전체") == 1
+    assert "filter:숨김" not in page.events
+    assert "filter:숨김해제" not in page.events
+    assert page.events.count("search") == 3
     assert page.save_clicks == 1
     assert page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
@@ -1545,6 +1564,8 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
     assert updated_second is not None
     assert updated_second.attributes["bunjang_sync_dirty"] is False
     assert updated_second.attributes["bunjang_dirty_fields"] == []
+    assert updated_first.attributes["bunjang_hidden"] is True
+    assert updated_second.attributes["bunjang_hidden"] is False
     assert ListingRepository(ledger_db).get_listing(first_listing.listing_id).listed_price_krw == (
         updated_first.base_list_price_krw
     )
@@ -1552,9 +1573,10 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
         updated_second.base_list_price_krw
     )
     assert page.save_clicks == 2
-    assert page.events.count("next-page") == 0
-    assert page.events.count("filter:숨김") == 1
-    assert page.events.count("filter:숨김해제") == 1
+    assert page.events.count("filter:전체") == 1
+    assert page.events.count("next-page") == 1
+    assert "filter:숨김" not in page.events
+    assert "filter:숨김해제" not in page.events
     assert page.all_rows[0].hidden is True and page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
     assert progress == [(1, 2, first_id), (2, 2, second_id)]
@@ -1732,6 +1754,37 @@ def test_hidden_batch_uses_remote_title_search_with_exact_pid(
     assert page.all_rows[0].hidden is True
     assert page.all_rows[1].hidden is False
     assert f"title-search-fill:{remote_title}" in page.events
+    assert page.events.count("filter:숨김해제") == 1
+
+
+def test_unhide_batch_waits_for_toolbar_enablement_and_uses_hidden_filter(
+    ledger_db: Any,
+) -> None:
+    _sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="UNHIDE-ENABLE-DELAY",
+        status=ListingStatus.DELISTED,
+        remote_id="900000001",
+    )
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        auxiliary_table=False,
+        bulk_action_enable_delay_ms=250,
+    )
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcomes = adapter.set_listings_hidden_batch([listing], hidden=False)
+
+    outcome = outcomes[listing.listing_id]
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].hidden is False
+    assert page.events.count("filter:숨김") == 2
+    assert page.events.count("filter:숨김해제") == 1
+    assert page.events.count("batch-unhide:900000001") == 1
+    assert page.waited_ms >= 250
 
 
 def test_delete_batch_clears_zero_result_title_search_and_falls_back(
@@ -1758,6 +1811,7 @@ def test_delete_batch_clears_zero_result_title_search_and_falls_back(
     assert all(row.pid != listing.remote_listing_id for row in page.all_rows)
     assert "title-search-fill:판매자가 바꾼 삭제 대상의 예전 제목" in page.events
     assert "title-search-fill:" in page.events
+    assert page.events.count("filter:전체") == 1
 
 
 def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
