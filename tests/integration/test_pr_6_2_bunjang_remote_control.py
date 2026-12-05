@@ -117,6 +117,7 @@ class _ProshopPage:
         normal_view_price_blank_polls: int = 0,
         normal_view_title_truncate: bool = False,
         normal_view_description_truncate: bool = False,
+        normal_view_description_text: str | None = None,
         size_trigger_render_delay_ms: int = 0,
         size_options_render_delay_ms: int = 0,
     ) -> None:
@@ -205,6 +206,7 @@ class _ProshopPage:
         self.normal_view_price_blank_remaining = normal_view_price_blank_polls
         self.normal_view_title_truncate = normal_view_title_truncate
         self.normal_view_description_truncate = normal_view_description_truncate
+        self.normal_view_description_text = normal_view_description_text
         self.modal_size = ""
         self.pending_modal_size = ""
         self.size_trigger_render_delay_ms = size_trigger_render_delay_ms
@@ -871,6 +873,11 @@ class _ProshopLocator:
             if label == "가격":
                 return row.price
             if label == "상품 설명":
+                if (
+                    not self.page.edit_mode
+                    and self.page.normal_view_description_text is not None
+                ):
+                    return self.page.normal_view_description_text
                 if (
                     not self.page.edit_mode
                     and self.page.normal_view_description_truncate
@@ -2128,6 +2135,35 @@ def test_normal_view_verification_polls_empty_price_and_accepts_inputs_and_ellip
     adapter._verify_proshop_normal_view(page, [prepared])
 
     assert page.waited_ms >= 100
+
+
+def test_normal_view_description_ellipsis_ignores_collapsed_whitespace() -> None:
+    displayed_description = "[ NINETY-NINE VINTAGE ]• ..."
+    expected_description = (
+        "[ NINETY-NINE VINTAGE ] • Ninetynine vintage long description"
+    )
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        normal_view_description_text=displayed_description,
+    )
+    page.edit_mode = False
+    page.hidden_filter = "전체"
+    row = page.all_rows[0]
+    row.title = "Fixture jacket"
+    row.price = "31,000"
+    prepared = SimpleNamespace(
+        remote_id=row.pid,
+        title=row.title,
+        price_krw=31_000,
+        description=expected_description,
+    )
+    adapter = BunjangAdapter(
+        transport=cast(Any, _ProshopTransport(page)),
+        verify_timeout_ms=500,
+        poll_interval_ms=50,
+    )
+
+    adapter._verify_proshop_normal_view(page, [prepared])
 
 
 def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:

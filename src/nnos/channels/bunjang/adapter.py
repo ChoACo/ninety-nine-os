@@ -2027,16 +2027,18 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @staticmethod
     def _matches_proshop_truncated_value(actual: str, expected: str) -> bool:
-        """Accept a normal-view ellipsis only when its visible prefix is exact."""
-        if actual == expected:
+        """Ignore collapsed whitespace while validating clipped normal-view text."""
+        actual_compact = re.sub(r"\s+", "", actual)
+        expected_compact = re.sub(r"\s+", "", expected)
+        if actual_compact == expected_compact:
             return True
-        if actual.endswith("..."):
-            prefix = actual[:-3].rstrip()
-        elif actual.endswith("…"):
-            prefix = actual[:-1].rstrip()
+        if actual_compact.endswith("..."):
+            prefix = actual_compact[:-3]
+        elif actual_compact.endswith("…"):
+            prefix = actual_compact[:-1]
         else:
             return False
-        return bool(prefix) and expected.startswith(prefix)
+        return len(prefix) >= 6 and expected_compact.startswith(prefix)
 
     @staticmethod
     def _scroll_manage_cell(row: Any, index: int) -> Any:
