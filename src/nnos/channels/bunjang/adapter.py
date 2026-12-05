@@ -990,11 +990,19 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 has_small_result = self._search_manage_product_title(
                                     page, search_title
                                 )
-                                rows = page.locator(MANAGE_ROWS_SELECTOR)
-                                visible_ids = [
-                                    self._manage_row_id(rows.nth(index), columns)
-                                    for index in range(rows.count())
-                                ]
+                                visible_ids: list[str] = []
+                                if has_small_result:
+                                    search_counter = self._manage_page_counter(page)
+                                    if search_counter is None:
+                                        raise RuntimeError(
+                                            "제목 검색 후 페이지 범위를 읽지 못했습니다."
+                                        )
+                                    self._wait_for_manage_page_rows(page, search_counter)
+                                    rows = page.locator(MANAGE_ROWS_SELECTOR)
+                                    visible_ids = [
+                                        self._manage_row_id(rows.nth(index), columns)
+                                        for index in range(rows.count())
+                                    ]
                                 expected_title_pids = title_search_pids[
                                     search_title
                                 ].intersection(pending)
@@ -1015,6 +1023,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 raise RuntimeError(
                                     "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
                                 )
+                            self._wait_for_manage_page_rows(page, counter)
                             total, _start, end, counter_text = counter
                             rows = page.locator(MANAGE_ROWS_SELECTOR)
                             visible_ids = [
@@ -2241,6 +2250,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 if cls._is_empty_manage_result(str(page.locator("body").inner_text())):
                     return states, found_ids
                 raise RuntimeError("상품 관리 목록 테이블을 확인하지 못했습니다.")
+            counter = cls._manage_page_counter(page)
+            if counter is None:
+                raise RuntimeError("상품 관리 화면의 페이지 범위를 확인하지 못했습니다.")
+            cls._wait_for_manage_page_rows(page, counter)
             columns = cls._manage_columns(page)
             rows = page.locator(MANAGE_ROWS_SELECTOR)
             signature: list[str] = []
@@ -2256,9 +2269,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     )
             if found_ids.issuperset(target_ids):
                 return states, found_ids
-            counter = cls._manage_page_counter(page)
-            if counter is None:
-                raise RuntimeError("상품 관리 화면의 페이지 범위를 확인하지 못했습니다.")
             total, _start, end, counter_text = counter
             if end >= total:
                 return states, found_ids
@@ -2363,10 +2373,18 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         )
                         search_rows = page.locator(MANAGE_ROWS_SELECTOR)
                         search_columns = self._manage_columns(page)
-                        found_pids = {
-                            self._manage_row_id(search_rows.nth(index), search_columns)
-                            for index in range(search_rows.count())
-                        }
+                        found_pids: set[str] = set()
+                        if has_small_result:
+                            search_counter = self._manage_page_counter(page)
+                            if search_counter is None:
+                                raise RuntimeError(
+                                    "제목 검색 후 페이지 범위를 읽지 못했습니다."
+                                )
+                            self._wait_for_manage_page_rows(page, search_counter)
+                            found_pids = {
+                                self._manage_row_id(search_rows.nth(index), search_columns)
+                                for index in range(search_rows.count())
+                            }
                         if (
                             not has_small_result
                             or not title_pids[search_title].issubset(found_pids)
@@ -2386,6 +2404,12 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             break
                         raise RuntimeError("상품 관리 목록 테이블을 확인하지 못했습니다.")
 
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
+                        raise RuntimeError(
+                            "상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다."
+                        )
+                    self._wait_for_manage_page_rows(page, counter)
                     columns = self._manage_columns(page)
                     rows = page.locator(MANAGE_ROWS_SELECTOR)
                     current_rows: list[tuple[str, Any]] = []
@@ -2620,11 +2644,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     if used_title_search:
                         continue
                     page_signature = tuple(signature)
-                    counter = self._manage_page_counter(page)
-                    if counter is None:
-                        raise RuntimeError(
-                            "상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다."
-                        )
                     total, _start, end, counter_text = counter
                     if end >= total:
                         break
@@ -2922,6 +2941,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     @classmethod
     def _find_manage_row_across_pages(cls, page: Any, remote_id: str) -> Any | None:
+        pagination_supported = callable(getattr(page, "evaluate", None))
         previous_signature: tuple[str, ...] | None = None
         for page_number in range(MAX_MANAGE_PAGES):
             if page.locator(MANAGE_TABLE_SELECTOR).count() == 0:
@@ -2929,10 +2949,21 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 if "데이터가 존재하지 않습니다" in body or "총 0개" in body:
                     return None
                 raise RuntimeError("상품 관리 목록 테이블을 확인하지 못했습니다.")
+            counter = cls._manage_page_counter(page) if pagination_supported else None
+            if pagination_supported:
+                if counter is None:
+                    raise RuntimeError(
+                        "상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다."
+                    )
+                cls._wait_for_manage_page_rows(page, counter)
             columns = cls._manage_columns(page)
             row = cls._find_manage_row(page, remote_id, columns)
             if row is not None:
                 return row
+            if not pagination_supported:
+                return None
+            if counter is None:
+                raise RuntimeError("상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다.")
             rows = page.locator(MANAGE_ROWS_SELECTOR)
             signature = tuple(
                 rows.nth(index)
@@ -2942,9 +2973,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 .strip()
                 for index in range(rows.count())
             )
-            counter = cls._manage_page_counter(page)
-            if counter is None:
-                raise RuntimeError("상품 관리 화면의 페이지 범위 정보를 확인하지 못했습니다.")
             total, _start, end, counter_text = counter
             if end >= total:
                 return None
@@ -2981,6 +3009,13 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             previous_signature: tuple[str, ...] | None = None
             for page_number in range(MAX_MANAGE_PAGES):
                 self._last_sync_sold_stats["scanned_pages"] += 1
+                counter = self._manage_page_counter(page) if pagination_supported else None
+                if pagination_supported:
+                    if counter is None:
+                        raise RuntimeError(
+                            "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
+                        )
+                    self._wait_for_manage_page_rows(page, counter)
                 rows = page.locator(MANAGE_ROWS_SELECTOR)
                 page_ids: list[str] = []
                 for index in range(rows.count()):
@@ -3022,11 +3057,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     )
                 if not pagination_supported:
                     break
-                counter = self._manage_page_counter(page)
                 if counter is None:
-                    raise RuntimeError(
-                        "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
-                    )
+                    raise RuntimeError("번개장터 페이지 카운터를 읽지 못했습니다.")
                 total, _start, end, counter_text = counter
                 page_signature = tuple(page_ids)
                 if end >= total:
@@ -3323,6 +3355,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 scanned_rows = 0
                 for page_number in range(MAX_MANAGE_PAGES):
                     scanned_pages += 1
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
+                        raise RuntimeError("실시간 번개 목록의 페이지 범위를 읽지 못했습니다.")
+                    self._wait_for_manage_page_rows(page, counter)
                     rows = page.locator(MANAGE_ROWS_SELECTOR)
                     page_signature: list[str] = []
                     for index in range(rows.count()):
@@ -3340,9 +3376,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         if pid not in seen_pids:
                             products.append(snapshot)
                             seen_pids.add(pid)
-                    counter = self._manage_page_counter(page)
-                    if counter is None:
-                        raise RuntimeError("실시간 번개 목록의 페이지 범위를 읽지 못했습니다.")
                     total, _start, end, counter_text = counter
                     signature = tuple(page_signature)
                     if end >= total:
@@ -3403,6 +3436,18 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         previous_signature: tuple[str, ...] | None = None
         for page_number in range(MAX_MANAGE_PAGES):
             rows = page.locator(MANAGE_ROWS_SELECTOR)
+            # A bounded newest-row lookup can stop after its requested prefix
+            # without reading the older rows on the same visible page.
+            bounded_prefix_ready = max_rows is not None and rows.count() >= max_rows
+            counter = None
+            if pagination_supported and not bounded_prefix_ready:
+                counter = cls._manage_page_counter(page)
+                if counter is None:
+                    raise RuntimeError(
+                        "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
+                    )
+                cls._wait_for_manage_page_rows(page, counter)
+                rows = page.locator(MANAGE_ROWS_SELECTOR)
             signature: list[str] = []
             for index in range(rows.count()):
                 row = rows.nth(index)
@@ -3429,7 +3474,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             page_signature = tuple(signature)
             if not pagination_supported:
                 break
-            counter = cls._manage_page_counter(page)
             if counter is None:
                 raise RuntimeError(
                     "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
@@ -3475,8 +3519,55 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             str(snapshot["text"]),
         )
 
+    @classmethod
+    def _wait_for_manage_page_rows(
+        cls,
+        page: Any,
+        counter: tuple[int, int, int, str],
+        *,
+        timeout_ms: int = 20_000,
+    ) -> None:
+        """Do not index a page until its rendered row count agrees with its counter."""
+        total, start, end, counter_text = counter
+        expected_rows = 0 if total == 0 else end - start + 1
+        rows = page.locator(MANAGE_ROWS_SELECTOR)
+        if rows.count() == expected_rows:
+            return
+        wait_for_function = getattr(page, "wait_for_function", None)
+        if callable(wait_for_function):
+            wait_for_function(
+                "expected => {"
+                "const visible = el => !!(el.offsetWidth || el.offsetHeight || "
+                "el.getClientRects().length);"
+                "const pattern = /총\\s*(\\d+)\\s*개\\s*중\\s*(\\d+)\\s*[-–]\\s*(\\d+)/;"
+                "const textOf = el => (el?.innerText || el?.textContent || '')"
+                ".replace(/\\s+/g, ' ').trim();"
+                "const counter = [...document.querySelectorAll('body *')]"
+                ".filter(el => visible(el) && pattern.test(textOf(el)))"
+                ".sort((a, b) => textOf(a).length - textOf(b).length)[0];"
+                "const match = counter && textOf(counter).match(pattern);"
+                "return !!match && match[0] === expected.counterText && "
+                "document.querySelectorAll('table tbody tr[role=\\\"row\\\"]').length "
+                "=== expected.rowCount;"
+                "}",
+                arg={"counterText": counter_text, "rowCount": expected_rows},
+                timeout=timeout_ms,
+            )
+        else:
+            deadline = time.monotonic() + timeout_ms / 1_000
+            while rows.count() != expected_rows and time.monotonic() < deadline:
+                page.wait_for_timeout(min(100, timeout_ms))
+        actual_rows = rows.count()
+        if actual_rows != expected_rows:
+            raise RuntimeError(
+                "프로상점 페이지 카운터와 실제 행 수가 일치하지 않습니다: "
+                f"counter={counter_text!r}, expected_rows={expected_rows}, "
+                f"actual_rows={actual_rows}"
+            )
+
     @staticmethod
     def _advance_manage_page(page: Any, counter_text: str) -> None:
+        previous_first_pid = BunjangAdapter._manage_first_pid(page)
         clicked = page.evaluate(
             """() => {
               const visible = el => !!(
@@ -3509,15 +3600,52 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         wait_for_function = getattr(page, "wait_for_function", None)
         if callable(wait_for_function):
             wait_for_function(
-                "previous => [...document.querySelectorAll('body *')].some(el => "
-                "(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() "
-                "!== previous && /총\\s*\\d+\\s*개\\s*중\\s*\\d+\\s*[-–]\\s*\\d+/.test("
-                "el.innerText || el.textContent || ''))",
-                arg=counter_text,
-                timeout=8_000,
+                "previous => {"
+                "const visible = el => !!(el.offsetWidth || el.offsetHeight || "
+                "el.getClientRects().length);"
+                "const pattern = /총\\s*(\\d+)\\s*개\\s*중\\s*(\\d+)\\s*[-–]\\s*(\\d+)/;"
+                "const textOf = el => (el?.innerText || el?.textContent || '')"
+                ".replace(/\\s+/g, ' ').trim();"
+                "const counter = [...document.querySelectorAll('body *')]"
+                ".filter(el => visible(el) && pattern.test(textOf(el)))"
+                ".sort((a, b) => textOf(a).length - textOf(b).length)[0];"
+                "const text = counter ? textOf(counter) : '';"
+                "const match = text.match(pattern);"
+                "if (!match || match[0] === previous.counterText) return false;"
+                "const expectedRows = Number(match[3]) - Number(match[2]) + 1;"
+                "const rows = document.querySelectorAll('table tbody tr[role=\\\"row\\\"]');"
+                "if (rows.length !== expectedRows) return false;"
+                "if (previous.firstPid) {"
+                "const cells = rows[0]?.querySelectorAll('td[role=\\\"cell\\\"]') || [];"
+                "const firstPid = (cells[1]?.innerText || '').trim();"
+                "if (!firstPid || firstPid === previous.firstPid) return false;"
+                "}"
+                "return true;"
+                "}",
+                arg={
+                    "counterText": counter_text,
+                    "firstPid": previous_first_pid,
+                },
+                timeout=20_000,
             )
         else:
-            page.wait_for_timeout(250)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                counter = BunjangAdapter._manage_page_counter(page)
+                current_first_pid = BunjangAdapter._manage_first_pid(page)
+                if (
+                    counter is not None
+                    and counter[3] != counter_text
+                    and page.locator(MANAGE_ROWS_SELECTOR).count()
+                    == (0 if counter[0] == 0 else counter[2] - counter[1] + 1)
+                    and (
+                        previous_first_pid is None
+                        or current_first_pid != previous_first_pid
+                    )
+                ):
+                    return
+                page.wait_for_timeout(100)
+            raise TimeoutError("새 프로상점 페이지의 행과 첫 PID가 교체되지 않았습니다.")
 
     @staticmethod
     def _ensure_unique_title_price(

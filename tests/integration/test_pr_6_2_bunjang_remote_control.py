@@ -134,6 +134,7 @@ class _ProshopPage:
         size_options_render_delay_ms: int = 0,
         leave_confirmation_on_close: bool = False,
         leave_confirmation_on_hide: bool = True,
+        page_transition_delay_ms: int = 0,
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
@@ -266,6 +267,9 @@ class _ProshopPage:
         self.title_query = ""
         self.search_result_pids: set[str] | None = None
         self.date_range_all_selected = False
+        self.page_transition_delay_ms = page_transition_delay_ms
+        self.page_transition_remaining_ms = 0
+        self.stale_page_rows: list[_ProshopRow] | None = None
 
     @property
     def rows(self) -> list[_ProshopRow]:
@@ -280,6 +284,8 @@ class _ProshopPage:
         if self.search_result_pids is not None:
             filtered = [row for row in filtered if row.pid in self.search_result_pids]
         start = self.page_index * self.page_size
+        if self.page_transition_remaining_ms > 0 and self.stale_page_rows is not None:
+            return list(self.stale_page_rows)
         return filtered[start : start + self.page_size]
 
     @property
@@ -363,6 +369,11 @@ class _ProshopPage:
         self.size_options_remaining_ms = max(
             0, self.size_options_remaining_ms - milliseconds
         )
+        self.page_transition_remaining_ms = max(
+            0, self.page_transition_remaining_ms - milliseconds
+        )
+        if self.page_transition_remaining_ms == 0:
+            self.stale_page_rows = None
         if self.normal_view_price_blank_remaining > 0:
             self.normal_view_price_blank_remaining -= 1
         self.search_delay_remaining = max(
@@ -399,11 +410,27 @@ class _ProshopPage:
             )
 
     def wait_for_function(
-        self, _expression: str, *, arg: object, timeout: int
+        self, expression: str, *, arg: object, timeout: int
     ) -> None:
-        assert isinstance(arg, str)
-        assert timeout == 8_000
-        self.events.append(f"wait-for-function:{arg}")
+        assert isinstance(arg, Mapping)
+        assert timeout == 20_000
+        if "expected.rowCount" in expression:
+            assert expression.index("expected.counterText") < expression.index(
+                "expected.rowCount"
+            )
+        else:
+            assert "previous.counterText" in expression
+            assert "previous.firstPid" in expression
+        self.events.append("wait-for-page-transition")
+        while self.page_transition_remaining_ms > 0:
+            self.wait_for_timeout(min(100, self.page_transition_remaining_ms))
+        expected_count = max(
+            0, self.filtered_row_count - self.page_index * self.page_size
+        )
+        expected_count = min(self.page_size, expected_count)
+        assert len(self.rows) == expected_count
+        if arg.get("firstPid"):
+            assert self.rows and self.rows[0].pid != arg["firstPid"]
 
     @contextmanager
     def expect_response(self, predicate: Any, *, timeout: int) -> Iterator[Any]:
@@ -463,7 +490,11 @@ class _ProshopPage:
         if "targets[targets.length - 1]" in expression:
             if (self.page_index + 1) * self.page_size >= self.filtered_row_count:
                 return False
+            self.stale_page_rows = list(self.rows)
             self.page_index += 1
+            self.page_transition_remaining_ms = self.page_transition_delay_ms
+            if self.page_transition_remaining_ms == 0:
+                self.stale_page_rows = None
             self.events.append("next-page")
             return True
         if "const pattern" in expression:
@@ -2458,6 +2489,32 @@ def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku
     assert ListingRepository(ledger_db).get_listing(missing_listing.listing_id) is not None
 
 
+def test_live_proshop_sync_waits_for_short_last_page_rows_to_replace() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=20,
+        auxiliary_table=False,
+        page_transition_delay_ms=750,
+    )
+    for index in range(25):
+        row = deepcopy(page.all_rows[0])
+        row.pid = str(900010000 + index)
+        row.title = f"Delayed page product {index + 1}"
+        page.all_rows.append(row)
+    page.server_rows = deepcopy(page.all_rows)
+    expected_pids = [row.pid for row in page.all_rows]
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    result = adapter.sync_proshop_listings()
+
+    assert result["scanned_pages"] == 2
+    assert result["scanned_rows"] == 27
+    assert [item["remote_listing_id"] for item in result["listings"]] == expected_pids
+    assert page.events.count("next-page") == 1
+    assert page.events.count("wait-for-page-transition") == 1
+    assert page.waited_ms >= 750
+
+
 def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
     sku = Sku(
         sku_id="sku-proshop-size-xxl",
@@ -2563,9 +2620,9 @@ def test_bunjang_hidden_batch_paginates_and_commits_each_page(ledger_db: Any) ->
     ]
     assert all(row.hidden for row in page.all_rows if row.pid in pids)
     assert 1 <= page.events.count("next-page") <= 10
-    assert sum(
-        event.startswith("wait-for-function:") for event in page.events
-    ) == page.events.count("next-page")
+    assert page.events.count("wait-for-page-transition") == page.events.count(
+        "next-page"
+    )
 
 
 def test_bunjang_batch_pid_miss_is_not_a_reconciliation_quarantine(
