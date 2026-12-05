@@ -44,6 +44,14 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 
+class _NoRetailPriceProvider:
+    def get_retail_price(
+        self, *, brand: str, product: str, category: str = ""
+    ) -> None:
+        del brand, product, category
+        return None
+
+
 def test_intake_tryon_option_is_disabled_and_hidden_by_default(qapp: object) -> None:
     view = IntakeReviewView()
     assert not view.enable_vton.isChecked()
@@ -926,6 +934,10 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
                     "size": "M",
                     "gender_target": "WOMEN",
                     "condition": "사용감 적음",
+                    "visual_condition_grade": "A",
+                    "condition_signals": ["소매 미세 사용감"],
+                    "garment_season": "ALL_SEASON",
+                    "market_tier": "MAINSTREAM",
                     "color": "네이비",
                     "material": "울",
                     "measurements": {"chest_cm": 99, "length_cm": 88},
@@ -942,6 +954,7 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     runtime.gpu_worker = GpuWithoutOptionalDeps()
     runtime.openrouter_client = OpenRouter()
     runtime.use_local_siglip = True
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
 
     assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
 
@@ -1002,6 +1015,10 @@ def test_default_studio_flow_uses_flash_lite_and_skips_local_gpu_and_reclassific
                     "size": "M",
                     "gender_target": "WOMEN",
                     "condition": "사용감 적음",
+                    "visual_condition_grade": "A",
+                    "condition_signals": ["소매 미세 사용감"],
+                    "garment_season": "ALL_SEASON",
+                    "market_tier": "MAINSTREAM",
                     "color": "네이비",
                     "material": "울",
                     "measurements": None,
@@ -1021,6 +1038,7 @@ def test_default_studio_flow_uses_flash_lite_and_skips_local_gpu_and_reclassific
     runtime.gpu_worker = gpu
     runtime.openrouter_client = client
     runtime.use_local_siglip = False
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
 
     imported = runtime.import_studio_folder(tmp_path)
 
@@ -2258,6 +2276,10 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
                     "size": "M",
                     "gender_target": "WOMEN",
                     "condition": "사용감 적음",
+                    "visual_condition_grade": "A",
+                    "condition_signals": ["소매 미세 사용감"],
+                    "garment_season": "ALL_SEASON",
+                    "market_tier": "MAINSTREAM",
                     "color": "네이비",
                     "material": "울",
                     "measurements": None,
@@ -2294,6 +2316,7 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
     runtime.openrouter_client = OpenRouter()
     runtime.use_local_siglip = False
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
     market = MarketClient()
     runtime.bunjang_price_client = market  # type: ignore[assignment]
 
@@ -2309,8 +2332,48 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["recommended_krw"] == 30_000
     assert evidence["market_recommended_krw"] == 12_000
     assert evidence["sample_count"] == 5
+    assert evidence["visual_condition_grade"] == "A"
+    assert evidence["condition_signals"] == ["소매 미세 사용감"]
+    assert evidence["market_tier"] == "NON_MAINSTREAM"
+    assert evidence["season_status"] == "SHOULDER"
+    assert evidence["percentile_used"] == "P50"
+    assert evidence["size_liquidity_factor"] == 1.0
     assert market.calls[0]["brand"] == "Test Brand"
     assert market.calls[0]["category"] == "코트"
+
+
+def test_studio_price_evidence_displays_v2_pricing_reasoning(
+    qapp: object, ledger_db: object
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "PRICE-EVIDENCE-V2")
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={
+            "ai_recommended_price_krw": 58_000,
+            "bunjang_price_evidence": {
+                "recommended_krw": 58_000,
+                "sample_count": 5,
+                "source": "bunjang_live",
+                "market_tier": "HIGH_END",
+                "visual_condition_grade": "A+",
+                "percentile_used": "P75",
+                "season_status": "PEAK",
+                "retail_price_krw": 290_000,
+                "defer_markdown_until_season": False,
+            },
+        },
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+
+    assert workspace.price_evidence_label.text() == (
+        "추천가 58,000원 · 고가 · 상태 A+ (P75) · 제철 · 신품가 참고 290,000원"
+    )
+    workspace.close()
+    _ = qapp
 
 
 def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(

@@ -13,6 +13,7 @@ from nnos.intelligence.bunjang_market_pricing import (
     ListingStatus,
     MarketListing,
     _calculate_statistics,
+    _korean_brand_query_alias,
     build_search_query,
     build_wide_search_query,
     resolve_market_recommended_price,
@@ -473,3 +474,10 @@ def test_karrot_three_consecutive_timeouts_open_circuit_breaker() -> None:
     ) == []
     assert transport.calls == 3
     assert transport.timeouts == [3.0, 3.0, 3.0]
+
+
+def test_korean_brand_alias_does_not_match_partial_brand_substrings() -> None:
+    assert _korean_brand_query_alias("AMI") == "아미"
+    assert _korean_brand_query_alias("POLO Ralph Lauren") == "폴로"
+    assert _korean_brand_query_alias("DYNAMIC LABEL") is None
+    assert _korean_brand_query_alias("POLOSHIRT LABEL") is None

@@ -226,6 +226,39 @@ def test_runtime_bunjang_markdown_preview_and_apply_preserve_cumulative_policy(
         assert ListingRepository(db).get_listing(day6_listing.listing_id).listed_price_krw == 30_000  # type: ignore[union-attr]
 
 
+def test_high_end_off_season_markdown_is_deferred_until_season_arrives(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from nnos import bootstrap
+
+    current = datetime(2026, 12, 4, 12, tzinfo=KST)
+    monkeypatch.setattr(bootstrap, "kst_now", lambda: current)
+    with LedgerDatabase(tmp_path / "deferred-markdown.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku_id, _listing = _active_sku(
+            uow, suffix="summer-high-end", price=60_000, age_days=6
+        )
+        repository = SkuRepository(db)
+        sku = repository.get_sku(sku_id)
+        assert sku is not None
+        repository.update_sku(
+            sku_id,
+            expected_lock_version=sku.lock_version,
+            attributes={
+                "market_tier": "HIGH_END",
+                "garment_season": "SUMMER",
+                "defer_markdown_until_season": True,
+            },
+        )
+        runtime = _runtime(db, uow, _OpsAdapter())
+
+        assert runtime.preview_bunjang_markdowns() == []
+
+        current = datetime(2027, 6, 4, 12, tzinfo=KST)
+        in_season = runtime.preview_bunjang_markdowns()
+        assert [item["sku_id"] for item in in_season] == [sku_id]
+
+
 def test_runtime_bunjang_markdowns_clamp_at_15000_and_skip_floor_price(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

@@ -435,25 +435,20 @@ def market_brand_aliases(brand: object) -> list[str]:
         for part in text.split("/")
         if part.strip()
     ]
-    normalized = re.sub(r"[^0-9A-Za-z]", "", raw).upper()
-    aliases.extend(
-        korean
-        for english, korean in _KOREAN_BRAND_ALIASES.items()
-        if english in normalized
-    )
+    korean_alias = _korean_brand_query_alias(raw)
+    if korean_alias is not None:
+        aliases.append(korean_alias)
     return list(dict.fromkeys(aliases))
 
 
 def _korean_brand_query_alias(brand: str) -> str | None:
-    normalized = re.sub(r"[^0-9A-Za-z]", "", _compact_text(brand)).upper()
-    return next(
-        (
-            korean
-            for english, korean in _KOREAN_BRAND_ALIASES.items()
-            if english in normalized
-        ),
-        None,
-    )
+    tokens = re.findall(r"[0-9A-Za-z]+", _compact_text(brand).upper())
+    for english, korean in _KOREAN_BRAND_ALIASES.items():
+        for start in range(len(tokens)):
+            for end in range(start + 1, len(tokens) + 1):
+                if "".join(tokens[start:end]) == english:
+                    return korean
+    return None
 
 
 def build_clean_query(

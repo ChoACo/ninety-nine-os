@@ -103,7 +103,13 @@ def test_all_seven_role_schemas_are_strict_and_valid() -> None:
         "styling",
         "vintage_tier",
         "vintage_signals",
+        "visual_condition_grade",
+        "condition_signals",
+        "garment_season",
+        "market_tier",
     } <= set(writing_props)
+    assert writing_props["visual_condition_grade"]["enum"] == ["S", "A+", "A", "B", "C"]
+    assert writing_props["condition_signals"]["maxItems"] == 3
     assert {"size_source", "measurement_source"} <= set(writing_props)
     assert writing_props["size_source"]["enum"] == [
         "neck_tag",

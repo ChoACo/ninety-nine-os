@@ -88,7 +88,6 @@ from nnos.intelligence.bunjang_market_pricing import (
     BunjangMarketPriceClient,
     BunjangPriceEstimate,
     BunjangPriceProvider,
-    resolve_market_recommended_price,
 )
 from nnos.intelligence.grouping import (
     capture_time_for_path,
@@ -100,6 +99,12 @@ from nnos.intelligence.openrouter_client import (
     OpenRouterClient,
     ensure_korean_catalog_copy,
     select_vision_image_indices,
+)
+from nnos.intelligence.pricing_engine_v2 import (
+    PublicWebRetailPriceClient,
+    RetailPriceProvider,
+    calculate_price_v2,
+    season_status_for_month,
 )
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
@@ -203,6 +208,7 @@ class NnosRuntime:
     fal_vton_backend: FalFashnVtonBackend | None = None
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
+    retail_price_provider: RetailPriceProvider | None = None
 
     def _managed_media_roots(self) -> tuple[Path, ...]:
         """Register the runtime's strictly managed filesystem roots on the DB."""
@@ -580,6 +586,12 @@ class NnosRuntime:
             sku = skus.get_sku(listing.sku_id)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue
+            if sku.attributes.get("defer_markdown_until_season") is True:
+                garment_season = str(
+                    sku.attributes.get("garment_season") or "ALL_SEASON"
+                )
+                if season_status_for_month(garment_season, now.month) == "OFF_SEASON":
+                    continue
             remote_modified = listing.channel_payload.get("bunjang_modified_at")
             if isinstance(remote_modified, str) and remote_modified[:10] == now.date().isoformat():
                 continue
@@ -1378,6 +1390,15 @@ class NnosRuntime:
         self.bunjang_price_client = provider
         return provider
 
+    def _retail_price_provider(self) -> RetailPriceProvider:
+        """Reuse the bounded public retail client across product-analysis batches."""
+        injected = getattr(self, "retail_price_provider", None)
+        if isinstance(injected, RetailPriceProvider):
+            return injected
+        provider = PublicWebRetailPriceClient()
+        self.retail_price_provider = provider
+        return provider
+
     def _bunjang_market_estimate(
         self,
         *,
@@ -1896,6 +1917,13 @@ class NnosRuntime:
                     "색상은 쓰지 마세요. "
                     "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
                     "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
+                    "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
+                    "visual_condition_grade와 한국어 condition_signals(최대 3개)를 정하고, "
+                    "상태 등급은 S(미사용 증거), A+(사용감 거의 없음), A(미세 사용감), "
+                    "B(눈에 띄는 사용감), C(뚜렷한 하자) 기준으로 판단하세요. "
+                    "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 함께 반환하세요. "
+                    "고가 디자이너/아카이브는 HIGH_END, 대중 인지도 브랜드는 MAINSTREAM, "
+                    "그 외는 NON_MAINSTREAM으로 분류하고, 확인 근거가 부족하면 과장하지 마세요. "
                     "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
                     "한국어 품목으로 작성하세요.\n"
                 )
@@ -1936,6 +1964,29 @@ class NnosRuntime:
                 else []
             )
             condition = str(data.get("condition") or current.condition_grade)
+            visual_grade = str(
+                data.get("visual_condition_grade")
+                or current.attributes.get("visual_condition_grade")
+                or "A"
+            )
+            raw_condition_signals = data.get(
+                "condition_signals", current.attributes.get("condition_signals", [])
+            )
+            condition_signals = (
+                [str(item) for item in raw_condition_signals[:3]]
+                if isinstance(raw_condition_signals, list)
+                else []
+            )
+            garment_season = str(
+                data.get("garment_season")
+                or current.attributes.get("garment_season")
+                or "ALL_SEASON"
+            )
+            ai_market_tier = str(
+                data.get("market_tier")
+                or current.attributes.get("market_tier")
+                or "MAINSTREAM"
+            )
             material = str(data.get("material") or "")
             llm_price = (
                 price
@@ -1976,20 +2027,38 @@ class NnosRuntime:
                     data.get("gender_target") or current.gender_target.value
                 ),
             )
-            price_decision = resolve_market_recommended_price(
+            try:
+                retail_price = self._retail_price_provider().get_retail_price(
+                    brand=brand,
+                    product=title,
+                    category=category,
+                )
+            except Exception as exc:
+                logger.debug("Retail price anchor unavailable: %s", exc)
+                retail_price = None
+            pricing_result = calculate_price_v2(
                 estimate=market_estimate,
+                brand=brand,
+                size=size,
+                gender_target=(
+                    data.get("gender_target") or current.gender_target.value
+                ),
+                visual_condition_grade=visual_grade,
+                market_tier=ai_market_tier,
+                garment_season=garment_season,
                 llm_price_krw=llm_price_krw,
+                retail_price_krw=retail_price,
                 vintage_tier=vintage_tier,
             )
             suggested_price: int | None = (
-                price_decision.recommended_krw
-                if price_decision.recommended_krw > 0
+                pricing_result.recommended_krw
+                if pricing_result.recommended_krw > 0
                 else None
             )
             price_evidence: dict[str, object] = {
-                "recommended_krw": price_decision.recommended_krw,
+                "recommended_krw": pricing_result.recommended_krw,
                 "market_recommended_krw": (
-                    market_estimate.recommended_krw
+                    pricing_result.market_price_krw
                     if market_estimate.sample_count >= 3
                     else 0
                 ),
@@ -2002,11 +2071,27 @@ class NnosRuntime:
                 "recent_sold_count": market_estimate.recent_sold_count,
                 "sample_count": market_estimate.sample_count,
                 "query": market_estimate.query,
-                "source": price_decision.source,
+                "source": (
+                    market_estimate.source
+                    if market_estimate.sample_count >= 3
+                    else "global_ai_fallback"
+                ),
                 "platforms_used": list(market_estimate.platforms_used),
                 "global_ai_estimated_price_krw": llm_price_krw,
                 "llm_suggested_price_krw": llm_price_krw,
                 "vintage_tier": vintage_tier,
+                "market_tier": pricing_result.market_tier,
+                "visual_condition_grade": pricing_result.visual_condition_grade,
+                "condition_signals": condition_signals,
+                "garment_season": pricing_result.garment_season,
+                "season_status": pricing_result.season_status,
+                "size_liquidity_factor": pricing_result.size_liquidity_factor,
+                "retail_price_krw": pricing_result.retail_price_krw,
+                "defer_markdown_until_season": (
+                    pricing_result.defer_markdown_until_season
+                ),
+                "percentile_used": pricing_result.percentile_used,
+                "retail_anchor_warning": pricing_result.retail_anchor_warning,
             }
             # Only workroom-entered measurements have an approved provenance.
             measurements = (
@@ -2056,6 +2141,17 @@ class NnosRuntime:
                     "bunjang_price_evidence": price_evidence,
                     "vintage_tier": vintage_tier,
                     "vintage_signals": vintage_signals,
+                    "market_tier": pricing_result.market_tier,
+                    "visual_condition_grade": pricing_result.visual_condition_grade,
+                    "condition_signals": condition_signals,
+                    "garment_season": pricing_result.garment_season,
+                    "season_status": pricing_result.season_status,
+                    "size_liquidity_factor": pricing_result.size_liquidity_factor,
+                    "retail_price_krw": pricing_result.retail_price_krw,
+                    "defer_markdown_until_season": (
+                        pricing_result.defer_markdown_until_season
+                    ),
+                    "percentile_used": pricing_result.percentile_used,
                     "hashtags": hashtags,
                     "measurements_source": current.attributes.get("measurements_source"),
                     "bunjang_category_id": category_id,

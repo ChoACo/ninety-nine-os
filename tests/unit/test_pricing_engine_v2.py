@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import datetime
+
+from nnos.domain.entities import KST
+from nnos.domain.enums import GenderTarget
+from nnos.intelligence.bunjang_market_pricing import BunjangPriceEstimate
+from nnos.intelligence.openrouter_client import _normalize_visual_condition_fields
+from nnos.intelligence.pricing_engine_v2 import (
+    PublicWebRetailPriceClient,
+    calculate_price_v2,
+    resolve_market_tier,
+    season_status_for_month,
+    size_liquidity_factor,
+)
+
+
+def _market_estimate() -> BunjangPriceEstimate:
+    return BunjangPriceEstimate(
+        recommended_krw=40_000,
+        median_krw=40_000,
+        sample_count=5,
+        p25_krw=20_000,
+        p50_krw=40_000,
+        p75_krw=60_000,
+        source="bunjang_live",
+    )
+
+
+def test_visual_condition_grade_maps_to_market_percentile() -> None:
+    estimate = _market_estimate()
+    recommendations = {
+        grade: calculate_price_v2(
+            estimate=estimate,
+            brand="Unknown Label",
+            size="M",
+            gender_target=GenderTarget.MEN,
+            visual_condition_grade=grade,
+            market_tier="MAINSTREAM",
+            garment_season="ALL_SEASON",
+            now=datetime(2026, 6, 15, tzinfo=KST),
+        )
+        for grade in ("S", "A+", "A", "B", "C")
+    }
+
+    assert recommendations["S"].recommended_krw == 60_000
+    assert recommendations["A+"].recommended_krw == 60_000
+    assert recommendations["A"].recommended_krw == 40_000
+    assert recommendations["B"].recommended_krw == 30_000
+    assert recommendations["C"].recommended_krw == 20_000
+    assert recommendations["S"].percentile_used == "P75"
+    assert recommendations["B"].percentile_used == "P35"
+    fallback = calculate_price_v2(
+        estimate=replace(estimate, p75_krw=0),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A+",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+    assert fallback.market_price_krw == 44_800
+
+
+def test_december_off_season_branches_by_market_tier() -> None:
+    common = {
+        "estimate": BunjangPriceEstimate(),
+        "brand": "Unknown Label",
+        "size": "M",
+        "gender_target": GenderTarget.UNISEX,
+        "visual_condition_grade": "A",
+        "garment_season": "SUMMER",
+        "llm_price_krw": 100_000,
+        "now": datetime(2026, 12, 10, tzinfo=KST),
+    }
+    non_mainstream = calculate_price_v2(**common, market_tier="NON_MAINSTREAM")
+    mainstream = calculate_price_v2(**common, market_tier="MAINSTREAM")
+    high_end = calculate_price_v2(**common, market_tier="HIGH_END")
+
+    assert season_status_for_month("WINTER", 12) == "PEAK"
+    assert season_status_for_month("SUMMER", 12) == "OFF_SEASON"
+    assert non_mainstream.recommended_krw == 85_000
+    assert mainstream.recommended_krw == 100_000
+    assert high_end.recommended_krw == 100_000
+    assert high_end.defer_markdown_until_season is True
+    assert mainstream.defer_markdown_until_season is False
+
+    in_season = calculate_price_v2(
+        estimate=BunjangPriceEstimate(),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.UNISEX,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="SUMMER",
+        llm_price_krw=100_000,
+        now=datetime(2026, 7, 10, tzinfo=KST),
+    )
+    assert in_season.season_status == "PEAK"
+    assert in_season.recommended_krw == 105_000
+
+
+def test_gender_specific_size_liquidity_factors() -> None:
+    assert size_liquidity_factor("100", GenderTarget.MEN) == 1.0
+    assert size_liquidity_factor("32", GenderTarget.MEN) == 1.0
+    assert size_liquidity_factor("XS", GenderTarget.MEN) == 0.9
+    assert size_liquidity_factor("40", GenderTarget.MEN) == 0.9
+    assert size_liquidity_factor("27이하", GenderTarget.MEN) == 0.9
+    assert size_liquidity_factor("55", GenderTarget.WOMEN) == 1.0
+    assert size_liquidity_factor("FREE", GenderTarget.WOMEN) == 1.0
+    assert size_liquidity_factor("XXL", GenderTarget.WOMEN) == 0.92
+    assert size_liquidity_factor("88", GenderTarget.WOMEN) == 0.92
+    assert size_liquidity_factor("88이상", GenderTarget.WOMEN) == 0.92
+    assert size_liquidity_factor("XS", GenderTarget.UNISEX) == 1.0
+
+
+def test_retail_caps_and_failed_public_lookup_fall_back_without_interrupting() -> None:
+    class TimeoutTransport:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.timeouts: list[float] = []
+
+        def get_text(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> str:
+            del headers
+            self.calls += 1
+            self.timeouts.append(timeout_sec)
+            raise TimeoutError("offline")
+
+    transport = TimeoutTransport()
+    retail = PublicWebRetailPriceClient(transport=transport)
+    assert retail.get_retail_price(brand="Brand", product="Jacket") is None
+    assert retail.get_retail_price(brand="Brand", product="Jacket") is None
+    assert retail.get_retail_price(brand="Brand", product="Jacket") is None
+    assert retail.get_retail_price(brand="Brand", product="Jacket") is None
+    assert transport.calls == 3
+    assert transport.timeouts == [3.0, 3.0, 3.0]
+
+    estimate = BunjangPriceEstimate()
+    s_grade = calculate_price_v2(
+        estimate=estimate,
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="S",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        llm_price_krw=200_000,
+        retail_price_krw=100_000,
+    )
+    a_grade = calculate_price_v2(
+        estimate=estimate,
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        llm_price_krw=200_000,
+        retail_price_krw=100_000,
+    )
+    fallback = calculate_price_v2(
+        estimate=estimate,
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        llm_price_krw=50_000,
+        retail_price_krw=None,
+    )
+    assert s_grade.recommended_krw == 85_000
+    assert a_grade.recommended_krw == 75_000
+    assert fallback.recommended_krw == 50_000
+
+
+def test_public_retail_client_extracts_a_marked_retail_anchor() -> None:
+    class RetailTransport:
+        def get_text(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> str:
+            del headers
+            assert timeout_sec == 3.0
+            return "<div>정가</div><strong>290,000원</strong>"
+
+    client = PublicWebRetailPriceClient(transport=RetailTransport())
+    assert client.get_retail_price(
+        brand="Designer", product="Wool coat", category="코트"
+    ) == 290_000
+
+
+def test_high_end_low_retail_ratio_is_flagged_and_weighted_up() -> None:
+    result = calculate_price_v2(
+        estimate=BunjangPriceEstimate(
+            median_krw=20_000,
+            p25_krw=15_000,
+            p50_krw=20_000,
+            p75_krw=25_000,
+            sample_count=5,
+            source="bunjang_live",
+        ),
+        brand="PRADA",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="HIGH_END",
+        garment_season="ALL_SEASON",
+        llm_price_krw=100_000,
+        retail_price_krw=500_000,
+    )
+    assert result.retail_anchor_warning == "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
+    assert result.recommended_krw >= 60_000
+
+
+def test_market_tier_uses_brand_market_samples_and_ai_prior() -> None:
+    assert resolve_market_tier(
+        brand="PRADA", p50_krw=20_000, sample_count=5, ai_market_tier="MAINSTREAM"
+    ) == "HIGH_END"
+    assert resolve_market_tier(
+        brand="프라다", sample_count=0, ai_market_tier="NON_MAINSTREAM"
+    ) == "HIGH_END"
+    assert resolve_market_tier(
+        brand="나이키", p50_krw=170_000, sample_count=5, ai_market_tier="HIGH_END"
+    ) == "MAINSTREAM"
+    assert resolve_market_tier(
+        brand="Unknown", p50_krw=80_000, sample_count=5, ai_market_tier="MAINSTREAM"
+    ) == "MAINSTREAM"
+    assert resolve_market_tier(
+        brand="Unknown", sample_count=0, ai_market_tier="HIGH_END"
+    ) == "HIGH_END"
+
+
+def test_visual_field_normalization_limits_and_aligns_legacy_condition() -> None:
+    normalized = _normalize_visual_condition_fields(
+        {
+            "condition": "확인 필요",
+            "visual_condition_grade": "C",
+            "condition_signals": ["소매 미세 사용감", "pilling", "택 변색", "목 늘어짐"],
+            "garment_season": "summer",
+            "market_tier": "bad-tier",
+        }
+    )
+    assert normalized["condition"] == "사용감 많음"
+    assert normalized["visual_condition_grade"] == "C"
+    assert normalized["condition_signals"] == ["소매 미세 사용감", "택 변색", "목 늘어짐"]
+    assert normalized["garment_season"] == "SUMMER"
+    assert normalized["market_tier"] == "MAINSTREAM"

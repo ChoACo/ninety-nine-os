@@ -1,0 +1,454 @@
+"""Deterministic resale-price adjustments for condition, tier, season and retail anchors."""
+
+from __future__ import annotations
+
+import re
+import statistics
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from html import unescape
+from typing import Literal, Protocol, runtime_checkable
+from urllib.parse import urlencode
+
+from nnos.domain.catalog_copy import protect_vintage_price
+from nnos.domain.entities import KST
+from nnos.domain.enums import GenderTarget
+from nnos.intelligence.bunjang_market_pricing import (
+    BunjangPriceEstimate,
+    UrllibHttpTransport,
+    parse_price,
+)
+
+MarketTier = Literal["NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"]
+VisualConditionGrade = Literal["S", "A+", "A", "B", "C"]
+GarmentSeason = Literal["SPRING_FALL", "SUMMER", "WINTER", "ALL_SEASON"]
+SeasonStatus = Literal["PEAK", "SHOULDER", "OFF_SEASON"]
+
+RETAIL_REQUEST_TIMEOUT_SECONDS = 3.0
+RETAIL_CIRCUIT_BREAKER_FAILURES = 3
+RETAIL_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
+_HIGH_END_BRANDS = frozenset(
+    {
+        "ACNE STUDIOS",
+        "아크네스튜디오",
+        "ARC'TERYX",
+        "아크테릭스",
+        "AMI",
+        "아미",
+        "BALENCIAGA",
+        "발렌시아가",
+        "BURBERRY",
+        "버버리",
+        "CHANEL",
+        "샤넬",
+        "COMME DES GARCONS",
+        "꼼데가르송",
+        "GUCCI",
+        "구찌",
+        "HERMES",
+        "에르메스",
+        "LOUIS VUITTON",
+        "루이비통",
+        "MAISON KITSUNE",
+        "메종키츠네",
+        "MAISON MARGIELA",
+        "메종마르지엘라",
+        "MONCLER",
+        "몽클레르",
+        "PRADA",
+        "프라다",
+        "RALPH LAUREN PURPLE LABEL",
+        "SAINT LAURENT",
+        "생로랑",
+        "STONE ISLAND",
+        "스톤아일랜드",
+        "THOM BROWNE",
+        "톰브라운",
+    }
+)
+_MAINSTREAM_BRANDS = frozenset(
+    {
+        "ADIDAS",
+        "BOSS",
+        "보스",
+        "CARHARTT",
+        "칼하트",
+        "H&M",
+        "JORDAN",
+        "조던",
+        "LEVI'S",
+        "리바이스",
+        "MUJI",
+        "NIKE",
+        "나이키",
+        "PATAGONIA",
+        "파타고니아",
+        "POLHAM",
+        "폴햄",
+        "POLO",
+        "폴로",
+        "POLO RALPH LAUREN",
+        "RALPH LAUREN",
+        "랄프로렌",
+        "STUSSY",
+        "스투시",
+        "THE NORTH FACE",
+        "노스페이스",
+        "TOMMY",
+        "TOMMY HILFIGER",
+        "타미힐피거",
+        "UNIQLO",
+        "유니클로",
+        "ZARA",
+        "자라",
+    }
+)
+_VALID_TIERS = frozenset({"NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"})
+_VALID_GRADES = frozenset({"S", "A+", "A", "B", "C"})
+
+
+@runtime_checkable
+class RetailPriceProvider(Protocol):
+    """Injectable source of a product's new-retail price; unavailable means ``None``."""
+
+    def get_retail_price(
+        self, *, brand: str, product: str, category: str = ""
+    ) -> int | None:
+        """Return a verified-looking KRW retail anchor without raising on lookup failure."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PricingEngineV2Result:
+    """Final recommendation together with the evidence used by the v2 policy."""
+
+    recommended_krw: int
+    market_price_krw: int
+    market_tier: MarketTier
+    visual_condition_grade: VisualConditionGrade
+    garment_season: GarmentSeason
+    season_status: SeasonStatus
+    size_liquidity_factor: float
+    retail_price_krw: int | None
+    defer_markdown_until_season: bool
+    percentile_used: str
+    retail_anchor_warning: str = ""
+
+
+def _brand_key(value: object) -> str:
+    return re.sub(r"[^0-9A-Z가-힣]", "", str(value or "").upper())
+
+
+def _tier_brand_keys(brands: frozenset[str]) -> frozenset[str]:
+    return frozenset(_brand_key(brand) for brand in brands)
+
+
+_HIGH_END_BRAND_KEYS = _tier_brand_keys(_HIGH_END_BRANDS)
+_MAINSTREAM_BRAND_KEYS = _tier_brand_keys(_MAINSTREAM_BRANDS)
+
+
+def _normalize_tier(value: object) -> MarketTier | None:
+    tier = str(value or "").strip().upper()
+    return tier if tier in _VALID_TIERS else None  # type: ignore[return-value]
+
+
+def resolve_market_tier(
+    *,
+    brand: str,
+    p50_krw: int = 0,
+    median_krw: int = 0,
+    sample_count: int = 0,
+    ai_market_tier: str = "",
+) -> MarketTier:
+    """Blend known brand positioning, live median, sample strength and AI prior."""
+    brand_key = _brand_key(brand)
+    if brand_key in _HIGH_END_BRAND_KEYS:
+        return "HIGH_END"
+    if brand_key in _MAINSTREAM_BRAND_KEYS:
+        return "MAINSTREAM"
+
+    ai_tier = _normalize_tier(ai_market_tier)
+    market_median = p50_krw if p50_krw > 0 else median_krw
+    if sample_count < 3 or market_median <= 0:
+        return ai_tier or "NON_MAINSTREAM"
+
+    if market_median >= 150_000 or (ai_tier == "HIGH_END" and market_median >= 80_000):
+        return "HIGH_END"
+    if market_median >= 45_000 or (ai_tier == "MAINSTREAM" and market_median >= 25_000):
+        return "MAINSTREAM"
+    return "NON_MAINSTREAM"
+
+
+def size_liquidity_factor(size: object, gender_target: object) -> float:
+    """Return the modest demand factor for common versus extreme garment sizes."""
+    normalized = re.sub(r"\s+", "", str(size or "")).upper()
+    gender = str(getattr(gender_target, "value", gender_target) or "").upper()
+    if gender in {GenderTarget.MEN.value, "MALE", "MAN", "남성", "남자"}:
+        if normalized in {"M", "L", "XL", "95", "100", "105"} or normalized in {
+            str(value) for value in range(30, 35)
+        }:
+            return 1.0
+        if normalized in {"XS", "XXS", "3XL", "XXXL", "4XL"}:
+            return 0.90
+        numeric = re.fullmatch(r"(\d+)(?:이하|이상)?", normalized)
+        if numeric and (int(numeric.group(1)) <= 27 or int(numeric.group(1)) >= 38):
+            return 0.90
+    elif gender in {GenderTarget.WOMEN.value, "FEMALE", "WOMAN", "여성", "여자"}:
+        if normalized in {"S", "M", "55", "66", "FREE"}:
+            return 1.0
+        if normalized in {"XXS", "XXL"}:
+            return 0.92
+        numeric = re.fullmatch(r"(\d+)(?:이상)?", normalized)
+        if numeric and int(numeric.group(1)) >= 88:
+            return 0.92
+    return 1.0
+
+
+def season_status_for_month(garment_season: object, month: int) -> SeasonStatus:
+    """Classify the current month as peak, shoulder or off-season in KST."""
+    if not 1 <= month <= 12:
+        raise ValueError(f"month must be between 1 and 12, got {month}")
+    season = str(garment_season or "ALL_SEASON").strip().upper()
+    if season == "WINTER":
+        peak, shoulder = {12, 1, 2}, {3, 11}
+    elif season == "SUMMER":
+        peak, shoulder = {6, 7, 8}, {5, 9}
+    elif season == "SPRING_FALL":
+        peak, shoulder = {3, 4, 9, 10}, {2, 5, 8, 11}
+    else:
+        return "SHOULDER"
+    if month in peak:
+        return "PEAK"
+    if month in shoulder:
+        return "SHOULDER"
+    return "OFF_SEASON"
+
+
+def _condition_percentile(
+    estimate: BunjangPriceEstimate, grade: VisualConditionGrade
+) -> tuple[int, str]:
+    p25 = estimate.p25_krw
+    p50 = estimate.p50_krw or estimate.median_krw
+    p75 = estimate.p75_krw
+    if grade in {"S", "A+"}:
+        return (p75 if p75 > 0 else round(p50 * 1.12)), "P75"
+    if grade == "A":
+        return p50, "P50"
+    if grade == "B":
+        return (round((p25 + p50) / 2) if p25 > 0 and p50 > 0 else p50), "P35"
+    return (p25 if p25 > 0 else p50), "P25"
+
+
+def _round_to_thousand(amount: float) -> int:
+    return max(0, int((amount + 500) // 1_000) * 1_000)
+
+
+def calculate_price_v2(
+    *,
+    estimate: BunjangPriceEstimate,
+    brand: str,
+    size: str,
+    gender_target: GenderTarget | str,
+    visual_condition_grade: str,
+    market_tier: str,
+    garment_season: str,
+    llm_price_krw: int = 0,
+    retail_price_krw: int | None = None,
+    vintage_tier: object = "standard",
+    now: datetime | None = None,
+) -> PricingEngineV2Result:
+    """Apply condition percentile, tier, liquidity, season and retail-anchor policies."""
+    grade_value = str(visual_condition_grade or "A").strip().upper()
+    grade: VisualConditionGrade = (
+        grade_value if grade_value in _VALID_GRADES else "A"  # type: ignore[assignment]
+    )
+    median = estimate.p50_krw or estimate.median_krw
+    tier = resolve_market_tier(
+        brand=brand,
+        p50_krw=estimate.p50_krw,
+        median_krw=estimate.median_krw,
+        sample_count=estimate.sample_count,
+        ai_market_tier=market_tier,
+    )
+    if estimate.sample_count >= 3:
+        market_price, percentile = _condition_percentile(estimate, grade)
+    else:
+        market_price = max(0, llm_price_krw)
+        percentile = "GLOBAL_AI"
+    if market_price <= 0:
+        market_price = max(0, llm_price_krw) or median
+
+    factor = size_liquidity_factor(size, gender_target)
+    effective_now = (now or datetime.now(KST)).astimezone(KST)
+    season = str(garment_season or "ALL_SEASON").strip().upper()
+    season_value: GarmentSeason = (
+        season
+        if season in {"SPRING_FALL", "SUMMER", "WINTER", "ALL_SEASON"}
+        else "ALL_SEASON"  # type: ignore[assignment]
+    )
+    season_status = season_status_for_month(season_value, effective_now.month)
+    multiplier = 1.0
+    if season_status == "PEAK" and tier in {"MAINSTREAM", "HIGH_END"}:
+        multiplier = 1.05
+    elif season_status == "OFF_SEASON" and tier == "NON_MAINSTREAM":
+        multiplier = 0.85
+    defer_markdown = season_status == "OFF_SEASON" and tier == "HIGH_END"
+    price = market_price * factor * multiplier
+
+    retail_price = (
+        retail_price_krw
+        if isinstance(retail_price_krw, int)
+        and not isinstance(retail_price_krw, bool)
+        and retail_price_krw > 0
+        else None
+    )
+    anchor_warning = ""
+    if (
+        retail_price is not None
+        and estimate.sample_count >= 3
+        and tier == "HIGH_END"
+        and grade in {"S", "A+", "A"}
+        and price < retail_price * 0.12
+    ):
+        protected_global = protect_vintage_price(max(0, llm_price_krw), vintage_tier)
+        weighted = (
+            round(price * 0.4 + protected_global * 0.6)
+            if protected_global > 0
+            else round(retail_price * 0.12)
+        )
+        price = max(price, round(retail_price * 0.12), weighted)
+        anchor_warning = "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
+
+    if price > 0:
+        price = protect_vintage_price(round(price), vintage_tier)
+    if retail_price is not None:
+        cap_ratio = 0.85 if grade in {"S", "A+"} else 0.75
+        cap = int(retail_price * cap_ratio // 1_000) * 1_000
+        vintage_floor = protect_vintage_price(0, vintage_tier)
+        if cap >= vintage_floor:
+            price = min(price, cap)
+        elif vintage_floor > 0:
+            anchor_warning = anchor_warning or "RETAIL_CAP_CONFLICTS_WITH_VINTAGE_FLOOR"
+    recommended = _round_to_thousand(price)
+    if retail_price is not None:
+        cap = int(retail_price * (0.85 if grade in {"S", "A+"} else 0.75) // 1_000) * 1_000
+        if cap >= protect_vintage_price(0, vintage_tier):
+            recommended = min(recommended, cap)
+
+    return PricingEngineV2Result(
+        recommended_krw=recommended,
+        market_price_krw=market_price,
+        market_tier=tier,
+        visual_condition_grade=grade,
+        garment_season=season_value,
+        season_status=season_status,
+        size_liquidity_factor=factor,
+        retail_price_krw=retail_price,
+        defer_markdown_until_season=defer_markdown,
+        percentile_used=percentile,
+        retail_anchor_warning=anchor_warning,
+    )
+
+
+@runtime_checkable
+class _RetailHttpTransport(Protocol):
+    def get_text(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_sec: float,
+    ) -> str:
+        ...
+
+
+class PublicWebRetailPriceClient:
+    """Bounded public-web new-price lookup; network failures degrade to ``None``."""
+
+    SEARCH_URL = "https://www.google.com/search"
+
+    def __init__(self, *, transport: _RetailHttpTransport | None = None) -> None:
+        self._transport = transport or UrllibHttpTransport(
+            timeout_seconds=RETAIL_REQUEST_TIMEOUT_SECONDS
+        )
+        self._failure_count = 0
+        self._cooldown_until = 0.0
+        self._lock = threading.Lock()
+
+    def get_retail_price(
+        self, *, brand: str, product: str, category: str = ""
+    ) -> int | None:
+        if not brand.strip() or not product.strip():
+            return None
+        with self._lock:
+            if self._cooldown_until > time.monotonic():
+                return None
+        query = " ".join(
+            part.strip()
+            for part in (brand, product, category, "정가")
+            if part.strip()
+        )
+        url = f"{self.SEARCH_URL}?{urlencode({'q': query})}"
+        try:
+            html = self._transport.get_text(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; NinetyNineOS/2.1)",
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.5",
+                },
+                timeout_sec=RETAIL_REQUEST_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            with self._lock:
+                self._failure_count += 1
+                if self._failure_count >= RETAIL_CIRCUIT_BREAKER_FAILURES:
+                    self._cooldown_until = (
+                        time.monotonic() + RETAIL_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    )
+            return None
+        html = unescape(html)
+        marked_prices = re.findall(
+            r"(?:정가|소비자가|공식몰|신품가|판매가)[^0-9]{0,40}"
+            r"([0-9][0-9,]{3,})\s*원",
+            html,
+            flags=re.IGNORECASE,
+        )
+        prices = [
+            parsed
+            for value in marked_prices
+            if (parsed := parse_price(value)) is not None and parsed >= 10_000
+        ]
+        if not prices:
+            with self._lock:
+                self._failure_count += 1
+                if self._failure_count >= RETAIL_CIRCUIT_BREAKER_FAILURES:
+                    self._cooldown_until = (
+                        time.monotonic() + RETAIL_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    )
+            return None
+        with self._lock:
+            self._failure_count = 0
+            self._cooldown_until = 0.0
+        return round(statistics.median(prices))
+
+
+RetailPriceClient = PublicWebRetailPriceClient
+
+__all__ = [
+    "GarmentSeason",
+    "MarketTier",
+    "PricingEngineV2Result",
+    "PublicWebRetailPriceClient",
+    "RetailPriceClient",
+    "RetailPriceProvider",
+    "SeasonStatus",
+    "VisualConditionGrade",
+    "calculate_price_v2",
+    "resolve_market_tier",
+    "season_status_for_month",
+    "size_liquidity_factor",
+]

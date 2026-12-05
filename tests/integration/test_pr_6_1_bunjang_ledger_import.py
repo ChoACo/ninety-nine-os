@@ -259,6 +259,15 @@ def test_listed_bunjang_sku_stays_listed_and_tracks_studio_changes(
     runtime.gpu_worker = FakeStudioWorker()
     runtime.openrouter_client = FakeOpenRouter()
 
+    class NoRetailPrice:
+        def get_retail_price(
+            self, *, brand: str, product: str, category: str = ""
+        ) -> None:
+            del brand, product, category
+            return None
+
+    runtime.retail_price_provider = NoRetailPrice()  # type: ignore[assignment]
+
     repository = SkuRepository(ledger_db)
     sku = repository.get_sku(sku_id)
     assert sku is not None

@@ -2980,6 +2980,42 @@ class StudioWorkspace(QWidget):
         if isinstance(evidence, Mapping):
             sample_count = _non_negative_int(evidence.get("sample_count")) or 0
             source = str(evidence.get("source") or "")
+            if "market_tier" in evidence:
+                final_price = _non_negative_int(evidence.get("recommended_krw"))
+                details = [
+                    f"추천가 {final_price:,}원" if final_price is not None else "추천가 -"
+                ]
+                tier_labels = {
+                    "NON_MAINSTREAM": "비주류",
+                    "MAINSTREAM": "주류",
+                    "HIGH_END": "고가",
+                }
+                tier = tier_labels.get(str(evidence.get("market_tier") or ""))
+                if tier:
+                    details.append(tier)
+                grade = str(evidence.get("visual_condition_grade") or "").strip()
+                percentile = str(evidence.get("percentile_used") or "").strip()
+                if grade:
+                    grade_text = f"상태 {grade}"
+                    if percentile.startswith("P"):
+                        grade_text += f" ({percentile})"
+                    details.append(grade_text)
+                season_labels = {
+                    "PEAK": "제철",
+                    "SHOULDER": "환절기",
+                    "OFF_SEASON": "역시즌",
+                }
+                season = season_labels.get(str(evidence.get("season_status") or ""))
+                if season:
+                    details.append(season)
+                retail_price = _non_negative_int(evidence.get("retail_price_krw"))
+                if retail_price:
+                    details.append(f"신품가 참고 {retail_price:,}원")
+                if evidence.get("defer_markdown_until_season") is True:
+                    details.append("제철까지 마크다운 보류")
+                if evidence.get("retail_anchor_warning"):
+                    details.append("신품가 대비 시세 저평가 확인")
+                return " · ".join(details)
             market_recommended = _non_negative_int(evidence.get("recommended_krw"))
             if market_recommended is not None and market_recommended > 0:
                 recommended = market_recommended
