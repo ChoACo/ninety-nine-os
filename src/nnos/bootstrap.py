@@ -1374,7 +1374,9 @@ class NnosRuntime:
             return injected
         if _live_market_pricing_disabled():
             return None
-        return BunjangMarketPriceClient()
+        provider = BunjangMarketPriceClient()
+        self.bunjang_price_client = provider
+        return provider
 
     def _bunjang_market_estimate(
         self,
@@ -1994,6 +1996,10 @@ class NnosRuntime:
                 "min_krw": market_estimate.min_krw,
                 "median_krw": market_estimate.median_krw,
                 "max_krw": market_estimate.max_krw,
+                "p25_krw": market_estimate.p25_krw,
+                "p50_krw": market_estimate.p50_krw,
+                "p75_krw": market_estimate.p75_krw,
+                "recent_sold_count": market_estimate.recent_sold_count,
                 "sample_count": market_estimate.sample_count,
                 "query": market_estimate.query,
                 "source": price_decision.source,

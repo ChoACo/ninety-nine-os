@@ -10,6 +10,9 @@ import pytest
 from nnos.intelligence.bunjang_market_pricing import (
     BunjangMarketPriceClient,
     BunjangPriceEstimate,
+    ListingStatus,
+    MarketListing,
+    _calculate_statistics,
     build_search_query,
     build_wide_search_query,
     resolve_market_recommended_price,
@@ -355,3 +358,118 @@ def test_all_domestic_platforms_shortfall_uses_global_ai_and_vintage_floor() -> 
     assert estimate.platforms_used == ("bunjang", "karrot")
     assert decision.source == "global_ai_fallback"
     assert decision.recommended_krw == 30_000
+
+
+def test_english_brand_shortfall_retries_bunjang_with_korean_alias() -> None:
+    transport = _FakeTransport(
+        {
+            "STONE ISLAND 자켓": {"list": []},
+            "스톤아일랜드 자켓": {
+                "list": [
+                    _row("스톤아일랜드 자켓 A", 30_000, pid="ko-a"),
+                    _row("스톤아일랜드 자켓 B", 40_000, pid="ko-b"),
+                    _row("스톤아일랜드 자켓 C", 50_000, pid="ko-c"),
+                ]
+            },
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="STONE ISLAND", category="자켓"
+    )
+
+    assert estimate.sample_count == 3
+    assert estimate.source == "bunjang_live"
+    assert estimate.query == "스톤아일랜드 자켓"
+    assert len(transport.calls) == 2
+    assert "q=STONE+ISLAND+%EC%9E%90%EC%BC%93" in transport.calls[0]
+    assert (
+        "q=%EC%8A%A4%ED%86%A4%EC%95%84%EC%9D%BC%EB%9E%9C%EB%93%9C+%EC%9E%90%EC%BC%93"
+        in transport.calls[1]
+    )
+
+
+def test_recent_sold_weight_and_price_percentiles_are_preserved() -> None:
+    import time
+
+    now = time.time()
+    estimate = _calculate_statistics(
+        [
+            MarketListing(
+                "Test Brand jacket sold",
+                30_000,
+                status=ListingStatus.SOLD,
+                updated_at_ts=now - 10 * 86_400,
+            ),
+            MarketListing(
+                "Test Brand jacket old",
+                40_000,
+                status=ListingStatus.AVAILABLE,
+                updated_at_ts=now - 200 * 86_400,
+            ),
+        ],
+        query="Test Brand jacket",
+        source="bunjang_live",
+        platforms_used=("bunjang",),
+    )
+
+    # (30,000 × 1.5 × 1.2 + 40,000 × 1.0 × 0.5) / 2.3, then × 90%.
+    assert estimate.recommended_krw == 29_000
+    assert (estimate.p25_krw, estimate.p50_krw, estimate.p75_krw) == (
+        32_500,
+        35_000,
+        37_500,
+    )
+    assert estimate.recent_sold_count == 1
+
+
+def test_karrot_three_consecutive_timeouts_open_circuit_breaker() -> None:
+    class TimeoutTransport:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.timeouts: list[float] = []
+
+        def get_json(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> Mapping[str, Any]:
+            del headers, timeout_sec
+            return {}
+
+        def get_text(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> str:
+            del headers
+            self.calls += 1
+            self.timeouts.append(timeout_sec)
+            raise TimeoutError("timed out")
+
+    from nnos.domain.enums import GenderTarget
+
+    transport = TimeoutTransport()
+    client = BunjangMarketPriceClient(transport=transport)  # type: ignore[arg-type]
+    for _ in range(3):
+        assert client._fetch_html_platform(
+            "karrot",
+            "Test Brand jacket",
+            brand="Test Brand",
+            category="자켓",
+            gender_target=GenderTarget.MEN,
+        ) == []
+
+    assert client._fetch_html_platform(
+        "karrot",
+        "Test Brand jacket",
+        brand="Test Brand",
+        category="자켓",
+        gender_target=GenderTarget.MEN,
+    ) == []
+    assert transport.calls == 3
+    assert transport.timeouts == [3.0, 3.0, 3.0]

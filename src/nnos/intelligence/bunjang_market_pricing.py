@@ -13,12 +13,16 @@ import logging
 import math
 import re
 import statistics
+import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal, Protocol, cast, runtime_checkable
+from urllib.error import URLError
 from urllib.parse import quote, urlencode, urljoin
 from urllib.request import Request, urlopen
 
@@ -40,6 +44,34 @@ MIN_APPAREL_PRICE_KRW = 8_000
 MIN_MARKET_SAMPLE_COUNT = 3
 MAX_RESPONSE_BYTES = 5_000_000
 RECOMMENDATION_RATIO = 0.90
+HTML_FALLBACK_TIMEOUT_SECONDS = 3.0
+PLATFORM_CIRCUIT_BREAKER_FAILURES = 3
+PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
+
+_KOREAN_BRAND_ALIASES = {
+    "STONEISLAND": "스톤아일랜드",
+    "BOSS": "보스",
+    "TOMMY": "타미힐피거",
+    "NIKE": "나이키",
+    "JORDAN": "조던",
+    "POLHAM": "폴햄",
+    "POLO": "폴로",
+    "BURBERRY": "버버리",
+    "MAISONKITSUNE": "메종키츠네",
+    "RALPHLAUREN": "랄프로렌",
+    "CARHARTT": "칼하트",
+    "THENORTHFACE": "노스페이스",
+    "PATAGONIA": "파타고니아",
+    "LEVIS": "리바이스",
+    "STUSSY": "스투시",
+    "ARCTERYX": "아크테릭스",
+    "MONCLER": "몽클레르",
+    "PRADA": "프라다",
+    "GUCCI": "구찌",
+    "ACNESTUDIOS": "아크네스튜디오",
+    "AMI": "아미",
+    "COMMEDESGARCONS": "꼼데가르송",
+}
 
 SOLD_WORDS = (
     "판매완료",
@@ -237,6 +269,7 @@ class MarketListing:
     url: str = ""
     query: str = ""
     platform: str = "bunjang"
+    updated_at_ts: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +294,10 @@ class BunjangPriceEstimate:
     sold_count: int = 0
     outlier_count: int = 0
     used_wide_query: bool = False
+    p25_krw: int = 0
+    p50_krw: int = 0
+    p75_krw: int = 0
+    recent_sold_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,13 +429,30 @@ def market_brand_aliases(brand: object) -> list[str]:
     """Return the raw and canonical brand spellings, split on ``/``."""
 
     raw = _compact_text(brand)
-    return list(
-        dict.fromkeys(
-            part.strip()
-            for text in (raw, canonical_brand(raw))
-            for part in text.split("/")
-            if part.strip()
-        )
+    aliases = [
+        part.strip()
+        for text in (raw, canonical_brand(raw))
+        for part in text.split("/")
+        if part.strip()
+    ]
+    normalized = re.sub(r"[^0-9A-Za-z]", "", raw).upper()
+    aliases.extend(
+        korean
+        for english, korean in _KOREAN_BRAND_ALIASES.items()
+        if english in normalized
+    )
+    return list(dict.fromkeys(aliases))
+
+
+def _korean_brand_query_alias(brand: str) -> str | None:
+    normalized = re.sub(r"[^0-9A-Za-z]", "", _compact_text(brand)).upper()
+    return next(
+        (
+            korean
+            for english, korean in _KOREAN_BRAND_ALIASES.items()
+            if english in normalized
+        ),
+        None,
     )
 
 
@@ -825,11 +879,30 @@ def _calculate_statistics(
     source: PriceSource,
     platforms_used: tuple[str, ...],
 ) -> BunjangPriceEstimate:
+    now = time.time()
+
+    def listing_weight(item: MarketListing) -> float:
+        state_weight = 1.5 if item.status == ListingStatus.SOLD else 1.0
+        if item.updated_at_ts is None:
+            recency_weight = 1.0
+        else:
+            age_days = max(0.0, now - item.updated_at_ts) / 86_400
+            recency_weight = (
+                1.2
+                if age_days <= 30
+                else 1.0
+                if age_days <= 90
+                else 0.75
+                if age_days <= 180
+                else 0.5
+            )
+        return state_weight * recency_weight
+
     raw_samples = [
         (
             item.price,
             item.status == ListingStatus.SOLD,
-            1.5 if item.status == ListingStatus.SOLD else 1.0,
+            listing_weight(item),
         )
         for item in listings
     ]
@@ -844,6 +917,12 @@ def _calculate_statistics(
             platforms_used=platforms_used,
             raw_count=len(raw_samples),
             sold_count=sum(is_sold for _price, is_sold, _weight in raw_samples),
+            recent_sold_count=sum(
+                item.status == ListingStatus.SOLD
+                and item.updated_at_ts is not None
+                and max(0.0, now - item.updated_at_ts) <= 90 * 86_400
+                for item in listings
+            ),
         )
 
     remaining = {price: valid_prices.count(price) for price in set(valid_prices)}
@@ -856,11 +935,11 @@ def _calculate_statistics(
 
     if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
         effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
-        sold_prices = sorted(
-            price for price, is_sold, _weight in valid_samples if is_sold
+        total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
+        clean_average = round(
+            sum(price * weight for price, _is_sold, weight in valid_samples)
+            / (total_weight or 1.0)
         )
-        center_values = sold_prices or effective_prices
-        clean_average = round(statistics.median(center_values))
     else:
         cluster = _density_peak_cluster(
             [
@@ -896,7 +975,61 @@ def _calculate_statistics(
         raw_count=len(raw_samples),
         sold_count=sold_count,
         outlier_count=len(cleaned_prices) - len(valid_prices),
+        p25_krw=round(_quantile(valid_prices, 0.25)),
+        p50_krw=round(_quantile(valid_prices, 0.50)),
+        p75_krw=round(_quantile(valid_prices, 0.75)),
+        recent_sold_count=sum(
+            item.status == ListingStatus.SOLD
+            and item.updated_at_ts is not None
+            and max(0.0, now - item.updated_at_ts) <= 90 * 86_400
+            for item in listings
+            if item.price in valid_prices
+        ),
     )
+
+
+def _parse_listing_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        timestamp = float(value)
+    else:
+        text = _compact_text(value)
+        if not text:
+            return None
+        try:
+            timestamp = float(text)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            timestamp = parsed.timestamp()
+    if not math.isfinite(timestamp) or timestamp <= 0:
+        return None
+    # Bunjang responses have exposed both seconds and millisecond epochs.
+    return timestamp / 1_000 if timestamp > 100_000_000_000 else timestamp
+
+
+def _listing_timestamp_from_mapping(row: Mapping[str, Any]) -> float | None:
+    value = next(
+        (
+            row.get(key)
+            for key in (
+                "update_time",
+                "updatedAt",
+                "updated_at",
+                "createdAt",
+                "created_at",
+                "regDate",
+            )
+            if row.get(key) is not None
+        ),
+        None,
+    )
+    return _parse_listing_timestamp(value)
 
 
 def _parse_rows(
@@ -932,6 +1065,7 @@ def _parse_rows(
             ),
             query=query,
             platform=platform,
+            updated_at_ts=_listing_timestamp_from_mapping(row),
         )
         if _listing_rejection_reason(
             listing,
@@ -1134,6 +1268,7 @@ def _parse_json_market_listings(
             url=str(url_value or ""),
             query=query,
             platform=platform,
+            updated_at_ts=_listing_timestamp_from_mapping(candidate),
         )
         if not _listing_rejection_reason(
             listing,
@@ -1291,6 +1426,9 @@ class BunjangMarketPriceClient:
             "Origin": "https://m.bunjang.co.kr",
             "Referer": "https://m.bunjang.co.kr/",
         }
+        self._platform_error_counts = {"karrot": 0, "joongna": 0}
+        self._platform_cooldown_until = {"karrot": 0.0, "joongna": 0.0}
+        self._platform_circuit_lock = threading.Lock()
 
     @property
     def timeout_seconds(self) -> float:
@@ -1369,6 +1507,41 @@ class BunjangMarketPriceClient:
         )
         if bunjang_estimate.sample_count >= self._min_samples:
             return replace(bunjang_estimate, used_wide_query=used_wide_query)
+
+        korean_alias = _korean_brand_query_alias(brand)
+        if korean_alias is not None and narrow_query:
+            alias_query = build_clean_query(
+                search_keywords,
+                brand=korean_alias,
+                category=category,
+                features=features,
+                include_feature=True,
+                gender_target=target,
+            )
+            if alias_query and alias_query.casefold() not in {
+                narrow_query.casefold(),
+                wide_query.casefold(),
+            }:
+                alias_listings = self._fetch_bunjang(
+                    alias_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+                listings.extend(alias_listings)
+                if alias_listings:
+                    effective_query = alias_query
+                    listings = _deduplicate_listings(listings)
+                    alias_estimate = _calculate_statistics(
+                        listings,
+                        query=effective_query,
+                        source="bunjang_live",
+                        platforms_used=("bunjang",) if listings else (),
+                    )
+                    if alias_estimate.sample_count >= self._min_samples:
+                        return replace(
+                            alias_estimate, used_wide_query=used_wide_query
+                        )
 
         fallback_query = wide_query or narrow_query
         if fallback_query:
@@ -1476,6 +1649,13 @@ class BunjangMarketPriceClient:
         category: str,
         gender_target: GenderTarget,
     ) -> list[MarketListing]:
+        with self._platform_circuit_lock:
+            if self._platform_cooldown_until[platform] > time.monotonic():
+                logger.warning(
+                    "Skipping %s market search during circuit-breaker cooldown",
+                    platform,
+                )
+                return []
         if platform == "karrot":
             url = f"{KARROT_SEARCH_URL}?{urlencode({'search': query})}"
             origin = "https://www.daangn.com"
@@ -1495,8 +1675,11 @@ class BunjangMarketPriceClient:
             html = get_text(
                 url,
                 headers=headers,
-                timeout_sec=self._timeout_seconds,
+                timeout_sec=min(HTML_FALLBACK_TIMEOUT_SECONDS, self._timeout_seconds),
             )
+            with self._platform_circuit_lock:
+                self._platform_error_counts[platform] = 0
+                self._platform_cooldown_until[platform] = 0.0
             return _parse_html_market_listings(
                 html,
                 base_url=url,
@@ -1507,6 +1690,17 @@ class BunjangMarketPriceClient:
                 gender_target=gender_target,
             )
         except Exception as exc:
+            if isinstance(exc, (TimeoutError, URLError, ConnectionError, OSError)):
+                with self._platform_circuit_lock:
+                    self._platform_error_counts[platform] += 1
+                    if (
+                        self._platform_error_counts[platform]
+                        >= PLATFORM_CIRCUIT_BREAKER_FAILURES
+                    ):
+                        self._platform_cooldown_until[platform] = (
+                            time.monotonic()
+                            + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                        )
             logger.warning(
                 "%s market search failed (query=%r): %s",
                 "Karrot" if platform == "karrot" else "Joongna",

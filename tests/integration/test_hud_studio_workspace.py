@@ -1043,6 +1043,11 @@ def test_default_studio_flow_uses_flash_lite_and_skips_local_gpu_and_reclassific
     assert updated.state == SkuState.ANALYZED
     assert updated.brand == "Flash Brand"
     assert updated.base_list_price_krw == 39_000
+    price_evidence = updated.attributes["bunjang_price_evidence"]
+    assert price_evidence["p25_krw"] == 0
+    assert price_evidence["p50_krw"] == 0
+    assert price_evidence["p75_krw"] == 0
+    assert price_evidence["recent_sold_count"] == 0
 
 
 def test_import_studio_folder_uses_local_siglip_only_when_opted_in(
@@ -1694,7 +1699,7 @@ def test_delete_selected_photo_updates_order_count_and_blocks_last_photo(
 
 
 def test_sku_progress_shows_only_active_card_and_hides_on_completion(
-    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path, monkeypatch: object
 ) -> None:
     first_photo = _write_photo(tmp_path / "progress-first.jpg")
     second_photo = _write_photo(tmp_path / "progress-second.jpg")
@@ -1703,6 +1708,9 @@ def test_sku_progress_shows_only_active_card_and_hides_on_completion(
     workspace = StudioWorkspace(
         ledger_db,  # type: ignore[arg-type]
         analyze_command=lambda sku_ids: sku_ids,
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox, "information", lambda *_args, **_kwargs: None
     )
     observed: list[tuple[str, str, tuple[str, ...]]] = []
 
@@ -1742,6 +1750,9 @@ def test_sku_progress_shows_only_active_card_and_hides_on_completion(
             RuntimeError("analysis failed")
         ),
     )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox, "information", lambda *_args, **_kwargs: None
+    )
     failed._run_analysis((first_id,))
     _wait_for_background_task(failed)
 
@@ -1749,6 +1760,94 @@ def test_sku_progress_shows_only_active_card_and_hides_on_completion(
     assert failed.progress_bar.isHidden()
     workspace.close()
     failed.close()
+    _ = qapp
+
+
+def test_analysis_batch_isolates_sku_errors_and_refreshes_saved_review_data(
+    qapp: object, ledger_db: LedgerDatabase, monkeypatch: object
+) -> None:
+    sku_ids = tuple(
+        _create_photographed_sku(ledger_db, f"ANALYSIS-BATCH-{index}")
+        for index in range(3)
+    )
+    repository = SkuRepository(ledger_db)
+    processed: list[str] = []
+    popups: list[str] = []
+
+    def analyze(batch: tuple[str, ...]) -> tuple[str, ...]:
+        sku_id = batch[0]
+        processed.append(sku_id)
+        if sku_id == sku_ids[1]:
+            raise RuntimeError("analysis unavailable")
+        current = repository.get_sku(sku_id)
+        assert current is not None
+        repository.update_sku(
+            sku_id,
+            expected_lock_version=current.lock_version,
+            title=f"분석 완료 {sku_id}",
+            brand="실시간 브랜드",
+            base_list_price_krw=45_000,
+            description="실시간 저장 본문",
+            attributes={
+                **current.attributes,
+                "ai_suggested_price_krw": 45_000,
+                "hashtags": ["#실시간", "#업데이트"],
+                "bunjang_price_evidence": {
+                    "recommended_krw": 45_000,
+                    "sample_count": 3,
+                    "source": "bunjang_live",
+                    "min_krw": 30_000,
+                    "max_krw": 55_000,
+                    "platforms_used": ["bunjang"],
+                },
+            },
+        )
+        return (sku_id,)
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "information",
+        lambda _parent, _title, message: popups.append(message),
+    )
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        analyze_command=analyze,
+    )
+    workspace.inventory_list.setCurrentRow(
+        _workspace_row_for_sku(workspace, sku_ids[2])
+    )
+    messages: list[str] = []
+    realtime: list[tuple[str, str]] = []
+    workspace.status_message.connect(messages.append)
+    workspace.sku_analysis_saved.connect(
+        lambda sku_id: realtime.append(
+            (sku_id, workspace.inventory_cards[sku_id].title_label.text())
+        )
+    )
+
+    workspace._run_analysis(sku_ids)
+    _wait_for_background_task(workspace)
+
+    assert processed == list(sku_ids)
+    assert [sku_id for sku_id, _title in realtime] == [sku_ids[0], sku_ids[2]]
+    assert all("분석 완료" in title for _sku_id, title in realtime)
+    assert workspace.inventory_cards[sku_ids[0]].title_label.text().startswith("분석 완료")
+    assert workspace.inventory_cards[sku_ids[2]].title_label.text().startswith("분석 완료")
+    assert workspace._current_sku is not None
+    assert workspace._current_sku.sku_id == sku_ids[2]
+    assert workspace.title_input.text().startswith("분석 완료")
+    assert workspace.brand_input.text() == "실시간 브랜드"
+    assert workspace.price_input.value() == 45_000
+    assert workspace.price_evidence_label.text().startswith("번개 시세")
+    assert workspace.description_input.toPlainText() == "실시간 저장 본문"
+    assert workspace.tags_label.text() == "#실시간 · #업데이트"
+    assert "성공 2건 · 실패 1건" in messages[-1]
+    assert "RuntimeError: analysis unavailable (1건)" in messages[-1]
+    assert popups == [messages[-1]]
+    assert workspace.progress_label.text().startswith(
+        "AI 분석 완료 · 성공 2건 · 실패 1건"
+    )
+    workspace.close()
     _ = qapp
 
 

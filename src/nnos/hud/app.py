@@ -89,7 +89,8 @@ class MissionControlWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
-        self.resize(1440, 900)
+        self.setMinimumHeight(640)
+        self.resize(1440, 820)
         self._runtime = runtime
         self._db = db
         self._uow = LedgerUnitOfWork(db)

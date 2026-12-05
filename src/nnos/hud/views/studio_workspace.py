@@ -99,6 +99,14 @@ class _StudioBatchResult:
     skipped_sku_ids: tuple[str, ...]
     failures: tuple[tuple[str, str], ...]
 
+
+@dataclass(frozen=True, slots=True)
+class _AnalysisBatchResult:
+    """Per-SKU outcomes for a sequential AI analysis batch."""
+
+    completed_sku_ids: tuple[str, ...]
+    failures: tuple[tuple[str, str], ...]
+
 PREMIUM_TRYON_CONFIRMATION_TEXT = (
     "선택한 상품 1벌에만 상업용 FASHN 모델 착샷을 생성합니다.\n"
     "예상 비용: 약 $0.075 (약 100원)\n\n"
@@ -597,6 +605,7 @@ class StudioWorkspace(QWidget):
     channel_action_requested = pyqtSignal(str, str, arguments=())
     sku_progress = pyqtSignal(str, str, arguments=())
     sku_studio_completed = pyqtSignal(str, arguments=())
+    sku_analysis_saved = pyqtSignal(str, arguments=())
 
     def __init__(
         self,
@@ -622,6 +631,7 @@ class StudioWorkspace(QWidget):
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
+        self.setMinimumHeight(640)
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
         self._uow = LedgerUnitOfWork(db)  # type: ignore[arg-type]
         self._folder_import = folder_import
@@ -658,6 +668,7 @@ class StudioWorkspace(QWidget):
         self._reconcile_channels: dict[str, tuple[str, ...]] = {}
         self.sku_progress.connect(self._apply_sku_progress)
         self.sku_studio_completed.connect(self._refresh_sku_thumbnail)
+        self.sku_analysis_saved.connect(self._refresh_after_analysis_sku)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -977,6 +988,9 @@ class StudioWorkspace(QWidget):
         self.description_input = QTextEdit()
         self.description_input.setMaximumHeight(94)
         form.addRow("상세 설명", self.description_input)
+        self.tags_label = QLabel("태그 없음")
+        self.tags_label.setWordWrap(True)
+        form.addRow("태그", self.tags_label)
         scroll.setWidget(form_widget)
         root.addWidget(scroll, 1)
 
@@ -2096,8 +2110,9 @@ class StudioWorkspace(QWidget):
             return
         command = self._analyze_command
 
-        def analyze(progress: ProgressReporter) -> tuple[str, ...]:
-            results: list[str] = []
+        def analyze(progress: ProgressReporter) -> _AnalysisBatchResult:
+            completed: list[str] = []
+            failures: list[tuple[str, str]] = []
             for index, sku_id in enumerate(sku_ids, start=1):
                 self.sku_progress.emit(sku_id, "AI 분석 중...")
                 try:
@@ -2106,26 +2121,60 @@ class StudioWorkspace(QWidget):
                         len(sku_ids),
                         f"AI 분석 중... ({index}/{len(sku_ids)})",
                     )
-                    result = command((sku_id,))
-                    results.extend(
-                        str(item) for item in cast(Sequence[object], result)
-                    )
+                    command((sku_id,))
+                    completed.append(sku_id)
+                    self.sku_analysis_saved.emit(sku_id)
+                except Exception as exc:
+                    failures.append((sku_id, f"{type(exc).__name__}: {exc}"))
+                finally:
+                    self.sku_progress.emit(sku_id, "")
                     progress(
                         index,
                         len(sku_ids),
                         f"AI 분석 중... ({index}/{len(sku_ids)})",
                     )
-                finally:
-                    self.sku_progress.emit(sku_id, "")
-            return tuple(results)
+            return _AnalysisBatchResult(tuple(completed), tuple(failures))
 
         self._start_background_task(
             "AI 분석 준비 중...", analyze, self._finish_analysis
         )
 
     def _finish_analysis(self, result: object) -> None:
-        self.status_message.emit(f"AI 분석 완료: {result}")
         self.refresh()
+        if not isinstance(result, _AnalysisBatchResult):
+            summary = f"AI 분석 완료 · 결과 확인 필요: {result}"
+            self.progress_label.setText(summary)
+            self.status_message.emit(summary)
+            QMessageBox.information(self, "AI 분석 완료", summary)
+            return
+
+        failure_counts: dict[str, int] = {}
+        for _sku_id, reason in result.failures:
+            failure_counts[reason] = failure_counts.get(reason, 0) + 1
+        top_reasons = sorted(
+            failure_counts.items(), key=lambda item: (-item[1], item[0])
+        )[:3]
+        summary = (
+            f"AI 분석 완료 · 성공 {len(result.completed_sku_ids)}건 · "
+            f"실패 {len(result.failures)}건"
+        )
+        details = ""
+        if top_reasons:
+            details = "\n\n주요 실패 사유:\n" + "\n".join(
+                f"• {reason} ({count}건)" for reason, count in top_reasons
+            )
+        if result.failures:
+            failed_skus = "\n".join(
+                f"• {sku_id}: {reason}"
+                for sku_id, reason in result.failures[:5]
+            )
+            details += "\n\n실패 상품:\n" + failed_skus
+            if len(result.failures) > 5:
+                details += f"\n외 {len(result.failures) - 5}건"
+        message = summary + details
+        self.progress_label.setText(summary)
+        self.status_message.emit(message)
+        QMessageBox.information(self, "AI 분석 완료", message)
 
     def _request_premium_tryon(self, *_args: object) -> None:
         """Ask for explicit cost approval, then render exactly one selected SKU."""
@@ -2818,6 +2867,11 @@ class StudioWorkspace(QWidget):
         card.thumbnail_label.setPixmap(thumbnail)
         card.photo_count_label.setText(f"사진 {len(visible_media)}장")
 
+    @pyqtSlot(str)
+    def _refresh_after_analysis_sku(self, _sku_id: str) -> None:
+        """Rebind saved analysis data on the UI thread while a batch is running."""
+        self.refresh()
+
     def _clear_all_sku_progress(self) -> None:
         self._busy_skus.clear()
         for sku_id in tuple(self._inventory_cards):
@@ -2909,6 +2963,15 @@ class StudioWorkspace(QWidget):
         self.condition_input.set_selected(sku.condition_grade)
         self.color_input.setText(sku.color)
         self.description_input.setPlainText(sku.description)
+        raw_tags = sku.attributes.get("hashtags")
+        tags = (
+            [str(tag) for tag in raw_tags if str(tag).strip()]
+            if isinstance(raw_tags, (list, tuple))
+            else [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
+            if isinstance(raw_tags, str)
+            else []
+        )
+        self.tags_label.setText(" · ".join(tags) if tags else "태그 없음")
         self._update_readiness_badges(sku)
         self._refresh_reconcile_controls(sku.sku_id)
 
