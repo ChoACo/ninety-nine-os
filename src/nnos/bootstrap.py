@@ -854,6 +854,7 @@ class NnosRuntime:
         account_id: str,
         listings: ListingRepository,
         skus: SkuRepository,
+        allow_existing_pid_match: bool = False,
     ) -> ChannelListing | None:
         remote_id = str(product.get("remote_listing_id") or "").strip()
         title = str(product.get("bunjang_remote_title") or "").strip()
@@ -881,11 +882,27 @@ class NnosRuntime:
         }
         with self.db.write_transaction():
             current_sku = skus.get_sku(sku.sku_id)
+            matches_remote_pid = current_sku is not None and (
+                str(current_sku.attributes.get("bunjang_pid") or "").strip()
+                == remote_id
+                or current_sku.sku_code.strip() == remote_id
+            )
             if (
                 current_sku is None
                 or current_sku.state
-                not in {SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED}
-                or str(current_sku.attributes.get("bunjang_pid") or "").strip()
+                not in {
+                    SkuState.PHOTOGRAPHED,
+                    SkuState.ANALYZED,
+                    SkuState.LISTED,
+                    SkuState.ROTATING,
+                }
+                or (
+                    not matches_remote_pid
+                    if allow_existing_pid_match
+                    else bool(
+                        str(current_sku.attributes.get("bunjang_pid") or "").strip()
+                    )
+                )
             ):
                 return None
             if (
@@ -1004,10 +1021,19 @@ class NnosRuntime:
         linked_sku_ids = {
             listing.sku_id for listing in bunjang_listings if listing.remote_listing_id
         }
+        eligible_skus = [
+            sku
+            for state in (
+                SkuState.PHOTOGRAPHED,
+                SkuState.ANALYZED,
+                SkuState.LISTED,
+                SkuState.ROTATING,
+            )
+            for sku in skus.list_by_state(state)
+        ]
         local_match_skus = [
             sku
-            for state in (SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED)
-            for sku in skus.list_by_state(state)
+            for sku in eligible_skus
             if not str(sku.attributes.get("bunjang_pid") or "").strip()
             and sku.sku_id not in linked_sku_ids
         ]
@@ -1069,10 +1095,52 @@ class NnosRuntime:
                 and str(raw_product.get("remote_listing_id") or "").strip()
                 and str(raw_product.get("remote_listing_id") or "").strip() not in by_pid
             ]
+            exact_pid_matches: list[tuple[Sku, Mapping[str, Any]]] = []
+            exact_match_sku_ids: set[str] = set()
+            for raw_product in unmatched_products:
+                remote_id = str(raw_product.get("remote_listing_id") or "").strip()
+                candidates = [
+                    sku
+                    for sku in eligible_skus
+                    if str(sku.attributes.get("bunjang_pid") or "").strip()
+                    == remote_id
+                    or sku.sku_code.strip() == remote_id
+                ]
+                exact_match_sku_ids.update(sku.sku_id for sku in candidates)
+                # Do not guess when stale PID metadata makes the match ambiguous.
+                if len(candidates) == 1:
+                    exact_pid_matches.append((candidates[0], raw_product))
+            for sku, raw_product in exact_pid_matches:
+                remote_id = str(raw_product.get("remote_listing_id") or "").strip()
+                try:
+                    auto_listing = self._link_bunjang_auto_match(
+                        sku=sku,
+                        product=raw_product,
+                        account_id=adapter.account_id,
+                        listings=listings,
+                        skus=skus,
+                        allow_existing_pid_match=True,
+                    )
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "account_id": adapter.account_id,
+                            "error": (
+                                f"정확 PID 재연결 실패 ({sku.sku_code}/{remote_id}): "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                        }
+                    )
+                    continue
+                if auto_listing is not None:
+                    by_pid[remote_id] = auto_listing
+                    linked_sku_ids.add(sku.sku_id)
+                    auto_linked_count += 1
             current_candidates = [
                 sku
                 for sku in local_match_skus
                 if sku.sku_id not in linked_sku_ids
+                and sku.sku_id not in exact_match_sku_ids
                 and not str(sku.attributes.get("bunjang_pid") or "").strip()
                 and not any(
                     listing.remote_listing_id
@@ -1172,6 +1240,7 @@ class NnosRuntime:
                         in {
                             ListingStatus.ACTIVE,
                             ListingStatus.DELISTED,
+                            ListingStatus.RECONCILE_REQUIRED,
                         }
                         and current.listing_status != target_status
                     ):
@@ -1180,6 +1249,7 @@ class NnosRuntime:
                             target_status,
                             expected_from=current.listing_status,
                             error_detail="",
+                            now=synced_at,
                         )
                     synced_sku = skus.get_sku(current.sku_id)
                     if synced_sku is not None:

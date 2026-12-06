@@ -3021,6 +3021,129 @@ def test_live_sync_auto_links_pidless_photographed_sku_by_normalized_exact_title
     assert refreshed_sku.state == SkuState.LISTED
     assert refreshed_sku.attributes["bunjang_pid"] == "960000001"
 
+
+def test_live_sync_reconnects_missing_rows_by_stored_bunjang_pid_or_sku_code(
+    ledger_db: Any,
+) -> None:
+    sku_repository = SkuRepository(ledger_db)
+    listing_repository = ListingRepository(ledger_db)
+    identities = (
+        ("PID-ATTR-SKU", "970000001", SkuState.ANALYZED, {"bunjang_pid": "970000001"}),
+        ("970000002", "970000002", SkuState.ROTATING, {}),
+    )
+    expected_sku_ids: dict[str, str] = {}
+    for sku_code, remote_id, state, attributes in identities:
+        sku = sku_repository.create_sku(
+            sku_code=sku_code,
+            content_uid=f"reconnect-{remote_id}",
+            state=state,
+            title=f"Local title {remote_id}",
+            base_list_price_krw=25_000,
+            attributes=attributes,
+        )
+        expected_sku_ids[remote_id] = sku.sku_id
+        stale_listing = listing_repository.create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            account_id="default",
+            remote_listing_id=remote_id,
+            listed_price_krw=25_000,
+            listing_status=ListingStatus.ACTIVE,
+        )
+        assert listing_repository.delete_listing(stale_listing.listing_id)
+
+    class MissingRowsSnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": "970000001",
+                        "bunjang_hidden": False,
+                        "bunjang_remote_title": "Remote listing 1",
+                        "bunjang_remote_price_krw": 25_000,
+                    },
+                    {
+                        "remote_listing_id": "970000002",
+                        "bunjang_hidden": True,
+                        "bunjang_remote_title": "Remote listing 2",
+                        "bunjang_remote_price_krw": 26_000,
+                    },
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 2,
+            }
+
+    result = _runtime(
+        ledger_db, MissingRowsSnapshotAdapter()
+    ).sync_bunjang_live_listings()
+
+    assert result["auto_linked_count"] == 2, result
+    assert result["matched_count"] == 2
+    assert result["unregistered_count"] == 0
+    for remote_id, expected_sku_id in expected_sku_ids.items():
+        listing = listing_repository.find_by_remote_listing(
+            channel_code=ChannelCode.BUNJANG,
+            account_id="default",
+            remote_listing_id=remote_id,
+        )
+        assert listing is not None and listing.sku_id == expected_sku_id
+        assert listing.listing_status == (
+            ListingStatus.DELISTED if remote_id == "970000002" else ListingStatus.ACTIVE
+        )
+
+
+@pytest.mark.parametrize(
+    ("hidden", "expected_status"),
+    [
+        (False, ListingStatus.ACTIVE),
+        (True, ListingStatus.DELISTED),
+    ],
+)
+def test_live_sync_recovers_reconcile_required_listing_from_confirmed_hidden_state(
+    ledger_db: Any,
+    hidden: bool,
+    expected_status: ListingStatus,
+) -> None:
+    _sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix=f"LIVE-SYNC-RECONCILE-{int(hidden)}",
+        status=ListingStatus.RECONCILE_REQUIRED,
+        remote_id=f"97000001{int(hidden)}",
+    )
+    listing = ListingRepository(ledger_db).update_listing(
+        listing.listing_id,
+        error_detail="manual reconciliation required",
+    )
+
+    class ReconcileSnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": listing.remote_listing_id,
+                        "bunjang_hidden": hidden,
+                        "bunjang_remote_title": "Confirmed live listing",
+                        "bunjang_remote_price_krw": 31_000,
+                    }
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 1,
+            }
+
+    _runtime(ledger_db, ReconcileSnapshotAdapter()).sync_bunjang_live_listings()
+
+    recovered = ListingRepository(ledger_db).get_listing(listing.listing_id)
+    assert recovered is not None
+    assert recovered.listing_status == expected_status
+    assert recovered.error_detail == ""
+
+
 def test_auto_pid_match_uses_price_only_to_resolve_duplicate_titles(
     ledger_db: Any,
 ) -> None:
