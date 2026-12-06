@@ -187,7 +187,7 @@ KIDS_LISTING_TERMS = (
     "toddler",
 )
 _KIDS_SIZE_RE = re.compile(
-    r"(?<![0-9a-z])(?:100|110|120|130|140|150|160)\s*호(?![0-9])"
+    r"(?<![0-9a-z])(?:10[0-9]|1[1-5][0-9]|160)\s*호(?![0-9])"
     r"|(?<![0-9a-z])(?:[2-8]t)(?![0-9a-z])",
     re.IGNORECASE,
 )
@@ -1572,7 +1572,7 @@ class BunjangMarketPriceClient:
         if bunjang_estimate.sample_count >= self._min_samples:
             return bunjang_estimate
 
-        allow_adult_fallback = target != GenderTarget.KIDS or bunjang_estimate.sample_count == 0
+        allow_adult_fallback = target != GenderTarget.KIDS
         used_wide_query = False
         if bunjang_estimate.sample_count < self._min_samples and (
             wide_query
@@ -1599,6 +1599,37 @@ class BunjangMarketPriceClient:
         )
         if bunjang_estimate.sample_count >= self._min_samples:
             return replace(bunjang_estimate, used_wide_query=used_wide_query)
+
+        if target == GenderTarget.KIDS and bunjang_estimate.sample_count < self._min_samples:
+            adult_fallback_query = build_clean_query(
+                None,
+                brand=brand,
+                category=category,
+                features=features,
+                include_feature=False,
+                gender_target=GenderTarget.UNISEX,
+            )
+            if adult_fallback_query:
+                adult_listings = self._fetch_bunjang(
+                    adult_fallback_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                    gender_scope="broad",
+                )
+                listings.extend(adult_listings)
+                if adult_listings:
+                    effective_query = adult_fallback_query
+                    allow_adult_fallback = True
+                    listings = _deduplicate_listings(listings)
+                    bunjang_estimate = _calculate_statistics(
+                        listings,
+                        query=effective_query,
+                        source="bunjang_live",
+                        platforms_used=("bunjang",),
+                    )
+                    if bunjang_estimate.sample_count >= self._min_samples:
+                        return replace(bunjang_estimate, used_wide_query=used_wide_query)
 
         korean_alias = _korean_brand_query_alias(brand)
         if korean_alias is not None and narrow_query and allow_adult_fallback:

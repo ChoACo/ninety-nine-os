@@ -622,10 +622,13 @@ def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> N
     assert any("공용" in str(item["title"]) for item in expanded.sample_listings)
 
 
-def test_kids_search_never_adds_adults_when_any_kids_samples_exist() -> None:
+def test_kids_search_uses_adult_fallback_when_kids_sample_is_below_three() -> None:
     from nnos.domain.enums import GenderTarget
 
     query = build_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.KIDS)
+    adult_query = build_wide_search_query(
+        brand="Brand", category="자켓", gender_target=GenderTarget.UNISEX
+    )
     transport = _FakeTransport(
         {
             query: {
@@ -634,7 +637,8 @@ def test_kids_search_never_adds_adults_when_any_kids_samples_exist() -> None:
                     _row("Brand 아동 자켓 B", 22_000, pid="kids-b"),
                     _row("Brand 남성 자켓 성인", 30_000, pid="adult"),
                 ]
-            }
+            },
+            adult_query: {"list": [_row("Brand 남성 자켓 성인", 30_000, pid="adult-fallback")]},
         }
     )
 
@@ -642,9 +646,9 @@ def test_kids_search_never_adds_adults_when_any_kids_samples_exist() -> None:
         brand="Brand", category="자켓", gender_target=GenderTarget.KIDS
     )
 
-    assert len(transport.calls) == 2
-    assert estimate.sample_count == 2
-    assert all("남성" not in str(item["title"]) for item in estimate.sample_listings)
+    assert len(transport.calls) == 3
+    assert estimate.sample_count == 3
+    assert any("남성" in str(item["title"]) for item in estimate.sample_listings)
     assert any("키즈" in str(item["title"]) for item in estimate.sample_listings)
 
 
@@ -652,13 +656,13 @@ def test_kids_search_allows_adult_fallback_only_when_first_pass_has_no_kids() ->
     from nnos.domain.enums import GenderTarget
 
     query = build_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.KIDS)
+    adult_query = build_wide_search_query(
+        brand="Brand", category="자켓", gender_target=GenderTarget.UNISEX
+    )
     transport = _FakeTransport(
         {
-            query: {
-                "list": [
-                    _row("Brand 남성 자켓 성인", 30_000, pid="adult"),
-                ]
-            }
+            query: {"list": [_row("Brand 남성 자켓 성인", 30_000, pid="adult")]},
+            adult_query: {"list": [_row("Brand 남성 자켓 성인", 30_000, pid="adult-fallback")]},
         }
     )
 
@@ -666,7 +670,7 @@ def test_kids_search_allows_adult_fallback_only_when_first_pass_has_no_kids() ->
         brand="Brand", category="자켓", gender_target=GenderTarget.KIDS
     )
 
-    assert len(transport.calls) == 2
+    assert len(transport.calls) == 3
     assert estimate.sample_count == 1
     assert any("남성" in str(item["title"]) for item in estimate.sample_listings)
 
