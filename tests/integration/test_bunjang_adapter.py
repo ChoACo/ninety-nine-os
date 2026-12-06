@@ -938,7 +938,32 @@ def test_publish_preflight_disambiguates_duplicate_title_price_pairs() -> None:
     assert all(len(request.title_override or "") <= 40 for request in prepared)
 
 
-def test_sync_sold_scans_all_management_pages() -> None:
+def _patch_sync_sold_all_status_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        BunjangAdapter,
+        "_wait_for_hidden_status_filter",
+        staticmethod(lambda _page: calls.append(("wait", ""))),
+    )
+
+    def select_filter(
+        _cls: type[BunjangAdapter], _page: Any, label: str
+    ) -> bool:
+        calls.append(("select", label))
+        return True
+
+    monkeypatch.setattr(
+        BunjangAdapter,
+        "_select_manage_hidden_filter",
+        classmethod(select_filter),
+    )
+    return calls
+
+
+def test_sync_sold_scans_all_management_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    filter_calls = _patch_sync_sold_all_status_filter(monkeypatch)
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
     first_page = [dict(row) for row in page.rows]
     second_page = [dict(row) for row in page.rows]
@@ -974,9 +999,13 @@ def test_sync_sold_scans_all_management_pages() -> None:
     }
     assert page.page_index == 1
     assert adapter.last_sync_sold_stats == {"scanned_pages": 2, "scanned_rows": 4}
+    assert filter_calls == [("wait", ""), ("select", adapter_module.ALL_HIDDEN_STATUS_LABEL)]
 
 
-def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
+def test_sync_sold_reads_only_sale_complete_table_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_sync_sold_all_status_filter(monkeypatch)
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
     transport = _ManageTransport(page)
     remote_id = str(page.rows[0]["상품번호"])
@@ -995,7 +1024,10 @@ def test_sync_sold_reads_only_sale_complete_table_rows() -> None:
     assert transport.session_count == 1
 
 
-def test_sync_sold_scans_even_when_no_local_listings_are_tracked() -> None:
+def test_sync_sold_scans_even_when_no_local_listings_are_tracked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_sync_sold_all_status_filter(monkeypatch)
     page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
     transport = _ManageTransport(page)
     adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
@@ -1009,6 +1041,40 @@ def test_sync_sold_scans_even_when_no_local_listings_are_tracked() -> None:
         "scanned_pages": 1,
         "scanned_rows": len(page.rows),
     }
+
+
+def test_sync_sold_empty_all_status_filter_returns_without_waiting_for_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        BunjangAdapter,
+        "_wait_for_hidden_status_filter",
+        staticmethod(lambda _page: calls.append(("wait", ""))),
+    )
+
+    def select_empty_filter(
+        _cls: type[BunjangAdapter], _page: Any, label: str
+    ) -> bool:
+        calls.append(("select", label))
+        return False  # "데이터가 존재하지 않습니다"
+
+    monkeypatch.setattr(
+        BunjangAdapter,
+        "_select_manage_hidden_filter",
+        classmethod(select_empty_filter),
+    )
+
+    def unexpected_wait(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("빈 검색 결과에서 행 셀렉터를 기다리면 안 됩니다.")
+
+    page.wait_for_selector = unexpected_wait  # type: ignore[method-assign]
+    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+
+    assert adapter.sync_sold() == ()
+    assert calls == [("wait", ""), ("select", adapter_module.ALL_HIDDEN_STATUS_LABEL)]
+    assert adapter.last_sync_sold_stats == {"scanned_pages": 0, "scanned_rows": 0}
 
 
 def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None:

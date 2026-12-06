@@ -2773,6 +2773,35 @@ def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku
     assert ListingRepository(ledger_db).get_listing(missing_listing.listing_id) is not None
 
 
+def test_live_proshop_sync_skips_bunjang_adapter_without_ledger_listings(
+    ledger_db: Any,
+) -> None:
+    _sku_id, _listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="LIVE-SYNC-DEFAULT-ONLY",
+        remote_id="900000071",
+    )
+
+    class CountingAdapter(BunjangAdapter):
+        def __init__(self, account_id: str) -> None:
+            super().__init__(transport=cast(Any, object()), account_id=account_id)
+            self.sync_calls = 0
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            self.sync_calls += 1
+            return {"listings": [], "scanned_pages": 0, "scanned_rows": 0}
+
+    default_adapter = CountingAdapter("default")
+    slot2_adapter = CountingAdapter("slot2")
+    runtime = _runtime(ledger_db, default_adapter)
+    runtime.channel_registry.register(slot2_adapter)
+
+    runtime.sync_bunjang_live_listings()
+
+    assert default_adapter.sync_calls == 1
+    assert slot2_adapter.sync_calls == 0
+
+
 def test_live_proshop_sync_persists_likes_only_when_api_payload_has_integer_count(
     ledger_db: Any,
 ) -> None:

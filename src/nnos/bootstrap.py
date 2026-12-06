@@ -547,9 +547,20 @@ class NnosRuntime:
         """Scan all Bunjang seller pages and commit only ledger-known sales."""
         listings = ListingRepository(self.db)
         outcomes = SaleOutcomeRepository(self.db)
+        bunjang_listings = listings.list_sync_targets(
+            channel_code=ChannelCode.BUNJANG,
+            statuses=frozenset(ListingStatus),
+        )
+        account_ids = {listing.account_id for listing in bunjang_listings}
+        initial_default_only = not account_ids
         targets_by_adapter: list[tuple[BunjangAdapter, list[Any]]] = []
         for candidate in self.channel_registry.list_by_channel(ChannelCode.BUNJANG):
             if not isinstance(candidate, BunjangAdapter):
+                continue
+            if initial_default_only:
+                if candidate.account_id != "default":
+                    continue
+            elif candidate.account_id not in account_ids:
                 continue
             targets = listings.list_sync_targets(
                 channel_code=ChannelCode.BUNJANG,
@@ -714,6 +725,22 @@ class NnosRuntime:
         if not adapters:
             raise RuntimeError("번개장터 실시간 목록 어댑터가 연결되지 않았습니다.")
 
+        bunjang_listings = listings.list_sync_targets(
+            channel_code=ChannelCode.BUNJANG,
+            statuses=frozenset(ListingStatus),
+        )
+        account_ids = {listing.account_id for listing in bunjang_listings}
+        initial_default_only = not account_ids
+        adapters = [
+            adapter
+            for adapter in adapters
+            if (
+                adapter.account_id == "default"
+                if initial_default_only
+                else adapter.account_id in account_ids
+            )
+        ]
+
         matched_count = 0
         visible_count = 0
         hidden_count = 0
@@ -723,6 +750,13 @@ class NnosRuntime:
         scanned_rows = 0
         synced_sku_ids: set[str] = set()
         for adapter in adapters:
+            account_listings = listings.list_sync_targets(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=adapter.account_id,
+                statuses=frozenset(ListingStatus),
+            )
+            if not account_listings and not initial_default_only:
+                continue
             live = adapter.sync_proshop_listings()
             products = live.get("listings", ())
             scanned_pages += int(live.get("scanned_pages", 0))
@@ -730,11 +764,6 @@ class NnosRuntime:
             if not isinstance(products, (list, tuple)):
                 raise RuntimeError("번개장터 목록 스캔 결과 형식이 올바르지 않습니다.")
 
-            account_listings = listings.list_sync_targets(
-                channel_code=ChannelCode.BUNJANG,
-                account_id=adapter.account_id,
-                statuses=frozenset(ListingStatus),
-            )
             by_pid = {
                 item.remote_listing_id: item
                 for item in account_listings

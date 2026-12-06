@@ -3335,6 +3335,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             page = self._acquire_page()
             if not self._is_manage_url(page.url):
                 page.goto(BUNJANG_MANAGE_URL)
+            self._wait_for_hidden_status_filter(page)
+            if not self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL):
+                return ()
             page.wait_for_selector(
                 MANAGE_ROWS_SELECTOR, state="attached", timeout=10_000
             )

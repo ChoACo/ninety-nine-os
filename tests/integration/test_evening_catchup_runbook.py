@@ -69,16 +69,18 @@ class MockAdapter(ChannelAdapter[MockTransport]):
         channel: ChannelCode,
         events: list[tuple[str, str]],
         *,
+        account_id: str = "default",
         sold_signals: tuple[SoldSignal, ...] = (),
     ) -> None:
         super().__init__(
             channel_code=channel,
-            account_id="default",
+            account_id=account_id,
             transport=MockTransport(),
         )
         self.events = events
         self.sold_signals = sold_signals
         self.published_sku_ids: list[str] = []
+        self.sync_sold_calls = 0
 
     def publish(self, request: PublishRequest) -> PublishOutcome:
         self.events.append(("publish", request.sku.sku_id))
@@ -99,6 +101,7 @@ class MockAdapter(ChannelAdapter[MockTransport]):
     def sync_sold(
         self, active_listings: Sequence[ChannelListing] = ()
     ) -> tuple[SoldSignal, ...]:
+        self.sync_sold_calls += 1
         self.events.append(("sync_sold", self.channel_code.value))
         available_remote_ids = {
             listing.remote_listing_id for listing in active_listings if listing.remote_listing_id
@@ -314,8 +317,14 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
             events,
             sold_signals=(sold_signal,),
         )
+        bunjang_slot2 = MockAdapter(
+            ChannelCode.BUNJANG,
+            events,
+            account_id="slot2",
+        )
         band = MockAdapter(ChannelCode.BAND, events)
         registry.register(bunjang)
+        registry.register(bunjang_slot2)
         registry.register(band)
         dispatcher = OutboxDispatcher(
             uow,
@@ -352,6 +361,8 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
         assert report.succeeded
         assert report.completed_steps == WakeCatchUpScheduler.STEP_KEYS
         assert report.sold_signals == 1
+        assert bunjang.sync_sold_calls == 1
+        assert bunjang_slot2.sync_sold_calls == 0
         assert sold_hook_calls == [
             (sold_signal.remote_listing_id, sold_sku.sku_id)
         ]

@@ -23,6 +23,7 @@ from nnos.domain.enums import (
     ACTIVE_LISTING_STATUSES,
     BandRotationStatus,
     ChannelCode,
+    ListingStatus,
     OutboxJobStatus,
     OutboxJobType,
     SchedulerTaskStatus,
@@ -276,7 +277,29 @@ class WakeCatchUpScheduler:
 
     def _step_1(self, _now: str, _wake_epoch_id: str, state: dict[str, Any]) -> None:
         signals: list[SoldSignal] = []
-        for adapter in self._registry.all_adapters():
+        adapters = self._registry.all_adapters()
+        bunjang_adapters = [
+            adapter
+            for adapter in adapters
+            if adapter.channel_code is ChannelCode.BUNJANG
+        ]
+        bunjang_listings = (
+            self._listings.list_sync_targets(
+                channel_code=ChannelCode.BUNJANG,
+                statuses=frozenset(ListingStatus),
+            )
+            if bunjang_adapters
+            else []
+        )
+        bunjang_account_ids = {listing.account_id for listing in bunjang_listings}
+        initial_default_only = not bunjang_account_ids
+        for adapter in adapters:
+            if adapter.channel_code is ChannelCode.BUNJANG:
+                if initial_default_only:
+                    if adapter.account_id != "default":
+                        continue
+                elif adapter.account_id not in bunjang_account_ids:
+                    continue
             targets = self._listings.list_sync_targets(
                 channel_code=adapter.channel_code,
                 account_id=adapter.account_id,
