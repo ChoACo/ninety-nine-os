@@ -1765,6 +1765,73 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             displayed = displayed[:-1].rstrip()
         return cls._normalize_proshop_size(displayed)
 
+    @staticmethod
+    def _match_proshop_size_option(
+        option_labels: Sequence[str], expected_size: str
+    ) -> int | None:
+        """Find the closest measured dropdown option without guessing unrelated sizes."""
+        expected = " ".join(str(expected_size).split())
+        expected_folded = expected.casefold()
+
+        # Prefer the exact text regardless of any broader token equivalence.
+        for index, label in enumerate(option_labels):
+            if label.casefold() == expected_folded:
+                return index
+
+        free_aliases = {"f", "fr", "fr (f)", "free", "프리"}
+        if expected_folded in free_aliases:
+            for index, label in enumerate(option_labels):
+                if " ".join(label.split()).casefold() in {"free", "프리"}:
+                    return index
+
+        # Korean apparel size and common numeric label equivalences. Matching
+        # individual tokens supports labels such as ``S (55)`` and ``55(S)``.
+        equivalent_groups = (
+            {"44", "xs"},
+            {"55", "s", "90"},
+            {"66", "m", "95"},
+            {"77", "l", "100"},
+            {"88", "xl", "105"},
+            {"110", "2xl"},
+        )
+
+        # Pants may be recorded as ``25(64)`` where the leading number is the
+        # inch size; waist values can likewise appear with unit/context text.
+        leading_number = re.match(r"\s*(\d+)", expected)
+        if leading_number is not None:
+            number = int(leading_number.group(1))
+            for index, label in enumerate(option_labels):
+                label_numbers = [int(token) for token in re.findall(r"\d+", label)]
+                if number in label_numbers:
+                    return index
+                for range_match in re.finditer(r"(\d+)\s*[-~～]\s*(\d+)", label):
+                    low, high = map(int, range_match.groups())
+                    if low <= number <= high:
+                        return index
+
+        def tokens(value: str) -> set[str]:
+            return {token.casefold() for token in re.findall(r"[A-Za-z]+|\d+", value)}
+
+        expected_tokens = tokens(expected)
+        for index, label in enumerate(option_labels):
+            label_tokens = tokens(label)
+            if expected_tokens & label_tokens:
+                return index
+            if any(
+                expected_tokens.intersection(group)
+                and label_tokens.intersection(group)
+                for group in equivalent_groups
+            ):
+                return index
+
+        # Categories phrase this fallback differently, including a bare
+        # ``기타`` label or prompts to describe/enter the size manually.
+        for index, label in enumerate(option_labels):
+            folded = label.casefold()
+            if folded.startswith("기타") or "상품설명에" in folded or "직접" in folded:
+                return index
+        return None
+
     def _edit_proshop_size(self, page: Any, size_cell: Any, expected_size: str) -> bool:
         if not str(expected_size).strip():
             return False
@@ -1812,26 +1879,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError("사이즈 드롭다운의 옵션을 확인하지 못했습니다.")
 
         option_labels = [text.strip() for text in options.all_text_contents()]
-        target_index = next(
-            (
-                index
-                for index, label in enumerate(option_labels)
-                if label.casefold() == expected_size.casefold()
-            ),
-            None,
-        )
+        target_index = self._match_proshop_size_option(option_labels, expected_size)
         if target_index is None:
-            fallback = "기타 (상품설명에 작성)"
-            target_index = next(
-                (
-                    index
-                    for index, label in enumerate(option_labels)
-                    if label.casefold() == fallback.casefold()
-                ),
-                None,
-            )
-        if target_index is None:
-            raise RuntimeError("사이즈 옵션과 기타 사이즈 옵션을 모두 찾지 못했습니다.")
+            self._close_proshop_modal(page, PROSHOP_SIZE_MODAL_HEADING)
+            return False
         options.nth(target_index).click()
 
         pick_done = page.get_by_role(

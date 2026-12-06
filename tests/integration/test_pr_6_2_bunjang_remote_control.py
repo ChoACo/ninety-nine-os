@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from bs4 import BeautifulSoup
 
 from nnos.bootstrap import NnosRuntime
@@ -2815,6 +2816,95 @@ def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
     assert page.events.index("size-option:2XL") < page.events.index("size-pick-done")
     assert page.events.index("size-pick-done") < page.events.index("size-done")
     assert page.waited_ms >= 1_000
+
+
+@pytest.mark.parametrize(
+    ("expected_size", "option_label", "selected_label"),
+    [
+        ("55", "S (55)", "S (55)"),
+        ("FR (F)", "FREE", "FREE"),
+        ("25(64)", "25", "25"),
+        ("4XL", "기타", "기타"),
+    ],
+)
+def test_proshop_size_smart_matches_real_dropdown_labels(
+    expected_size: str, option_label: str, selected_label: str
+) -> None:
+    sku = Sku(
+        sku_id=f"sku-proshop-smart-size-{expected_size}",
+        sku_code=f"BJ-PROSHOP-SMART-SIZE-{expected_size}",
+        content_uid=f"proshop-smart-size-{expected_size}",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        size=expected_size,
+        description="Fixture product description, long enough for Proshop.",
+        base_list_price_krw=31_000,
+        attributes={"hashtags": ["태그하나", "태그둘"]},
+    )
+    listing = ChannelListing(
+        listing_id=f"listing-proshop-smart-size-{expected_size}",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.size_options = (option_label,)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].size == selected_label
+    assert f"size-option:{selected_label}" in page.events
+    assert "size-pick-done" in page.events
+
+
+def test_proshop_unmatched_size_closes_modal_and_saves_other_fields() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-unmatched-size",
+        sku_code="BJ-PROSHOP-UNMATCHED-SIZE",
+        content_uid="proshop-unmatched-size-content",
+        state=SkuState.LISTED,
+        title="Updated jacket title",
+        brand="Fixture brand",
+        category="자켓",
+        size="4XL",
+        description="Updated description with enough characters to pass validation.",
+        base_list_price_krw=42_000,
+        attributes={"hashtags": ["새태그", "두번째태그"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-unmatched-size",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.size_options = ("XS", "S", "M")
+    original_size = page.all_rows[0].size
+    original_tags = list(page.all_rows[0].tags)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    row = page.all_rows[0]
+    assert outcome.succeeded and outcome.verified
+    assert row.title == sku.title
+    assert row.price == "42,000"
+    assert row.description == sku.description
+    assert row.tags != original_tags
+    assert row.size == original_size
+    assert page.modal is None
+    assert "modal-close" in page.events
+    assert "size-pick-done" not in page.events
 
 
 def test_proshop_size_unsupported_row_skips_size_but_updates_other_fields() -> None:
