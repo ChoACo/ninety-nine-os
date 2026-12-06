@@ -1507,10 +1507,14 @@ class NnosRuntime:
     def diagnose_bunjang_optimizations(
         self,
         *,
+        ignore_recent_modified: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[OptimizationProposal]:
         """Run deterministic zero-AI-cost diagnostics for active Proshop listings."""
-        return OptimizationAdvisor(self.db).diagnose(progress_callback=progress_callback)
+        return OptimizationAdvisor(self.db).diagnose(
+            ignore_recent_modified=ignore_recent_modified,
+            progress_callback=progress_callback,
+        )
 
     def list_optimization_proposals(
         self, status: ProposalStatus | str | None = None
@@ -2463,6 +2467,37 @@ class NnosRuntime:
             sku = repository.get_sku(sku_id)
             if sku is None:
                 continue
+            raw_locked_fields = sku.attributes.get("manual_locked_fields", [])
+            locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
+            locked_fields = {
+                str(item)
+                for item in locked_field_names
+                if str(item) in {"brand", "gender_target", "size", "category"}
+            }
+            locked_values: dict[str, str] = {
+                "brand": sku.brand,
+                "gender_target": sku.gender_target.value,
+                "size": sku.size,
+                "category": sku.category,
+            }
+            lock_prompt = ""
+            if locked_fields:
+                lock_labels = {
+                    "brand": "브랜드",
+                    "gender_target": "성별",
+                    "size": "사이즈",
+                    "category": "카테고리",
+                }
+                confirmed = ", ".join(
+                    f"{lock_labels[name]}={locked_values[name]}"
+                    for name in ("brand", "gender_target", "size", "category")
+                    if name in locked_fields
+                )
+                lock_prompt = (
+                    f"[사용자 확정 값 — 절대 변경 금지] {confirmed}. "
+                    "이 값들은 사용자가 사진을 직접 검토해 확정했으므로 "
+                    "응답에서도 그대로 유지하세요.\n"
+                )
             media = repository.list_media(sku_id)
             originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
             if not originals:
@@ -2634,8 +2669,16 @@ class NnosRuntime:
             response = self.openrouter_client.call_role(
                 "writing",
                 KOREAN_COPY_REQUIREMENT
+                + lock_prompt
                 + (
                     " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
+                    "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
+                    "체크 패턴 등 외관보다 절대 우선하세요. "
+                    "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
+                    "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 XL/L 같은 성인 문자 표기가 "
+                    "함께 있어도 반드시 gender_target을 KIDS로 판정하세요. "
+                    "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
+                    "유명 브랜드를 추측하지 말고 brand를 노브랜드(또는 빈티지)로 반환하세요. "
                     "작은 목택 보조 사이즈를 확인하세요. "
                     "상품명은 의류 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 순서로 작성하고 "
                     "색상은 쓰지 마세요. "
@@ -2661,13 +2704,63 @@ class NnosRuntime:
             data = enforce_size_measurement_evidence(
                 ensure_korean_catalog_copy(response.data)
             )
+            label_ocr_text = " ".join(
+                str(fact.get("ocr") or "") for fact in facts if fact.get("ocr")
+            )
+            if "gender_target" not in locked_fields and re.search(
+                r"(?<![A-Z0-9])(?:YRS?|\d{1,2}\s*-\s*\d{1,2}\s*Y|"
+                r"\d{3}\s*-\s*\d{3}\s*CM|140|150|160|BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
+                r"(?![A-Z0-9])",
+                label_ocr_text.upper(),
+            ):
+                data["gender_target"] = "KIDS"
+            if "brand" not in locked_fields and re.search(
+                r"(?:목|브랜드)?택.{0,12}(?:찢어|찢김|훼손).{0,12}"
+                r"(?:판독\s*불가|읽을\s*수\s*없|글자.{0,5}(?:안\s*보|확인\s*불가))",
+                label_ocr_text,
+                flags=re.IGNORECASE,
+            ):
+                data["brand"] = "노브랜드"
             current = repository.get_sku(sku_id)
             if current is None:
                 continue
+            # Apply the lock again after parsing: model output must never replace a
+            # user-confirmed catalog identity, even if it ignored the prompt.
+            raw_locked_fields = current.attributes.get("manual_locked_fields", [])
+            locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
+            locked_fields = {
+                str(item)
+                for item in locked_field_names
+                if str(item) in {"brand", "gender_target", "size", "category"}
+            }
+            if "brand" in locked_fields:
+                data["brand"] = current.brand
+            if "gender_target" in locked_fields:
+                data["gender_target"] = current.gender_target.value
+            if "size" in locked_fields:
+                data["size"] = current.size
+            if "category" in locked_fields:
+                data["category"] = current.category
             price = data.get("ai_suggested_price")
-            brand = canonical_brand(str(data.get("brand") or current.brand))
-            category = str(data.get("category") or current.category)
-            size = preserve_printed_size(data.get("size"), data.get("size_source"))
+            brand = (
+                current.brand
+                if "brand" in locked_fields
+                else canonical_brand(str(data.get("brand") or current.brand))
+            )
+            category = (
+                current.category
+                if "category" in locked_fields
+                else str(data.get("category") or current.category)
+            )
+            size = (
+                current.size
+                if "size" in locked_fields
+                else preserve_printed_size(data.get("size"), data.get("size_source"))
+            )
+            if "brand" in locked_fields:
+                # Do not let the model's conflicting brand survive in the title.
+                data["title"] = ""
+                data["seo_title"] = ""
             category_id = resolve_category_id(
                 category, data.get("gender_target") or current.gender_target
             )
@@ -2735,6 +2828,8 @@ class NnosRuntime:
                 search_keywords = raw_keywords
             else:
                 search_keywords = title
+            if "brand" in locked_fields:
+                search_keywords = [brand, category]
             raw_features = data.get("features")
             features = (
                 [str(item) for item in raw_features]
@@ -2957,6 +3052,28 @@ class NnosRuntime:
         if current is None:
             raise ValueError(f"SKU not found: {sku_id}")
         fields = dict(fields)
+        lockable_fields = ("brand", "gender_target", "size", "category")
+        manually_changed = {
+            name
+            for name in lockable_fields
+            if name in fields and fields[name] != getattr(current, name)
+        }
+        if manually_changed:
+            attributes_value = fields.get("attributes")
+            attributes = (
+                dict(attributes_value)
+                if isinstance(attributes_value, dict)
+                else dict(current.attributes)
+            )
+            existing_locked = attributes.get("manual_locked_fields", [])
+            existing_locked_names = existing_locked if isinstance(existing_locked, list) else []
+            locked = {
+                str(item)
+                for item in existing_locked_names
+                if str(item) in lockable_fields
+            }
+            attributes["manual_locked_fields"] = sorted(locked | manually_changed)
+            fields["attributes"] = attributes
         if "measurements" in fields:
             attributes_value = fields.get("attributes")
             attributes = (

@@ -954,7 +954,7 @@ def test_folder_import_feedback_includes_per_group_error_reason(
 
 
 def test_grouping_uses_exif_capture_time_gap(tmp_path: Path) -> None:
-    times = ("12:00:00", "12:01:00", "12:04:00", "12:05:00")
+    times = ("12:00:00", "12:01:00", "12:05:00", "12:06:00")
     paths = tuple(
         _write_photo(
             tmp_path / f"photo-{index}.jpg",
@@ -1027,6 +1027,96 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     assert "Measurements" not in updated.description
     assert updated.base_list_price_krw == 42_000
     assert runtime.openrouter_client.calls[0]["bucket"] == BudgetBucket.INTAKE
+
+
+def test_studio_analysis_preserves_manually_locked_brand_and_gender(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    photos = (
+        _write_photo(tmp_path / "locked-brand.jpg"),
+        _write_photo(tmp_path / "locked-gender.jpg"),
+    )
+    brand_sku_id = _create_photographed_sku(ledger_db, "LOCKED-BRAND", (photos[0],))
+    gender_sku_id = _create_photographed_sku(ledger_db, "LOCKED-GENDER", (photos[1],))
+    repository = SkuRepository(ledger_db)
+    brand_sku = repository.get_sku(brand_sku_id)
+    gender_sku = repository.get_sku(gender_sku_id)
+    assert brand_sku is not None and gender_sku is not None
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.use_local_siglip = False
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
+
+    class OpenRouter:
+        prompts: list[str] = []
+
+        def call_role(self, _role: str, prompt: str, **_kwargs: object) -> SimpleNamespace:
+            self.prompts.append(prompt)
+            return SimpleNamespace(
+                data={
+                    "brand": "Burberry",
+                    "category": "코트",
+                    "size": "XL",
+                    "gender_target": "UNISEX",
+                    "title": "버버리 체크 코트",
+                    "seo_title": "버버리 체크 코트",
+                    "condition": "사용감 적음",
+                    "condition_notes": "양호",
+                    "visual_condition_grade": "A",
+                    "condition_signals": [],
+                    "garment_season": "ALL_SEASON",
+                    "market_tier": "MAINSTREAM",
+                    "color": "",
+                    "material": "",
+                    "measurements": None,
+                    "measurement_source": "none",
+                    "item_comment": "체크 패턴이 돋보이는 코트입니다. 단정한 실루엣입니다.",
+                    "styling": "셔츠와 함께 연출하기 좋습니다.",
+                    "description": "상태 좋은 코트입니다.",
+                    "hashtags": [],
+                    "search_keywords": ["버버리 코트"],
+                    "ai_suggested_price": 35_000,
+                },
+                usage_id="usage-manual-lock",
+            )
+
+    class MarketProvider:
+        calls: list[dict[str, object]] = []
+
+        def estimate(self, **kwargs: object) -> BunjangPriceEstimate:
+            self.calls.append(kwargs)
+            return BunjangPriceEstimate()
+
+    client = OpenRouter()
+    provider = MarketProvider()
+    runtime.openrouter_client = client
+    runtime.bunjang_price_client = provider
+
+    runtime.save_studio_sku(
+        brand_sku_id,
+        brand_sku.lock_version,
+        {"brand": "DAKS"},
+    )
+    runtime.save_studio_sku(
+        gender_sku_id,
+        gender_sku.lock_version,
+        {"gender_target": "KIDS"},
+    )
+    assert runtime.analyze_sku(brand_sku_id) == (brand_sku_id,)
+    assert runtime.analyze_sku(gender_sku_id) == (gender_sku_id,)
+
+    updated_brand = repository.get_sku(brand_sku_id)
+    updated_gender = repository.get_sku(gender_sku_id)
+    assert updated_brand is not None and updated_brand.brand == "DAKS"
+    assert updated_gender is not None and updated_gender.gender_target == GenderTarget.KIDS
+    assert updated_brand.attributes["manual_locked_fields"] == ["brand"]
+    assert updated_gender.attributes["manual_locked_fields"] == ["gender_target"]
+    assert "[사용자 확정 값 — 절대 변경 금지] 브랜드=DAKS" in client.prompts[0]
+    assert "[사용자 확정 값 — 절대 변경 금지] 성별=KIDS" in client.prompts[1]
+    assert provider.calls[0]["brand"] == "DAKS"
+    assert provider.calls[1]["gender_target"] == "KIDS"
 
 
 def test_default_studio_flow_uses_flash_lite_and_skips_local_gpu_and_reclassification(

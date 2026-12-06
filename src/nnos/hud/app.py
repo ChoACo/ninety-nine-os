@@ -179,6 +179,11 @@ class MissionControlWindow(QMainWindow):
             diagnose_command=(
                 runtime.diagnose_bunjang_optimizations if runtime is not None else None
             ),
+            forced_diagnose_command=(
+                (lambda: runtime.diagnose_bunjang_optimizations(ignore_recent_modified=True))
+                if runtime is not None
+                else None
+            ),
             approve_command=(
                 runtime.approve_optimization_proposal if runtime is not None else None
             ),

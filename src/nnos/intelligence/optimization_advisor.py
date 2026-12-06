@@ -74,6 +74,7 @@ class OptimizationAdvisor:
     def diagnose(
         self,
         *,
+        ignore_recent_modified: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[OptimizationProposal]:
         """Persist newly identified proposals without calling any AI or web service."""
@@ -88,13 +89,21 @@ class OptimizationAdvisor:
             sku = self._skus.get_sku(listing.sku_id)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue
-            proposal = self._proposal_for_listing(listing, sku)
+            proposal = self._proposal_for_listing(
+                listing,
+                sku,
+                ignore_recent_modified=ignore_recent_modified,
+            )
             if proposal is not None:
                 created.append(proposal)
         return created
 
     def _proposal_for_listing(
-        self, listing: ChannelListing, sku: Sku
+        self,
+        listing: ChannelListing,
+        sku: Sku,
+        *,
+        ignore_recent_modified: bool = False,
     ) -> OptimizationProposal | None:
         attributes = sku.attributes
         payload = listing.channel_payload
@@ -113,7 +122,7 @@ class OptimizationAdvisor:
         modified_at = _parse_market_date(
             payload.get("bunjang_modified_at") or attributes.get("bunjang_modified_at")
         )
-        if modified_at is not None:
+        if modified_at is not None and not ignore_recent_modified:
             days_since_modified = (self._now.date() - modified_at).days
             if 0 <= days_since_modified <= RECENT_MODIFICATION_DAYS:
                 return None

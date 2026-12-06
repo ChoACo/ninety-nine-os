@@ -676,7 +676,18 @@ def infer_status(value: object) -> ListingStatus:
 
 def _contains_title_term(title: str, term: str) -> bool:
     normalized_term = _compact_text(term).casefold()
-    return normalized_term in title or normalized_term.replace(" ", "") in title.replace(" ", "")
+    compact_title = _compact_text(title).casefold()
+    token = normalized_term.replace(" ", "")
+    if re.fullmatch(r"[a-z0-9]{1,3}", token):
+        return (
+            re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+                compact_title,
+                flags=re.IGNORECASE,
+            )
+            is not None
+        )
+    return normalized_term in compact_title or token in compact_title.replace(" ", "")
 
 
 def _query_relevance_tokens(query: object) -> list[str]:

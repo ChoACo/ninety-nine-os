@@ -95,6 +95,7 @@ class OptimizationCenter(QWidget):
         parent: QWidget | None = None,
         *,
         diagnose_command: Callable[[], object] | None = None,
+        forced_diagnose_command: Callable[[], object] | None = None,
         approve_command: Callable[..., object] | None = None,
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
@@ -106,6 +107,7 @@ class OptimizationCenter(QWidget):
         self._historical_sales = HistoricalSaleRepository(db)
         self._skus = SkuRepository(db)
         self._diagnose_command = diagnose_command
+        self._forced_diagnose_command = forced_diagnose_command
         self._approve_command = approve_command
         self._reject_command = reject_command
         self._apply_approved_command = apply_approved_command
@@ -129,6 +131,9 @@ class OptimizationCenter(QWidget):
         self.diagnose_button = QPushButton("🔍 전체 상품 진단 실행")
         self.diagnose_button.clicked.connect(self.run_diagnosis)
         toolbar.addWidget(self.diagnose_button)
+        self.force_diagnose_button = QPushButton("⚡ 강제 진단 (수정일 무시)")
+        self.force_diagnose_button.clicked.connect(self.run_forced_diagnosis)
+        toolbar.addWidget(self.force_diagnose_button)
         toolbar.addWidget(QLabel("상태"))
         self.status_filter = QComboBox()
         for label, status in _STATUS_FILTERS:
@@ -302,6 +307,23 @@ class OptimizationCenter(QWidget):
             command,
             self._finish_diagnosis,
         )
+
+    @pyqtSlot()
+    def run_forced_diagnosis(self) -> None:
+        command = self._forced_diagnose_command
+        if command is None:
+            self.status_message.emit("강제 가격·노출 진단 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "수정일 쿨다운을 무시하고 전체 번개 상품 강제 진단 중...",
+            command,
+            self._finish_forced_diagnosis,
+        )
+
+    def _finish_forced_diagnosis(self, result: object) -> None:
+        count = len(result) if isinstance(result, (list, tuple)) else 0
+        self.refresh()
+        self.status_message.emit(f"강제 상품 진단 완료 · 신규/갱신 제안 {count}건")
 
     def _finish_diagnosis(self, result: object) -> None:
         count = len(result) if isinstance(result, (list, tuple)) else 0
@@ -533,6 +555,9 @@ class OptimizationCenter(QWidget):
 
     def _set_task_buttons(self, enabled: bool) -> None:
         self.diagnose_button.setEnabled(enabled and self._diagnose_command is not None)
+        self.force_diagnose_button.setEnabled(
+            enabled and self._forced_diagnose_command is not None
+        )
         self.apply_approved_button.setEnabled(
             enabled and self._apply_approved_command is not None
         )

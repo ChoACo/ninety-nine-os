@@ -192,6 +192,29 @@ def test_rejected_diagnosis_is_not_reproposed_for_fourteen_days(
         assert OptimizationAdvisor(db, now=now + timedelta(days=10)).diagnose() == []
 
 
+def test_forced_diagnosis_ignores_only_recent_modified_cooldown(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 10, 12, tzinfo=KST)
+    with LedgerDatabase(tmp_path / "advisor-forced-recent-edit.sqlite3") as db:
+        sku_id = _create_active_listing(
+            db,
+            suffix="FORCED-OLD-REGISTRATION",
+            now=now,
+            age_days=30,
+            views=45,
+            likes=0,
+            modified_days_ago=0,
+        )
+
+        proposals = OptimizationAdvisor(db, now=now).diagnose(
+            ignore_recent_modified=True
+        )
+
+        assert any(proposal.sku_id == sku_id for proposal in proposals)
+        assert OptimizationAdvisor(db, now=now).diagnose() == []
+
+
 def test_advisor_uses_370_sale_benchmark_for_wait_price_and_reason(
     tmp_path: Path,
 ) -> None:

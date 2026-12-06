@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from nnos.intelligence.grouping import group_images_by_capture_time
+from nnos.intelligence.grouping import _merge_small_groups, group_images_by_capture_time
 
 
 def _write_garment_photo(path: Path, product_index: int, shot_index: int) -> Path:
@@ -45,7 +45,7 @@ def test_splits_fast_consecutive_garment_shoots_using_time_and_visuals(
     start = datetime(2026, 11, 30, 17, 46, 58)
     product_shots = (6, 7, 6, 7)
     within_product_intervals = (7, 11, 5, 9)
-    change_intervals = (29, 33, 27)
+    change_intervals = (65, 70, 63)
     paths: list[Path] = []
     captured_at = start
 
@@ -76,9 +76,9 @@ def test_splits_fast_consecutive_garment_shoots_using_time_and_visuals(
     ]
 
 
-def test_single_shot_fragment_merges_to_nearer_neighbor(tmp_path: Path) -> None:
+def test_only_a_conspicuous_time_outlier_splits_unclassified_photos(tmp_path: Path) -> None:
     start = datetime(2026, 11, 30, 18, 0, 0)
-    elapsed_seconds = (0, 8, 35, 66, 74)
+    elapsed_seconds = (0, 8, 70, 78, 86)
     paths: list[Path] = []
     for index, elapsed in enumerate(elapsed_seconds):
         captured_at = start + timedelta(seconds=elapsed)
@@ -91,8 +91,27 @@ def test_single_shot_fragment_merges_to_nearer_neighbor(tmp_path: Path) -> None:
 
     groups = group_images_by_capture_time(paths)
 
-    assert [len(group) for group in groups] == [3, 2]
-    assert groups[0][-1] == paths[2]
+    # A conspicuous time outlier starts the next product; a one-shot remainder
+    # without another confirmed boundary stays attached to that new product.
+    assert [len(group) for group in groups] == [2, 3]
+
+
+def test_one_or_two_photo_unprotected_fragments_merge_to_closest_group(
+    tmp_path: Path,
+) -> None:
+    photos = [
+        _write_garment_photo(tmp_path / f"fragment-{index}.jpg", index, index)
+        for index in range(5)
+    ]
+    merged = _merge_small_groups(
+        [[photos[0], photos[1], photos[2]], [photos[3]], [photos[4]]],
+        [10.0, 2.0],
+        [False, False],
+    )
+
+    assert [[path.name for path in group] for group in merged] == [
+        ["fragment-0.jpg", "fragment-1.jpg", "fragment-2.jpg", "fragment-3.jpg", "fragment-4.jpg"]
+    ]
 
 
 def test_front_shot_starts_a_product_and_media_order_uses_shot_priority(

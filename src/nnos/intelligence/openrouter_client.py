@@ -229,8 +229,9 @@ _CONDITION_PROMPT = (
 INTAKE_CATALOG_PROMPT = (
     "한국 중고·빈티지 의류 전문 셀러로서 사진에 확인되는 사실만 "
     "JSON 스키마에 맞춰 분석하세요.\n"
-    "목택의 로고·상표를 브랜드의 최우선 근거로 삼으세요. 케어택의 "
-    "제조사/판매원(예: LG패션, 삼성물산)은 브랜드가 아니며 목택에 표시된 "
+    "목택에 실제 인쇄된 영문/한글 브랜드 글자를 브랜드의 절대 최우선 근거로 삼으세요. "
+    "체크 패턴·색상·디자인 등 외관으로 추정한 유명 브랜드는 목택 글자보다 절대 우선할 수 없습니다. "
+    "케어택의 제조사/판매원(예: LG패션, 삼성물산)은 브랜드가 아니며 목택에 표시된 "
     "브랜드를 우선합니다. 목택의 메인 라벨 옆/아래에 작게 붙은 사이즈 보조 "
     "탭도 확대해 실제 표기를 읽고, 케어택은 혼용률·소재 근거에 사용하세요.\n"
     "실제 표기 사이즈만 기록하고 신체 치수나 권장 사이즈를 표기 사이즈처럼 "
@@ -239,6 +240,11 @@ INTAKE_CATALOG_PROMPT = (
     "후드/집업, 맨투맨, 니트/스웨터, 셔츠/남방, 티셔츠, 데님/청바지, "
     "슬랙스/팬츠, 트레이닝/조거, 반바지, 원피스, 스커트, 가방·모자·신발·"
     "패션잡화 등). 브랜드/품목이 불확실하면 추측하지 마세요.\n"
+    "목택/케어택에서 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
+    "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 XL/L 등 성인 문자 표기가 함께 있어도 "
+    "gender_target은 반드시 KIDS입니다. 목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
+    "JILL STUART 등 유명 브랜드를 외관으로 추측·단정하지 말고 brand를 노브랜드(또는 빈티지)로 "
+    "반환하세요.\n"
     "상품명은 의류의 경우 '[사이즈] 브랜드 핵심 디테일/패턴 아이템'으로 작성하고 "
     "카테고리 경로(> 포함 문자열)나 중복 사이즈 표기를 넣지 마세요. 번개장터 제목은 "
     "40자 이내로 작성하세요. 블랙/검정/화이트/네이비 등 어떤 색상어도 제목에 포함하지 마세요. "
@@ -1055,6 +1061,29 @@ def _parse_strict_completion(
         parsed.setdefault("condition_signals", [])
         parsed.setdefault("garment_season", "ALL_SEASON")
         parsed.setdefault("market_tier", "MAINSTREAM")
+        size_evidence = " ".join(
+            str(parsed.get(key) or "")
+            for key in ("size", "title", "clean_search_query")
+        ).upper()
+        youth_marker = re.search(
+            r"(?<![A-Z0-9])(?:YRS?|\d{1,2}\s*-\s*\d{1,2}\s*Y|"
+            r"\d{3}\s*-\s*\d{3}\s*CM|140|150|160|BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
+            r"(?![A-Z0-9])",
+            size_evidence,
+        )
+        if youth_marker is not None:
+            parsed["gender_target"] = "KIDS"
+        label_condition_evidence = " ".join(
+            str(parsed.get(key) or "")
+            for key in ("condition_notes", "item_comment", "description")
+        )
+        if re.search(
+            r"(?:목|브랜드)?택.{0,12}(?:찢어|찢김|훼손).{0,12}"
+            r"(?:판독\s*불가|읽을\s*수\s*없|글자.{0,5}(?:안\s*보|확인\s*불가))",
+            label_condition_evidence,
+            flags=re.IGNORECASE,
+        ):
+            parsed["brand"] = "노브랜드"
         parsed = _normalize_visual_condition_fields(parsed)
 
     validate_against_schema(parsed, role_schema(role))

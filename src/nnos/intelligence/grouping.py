@@ -14,11 +14,13 @@ from PIL import Image, UnidentifiedImageError
 from nnos.domain.media_order import SHOT_TYPE_PRIORITY
 
 FORCED_TIME_GAP_SECONDS = 180.0
-MIN_PRODUCT_IMAGES = 2
+MIN_PRODUCT_IMAGES = 3
 MIN_ADAPTIVE_GAP_SECONDS = 20.0
 MAX_ADAPTIVE_GAP_SECONDS = 25.0
 MIN_VISUAL_DISTANCE = 0.09
 FRONT_BURST_MAX_SECONDS = 5.0
+MIN_PRODUCT_BOUNDARY_GAP_SECONDS = 60.0
+OUTLIER_GAP_MULTIPLIER = 4.0
 _FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
 
 
@@ -189,39 +191,52 @@ def _adaptive_gap_threshold(deltas: Iterable[float]) -> float:
 
 
 def _merge_small_groups(
-    groups: list[list[Path]], boundaries: list[float | None]
+    groups: list[list[Path]],
+    boundaries: list[float | None],
+    protected_boundaries: list[bool] | None = None,
 ) -> list[list[Path]]:
-    """Merge undersized fragments into the temporally closest adjacent group."""
+    """Merge one/two-shot fragments unless a clear product boundary protects them."""
+    protected = protected_boundaries or [False] * len(boundaries)
+
+    def boundary_distance(index: int) -> float:
+        boundary = boundaries[index]
+        return boundary if boundary is not None else float("inf")
+
     while len(groups) > 1:
-        small_index = next(
-            (
+        merge_choice: tuple[int, int] | None = None
+        for small_index, group in enumerate(groups):
+            if len(group) >= MIN_PRODUCT_IMAGES:
+                continue
+            candidates = [
                 index
-                for index, group in enumerate(groups)
-                if len(group) < MIN_PRODUCT_IMAGES
-            ),
-            None,
-        )
-        if small_index is None:
+                for index in (small_index - 1, small_index)
+                if 0 <= index < len(boundaries) and not protected[index]
+            ]
+            if candidates:
+                merge_choice = (small_index, min(candidates, key=boundary_distance))
+                break
+        if merge_choice is None:
             break
+        _, removed_boundary = merge_choice
 
-        candidate_boundaries: list[int] = []
-        if small_index > 0:
-            candidate_boundaries.append(small_index - 1)
-        if small_index < len(groups) - 1:
-            candidate_boundaries.append(small_index)
-
-        def temporal_distance(index: int) -> float:
-            boundary = boundaries[index]
-            return boundary if boundary is not None else float("inf")
-
-        removed_boundary = min(
-            candidate_boundaries,
-            key=temporal_distance,
-        )
         groups[removed_boundary].extend(groups[removed_boundary + 1])
         del groups[removed_boundary + 1]
         del boundaries[removed_boundary]
+        del protected[removed_boundary]
     return groups
+
+
+def _is_outlier_gap(delta: float | None, deltas: Iterable[float]) -> bool:
+    """Require a conspicuous, at-least-one-minute gap to create a time boundary."""
+    if delta is None or delta < MIN_PRODUCT_BOUNDARY_GAP_SECONDS:
+        return False
+    regular = [value for value in deltas if 0 < value < MIN_PRODUCT_BOUNDARY_GAP_SECONDS]
+    threshold = (
+        max(MIN_PRODUCT_BOUNDARY_GAP_SECONDS, median(regular) * OUTLIER_GAP_MULTIPLIER)
+        if regular
+        else FORCED_TIME_GAP_SECONDS
+    )
+    return delta >= threshold
 
 
 def group_images_by_capture_time(
@@ -261,6 +276,13 @@ def group_images_by_capture_time(
             type_by_path[path] = str(getattr(raw_type, "value", raw_type or "ETC"))
 
         classified_groups: list[list[Path]] = [[ordered[0]]]
+        capture_deltas = [
+            delta
+            for previous, current in zip(ordered, ordered[1:], strict=False)
+            if (delta := _elapsed_seconds(previous, current)) is not None and delta > 0
+        ]
+        group_boundaries: list[float | None] = []
+        protected_boundaries: list[bool] = []
         for previous, current in zip(ordered, ordered[1:], strict=False):
             delta = _elapsed_seconds(previous, current)
             previous_type = type_by_path[previous]
@@ -274,20 +296,20 @@ def group_images_by_capture_time(
             current_group_has_front = any(
                 type_by_path[path] == "FRONT" for path in classified_groups[-1]
             )
-            tag_types = {"TAG", "CARE_LABEL"}
-            boundary = (
-                (delta is not None and delta >= FORCED_TIME_GAP_SECONDS)
-                or (
-                    current_type == "FRONT"
-                    and current_group_has_front
-                    and not front_burst
-                )
-                or (previous_type in tag_types and current_type not in tag_types)
+            boundary = _is_outlier_gap(delta, capture_deltas) or (
+                current_type == "FRONT" and current_group_has_front and not front_burst
             )
             if boundary:
                 classified_groups.append([current])
+                group_boundaries.append(delta)
+                protected_boundaries.append(True)
             else:
                 classified_groups[-1].append(current)
+        classified_groups = _merge_small_groups(
+            classified_groups,
+            group_boundaries,
+            protected_boundaries,
+        )
         for group in classified_groups:
             group.sort(
                 key=lambda path: (
@@ -298,35 +320,26 @@ def group_images_by_capture_time(
             )
         return classified_groups
 
-    signatures = {path: _visual_signature(path) for path in ordered}
     deltas = [
         delta
         for previous, current in zip(ordered, ordered[1:], strict=False)
         if (delta := _elapsed_seconds(previous, current)) is not None
     ]
-    threshold = _adaptive_gap_threshold(deltas)
 
     groups: list[list[Path]] = [[ordered[0]]]
     boundaries: list[float | None] = []
+    time_protected_boundaries: list[bool] = []
     for previous, current in zip(ordered, ordered[1:], strict=False):
         delta = _elapsed_seconds(previous, current)
-        distance = _visual_distance(signatures[previous], signatures[current])
-        is_boundary = (
-            delta is not None
-            and delta >= threshold
-            and (
-                distance is None
-                or distance >= MIN_VISUAL_DISTANCE
-                or delta >= FORCED_TIME_GAP_SECONDS
-            )
-        )
+        is_boundary = _is_outlier_gap(delta, deltas)
         if is_boundary:
             groups.append([current])
             boundaries.append(delta)
+            time_protected_boundaries.append(True)
         else:
             groups[-1].append(current)
 
-    return _merge_small_groups(groups, boundaries)
+    return _merge_small_groups(groups, boundaries, time_protected_boundaries)
 
 
 __all__ = [

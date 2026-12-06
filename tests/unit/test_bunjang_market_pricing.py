@@ -13,6 +13,7 @@ from nnos.intelligence.bunjang_market_pricing import (
     ListingStatus,
     MarketListing,
     _calculate_statistics,
+    _contains_title_term,
     _korean_brand_query_alias,
     build_search_query,
     build_wide_search_query,
@@ -174,6 +175,38 @@ def test_narrow_query_without_samples_falls_back_to_wide_query_once() -> None:
     assert estimate.query == wide
     assert estimate.used_wide_query is True
     assert len(transport.calls) == 2
+
+
+def test_short_brand_terms_require_independent_ascii_token_and_fall_back_safely() -> None:
+    assert not _contains_title_term("AAPE 퀼팅 자켓", "AA")
+    assert not _contains_title_term("KAAL 퀼팅 자켓", "AA")
+    assert not _contains_title_term("IAMXIAA 퀼팅 자켓", "AA")
+    assert not _contains_title_term("자켓AA25", "AA")
+    assert _contains_title_term("AA 퀼팅 자켓", "AA")
+
+    narrow = build_search_query(brand="AA", category="자켓")
+    transport = _FakeTransport(
+        {
+            narrow: {
+                "list": [
+                    _row("AAPE 퀼팅 자켓", 30_000, pid="aape"),
+                    _row("KAAL 퀼팅 자켓", 31_000, pid="kaal"),
+                    _row("IAMXIAA 퀼팅 자켓", 32_000, pid="iamxiaa"),
+                    _row("자켓AA25", 33_000, pid="aa25"),
+                    _row("AA 퀼팅 자켓", 34_000, pid="aa-token"),
+                ]
+            }
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="AA",
+        category="자켓",
+    )
+
+    assert estimate.sample_count == 1
+    assert estimate.sample_listings[0]["title"] == "AA 퀼팅 자켓"
+    assert estimate.source == "global_ai_fallback"
 
 
 @pytest.mark.parametrize(

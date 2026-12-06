@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 
 import pytest
@@ -18,6 +19,7 @@ from nnos.intelligence import role_schema, validate_against_schema
 from nnos.intelligence.openrouter_client import (
     INTAKE_CATALOG_PROMPT,
     KOREAN_COPY_REQUIREMENT,
+    _parse_strict_completion,
     ensure_korean_catalog_copy,
 )
 
@@ -46,7 +48,59 @@ def test_intake_writer_uses_gemini_lite_and_anchor_escalates_to_flash() -> None:
     assert "668개 공식 번개장터" in INTAKE_CATALOG_PROMPT
     assert "중고 시세" in INTAKE_CATALOG_PROMPT
     assert "[사이즈] 브랜드 핵심 디테일/패턴 아이템" in INTAKE_CATALOG_PROMPT
+    assert "외관으로 추정한 유명 브랜드" in INTAKE_CATALOG_PROMPT
+    assert "gender_target은 반드시 KIDS" in INTAKE_CATALOG_PROMPT
+    assert "판독할 수 없으면" in INTAKE_CATALOG_PROMPT
     assert "색상 단어는 절대" in KOREAN_COPY_REQUIREMENT
+
+
+def test_writing_parser_enforces_youth_and_unreadable_label_guardrails() -> None:
+    parsed, _ = _parse_strict_completion(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "brand": "JILL STUART",
+                                "gender_target": "UNISEX",
+                                "category": "코트",
+                                "title": "체크 코트",
+                                "size": "XL 13-15Y",
+                                "size_source": "neck_tag",
+                                "color": "",
+                                "vintage_era": "",
+                                "material": "",
+                                "measurements": None,
+                                "measurement_source": "none",
+                                "item_comment": "체크 패턴이 보이는 코트입니다.",
+                                "styling": "셔츠와 함께 입기 좋습니다.",
+                                "vintage_tier": "standard",
+                                "vintage_signals": [],
+                                "condition": "사용감 적음",
+                                "condition_notes": "목택이 훼손되어 브랜드 글자 판독 불가",
+                                "visual_condition_grade": "A",
+                                "condition_signals": [],
+                                "garment_season": "ALL_SEASON",
+                                "market_tier": "MAINSTREAM",
+                                "features": [],
+                                "seo_title": "체크 코트",
+                                "description": "체크 패턴이 돋보이는 코트입니다.",
+                                "hashtags": [],
+                                "search_keywords": ["코트"],
+                                "clean_search_query": "코트",
+                                "ai_suggested_price": 30_000,
+                            }
+                        )
+                    }
+                }
+            ]
+        },
+        role="writing",
+    )
+
+    assert parsed["gender_target"] == "KIDS"
+    assert parsed["brand"] == "노브랜드"
 
 
 def test_integer_micro_usd_cost_and_decimal_conversion() -> None:

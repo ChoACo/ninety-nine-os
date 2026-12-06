@@ -29,7 +29,32 @@ def test_mission_control_inserts_inventory_matrix_before_studio_and_optimization
     assert window.stack.widget(1) is window.inventory_matrix
     assert window.stack.widget(2) is window.studio
     assert window.stack.widget(6) is window.optimization
+    assert window.optimization.force_diagnose_button.text() == "⚡ 강제 진단 (수정일 무시)"
     window.close()
+    _ = qapp
+
+
+def test_forced_diagnosis_button_runs_its_dedicated_command(
+    qapp: object, ledger_db: object
+) -> None:
+    calls: list[str] = []
+    center = OptimizationCenter(
+        ledger_db,  # type: ignore[arg-type]
+        diagnose_command=lambda: calls.append("normal") or [],
+        forced_diagnose_command=lambda: calls.append("forced") or [],
+    )
+
+    assert center.force_diagnose_button.isEnabled()
+    center.force_diagnose_button.click()
+    for _ in range(500):
+        QTest.qWait(10)
+        if center._active_task is None:
+            break
+    else:
+        raise AssertionError("Forced optimization diagnosis did not finish")
+
+    assert calls == ["forced"]
+    center.close()
     _ = qapp
 
 
