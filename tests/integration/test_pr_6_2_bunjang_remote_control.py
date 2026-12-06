@@ -45,11 +45,14 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_MODAL_CLOSE_SELECTOR,
     PROSHOP_SAVE_DONE_LABEL,
     PROSHOP_SIZE_DONE_LABEL,
+    PROSHOP_SIZE_EDIT_LABEL,
+    PROSHOP_SIZE_EMPTY_LABEL,
     PROSHOP_SIZE_LISTBOX_SELECTOR,
     PROSHOP_SIZE_MODAL_HEADING,
     PROSHOP_SIZE_OPTIONS_SELECTOR,
     PROSHOP_SIZE_PICK_DONE_LABEL,
     PROSHOP_SIZE_TRIGGER_SELECTOR,
+    PROSHOP_SIZE_UNSUPPORTED_NOTICE,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
@@ -94,6 +97,8 @@ class _ProshopRow:
     images: list[str]
     hidden: bool
     size: str = "Free"
+    size_button: str | None = "수정"
+    size_supported: bool = True
     views: int = 0
     registered_at: str = ""
     modified_at: str = ""
@@ -175,6 +180,7 @@ class _ProshopPage:
                         if len(cells) > 8
                         else "Free"
                     ),
+                    size_button="수정",
                     views=(
                         int(cells[9].get_text(strip=True))
                         if len(cells) > 9 and cells[9].get_text(strip=True).isdigit()
@@ -234,6 +240,7 @@ class _ProshopPage:
         self.normal_view_description_text = normal_view_description_text
         self.modal_size = ""
         self.pending_modal_size = ""
+        self.size_modal_unsupported = False
         self.size_trigger_render_delay_ms = size_trigger_render_delay_ms
         self.size_options_render_delay_ms = size_options_render_delay_ms
         self.size_trigger_remaining_ms = 0
@@ -516,11 +523,13 @@ class _ProshopLocator:
         kind: str,
         target: Any = None,
         index: int | None = None,
+        name: str | None = None,
     ) -> None:
         self.page = page
         self.kind = kind
         self.target = target
         self.index = index
+        self.name = name
 
     @property
     def first(self) -> _ProshopLocator:
@@ -623,8 +632,10 @@ class _ProshopLocator:
             return int(self.target.hidden)
         if self.kind == "visible_text_action":
             return int(not self.target.hidden)
-        if self.kind in {"이미지_edit", "상품 설명_edit", "상세정보_edit"}:
+        if self.kind in {"이미지_edit", "상품 설명_edit"}:
             return 1
+        if self.kind == "상세정보_edit":
+            return int(self.target.size_button == self.name)
         if self.kind == "description_textarea":
             return int(self.page.modal == "description")
         if self.kind == "image_delete_buttons":
@@ -642,16 +653,19 @@ class _ProshopLocator:
         if self.kind == "size_trigger":
             return int(
                 self.page.modal == "size"
+                and not self.page.size_modal_unsupported
                 and self.page.size_trigger_remaining_ms == 0
             )
         if self.kind == "size_listbox":
             return int(
                 self.page.modal == "size"
+                and not self.page.size_modal_unsupported
                 and self.page.size_options_remaining_ms == 0
             )
         if self.kind == "size_options":
             return int(
                 self.page.modal == "size"
+                and not self.page.size_modal_unsupported
                 and self.page.size_options_remaining_ms == 0
             ) * len(self.page.size_options)
         if self.kind == "size_option":
@@ -677,6 +691,10 @@ class _ProshopLocator:
         if self.kind == "text":
             if self.target == "이대로 나가면 입력한 정보가 모두 사라져요.":
                 return int(self.page.leave_confirm_visible)
+            if self.target == PROSHOP_SIZE_UNSUPPORTED_NOTICE:
+                return int(
+                    self.page.modal == "size" and self.page.size_modal_unsupported
+                )
             return 1
         raise AssertionError(f"count unsupported for {self.kind}")
 
@@ -695,9 +713,9 @@ class _ProshopLocator:
         if name == PROSHOP_IMAGE_DONE_LABEL:
             return self.page.modal == "image"
         if name == PROSHOP_SIZE_PICK_DONE_LABEL:
-            return self.page.modal == "size"
+            return self.page.modal == "size" and not self.page.size_modal_unsupported
         if name == PROSHOP_SIZE_DONE_LABEL:
-            return self.page.modal == "size"
+            return self.page.modal == "size" and not self.page.size_modal_unsupported
         if name == PROSHOP_HIDE_CONFIRM_LABEL:
             return self.page.modal == "hide-confirm"
         if name == PROSHOP_SAVE_DONE_LABEL:
@@ -760,8 +778,13 @@ class _ProshopLocator:
             if name == HIDDEN_STATUS_LABEL:
                 return _ProshopLocator(self.page, "visible_text_action", self.target)
             raise AssertionError(f"Uncaptured hidden-action button name: {name}")
-        if label == "상세정보" and name == "수정":
-            return _ProshopLocator(self.page, "상세정보_edit", self.target)
+        if label == "상세정보" and name in {
+            PROSHOP_SIZE_EDIT_LABEL,
+            PROSHOP_SIZE_EMPTY_LABEL,
+        }:
+            return _ProshopLocator(
+                self.page, "상세정보_edit", self.target, name=name
+            )
         if name != "수정":
             raise AssertionError(f"Uncaptured scoped button name: {name}")
         if label not in {"이미지", "상품 설명"}:
@@ -881,12 +904,14 @@ class _ProshopLocator:
             self.page.modal_row = self.target
             self.page.modal_size = self.target.size
             self.page.pending_modal_size = self.target.size
+            self.page.size_modal_unsupported = not self.target.size_supported
             self.page.size_trigger_remaining_ms = (
                 self.page.size_trigger_render_delay_ms
             )
             self.page.size_options_remaining_ms = (
                 self.page.size_options_render_delay_ms
             )
+            self.page.events.append(f"size-button:{self.name}")
             self.page.events.append("size-modal-open")
             return
         if self.kind != "role_button":
@@ -2611,6 +2636,240 @@ def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:
     assert page.events.index("size-option:2XL") < page.events.index("size-pick-done")
     assert page.events.index("size-pick-done") < page.events.index("size-done")
     assert page.waited_ms >= 1_000
+
+
+def test_proshop_size_unsupported_row_skips_size_but_updates_other_fields() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-no-size-button",
+        sku_code="BJ-PROSHOP-NO-SIZE-BUTTON",
+        content_uid="proshop-no-size-button-content",
+        state=SkuState.LISTED,
+        title="Updated jacket title",
+        brand="Fixture brand",
+        category="자켓",
+        size="XXL",
+        description="Updated description with enough characters to pass validation.",
+        base_list_price_krw=42_000,
+        attributes={"hashtags": ["새태그", "두번째태그"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-no-size-button",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].size_button = None
+    page.server_rows[0].size_button = None
+    original_tags = list(page.all_rows[0].tags)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    row = page.all_rows[0]
+    assert outcome.succeeded and outcome.verified
+    assert row.title == "Updated jacket title"
+    assert row.price == "42,000"
+    assert row.description == sku.description
+    assert row.tags != original_tags
+    assert "size-modal-open" not in page.events
+
+
+def test_proshop_empty_size_uses_input_button_and_saves_modal() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-empty-size",
+        sku_code="BJ-PROSHOP-EMPTY-SIZE",
+        content_uid="proshop-empty-size-content",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        size="XXL",
+        description="Fixture product description, long enough for Proshop.",
+        base_list_price_krw=31_000,
+        attributes={"hashtags": ["태그하나", "태그둘"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-empty-size",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].size = ""
+    page.all_rows[0].size_button = PROSHOP_SIZE_EMPTY_LABEL
+    page.server_rows[0].size = ""
+    page.server_rows[0].size_button = PROSHOP_SIZE_EMPTY_LABEL
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].size == "2XL"
+    assert f"size-button:{PROSHOP_SIZE_EMPTY_LABEL}" in page.events
+    assert "size-modal-open" in page.events
+    assert "size-pick-done" in page.events
+    assert "size-done" in page.events
+
+
+def test_proshop_size_unsupported_modal_is_closed_without_aborting_row() -> None:
+    sku = Sku(
+        sku_id="sku-proshop-unsupported-size-modal",
+        sku_code="BJ-PROSHOP-UNSUPPORTED-SIZE-MODAL",
+        content_uid="proshop-unsupported-size-modal-content",
+        state=SkuState.LISTED,
+        title="Fixture jacket",
+        brand="Fixture brand",
+        category="자켓",
+        size="XXL",
+        description="Updated description with enough characters to pass validation.",
+        base_list_price_krw=33_000,
+        attributes={"hashtags": ["새태그", "두번째태그"]},
+    )
+    listing = ChannelListing(
+        listing_id="listing-proshop-unsupported-size-modal",
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    for row in (page.all_rows[0], page.server_rows[0]):
+        row.size = ""
+        row.size_button = PROSHOP_SIZE_EMPTY_LABEL
+        row.size_supported = False
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_listing_full(listing, sku, (), update_images=False)
+
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].title == "Fixture jacket"
+    assert page.all_rows[0].price == "33,000"
+    assert page.all_rows[0].description == sku.description
+    assert "size-modal-open" in page.events
+    assert "modal-close" in page.events
+    assert page.modal is None
+    assert "size-pick-done" not in page.events
+
+
+def test_proshop_row_failure_does_not_abort_other_rows_on_page(ledger_db: Any) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    for index, pid in enumerate(
+        ("900000001", "900000002", "900000003"), start=1
+    ):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db,
+            suffix=f"ROW-ISOLATE-{index}",
+            remote_id=pid,
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=3)
+    third_row = deepcopy(page.all_rows[0])
+    third_row.pid = "900000003"
+    third_row.title = "Third fixture product"
+    page.all_rows[1].pid = "900000002"
+    page.all_rows.append(third_row)
+    page.server_rows = deepcopy(page.all_rows)
+
+    class FirstRowFailsAdapter(BunjangAdapter):
+        def _edit_proshop_row(
+            self,
+            active_page: Any,
+            row: Any,
+            columns: Mapping[str, int],
+            prepared: Any,
+        ) -> bool:
+            if prepared.remote_id == "900000001":
+                raise RuntimeError("injected row failure")
+            return super()._edit_proshop_row(active_page, row, columns, prepared)
+
+    adapter = FirstRowFailsAdapter(transport=cast(Any, _ProshopTransport(page)))
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(
+            BunjangEditItem(listing=listing, sku=sku)
+            for sku, listing in entries
+        )
+    )
+
+    assert outcomes[entries[0][0].sku_id].succeeded is False
+    assert outcomes[entries[0][0].sku_id].reconcile_required is True
+    assert outcomes[entries[1][0].sku_id].succeeded is True
+    assert outcomes[entries[2][0].sku_id].succeeded is True
+    assert page.all_rows[1].title == entries[1][0].title
+    assert page.all_rows[2].title == entries[2][0].title
+    assert page.save_clicks == 1
+    assert page.last_save_response is not None
+    saved_pids = {
+        str(record["pid"])
+        for record in page.last_save_response.request.post_data_json
+    }
+    assert saved_pids == {"900000002", "900000003"}
+
+
+def test_proshop_page_save_failure_recovers_for_later_pages(ledger_db: Any) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    pids = ("900000011", "900000012", "900000013", "900000014")
+    for index, pid in enumerate(pids, start=1):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db,
+            suffix=f"SAVE-RECOVERY-{index}",
+            remote_id=pid,
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=2)
+    page.all_rows[0].pid = pids[0]
+    page.all_rows[1].pid = pids[1]
+    for index, pid in enumerate(pids[2:], start=2):
+        row = deepcopy(page.all_rows[index % 2])
+        row.pid = pid
+        row.title = f"Later page fixture {index}"
+        page.all_rows.append(row)
+    page.server_rows = deepcopy(page.all_rows)
+
+    class FirstPageSaveFailsAdapter(BunjangAdapter):
+        save_calls = 0
+
+        def _save_proshop_edit_page(self, active_page: Any, page_items: Any) -> None:
+            self.save_calls += 1
+            if self.save_calls == 1:
+                raise RuntimeError("injected page save failure")
+            super()._save_proshop_edit_page(active_page, page_items)
+
+    adapter = FirstPageSaveFailsAdapter(
+        transport=cast(Any, _ProshopTransport(page))
+    )
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(
+            BunjangEditItem(listing=listing, sku=sku)
+            for sku, listing in entries
+        )
+    )
+
+    assert outcomes[entries[0][0].sku_id].reconcile_required is True
+    assert outcomes[entries[1][0].sku_id].reconcile_required is True
+    assert outcomes[entries[2][0].sku_id].succeeded is True
+    assert outcomes[entries[3][0].sku_id].succeeded is True
+    assert adapter.save_calls == 2
+    assert page.save_clicks == 1
+    assert page.last_save_response is not None
+    assert {
+        str(record["pid"])
+        for record in page.last_save_response.request.post_data_json
+    } == set(pids[2:])
 
 
 def test_size_modal_close_confirms_discard_with_leave_button() -> None:

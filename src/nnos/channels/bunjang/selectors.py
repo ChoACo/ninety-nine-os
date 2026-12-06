@@ -68,13 +68,17 @@ PROSHOP_TAG_BUTTON_SELECTOR = 'button[type="button"]'
 PROSHOP_TAG_INPUT_SELECTOR = (
     'input[type="text"][name="keyword"][placeholder="태그입력"][maxlength="9"]'
 )
-PROSHOP_MODAL_CLOSE_SELECTOR = 'button[area-label="닫기"]'
+# Live DOM uses the site's ``area-label`` typo; keep ``aria-label`` for older captures.
+PROSHOP_MODAL_CLOSE_SELECTOR = (
+    'button[area-label="닫기"], button[aria-label="닫기"]'
+)
 PROSHOP_SIZE_MODAL_HEADING = "상세 정보 입력"
+PROSHOP_SIZE_EDIT_LABEL = "수정"
+PROSHOP_SIZE_EMPTY_LABEL = "입력"
+PROSHOP_SIZE_UNSUPPORTED_NOTICE = "이 카테고리는 입력할 상세 정보가 없어요."
 PROSHOP_SIZE_TRIGGER_SELECTOR = '#option-modal-form button.select-trigger-button'
 PROSHOP_SIZE_LISTBOX_SELECTOR = '#option-modal-form [role="listbox"]'
-PROSHOP_SIZE_OPTIONS_SELECTOR = (
-    '#option-modal-form [role="listbox"] label.checkbox'
-)
+PROSHOP_SIZE_OPTIONS_SELECTOR = '#option-modal-form [role="listbox"] label.checkbox'
 PROSHOP_SIZE_PICK_DONE_LABEL = "선택 완료"
 PROSHOP_SIZE_DONE_LABEL = "수정 완료"
 PROSHOP_SAVE_DONE_LABEL = "저장완료"
@@ -127,11 +131,14 @@ __all__ = [
     "PROSHOP_TAG_INPUT_SELECTOR",
     "PROSHOP_MODAL_CLOSE_SELECTOR",
     "PROSHOP_SIZE_DONE_LABEL",
+    "PROSHOP_SIZE_EDIT_LABEL",
+    "PROSHOP_SIZE_EMPTY_LABEL",
     "PROSHOP_SIZE_LISTBOX_SELECTOR",
     "PROSHOP_SIZE_MODAL_HEADING",
     "PROSHOP_SIZE_OPTIONS_SELECTOR",
     "PROSHOP_SIZE_PICK_DONE_LABEL",
     "PROSHOP_SIZE_TRIGGER_SELECTOR",
+    "PROSHOP_SIZE_UNSUPPORTED_NOTICE",
     "PROSHOP_SAVE_DONE_LABEL",
     "PROSHOP_TITLE_SEARCH_INPUT_SELECTOR",
     "PROSHOP_HIDDEN_ACTION_COLUMN_LABEL",

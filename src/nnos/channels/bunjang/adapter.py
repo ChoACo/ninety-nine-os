@@ -74,11 +74,14 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_PRODUCTS_API_PATH,
     PROSHOP_SAVE_DONE_LABEL,
     PROSHOP_SIZE_DONE_LABEL,
+    PROSHOP_SIZE_EDIT_LABEL,
+    PROSHOP_SIZE_EMPTY_LABEL,
     PROSHOP_SIZE_LISTBOX_SELECTOR,
     PROSHOP_SIZE_MODAL_HEADING,
     PROSHOP_SIZE_OPTIONS_SELECTOR,
     PROSHOP_SIZE_PICK_DONE_LABEL,
     PROSHOP_SIZE_TRIGGER_SELECTOR,
+    PROSHOP_SIZE_UNSUPPORTED_NOTICE,
     PROSHOP_TAG_BUTTON_SELECTOR,
     PROSHOP_TAG_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
@@ -101,6 +104,7 @@ IMAGE_BATCH_LIMIT = 500
 IMAGE_BATCH_MAX_BYTES = 35 * 1024 * 1024
 CDP_FILE_TRANSFER_MAX_BYTES = 50 * 1024 * 1024
 MAX_MANAGE_PAGES = 1_000
+MAX_PAGE_SAVE_RESTARTS = 3
 IMPORT_TIMEOUT_MS = 90_000
 IMAGE_UPLOAD_TIMEOUT_MS = 90_000
 QUEUE_EMPTY_TIMEOUT_MS = 120_000
@@ -927,27 +931,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     try:
                         # Select the actual all-status option exactly once. It
                         # exposes hidden and visible products in one PID scan.
-                        page.goto(BUNJANG_MANAGE_URL)
-                        self._wait_for_hidden_status_filter(page)
-                        has_results = self._select_manage_hidden_filter(
-                            page, status_label
-                        )
-                        if not has_results:
+                        columns = self._open_proshop_edit_mode(page, status_label)
+                        if columns is None:
                             continue
-
-                        edit_button = page.get_by_role(
-                            "button", name=EDIT_MODE_LABEL, exact=True
-                        )
-                        exit_button = page.get_by_role(
-                            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
-                        )
-                        if edit_button.count() == 1:
-                            edit_button.click()
-                        elif exit_button.count() != 1:
-                            raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
-                        self._wait_for_visible_heading(page, "상품 등록/조회/수정")
-                        self._wait_for_edit_mode(page)
-                        columns = self._manage_edit_columns(page)
 
                         previous_signature: tuple[str, ...] | None = None
                         title_search_pids: dict[str, set[str]] = {}
@@ -972,11 +958,15 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         title_search_index = 0
                         title_search_active = bool(title_searches)
                         pagination_steps = 0
+                        page_save_restarts = 0
                         if len(pending) > PROSHOP_TITLE_SEARCH_MAX_ITEMS:
                             self._clear_manage_product_title_search(page)
-                        for _iteration in range(
-                            MAX_MANAGE_PAGES + len(title_searches) + 1
-                        ):
+                        max_scan_iterations = (
+                            MAX_MANAGE_PAGES * (MAX_PAGE_SAVE_RESTARTS + 1)
+                            + len(title_searches)
+                            + 1
+                        )
+                        for _iteration in range(max_scan_iterations):
                             used_title_search = False
                             search_title: str | None = None
                             if title_search_active:
@@ -1056,61 +1046,135 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     for prepared in page_items
                                 }
                                 changed_page_items: list[_PreparedBunjangEdit] = []
+                                verified_page_items: list[_PreparedBunjangEdit] = []
                                 for prepared in page_items:
-                                    row = self._find_manage_row(
-                                        page, prepared.remote_id, columns
-                                    )
-                                    if row is None:
-                                        raise RuntimeError(
-                                            f"현재 페이지의 PID {prepared.remote_id} 행을 "
-                                            "다시 찾지 못했습니다."
+                                    try:
+                                        row = self._find_manage_row(
+                                            page, prepared.remote_id, columns
                                         )
-                                    if self._edit_proshop_row(
-                                        page, row, columns, prepared
-                                    ):
-                                        changed_page_items.append(prepared)
+                                        if row is None:
+                                            raise RuntimeError(
+                                                f"현재 페이지의 PID {prepared.remote_id} 행을 "
+                                                "다시 찾지 못했습니다."
+                                            )
+                                        if self._edit_proshop_row(
+                                            page, row, columns, prepared
+                                        ):
+                                            changed_page_items.append(prepared)
+                                        verified_page_items.append(prepared)
+                                    except Exception as row_exc:
+                                        self._recover_after_proshop_row_failure(page)
+                                        outcomes[prepared.item.sku.sku_id] = (
+                                            MutationOutcome.quarantine_reconcile(
+                                                remote_listing_id=prepared.remote_id,
+                                                error_detail=(
+                                                    "번개장터 프로상점 행 수정 실패 "
+                                                    f"(PID {prepared.remote_id}): {row_exc}"
+                                                ),
+                                                forensic_bundle=self._mutation_forensics(
+                                                    "bunjang_proshop_edit_row_failed"
+                                                ),
+                                                metadata={"save_attempted": False},
+                                            )
+                                        )
+                                        pending.pop(prepared.remote_id, None)
                                 self._select_only_edit_rows(
                                     page, columns, changed_page_items
                                 )
-                                if changed_page_items:
-                                    page_save_attempted = True
-                                    self._save_proshop_edit_page(
-                                        page, changed_page_items
-                                    )
-                                    if used_title_search and search_title is not None:
-                                        changed_titles = {
-                                            prepared.title
-                                            for prepared in changed_page_items
-                                            if prepared.title != search_title
-                                        }
-                                        if changed_titles:
-                                            page_titles = {
+                                try:
+                                    if changed_page_items:
+                                        page_save_attempted = True
+                                        self._save_proshop_edit_page(
+                                            page, changed_page_items
+                                        )
+                                        if used_title_search and search_title is not None:
+                                            changed_titles = {
                                                 prepared.title
-                                                for prepared in page_items
+                                                for prepared in changed_page_items
+                                                if prepared.title != search_title
                                             }
-                                            if len(changed_titles) == 1 and (
-                                                page_titles == changed_titles
-                                            ):
-                                                updated_title = next(
-                                                    iter(changed_titles)
-                                                )
-                                                if not self._search_manage_product_title(
-                                                    page, updated_title
+                                            if changed_titles:
+                                                page_titles = {
+                                                    prepared.title
+                                                    for prepared in verified_page_items
+                                                }
+                                                if len(changed_titles) == 1 and (
+                                                    page_titles == changed_titles
                                                 ):
+                                                    updated_title = next(
+                                                        iter(changed_titles)
+                                                    )
+                                                    if not self._search_manage_product_title(
+                                                        page, updated_title
+                                                    ):
+                                                        self._clear_manage_product_title_search(
+                                                            page
+                                                        )
+                                                else:
                                                     self._clear_manage_product_title_search(
                                                         page
                                                     )
-                                            else:
-                                                self._clear_manage_product_title_search(
-                                                    page
-                                                )
-                                    self._verify_proshop_page(
-                                        page, columns, page_items, before_hidden
+                                        self._verify_proshop_page(
+                                            page,
+                                            columns,
+                                            verified_page_items,
+                                            before_hidden,
+                                        )
+                                    else:
+                                        self._verify_proshop_inline_rows(
+                                            page,
+                                            columns,
+                                            verified_page_items,
+                                            before_hidden,
+                                        )
+                                except Exception as save_exc:
+                                    if not changed_page_items:
+                                        raise
+                                    page_save_restarts += 1
+                                    self._dismiss_proshop_save_confirmation(page)
+                                    failed_pids = ", ".join(
+                                        prepared.remote_id
+                                        for prepared in verified_page_items
                                     )
-                                else:
-                                    self._verify_proshop_inline_rows(
-                                        page, columns, page_items, before_hidden
+                                    error = (
+                                        "번개장터 프로상점 페이지 일괄 저장 실패 "
+                                        f"(PID {failed_pids}): "
+                                        f"{save_exc}"
                                     )
+                                    for failed in verified_page_items:
+                                        outcomes[failed.item.sku.sku_id] = (
+                                            MutationOutcome.quarantine_reconcile(
+                                                remote_listing_id=failed.remote_id,
+                                                error_detail=error,
+                                                forensic_bundle=self._mutation_forensics(
+                                                    "bunjang_proshop_page_save_failed"
+                                                ),
+                                                metadata={
+                                                    "save_attempted": page_save_attempted
+                                                },
+                                            )
+                                        )
+                                        pending.pop(failed.remote_id, None)
+                                    if page_save_restarts > MAX_PAGE_SAVE_RESTARTS:
+                                        raise RuntimeError(
+                                            "프로상점 페이지 저장 복구 재시도 한도 초과"
+                                        ) from save_exc
+                                    page.goto(BUNJANG_MANAGE_URL)
+                                    columns = self._open_proshop_edit_mode(
+                                        page, status_label
+                                    )
+                                    if columns is None:
+                                        raise RuntimeError(
+                                            "페이지 저장 실패 후 목록 복구 결과가 비어 있습니다."
+                                        ) from save_exc
+                                    previous_signature = None
+                                    title_search_pids = {}
+                                    title_searches = []
+                                    title_search_index = 0
+                                    title_search_active = False
+                                    pagination_steps = 0
+                                    page_save_attempted = False
+                                    continue
                                 changed_remote_ids = {
                                     prepared.remote_id
                                     for prepared in changed_page_items
@@ -1141,17 +1205,20 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                             not in changed_remote_ids,
                                         },
                                     )
-                                    for prepared in page_items
+                                    for prepared in verified_page_items
                                 }
                                 if page_saved_callback is not None:
                                     callback_result = page_saved_callback(
-                                        tuple(prepared.item for prepared in page_items),
+                                        tuple(
+                                            prepared.item
+                                            for prepared in verified_page_items
+                                        ),
                                         page_outcomes,
                                     )
                                     if callback_result is not None:
                                         page_outcomes = dict(callback_result)
                                 outcomes.update(page_outcomes)
-                                for prepared in page_items:
+                                for prepared in verified_page_items:
                                     pending.pop(prepared.remote_id, None)
                                 page_save_attempted = False
 
@@ -1231,6 +1298,24 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     )
                 pending.clear()
         return outcomes
+
+    def _open_proshop_edit_mode(
+        self, page: Any, status_label: str
+    ) -> dict[str, int] | None:
+        """Open a filtered manage list in edit mode and verify its columns."""
+        page.goto(BUNJANG_MANAGE_URL)
+        self._wait_for_hidden_status_filter(page)
+        if not self._select_manage_hidden_filter(page, status_label):
+            return None
+        edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+        exit_button = page.get_by_role("button", name=EDIT_MODE_EXIT_LABEL, exact=True)
+        if edit_button.count() == 1:
+            edit_button.click()
+        elif exit_button.count() != 1:
+            raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
+        self._wait_for_visible_heading(page, "상품 등록/조회/수정")
+        self._wait_for_edit_mode(page)
+        return self._manage_edit_columns(page)
 
     @staticmethod
     def _manage_edit_columns(page: Any) -> dict[str, int]:
@@ -1505,12 +1590,14 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 changed = True
 
         if "상세정보" in columns:
-            size_cell = self._scroll_manage_cell(row, columns["상세정보"])
-            current_size = self._displayed_proshop_size(size_cell.inner_text())
-            expected_size = self._normalize_proshop_size(prepared.item.sku.size)
-            if current_size != expected_size:
-                if self._edit_proshop_size(page, size_cell, expected_size):
-                    changed = True
+            raw_size = str(prepared.item.sku.size).strip()
+            if raw_size:
+                size_cell = self._scroll_manage_cell(row, columns["상세정보"])
+                current_size = self._displayed_proshop_size(size_cell.inner_text())
+                expected_size = self._normalize_proshop_size(raw_size)
+                if current_size != expected_size:
+                    if self._edit_proshop_size(page, size_cell, expected_size):
+                        changed = True
 
         tag_cell = cells.nth(columns["검색태그"])
         current_tags = self._tag_button_values(tag_cell)
@@ -1635,16 +1722,43 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         return cls._normalize_proshop_size(displayed)
 
     def _edit_proshop_size(self, page: Any, size_cell: Any, expected_size: str) -> bool:
-        edit = size_cell.get_by_role("button", name="수정", exact=True)
+        if not str(expected_size).strip():
+            return False
+
+        # Live rows show ``수정`` when a size exists and ``입력`` when it does not.
+        edit = size_cell.get_by_role(
+            "button", name=PROSHOP_SIZE_EDIT_LABEL, exact=True
+        )
+        if edit.count() == 0:
+            edit = size_cell.get_by_role(
+                "button", name=PROSHOP_SIZE_EMPTY_LABEL, exact=True
+            )
+        if edit.count() == 0:
+            # The category exposes no size control in its 상세정보 cell.
+            return False
         if edit.count() != 1:
-            raise RuntimeError("상세정보 열의 사이즈 수정 버튼을 찾지 못했습니다.")
+            raise RuntimeError("상세정보 열의 사이즈 열기 버튼을 정확히 하나 찾지 못했습니다.")
         edit.click()
         self._wait_for_visible_heading(page, PROSHOP_SIZE_MODAL_HEADING)
 
         trigger = page.locator(PROSHOP_SIZE_TRIGGER_SELECTOR)
-        trigger.first.wait_for(state="visible", timeout=10_000)
-        if trigger.count() != 1:
+        unsupported_notice = page.get_by_text(
+            PROSHOP_SIZE_UNSUPPORTED_NOTICE, exact=True
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if trigger.count() == 1:
+                break
+            if unsupported_notice.count() == 1 and unsupported_notice.is_visible():
+                # Verified live category response: the modal has no size controls.
+                self._close_proshop_modal(page, PROSHOP_SIZE_MODAL_HEADING)
+                return False
+            page.wait_for_timeout(self._poll_interval_ms)
+        if trigger.count() == 0:
             raise RuntimeError("상세 정보 입력 모달의 사이즈 드롭다운을 찾지 못했습니다.")
+        if trigger.count() != 1:
+            raise RuntimeError("상세 정보 입력 모달의 사이즈 드롭다운이 여러 개입니다.")
+
         listbox = page.locator(PROSHOP_SIZE_LISTBOX_SELECTOR)
         options = page.locator(PROSHOP_SIZE_OPTIONS_SELECTOR)
         if listbox.count() != 1 or not listbox.is_visible():
@@ -1872,6 +1986,35 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 cancel.click()
         except Exception:
             pass
+
+    def _recover_after_proshop_row_failure(self, page: Any) -> None:
+        """Dismiss a row's open modal/leave prompt without disturbing other rows."""
+        headings = (
+            PROSHOP_DESCRIPTION_MODAL_HEADING,
+            PROSHOP_IMAGE_MODAL_HEADING,
+            PROSHOP_SIZE_MODAL_HEADING,
+        )
+        for heading in headings:
+            try:
+                modal_heading = page.get_by_role("heading", name=heading, exact=True)
+                if modal_heading.count() == 1 and modal_heading.is_visible():
+                    self._close_proshop_modal(page, heading)
+            except Exception:
+                # Continue to the direct close/leave fallback below.
+                pass
+        try:
+            close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
+            if close.count() == 1 and close.is_visible():
+                close.click()
+        except Exception:
+            pass
+        try:
+            leave = page.get_by_role("button", name="나가기", exact=True)
+            if leave.count() == 1 and leave.is_visible():
+                leave.click()
+        except Exception:
+            pass
+        self._dismiss_proshop_save_confirmation(page)
 
     def _verify_proshop_page(
         self,
