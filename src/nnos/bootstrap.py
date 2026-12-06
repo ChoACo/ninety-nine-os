@@ -70,6 +70,7 @@ from nnos.domain.media_order import (
 from nnos.domain.normalization import (
     canonical_brand,
     enforce_size_measurement_evidence,
+    normalize_exact_match_title,
     normalize_product_title,
     preserve_printed_size,
     remove_title_color_words,
@@ -569,7 +570,7 @@ class NnosRuntime:
             targets = listings.list_sync_targets(
                 channel_code=ChannelCode.BUNJANG,
                 account_id=candidate.account_id,
-                statuses=frozenset({ListingStatus.ACTIVE}),
+                statuses=frozenset({ListingStatus.ACTIVE, ListingStatus.DELISTED}),
             )
             targets_by_adapter.append((candidate, targets))
 
@@ -609,6 +610,17 @@ class NnosRuntime:
                     account_id=adapter.account_id,
                     remote_listing_id=signal.remote_listing_id,
                 )
+                if listing is None and signal.sku_id:
+                    fallback_listings = [
+                        candidate_listing
+                        for candidate_listing in listings.list_for_sku(signal.sku_id)
+                        if candidate_listing.channel_code == ChannelCode.BUNJANG
+                        and candidate_listing.account_id == adapter.account_id
+                        and candidate_listing.listing_status
+                        in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+                    ]
+                    if len(fallback_listings) == 1:
+                        listing = fallback_listings[0]
                 if listing is None:
                     continue
                 outcome = self.cross_channel_lock.handle_sold_signal(signal)
@@ -764,6 +776,199 @@ class NnosRuntime:
                 garment_season=metadata["garment_season"],
             )
 
+    @staticmethod
+    def _match_bunjang_unlinked_products(
+        local_skus: Sequence[Sku],
+        remote_products: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[Sku, Mapping[str, Any]]]:
+        """Return only title-exact one-to-one candidates, using price to break ties."""
+        local_by_title: dict[str, list[Sku]] = {}
+        remote_by_title: dict[str, list[Mapping[str, Any]]] = {}
+        for sku in local_skus:
+            title = normalize_exact_match_title(sku.title)
+            if title:
+                local_by_title.setdefault(title, []).append(sku)
+        for product in remote_products:
+            remote_id = str(product.get("remote_listing_id") or "").strip()
+            title_value = product.get("bunjang_remote_title")
+            hidden = product.get("bunjang_hidden")
+            price = product.get("bunjang_remote_price_krw")
+            if (
+                not remote_id
+                or not isinstance(title_value, str)
+                or not isinstance(hidden, bool)
+                or not isinstance(price, int)
+                or isinstance(price, bool)
+            ):
+                continue
+            title = normalize_exact_match_title(title_value)
+            if title:
+                remote_by_title.setdefault(title, []).append(product)
+
+        matches: list[tuple[Sku, Mapping[str, Any]]] = []
+        for title, candidates in local_by_title.items():
+            remote = remote_by_title.get(title, [])
+            if len(candidates) == 1 and len(remote) == 1:
+                matches.append((candidates[0], remote[0]))
+                continue
+            edges: list[tuple[Sku, Mapping[str, Any]]] = []
+            local_degrees: dict[str, int] = {}
+            remote_degrees: dict[str, int] = {}
+            for sku in candidates:
+                for product in remote:
+                    price = product.get("bunjang_remote_price_krw")
+                    if (
+                        isinstance(price, int)
+                        and not isinstance(price, bool)
+                        and sku.base_list_price_krw == price
+                    ):
+                        remote_id = str(product.get("remote_listing_id") or "")
+                        edges.append((sku, product))
+                        local_degrees[sku.sku_id] = local_degrees.get(sku.sku_id, 0) + 1
+                        remote_degrees[remote_id] = remote_degrees.get(remote_id, 0) + 1
+            matches.extend(
+                (sku, product)
+                for sku, product in edges
+                if local_degrees[sku.sku_id] == 1
+                and remote_degrees[str(product.get("remote_listing_id") or "")] == 1
+            )
+        return matches
+
+    def _link_bunjang_auto_match(
+        self,
+        *,
+        sku: Sku,
+        product: Mapping[str, Any],
+        account_id: str,
+        listings: ListingRepository,
+        skus: SkuRepository,
+    ) -> ChannelListing | None:
+        remote_id = str(product.get("remote_listing_id") or "").strip()
+        title = str(product.get("bunjang_remote_title") or "").strip()
+        hidden = product.get("bunjang_hidden")
+        price = product.get("bunjang_remote_price_krw")
+        if (
+            not remote_id
+            or not remote_id.isdigit()
+            or not title
+            or not isinstance(hidden, bool)
+            or not isinstance(price, int)
+            or isinstance(price, bool)
+            or price <= 0
+        ):
+            return None
+        remote_url = f"https://m.bunjang.co.kr/products/{remote_id}"
+        target_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
+        now = datetime.now(UTC).isoformat(timespec="milliseconds")
+        initial_payload: dict[str, Any] = {
+            "bunjang_auto_matched": True,
+            "bunjang_hidden": hidden,
+            "bunjang_remote_title": title,
+            "bunjang_remote_price_krw": price,
+            "bunjang_metrics_synced_at": now,
+        }
+        with self.db.write_transaction():
+            current_sku = skus.get_sku(sku.sku_id)
+            if (
+                current_sku is None
+                or current_sku.state
+                not in {SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED}
+                or str(current_sku.attributes.get("bunjang_pid") or "").strip()
+            ):
+                return None
+            if (
+                listings.find_by_remote_listing(
+                    channel_code=ChannelCode.BUNJANG,
+                    account_id=account_id,
+                    remote_listing_id=remote_id,
+                )
+                is not None
+            ):
+                return None
+            existing = [
+                listing
+                for listing in listings.list_for_sku(sku.sku_id)
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.account_id == account_id
+                and not listing.remote_listing_id
+            ]
+            if len(existing) > 1:
+                return None
+            if existing:
+                current_listing = existing[0]
+                if current_listing.listing_status not in {
+                    ListingStatus.DRAFT,
+                    ListingStatus.ACTIVE,
+                    ListingStatus.DELISTED,
+                }:
+                    return None
+                listing = listings.transition_listing(
+                    current_listing.listing_id,
+                    target_status,
+                    expected_from=current_listing.listing_status,
+                    remote_listing_id=remote_id,
+                    remote_url=remote_url,
+                    error_detail="",
+                    now=now,
+                )
+                listing = listings.update_listing(
+                    listing.listing_id,
+                    listed_price_krw=price,
+                    channel_payload={**listing.channel_payload, **initial_payload},
+                    last_synced_at=now,
+                    now=now,
+                )
+            else:
+                listing = listings.create_listing(
+                    sku_id=sku.sku_id,
+                    channel_code=ChannelCode.BUNJANG,
+                    account_id=account_id,
+                    remote_listing_id=remote_id,
+                    remote_url=remote_url,
+                    listed_price_krw=price,
+                    listing_status=target_status,
+                    channel_payload=initial_payload,
+                    last_synced_at=now,
+                    published_at=str(product.get("bunjang_registered_at") or now),
+                )
+            attributes = dict(current_sku.attributes)
+            attributes.update(
+                {
+                    "bunjang_pid": remote_id,
+                    "bunjang_hidden": hidden,
+                    "bunjang_remote_title": title,
+                    "bunjang_remote_price_krw": price,
+                    "bunjang_metrics_synced_at": now,
+                }
+            )
+            skus.update_sku(
+                current_sku.sku_id,
+                expected_lock_version=current_sku.lock_version,
+                attributes=attributes,
+            )
+            current_state = current_sku.state
+            if current_state == SkuState.PHOTOGRAPHED:
+                self.unit_of_work.transition_sku_state(
+                    current_sku.sku_id,
+                    SkuState.ANALYZED,
+                    event_type="BUNJANG_AUTO_PID_MATCH_ANALYZED",
+                    actor="bunjang_live_sync",
+                    payload={"remote_listing_id": remote_id},
+                )
+                current_state = SkuState.ANALYZED
+            if current_state == SkuState.ANALYZED:
+                self.unit_of_work.transition_sku_state(
+                    current_sku.sku_id,
+                    SkuState.LISTED,
+                    event_type="BUNJANG_AUTO_PID_MATCH_LISTED",
+                    actor="bunjang_live_sync",
+                    payload={
+                        "listing_id": listing.listing_id,
+                        "remote_listing_id": remote_id,
+                    },
+                )
+        return listing
+
     def sync_bunjang_live_listings(
         self,
         *,
@@ -784,6 +989,16 @@ class NnosRuntime:
             channel_code=ChannelCode.BUNJANG,
             statuses=frozenset(ListingStatus),
         )
+        linked_sku_ids = {
+            listing.sku_id for listing in bunjang_listings if listing.remote_listing_id
+        }
+        local_match_skus = [
+            sku
+            for state in (SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED)
+            for sku in skus.list_by_state(state)
+            if not str(sku.attributes.get("bunjang_pid") or "").strip()
+            and sku.sku_id not in linked_sku_ids
+        ]
         account_ids = {listing.account_id for listing in bunjang_listings}
         initial_default_only = not account_ids
         adapters = [
@@ -800,6 +1015,7 @@ class NnosRuntime:
         visible_count = 0
         hidden_count = 0
         unregistered_count = 0
+        auto_linked_count = 0
         unconfirmed_count = 0
         scanned_pages = 0
         scanned_rows = 0
@@ -832,10 +1048,53 @@ class NnosRuntime:
                 raise RuntimeError("번개장터 목록 스캔 결과 형식이 올바르지 않습니다.")
 
             by_pid = {
-                item.remote_listing_id: item
-                for item in account_listings
-                if item.remote_listing_id
+                item.remote_listing_id: item for item in account_listings if item.remote_listing_id
             }
+            unmatched_products = [
+                raw_product
+                for raw_product in products
+                if isinstance(raw_product, Mapping)
+                and str(raw_product.get("remote_listing_id") or "").strip()
+                and str(raw_product.get("remote_listing_id") or "").strip() not in by_pid
+            ]
+            current_candidates = [
+                sku
+                for sku in local_match_skus
+                if sku.sku_id not in linked_sku_ids
+                and not str(sku.attributes.get("bunjang_pid") or "").strip()
+                and not any(
+                    listing.remote_listing_id
+                    for listing in listings.list_for_sku(sku.sku_id)
+                    if listing.channel_code == ChannelCode.BUNJANG
+                )
+            ]
+            for sku, raw_product in self._match_bunjang_unlinked_products(
+                current_candidates, unmatched_products
+            ):
+                remote_id = str(raw_product.get("remote_listing_id") or "").strip()
+                try:
+                    auto_listing = self._link_bunjang_auto_match(
+                        sku=sku,
+                        product=raw_product,
+                        account_id=adapter.account_id,
+                        listings=listings,
+                        skus=skus,
+                    )
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "account_id": adapter.account_id,
+                            "error": (
+                                f"자동 PID 연결 실패 ({sku.sku_code}/{remote_id}): "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                        }
+                    )
+                    continue
+                if auto_listing is not None:
+                    by_pid[remote_id] = auto_listing
+                    linked_sku_ids.add(sku.sku_id)
+                    auto_linked_count += 1
             remote_pids: set[str] = set()
             for raw_product in products:
                 if not isinstance(raw_product, Mapping):
@@ -895,22 +1154,24 @@ class NnosRuntime:
                         channel_payload=payload,
                         last_synced_at=synced_at,
                     )
-                    target_status = (
-                        ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
-                    )
-                    if current.listing_status in {
-                        ListingStatus.ACTIVE,
-                        ListingStatus.DELISTED,
-                    } and current.listing_status != target_status:
+                    target_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
+                    if (
+                        current.listing_status
+                        in {
+                            ListingStatus.ACTIVE,
+                            ListingStatus.DELISTED,
+                        }
+                        and current.listing_status != target_status
+                    ):
                         listings.transition_listing(
                             current.listing_id,
                             target_status,
                             expected_from=current.listing_status,
                             error_detail="",
                         )
-                    sku = skus.get_sku(current.sku_id)
-                    if sku is not None:
-                        attributes = dict(sku.attributes)
+                    synced_sku = skus.get_sku(current.sku_id)
+                    if synced_sku is not None:
+                        attributes = dict(synced_sku.attributes)
                         attributes.update(
                             {
                                 "bunjang_hidden": hidden,
@@ -926,15 +1187,13 @@ class NnosRuntime:
                             attributes["bunjang_registered_at"] = registered
                         if isinstance(modified, str) and modified:
                             attributes["bunjang_modified_at"] = modified
-                        if isinstance(remote_price, int) and not isinstance(
-                            remote_price, bool
-                        ):
+                        if isinstance(remote_price, int) and not isinstance(remote_price, bool):
                             attributes["bunjang_remote_price_krw"] = remote_price
                         # Local title/price/description/tags are deliberately not
                         # replaced, regardless of the dirty marker.
                         skus.update_sku(
-                            sku.sku_id,
-                            expected_lock_version=sku.lock_version,
+                            synced_sku.sku_id,
+                            expected_lock_version=synced_sku.lock_version,
                             attributes=attributes,
                         )
 
@@ -942,8 +1201,7 @@ class NnosRuntime:
                 1
                 for remote_id, listing in by_pid.items()
                 if remote_id not in remote_pids
-                and listing.listing_status
-                in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+                and listing.listing_status in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
             )
             if progress_callback is not None:
                 progress_callback(
@@ -957,6 +1215,7 @@ class NnosRuntime:
             "visible_count": visible_count,
             "hidden_count": hidden_count,
             "unregistered_count": unregistered_count,
+            "auto_linked_count": auto_linked_count,
             "unconfirmed_count": unconfirmed_count,
             "scanned_pages": scanned_pages,
             "scanned_rows": scanned_rows,

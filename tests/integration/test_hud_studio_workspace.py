@@ -160,6 +160,7 @@ def test_studio_bunjang_live_sync_button_runs_background_and_refreshes_badges(
         )
         return {
             "matched_count": 1,
+            "auto_linked_count": 0,
             "visible_count": 0,
             "hidden_count": 1,
             "unregistered_count": 2,
@@ -196,7 +197,8 @@ def test_studio_bunjang_live_sync_button_runs_background_and_refreshes_badges(
     assert "87" in workspace.bunjang_sync_label.text()
     assert calls == [True]
     assert messages[-1] == (
-        "동기화 완료 · 매칭 1건 (노출 0건 / 숨김 1건) · 원장 미등록 번개 상품 2건 · "
+        "동기화 완료 · 매칭 1건 (노출 0건 / 숨김 1건) · 신규 자동 연결 0건 · "
+        "원장 미등록 번개 상품 2건 · "
         "번개 미확인(판매/삭제 추정) 3건"
     )
     workspace.close()

@@ -71,10 +71,11 @@ from nnos.channels.bunjang.selectors import (
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.catalog_copy import build_bunjang_hashtags
 from nnos.domain.entities import ChannelListing, Sku
-from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.domain.normalization import normalize_product_title
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "bunjang_proshop_edit_modals.html"
 HEADERS = (
@@ -1445,6 +1446,7 @@ def _runtime(db: Any, adapter: BunjangAdapter) -> NnosRuntime:
     runtime = NnosRuntime.__new__(NnosRuntime)
     runtime.db = db
     runtime.channel_registry = registry
+    runtime.unit_of_work = LedgerUnitOfWork(db)
     return runtime
 
 
@@ -2498,14 +2500,71 @@ def test_unhide_batch_uses_real_row_action_and_waits_for_api(
     outcome = outcomes[listing.listing_id]
     assert outcome.succeeded and outcome.verified
     assert page.all_rows[0].hidden is False
-    assert page.events.count("filter:숨김") == 2
-    assert page.events.count("filter:숨김해제") == 1
+    assert page.events.count("filter:숨김") == 1
+    assert page.events.count("filter:숨김해제") == 0
     assert page.events.count("row-unhide:900000001") == 1
     assert page.last_state_response is not None
     assert page.last_state_response.request.post_data_json == [
         {"pid": 900000001, "isHidden": False}
     ]
 
+
+def test_large_unhide_batch_reloads_rows_and_commits_each_verified_pid(
+    ledger_db: Any,
+) -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        auxiliary_table=False,
+        page_size=20,
+    )
+    template = deepcopy(page.all_rows[0])
+    target_rows: list[_ProshopRow] = []
+    listings: list[ChannelListing] = []
+    for index in range(25):
+        pid = f"970000{index:03d}"
+        row = deepcopy(template)
+        row.pid = pid
+        row.hidden = True
+        row.selected = False
+        target_rows.append(row)
+        listings.append(
+            ChannelListing(
+                listing_id=f"listing-large-unhide-{index}",
+                sku_id=f"sku-large-unhide-{index}",
+                channel_code=ChannelCode.BUNJANG,
+                account_id="default",
+                listed_price_krw=31_000,
+                listing_status=ListingStatus.DELISTED,
+                remote_listing_id=pid,
+            )
+        )
+    page.all_rows = target_rows
+    page.server_rows = deepcopy(target_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+    commits: list[str] = []
+
+    def commit_each(
+        changed: Sequence[ChannelListing],
+        outcomes: Mapping[str, MutationOutcome],
+    ) -> None:
+        assert len(changed) == 1
+        result = outcomes[changed[0].listing_id]
+        assert result.succeeded and result.verified
+        commits.append(changed[0].remote_listing_id or "")
+
+    outcomes = adapter.set_listings_hidden_batch(
+        listings,
+        hidden=False,
+        page_callback=commit_each,
+    )
+
+    assert len(outcomes) == len(listings)
+    assert all(outcome.succeeded and outcome.verified for outcome in outcomes.values())
+    assert len(commits) == len(listings)
+    assert set(commits) == {listing.remote_listing_id for listing in listings}
+    assert page.unhide_clicks == len(listings)
+    assert not any(event == "filter:숨김해제" for event in page.events)
+    assert all(not row.hidden for row in page.all_rows)
 
 def test_delete_batch_clears_zero_result_title_search_and_falls_back(
     ledger_db: Any,
@@ -2909,6 +2968,103 @@ def test_live_proshop_sync_updates_remote_metadata_without_overwriting_dirty_sku
     assert synced_sku.attributes["bunjang_hidden"] is True
     assert ListingRepository(ledger_db).get_listing(missing_listing.listing_id) is not None
 
+
+def test_live_sync_auto_links_pidless_photographed_sku_by_normalized_exact_title(
+    ledger_db: Any,
+) -> None:
+    sku = SkuRepository(ledger_db).create_sku(
+        sku_code="AUTO-LINK-MAISON",
+        content_uid="AUTO-LINK-MAISON-CONTENT",
+        state=SkuState.PHOTOGRAPHED,
+        title="Maison Kitsuné    Hoodie",
+        brand="Maison Kitsuné",
+        category="남성의류 맨투맨",
+        gender_target=GenderTarget.MEN,
+        size="M",
+        base_list_price_krw=22_000,
+    )
+
+    class UnregisteredSnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": "960000001",
+                        "bunjang_hidden": False,
+                        "bunjang_remote_title": "MAISON KITSUNE hoodie",
+                        "bunjang_remote_price_krw": 22_000,
+                        "bunjang_views": 0,
+                        "bunjang_likes": 0,
+                    }
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 1,
+            }
+
+    result = _runtime(ledger_db, UnregisteredSnapshotAdapter()).sync_bunjang_live_listings()
+
+    linked = ListingRepository(ledger_db).find_by_remote_listing(
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        remote_listing_id="960000001",
+    )
+    refreshed_sku = SkuRepository(ledger_db).get_sku(sku.sku_id)
+    assert result["auto_linked_count"] == 1, result
+    assert result["matched_count"] == 1
+    assert result["unregistered_count"] == 0
+    assert linked is not None and linked.sku_id == sku.sku_id
+    assert linked.listing_status == ListingStatus.ACTIVE
+    assert refreshed_sku is not None
+    assert refreshed_sku.state == SkuState.LISTED
+    assert refreshed_sku.attributes["bunjang_pid"] == "960000001"
+
+def test_auto_pid_match_uses_price_only_to_resolve_duplicate_titles(
+    ledger_db: Any,
+) -> None:
+    repository = SkuRepository(ledger_db)
+    first = repository.create_sku(
+        sku_code="AUTO-TITLE-PRICE-01",
+        content_uid="AUTO-TITLE-PRICE-CONTENT-01",
+        state=SkuState.ANALYZED,
+        title="Same title",
+        base_list_price_krw=10_000,
+    )
+    second = repository.create_sku(
+        sku_code="AUTO-TITLE-PRICE-02",
+        content_uid="AUTO-TITLE-PRICE-CONTENT-02",
+        state=SkuState.LISTED,
+        title="same   TITLE",
+        base_list_price_krw=20_000,
+    )
+    products = [
+        {
+            "remote_listing_id": "960000011",
+            "bunjang_remote_title": "SAME title",
+            "bunjang_remote_price_krw": 10_000,
+            "bunjang_hidden": False,
+        },
+        {
+            "remote_listing_id": "960000012",
+            "bunjang_remote_title": "Same title",
+            "bunjang_remote_price_krw": 20_000,
+            "bunjang_hidden": False,
+        },
+        {
+            "remote_listing_id": "960000013",
+            "bunjang_remote_title": "same title",
+            "bunjang_remote_price_krw": 20_000,
+            "bunjang_hidden": False,
+        },
+    ]
+
+    matches = NnosRuntime._match_bunjang_unlinked_products([first, second], products)
+
+    assert [(sku.sku_id, product["remote_listing_id"]) for sku, product in matches] == [
+        (first.sku_id, "960000011")
+    ]
 
 def test_live_proshop_sync_skips_bunjang_adapter_without_ledger_listings(
     ledger_db: Any,

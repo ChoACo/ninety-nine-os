@@ -6,7 +6,18 @@ BULK_UPLOAD_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/uplo
 # Backwards-compatible name used by channel routing and existing integrations.
 DEFAULT_BUNJANG_URL = BULK_UPLOAD_URL
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
-IMAGE_UPLOAD_POPUP_MARKER = "image-upload?from=after-excel"
+BUNJANG_ORDERING_URL = "https://seller.bunjang.co.kr/proshop/feature/ordering"
+BUNJANG_ORDERING_API_ORIGIN = "https://api.bunjang.co.kr"
+BUNJANG_ORDERING_API_PATH = "/api/order/v1/proshop/sales-orders"
+BUNJANG_ORDERING_API_SORT = "orderDoneDate,desc"
+BUNJANG_ORDERING_AUTH_HEADER = "x-bun-auth-token"
+BUNJANG_ORDERING_EMPTY_LABEL = "데이터가 존재하지 않습니다"
+BUNJANG_ORDERING_SOLD_STATUSES = frozenset(
+    {"결제완료", "배송준비", "배송중", "배송완료", "거래완료"}
+)
+# Live authenticated popup currently omits the query string when opened from the
+# bulk page; matching the observed route also accepts older query-bearing URLs.
+IMAGE_UPLOAD_POPUP_MARKER = "image-upload"
 PROSHOP_BULK_NAV_SELECTOR = 'nav a[href="/proshop/feature/mass-upload"]'
 GRID_ROWS_SELECTOR = '.ht_master table.htCore tbody tr[role="row"]'
 GRID_STATUS_CELL_SELECTOR = 'td[role="gridcell"][aria-colindex="2"]'
@@ -17,6 +28,8 @@ EXCEL_UPLOAD_INPUT_SELECTOR = 'label:has-text("엑셀 업로드") input[type="fi
 IMAGE_UPLOAD_INPUT_SELECTOR = 'label:has-text("사진추가") input[type="file"][multiple]'
 MASS_UPLOAD_HEADING = "상품 일괄등록"
 IMAGE_UPLOAD_HEADING = "이미지 통합 업로드"
+IMAGE_UPLOAD_COMPLETE_LABEL = "업로드가 완료되었습니다"
+IMAGE_UPLOAD_CLOSE_LABEL = "닫기"
 EXCEL_UPLOAD_LABEL = "엑셀 업로드"
 IMAGE_UPLOAD_LABEL = "이미지 통합 업로드"
 ADD_PHOTOS_LABEL = "사진추가"
@@ -98,6 +111,13 @@ PROSHOP_TITLE_SEARCH_MAX_ITEMS = 15
 __all__ = [
     "ADD_PHOTOS_LABEL",
     "BUNJANG_MANAGE_URL",
+    "BUNJANG_ORDERING_URL",
+    "BUNJANG_ORDERING_API_ORIGIN",
+    "BUNJANG_ORDERING_API_PATH",
+    "BUNJANG_ORDERING_API_SORT",
+    "BUNJANG_ORDERING_AUTH_HEADER",
+    "BUNJANG_ORDERING_EMPTY_LABEL",
+    "BUNJANG_ORDERING_SOLD_STATUSES",
     "BULK_UPLOAD_URL",
     "DEFAULT_BUNJANG_URL",
     "EDIT_MODE_EXIT_LABEL",
@@ -109,6 +129,8 @@ __all__ = [
     "GRID_STATUS_CELL_SELECTOR",
     "GRID_TITLE_CELL_SELECTOR",
     "IMAGE_UPLOAD_HEADING",
+    "IMAGE_UPLOAD_COMPLETE_LABEL",
+    "IMAGE_UPLOAD_CLOSE_LABEL",
     "IMAGE_UPLOAD_INPUT_SELECTOR",
     "IMAGE_UPLOAD_LABEL",
     "IMAGE_UPLOAD_POPUP_MARKER",

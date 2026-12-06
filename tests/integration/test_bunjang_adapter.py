@@ -23,6 +23,10 @@ from nnos.channels.bunjang.exporter import stage_upload_bundle
 from nnos.channels.bunjang.selectors import (
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
+    BUNJANG_ORDERING_API_ORIGIN,
+    BUNJANG_ORDERING_API_PATH,
+    BUNJANG_ORDERING_API_SORT,
+    BUNJANG_ORDERING_URL,
     DEFAULT_BUNJANG_URL,
     EDIT_MODE_LABEL,
     GRID_IMAGE_CELL_SELECTOR,
@@ -30,6 +34,8 @@ from nnos.channels.bunjang.selectors import (
     GRID_STATUS_CELL_SELECTOR,
     GRID_TITLE_CELL_SELECTOR,
     HIDE_PRODUCT_LABEL,
+    IMAGE_UPLOAD_CLOSE_LABEL,
+    IMAGE_UPLOAD_COMPLETE_LABEL,
     IMAGE_UPLOAD_INPUT_SELECTOR,
     MANAGE_CELLS_SELECTOR,
     MANAGE_HEADERS_SELECTOR,
@@ -72,6 +78,8 @@ class _Locator:
                 )
             )
         if self.role == "button":
+            if self.name == IMAGE_UPLOAD_CLOSE_LABEL:
+                return int(not self.page.is_main and self.page.image_upload_complete)
             return 1
         if self.selector == GRID_ROWS_SELECTOR:
             return self.page.total
@@ -103,6 +111,8 @@ class _Locator:
         return self
 
     def inner_text(self) -> str:
+        if self.selector == "body":
+            return self.page.body_text
         if self.selector == GRID_STATUS_CELL_SELECTOR:
             return self.page.row_status
         if self.selector == GRID_TITLE_CELL_SELECTOR:
@@ -117,7 +127,10 @@ class _Locator:
         if self.page.is_main:
             self.page.total = self.page.expected_rows
         else:
-            self.page.closed = True
+            self.page.image_upload_complete = True
+            self.page.body_text = (
+                f"{IMAGE_UPLOAD_COMPLETE_LABEL}\n1/1장\n{IMAGE_UPLOAD_CLOSE_LABEL}"
+            )
         _ = values
 
     def wait_for(self, *, state: str, timeout: int) -> None:
@@ -137,6 +150,9 @@ class _Locator:
             self.page.register_clicks += 1
             if self.page.transport.submit_empties_queue:
                 self.page.total = 0
+        elif self.role == "button" and self.name == IMAGE_UPLOAD_CLOSE_LABEL:
+            self.page.close_clicks += 1
+            self.page.closed = True
 
 
 class _CounterLocator(_Locator):
@@ -185,6 +201,9 @@ class _Page:
             else "https://seller.bunjang.co.kr/image-upload?from=after-excel"
         )
         self.closed = False
+        self.image_upload_complete = False
+        self.body_text = ""
+        self.close_clicks = 0
         self.context = self
         self.pages: list[_Page] = [self] if is_main else []
         self.register_clicks = 0
@@ -342,6 +361,43 @@ def test_measured_selectors_match_bunjang_dom_fixtures() -> None:
     )
 
 
+def test_image_upload_completion_clicks_close_and_returns_to_main_page(
+    tmp_path: Path,
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    adapter = _adapter(tmp_path, transport)
+    bundle = stage_upload_bundle(
+        (_request(image),),
+        output_root=tmp_path / "completion-stage",
+    )
+
+    adapter._upload_images(transport.page, bundle)
+
+    popup = transport.page.pages[-1]
+    assert IMAGE_UPLOAD_COMPLETE_LABEL in popup.body_text
+    assert popup.close_clicks == 1
+    assert popup.is_closed()
+    assert transport.page.register_clicks == 0
+
+def test_live_image_completion_fixture_has_exact_close_button() -> None:
+    popup = _fixture("bunjang_image_popup_complete_dom.html")
+    assert popup.find("button", string=IMAGE_UPLOAD_CLOSE_LABEL) is not None
+    assert IMAGE_UPLOAD_COMPLETE_LABEL in popup.get_text(" ", strip=True)
+    assert "1/1장" in popup.get_text(" ", strip=True)
+
+
+def test_popup_lookup_accepts_live_path_without_query_string() -> None:
+    transport = _FakeTransport()
+    adapter = _adapter(Path("."), transport)
+    popup = _Page(transport=transport, is_main=False)
+    popup.url = "https://seller.bunjang.co.kr/image-upload"
+    transport.page.pages.append(popup)
+
+    assert adapter._popup_for_page(transport.page) is popup
+
+
 def test_image_chunks_obey_35mb_and_500_file_limits(tmp_path: Path) -> None:
     paths: list[Path] = []
     for index in range(6):
@@ -437,8 +493,41 @@ def test_submit_reads_manage_ids_only_after_bulk_upload_and_registration(
     outcomes = _adapter(tmp_path, transport).publish_batch((_request(image),), submit=True)
 
     assert outcomes[0].succeeded and outcomes[0].verified
-    assert reads == [(BULK_UPLOAD_URL, 0, 1, 21)]
+    assert reads == [(BULK_UPLOAD_URL, 0, 1, 1)]
     assert transport.page.navigation == [BULK_UPLOAD_URL, BUNJANG_MANAGE_URL]
+
+
+def test_submit_retries_newest_prefix_until_published_pid_is_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = tmp_path / "front.jpg"
+    image.write_bytes(b"jpeg")
+    transport = _FakeTransport()
+    reads: list[int | None] = []
+    waits: list[int] = []
+
+    def managed_rows(
+        _adapter: BunjangAdapter,
+        _page: _Page,
+        *,
+        wait_for_rows: bool = False,
+        max_rows: int | None = None,
+    ) -> list[tuple[str, str, int]]:
+        assert wait_for_rows is True
+        reads.append(max_rows)
+        if len(reads) == 1:
+            return []
+        return [("registered-1", "통합 테스트 맨투맨", 12_000)]
+
+    monkeypatch.setattr(BunjangAdapter, "_managed_product_rows", managed_rows)
+    transport.page.wait_for_timeout = lambda timeout: waits.append(int(timeout))  # type: ignore[method-assign]
+
+    outcomes = _adapter(tmp_path, transport).publish_batch((_request(image),), submit=True)
+
+    assert outcomes[0].succeeded and outcomes[0].remote_listing_id == "registered-1"
+    assert reads == [1, 1]
+    assert waits == [500]
+    assert transport.page.register_clicks == 1
 
 
 @pytest.mark.parametrize("tamper", ["rows", "ah_filename"])
@@ -938,143 +1027,164 @@ def test_publish_preflight_disambiguates_duplicate_title_price_pairs() -> None:
     assert all(len(request.title_override or "") <= 40 for request in prepared)
 
 
-def _patch_sync_sold_all_status_filter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[tuple[str, str]]:
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        BunjangAdapter,
-        "_wait_for_hidden_status_filter",
-        staticmethod(lambda _page: calls.append(("wait", ""))),
-    )
+class _OrderingResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.url = (
+            f"{BUNJANG_ORDERING_API_ORIGIN}{BUNJANG_ORDERING_API_PATH}"
+            f"?page=0&sort={BUNJANG_ORDERING_API_SORT.replace(',', '%2C')}"
+        )
+        self.ok = True
+        self.status = 200
+        self.request = SimpleNamespace(
+            method="GET",
+            all_headers=lambda: {"x-bun-auth-token": "test-token"},
+        )
+        self._payload = payload
 
-    def select_filter(
-        _cls: type[BunjangAdapter], _page: Any, label: str
-    ) -> bool:
-        calls.append(("select", label))
-        return True
-
-    monkeypatch.setattr(
-        BunjangAdapter,
-        "_select_manage_hidden_filter",
-        classmethod(select_filter),
-    )
-    return calls
+    def json(self) -> dict[str, Any]:
+        return self._payload
 
 
-def test_sync_sold_scans_all_management_pages(monkeypatch: pytest.MonkeyPatch) -> None:
-    filter_calls = _patch_sync_sold_all_status_filter(monkeypatch)
-    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
-    first_page = [dict(row) for row in page.rows]
-    second_page = [dict(row) for row in page.rows]
-    second_page[0].update(
-        {"상품번호": "5003", "상품명": "2페이지 판매완료", "판매상태": SOLD_STATUS_LABEL}
-    )
-    second_page[1].update({"상품번호": "5004", "판매상태": "판매중"})
-    page.pages_data = [first_page, second_page]
-    page.page_index = 0
-    page.rows = first_page
+class _OrderingPage:
+    def __init__(
+        self, payload: dict[str, Any], later_pages: list[list[dict[str, Any]]] | None = None
+    ) -> None:
+        self.url = BUNJANG_MANAGE_URL
+        self.payload = payload
+        self.later_pages = later_pages or []
+        self.listeners: list[Any] = []
+        self.evaluate_calls = 0
+        self.wait_calls = 0
 
-    def evaluate(expression: str) -> object:
-        if "next.click()" in expression:
-            page.page_index += 1
-            page.rows = page.pages_data[page.page_index]
-            return True
-        start = 1 if page.page_index == 0 else 3
-        end = 2 if page.page_index == 0 else 4
-        return {"total": 4, "start": start, "end": end, "text": f"총 4개 중 {start} - {end}"}
+    def locator(self, _selector: str) -> object:
+        return object()
 
-    page.evaluate = evaluate  # type: ignore[attr-defined]
-    page.wait_for_function = (  # type: ignore[attr-defined]
-        lambda _expression, *, arg, timeout: None
-    )
-    page.wait_for_timeout = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
-    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+    def get_by_role(self, *_args: Any, **_kwargs: Any) -> object:
+        return object()
 
-    signals = adapter.sync_sold((_managed_listing(str(first_page[0]["상품번호"])),))
+    def on(self, event: str, listener: Any) -> None:
+        if event == "response":
+            self.listeners.append(listener)
 
-    assert {signal.remote_listing_id for signal in signals} == {
-        str(first_page[0]["상품번호"]),
-        "5003",
+    def remove_listener(self, event: str, listener: Any) -> None:
+        if event == "response":
+            self.listeners.remove(listener)
+
+    def goto(self, url: str) -> None:
+        self.url = url
+        response = _OrderingResponse(self.payload)
+        for listener in tuple(self.listeners):
+            listener(response)
+
+    def reload(self, **_kwargs: Any) -> None:
+        self.goto(BUNJANG_ORDERING_URL)
+
+    def wait_for_timeout(self, _timeout: int) -> None:
+        self.wait_calls += 1
+
+    def evaluate(self, _expression: str, arg: dict[str, Any]) -> dict[str, Any]:
+        self.evaluate_calls += 1
+        first = arg["first"]
+        orders = [item for batch in self.later_pages for item in batch]
+        return {"orders": orders, "pages": first.get("totalPages", 1)}
+
+
+class _OrderingTransport(_ManageTransport):
+    def __init__(self, page: _OrderingPage) -> None:
+        self.page = page
+        self.session_count = 0
+
+
+def _order_record(
+    order_id: int,
+    remote_id: int,
+    title: str,
+    price: int,
+    status: str,
+) -> dict[str, Any]:
+    paid_at = "2026-12-07T12:00:00+09:00"
+    return {
+        "order": {
+            "id": order_id,
+            "orderDoneDateTime": paid_at,
+            "orderStatusCode": status.casefold(),
+            "orderStatusLabel": status,
+        },
+        "product": {"id": remote_id, "name": title, "price": price},
+        "items": [
+            {
+                "pid": remote_id,
+                "name": title,
+                "price": price,
+                "orderStatusLabel": status,
+            }
+        ],
+        "payment": {"setlDoneDateTime": paid_at},
     }
-    assert page.page_index == 1
-    assert adapter.last_sync_sold_stats == {"scanned_pages": 2, "scanned_rows": 4}
-    assert filter_calls == [("wait", ""), ("select", adapter_module.ALL_HIDDEN_STATUS_LABEL)]
 
 
-def test_sync_sold_reads_only_sale_complete_table_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_sync_sold_all_status_filter(monkeypatch)
-    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
-    transport = _ManageTransport(page)
-    remote_id = str(page.rows[0]["상품번호"])
-    adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
-
-    signals = adapter.sync_sold((_managed_listing(remote_id),))
-
-    assert len(signals) == 1
-    assert signals[0].remote_listing_id == page.rows[0]["상품번호"]
-    assert signals[0].final_sold_price_krw == int(page.rows[0]["가격"])
-    assert signals[0].raw_metadata["title"] == page.rows[0]["상품명"]
-    assert page.waits == [
-        (MANAGE_ROWS_SELECTOR, 10_000),
-        (f"{MANAGE_ROWS_SELECTOR} {MANAGE_CELLS_SELECTOR}", 10_000),
+def test_sync_sold_matches_ordering_statuses_pid_and_exact_title_price() -> None:
+    statuses = ("결제완료", "배송준비", "배송중", "배송 완료", "거래 완료")
+    records = [
+        _order_record(index + 1, 950_000_001 + index, f"상품 {index}", 40_000 + index, status)
+        for index, status in enumerate(statuses)
     ]
-    assert transport.session_count == 1
-
-
-def test_sync_sold_scans_even_when_no_local_listings_are_tracked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_sync_sold_all_status_filter(monkeypatch)
-    page = _ManagePage(_fixture("bunjang_manage_dom.html"), sold_first=True)
-    transport = _ManageTransport(page)
-    adapter = BunjangAdapter(transport=transport)  # type: ignore[arg-type]
-
-    signals = adapter.sync_sold()
-
-    assert len(signals) == 1
-    assert signals[0].sku_id is None
-    assert transport.session_count == 1
-    assert adapter.last_sync_sold_stats == {
-        "scanned_pages": 1,
-        "scanned_rows": len(page.rows),
+    records[-2]["product"]["name"] = "Maison Kitsune Hoodie"
+    records[-2]["items"][0]["name"] = "Maison Kitsune Hoodie"
+    records[-2]["product"]["price"] = 22_000
+    records[-2]["items"][0]["price"] = 22_000
+    targets = [_managed_listing(str(950_000_001 + index)) for index in (0, 1, 2, 4)]
+    targets.append(
+        ChannelListing(
+            listing_id="listing-title-price-fallback",
+            sku_id="sku-title-price-fallback",
+            channel_code=ChannelCode.BUNJANG,
+            account_id="default",
+            listed_price_krw=22_000,
+            listing_status=ListingStatus.DELISTED,
+            channel_payload={"bunjang_remote_title": "maison   kitsune hoodie"},
+        )
+    )
+    later_record = _order_record(6, 950_000_006, "Refunded order", 50_000, "환불 완료")
+    payload = {
+        "data": records,
+        "page": 0,
+        "size": 20,
+        "totalPages": 2,
+        "totalElements": 6,
     }
+    page = _OrderingPage(payload, later_pages=[[later_record]])
+    adapter = BunjangAdapter(transport=_OrderingTransport(page))  # type: ignore[arg-type]
 
+    signals = adapter.sync_sold(targets)
 
-def test_sync_sold_empty_all_status_filter_returns_without_waiting_for_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        BunjangAdapter,
-        "_wait_for_hidden_status_filter",
-        staticmethod(lambda _page: calls.append(("wait", ""))),
+    assert BUNJANG_ORDERING_URL in page.url
+    assert {signal.remote_listing_id for signal in signals} == {
+        str(950_000_001 + index) for index in range(5)
+    }
+    assert {signal.raw_metadata["status"].replace(" ", "") for signal in signals} == {
+        "결제완료",
+        "배송준비",
+        "배송중",
+        "배송완료",
+        "거래완료",
+    }
+    assert (
+        next(
+            signal for signal in signals if signal.remote_listing_id == str(950_000_004)
+        ).final_sold_price_krw
+        == 22_000
     )
+    assert adapter.last_sync_sold_stats == {"scanned_pages": 2, "scanned_rows": 6}
 
-    def select_empty_filter(
-        _cls: type[BunjangAdapter], _page: Any, label: str
-    ) -> bool:
-        calls.append(("select", label))
-        return False  # "데이터가 존재하지 않습니다"
 
-    monkeypatch.setattr(
-        BunjangAdapter,
-        "_select_manage_hidden_filter",
-        classmethod(select_empty_filter),
-    )
+def test_sync_sold_empty_ordering_api_returns_immediately() -> None:
+    page = _OrderingPage({"data": [], "page": 0, "size": 20, "totalPages": 0, "totalElements": 0})
+    adapter = BunjangAdapter(transport=_OrderingTransport(page))  # type: ignore[arg-type]
 
-    def unexpected_wait(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("빈 검색 결과에서 행 셀렉터를 기다리면 안 됩니다.")
-
-    page.wait_for_selector = unexpected_wait  # type: ignore[method-assign]
-    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
-
-    assert adapter.sync_sold() == ()
-    assert calls == [("wait", ""), ("select", adapter_module.ALL_HIDDEN_STATUS_LABEL)]
+    assert adapter.sync_sold((_managed_listing("950000001"),)) == ()
     assert adapter.last_sync_sold_stats == {"scanned_pages": 0, "scanned_rows": 0}
+    assert page.evaluate_calls == 0
 
 
 def test_delist_delegates_to_single_listing_batch_hidden_path(

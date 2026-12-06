@@ -237,6 +237,12 @@ def normalize_product_title(value: object, *, max_length: int = 40) -> str:
     return text[:max_length].rstrip(" \t-–|/,·:")
 
 
+def normalize_exact_match_title(value: object) -> str:
+    """Normalize only whitespace, Latin accents, and case for exact matching."""
+    text = fold_latin_diacritics(str(value or ""))
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
 def _title_size_key(value: str) -> str:
     compact = re.sub(r"\s+", "", value).casefold()
     compact = re.sub(r"사이즈$", "", compact)
@@ -757,6 +763,7 @@ __all__ = [
     "fold_latin_diacritics",
     "is_luxury_brand",
     "normalize_size",
+    "normalize_exact_match_title",
     "normalize_product_title",
     "preserve_printed_size",
     "remove_title_color_words",

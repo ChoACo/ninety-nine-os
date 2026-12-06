@@ -1770,12 +1770,14 @@ class StudioWorkspace(QWidget):
     def _finish_bunjang_live_list_sync(self, result: object) -> None:
         data = result if isinstance(result, Mapping) else {}
         matched = int(data.get("matched_count", 0))
+        auto_linked = int(data.get("auto_linked_count", 0))
         visible = int(data.get("visible_count", 0))
         hidden = int(data.get("hidden_count", 0))
         unregistered = int(data.get("unregistered_count", 0))
         unconfirmed = int(data.get("unconfirmed_count", 0))
         message = (
             f"동기화 완료 · 매칭 {matched}건 (노출 {visible}건 / 숨김 {hidden}건) · "
+            f"신규 자동 연결 {auto_linked}건 · "
             f"원장 미등록 번개 상품 {unregistered}건 · "
             f"번개 미확인(판매/삭제 추정) {unconfirmed}건"
         )

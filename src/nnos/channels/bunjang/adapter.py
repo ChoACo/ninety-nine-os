@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +30,12 @@ from nnos.channels.bunjang.selectors import (
     BULK_HIDE_PRODUCT_SELECTOR,
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
+    BUNJANG_ORDERING_API_ORIGIN,
+    BUNJANG_ORDERING_API_PATH,
+    BUNJANG_ORDERING_API_SORT,
+    BUNJANG_ORDERING_AUTH_HEADER,
+    BUNJANG_ORDERING_SOLD_STATUSES,
+    BUNJANG_ORDERING_URL,
     DEFAULT_BUNJANG_URL,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
@@ -41,6 +47,8 @@ from nnos.channels.bunjang.selectors import (
     HIDDEN_STATUS_FILTER_SELECTOR,
     HIDDEN_STATUS_LABEL,
     HIDDEN_STATUS_OPTIONS_SELECTOR,
+    IMAGE_UPLOAD_CLOSE_LABEL,
+    IMAGE_UPLOAD_COMPLETE_LABEL,
     IMAGE_UPLOAD_HEADING,
     IMAGE_UPLOAD_INPUT_SELECTOR,
     IMAGE_UPLOAD_POPUP_MARKER,
@@ -90,7 +98,6 @@ from nnos.channels.bunjang.selectors import (
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
     PROSHOP_TITLE_SEARCH_MAX_ITEMS,
     SAVE_SELECTED_LABEL,
-    SOLD_STATUS_LABEL,
     SUBMIT_LABEL,
     UNHIDDEN_STATUS_LABEL,
     VISIBLE_PRODUCT_HIDE_BUTTON_LABEL,
@@ -99,7 +106,11 @@ from nnos.config.paths import default_app_root
 from nnos.domain.catalog_copy import build_bunjang_hashtags
 from nnos.domain.entities import KST, ChannelListing, Sku, kst_now_iso
 from nnos.domain.enums import ChannelCode, ListingStatus
-from nnos.domain.normalization import fold_latin_diacritics, normalize_product_title
+from nnos.domain.normalization import (
+    fold_latin_diacritics,
+    normalize_exact_match_title,
+    normalize_product_title,
+)
 from nnos.transports.base import TransportHealth, TransportKind
 from nnos.transports.web_cdp import CdpPageHandle, WebCDPTransport
 
@@ -426,14 +437,30 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR).set_input_files(
                 [str(path) for path in chunk]
             )
-            # The captured popup has no submit/close button. Its own closure is
-            # the only observed upload completion signal.
             deadline = time.monotonic() + self._image_upload_timeout_ms / 1000
+            completed = False
+            close_button = popup.get_by_role("button", name=IMAGE_UPLOAD_CLOSE_LABEL, exact=True)
             while time.monotonic() < deadline and not popup.is_closed():
+                body_text = str(popup.locator("body").inner_text())
+                progress = re.search(r"(\d+)\s*/\s*(\d+)\s*장", body_text)
+                all_images_done = bool(
+                    progress
+                    and int(progress.group(1)) == int(progress.group(2))
+                    and int(progress.group(2)) == len(chunk)
+                )
+                if (
+                    IMAGE_UPLOAD_COMPLETE_LABEL in body_text or all_images_done
+                ) and close_button.count() == 1:
+                    close_button.click()
+                    completed = True
+                    break
+                popup.wait_for_timeout(self._poll_interval_ms)
+            while completed and not popup.is_closed() and time.monotonic() < deadline:
                 popup.wait_for_timeout(self._poll_interval_ms)
             if not popup.is_closed():
                 raise TimeoutError(
-                    "이미지 통합 업로드 팝업이 닫히지 않았습니다. "
+                    "이미지 통합 업로드 완료 화면에서 실제 닫기 버튼을 확인하지 못했거나 "
+                    "팝업이 닫히지 않았습니다. "
                     "업로드 상태를 확인하고 다시 시도하세요."
                 )
 
@@ -656,16 +683,35 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     # submitted and confirmed empty. This intentionally fails
                     # closed if a pre-existing identical listing makes matching
                     # ambiguous; never leave the upload screen before submit.
-                    after_managed = self._managed_product_rows(
-                        page, wait_for_rows=True, max_rows=len(requests) + 20
+                    expected_products = self._expected_workbook_products(
+                        bundle.excel_path, len(requests)
                     )
-                    if after_managed is None:
-                        raise RuntimeError("번개장터 등록 결과의 상품번호를 확인하지 못했습니다.")
-                    remote_ids = self._match_new_product_ids(
-                        self._expected_workbook_products(bundle.excel_path, len(requests)),
-                        (),
-                        after_managed,
-                    )
+                    reconcile_deadline = time.monotonic() + 30.0
+                    while True:
+                        after_managed = self._managed_product_rows(
+                            page, wait_for_rows=True, max_rows=len(requests)
+                        )
+                        if after_managed is None:
+                            raise RuntimeError(
+                                "번개장터 등록 결과의 상품번호를 확인하지 못했습니다."
+                            )
+                        try:
+                            remote_ids = self._match_new_product_ids(
+                                expected_products,
+                                (),
+                                after_managed,
+                            )
+                            break
+                        except RuntimeError as exc:
+                            # The seller may expose a registered row just after
+                            # its queue empties. Retry only missing newest-prefix
+                            # candidates; ambiguity remains fail-closed.
+                            if (
+                                "후보 []" not in str(exc)
+                                or time.monotonic() >= reconcile_deadline
+                            ):
+                                raise
+                            page.wait_for_timeout(500)
                 if remote_ids is None:
                     raise RuntimeError(
                         "번개장터 등록은 제출됐지만 상품번호를 확인하지 못했습니다."
@@ -2819,11 +2865,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             if hidden
             else HIDDEN_STATUS_LABEL
         )
-        action_selector = (
-            BULK_DELETE_PRODUCT_SELECTOR
-            if delete
-            else BULK_HIDE_PRODUCT_SELECTOR
-        )
+        action_selector = BULK_DELETE_PRODUCT_SELECTOR if delete else BULK_HIDE_PRODUCT_SELECTOR
         action_label = "삭제" if delete else "상품숨김" if hidden else "숨김해제"
         completed_pids: set[str] = set()
         previous_signature: tuple[str, ...] | None = None
@@ -2870,31 +2912,24 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             continue
                         search_title = title_searches[title_search_index]
                         title_search_index += 1
-                        has_small_result = self._search_manage_product_title(
-                            page, search_title
-                        )
+                        has_small_result = self._search_manage_product_title(page, search_title)
                         search_rows = page.locator(MANAGE_ROWS_SELECTOR)
                         search_columns = self._manage_columns(page)
                         found_pids: set[str] = set()
                         if has_small_result:
                             search_counter = self._manage_page_counter(page)
                             if search_counter is None:
-                                raise RuntimeError(
-                                    "제목 검색 후 페이지 범위를 읽지 못했습니다."
-                                )
+                                raise RuntimeError("제목 검색 후 페이지 범위를 읽지 못했습니다.")
                             self._wait_for_manage_page_rows(page, search_counter)
                             found_pids = {
                                 self._manage_row_id(search_rows.nth(index), search_columns)
                                 for index in range(search_rows.count())
                             }
-                        if (
-                            not has_small_result
-                            or not title_pids[search_title].issubset(found_pids)
+                        if not has_small_result or not title_pids[search_title].issubset(
+                            found_pids
                         ):
                             self._clear_manage_product_title_search(page)
-                            title_search_active = (
-                                title_search_index < len(title_searches)
-                            )
+                            title_search_active = title_search_index < len(title_searches)
                             previous_signature = None
                             continue
                         used_title_search = True
@@ -2918,15 +2953,140 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     signature: list[str] = []
                     for index in range(rows.count()):
                         row = rows.nth(index)
-                        snapshot = self._read_proshop_listing_row(
-                            row, columns
-                        )
+                        snapshot = self._read_proshop_listing_row(row, columns)
                         pid = str(snapshot["remote_listing_id"])
                         signature.append(pid)
                         if pid in by_pid and pid not in completed_pids:
                             current_rows.append((pid, row))
 
                     if current_rows:
+                        if hidden is False:
+                            # Each successful unhide removes its row from the
+                            # hidden filter and reorders the live DOM. Re-read
+                            # the page after every PID instead of retaining the
+                            # original row/locator list.
+                            while True:
+                                live_rows = page.locator(MANAGE_ROWS_SELECTOR)
+                                next_pid: str | None = None
+                                for row_index in range(live_rows.count()):
+                                    live_row = live_rows.nth(row_index)
+                                    live_pid = self._manage_row_id(live_row, columns)
+                                    if live_pid in by_pid and live_pid not in completed_pids:
+                                        next_pid = live_pid
+                                        break
+                                if next_pid is None:
+                                    break
+
+                                listing = by_pid[next_pid]
+                                attempted = False
+                                row_outcome: MutationOutcome
+                                row_listener: Any | None = None
+                                try:
+                                    fresh_row = self._find_manage_row(page, next_pid, columns)
+                                    if fresh_row is None:
+                                        raise RuntimeError(
+                                            f"숨김 행 PID {next_pid}가 현재 페이지에서 "
+                                            "사라졌습니다."
+                                        )
+                                    cell = self._scroll_manage_cell(
+                                        fresh_row,
+                                        columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL],
+                                    )
+                                    unhide = cell.get_by_role(
+                                        "button",
+                                        name=UNHIDDEN_STATUS_LABEL,
+                                        exact=True,
+                                    )
+                                    if unhide.count() != 1:
+                                        raise RuntimeError(
+                                            f"PID {next_pid} 행의 실제 숨김해제 버튼을 "
+                                            "찾지 못했습니다."
+                                        )
+                                    expect_response = getattr(page, "expect_response", None)
+                                    if not callable(expect_response):
+                                        raise RuntimeError(
+                                            "숨김해제 API 응답을 검증할 수 없습니다."
+                                        )
+                                    if hasattr(page, "on"):
+
+                                        def accept_unhide_dialog(dialog: Any) -> None:
+                                            nonlocal dialog_accepted
+                                            if str(getattr(dialog, "type", "")) == "confirm":
+                                                dialog.accept()
+                                                dialog_accepted = True
+                                            else:
+                                                dialog.dismiss()
+
+                                        row_listener = accept_unhide_dialog
+                                        page.on("dialog", row_listener)
+                                    attempted = True
+                                    with expect_response(
+                                        lambda response, pid=next_pid: (
+                                            self._is_proshop_hidden_state_response(
+                                                response, {pid}, hidden=False
+                                            )
+                                        ),
+                                        timeout=30_000,
+                                    ) as response_info:
+                                        unhide.click()
+                                    self._verify_proshop_hidden_state_response(
+                                        response_info.value, {next_pid}
+                                    )
+                                    row_outcome = MutationOutcome.verified_ok(
+                                        remote_listing_id=next_pid,
+                                        detail=(
+                                            "번개장터 숨김해제 응답의 ok 및 "
+                                            "대상 PID를 확인했습니다."
+                                        ),
+                                        metadata={
+                                            "dialog_accepted": dialog_accepted,
+                                            "api_verified": True,
+                                        },
+                                    )
+                                except Exception as exc:
+                                    row_outcome = MutationOutcome.quarantine_reconcile(
+                                        remote_listing_id=next_pid,
+                                        error_detail=(
+                                            "번개장터 숨김해제 "
+                                            f"{'후' if attempted else '전'} 확인 실패: {exc}"
+                                        ),
+                                        forensic_bundle=self._mutation_forensics(
+                                            "bunjang_manage_batch_mutation_failed"
+                                        ),
+                                        metadata={"mutation_attempted": attempted},
+                                    )
+                                finally:
+                                    if row_listener is not None and hasattr(
+                                        page, "remove_listener"
+                                    ):
+                                        page.remove_listener("dialog", row_listener)
+
+                                completed_pids.add(next_pid)
+                                page_outcome = {listing.listing_id: row_outcome}
+                                if page_callback is not None:
+                                    try:
+                                        override = page_callback((listing,), page_outcome)
+                                        if override is not None:
+                                            page_outcome.update(override)
+                                    except Exception as exc:
+                                        page_outcome[listing.listing_id] = (
+                                            MutationOutcome.quarantine_reconcile(
+                                                remote_listing_id=next_pid,
+                                                error_detail=(
+                                                    "숨김해제 API는 확인했으나 "
+                                                    "원장 커밋에 실패했습니다: "
+                                                    f"{exc}"
+                                                ),
+                                                forensic_bundle=self._mutation_forensics(
+                                                    "bunjang_manage_batch_mutation_failed"
+                                                ),
+                                                metadata={"mutation_attempted": True},
+                                            )
+                                        )
+                                outcomes.update(page_outcome)
+                            previous_signature = None
+                            continue
+
                         page_listings = [by_pid[pid] for pid, _row in current_rows]
                         page_pids = [pid for pid, _row in current_rows]
                         page_outcomes: dict[str, MutationOutcome] = {}
@@ -2934,9 +3094,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                         try:
                             if hidden:
                                 target_ids = set(page_pids)
-                                self._select_only_state_rows(
-                                    page, columns, target_ids
-                                )
+                                self._select_only_state_rows(page, columns, target_ids)
                                 action = page.locator(action_selector)
                                 self._wait_for_proshop_action_enabled(page, action)
                                 if hasattr(page, "on"):
@@ -2954,9 +3112,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 attempted = True
                                 expect_response = getattr(page, "expect_response", None)
                                 if not callable(expect_response):
-                                    raise RuntimeError(
-                                        "상품숨김 API 응답을 검증할 수 없습니다."
-                                    )
+                                    raise RuntimeError("상품숨김 API 응답을 검증할 수 없습니다.")
 
                                 def matches_hide_response(
                                     response: Any, expected_ids: set[str] = target_ids
@@ -2975,9 +3131,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                         name=PROSHOP_HIDE_CONFIRM_LABEL,
                                         exact=True,
                                     )
-                                    confirm.first.wait_for(
-                                        state="visible", timeout=5_000
-                                    )
+                                    confirm.first.wait_for(state="visible", timeout=5_000)
                                     if confirm.count() != 1:
                                         raise RuntimeError(
                                             "상품숨김 확인 모달의 실제 숨기기 버튼을 "
@@ -2987,62 +3141,6 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 self._verify_proshop_hidden_state_response(
                                     response_info.value, target_ids
                                 )
-                            elif hidden is False:
-                                target_ids = set(page_pids)
-                                for pid in page_pids:
-                                    fresh_row = self._find_manage_row(
-                                        page, pid, columns
-                                    )
-                                    if fresh_row is None:
-                                        raise RuntimeError(
-                                            f"숨김 행 PID {pid}가 현재 페이지에서 사라졌습니다."
-                                        )
-                                    cell = self._scroll_manage_cell(
-                                        fresh_row,
-                                        columns[PROSHOP_HIDDEN_ACTION_COLUMN_LABEL],
-                                    )
-                                    unhide = cell.get_by_role(
-                                        "button", name=UNHIDDEN_STATUS_LABEL, exact=True
-                                    )
-                                    if unhide.count() != 1:
-                                        raise RuntimeError(
-                                            f"PID {pid} 행의 실제 숨김해제 버튼을 찾지 못했습니다."
-                                        )
-                                    expect_response = getattr(page, "expect_response", None)
-                                    if not callable(expect_response):
-                                        raise RuntimeError(
-                                            "숨김해제 API 응답을 검증할 수 없습니다."
-                                        )
-                                    if hasattr(page, "on"):
-
-                                        def accept_unhide_dialog(dialog: Any) -> None:
-                                            nonlocal dialog_accepted
-                                            if str(getattr(dialog, "type", "")) == "confirm":
-                                                dialog.accept()
-                                                dialog_accepted = True
-                                            else:
-                                                dialog.dismiss()
-
-                                        listener = accept_unhide_dialog
-                                        page.on("dialog", listener)
-                                    attempted = True
-                                    with expect_response(
-                                        lambda response, pid=pid: (
-                                            self._is_proshop_hidden_state_response(
-                                                response, {pid}, hidden=False
-                                            )
-                                        ),
-                                        timeout=30_000,
-                                    ) as response_info:
-                                        unhide.click()
-                                    self._verify_proshop_hidden_state_response(
-                                        response_info.value, {pid}
-                                    )
-                                    if listener is not None and hasattr(
-                                        page, "remove_listener"
-                                    ):
-                                        page.remove_listener("dialog", listener)
-                                        listener = None
                             else:
                                 target_ids = set(page_pids)
                                 self._select_only_state_rows(page, columns, target_ids)
@@ -3050,15 +3148,11 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 self._wait_for_proshop_action_enabled(page, action)
                                 expect_response = getattr(page, "expect_response", None)
                                 if not callable(expect_response):
-                                    raise RuntimeError(
-                                        "상품 삭제 API 응답을 검증할 수 없습니다."
-                                    )
+                                    raise RuntimeError("상품 삭제 API 응답을 검증할 수 없습니다.")
                                 attempted = True
                                 with expect_response(
                                     lambda response, expected_ids=target_ids: (
-                                        self._is_proshop_delete_response(
-                                            response, expected_ids
-                                        )
+                                        self._is_proshop_delete_response(response, expected_ids)
                                     ),
                                     timeout=30_000,
                                 ) as response_info:
@@ -3068,9 +3162,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                         name=PROSHOP_DELETE_CONFIRM_LABEL,
                                         exact=True,
                                     )
-                                    confirm.first.wait_for(
-                                        state="visible", timeout=5_000
-                                    )
+                                    confirm.first.wait_for(state="visible", timeout=5_000)
                                     if confirm.count() != 1:
                                         raise RuntimeError(
                                             "상품 삭제 확인 모달의 실제 확인 버튼을 "
@@ -3078,9 +3170,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                         )
                                     confirm.click()
                                     delete_confirmation_clicked = True
-                                self._verify_proshop_delete_response(
-                                    response_info.value
-                                )
+                                self._verify_proshop_delete_response(response_info.value)
                                 self._wait_for_proshop_delete_modal_closed(page)
 
                             destination_filter = (
@@ -3092,39 +3182,30 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             )
                             self._select_manage_hidden_filter(page, destination_filter)
                             if delete:
-                                _states, found_ids = self._scan_proshop_pid_states(
-                                    page, target_ids
-                                )
+                                _states, found_ids = self._scan_proshop_pid_states(page, target_ids)
                                 verified_ids = target_ids.difference(found_ids)
                             else:
-                                states, found_ids = self._scan_proshop_pid_states(
-                                    page, target_ids
-                                )
+                                states, found_ids = self._scan_proshop_pid_states(page, target_ids)
                                 expected_state = "hidden" if hidden else "visible"
                                 verified_ids = {
                                     pid
                                     for pid in target_ids
-                                    if pid in found_ids
-                                    and states.get(pid) == expected_state
+                                    if pid in found_ids and states.get(pid) == expected_state
                                 }
                             for listing in page_listings:
                                 pid = listing.remote_listing_id or ""
                                 if pid in verified_ids:
-                                    page_outcomes[listing.listing_id] = (
-                                        MutationOutcome.verified_ok(
-                                            remote_listing_id=pid,
-                                            detail=(
-                                                f"번개장터 일괄 {action_label} API 응답과 "
-                                                "대상 PID 행 상태를 확인했습니다."
-                                            ),
-                                            metadata={
-                                                "dialog_accepted": dialog_accepted,
-                                                "confirmation_clicked": (
-                                                    delete_confirmation_clicked
-                                                ),
-                                                "api_verified": hidden is not None or delete,
-                                            },
-                                        )
+                                    page_outcomes[listing.listing_id] = MutationOutcome.verified_ok(
+                                        remote_listing_id=pid,
+                                        detail=(
+                                            f"번개장터 일괄 {action_label} API 응답과 "
+                                            "대상 PID 행 상태를 확인했습니다."
+                                        ),
+                                        metadata={
+                                            "dialog_accepted": dialog_accepted,
+                                            "confirmation_clicked": (delete_confirmation_clicked),
+                                            "api_verified": hidden is not None or delete,
+                                        },
                                     )
                                 else:
                                     page_outcomes[listing.listing_id] = (
@@ -3172,8 +3253,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 page_outcomes.update(override)
                         outcomes.update(page_outcomes)
                         completed_pids.update(
-                            listing.remote_listing_id or ""
-                            for listing in page_listings
+                            listing.remote_listing_id or "" for listing in page_listings
                         )
                         previous_signature = None
                         continue
@@ -3524,95 +3604,241 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         return None
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
+        """Detect recent sales from the authenticated Proshop ordering API."""
         self._last_sync_sold_stats = {"scanned_pages": 0, "scanned_rows": 0}
+        targets = [
+            listing
+            for listing in active_listings
+            if listing.channel_code == self.channel_code
+            and listing.account_id == self.account_id
+            and listing.listing_status in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+        ]
+        if not targets:
+            return ()
+
         with self.transport.acquire_session("bunjang_sync_sold"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()
-            if not self._is_manage_url(page.url):
-                page.goto(BUNJANG_MANAGE_URL)
-            self._wait_for_hidden_status_filter(page)
-            if not self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL):
-                return ()
-            page.wait_for_selector(
-                MANAGE_ROWS_SELECTOR, state="attached", timeout=10_000
-            )
-            page.wait_for_selector(
-                f"{MANAGE_ROWS_SELECTOR} {MANAGE_CELLS_SELECTOR}",
-                state="attached",
-                timeout=10_000,
-            )
-            columns = self._manage_columns(page)
-            by_remote_id = {
-                item.remote_listing_id: item for item in active_listings if item.remote_listing_id
-            }
-            signals: list[SoldSignal] = []
-            seen_ids: set[str] = set()
-            pagination_supported = callable(getattr(page, "evaluate", None))
-            previous_signature: tuple[str, ...] | None = None
-            for page_number in range(MAX_MANAGE_PAGES):
-                self._last_sync_sold_stats["scanned_pages"] += 1
-                counter = self._manage_page_counter(page) if pagination_supported else None
-                if pagination_supported:
-                    if counter is None:
-                        raise RuntimeError(
-                            "번개장터 관리 페이지의 총 개수/현재 범위 카운터를 읽지 못했습니다."
-                        )
-                    self._wait_for_manage_page_rows(page, counter)
-                rows = page.locator(MANAGE_ROWS_SELECTOR)
-                page_ids: list[str] = []
-                for index in range(rows.count()):
-                    self._last_sync_sold_stats["scanned_rows"] += 1
-                    row = rows.nth(index)
-                    snapshot = self._read_proshop_listing_row(row, columns)
-                    remote_id = str(snapshot["remote_listing_id"])
-                    if remote_id:
-                        page_ids.append(remote_id)
-                    status = str(snapshot["sale_status"])
-                    if status != SOLD_STATUS_LABEL or remote_id in seen_ids:
-                        continue
-                    seen_ids.add(remote_id)
-                    title = str(snapshot["bunjang_remote_title"])
-                    price = snapshot["bunjang_remote_price_krw"]
-                    if not remote_id or not title or not isinstance(price, int):
-                        raise RuntimeError("판매완료 행의 상품번호/상품명을 읽지 못했습니다.")
-                    matched = by_remote_id.get(remote_id)
-                    signals.append(
-                        SoldSignal(
-                            channel_code=self.channel_code,
-                            account_id=self.account_id,
-                            remote_listing_id=remote_id,
-                            final_sold_price_krw=price,
-                            sku_id=matched.sku_id if matched else None,
-                            remote_url=matched.remote_url if matched else None,
-                            raw_metadata={
-                                "title": title,
-                                "status": status,
-                                "price_krw": price,
-                                "views": snapshot["bunjang_views"],
-                                "likes": snapshot["bunjang_likes"],
-                                "registered_at": snapshot[
-                                    "bunjang_registered_at"
-                                ],
-                                "modified_at": snapshot["bunjang_modified_at"],
-                                "hidden": snapshot["bunjang_hidden"],
-                            },
-                        )
+            response_box: list[Any] = []
+
+            def capture_orders_response(response: Any) -> None:
+                parsed = urlsplit(str(getattr(response, "url", "")))
+                request = getattr(response, "request", None)
+                if (
+                    parsed.hostname == urlsplit(BUNJANG_ORDERING_API_ORIGIN).hostname
+                    and parsed.path == BUNJANG_ORDERING_API_PATH
+                    and request is not None
+                    and str(getattr(request, "method", "GET")).upper() == "GET"
+                    and bool(getattr(response, "ok", False))
+                ):
+                    response_box.append(response)
+
+            listener_attached = callable(getattr(page, "on", None))
+            if listener_attached:
+                page.on("response", capture_orders_response)
+            try:
+                page_url = urlsplit(str(getattr(page, "url", "")))
+                ordering_url = urlsplit(BUNJANG_ORDERING_URL)
+                if page_url.hostname != ordering_url.hostname or page_url.path.rstrip(
+                    "/"
+                ) != ordering_url.path.rstrip("/"):
+                    page.goto(BUNJANG_ORDERING_URL)
+                else:
+                    reload_page = getattr(page, "reload", None)
+                    if callable(reload_page):
+                        reload_page(wait_until="domcontentloaded", timeout=30_000)
+
+                deadline = time.monotonic() + 20.0
+                while not response_box and time.monotonic() < deadline:
+                    page.wait_for_timeout(100)
+                if not response_box:
+                    raise TimeoutError(
+                        "주문 관리 화면의 실제 판매주문 API 응답을 확인하지 못했습니다."
                     )
-                if not pagination_supported:
-                    break
-                if counter is None:
-                    raise RuntimeError("번개장터 페이지 카운터를 읽지 못했습니다.")
-                total, _start, end, counter_text = counter
-                page_signature = tuple(page_ids)
-                if end >= total:
-                    break
-                if not page_signature or page_signature == previous_signature:
-                    raise RuntimeError("번개장터 판매완료 스캔 페이지가 반복되었습니다.")
-                previous_signature = page_signature
-                self._advance_manage_page(page, counter_text)
-                if page_number == MAX_MANAGE_PAGES - 1:
-                    raise RuntimeError("번개장터 판매완료 전체 스캔이 안전 한도에 도달했습니다.")
-            return tuple(signals)
+                first_response = response_box[0]
+                try:
+                    first_payload = first_response.json()
+                except Exception as exc:
+                    raise RuntimeError("주문 관리 API JSON을 읽지 못했습니다.") from exc
+                if not isinstance(first_payload, Mapping):
+                    raise RuntimeError("주문 관리 API 응답 구조가 올바르지 않습니다.")
+                first_rows = first_payload.get("data")
+                if not isinstance(first_rows, list):
+                    raise RuntimeError("주문 관리 API의 data 목록을 확인하지 못했습니다.")
+                if not first_rows:
+                    return ()
+
+                request = first_response.request
+                all_headers = getattr(request, "all_headers", None)
+                request_headers = (
+                    all_headers() if callable(all_headers) else getattr(request, "headers", {})
+                )
+                token = (
+                    request_headers.get(BUNJANG_ORDERING_AUTH_HEADER)
+                    if isinstance(request_headers, Mapping)
+                    else None
+                )
+                if not isinstance(token, str) or not token:
+                    raise RuntimeError("실제 주문 관리 요청의 인증 헤더를 확인하지 못했습니다.")
+                query = parse_qs(urlsplit(str(first_response.url)).query)
+                sort_value = query.get("sort", [BUNJANG_ORDERING_API_SORT])[0]
+                if sort_value != BUNJANG_ORDERING_API_SORT:
+                    raise RuntimeError("실제 주문 관리 API 정렬 계약이 예상한 최신순과 다릅니다.")
+
+                fetched = page.evaluate(
+                    """async ({origin, path, sort, token, first}) => {
+                      const all = [];
+                      const totalPages = Number(first.totalPages || 0);
+                      if (totalPages > 100) throw new Error('주문 API 페이지 안전 한도 초과');
+                      for (let page = 1; page < totalPages; page += 1) {
+                        const url = new URL(path, origin);
+                        url.searchParams.set('page', String(page));
+                        url.searchParams.set('sort', sort);
+                        const controller = new AbortController();
+                        const timer = window.setTimeout(() => controller.abort(), 15000);
+                        const response = await fetch(url.href, {
+                          method: 'GET', credentials: 'include',
+                          headers: {'x-bun-auth-token': token, 'accept': 'application/json'},
+                          signal: controller.signal
+                        });
+                        window.clearTimeout(timer);
+                        if (!response.ok) throw new Error(`주문 API HTTP ${response.status}`);
+                        const payload = await response.json();
+                        if (!payload || !Array.isArray(payload.data)) {
+                          throw new Error('주문 API 페이지 data 구조 오류');
+                        }
+                        all.push(...payload.data);
+                      }
+                      return {orders: all, pages: Math.max(totalPages, 1)};
+                    }""",
+                    {
+                        "origin": BUNJANG_ORDERING_API_ORIGIN,
+                        "path": BUNJANG_ORDERING_API_PATH,
+                        "sort": sort_value,
+                        "token": token,
+                        "first": {"totalPages": first_payload.get("totalPages", 1)},
+                    },
+                )
+                if not isinstance(fetched, Mapping) or not isinstance(fetched.get("orders"), list):
+                    raise RuntimeError("주문 관리 페이지 조회 결과 형식이 올바르지 않습니다.")
+                orders = [*first_rows, *fetched["orders"]]
+                self._last_sync_sold_stats = {
+                    "scanned_pages": int(fetched.get("pages", 0)),
+                    "scanned_rows": len(orders),
+                }
+                if not orders:
+                    return ()
+
+                by_remote_id: dict[str, list[ChannelListing]] = {}
+                by_title_price: dict[tuple[str, int], list[ChannelListing]] = {}
+                for listing in targets:
+                    if listing.remote_listing_id:
+                        by_remote_id.setdefault(listing.remote_listing_id, []).append(listing)
+                    title = normalize_exact_match_title(
+                        listing.channel_payload.get("bunjang_remote_title")
+                        or listing.channel_payload.get("title")
+                    )
+                    if not title:
+                        continue
+                    prices = {
+                        listing.listed_price_krw,
+                        listing.channel_payload.get("bunjang_remote_price_krw"),
+                    }
+                    for price in prices:
+                        if isinstance(price, int) and not isinstance(price, bool) and price > 0:
+                            by_title_price.setdefault((title, price), []).append(listing)
+
+                cutoff = (datetime.now(KST).date() - timedelta(days=7)).isoformat()
+                accepted_statuses = {
+                    re.sub(r"\s+", "", status) for status in BUNJANG_ORDERING_SOLD_STATUSES
+                }
+                signals: list[SoldSignal] = []
+                seen_orders: set[tuple[str, str]] = set()
+                for order_record in orders:
+                    if not isinstance(order_record, Mapping):
+                        continue
+                    order = order_record.get("order")
+                    order = order if isinstance(order, Mapping) else {}
+                    payment = order_record.get("payment")
+                    payment = payment if isinstance(payment, Mapping) else {}
+                    paid_at = payment.get("setlDoneDateTime")
+                    order_date = order.get("orderDoneDateTime")
+                    sale_date = self._proshop_date(paid_at) or self._proshop_date(order_date)
+                    if sale_date is None or sale_date < cutoff:
+                        continue
+                    product = order_record.get("product")
+                    product = product if isinstance(product, Mapping) else {}
+                    raw_items = order_record.get("items")
+                    items = raw_items if isinstance(raw_items, list) and raw_items else [{}]
+                    for raw_item in items:
+                        item = raw_item if isinstance(raw_item, Mapping) else {}
+                        status = str(
+                            item.get("orderStatusLabel") or order.get("orderStatusLabel") or ""
+                        ).strip()
+                        if re.sub(r"\s+", "", status) not in accepted_statuses:
+                            continue
+                        remote_value = item.get("pid") or product.get("id")
+                        if remote_value is None:
+                            continue
+                        remote_id = str(remote_value).strip()
+                        if not remote_id:
+                            continue
+                        title = str(item.get("name") or product.get("name") or "").strip()
+                        price_value = item.get("price")
+                        if not isinstance(price_value, int) or isinstance(price_value, bool):
+                            price_value = product.get("price")
+                        if (
+                            not isinstance(price_value, int)
+                            or isinstance(price_value, bool)
+                            or price_value <= 0
+                        ):
+                            continue
+
+                        candidates = by_remote_id.get(remote_id, [])
+                        matched = candidates[0] if len(candidates) == 1 else None
+                        if matched is None and title:
+                            fallback = [
+                                listing
+                                for listing in by_title_price.get(
+                                    (normalize_exact_match_title(title), price_value), []
+                                )
+                                if not listing.remote_listing_id
+                                or listing.remote_listing_id == remote_id
+                            ]
+                            if len(fallback) == 1:
+                                matched = fallback[0]
+                        if matched is None:
+                            continue
+                        order_id = str(order.get("id") or "")
+                        signal_key = (order_id, remote_id)
+                        if signal_key in seen_orders:
+                            continue
+                        seen_orders.add(signal_key)
+                        signals.append(
+                            SoldSignal(
+                                channel_code=self.channel_code,
+                                account_id=self.account_id,
+                                remote_listing_id=remote_id,
+                                final_sold_price_krw=price_value,
+                                sku_id=matched.sku_id,
+                                remote_url=matched.remote_url
+                                or f"https://m.bunjang.co.kr/products/{remote_id}",
+                                price_source="ORDER_API_ITEM_PRICE",
+                                raw_metadata={
+                                    "order_id": order_id,
+                                    "title": title,
+                                    "status": status,
+                                    "price_krw": price_value,
+                                    "paid_at": paid_at,
+                                    "order_date": order_date,
+                                    "product_id": remote_id,
+                                },
+                            )
+                        )
+                return tuple(signals)
+            finally:
+                if listener_attached and callable(getattr(page, "remove_listener", None)):
+                    page.remove_listener("response", capture_orders_response)
 
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome:
         """Keep legacy delists on the same batch hidden-state SSOT as studio actions."""

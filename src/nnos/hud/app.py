@@ -582,6 +582,7 @@ class MissionControlWindow(QMainWindow):
             "번개 리스트 동기화",
             "전체 리스트 동기화 완료\n"
             f"확인 {result.get('matched_count', 0)}건 · "
+            f"신규 자동 연결 {result.get('auto_linked_count', 0)}건 · "
             f"노출 {result.get('visible_count', 0)}건 · "
             f"숨김 {result.get('hidden_count', 0)}건 · "
             f"미등록 PID {result.get('unregistered_count', 0)}건 · "
