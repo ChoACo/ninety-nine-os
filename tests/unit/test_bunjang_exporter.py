@@ -145,6 +145,33 @@ def test_overlong_category_path_title_is_safely_cleaned_in_export(tmp_path: Path
         workbook.close()
 
 
+def test_export_folds_legacy_latin_diacritics_in_title_description_and_tags(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    sku = replace(
+        _sku(),
+        title="agnès b. striped knit",
+        brand="agnès b.",
+        description="Hermès · Chloé · Maison Kitsuné 상세 설명입니다.",
+        attributes={"hashtags": ["café"]},
+    )
+    workbook_path = export_bunjang_excel([sku], tmp_path / "latin-fold.xlsx")
+    workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    try:
+        sheet = workbook.active
+        assert sheet.cell(DATA_START_ROW, 1).value == "agnes b. striped knit"
+        assert sheet.cell(DATA_START_ROW, 24).value == (
+            "Hermes · Chloe · Maison Kitsune 상세 설명입니다."
+        )
+        tags = str(sheet.cell(DATA_START_ROW, 33).value)
+        assert "agnesb" in tags
+        assert "cafe" in tags
+    finally:
+        workbook.close()
+
+
 def test_stage_bundle_copies_files_and_ah_exactly_matches_staging(tmp_path: Path) -> None:
     source_dir = tmp_path / "originals"
     source_dir.mkdir()

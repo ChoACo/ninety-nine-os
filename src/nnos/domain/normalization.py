@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -147,10 +148,53 @@ _ADULT_MEASUREMENT_RANGE_RE = re.compile(
 _NUMBERED_SIZE_LABEL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*사이즈(?![가-힣])", re.I)
 _CATEGORY_PATH_ROOT_RE = re.compile(r"(?:^|\s)(?:아동복|아동의류|유아동|키즈|여성의류|남성의류)$")
 
+_LATIN_SPECIAL_FOLDS = {
+    "ø": "o",
+    "Ø": "O",
+    "ß": "ss",
+    "æ": "ae",
+    "Æ": "AE",
+    "œ": "oe",
+    "Œ": "OE",
+    "ł": "l",
+    "Ł": "L",
+    "đ": "d",
+    "Đ": "D",
+}
+
+
+def fold_latin_diacritics(text: str) -> str:
+    """Remove Latin diacritics while leaving every non-Latin character untouched."""
+    folded: list[str] = []
+    previous_was_latin = False
+    for character in text:
+        special = _LATIN_SPECIAL_FOLDS.get(character)
+        if special is not None:
+            folded.append(special)
+            previous_was_latin = True
+        elif unicodedata.name(character, "").startswith("LATIN"):
+            decomposed = unicodedata.normalize("NFKD", character)
+            folded.append(
+                "".join(
+                    _LATIN_SPECIAL_FOLDS.get(part, part)
+                    for part in decomposed
+                    if unicodedata.category(part) != "Mn"
+                )
+            )
+            previous_was_latin = True
+        elif unicodedata.category(character) == "Mn" and previous_was_latin:
+            # Also accept text that arrived already decomposed (for example
+            # ``e`` followed by COMBINING ACUTE ACCENT).
+            continue
+        else:
+            folded.append(character)
+            previous_was_latin = False
+    return "".join(folded)
+
 
 def normalize_product_title(value: object, *, max_length: int = 40) -> str:
     """Remove category paths/repeated size labels and safely fit a marketplace title."""
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = fold_latin_diacritics(re.sub(r"\s+", " ", str(value or ""))).strip()
     # Category breadcrumbs belong in the category field, never in customer-facing titles.
     if ">" in text:
         text = text.split(">", 1)[0].rstrip(" \t-–|/,·:")
@@ -242,7 +286,8 @@ def preserve_printed_size(value: object, source: object) -> str:
 
 
 def _brand_key(value: object) -> str:
-    return re.sub(r"[^0-9A-Za-z가-힣]", "", str(value or "")).casefold()
+    folded = fold_latin_diacritics(str(value or ""))
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", folded).casefold()
 
 
 def canonical_brand(value: object, evidence: Iterable[object] = ()) -> str:
@@ -252,7 +297,7 @@ def canonical_brand(value: object, evidence: Iterable[object] = ()) -> str:
     in styling suggestions or OCR care-label text.
     """
 
-    raw = str(value or "").strip()
+    raw = fold_latin_diacritics(str(value or "").strip())
     sources = [raw, *raw.split("/")] if raw else [str(item or "") for item in evidence]
     for source in sources:
         compact = _brand_key(source)
@@ -709,6 +754,7 @@ __all__ = [
     "canonical_brand",
     "enforce_size_measurement_evidence",
     "enforce_audience_guardrail",
+    "fold_latin_diacritics",
     "is_luxury_brand",
     "normalize_size",
     "normalize_product_title",

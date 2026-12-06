@@ -96,7 +96,7 @@ from nnos.config.paths import default_app_root
 from nnos.domain.catalog_copy import build_bunjang_hashtags
 from nnos.domain.entities import KST, ChannelListing, Sku, kst_now_iso
 from nnos.domain.enums import ChannelCode, ListingStatus
-from nnos.domain.normalization import normalize_product_title
+from nnos.domain.normalization import fold_latin_diacritics, normalize_product_title
 from nnos.transports.base import TransportHealth, TransportKind
 from nnos.transports.web_cdp import CdpPageHandle, WebCDPTransport
 
@@ -833,18 +833,38 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                     error_detail="한 번개장터 페이지 배치에 중복 PID가 있습니다.",
                 )
                 continue
-            title = normalize_product_title(item.sku.title, max_length=40)
-            description = str(item.sku.description)
+            title = fold_latin_diacritics(
+                normalize_product_title(item.sku.title, max_length=40)
+            )
+            description = fold_latin_diacritics(str(item.sku.description))
             price = item.sku.base_list_price_krw
+            feature_values = item.sku.attributes.get("features", ())
+            hashtag_values = item.sku.attributes.get("hashtags", ())
+            features = (
+                fold_latin_diacritics(feature_values)
+                if isinstance(feature_values, str)
+                else tuple(
+                    fold_latin_diacritics(str(feature))
+                    for feature in feature_values or ()
+                )
+            )
+            hashtags = (
+                fold_latin_diacritics(hashtag_values)
+                if isinstance(hashtag_values, str)
+                else tuple(
+                    fold_latin_diacritics(str(tag)) for tag in hashtag_values or ()
+                )
+            )
             tags = tuple(
-                build_bunjang_hashtags(
-                    brand=item.sku.brand,
+                fold_latin_diacritics(tag)
+                for tag in build_bunjang_hashtags(
+                    brand=fold_latin_diacritics(item.sku.brand),
                     category=item.sku.category,
                     title=title,
-                    material=item.sku.material,
-                    features=item.sku.attributes.get("features", ()),
+                    material=fold_latin_diacritics(item.sku.material),
+                    features=features,
                     gender_target=item.sku.gender_target,
-                    hashtags=item.sku.attributes.get("hashtags", ()),
+                    hashtags=hashtags,
                 )[:5]
             )
             image_paths = tuple(Path(path) for path in item.media_paths)
@@ -1164,6 +1184,9 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                             "프로상점 페이지 저장 복구 재시도 한도 초과 "
                                             f"(마지막 원인: {save_exc})"
                                         ) from save_exc
+                                    if not pending:
+                                        page_save_attempted = False
+                                        break
                                     page.goto(BUNJANG_MANAGE_URL)
                                     columns = self._open_proshop_edit_mode(
                                         page, status_label
@@ -1240,7 +1263,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 outcomes.update(page_outcomes)
                                 for prepared in verified_page_items:
                                     pending.pop(prepared.remote_id, None)
-                                if pending and changed_page_items:
+                                if not pending:
+                                    page_save_attempted = False
+                                    break
+                                if changed_page_items:
                                     columns = self._ensure_proshop_edit_mode(page)
                                 page_save_attempted = False
 
@@ -1353,6 +1379,22 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
         if edit_button.count() != 1 or not edit_button.is_visible():
             raise RuntimeError("페이지 저장 후 편집모드 재진입 버튼을 확인하지 못했습니다.")
+        if not edit_button.is_enabled():
+            self._clear_manage_product_title_search(page)
+            exit_button = page.get_by_role(
+                "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+            )
+            if exit_button.count() == 1 and exit_button.is_visible():
+                return self._manage_edit_columns(page)
+            edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+            if (
+                edit_button.count() != 1
+                or not edit_button.is_visible()
+                or not edit_button.is_enabled()
+            ):
+                raise RuntimeError(
+                    "검색어 초기화 후에도 편집모드 재진입 버튼이 활성화되지 않았습니다."
+                )
         edit_button.click()
         self._wait_for_visible_heading(page, "상품 등록/조회/수정")
         self._wait_for_edit_mode(page)
@@ -3155,6 +3197,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
         if edit_button.count() != 1:
             raise RuntimeError("검색 결과 갱신 후 편집모드 상태를 확인하지 못했습니다.")
+        if not edit_button.is_enabled():
+            return
         edit_button.click()
         BunjangAdapter._wait_for_edit_mode(page)
 

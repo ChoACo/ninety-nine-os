@@ -15,6 +15,7 @@ from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import MutationOutcome
 from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.selectors import (
+    ALL_HIDDEN_STATUS_LABEL,
     BULK_DELETE_PRODUCT_SELECTOR,
     BULK_HIDE_PRODUCT_SELECTOR,
     BUNJANG_MANAGE_URL,
@@ -274,6 +275,7 @@ class _ProshopPage:
         self.pending_hidden_rows: list[_ProshopRow] = []
         self.title_query = ""
         self.search_result_pids: set[str] | None = None
+        self.edit_button_disabled_when_no_results = False
         self.date_range_all_selected = False
         self.page_transition_delay_ms = page_transition_delay_ms
         self.page_transition_remaining_ms = 0
@@ -1213,6 +1215,11 @@ class _ProshopLocator:
         return None
 
     def is_enabled(self) -> bool:
+        if self.kind == "role_button" and self.target == EDIT_MODE_LABEL:
+            return not (
+                self.page.edit_button_disabled_when_no_results
+                and self.page.search_result_pids == set()
+            )
         if self.kind == "bulk_action":
             return self.count() == 1 and self.page.bulk_action_remaining_ms <= 0
         if self.kind == "role_button" and self.target == PROSHOP_IMAGE_DONE_LABEL:
@@ -2028,6 +2035,76 @@ def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     new_title_search = "title-search-fill:원장 상품 TITLE-01"
     assert new_title_search in page.events
     assert page.events.index("save-complete") < page.events.index(new_title_search)
+
+
+def test_legacy_latin_diacritics_are_folded_before_proshop_save(
+    ledger_db: Any,
+) -> None:
+    remote_title = "agnès b. old listing"
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="LATIN-FOLD",
+        remote_id="900000001",
+        remote_title=remote_title,
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    sku = repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        title="agnès b. striped knit",
+        brand="agnès b.",
+        category="니트",
+        description="Hermès · Chloé · Maison Kitsuné의 상세 설명입니다.",
+        attributes={**sku.attributes, "hashtags": ["café", "déjà vu"]},
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=20)
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].title = remote_title
+    page.server_rows = deepcopy(page.all_rows)
+
+    class NoUnnecessaryReentryAdapter(BunjangAdapter):
+        reentry_calls = 0
+
+        def _ensure_proshop_edit_mode(self, active_page: Any) -> dict[str, int]:
+            self.reentry_calls += 1
+            return super()._ensure_proshop_edit_mode(active_page)
+
+    adapter = NoUnnecessaryReentryAdapter(
+        transport=cast(Any, _ProshopTransport(page))
+    )
+
+    outcome = adapter.update_listings_in_proshop_edit_mode(
+        (BunjangEditItem(listing=listing, sku=sku),)
+    )[sku_id]
+
+    assert outcome.succeeded and outcome.verified
+    assert page.all_rows[0].title == "agnes b. striped knit"
+    assert page.all_rows[0].description == (
+        "Hermes · Chloe · Maison Kitsune의 상세 설명입니다."
+    )
+    assert "agnesb" in page.all_rows[0].tags
+    assert "cafe" in page.all_rows[0].tags
+    assert adapter.reentry_calls == 0
+
+
+def test_disabled_edit_mode_after_empty_search_clears_filter_before_click() -> None:
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.hidden_filter = ALL_HIDDEN_STATUS_LABEL
+    page.title_query = "no matching title"
+    page.search_result_pids = set()
+    page.edit_button_disabled_when_no_results = True
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    columns = adapter._ensure_proshop_edit_mode(page)
+
+    assert columns
+    assert page.title_query == ""
+    assert page.search_result_pids == {row.pid for row in page.all_rows}
+    assert page.edit_mode is True
+    assert page.events.count("search") == 1
+    assert page.events.index("search") < page.events.index("edit-mode")
 
 
 def test_title_search_tries_current_sku_title_after_stale_remote_title(

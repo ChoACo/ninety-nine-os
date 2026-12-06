@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import unicodedata
+
 import pytest
 
 from nnos.domain.catalog_copy import format_ninety_nine_description
@@ -18,6 +20,7 @@ from nnos.domain.normalization import (
     canonical_brand,
     enforce_audience_guardrail,
     enforce_size_measurement_evidence,
+    fold_latin_diacritics,
     is_luxury_brand,
     normalize_product_title,
     normalize_size,
@@ -87,6 +90,20 @@ def test_product_title_removes_category_paths_duplicate_size_and_truncates_by_wo
     )
     assert len(long_title) <= 18
     assert not long_title.endswith(" ")
+
+
+def test_latin_diacritic_folding_preserves_hangul_and_non_latin_characters() -> None:
+    raw = "agnès b. 아가네스베 · Hermès · Chloé · Maison Kitsuné"
+    folded = "agnes b. 아가네스베 · Hermes · Chloe · Maison Kitsune"
+
+    assert fold_latin_diacritics(raw) == folded
+    assert unicodedata.normalize("NFC", folded) == folded
+    assert normalize_product_title("agnès b. 아가네스베") == "agnes b. 아가네스베"
+    assert canonical_brand("agnès b.") == "agnes b."
+    assert fold_latin_diacritics("e\u0301 한\u0301") == "e 한\u0301"
+    assert fold_latin_diacritics("ø Ø ß æ Æ œ Œ ł Ł đ Đ") == (
+        "o O ss ae AE oe OE l L d D"
+    )
 
 
 @pytest.mark.parametrize(

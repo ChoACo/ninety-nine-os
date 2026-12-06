@@ -28,7 +28,11 @@ from nnos.domain.media_order import (
     effective_media,
     studio_shadow_original_map,
 )
-from nnos.domain.normalization import normalize_product_title, normalize_size
+from nnos.domain.normalization import (
+    fold_latin_diacritics,
+    normalize_product_title,
+    normalize_size,
+)
 
 OFFICIAL_COLUMN_COUNT = 35
 HEADER_ROW_COUNT = 5
@@ -232,7 +236,9 @@ def _official_row(
         sku.category, category_id=category_id
     )
     sizes = _format_sizes(sku, category_id, size_options)
-    description = body_override if body_override is not None else sku.description
+    description = fold_latin_diacritics(
+        body_override if body_override is not None else sku.description
+    )
     actual_size = normalize_size(sku.size, evidence=sku.attributes.values(), category=sku.category)
     unknown_size = bool(
         re.search(r"확인\s*(?:바람|필요|요망)|미확인|미상|^기타$", actual_size, re.I)
@@ -258,9 +264,11 @@ def _official_row(
     ):
         label = "사이즈" if actual_size == "기타" else "표기 사이즈"
         description = f"{label}: {actual_size}\n{description}"
-    title = normalize_product_title(
-        title_override if title_override is not None else sku.title,
-        max_length=40,
+    title = fold_latin_diacritics(
+        normalize_product_title(
+            title_override if title_override is not None else sku.title,
+            max_length=40,
+        )
     )
     if not clothing_category:
         title = re.sub(r"^\[\s*(?:기타|Free|FREE)\s*\]\s*", "", title, flags=re.I)
@@ -271,15 +279,32 @@ def _official_row(
             title,
             flags=re.I,
         )
-    generated_tags = build_bunjang_hashtags(
-        brand=sku.brand,
-        category=sku.category,
-        title=title,
-        material=sku.material,
-        features=sku.attributes.get("features", ()),
-        gender_target=sku.gender_target,
-        hashtags=sku.attributes.get("hashtags", ()),
+    feature_values = sku.attributes.get("features", ())
+    hashtag_values = sku.attributes.get("hashtags", ())
+    features = (
+        fold_latin_diacritics(feature_values)
+        if isinstance(feature_values, str)
+        else tuple(
+            fold_latin_diacritics(str(feature)) for feature in feature_values or ()
+        )
     )
+    hashtags = (
+        fold_latin_diacritics(hashtag_values)
+        if isinstance(hashtag_values, str)
+        else tuple(fold_latin_diacritics(str(tag)) for tag in hashtag_values or ())
+    )
+    generated_tags = [
+        fold_latin_diacritics(tag)
+        for tag in build_bunjang_hashtags(
+            brand=fold_latin_diacritics(sku.brand),
+            category=sku.category,
+            title=title,
+            material=fold_latin_diacritics(sku.material),
+            features=features,
+            gender_target=sku.gender_target,
+            hashtags=hashtags,
+        )
+    ]
     filenames = [path.name for path, _ in _media_order(media, explicit_paths)]
     condition = sku.condition_grade.strip()
     if condition == "확인 필요" or condition not in CONDITION_CODES:
@@ -591,15 +616,35 @@ def stage_upload_bundle(
                 raise ValueError(f"사진은 10MB 이하여야 합니다: {candidate.name}")
             staged.append(candidate)
             product_paths.append(candidate)
-        generated_tags = build_bunjang_hashtags(
-            brand=request.sku.brand,
-            category=request.sku.category,
-            title=request.title_override or request.sku.title,
-            material=request.sku.material,
-            features=request.sku.attributes.get("features", ()),
-            gender_target=request.sku.gender_target,
-            hashtags=request.sku.attributes.get("hashtags", ()),
+        feature_values = request.sku.attributes.get("features", ())
+        hashtag_values = request.sku.attributes.get("hashtags", ())
+        features = (
+            fold_latin_diacritics(feature_values)
+            if isinstance(feature_values, str)
+            else tuple(
+                fold_latin_diacritics(str(feature))
+                for feature in feature_values or ()
+            )
         )
+        hashtags = (
+            fold_latin_diacritics(hashtag_values)
+            if isinstance(hashtag_values, str)
+            else tuple(
+                fold_latin_diacritics(str(tag)) for tag in hashtag_values or ()
+            )
+        )
+        generated_tags = [
+            fold_latin_diacritics(tag)
+            for tag in build_bunjang_hashtags(
+                brand=fold_latin_diacritics(request.sku.brand),
+                category=request.sku.category,
+                title=request.title_override or request.sku.title,
+                material=fold_latin_diacritics(request.sku.material),
+                features=features,
+                gender_target=request.sku.gender_target,
+                hashtags=hashtags,
+            )
+        ]
         skus.append(
             replace(
                 request.sku,
