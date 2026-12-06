@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from typing import Any
 
@@ -71,14 +71,20 @@ class OptimizationAdvisor:
         self._sales = SalesPricingLearner(db)
         self._now = (now or datetime.now(KST)).astimezone(KST)
 
-    def diagnose(self) -> list[OptimizationProposal]:
+    def diagnose(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> list[OptimizationProposal]:
         """Persist newly identified proposals without calling any AI or web service."""
         created: list[OptimizationProposal] = []
         targets = self._listings.list_sync_targets(
             channel_code=ChannelCode.BUNJANG,
             statuses=frozenset({ListingStatus.ACTIVE}),
         )
-        for listing in targets:
+        for index, listing in enumerate(targets, start=1):
+            if progress_callback is not None:
+                progress_callback(index, len(targets), listing.sku_id)
             sku = self._skus.get_sku(listing.sku_id)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue

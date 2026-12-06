@@ -1,13 +1,15 @@
-"""Inventory funnel and catch-up runbook dashboard."""
+"""Executive operating dashboard and one-click Bunjang command center."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -16,88 +18,119 @@ from PyQt6.QtWidgets import (
 from nnos.hud.theme import MUTED, StatusBadge
 from nnos.hud.viewmodels.mission_control_vm import (
     CHECKPOINT_KEYS,
+    ActionSkuSnapshot,
     MissionControlSnapshot,
 )
 
-_STATE_LABELS = {
-    "SOURCED": "사입",
-    "PHOTOGRAPHED": "촬영",
-    "ANALYZED": "분석",
-    "LISTED": "등록",
-    "ROTATING": "순환",
-    "SOLD": "판매",
-    "LIQUIDATED": "폐기",
-}
+
+class _ClickableLabel(QLabel):
+    clicked = pyqtSignal(arguments=())
+
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 _CHECKPOINT_LABELS = {
     "SYNC_SOLD_ALL": "전 채널 판매 동기화",
-    "LIQUIDATE_14D": "14일 경과 재고 폐기",
+    "LIQUIDATE_14D": "14일 경과 재고 정리",
     "PRICE_MARKDOWN": "가격 인하",
     "BAND_NEXT_DAY_10AM_RESERVE": "익일 10:00 밴드 예약",
     "IDLE_MAINTENANCE": "유휴 정비",
 }
+_TIER_LABELS = {
+    "NON_MAINSTREAM": "비주류",
+    "MAINSTREAM": "주류",
+    "HIGH_END": "고가",
+}
 
 
 class DashboardView(QWidget):
-    """Snapshot-bound inventory and scheduled-catchup dashboard."""
+    """KPI-first dashboard with direct navigation and asynchronous commands."""
 
     catchup_requested = pyqtSignal(arguments=())
+    bunjang_sync_list_requested = pyqtSignal(arguments=())
     bunjang_sync_sold_requested = pyqtSignal(arguments=())
+    bunjang_diagnose_requested = pyqtSignal(arguments=())
+    bunjang_apply_dirty_requested = pyqtSignal(arguments=())
     bunjang_markdowns_requested = pyqtSignal(arguments=())
+    optimization_requested = pyqtSignal(arguments=())
+    sku_open_requested = pyqtSignal(str, arguments=())
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
-        root.setSpacing(16)
-        self.funnel_cards: dict[str, QLabel] = {}
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(10)
+        heading = QLabel("관제 대시보드 v2 · 운영 현황")
+        heading.setStyleSheet("font-size: 20px; font-weight: 700;")
+        root.addWidget(heading)
 
-        funnel = QGridLayout()
-        funnel.setSpacing(10)
-        for index, state in enumerate(_STATE_LABELS):
+        cards = QGridLayout()
+        cards.setSpacing(8)
+        self.kpi_values: dict[str, QLabel] = {}
+        kpi_names = (
+            ("inventory", "활성 재고 · 평가액"),
+            ("sales", "최근 30일 실매출"),
+            ("learning", "누적 판매 학습"),
+            ("sync", "번개 동기화"),
+            ("optimization", "가격·노출 대기"),
+            ("season", "제철 · 역시즌"),
+        )
+        for index, (key, title) in enumerate(kpi_names):
             card = QFrame()
             card.setObjectName("card")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(14, 12, 14, 12)
-            label = QLabel(_STATE_LABELS[state])
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(12, 9, 12, 9)
+            label = QLabel(title)
             label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-            count = QLabel("0")
-            count.setStyleSheet("font-size: 24px; font-weight: 600;")
-            card_layout.addWidget(label)
-            card_layout.addWidget(count)
-            self.funnel_cards[state] = count
-            funnel.addWidget(card, index // 4, index % 4)
-        root.addLayout(funnel)
+            value: QLabel = _ClickableLabel("—") if key == "optimization" else QLabel("—")
+            value.setStyleSheet("font-size: 16px; font-weight: 650;")
+            value.setWordWrap(True)
+            layout.addWidget(label)
+            layout.addWidget(value)
+            self.kpi_values[key] = value
+            cards.addWidget(card, index // 3, index % 3)
+        root.addLayout(cards)
+        self.kpi_values["optimization"].setToolTip("클릭하면 가격·노출 관리 화면으로 이동")
+        optimization_label = self.kpi_values["optimization"]
+        if isinstance(optimization_label, _ClickableLabel):
+            optimization_label.clicked.connect(self.optimization_requested.emit)
+            optimization_label.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        margin_card = QFrame()
-        margin_card.setObjectName("card")
-        margin_layout = QHBoxLayout(margin_card)
-        margin_layout.setContentsMargins(18, 14, 18, 14)
-        margin_layout.addWidget(QLabel("누적 매출"))
-        self.revenue_label = QLabel("₩0")
-        margin_layout.addWidget(self.revenue_label)
-        margin_layout.addSpacing(18)
-        margin_layout.addWidget(QLabel("판매 원가"))
-        self.cost_label = QLabel("₩0")
-        margin_layout.addWidget(self.cost_label)
-        margin_layout.addStretch(1)
-        self.margin_label = QLabel("순마진  ₩0")
-        self.margin_label.setStyleSheet("font-size: 18px; font-weight: 600;")
-        margin_layout.addWidget(self.margin_label)
-        root.addWidget(margin_card)
+        self.portfolio_frame = QFrame()
+        self.portfolio_frame.setObjectName("card")
+        portfolio_layout = QVBoxLayout(self.portfolio_frame)
+        portfolio_layout.setContentsMargins(12, 8, 12, 8)
+        portfolio_layout.addWidget(QLabel("3-Tier 재고 포트폴리오 · 건수 / 평가액 비율"))
+        self.portfolio_label = QLabel("비주류 0건 · 주류 0건 · 고가 0건")
+        self.portfolio_label.setStyleSheet("font-size: 13px; font-weight: 600;")
+        portfolio_layout.addWidget(self.portfolio_label)
+        root.addWidget(self.portfolio_frame)
 
-        runbook = QFrame()
-        runbook.setObjectName("card")
-        runbook_layout = QVBoxLayout(runbook)
-        runbook_layout.setContentsMargins(18, 16, 18, 16)
-        header = QHBoxLayout()
-        title = QLabel("오늘의 저녁 캐치업")
-        title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        header.addWidget(title)
-        header.addStretch(1)
+        action_lists = QHBoxLayout()
+        self.stale_frame, self.stale_layout, self.stale_buttons = self._action_list(
+            "장기 정체 재고 TOP 5"
+        )
+        self.views_frame, self.views_layout, self.views_buttons = self._action_list(
+            "고조회수 미판매 TOP 5"
+        )
+        action_lists.addWidget(self.stale_frame, 1)
+        action_lists.addWidget(self.views_frame, 1)
+        root.addLayout(action_lists)
+
+        self.checkpoint_frame = QFrame()
+        self.checkpoint_frame.setObjectName("card")
+        runbook_layout = QVBoxLayout(self.checkpoint_frame)
+        runbook_layout.setContentsMargins(12, 8, 12, 8)
+        runbook_header = QHBoxLayout()
+        runbook_header.addWidget(QLabel("Catch-up · 운영 체크포인트"))
+        runbook_header.addStretch(1)
         self.catchup_button = QPushButton("지금 캐치업 실행")
         self.catchup_button.clicked.connect(self.catchup_requested.emit)
-        header.addWidget(self.catchup_button)
-        runbook_layout.addLayout(header)
+        runbook_header.addWidget(self.catchup_button)
+        runbook_layout.addLayout(runbook_header)
         self.checkpoint_rows: dict[str, tuple[QLabel, StatusBadge]] = {}
         for key in CHECKPOINT_KEYS:
             row = QHBoxLayout()
@@ -108,38 +141,114 @@ class DashboardView(QWidget):
             row.addWidget(badge)
             runbook_layout.addLayout(row)
             self.checkpoint_rows[key] = (label, badge)
-        root.addWidget(runbook)
+        root.addWidget(self.checkpoint_frame)
 
-        bunjang_ops = QFrame()
-        bunjang_ops.setObjectName("card")
-        ops_layout = QVBoxLayout(bunjang_ops)
-        ops_layout.setContentsMargins(18, 14, 18, 14)
-        ops_title = QLabel("번개장터 운영")
-        ops_title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        ops_layout.addWidget(ops_title)
-        actions = QHBoxLayout()
-        self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화 (전 페이지)")
-        self.bunjang_sync_sold_button.clicked.connect(
-            self.bunjang_sync_sold_requested.emit
+        operations = QFrame()
+        operations.setObjectName("card")
+        operations_layout = QVBoxLayout(operations)
+        operations_layout.setContentsMargins(12, 8, 12, 8)
+        operations_layout.addWidget(QLabel("번개 원클릭 운영 커맨드"))
+        buttons = QHBoxLayout()
+        self.bunjang_sync_list_button = QPushButton("🔄 번개 리스트 동기화")
+        self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화")
+        self.bunjang_diagnose_button = QPushButton("🔍 전체 가격·노출 진단")
+        self.bunjang_apply_dirty_button = QPushButton("🚀 미반영 전체 반영")
+        self.bunjang_markdowns_button = QPushButton("📉 D+N 가격인하")
+        self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
+        self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
+        self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
+        self.bunjang_apply_dirty_button.clicked.connect(self.bunjang_apply_dirty_requested.emit)
+        self.bunjang_markdowns_button.clicked.connect(self.bunjang_markdowns_requested.emit)
+        for button in (
+            self.bunjang_sync_list_button,
+            self.bunjang_sync_sold_button,
+            self.bunjang_diagnose_button,
+            self.bunjang_apply_dirty_button,
+            self.bunjang_markdowns_button,
+        ):
+            buttons.addWidget(button)
+        self.operation_buttons = (
+            self.bunjang_sync_list_button,
+            self.bunjang_sync_sold_button,
+            self.bunjang_diagnose_button,
+            self.bunjang_apply_dirty_button,
+            self.bunjang_markdowns_button,
         )
-        actions.addWidget(self.bunjang_sync_sold_button)
-        self.bunjang_markdowns_button = QPushButton("📉 번개 D+3/D+6 가격인하")
-        self.bunjang_markdowns_button.clicked.connect(
-            self.bunjang_markdowns_requested.emit
-        )
-        actions.addWidget(self.bunjang_markdowns_button)
-        actions.addStretch(1)
-        ops_layout.addLayout(actions)
-        root.addWidget(bunjang_ops)
-        root.addStretch(1)
+        operations_layout.addLayout(buttons)
+        self.command_progress = QProgressBar()
+        self.command_progress.setTextVisible(True)
+        self.command_progress.setVisible(False)
+        operations_layout.addWidget(self.command_progress)
+        root.addWidget(operations)
+
+    def _action_list(self, title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
+        frame = QFrame()
+        frame.setObjectName("card")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.addWidget(QLabel(title))
+        buttons: list[QPushButton] = []
+        for _ in range(5):
+            button = QPushButton("데이터 없음")
+            button.setEnabled(False)
+            button.clicked.connect(
+                lambda _checked=False, target=button: self.sku_open_requested.emit(
+                    str(target.property("sku_id") or "")
+                )
+            )
+            layout.addWidget(button)
+            buttons.append(button)
+        return frame, layout, buttons
 
     def bind(self, snapshot: MissionControlSnapshot) -> None:
-        """Render all KPI and catch-up values from a single immutable snapshot."""
-        for state, value in self.funnel_cards.items():
-            value.setText(f"{snapshot.inventory.count(state):,}")
-        self.revenue_label.setText(f"₩{snapshot.inventory.revenue_krw:,}")
-        self.cost_label.setText(f"₩{snapshot.inventory.cost_krw:,}")
-        self.margin_label.setText(f"순마진  ₩{snapshot.inventory.net_margin_krw:,}")
+        """Render all executive KPIs and actionable inventory links."""
+        business = snapshot.business
+        self.kpi_values["inventory"].setText(
+            f"{business.inventory_count:,}벌 · ₩{business.inventory_value_krw:,}\n"
+            f"노출 {business.visible_count:,} / 숨김 {business.hidden_count:,}"
+        )
+        self.kpi_values["sales"].setText(
+            f"₩{business.recent_revenue_krw:,} · {business.recent_sale_count:,}건\n"
+            f"평균 객단가 ₩{business.average_ticket_krw:,}"
+        )
+        average_days = (
+            f"평균 {business.average_days_to_sell:.1f}일"
+            if business.average_days_to_sell is not None
+            else "판매일 정보 없음"
+        )
+        self.kpi_values["learning"].setText(f"{business.learned_sale_count:,}건 · {average_days}")
+        self.kpi_values["sync"].setText(
+            f"완료 {business.synced_count:,} · 미반영 {business.dirty_count:,}\n"
+            f"오류 {business.sync_error_count:,}"
+        )
+        self.kpi_values["optimization"].setText(
+            f"{business.optimization_pending_count:,}건 · 클릭하여 관리"
+        )
+        seasonal_total = business.peak_count + business.shoulder_count + business.off_season_count
+        seasonal_percent = (
+            100 * (business.peak_count + business.shoulder_count) / seasonal_total
+            if seasonal_total
+            else 0.0
+        )
+        self.kpi_values["season"].setText(
+            f"제철 {business.peak_count + business.shoulder_count:,}벌 ({seasonal_percent:.0f}%) · "
+            f"역시즌 {business.off_season_count:,}벌"
+        )
+        portfolio = {item.market_tier: item for item in snapshot.portfolio}
+        portfolio_text = []
+        for tier in ("NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"):
+            item = portfolio.get(tier)
+            if item is None:
+                portfolio_text.append(f"{_TIER_LABELS[tier]} 0건 · 0%")
+            else:
+                portfolio_text.append(
+                    f"{_TIER_LABELS[tier]} {item.inventory_count:,}건 · "
+                    f"₩{item.inventory_value_krw:,} ({item.value_share_percent:.1f}%)"
+                )
+        self.portfolio_label.setText("     |     ".join(portfolio_text))
+        self._bind_action_list(self.stale_buttons, snapshot.stale_inventory, "age")
+        self._bind_action_list(self.views_buttons, snapshot.high_view_inventory, "views")
+
         checkpoints = {item.task_key: item for item in snapshot.checkpoints}
         for key, (label, badge) in self.checkpoint_rows.items():
             checkpoint = checkpoints[key]
@@ -155,10 +264,47 @@ class DashboardView(QWidget):
             else:
                 label_text = _CHECKPOINT_LABELS[key]
             if detail:
-                short_detail = detail if len(detail) <= 90 else f"{detail[:87]}…"
-                label_text = f"{label_text} · {short_detail}"
+                label_text = f"{label_text} · {detail[:90]}"
             label.setText(label_text)
             label.setToolTip(detail)
             badge.setToolTip(detail)
             badge.set_status(status)
-        self.catchup_button.setEnabled(True)
+
+    def _bind_action_list(
+        self,
+        buttons: list[QPushButton],
+        items: tuple[ActionSkuSnapshot, ...],
+        metric: str,
+    ) -> None:
+        for index, button in enumerate(buttons):
+            if index >= len(items):
+                button.setText("데이터 없음")
+                button.setEnabled(False)
+                button.setProperty("sku_id", "")
+                continue
+            item = items[index]
+            code = f"PID {item.pid} · " if item.pid else ""
+            suffix = f"등록 {item.age_days}일" if metric == "age" else f"조회 {item.views:,}회"
+            button.setText(f"{code}{item.title} · {suffix} · ₩{item.price_krw:,}")
+            button.setToolTip(f"{item.title} · {suffix}")
+            button.setProperty("sku_id", item.sku_id)
+            button.setEnabled(True)
+
+    def show_command_progress(self, completed: int, total: int, label: str) -> None:
+        """Render worker progress without moving work onto the GUI thread."""
+        self.command_progress.setVisible(True)
+        if total <= 0:
+            self.command_progress.setRange(0, 0)
+            self.command_progress.setFormat(f"{label} · {completed:,}")
+            return
+        self.command_progress.setRange(0, total)
+        self.command_progress.setValue(min(completed, total))
+        self.command_progress.setFormat(f"{label} · {completed:,}/{total:,}")
+
+    def clear_command_progress(self) -> None:
+        self.command_progress.setVisible(False)
+        self.command_progress.setRange(0, 100)
+        self.command_progress.setValue(0)
+
+
+__all__ = ["DashboardView"]

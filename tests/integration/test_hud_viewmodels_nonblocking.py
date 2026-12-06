@@ -56,9 +56,7 @@ def test_viewmodel_reads_inventory_margin_budget_and_catchup_checkpoints(
                 if key == "BAND_NEXT_DAY_10AM_RESERVE"
                 else SchedulerTaskStatus.IDLE
             ),
-            last_planned_for_date=(
-                "2026-12-02" if key == "BAND_NEXT_DAY_10AM_RESERVE" else None
-            ),
+            last_planned_for_date=("2026-12-02" if key == "BAND_NEXT_DAY_10AM_RESERVE" else None),
         )
 
     vm = MissionControlViewModel(db, clock=lambda: now)
@@ -75,6 +73,9 @@ def test_viewmodel_reads_inventory_margin_budget_and_catchup_checkpoints(
         assert snapshot.inventory.revenue_krw == 12_000
         assert snapshot.inventory.cost_krw == 5_000
         assert snapshot.inventory.net_margin_krw == 7_000
+        assert snapshot.business.inventory_count == 5
+        assert snapshot.business.inventory_value_krw == 150_000
+        assert snapshot.business.dirty_count == 5
         assert snapshot.budget(BudgetBucket.INTAKE).mode == "DEGRADED_80"
         assert snapshot.budget(BudgetBucket.OPS).mode == "BLOCKED_100"
         assert snapshot.next_day_10am_reserved is True

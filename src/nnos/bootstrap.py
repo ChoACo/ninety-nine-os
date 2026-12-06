@@ -543,7 +543,11 @@ class NnosRuntime:
     def run_catchup(self, wake_reason: PowerEvent = PowerEvent.COLD_BOOT) -> object:
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
 
-    def run_bunjang_sync_sold(self) -> dict[str, Any]:
+    def run_bunjang_sync_sold(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         """Scan all Bunjang seller pages and commit only ledger-known sales."""
         listings = ListingRepository(self.db)
         outcomes = SaleOutcomeRepository(self.db)
@@ -572,11 +576,31 @@ class NnosRuntime:
         scanned_pages = 0
         scanned_rows = 0
         newly_sold_titles: list[str] = []
-        for adapter, targets in targets_by_adapter:
-            signals = adapter.sync_sold(targets)
+        failures: list[dict[str, str]] = []
+        for adapter_index, (adapter, targets) in enumerate(targets_by_adapter, start=1):
+            try:
+                signals = adapter.sync_sold(targets)
+            except Exception as exc:
+                failures.append(
+                    {
+                        "account_id": adapter.account_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                if progress_callback is not None:
+                    progress_callback(
+                        adapter_index, len(targets_by_adapter), adapter.account_id
+                    )
+                continue
             stats = adapter.last_sync_sold_stats
             scanned_pages += stats.get("scanned_pages", 0)
             scanned_rows += stats.get("scanned_rows", 0)
+            if progress_callback is not None:
+                progress_callback(
+                    adapter_index,
+                    len(targets_by_adapter),
+                    f"{adapter.account_id} · {stats.get('scanned_pages', 0)}페이지",
+                )
             for signal in signals:
                 # Seller accounts can contain products imported outside this ledger.
                 # Count their rows, but never create phantom inventory for them.
@@ -607,12 +631,16 @@ class NnosRuntime:
                             sku=sold_sku,
                         )
 
-        return {
+        result: dict[str, Any] = {
             "scanned_pages": scanned_pages,
             "scanned_rows": scanned_rows,
             "newly_sold_count": len(newly_sold_titles),
             "newly_sold_titles": newly_sold_titles,
         }
+        if failures:
+            result["failed_count"] = len(failures)
+            result["failed"] = failures
+        return result
 
     def _record_bunjang_sale_outcome(
         self,
@@ -736,7 +764,11 @@ class NnosRuntime:
                 garment_season=metadata["garment_season"],
             )
 
-    def sync_bunjang_live_listings(self) -> dict[str, Any]:
+    def sync_bunjang_live_listings(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         """Refresh Bunjang remote references/status without replacing local edits."""
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
@@ -772,7 +804,8 @@ class NnosRuntime:
         scanned_pages = 0
         scanned_rows = 0
         synced_sku_ids: set[str] = set()
-        for adapter in adapters:
+        failures: list[dict[str, str]] = []
+        for adapter_index, adapter in enumerate(adapters, start=1):
             account_listings = listings.list_sync_targets(
                 channel_code=ChannelCode.BUNJANG,
                 account_id=adapter.account_id,
@@ -780,7 +813,18 @@ class NnosRuntime:
             )
             if not account_listings and not initial_default_only:
                 continue
-            live = adapter.sync_proshop_listings()
+            try:
+                live = adapter.sync_proshop_listings()
+            except Exception as exc:
+                failures.append(
+                    {
+                        "account_id": adapter.account_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                if progress_callback is not None:
+                    progress_callback(adapter_index, len(adapters), adapter.account_id)
+                continue
             products = live.get("listings", ())
             scanned_pages += int(live.get("scanned_pages", 0))
             scanned_rows += int(live.get("scanned_rows", 0))
@@ -901,8 +945,14 @@ class NnosRuntime:
                 and listing.listing_status
                 in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
             )
+            if progress_callback is not None:
+                progress_callback(
+                    adapter_index,
+                    len(adapters),
+                    f"{adapter.account_id} · {len(products):,}건",
+                )
 
-        return {
+        result: dict[str, Any] = {
             "matched_count": matched_count,
             "visible_count": visible_count,
             "hidden_count": hidden_count,
@@ -912,6 +962,10 @@ class NnosRuntime:
             "scanned_rows": scanned_rows,
             "synced_sku_ids": sorted(synced_sku_ids),
         }
+        if failures:
+            result["failed_count"] = len(failures)
+            result["failed"] = failures
+        return result
 
     def preview_bunjang_markdowns(self) -> list[dict[str, Any]]:
         """Preview D+3/D+6 markdowns for currently active Bunjang listings."""
@@ -999,7 +1053,10 @@ class NnosRuntime:
         return preview
 
     def apply_bunjang_markdowns(
-        self, sku_ids: list[str] | None = None
+        self,
+        sku_ids: list[str] | None = None,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Apply only selected preview candidates using verified Bunjang updates."""
         requested = None if sku_ids is None else set(sku_ids)
@@ -1011,7 +1068,13 @@ class NnosRuntime:
         updated: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
-        for candidate in candidates:
+        for candidate_index, candidate in enumerate(candidates, start=1):
+            if progress_callback is not None:
+                progress_callback(
+                    candidate_index,
+                    len(candidates),
+                    str(candidate.get("title") or candidate.get("sku_id") or "가격인하"),
+                )
             listing = listings.get_listing(str(candidate["listing_id"]))
             if listing is None or listing.listing_status != ListingStatus.ACTIVE:
                 skipped.append(str(candidate["sku_id"]))
@@ -1036,7 +1099,21 @@ class NnosRuntime:
             if new_price >= listing.listed_price_krw:
                 skipped.append(listing.sku_id)
                 continue
-            outcome = adapter.update_price(listing, new_price)
+            try:
+                outcome = adapter.update_price(listing, new_price)
+            except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                try:
+                    listings.transition_listing(
+                        listing.listing_id,
+                        ListingStatus.RECONCILE_REQUIRED,
+                        expected_from=ListingStatus.ACTIVE,
+                        error_detail=detail,
+                    )
+                except Exception as ledger_exc:
+                    detail += f" · 원장 재조정 상태 기록 실패: {ledger_exc}"
+                failed.append({"sku_id": listing.sku_id, "error": detail})
+                continue
             if not (
                 outcome.succeeded
                 and outcome.verified
@@ -1056,19 +1133,33 @@ class NnosRuntime:
             attributes.setdefault("bunjang_markdown_base_price_krw", sku.base_list_price_krw)
             channel_payload = dict(listing.channel_payload)
             channel_payload["bunjang_remote_price_krw"] = new_price
-            with self.db.write_transaction():
-                listings.update_listing(
-                    listing.listing_id,
-                    listed_price_krw=new_price,
-                    last_synced_at=outcome.mutated_at,
-                    channel_payload=channel_payload,
-                )
-                skus.update_sku(
-                    sku.sku_id,
-                    expected_lock_version=sku.lock_version,
-                    base_list_price_krw=new_price,
-                    attributes=attributes,
-                )
+            try:
+                with self.db.write_transaction():
+                    listings.update_listing(
+                        listing.listing_id,
+                        listed_price_krw=new_price,
+                        last_synced_at=outcome.mutated_at,
+                        channel_payload=channel_payload,
+                    )
+                    skus.update_sku(
+                        sku.sku_id,
+                        expected_lock_version=sku.lock_version,
+                        base_list_price_krw=new_price,
+                        attributes=attributes,
+                    )
+            except Exception as exc:
+                detail = f"원격 가격은 변경되었지만 원장 저장에 실패했습니다: {exc}"
+                try:
+                    listings.transition_listing(
+                        listing.listing_id,
+                        ListingStatus.RECONCILE_REQUIRED,
+                        expected_from=ListingStatus.ACTIVE,
+                        error_detail=detail,
+                    )
+                except Exception as ledger_exc:
+                    detail += f" · 재조정 상태 기록 실패: {ledger_exc}"
+                failed.append({"sku_id": sku.sku_id, "error": detail})
+                continue
             updated.append(sku.sku_id)
         return {
             "applied_count": len(updated),
@@ -1390,9 +1481,36 @@ class NnosRuntime:
             "skipped_sku_ids": skipped,
         }
 
-    def diagnose_bunjang_optimizations(self) -> list[OptimizationProposal]:
+    def push_all_dirty_bunjang_updates(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Find dirty Bunjang SKUs with one query and use the verified edit flow."""
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.sku_id
+                FROM skus AS s
+                WHERE json_extract(s.attributes_json, '$.bunjang_sync_dirty') = 1
+                  AND EXISTS (
+                      SELECT 1 FROM channel_listings AS l
+                      WHERE l.sku_id = s.sku_id AND l.channel_code = 'bunjang'
+                        AND l.remote_listing_id IS NOT NULL AND l.remote_listing_id != ''
+                  )
+                ORDER BY s.sku_code;
+                """
+            ).fetchall()
+        sku_ids = [str(row["sku_id"]) for row in rows]
+        return self.push_bunjang_updates(sku_ids, progress_callback=progress_callback)
+
+    def diagnose_bunjang_optimizations(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> list[OptimizationProposal]:
         """Run deterministic zero-AI-cost diagnostics for active Proshop listings."""
-        return OptimizationAdvisor(self.db).diagnose()
+        return OptimizationAdvisor(self.db).diagnose(progress_callback=progress_callback)
 
     def list_optimization_proposals(
         self, status: ProposalStatus | str | None = None

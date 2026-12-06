@@ -60,20 +60,29 @@ from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
 IntakeCommand = Callable[[dict[str, Any]], object]
+ProgressReporter = Callable[[int, int, str], None]
 
 
 class _RuntimeTask(QThread):
     """Run a Bunjang runtime operation without blocking the HUD thread."""
 
+    progress = pyqtSignal(int, int, str, arguments=())
     completed = pyqtSignal(bool, object, arguments=())
 
-    def __init__(self, operation: Callable[[], object], parent: QWidget) -> None:
+    def __init__(
+        self,
+        operation: Callable[[ProgressReporter], object],
+        parent: QWidget,
+        label: str,
+    ) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._label = label
 
     def run(self) -> None:
         try:
-            result = self._operation()
+            self.progress.emit(0, 0, self._label)
+            result = self._operation(self.progress.emit)
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -129,27 +138,17 @@ class MissionControlWindow(QMainWindow):
             studio_command=runtime.render_studio_sku if runtime is not None else None,
             tryon_command=runtime.render_premium_tryon if runtime is not None else None,
             save_command=runtime.save_studio_sku if runtime is not None else None,
-            shot_type_command=(
-                runtime.update_studio_shot_type if runtime is not None else None
-            ),
-            regroup_command=(
-                runtime.regroup_studio_sku if runtime is not None else None
-            ),
-            channel_command=(
-                runtime.prepare_channel_listing if runtime is not None else None
-            ),
-            bunjang_batch_command=(
-                runtime.publish_bunjang_batch if runtime is not None else None
-            ),
+            shot_type_command=(runtime.update_studio_shot_type if runtime is not None else None),
+            regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
+            channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
+            bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
             manual_bunjang_export_command=(
                 runtime.export_bunjang_manual_batches if runtime is not None else None
             ),
             bunjang_recovery_import=(
                 runtime.import_bunjang_recovery_folder if runtime is not None else None
             ),
-            hide_bunjang_command=(
-                runtime.hide_bunjang_skus if runtime is not None else None
-            ),
+            hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
             push_bunjang_updates_command=(
                 runtime.push_bunjang_updates if runtime is not None else None
             ),
@@ -157,9 +156,7 @@ class MissionControlWindow(QMainWindow):
                 runtime.set_bunjang_hidden_batch if runtime is not None else None
             ),
             delete_bunjang_remote_command=(
-                runtime.delete_bunjang_remote_and_ledger
-                if runtime is not None
-                else None
+                runtime.delete_bunjang_remote_and_ledger if runtime is not None else None
             ),
             bunjang_live_list_sync_command=(
                 runtime.sync_bunjang_live_listings if runtime is not None else None
@@ -175,9 +172,7 @@ class MissionControlWindow(QMainWindow):
             effective_storage,
             SecureStore(default_secure_store_path(effective_storage)),
             login_command=runtime.open_channel_login if runtime is not None else None,
-            reset_ledger_command=(
-                runtime.reset_inventory_ledger if runtime is not None else None
-            ),
+            reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
         )
         self.optimization = OptimizationCenter(
             db,
@@ -187,13 +182,9 @@ class MissionControlWindow(QMainWindow):
             approve_command=(
                 runtime.approve_optimization_proposal if runtime is not None else None
             ),
-            reject_command=(
-                runtime.reject_optimization_proposal if runtime is not None else None
-            ),
+            reject_command=(runtime.reject_optimization_proposal if runtime is not None else None),
             apply_approved_command=(
-                runtime.apply_approved_optimization_proposals
-                if runtime is not None
-                else None
+                runtime.apply_approved_optimization_proposals if runtime is not None else None
             ),
         )
         self.stack.addWidget(self.dashboard)
@@ -206,20 +197,19 @@ class MissionControlWindow(QMainWindow):
         outer.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self.dashboard.catchup_requested.connect(self._run_catchup)
-        self.dashboard.bunjang_sync_sold_requested.connect(
-            self._run_bunjang_sync_sold
-        )
-        self.dashboard.bunjang_markdowns_requested.connect(
-            self._preview_bunjang_markdowns
-        )
+        self.dashboard.bunjang_sync_list_requested.connect(self._run_bunjang_sync_list)
+        self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
+        self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
+        self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
+        self.dashboard.bunjang_markdowns_requested.connect(self._preview_bunjang_markdowns)
+        self.dashboard.optimization_requested.connect(lambda: self._select_view(6))
+        self.dashboard.sku_open_requested.connect(self._open_sku_in_studio)
         self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
         self.optimization.status_message.connect(self._show_error)
-        self.optimization.pending_count_changed.connect(
-            self._set_optimization_pending_count
-        )
+        self.optimization.pending_count_changed.connect(self._set_optimization_pending_count)
         self.settings.status_message.connect(self._show_error)
         self.settings.inventory_ledger_reset.connect(self._refresh_after_ledger_reset)
         if runtime is not None:
@@ -231,9 +221,7 @@ class MissionControlWindow(QMainWindow):
             )
         self._select_view(0)
         self.nav_buttons[4].setVisible(show_intake_tab)
-        self._set_optimization_pending_count(
-            self.optimization.optimization_pending_count
-        )
+        self._set_optimization_pending_count(self.optimization.optimization_pending_count)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5_000)
@@ -317,9 +305,7 @@ class MissionControlWindow(QMainWindow):
         if index == 6:
             self.optimization.refresh()
         for button_index, button in enumerate(self.nav_buttons):
-            button.setStyleSheet(
-                "background: #38383f;" if index == button_index else ""
-            )
+            button.setStyleSheet("background: #38383f;" if index == button_index else "")
 
     def _bind_snapshot(self, payload: object) -> None:
         if not isinstance(payload, MissionControlSnapshot):
@@ -375,9 +361,7 @@ class MissionControlWindow(QMainWindow):
             )
         self.nav_buttons[3].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
 
-    def _handle_exception_action(
-        self, item_id: str, action: str, payload: object
-    ) -> None:
+    def _handle_exception_action(self, item_id: str, action: str, payload: object) -> None:
         if action == "release_all_unlisted":
             released = 0
             failures: list[str] = []
@@ -507,29 +491,47 @@ class MissionControlWindow(QMainWindow):
         label: str,
         operation: Callable[[], object],
         handler: Callable[[object], None],
+        *,
+        progress_operation: Callable[[ProgressReporter], object] | None = None,
     ) -> None:
         if self._bunjang_task is not None:
+            QMessageBox.information(
+                self,
+                "작업 진행 중",
+                "현재 번개장터 작업이 끝난 뒤 다시 시도해 주세요.",
+            )
             return
         if self._runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "번개장터 운영 서비스가 연결되지 않았습니다.",
+            )
             return
-        self.dashboard.bunjang_sync_sold_button.setEnabled(False)
-        self.dashboard.bunjang_markdowns_button.setEnabled(False)
+        for button in self.dashboard.operation_buttons:
+            button.setEnabled(False)
         self._show_error(label)
-        task = _RuntimeTask(operation, self)
+        def execute(report: ProgressReporter) -> object:
+            if progress_operation is not None:
+                return progress_operation(report)
+            return operation()
+
+        task = _RuntimeTask(execute, self, label)
         self._bunjang_task = task
         self._bunjang_task_handler = handler
+        task.progress.connect(self.dashboard.show_command_progress)
         task.completed.connect(self._finish_bunjang_task)
         task.finished.connect(task.deleteLater)
         task.start()
 
     def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
-        self.dashboard.bunjang_sync_sold_button.setEnabled(True)
-        self.dashboard.bunjang_markdowns_button.setEnabled(True)
+        self.dashboard.clear_command_progress()
+        for button in self.dashboard.operation_buttons:
+            button.setEnabled(True)
         if not succeeded:
             self._bunjang_task_handler = None
-            self._show_error(str(result))
+            QMessageBox.warning(self, "번개 운영 작업 실패", str(result))
             return
         handler = self._bunjang_task_handler
         self._bunjang_task_handler = None
@@ -541,14 +543,88 @@ class MissionControlWindow(QMainWindow):
         self._refresh_after_command()
 
     def _run_bunjang_sync_sold(self) -> None:
-        if self._runtime is None:
+        runtime = self._runtime
+        if runtime is None:
             self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
             return
         self._start_bunjang_task(
             "번개장터 전체 페이지 판매 동기화 중...",
-            self._runtime.run_bunjang_sync_sold,
+            runtime.run_bunjang_sync_sold,
             self._show_bunjang_sync_result,
+            progress_operation=lambda report: runtime.run_bunjang_sync_sold(
+                progress_callback=report
+            ),
         )
+
+    def _run_bunjang_sync_list(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_task(
+            "번개장터 전체 리스트 동기화 중...",
+            runtime.sync_bunjang_live_listings,
+            self._show_bunjang_list_sync_result,
+            progress_operation=lambda report: runtime.sync_bunjang_live_listings(
+                progress_callback=report
+            ),
+        )
+
+    def _show_bunjang_list_sync_result(self, payload: object) -> None:
+        result = payload if isinstance(payload, dict) else {}
+        QMessageBox.information(
+            self,
+            "번개 리스트 동기화",
+            "전체 리스트 동기화 완료\n"
+            f"확인 {result.get('matched_count', 0)}건 · "
+            f"노출 {result.get('visible_count', 0)}건 · "
+            f"숨김 {result.get('hidden_count', 0)}건 · "
+            f"미등록 PID {result.get('unregistered_count', 0)}건 · "
+            f"미확인 {result.get('unconfirmed_count', 0)}건 · "
+            f"계정 오류 {result.get('failed_count', 0)}건",
+        )
+
+    def _run_bunjang_diagnosis(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_task(
+            "전체 상품 가격·노출 진단 중...",
+            runtime.diagnose_bunjang_optimizations,
+            self._show_bunjang_diagnosis_result,
+            progress_operation=lambda report: runtime.diagnose_bunjang_optimizations(
+                progress_callback=report
+            ),
+        )
+
+    def _show_bunjang_diagnosis_result(self, payload: object) -> None:
+        count = len(payload) if isinstance(payload, (list, tuple)) else 0
+        QMessageBox.information(
+            self,
+            "가격·노출 진단",
+            f"진단 완료 · 신규/갱신 제안 {count:,}건\n가격 · 노출 관리 화면에서 확인해 주세요.",
+        )
+        self.optimization.refresh()
+        self._set_optimization_pending_count(self.optimization.optimization_pending_count)
+
+    def _run_bunjang_apply_dirty(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
+            return
+        self._start_bunjang_task(
+            "미반영 번개 상품 확인 및 반영 중...",
+            runtime.push_all_dirty_bunjang_updates,
+            self._show_bunjang_apply_dirty_result,
+            progress_operation=lambda report: runtime.push_all_dirty_bunjang_updates(
+                progress_callback=report
+            ),
+        )
+
+    def _open_sku_in_studio(self, sku_id: str) -> None:
+        self._select_view(2)
+        self.studio.select_sku(sku_id)
 
     def _show_bunjang_sync_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
@@ -560,7 +636,8 @@ class MissionControlWindow(QMainWindow):
             f"전체 페이지 판매 동기화 완료\n"
             f"스캔 페이지 {result.get('scanned_pages', 0)}개 · "
             f"스캔 행 {result.get('scanned_rows', 0)}개 · "
-            f"신규 판매 {result.get('newly_sold_count', 0)}건"
+            f"신규 판매 {result.get('newly_sold_count', 0)}건 · "
+            f"계정 오류 {result.get('failed_count', 0)}건"
         )
         if title_text:
             message += f"\n\n{title_text}"
@@ -614,15 +691,31 @@ class MissionControlWindow(QMainWindow):
             "승인한 번개장터 가격인하 적용 중...",
             lambda: runtime.apply_bunjang_markdowns(approved_ids),
             self._show_bunjang_markdown_result,
+            progress_operation=lambda report: runtime.apply_bunjang_markdowns(
+                approved_ids, progress_callback=report
+            ),
         )
 
     def _show_bunjang_markdown_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
-        self._show_error(
-            "번개장터 가격인하 완료 · "
+        QMessageBox.information(
+            self,
+            "번개장터 가격인하 결과",
+            "가격 인하 작업 완료 · "
             f"적용 {result.get('applied_count', 0)}건 · "
             f"확인 필요 {result.get('failed_count', 0)}건 · "
-            f"건너뜀 {result.get('skipped_count', 0)}건"
+            f"건너뜀 {result.get('skipped_count', 0)}건",
+        )
+
+    def _show_bunjang_apply_dirty_result(self, payload: object) -> None:
+        result = payload if isinstance(payload, dict) else {}
+        QMessageBox.information(
+            self,
+            "미반영 상품 번개 반영 결과",
+            "수정 반영 작업 완료 · "
+            f"적용 {result.get('applied_count', 0)}건 · "
+            f"확인 필요 {result.get('failed_count', 0)}건 · "
+            f"건너뜀 {result.get('skipped_count', 0)}건",
         )
 
     def _run_intake(self, payload: object) -> None:
@@ -654,10 +747,6 @@ class MissionControlWindow(QMainWindow):
     def _refresh_after_command(self) -> None:
         self.view_model.refresh()
         self.inventory_matrix.reload()
-
-    def _open_sku_in_studio(self, sku_id: str) -> None:
-        self._select_view(2)
-        self.studio.select_sku(sku_id)
 
     def _refresh_after_ledger_reset(self, _counts: object) -> None:
         self.studio.refresh()
