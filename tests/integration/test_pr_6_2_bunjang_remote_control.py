@@ -781,6 +781,10 @@ class _ProshopLocator:
         return _ProshopLocator(self.page, "option", has.target)
 
     def locator(self, selector: str) -> _ProshopLocator:
+        if self.kind == "row" and selector == MANAGE_PRICE_INPUT_SELECTOR:
+            return _ProshopLocator(self.page, "field", (self.target, "price"))
+        if self.kind == "row" and selector == MANAGE_NAME_INPUT_SELECTOR:
+            return _ProshopLocator(self.page, "field", (self.target, "title"))
         if self.kind in {"product_table", "table_candidate"} and selector == (
             'thead th[role="columnheader"]'
         ):
@@ -1055,7 +1059,11 @@ class _ProshopLocator:
                             )
                         ]
             payload = [
-                {"pid": row.pid, "keywords": list(row.tags)}
+                {
+                    "pid": row.pid,
+                    "keywords": list(row.tags),
+                    "price": int(row.price.replace(",", "")),
+                }
                 for row in self.page.rows
                 if row.selected
             ]
@@ -1606,6 +1614,40 @@ def test_update_listing_full_uses_pc_proshop_modal_flow_and_preserves_hidden_sta
     )
     assert page.events.index("save-confirm-open") < page.events.index("save-complete")
     assert page.events[-1] == "navigate-manage" or page.events[-1].startswith("modal-close")
+
+
+def test_update_price_uses_all_status_proshop_scan_for_hidden_page_two_product() -> None:
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=1)
+    target = page.all_rows[-1]
+    target.hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    listing = ChannelListing(
+        listing_id="listing-price-page-two-hidden",
+        sku_id="sku-price-page-two-hidden",
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=20_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id=target.pid,
+    )
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcome = adapter.update_price(listing, 42_000)
+
+    assert outcome.succeeded and outcome.verified, outcome.error_detail
+    assert outcome.updated_price_krw == 42_000
+    assert page.save_clicks == 1
+    assert page.hidden_filter == "전체"
+    assert page.date_range_all_selected
+    assert "next-page" in page.events
+    assert page.all_rows[-1].price == "42000"
+    assert page.all_rows[-1].hidden is True
+    assert page.last_save_response is not None
+    assert page.last_save_response.request.method == "PATCH"
+    assert page.last_save_response.url.endswith("/api/pms/v2/products-bulk")
+    assert page.last_save_response.request.post_data_json == [
+        {"pid": target.pid, "keywords": list(target.tags), "price": 42_000}
+    ]
 
 
 def test_update_listing_skips_image_modal_when_images_are_not_dirty() -> None:

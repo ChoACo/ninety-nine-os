@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -984,11 +985,12 @@ class StudioWorkspace(QWidget):
 
         price_row = QHBoxLayout()
         self.price_input = QSpinBox()
+        self.price_input.setObjectName("studioPriceInput")
         self.price_input.setRange(0, 100_000_000)
         self.price_input.setSingleStep(1_000)
         self.price_input.setSuffix("원")
         price_row.addWidget(self.price_input, 1)
-        self.ai_price_button = QPushButton("AI 추천가")
+        self.ai_price_button = QPushButton("AI 추천가 적용")
         self.ai_price_button.clicked.connect(self.apply_ai_recommended_price)
         self.ai_price_button.setToolTip("마지막 AI 분석에서 저장한 추천 가격을 적용합니다.")
         price_row.addWidget(self.ai_price_button)
@@ -1000,15 +1002,31 @@ class StudioWorkspace(QWidget):
         self.price_evidence_button.clicked.connect(self.show_price_evidence)
         self.price_evidence_button.setEnabled(False)
         price_row.addWidget(self.price_evidence_button)
-        for amount, label in ((-5_000, "-5천"), (-1_000, "-1천"), (1_000, "+1천"), (5_000, "+5천")):
+        price_adjust_row = QHBoxLayout()
+        price_adjust_row.setContentsMargins(0, 0, 0, 0)
+        price_adjust_row.setSpacing(4)
+        for amount, label in (
+            (-5_000, "-5천"),
+            (-1_000, "-1천"),
+            (1_000, "+1천"),
+            (5_000, "+5천"),
+        ):
             button = QPushButton(label)
+            button.setObjectName(f"priceAdjust{label.replace('+', 'plus').replace('-', 'minus')}")
             button.clicked.connect(
                 lambda _checked=False, delta=amount: self.price_input.setValue(
                     max(0, self.price_input.value() + delta)
                 )
             )
-            price_row.addWidget(button)
-        form.addRow("가격", price_row)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            price_adjust_row.addWidget(button)
+        price_widget = QWidget()
+        price_layout = QVBoxLayout(price_widget)
+        price_layout.setContentsMargins(0, 0, 0, 0)
+        price_layout.setSpacing(4)
+        price_layout.addLayout(price_row)
+        price_layout.addLayout(price_adjust_row)
+        form.addRow("가격", price_widget)
         self.price_evidence_label = QLabel("AI 추정가: - (번개 시세 표본 없음)")
         self.price_evidence_label.setObjectName("priceEvidence")
         self.price_evidence_label.setWordWrap(True)
@@ -1070,80 +1088,91 @@ class StudioWorkspace(QWidget):
 
         self.save_button = QPushButton("💾 수정 저장")
         self.save_button.clicked.connect(self.save_current)
-        root.addWidget(self.save_button)
         reconcile_row = QHBoxLayout()
+        reconcile_row.setContentsMargins(0, 0, 0, 0)
+        reconcile_row.setSpacing(4)
         self.reconcile_channel_input = QComboBox()
-        self.reconcile_channel_input.setMinimumWidth(100)
+        self.reconcile_channel_input.setMinimumWidth(72)
+        self.reconcile_channel_input.setMaximumWidth(112)
         reconcile_row.addWidget(self.reconcile_channel_input)
         self.release_reconcile_button = QPushButton(
-            "↩ 미등록 확인 · 출고 보류 해제"
+            "✓ 미등록 확인 · 출고 보류 해제"
         )
         self.release_reconcile_button.clicked.connect(self.release_unlisted_reconcile)
         self.release_reconcile_button.setEnabled(False)
         reconcile_row.addWidget(self.release_reconcile_button, 1)
-        root.addLayout(reconcile_row)
-        channels = QVBoxLayout()
+        actions_widget = QWidget()
+        actions = QGridLayout(actions_widget)
+        actions.setObjectName("studioActionGrid")
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setHorizontalSpacing(6)
+        actions.setVerticalSpacing(5)
+        actions.setColumnStretch(0, 1)
+        actions.setColumnStretch(1, 1)
+        actions.addWidget(self.save_button, 0, 0)
+        reconcile_widget = QWidget()
+        reconcile_widget.setLayout(reconcile_row)
+        actions.addWidget(reconcile_widget, 0, 1)
+
         self.bunjang_selected_button = QPushButton("⚡ 번개 선택 등록")
         self.bunjang_selected_button.clicked.connect(self._publish_bunjang_selected)
         self._job_buttons.append(self.bunjang_selected_button)
-        channels.addWidget(self.bunjang_selected_button)
+        actions.addWidget(self.bunjang_selected_button, 1, 0)
         self.bunjang_all_button = QPushButton("⚡ 번개 전체 등록")
         self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
         self._job_buttons.append(self.bunjang_all_button)
-        channels.addWidget(self.bunjang_all_button)
+        actions.addWidget(self.bunjang_all_button, 1, 1)
         self.bunjang_test_button = QPushButton("🧪 번개 준비 테스트")
         self.bunjang_test_button.setToolTip(
             "실제 등록 없이 번개장터 엑셀·이미지 업로드와 전체 행 검수까지만 확인합니다."
         )
         self.bunjang_test_button.clicked.connect(self._publish_bunjang_test)
         self._job_buttons.append(self.bunjang_test_button)
-        channels.addWidget(self.bunjang_test_button)
+        actions.addWidget(self.bunjang_test_button, 2, 0)
+        self.band_selected_button = QPushButton("🏷 밴드 선택 예약 추가")
+        self.band_selected_button.clicked.connect(
+            lambda: self._request_channel_batch("band", self._selected_sku_ids())
+        )
+        self._job_buttons.append(self.band_selected_button)
+        actions.addWidget(self.band_selected_button, 2, 1)
         self.fruits_selected_button = QPushButton("🍎 후루츠 선택 등록")
         self.fruits_selected_button.clicked.connect(
             lambda: self._request_channel_batch("fruits", self._selected_sku_ids())
         )
         self._job_buttons.append(self.fruits_selected_button)
-        channels.addWidget(self.fruits_selected_button)
+        actions.addWidget(self.fruits_selected_button, 3, 0)
         self.fruits_all_button = QPushButton("🍎 후루츠 전체 등록")
         self.fruits_all_button.clicked.connect(
             lambda: self._request_channel_batch("fruits", self._unlisted_sku_ids())
         )
         self._job_buttons.append(self.fruits_all_button)
-        channels.addWidget(self.fruits_all_button)
-        self.band_selected_button = QPushButton("📢 밴드 선택 예약 추가")
-        self.band_selected_button.clicked.connect(
-            lambda: self._request_channel_batch("band", self._selected_sku_ids())
-        )
-        self._job_buttons.append(self.band_selected_button)
-        channels.addWidget(self.band_selected_button)
+        actions.addWidget(self.fruits_all_button, 3, 1)
         self.hide_bunjang_button = QPushButton("🙈 번개 상품숨김")
         self.hide_bunjang_button.setToolTip(
             "선택한 활성 번개장터 상품을 상품숨김 처리합니다. 판매완료로 변경하지 않습니다."
         )
         self.hide_bunjang_button.clicked.connect(self._hide_bunjang_selected)
         self._job_buttons.append(self.hide_bunjang_button)
+        actions.addWidget(self.hide_bunjang_button, 4, 0)
         self.unhide_bunjang_button = QPushButton("👁 번개 숨김 해제")
         self.unhide_bunjang_button.clicked.connect(self._unhide_bunjang_selected)
         self._job_buttons.append(self.unhide_bunjang_button)
-        hide_row = QHBoxLayout()
-        hide_row.addWidget(self.hide_bunjang_button)
-        hide_row.addWidget(self.unhide_bunjang_button)
-        channels.addLayout(hide_row)
+        actions.addWidget(self.unhide_bunjang_button, 4, 1)
         self.push_bunjang_selected_button = QPushButton("🔄 선택 번개 수정 반영")
         self.push_bunjang_selected_button.clicked.connect(self._push_bunjang_selected)
         self._job_buttons.append(self.push_bunjang_selected_button)
-        channels.addWidget(self.push_bunjang_selected_button)
+        actions.addWidget(self.push_bunjang_selected_button, 5, 0)
         self.push_bunjang_dirty_button = QPushButton("🚀 미반영 전체 번개 반영")
         self.push_bunjang_dirty_button.clicked.connect(self._push_bunjang_dirty)
         self._job_buttons.append(self.push_bunjang_dirty_button)
-        channels.addWidget(self.push_bunjang_dirty_button)
+        actions.addWidget(self.push_bunjang_dirty_button, 5, 1)
         self.delete_bunjang_remote_button = QPushButton("🗑 번개 원격 삭제")
         self.delete_bunjang_remote_button.clicked.connect(
             self._delete_bunjang_remote_selected
         )
         self._job_buttons.append(self.delete_bunjang_remote_button)
-        channels.addWidget(self.delete_bunjang_remote_button)
-        root.addLayout(channels)
+        actions.addWidget(self.delete_bunjang_remote_button, 6, 0, 1, 2)
+        root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
 

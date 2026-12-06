@@ -2,15 +2,20 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from conftest import create_sku
+from PyQt6.QtGui import QColor
+
 from nnos.domain.entities import KST, kst_week_key
-from nnos.domain.enums import BudgetBucket, SchedulerTaskStatus
+from nnos.domain.enums import BudgetBucket, ChannelCode, ListingStatus, SchedulerTaskStatus
 from nnos.hud.app import MissionControlWindow
+from nnos.hud.theme import ERROR, MUTED, SUCCESS
 from nnos.hud.viewmodels.mission_control_vm import (
     CHECKPOINT_KEYS,
     MissionControlViewModel,
 )
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.ledger.checkpoint_repo import CheckpointRepository
+from nnos.ledger.listing_repo import ListingRepository
 
 
 def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
@@ -39,6 +44,24 @@ def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
             status=SchedulerTaskStatus.SUCCEEDED,
             last_planned_for_date="2026-12-02" if key.endswith("RESERVE") else None,
         )
+    bunjang_sku = create_sku(ledger_db, "CH-HEALTH-BUNJANG")
+    band_sku = create_sku(ledger_db, "CH-HEALTH-BAND")
+    listings = ListingRepository(ledger_db)
+    listings.create_listing(
+        sku_id=bunjang_sku,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=30_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900000101",
+        last_synced_at="2026-12-01T10:00:00+09:00",
+    )
+    listings.create_listing(
+        sku_id=band_sku,
+        channel_code=ChannelCode.BAND,
+        listed_price_krw=12_000,
+        listing_status=ListingStatus.RECONCILE_REQUIRED,
+        error_detail="예약 확인 대기",
+    )
 
     vm = MissionControlViewModel(ledger_db, clock=lambda: now)
     window = MissionControlWindow(ledger_db, view_model=vm)
@@ -55,6 +78,12 @@ def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
         assert window.budget_bars["ops"].value() == 100
         assert window.budget_labels["intake"].text() == "IN $4.00/$5"
         assert window.budget_labels["ops"].text() == "OPS $5.00/$5"
+        assert window.health_signals[0]._color == QColor(SUCCESS)
+        assert window.health_signals[1]._color == QColor(MUTED)
+        assert window.health_signals[2]._color == QColor(ERROR)
+        assert "번개장터 · 정상 동기화" in window.health_signals[0].toolTip()
+        assert "후루츠 · 미설정 또는 대기" in window.health_signals[1].toolTip()
+        assert "밴드 · 오류 확인 필요" in window.health_signals[2].toolTip()
     finally:
         window.close()
         vm.close()

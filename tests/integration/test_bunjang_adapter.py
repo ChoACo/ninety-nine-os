@@ -11,7 +11,7 @@ import pytest
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
 
-from nnos.channels.base import PublishRequest
+from nnos.channels.base import MutationOutcome, PublishRequest
 from nnos.channels.bunjang import adapter as adapter_module
 from nnos.channels.bunjang.adapter import (
     CDP_FILE_TRANSFER_MAX_BYTES,
@@ -1077,30 +1077,22 @@ def test_sync_sold_empty_all_status_filter_returns_without_waiting_for_rows(
     assert adapter.last_sync_sold_stats == {"scanned_pages": 0, "scanned_rows": 0}
 
 
-def test_delist_uses_only_row_scoped_product_hide_and_verifies_absence() -> None:
-    page = _ManagePage(_fixture("bunjang_manage_dom.html"))
-    remote_id = str(page.rows[0]["상품번호"])
-    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
+def test_delist_delegates_to_single_listing_batch_hidden_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing = _managed_listing("900001")
+    adapter = BunjangAdapter(transport=object())  # type: ignore[arg-type]
+    calls: list[tuple[tuple[ChannelListing, ...], bool]] = []
+    expected = MutationOutcome.verified_ok(remote_listing_id="900001")
 
-    outcome = adapter.delist(_managed_listing(remote_id), reason="다른 채널 판매완료")
+    def set_hidden(listings: Any, *, hidden: bool, **_kwargs: Any) -> dict[str, MutationOutcome]:
+        calls.append((tuple(listings), hidden))
+        return {listing.listing_id: expected}
 
-    assert outcome.succeeded and outcome.verified, outcome.error_detail
-    assert page.hide_clicks == 1
-    assert page.dialog_accepted
-    assert page.status_change_clicks == 0
-    assert all(row["상품번호"] != remote_id for row in page.rows)
+    monkeypatch.setattr(adapter, "set_listings_hidden_batch", set_hidden)
 
+    outcome = adapter.delist(listing, reason="다른 채널 판매완료")
 
-def test_update_price_enters_edit_mode_selects_row_saves_and_verifies() -> None:
-    page = _ManagePage(_fixture("bunjang_manage_edit_dom.html"))
-    remote_id = str(page.rows[0]["상품번호"])
-    adapter = BunjangAdapter(transport=_ManageTransport(page))  # type: ignore[arg-type]
-
-    outcome = adapter.update_price(_managed_listing(remote_id), 42_000)
-
-    assert outcome.succeeded and outcome.verified
-    assert outcome.updated_price_krw == 42_000
-    assert page.edit_clicks == 1
-    assert page.save_clicks == 1
-    assert page.rows[0]["selected"]
-    assert page.rows[0]["가격"] == "42000"
+    assert outcome.succeeded and outcome.remote_listing_id == expected.remote_listing_id
+    assert outcome.metadata["reason"] == "다른 채널 판매완료"
+    assert calls == [((listing,), True)]

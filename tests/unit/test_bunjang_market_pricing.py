@@ -20,6 +20,21 @@ from nnos.intelligence.bunjang_market_pricing import (
 )
 
 
+@pytest.mark.parametrize(
+    ("brand", "expected"),
+    (
+        ("BOSS", "휴고보스"),
+        ("EIDER", "아이더"),
+        ("LUCKY CHOUETTE", "럭키슈에뜨"),
+        ("FRED PERRY", "프레드페리"),
+    ),
+)
+def test_korean_brand_query_aliases_cover_common_korean_stock_brands(
+    brand: str, expected: str
+) -> None:
+    assert _korean_brand_query_alias(brand) == expected
+
+
 class _FakeTransport:
     """Deterministic ``HttpTransport`` keyed by the ``q`` query parameter."""
 

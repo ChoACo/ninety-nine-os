@@ -30,7 +30,14 @@ from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.entities import SoldTransitionCommand
 from nnos.domain.enums import ChannelCode
-from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, SUCCESS, WARNING, HealthSignal
+from nnos.hud.theme import (
+    DARK_MONOCHROME_QSS,
+    ERROR,
+    MUTED,
+    SUCCESS,
+    WARNING,
+    HealthSignal,
+)
 from nnos.hud.viewmodels.mission_control_vm import (
     ExceptionItem,
     MissionControlSnapshot,
@@ -260,7 +267,7 @@ class MissionControlWindow(QMainWindow):
         layout.addWidget(QLabel("CH"))
         self.health_signals: list[HealthSignal] = []
         for _ in range(3):
-            signal = HealthSignal(SUCCESS)
+            signal = HealthSignal(MUTED)
             self.health_signals.append(signal)
             layout.addWidget(signal)
         layout.addStretch(1)
@@ -333,9 +340,30 @@ class MissionControlWindow(QMainWindow):
             f"RTX 5060 Ti · {snapshot.gpu_tier} · "
             f"{snapshot.gpu_allocated_mb}/{snapshot.gpu_total_mb} MB"
         )
-        health = ERROR if snapshot.exceptions else SUCCESS
-        for signal in self.health_signals:
-            signal.set_color(health)
+        health_colors = {
+            "success": SUCCESS,
+            "warning": WARNING,
+            "error": ERROR,
+            "idle": MUTED,
+        }
+        channel_names = {
+            "bunjang": "번개장터",
+            "fruits": "후루츠",
+            "band": "밴드",
+        }
+        for signal, state in zip(self.health_signals, snapshot.channel_health, strict=False):
+            signal.set_color(health_colors.get(state.status, MUTED))
+            status_text = {
+                "success": "정상 동기화",
+                "warning": "보류",
+                "error": "오류 확인 필요",
+                "idle": "미설정 또는 대기",
+            }.get(state.status, "상태 미확인")
+            signal.setToolTip(
+                f"{channel_names.get(state.channel_code, state.channel_code)} · {status_text}\n"
+                f"활성 {state.active_count}건 / 동기화 {state.synced_count}건 / "
+                f"대기 {state.pending_count}건 / 오류 {state.error_count}건"
+            )
         self.nav_buttons[2].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
 
     def _handle_exception_action(

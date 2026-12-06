@@ -13,9 +13,11 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
+    QGridLayout,
     QLabel,
     QListWidget,
     QMessageBox,
+    QPushButton,
 )
 
 import nnos.hud.views.studio_workspace as studio_workspace_module
@@ -81,6 +83,54 @@ def test_studio_workspace_hides_dormant_vton_controls_by_default(
     visible.close()
     workspace.close()
     _ = qapp
+
+
+def test_studio_review_price_rows_and_action_buttons_use_compact_grid(
+    qapp: object, ledger_db: object
+) -> None:
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace.resize(1920, 1080)
+    workspace.show()
+    qapp.processEvents()  # type: ignore[attr-defined]
+
+    price_parent = workspace.price_input.parentWidget()
+    assert price_parent is not None
+    adjustments = [
+        workspace.findChild(QPushButton, f"priceAdjust{name}")
+        for name in ("minus5천", "minus1천", "plus1천", "plus5천")
+    ]
+    assert all(button is not None for button in adjustments)
+    typed_adjustments = [button for button in adjustments if button is not None]
+    assert len({button.y() for button in typed_adjustments}) == 1
+    assert all(button.y() > workspace.price_input.y() for button in typed_adjustments)
+    assert all(button.geometry().right() < price_parent.width() for button in typed_adjustments)
+    assert workspace.ai_price_button.text() == "AI 추천가 적용"
+
+    grid = workspace.findChild(QGridLayout, "studioActionGrid")
+    assert grid is not None
+    reconcile_widget = workspace.reconcile_channel_input.parentWidget()
+    assert reconcile_widget is not None
+    assert workspace.release_reconcile_button.parentWidget() is reconcile_widget
+    expected_positions = {
+        workspace.save_button: (0, 0, 1, 1),
+        reconcile_widget: (0, 1, 1, 1),
+        workspace.bunjang_selected_button: (1, 0, 1, 1),
+        workspace.bunjang_all_button: (1, 1, 1, 1),
+        workspace.bunjang_test_button: (2, 0, 1, 1),
+        workspace.band_selected_button: (2, 1, 1, 1),
+        workspace.fruits_selected_button: (3, 0, 1, 1),
+        workspace.fruits_all_button: (3, 1, 1, 1),
+        workspace.hide_bunjang_button: (4, 0, 1, 1),
+        workspace.unhide_bunjang_button: (4, 1, 1, 1),
+        workspace.push_bunjang_selected_button: (5, 0, 1, 1),
+        workspace.push_bunjang_dirty_button: (5, 1, 1, 1),
+        workspace.delete_bunjang_remote_button: (6, 0, 1, 2),
+    }
+    for button, expected in expected_positions.items():
+        index = grid.indexOf(button)
+        assert index >= 0
+        assert grid.getItemPosition(index) == expected
+    workspace.close()
 
 
 def test_studio_bunjang_live_sync_button_runs_background_and_refreshes_badges(

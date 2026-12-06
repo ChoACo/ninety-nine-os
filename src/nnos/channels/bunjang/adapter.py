@@ -41,7 +41,6 @@ from nnos.channels.bunjang.selectors import (
     HIDDEN_STATUS_FILTER_SELECTOR,
     HIDDEN_STATUS_LABEL,
     HIDDEN_STATUS_OPTIONS_SELECTOR,
-    HIDE_PRODUCT_LABEL,
     IMAGE_UPLOAD_HEADING,
     IMAGE_UPLOAD_INPUT_SELECTOR,
     IMAGE_UPLOAD_POPUP_MARKER,
@@ -713,59 +712,92 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             )
         attempted = False
         try:
-            with self.transport.acquire_session("bunjang_update_price"):
+            with self.transport.acquire_session("bunjang_update_price_proshop"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                if not self._is_manage_url(page.url):
-                    page.goto(BUNJANG_MANAGE_URL)
-                columns = self._manage_columns(page)
-                edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
-                exit_button = page.get_by_role("button", name=EDIT_MODE_EXIT_LABEL, exact=True)
-                if edit_button.count() == 1:
-                    edit_button.click()
-                elif exit_button.count() != 1:
-                    raise RuntimeError("편집모드 진입 상태를 확인하지 못했습니다.")
+                columns = self._open_proshop_edit_mode(page, ALL_HIDDEN_STATUS_LABEL)
+                if columns is None:
+                    raise RuntimeError("숨김상태 전체 프로상점 목록이 비어 있습니다.")
 
-                row = self._find_manage_row(page, remote_id, columns)
-                if row is None:
-                    raise RuntimeError(f"상품번호 {remote_id} 행을 찾지 못했습니다.")
-                checkbox = row.locator(MANAGE_ROW_CHECKBOX_SELECTOR)
-                if checkbox.count() != 1:
-                    raise RuntimeError("대상 상품 행의 선택 체크박스를 확인하지 못했습니다.")
-                if not bool(checkbox.is_checked()):
-                    checkbox.click()
-                if not bool(checkbox.is_checked()):
-                    raise RuntimeError("대상 상품 행 체크박스 선택을 확인하지 못했습니다.")
-
-                price_input = row.locator(MANAGE_PRICE_INPUT_SELECTOR)
-                if price_input.count() != 1 or price_input.get_attribute("readonly") is not None:
-                    raise RuntimeError("편집 가능한 대상 행 가격 입력란을 확인하지 못했습니다.")
-                price_input.fill(str(new_price_krw))
-                if price_input.input_value() != str(new_price_krw):
-                    raise RuntimeError("대상 행 가격 입력값 검증에 실패했습니다.")
-
-                save_button = page.get_by_role("button", name=SAVE_SELECTED_LABEL, exact=True)
-                if save_button.count() != 1:
-                    raise RuntimeError("선택한 상품 저장하기 버튼을 확인하지 못했습니다.")
-                attempted = True
-                save_button.click()
-
-                # Reload the measured management route and verify the server-rendered value.
-                page.goto(BUNJANG_MANAGE_URL)
-                verified_columns = self._manage_columns(page)
-                saved_row = self._find_manage_row(page, remote_id, verified_columns)
-                if saved_row is None:
-                    raise RuntimeError("저장 후 대상 상품 행을 다시 확인하지 못했습니다.")
-                saved_price = self._row_input_value(saved_row, MANAGE_PRICE_INPUT_SELECTOR)
-                if self._parse_krw(saved_price) != new_price_krw:
-                    raise RuntimeError(
-                        f"저장 가격 불일치: 요청 {new_price_krw}원 / 화면 {saved_price!r}"
+                previous_signature: tuple[str, ...] | None = None
+                found_hidden_state: str | None = None
+                for page_number in range(MAX_MANAGE_PAGES):
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
+                        raise RuntimeError("편집모드 페이지 범위를 확인하지 못했습니다.")
+                    self._wait_for_manage_page_rows(page, counter)
+                    total, _start, end, counter_text = counter
+                    rows = page.locator(MANAGE_ROWS_SELECTOR)
+                    page_ids = tuple(
+                        self._manage_row_id(rows.nth(index), columns)
+                        for index in range(rows.count())
                     )
-                return MutationOutcome.verified_ok(
-                    remote_listing_id=remote_id,
-                    updated_price_krw=new_price_krw,
-                    detail="번개장터 편집모드 저장 후 관리 목록에서 가격 반영을 확인했습니다.",
-                )
+                    if not page_ids or page_ids == previous_signature:
+                        raise RuntimeError("편집모드 페이지가 반복되어 PID 탐색을 중단했습니다.")
+                    previous_signature = page_ids
+                    if remote_id in page_ids:
+                        row = self._find_manage_row(page, remote_id, columns)
+                        if row is None:
+                            raise RuntimeError(f"상품번호 {remote_id} 행을 찾지 못했습니다.")
+                        found_hidden_state = self._row_hidden_action(row, columns)
+                        price_input = row.locator(MANAGE_PRICE_INPUT_SELECTOR)
+                        if (
+                            price_input.count() != 1
+                            or price_input.get_attribute("readonly") is not None
+                        ):
+                            raise RuntimeError(
+                                "편집 가능한 대상 행 가격 입력란을 확인하지 못했습니다."
+                            )
+                        price_input.fill(str(new_price_krw))
+                        if (
+                            str(price_input.input_value()).replace(",", "")
+                            != str(new_price_krw)
+                        ):
+                            raise RuntimeError("대상 행 가격 입력값 검증에 실패했습니다.")
+
+                        self._select_only_state_rows(page, columns, {remote_id})
+                        attempted = True
+                        self._save_proshop_price(page, remote_id, new_price_krw)
+
+                        # Re-open the authoritative all-status/all-date list and confirm
+                        # the server-rendered price without depending on a page-1 row.
+                        verified_columns = self._open_proshop_edit_mode(
+                            page, ALL_HIDDEN_STATUS_LABEL
+                        )
+                        if verified_columns is None:
+                            raise RuntimeError("가격 저장 후 전체 프로상점 목록을 열지 못했습니다.")
+                        verified_row = self._find_pid_by_scanning_pages(
+                            page, verified_columns, remote_id
+                        )
+                        if verified_row is None:
+                            raise RuntimeError("저장 후 대상 상품 행을 다시 확인하지 못했습니다.")
+                        saved_price = self._row_input_value(
+                            verified_row, MANAGE_PRICE_INPUT_SELECTOR
+                        )
+                        if self._parse_krw(saved_price) != new_price_krw:
+                            raise RuntimeError(
+                                f"저장 가격 불일치: 요청 {new_price_krw}원 / 화면 {saved_price!r}"
+                            )
+                        if (
+                            self._row_hidden_action(verified_row, verified_columns)
+                            != found_hidden_state
+                        ):
+                            raise RuntimeError("가격 수정 중 상품 숨김 상태가 변경되었습니다.")
+                        return MutationOutcome.verified_ok(
+                            remote_listing_id=remote_id,
+                            updated_price_krw=new_price_krw,
+                            detail=(
+                                "번개장터 전체 프로상점 편집모드에서 PATCH 응답과 "
+                                "저장 가격/숨김 상태를 확인했습니다."
+                            ),
+                            metadata={"hidden_action": found_hidden_state, "api_verified": True},
+                        )
+                    if end >= total:
+                        break
+                    self._advance_manage_page(page, counter_text)
+                    if page_number == MAX_MANAGE_PAGES - 1:
+                        raise RuntimeError("가격 수정 PID 탐색이 페이지 안전 한도에 도달했습니다.")
+                raise RuntimeError(f"전체 프로상점에서 상품번호 {remote_id} 행을 찾지 못했습니다.")
         except Exception as exc:
             return MutationOutcome.quarantine_reconcile(
                 remote_listing_id=remote_id,
@@ -1361,6 +1393,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         """Open a filtered manage list in edit mode and verify its columns."""
         page.goto(BUNJANG_MANAGE_URL)
         self._wait_for_hidden_status_filter(page)
+        date_range_all = page.locator(PROSHOP_ALL_DATE_RANGE_SELECTOR)
+        if date_range_all.count() != 1:
+            raise RuntimeError("프로상점 조회기간 전체 옵션을 확인하지 못했습니다.")
+        date_range_all.click()
         if not self._select_manage_hidden_filter(page, status_label):
             return None
         edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
@@ -1372,6 +1408,89 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._wait_for_visible_heading(page, "상품 등록/조회/수정")
         self._wait_for_edit_mode(page)
         return self._manage_edit_columns(page)
+
+    def _save_proshop_price(self, page: Any, remote_id: str, price_krw: int) -> None:
+        """Save one price through the same explicit confirmation and bulk PATCH API."""
+        save_button = page.get_by_role("button", name=SAVE_SELECTED_LABEL, exact=True)
+        if save_button.count() != 1 or not save_button.is_enabled():
+            raise RuntimeError("선택한 상품 저장하기 버튼을 사용할 수 없습니다.")
+        save_button.click()
+        save_done = page.get_by_role("button", name=PROSHOP_SAVE_DONE_LABEL, exact=True)
+        if save_done.count() != 1 or not save_done.is_enabled():
+            self._dismiss_proshop_save_confirmation(page)
+            raise RuntimeError("저장 확인 모달의 저장완료 버튼을 확인하지 못했습니다.")
+        body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
+        if "선택하신 상품 1개의 수정/편집내용을 저장하시겠습니까?" not in body:
+            self._dismiss_proshop_save_confirmation(page)
+            raise RuntimeError("대상 단건과 일치하는 저장 확인 모달을 확인하지 못했습니다.")
+        expect_response = getattr(page, "expect_response", None)
+        if not callable(expect_response):
+            raise RuntimeError("상품 일괄 저장 PATCH 응답을 검증할 수 없습니다.")
+        with expect_response(self._is_proshop_bulk_save_response, timeout=90_000) as response_info:
+            save_done.click()
+        response = response_info.value
+        if not bool(getattr(response, "ok", False)):
+            raise RuntimeError(
+                "상품 일괄 저장 요청이 성공 응답을 반환하지 않았습니다: "
+                f"status={getattr(response, 'status', 'unknown')}"
+            )
+        request = getattr(response, "request", None)
+        if request is None:
+            raise RuntimeError("가격 저장 PATCH 응답에서 요청 객체를 확인하지 못했습니다.")
+        try:
+            payload = request.post_data_json
+        except Exception as exc:
+            raise RuntimeError(f"가격 저장 PATCH payload를 읽지 못했습니다: {exc}") from exc
+        records = payload if isinstance(payload, list) else [payload]
+        record = next(
+            (
+                item
+                for item in records
+                if isinstance(item, Mapping) and str(item.get("pid")) == remote_id
+            ),
+            None,
+        )
+        if record is None or "price" not in record:
+            raise RuntimeError(
+                f"저장 PATCH payload에서 PID {remote_id} 가격을 확인하지 못했습니다."
+            )
+        if self._parse_krw(str(record["price"])) != price_krw:
+            raise RuntimeError(
+                f"저장 PATCH payload 가격 불일치: 요청 {price_krw}원 / "
+                f"응답 요청값 {record['price']!r}"
+            )
+        wait_for = getattr(save_done, "wait_for", None)
+        if callable(wait_for):
+            wait_for(state="detached", timeout=90_000)
+        elif save_done.count():
+            raise RuntimeError("저장완료 클릭 후 확인 모달이 닫히지 않았습니다.")
+
+    def _find_pid_by_scanning_pages(
+        self, page: Any, columns: Mapping[str, int], remote_id: str
+    ) -> Any | None:
+        previous_signature: tuple[str, ...] | None = None
+        for page_number in range(MAX_MANAGE_PAGES):
+            counter = self._manage_page_counter(page)
+            if counter is None:
+                raise RuntimeError("저장 검증 화면의 페이지 범위를 확인하지 못했습니다.")
+            self._wait_for_manage_page_rows(page, counter)
+            total, _start, end, counter_text = counter
+            rows = page.locator(MANAGE_ROWS_SELECTOR)
+            signature = tuple(
+                self._manage_row_id(rows.nth(index), columns)
+                for index in range(rows.count())
+            )
+            if not signature or signature == previous_signature:
+                raise RuntimeError("저장 검증 중 페이지가 반복되었습니다.")
+            previous_signature = signature
+            if remote_id in signature:
+                return self._find_manage_row(page, remote_id, columns)
+            if end >= total:
+                return None
+            self._advance_manage_page(page, counter_text)
+            if page_number == MAX_MANAGE_PAGES - 1:
+                raise RuntimeError("저장 가격 검증이 페이지 안전 한도에 도달했습니다.")
+        return None
 
     def _ensure_proshop_edit_mode(self, page: Any) -> dict[str, int]:
         """Re-enter edit mode after a save returns the manage list to read-only view."""
@@ -3496,93 +3615,22 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             return tuple(signals)
 
     def delist(self, listing: ChannelListing, *, reason: str = "") -> MutationOutcome:
-        remote_id = listing.remote_listing_id
-        if not remote_id or not remote_id.isdigit():
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
-                error_detail="번개장터 원격 상품번호가 없어 상품숨김을 진행하지 않았습니다.",
-                metadata={"mutation_attempted": False, "reason": reason},
-            )
-        attempted = False
-        dialog_accepted = False
-        listener: Any = None
-        page: Any = None
-        try:
-            with self.transport.acquire_session("bunjang_delist"):
-                self.transport.ensure_single_tab()
-                page = self._acquire_page()
-                if not self._is_manage_url(page.url):
-                    page.goto(BUNJANG_MANAGE_URL)
-                columns = self._manage_columns(page)
-                row = self._find_manage_row_across_pages(page, remote_id)
-                if row is None:
-                    raise RuntimeError(f"상품번호 {remote_id} 행을 찾지 못했습니다.")
-                hide_button = row.get_by_role(
-                    "button", name=HIDE_PRODUCT_LABEL, exact=True
-                )
-                if hide_button.count() != 1:
-                    raise RuntimeError("대상 행의 상품숨김 버튼을 정확히 하나 찾지 못했습니다.")
-                if hasattr(page, "on"):
-
-                    def accept_hide_dialog(dialog: Any) -> None:
-                        nonlocal dialog_accepted
-                        if str(getattr(dialog, "type", "")) == "confirm":
-                            dialog.accept()
-                            dialog_accepted = True
-                        else:
-                            dialog.dismiss()
-
-                    listener = accept_hide_dialog
-                    page.on("dialog", listener)
-                expect_response = getattr(page, "expect_response", None)
-                if not callable(expect_response):
-                    raise RuntimeError("상품숨김 API 응답을 검증할 수 없습니다.")
-                attempted = True
-                with expect_response(
-                    lambda response: self._is_proshop_hidden_state_response(
-                        response, {remote_id}, hidden=True
-                    ),
-                    timeout=30_000,
-                ) as response_info:
-                    hide_button.click()
-                self._verify_proshop_hidden_state_response(
-                    response_info.value, {remote_id}
-                )
-                if listener is not None and hasattr(page, "remove_listener"):
-                    page.remove_listener("dialog", listener)
-                    listener = None
-                row_after = self._find_manage_row(page, remote_id, columns)
-                if row_after is not None and self._row_hidden_action(
-                    row_after, columns
-                ) != "hidden":
-                    raise RuntimeError(
-                        "상품숨김 후 대상 행의 버튼 상태가 숨김으로 바뀌지 않았습니다."
-                    )
-                return MutationOutcome.verified_ok(
-                    remote_listing_id=remote_id,
-                    detail="상품숨김 API 응답과 대상 PID 행 상태를 확인했습니다.",
-                    metadata={
-                        "reason": reason,
-                        "dialog_accepted": dialog_accepted,
-                        "api_verified": True,
-                    },
-                )
-        except Exception as exc:
-            return MutationOutcome.quarantine_reconcile(
-                remote_listing_id=remote_id,
+        """Keep legacy delists on the same batch hidden-state SSOT as studio actions."""
+        outcomes = self.set_listings_hidden_batch((listing,), hidden=True)
+        outcome = outcomes.get(
+            listing.listing_id,
+            MutationOutcome.quarantine_reconcile(
+                remote_listing_id=listing.remote_listing_id,
                 error_detail=(
-                    f"번개장터 상품숨김 {'후' if attempted else '전'} 검증 실패: {exc}"
+                    "번개장터 단건 상품숨김 배치 결과를 확인하지 못했습니다. "
+                    f"reason={reason}"
                 ),
-                forensic_bundle=self._mutation_forensics("bunjang_delist_failed"),
-                metadata={
-                    "reason": reason,
-                    "dialog_accepted": dialog_accepted,
-                    "mutation_attempted": attempted,
-                },
-            )
-        finally:
-            if listener is not None and page is not None and hasattr(page, "remove_listener"):
-                page.remove_listener("dialog", listener)
+                metadata={"mutation_attempted": False, "reason": reason},
+            ),
+        )
+        if reason:
+            outcome = replace(outcome, metadata={**outcome.metadata, "reason": reason})
+        return outcome
 
     @staticmethod
     def _is_manage_url(url: str) -> bool:

@@ -86,6 +86,16 @@ class ExceptionItem:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelHealthSnapshot:
+    channel_code: str
+    status: str
+    active_count: int = 0
+    synced_count: int = 0
+    pending_count: int = 0
+    error_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class MissionControlSnapshot:
     captured_at: datetime
     inventory: InventorySnapshot
@@ -96,6 +106,7 @@ class MissionControlSnapshot:
     checkpoints: tuple[CheckpointSnapshot, ...]
     next_day_10am_reserved: bool
     exceptions: tuple[ExceptionItem, ...]
+    channel_health: tuple[ChannelHealthSnapshot, ...]
 
     def budget(self, bucket: BudgetBucket | str) -> BudgetBucketSnapshot:
         name = bucket.value if isinstance(bucket, BudgetBucket) else bucket
@@ -227,6 +238,7 @@ class MissionControlViewModel(QObject):
                 and reservation["last_planned_for_date"]
             )
             exceptions = self._read_exceptions(conn)
+            channel_health = self._read_channel_health(conn)
 
         gpu_tier, allocated_mb, total_mb = (
             self._gpu_snapshot_provider()
@@ -243,7 +255,59 @@ class MissionControlViewModel(QObject):
             checkpoints=checkpoints,
             next_day_10am_reserved=next_day_reserved,
             exceptions=exceptions,
+            channel_health=channel_health,
         )
+
+    @staticmethod
+    def _read_channel_health(
+        conn: sqlite3.Connection,
+    ) -> tuple[ChannelHealthSnapshot, ...]:
+        """Summarize persisted channel sync state for the three master-bar lights."""
+        rows = conn.execute(
+            """
+            SELECT channel_code,
+                   SUM(CASE WHEN listing_status = 'ACTIVE' THEN 1 ELSE 0 END) AS active_count,
+                   SUM(CASE WHEN listing_status = 'ACTIVE' AND last_synced_at IS NOT NULL
+                            THEN 1 ELSE 0 END) AS synced_count,
+                   SUM(CASE WHEN listing_status = 'DELIST_QUEUED'
+                            THEN 1 ELSE 0 END) AS pending_count,
+                   SUM(CASE WHEN listing_status = 'RECONCILE_REQUIRED'
+                                  OR error_detail != '' THEN 1 ELSE 0 END) AS error_count
+            FROM channel_listings
+            GROUP BY channel_code;
+            """
+        ).fetchall()
+        grouped = {str(row["channel_code"]).casefold(): row for row in rows}
+        snapshots: list[ChannelHealthSnapshot] = []
+        for code in ("bunjang", "fruits", "band"):
+            row = grouped.get(code)
+            if row is None:
+                snapshots.append(ChannelHealthSnapshot(channel_code=code, status="idle"))
+                continue
+            active_count = int(row["active_count"] or 0)
+            synced_count = int(row["synced_count"] or 0)
+            pending_count = int(row["pending_count"] or 0)
+            error_count = int(row["error_count"] or 0)
+            status = (
+                "error"
+                if error_count
+                else "warning"
+                if pending_count
+                else "success"
+                if active_count and synced_count == active_count
+                else "idle"
+            )
+            snapshots.append(
+                ChannelHealthSnapshot(
+                    channel_code=code,
+                    status=status,
+                    active_count=active_count,
+                    synced_count=synced_count,
+                    pending_count=pending_count,
+                    error_count=error_count,
+                )
+            )
+        return tuple(snapshots)
 
     @staticmethod
     def _checkpoint_error_detail(row: sqlite3.Row | None) -> str:

@@ -5,12 +5,19 @@ from datetime import datetime
 from conftest import create_sku
 
 from nnos.domain.entities import KST, kst_week_key
-from nnos.domain.enums import BudgetBucket, SchedulerTaskStatus, SkuState
+from nnos.domain.enums import (
+    BudgetBucket,
+    ChannelCode,
+    ListingStatus,
+    SchedulerTaskStatus,
+    SkuState,
+)
 from nnos.hud.viewmodels.mission_control_vm import (
     CHECKPOINT_KEYS,
     MissionControlViewModel,
 )
 from nnos.ledger.checkpoint_repo import CheckpointRepository
+from nnos.ledger.listing_repo import ListingRepository
 
 
 def test_viewmodel_reads_inventory_margin_budget_and_catchup_checkpoints(
@@ -74,3 +81,39 @@ def test_viewmodel_reads_inventory_margin_budget_and_catchup_checkpoints(
         assert tuple(item.task_key for item in snapshot.checkpoints) == CHECKPOINT_KEYS
     finally:
         vm.close()
+
+
+def test_viewmodel_reports_per_channel_sync_health_and_pending_errors(
+    ledger_db: object,
+) -> None:
+    bunjang_sku = create_sku(ledger_db, "CH-BUNJANG")
+    band_sku = create_sku(ledger_db, "CH-BAND")
+    listings = ListingRepository(ledger_db)  # type: ignore[arg-type]
+    listings.create_listing(
+        sku_id=bunjang_sku,
+        channel_code=ChannelCode.BUNJANG,
+        listed_price_krw=30_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="900001",
+        last_synced_at="2026-12-01T10:00:00+09:00",
+    )
+    listings.create_listing(
+        sku_id=band_sku,
+        channel_code=ChannelCode.BAND,
+        listed_price_krw=12_000,
+        listing_status=ListingStatus.RECONCILE_REQUIRED,
+        error_detail="예약 결과 확인 필요",
+    )
+
+    vm = MissionControlViewModel(ledger_db)
+    try:
+        snapshot = vm.read_snapshot()
+    finally:
+        vm.close()
+    health = {item.channel_code: item for item in snapshot.channel_health}
+
+    assert health["bunjang"].status == "success"
+    assert health["bunjang"].synced_count == 1
+    assert health["fruits"].status == "idle"
+    assert health["band"].status == "error"
+    assert health["band"].error_count == 1
