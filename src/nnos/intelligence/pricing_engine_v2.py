@@ -142,6 +142,7 @@ class PricingEngineV2Result:
     learned_sample_count: int = 0
     learned_avg_days_to_sell: float | None = None
     learned_basis: str = "none"
+    learned_historical_median_krw: int | None = None
     pricing_steps: tuple[dict[str, object], ...] = ()
 
 
@@ -268,6 +269,7 @@ def calculate_price_v2(
     learned_sample_count: int = 0,
     learned_avg_days_to_sell: float | None = None,
     learned_basis: str = "none",
+    learned_historical_median_krw: int | None = None,
     vintage_tier: object = "standard",
     now: datetime | None = None,
 ) -> PricingEngineV2Result:
@@ -384,6 +386,13 @@ def calculate_price_v2(
         and math.isfinite(float(learned_avg_days_to_sell))
         else ""
     )
+    historical_price_basis = (
+        f" · 과거 중앙값 {learned_historical_median_krw:,}원"
+        if isinstance(learned_historical_median_krw, int)
+        and not isinstance(learned_historical_median_krw, bool)
+        and learned_historical_median_krw > 0
+        else ""
+    )
     if retail_price is None:
         retail_basis = "신품 참고가 없음 · 상한 캡/저평가 보정 미적용"
     else:
@@ -446,7 +455,8 @@ def calculate_price_v2(
             "stage": "자체 판매학습",
             "basis": (
                 f"계수 {safe_learned_multiplier:.2f}× · "
-                f"표본 {safe_sample_count}건{avg_days} · 기준 {learned_basis or 'none'}"
+                f"표본 {safe_sample_count}건{avg_days}{historical_price_basis} · "
+                f"기준 {learned_basis or 'none'}"
             ),
             "amount_krw": int(round(learned_adjusted_price)),
         },
@@ -488,6 +498,13 @@ def calculate_price_v2(
             else None
         ),
         learned_basis=str(learned_basis or "none"),
+        learned_historical_median_krw=(
+            learned_historical_median_krw
+            if isinstance(learned_historical_median_krw, int)
+            and not isinstance(learned_historical_median_krw, bool)
+            and learned_historical_median_krw > 0
+            else None
+        ),
         pricing_steps=pricing_steps,
     )
 

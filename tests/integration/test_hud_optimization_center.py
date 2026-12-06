@@ -197,8 +197,8 @@ def test_optimization_center_shows_learned_sale_summary(
     center = OptimizationCenter(ledger_db)  # type: ignore[arg-type]
 
     assert center.learning_summary_label.text() == (
-        "📊 판매 학습 누적 1건 · 평균 판매소요일 9.0일 · "
-        "평균 실거래 실현율 90%"
+        "📊 판매 학습 누적 1건 (OS 1건 · 과거 이력 0건) · "
+        "OS 평균 판매소요일 9.0일 · OS 평균 실현율 90%"
     )
     center.close()
     _ = qapp

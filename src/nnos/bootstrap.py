@@ -2514,6 +2514,11 @@ class NnosRuntime:
                 brand=brand,
                 category=category,
                 market_tier=resolved_tier,
+                market_price_krw=(
+                    market_estimate.p50_krw
+                    or market_estimate.median_krw
+                    or llm_price_krw
+                ),
             )
             pricing_result = calculate_price_v2(
                 estimate=market_estimate,
@@ -2531,6 +2536,7 @@ class NnosRuntime:
                 learned_sample_count=learning.sample_count,
                 learned_avg_days_to_sell=learning.learned_avg_days_to_sell,
                 learned_basis=learning.learned_basis,
+                learned_historical_median_krw=learning.historical_median_krw,
                 vintage_tier=vintage_tier,
             )
             suggested_price: int | None = (
@@ -2584,6 +2590,9 @@ class NnosRuntime:
                 "learned_sample_count": pricing_result.learned_sample_count,
                 "learned_avg_days_to_sell": pricing_result.learned_avg_days_to_sell,
                 "learned_basis": pricing_result.learned_basis,
+                "learned_historical_median_krw": (
+                    pricing_result.learned_historical_median_krw
+                ),
                 "pricing_steps": [
                     dict(step) for step in pricing_result.pricing_steps
                 ],

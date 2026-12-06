@@ -6,6 +6,7 @@ import pytest
 
 from nnos.intelligence.sales_learner import SalesPricingLearner
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.historical_sale_repo import HistoricalSaleRepository
 from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -233,3 +234,71 @@ def test_summary_metrics_aggregate_learning_ledger(tmp_path: Path) -> None:
         assert metrics["total_count"] == 2
         assert metrics["average_days_to_sell"] == 15.0
         assert metrics["average_realization_ratio"] == pytest.approx(0.85)
+
+
+def test_historical_sales_seed_cold_start_is_bayesian_and_clamped(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "learner-historical.sqlite3") as db:
+        repository = HistoricalSaleRepository(db)
+        for index, price in enumerate((90_000, 100_000, 110_000, 120_000, 130_000)):
+            repository.insert_if_absent(
+                external_order_id=f"HIST-{index}",
+                raw_title=f"과거 거래 {index}",
+                brand="Cold Brand",
+                category="코트",
+                market_tier="MAINSTREAM",
+                sold_price_krw=price,
+                sold_at=f"2026-11-{index + 1:02d}T10:00:00+09:00",
+                sold_month=11,
+                days_to_sell=10 + index,
+            )
+
+        result = SalesPricingLearner(db).learn(
+            brand="Cold Brand",
+            category="코트",
+            market_tier="MAINSTREAM",
+            market_price_krw=100_000,
+            current_month=12,
+        )
+
+        assert result.os_sample_count == 0
+        assert result.historical_sample_count == 5
+        assert result.sample_count == 5
+        assert result.learned_basis == "historical_brand_category"
+        assert result.historical_median_krw == 110_000
+        assert result.learned_avg_days_to_sell == pytest.approx(12.0)
+        assert result.realization_ratio == pytest.approx(1.1)
+        # Shrinkage is 5 / (5 + 5), toward neutral 1.0.
+        assert result.learned_multiplier == pytest.approx(1.05)
+        assert 0.85 <= result.learned_multiplier <= 1.15
+        assert result.applied is True
+
+
+def test_historical_cold_start_multiplier_is_clamped_to_fifteen_percent(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "learner-historical-clamp.sqlite3") as db:
+        repository = HistoricalSaleRepository(db)
+        for index in range(4):
+            repository.insert_if_absent(
+                external_order_id=f"HIST-HIGH-{index}",
+                raw_title=f"높은 과거 거래 {index}",
+                brand="Clamp Historical",
+                category="가방",
+                market_tier="HIGH_END",
+                sold_price_krw=500_000,
+                sold_at=f"2026-11-{index + 1:02d}T10:00:00+09:00",
+                sold_month=11,
+            )
+
+        result = SalesPricingLearner(db).learn(
+            brand="Clamp Historical",
+            category="가방",
+            market_tier="HIGH_END",
+            market_price_krw=10_000,
+            current_month=12,
+        )
+
+        assert result.learned_multiplier == 1.15
+        assert 0.85 <= result.learned_multiplier <= 1.15

@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.historical_sale_repo import HistoricalSaleRepository
 from nnos.ledger.optimization_repo import (
     OptimizationProposal,
     OptimizationProposalRepository,
@@ -102,6 +103,7 @@ class OptimizationCenter(QWidget):
         self.setMinimumHeight(620)
         self._proposals = OptimizationProposalRepository(db)
         self._sale_outcomes = SaleOutcomeRepository(db)
+        self._historical_sales = HistoricalSaleRepository(db)
         self._skus = SkuRepository(db)
         self._diagnose_command = diagnose_command
         self._approve_command = approve_command
@@ -214,18 +216,34 @@ class OptimizationCenter(QWidget):
 
     def _refresh_learning_summary(self) -> None:
         metrics = self._sale_outcomes.summary_metrics()
-        total_count = int(metrics["total_count"])
+        historical_metrics = self._historical_sales.summary_metrics()
+        os_count = int(metrics["total_count"])
+        historical_count = int(historical_metrics["total_count"])
+        total_count = os_count + historical_count
         if total_count <= 0:
             self.learning_summary_label.setText(
-                "📊 판매 학습 누적 0건 · 실거래가를 기록하면 자체학습이 시작됩니다."
+                "📊 판매 학습 누적 0건 (OS 0건 · 과거 이력 0건) · "
+                "실거래가를 기록하면 자체학습이 시작됩니다."
             )
             return
         average_days = float(metrics["average_days_to_sell"])
         realization = float(metrics["average_realization_ratio"])
+        details = f"OS {os_count}건 · 과거 이력 {historical_count}건"
+        historical_average = float(historical_metrics["average_sold_price_krw"])
+        historical_price = (
+            f" · 과거 평균 실거래가 {historical_average:,.0f}원"
+            if historical_count
+            else ""
+        )
+        os_details = (
+            f" · OS 평균 판매소요일 {average_days:.1f}일 · "
+            f"OS 평균 실현율 {realization * 100:.0f}%"
+            if os_count
+            else ""
+        )
         self.learning_summary_label.setText(
-            f"📊 판매 학습 누적 {total_count}건 · "
-            f"평균 판매소요일 {average_days:.1f}일 · "
-            f"평균 실거래 실현율 {realization * 100:.0f}%"
+            f"📊 판매 학습 누적 {total_count}건 ({details})"
+            f"{historical_price}{os_details}"
         )
 
     @property
