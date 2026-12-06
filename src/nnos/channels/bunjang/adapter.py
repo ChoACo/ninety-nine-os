@@ -1047,6 +1047,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 }
                                 changed_page_items: list[_PreparedBunjangEdit] = []
                                 verified_page_items: list[_PreparedBunjangEdit] = []
+                                failed_by_pid: dict[str, str] = {}
                                 for prepared in page_items:
                                     try:
                                         row = self._find_manage_row(
@@ -1114,7 +1115,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                                     self._clear_manage_product_title_search(
                                                         page
                                                     )
-                                        self._verify_proshop_page(
+                                        (
+                                            verified_page_items,
+                                            failed_by_pid,
+                                        ) = self._verify_proshop_page(
                                             page,
                                             columns,
                                             verified_page_items,
@@ -1157,7 +1161,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                         pending.pop(failed.remote_id, None)
                                     if page_save_restarts > MAX_PAGE_SAVE_RESTARTS:
                                         raise RuntimeError(
-                                            "프로상점 페이지 저장 복구 재시도 한도 초과"
+                                            "프로상점 페이지 저장 복구 재시도 한도 초과 "
+                                            f"(마지막 원인: {save_exc})"
                                         ) from save_exc
                                     page.goto(BUNJANG_MANAGE_URL)
                                     columns = self._open_proshop_edit_mode(
@@ -1179,6 +1184,21 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                     prepared.remote_id
                                     for prepared in changed_page_items
                                 }
+                                for failed_pid, detail in failed_by_pid.items():
+                                    failed_prepared = pending.get(failed_pid)
+                                    if failed_prepared is None:
+                                        continue
+                                    outcomes[failed_prepared.item.sku.sku_id] = (
+                                        MutationOutcome.quarantine_reconcile(
+                                            remote_listing_id=failed_prepared.remote_id,
+                                            error_detail=detail,
+                                            forensic_bundle=self._mutation_forensics(
+                                                "bunjang_proshop_page_verify_failed"
+                                            ),
+                                            metadata={"save_attempted": page_save_attempted},
+                                        )
+                                    )
+                                    pending.pop(failed_pid, None)
                                 page_outcomes = {
                                     prepared.item.sku.sku_id: MutationOutcome.verified_ok(
                                         remote_listing_id=prepared.remote_id,
@@ -1220,6 +1240,8 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 outcomes.update(page_outcomes)
                                 for prepared in verified_page_items:
                                     pending.pop(prepared.remote_id, None)
+                                if pending and changed_page_items:
+                                    columns = self._ensure_proshop_edit_mode(page)
                                 page_save_attempted = False
 
                             if not pending:
@@ -1247,16 +1269,18 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                             f"{attempted_text} 검증 실패 (현재 URL={self._page_url(page)}): {exc}"
                         )
                         for prepared in pending.values():
-                            outcomes[prepared.item.sku.sku_id] = (
-                                MutationOutcome.quarantine_reconcile(
-                                    remote_listing_id=prepared.remote_id,
-                                    error_detail=error,
-                                    forensic_bundle=self._mutation_forensics(
-                                        "bunjang_proshop_edit_mode_failed"
-                                    ),
-                                    metadata={"save_attempted": page_save_attempted},
+                            existing = outcomes.get(prepared.item.sku.sku_id)
+                            if not (existing and existing.succeeded and existing.verified):
+                                outcomes[prepared.item.sku.sku_id] = (
+                                    MutationOutcome.quarantine_reconcile(
+                                        remote_listing_id=prepared.remote_id,
+                                        error_detail=error,
+                                        forensic_bundle=self._mutation_forensics(
+                                            "bunjang_proshop_edit_mode_failed"
+                                        ),
+                                        metadata={"save_attempted": page_save_attempted},
+                                    )
                                 )
-                            )
                         pending.clear()
                 for pending in pending_by_pass.values():
                     for prepared in pending.values():
@@ -1287,15 +1311,17 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             )
             for pending in pending_by_pass.values():
                 for prepared in pending.values():
-                    outcomes[prepared.item.sku.sku_id] = (
-                        MutationOutcome.quarantine_reconcile(
-                            remote_listing_id=prepared.remote_id,
-                            error_detail=error,
-                            forensic_bundle=self._mutation_forensics(
-                                "bunjang_proshop_edit_mode_failed"
-                            ),
+                    existing = outcomes.get(prepared.item.sku.sku_id)
+                    if not (existing and existing.succeeded and existing.verified):
+                        outcomes[prepared.item.sku.sku_id] = (
+                            MutationOutcome.quarantine_reconcile(
+                                remote_listing_id=prepared.remote_id,
+                                error_detail=error,
+                                forensic_bundle=self._mutation_forensics(
+                                    "bunjang_proshop_edit_mode_failed"
+                                ),
+                            )
                         )
-                    )
                 pending.clear()
         return outcomes
 
@@ -1316,6 +1342,24 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._wait_for_visible_heading(page, "상품 등록/조회/수정")
         self._wait_for_edit_mode(page)
         return self._manage_edit_columns(page)
+
+    def _ensure_proshop_edit_mode(self, page: Any) -> dict[str, int]:
+        """Re-enter edit mode after a save returns the manage list to read-only view."""
+        exit_button = page.get_by_role(
+            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+        )
+        if exit_button.count() == 1 and exit_button.is_visible():
+            return self._manage_edit_columns(page)
+        edit_button = page.get_by_role("button", name=EDIT_MODE_LABEL, exact=True)
+        if edit_button.count() != 1 or not edit_button.is_visible():
+            raise RuntimeError("페이지 저장 후 편집모드 재진입 버튼을 확인하지 못했습니다.")
+        edit_button.click()
+        self._wait_for_visible_heading(page, "상품 등록/조회/수정")
+        self._wait_for_edit_mode(page)
+        refreshed_columns = self._manage_edit_columns(page)
+        if not refreshed_columns:
+            raise RuntimeError("편집모드 재진입 후 상품 열 정보를 갱신하지 못했습니다.")
+        return refreshed_columns
 
     @staticmethod
     def _manage_edit_columns(page: Any) -> dict[str, int]:
@@ -1919,7 +1963,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             raise RuntimeError("상품 일괄 저장 PATCH 응답을 검증할 수 없습니다.")
         with expect_response(
             self._is_proshop_bulk_save_response,
-            timeout=30_000,
+            timeout=90_000,
         ) as response_info:
             save_done.click()
         response = response_info.value
@@ -1931,7 +1975,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         self._verify_proshop_save_payload(response, page_items)
         wait_for = getattr(save_done, "wait_for", None)
         if callable(wait_for):
-            wait_for(state="detached", timeout=30_000)
+            wait_for(state="detached", timeout=90_000)
         elif save_done.count():
             raise RuntimeError("저장완료 클릭 후 확인 모달이 닫히지 않았습니다.")
 
@@ -2022,7 +2066,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         columns: Mapping[str, int],
         page_items: Sequence[_PreparedBunjangEdit],
         before_hidden: Mapping[str, str],
-    ) -> None:
+    ) -> tuple[list[_PreparedBunjangEdit], dict[str, str]]:
         exit_button = page.get_by_role(
             "button", name=EDIT_MODE_EXIT_LABEL, exact=True
         )
@@ -2032,35 +2076,49 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
             )
         except Exception:
             edit_mode_visible = False
+        failed_by_pid: dict[str, str] = {}
         if not edit_mode_visible:
-            self._verify_proshop_normal_view(page, page_items)
-            return
+            failed_by_pid = self._verify_proshop_normal_view(page, page_items)
+            return (
+                [item for item in page_items if item.remote_id not in failed_by_pid],
+                failed_by_pid,
+            )
 
-        deadline = time.monotonic() + self._verify_timeout_ms / 1000
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                self._verify_proshop_inline_rows(
-                    page, columns, page_items, before_hidden, verify_tags=False
-                )
-                last_error = None
-                break
-            except Exception as exc:
-                last_error = exc
-                page.wait_for_timeout(self._poll_interval_ms)
-        if last_error is not None:
-            raise RuntimeError(
-                f"페이지 저장 완료 후 인라인 값을 확인하지 못했습니다: {last_error}"
-            ) from last_error
+        verified_items: list[_PreparedBunjangEdit] = []
         for prepared in page_items:
-            row = self._find_manage_row(page, prepared.remote_id, columns)
-            if row is None:
-                raise RuntimeError(
-                    f"저장 후 PID {prepared.remote_id} 행을 현재 페이지에서 찾지 못했습니다."
+            deadline = time.monotonic() + self._verify_timeout_ms / 1000
+            last_error: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    self._verify_proshop_inline_rows(
+                        page,
+                        columns,
+                        (prepared,),
+                        before_hidden,
+                        verify_tags=False,
+                    )
+                    row = self._find_manage_row(page, prepared.remote_id, columns)
+                    if row is None:
+                        raise RuntimeError(
+                            f"저장 후 PID {prepared.remote_id} 행을 현재 페이지에서 "
+                            "찾지 못했습니다."
+                        )
+                    self._verify_saved_description(page, row, columns, prepared)
+                    if prepared.update_images:
+                        self._verify_saved_images(page, row, columns, prepared)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    self._recover_after_proshop_row_failure(page)
+                    page.wait_for_timeout(self._poll_interval_ms)
+            if last_error is None:
+                verified_items.append(prepared)
+            else:
+                failed_by_pid[prepared.remote_id] = (
+                    f"페이지 저장 완료 후 PID {prepared.remote_id} 검증 실패: {last_error}"
                 )
-            self._verify_saved_description(page, row, columns, prepared)
-            if prepared.update_images:
-                self._verify_saved_images(page, row, columns, prepared)
+        return verified_items, failed_by_pid
 
     def _verify_proshop_inline_rows(
         self,
@@ -2162,86 +2220,134 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
 
     def _verify_proshop_normal_view(
         self, page: Any, page_items: Sequence[_PreparedBunjangEdit]
-    ) -> None:
-        """Verify saved values from the read-only table after edit mode exits."""
+    ) -> dict[str, str]:
+        """Return PID-scoped normal-view failures using one DOM snapshot per poll."""
         deadline = time.monotonic() + self._verify_timeout_ms / 1000
-        last_error: Exception | None = None
+        unresolved = {item.remote_id: item for item in page_items}
+        last_error_by_pid: dict[str, str] = {}
+        snapshot_script = """() => {
+          const required = ['상품번호', '상품명', '가격', '상품 설명'];
+          const tables = Array.from(document.querySelectorAll('table'));
+          const table = tables.find(candidate => {
+            const labels = Array.from(candidate.querySelectorAll(
+              'thead th[role="columnheader"]'
+            )).map(header => header.innerText.trim());
+            return required.every(label => labels.filter(value => value === label).length === 1);
+          });
+          if (!table) return {headers: [], rows: []};
+          const headers = Array.from(table.querySelectorAll(
+            'thead th[role="columnheader"]'
+          )).map(header => header.innerText.trim());
+          const indices = Object.fromEntries(required.map(label => [
+            label, headers.indexOf(label)
+          ]));
+          const value = cell => {
+            if (!cell) return '';
+            const input = cell.querySelector('input');
+            return input ? input.value : cell.innerText;
+          };
+          const rows = Array.from(table.querySelectorAll('tbody tr[role="row"]'))
+            .map(row => {
+              const cells = Array.from(row.querySelectorAll('td[role="cell"]'));
+              return Object.fromEntries(required.map(label => [
+                label, value(cells[indices[label]])
+              ]));
+            });
+          return {headers, rows};
+        }"""
         while time.monotonic() < deadline:
             try:
-                headers = page.locator(MANAGE_HEADERS_SELECTOR)
-                if headers.count() == 0:
-                    raise RuntimeError(
-                        "저장 후 일반 보기 상품 테이블의 열을 확인하지 못했습니다."
-                    )
-                labels = [
-                    headers.nth(index).inner_text().strip()
-                    for index in range(headers.count())
-                ]
+                snapshot = page.evaluate(snapshot_script)
+                if not isinstance(snapshot, Mapping):
+                    raise RuntimeError("일반 보기 테이블 스냅샷 형식이 올바르지 않습니다.")
+                labels = [str(label).strip() for label in snapshot.get("headers", ())]
                 required = ("상품번호", "상품명", "가격", "상품 설명")
                 if any(labels.count(label) != 1 for label in required):
                     raise RuntimeError(
                         f"일반 보기 테이블의 검증 열을 확인하지 못했습니다: {labels!r}"
                     )
-                columns = {label: labels.index(label) for label in required}
-                for prepared in page_items:
-                    row = self._find_manage_row(page, prepared.remote_id, columns)
-                    if row is None:
-                        raise RuntimeError(
-                            f"일반 보기에서 PID {prepared.remote_id} 행을 찾지 못했습니다."
+                rows = snapshot.get("rows", ())
+                if not isinstance(rows, Sequence) or isinstance(rows, str | bytes):
+                    raise RuntimeError("일반 보기 테이블 행 스냅샷 형식이 올바르지 않습니다.")
+                rows_by_pid: dict[str, list[Mapping[str, Any]]] = {}
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        rows_by_pid.setdefault(
+                            str(row.get("상품번호", "")).strip(), []
+                        ).append(row)
+                for pid, prepared in tuple(unresolved.items()):
+                    matches = rows_by_pid.get(pid, [])
+                    if not matches:
+                        last_error_by_pid[pid] = (
+                            f"일반 보기에서 PID {pid} 행을 찾지 못했습니다."
                         )
-                    title_cell = self._scroll_manage_cell(row, columns["상품명"])
-                    price_cell = self._scroll_manage_cell(row, columns["가격"])
-                    description_cell = self._scroll_manage_cell(
-                        row, columns["상품 설명"]
-                    )
-                    title_input = title_cell.locator(MANAGE_NAME_INPUT_SELECTOR)
-                    price_input = price_cell.locator(MANAGE_PRICE_INPUT_SELECTOR)
-                    if title_input.count() > 1 or price_input.count() > 1:
-                        raise RuntimeError(
-                            f"일반 보기 PID {prepared.remote_id}에 중복 입력칸이 있습니다."
+                        continue
+                    if len(matches) != 1:
+                        last_error_by_pid[pid] = (
+                            f"일반 보기에서 PID {pid} 행이 중복 확인되었습니다."
                         )
-                    title_text = (
-                        title_input.input_value()
-                        if title_input.count() == 1
-                        else title_cell.inner_text()
-                    )
-                    price_text = (
-                        price_input.input_value()
-                        if price_input.count() == 1
-                        else price_cell.inner_text()
-                    )
-                    actual_title = " ".join(str(title_text).split())
-                    actual_price = self._parse_krw(str(price_text))
-                    actual_description = " ".join(
-                        description_cell.inner_text().split()
-                    )
-                    expected_title = " ".join(prepared.title.split())
-                    expected_description = " ".join(prepared.description.split())
-                    title_matches = self._matches_proshop_truncated_value(
-                        actual_title, expected_title
-                    )
-                    description_matches = self._matches_proshop_truncated_value(
-                        actual_description, expected_description
-                    )
-                    if (
-                        not title_matches
-                        or actual_price != prepared.price_krw
-                        or not description_matches
-                    ):
-                        raise RuntimeError(
-                            f"일반 보기 저장값 불일치 PID {prepared.remote_id}: "
-                            f"상품명={actual_title!r}, 가격={actual_price}, "
-                            f"상품 설명 일치={description_matches}"
+                        continue
+                    try:
+                        row = matches[0]
+                        title_text = str(row.get("상품명", ""))
+                        price_text = str(row.get("가격", ""))
+                        description_text = str(row.get("상품 설명", ""))
+                        actual_title = " ".join(title_text.split())
+                        actual_price = self._parse_krw(price_text)
+                        actual_description = " ".join(description_text.split())
+                        expected_title = " ".join(prepared.title.split())
+                        expected_description = " ".join(
+                            prepared.description.split()
                         )
-                return
+                        title_matches = self._matches_proshop_truncated_value(
+                            actual_title, expected_title
+                        )
+                        description_matches = self._matches_proshop_truncated_value(
+                            actual_description, expected_description
+                        )
+                        mismatch: list[str] = []
+                        if not title_matches:
+                            mismatch.append(
+                                f"상품명 expected={expected_title!r}, actual={actual_title!r}"
+                            )
+                        if actual_price != prepared.price_krw:
+                            mismatch.append(
+                                f"가격 expected={prepared.price_krw}, actual={actual_price}"
+                            )
+                        if not description_matches:
+                            mismatch.append(
+                                "상품 설명 불일치 "
+                                f"expected={expected_description!r}, "
+                                f"actual={actual_description!r}"
+                            )
+                        if mismatch:
+                            last_error_by_pid[pid] = (
+                                f"일반 보기 저장값 불일치 PID {pid}: "
+                                + "; ".join(mismatch)
+                            )
+                        else:
+                            unresolved.pop(pid)
+                            last_error_by_pid.pop(pid, None)
+                    except Exception as exc:
+                        last_error_by_pid[pid] = (
+                            f"일반 보기 PID {pid} 값 비교 실패: {exc}"
+                        )
+                if not unresolved:
+                    return {}
             except Exception as exc:
-                last_error = exc
+                for pid in unresolved:
+                    last_error_by_pid[pid] = (
+                        f"일반 보기 테이블 스냅샷 확인 실패 PID {pid}: {exc}"
+                    )
+            if unresolved:
                 page.wait_for_timeout(self._poll_interval_ms)
 
-        raise RuntimeError(
-            "저장 후 일반 보기 값을 제한 시간 안에 확인하지 못했습니다: "
-            f"{last_error}"
-        ) from last_error
+        return {
+            pid: last_error_by_pid.get(
+                pid, f"저장 후 일반 보기에서 PID {pid} 값을 확인하지 못했습니다."
+            )
+            for pid in unresolved
+        }
 
     @staticmethod
     def _matches_proshop_truncated_value(actual: str, expected: str) -> bool:

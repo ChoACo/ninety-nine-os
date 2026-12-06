@@ -504,6 +504,33 @@ class _ProshopPage:
                 self.stale_page_rows = None
             self.events.append("next-page")
             return True
+        if "const required = ['상품번호'" in expression:
+            rows: list[dict[str, str]] = []
+            for row in self.rows:
+                title = row.title
+                if (
+                    not self.normal_view_title_input
+                    and self.normal_view_title_truncate
+                    and len(title) > 16
+                ):
+                    title = f"{title[:16]}..."
+                price = row.price
+                if self.normal_view_price_blank_remaining > 0:
+                    price = ""
+                description = row.description
+                if self.normal_view_description_text is not None:
+                    description = self.normal_view_description_text
+                elif self.normal_view_description_truncate and len(description) > 24:
+                    description = f"{description[:24]}..."
+                rows.append(
+                    {
+                        "상품번호": row.pid,
+                        "상품명": title,
+                        "가격": price,
+                        "상품 설명": description,
+                    }
+                )
+            return {"headers": list(HEADERS), "rows": rows}
         if "const pattern" in expression:
             start = self.page_index * self.page_size + 1
             end = min(start + self.page_size - 1, self.filtered_row_count)
@@ -2367,6 +2394,158 @@ def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
     assert page.all_rows[0].title == normalize_product_title(sku.title, max_length=40)
     assert page.all_rows[0].price == f"{sku.base_list_price_krw:,}"
     assert page.all_rows[0].description == sku.description
+
+
+def test_normal_view_mismatch_is_isolated_by_pid_after_bulk_save(
+    ledger_db: Any,
+) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    pids = ("900000031", "900000032", "900000033")
+    for index, pid in enumerate(pids, start=1):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db, suffix=f"NORMAL-ISOLATE-{index}", remote_id=pid
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    class OneNormalRowMismatchesPage(_ProshopPage):
+        def evaluate(self, expression: str, *_args: object) -> object:
+            result = super().evaluate(expression, *_args)
+            if "const required = ['상품번호'" in expression and self.save_clicks:
+                assert isinstance(result, dict)
+                snapshot_rows = result["rows"]
+                assert isinstance(snapshot_rows, list)
+                for row in snapshot_rows:
+                    if row["상품번호"] == pids[1]:
+                        row["상품명"] = "저장되지 않은 제목"
+            return result
+
+    mismatch_page = OneNormalRowMismatchesPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=3,
+        exit_edit_mode_after_save=True,
+    )
+    mismatch_page.all_rows[0].pid = pids[0]
+    mismatch_page.all_rows[1].pid = pids[1]
+    third = deepcopy(mismatch_page.all_rows[0])
+    third.pid = pids[2]
+    mismatch_page.all_rows.append(third)
+    mismatch_page.server_rows = deepcopy(mismatch_page.all_rows)
+    adapter = BunjangAdapter(
+        transport=cast(Any, _ProshopTransport(mismatch_page)),
+        verify_timeout_ms=100,
+        poll_interval_ms=10,
+    )
+    committed: list[tuple[tuple[str, ...], set[str]]] = []
+
+    def commit_page(
+        page_items: Sequence[BunjangEditItem],
+        page_outcomes: Mapping[str, MutationOutcome],
+    ) -> Mapping[str, MutationOutcome]:
+        committed.append(
+            (
+                tuple(item.listing.remote_listing_id or "" for item in page_items),
+                {sku_id for sku_id, outcome in page_outcomes.items() if outcome.succeeded},
+            )
+        )
+        return page_outcomes
+
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(BunjangEditItem(listing=listing, sku=sku) for sku, listing in entries),
+        page_saved_callback=commit_page,
+    )
+
+    assert mismatch_page.last_save_response is not None
+    assert mismatch_page.last_save_response.ok is True
+    assert outcomes[entries[0][0].sku_id].succeeded is True
+    assert outcomes[entries[2][0].sku_id].succeeded is True
+    failed = outcomes[entries[1][0].sku_id]
+    assert failed.succeeded is False and failed.reconcile_required is True
+    assert "일반 보기 저장값 불일치 PID 900000032" in failed.error_detail
+    assert "상품명 expected=" in failed.error_detail
+    assert len(committed) == 1
+    assert set(committed[0][0]) == {pids[0], pids[2]}
+    assert committed[0][1] == {entries[0][0].sku_id, entries[2][0].sku_id}
+
+
+def test_page_save_reenters_edit_mode_before_saving_following_page(
+    ledger_db: Any,
+) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    pids = ("900000041", "900000042")
+    for index, pid in enumerate(pids, start=1):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db, suffix=f"REENTER-{index}", remote_id=pid
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=1,
+        exit_edit_mode_after_save=True,
+    )
+    page.all_rows[0].pid = pids[0]
+    second = deepcopy(page.all_rows[0])
+    second.pid = pids[1]
+    page.all_rows.append(second)
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(BunjangEditItem(listing=listing, sku=sku) for sku, listing in entries)
+    )
+
+    assert all(outcomes[sku.sku_id].succeeded for sku, _listing in entries)
+    assert page.save_clicks == 2
+    first_save = page.events.index("save-complete")
+    reentered = page.events.index("edit-mode", first_save + 1)
+    next_page = page.events.index("next-page", reentered + 1)
+    second_save = page.events.index("save-complete", next_page + 1)
+    assert first_save < reentered < next_page < second_save
+
+
+def test_page_save_restart_limit_exposes_last_original_save_error(
+    ledger_db: Any,
+) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    pids = tuple(f"90000005{index}" for index in range(5))
+    for index, pid in enumerate(pids, start=1):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db, suffix=f"RESTART-LIMIT-{index}", remote_id=pid
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=1)
+    page.all_rows[0].pid = pids[0]
+    for pid in pids[1:]:
+        row = deepcopy(page.all_rows[0])
+        row.pid = pid
+        page.all_rows.append(row)
+    page.server_rows = deepcopy(page.all_rows)
+
+    class AlwaysFailsToSaveAdapter(BunjangAdapter):
+        save_calls = 0
+
+        def _save_proshop_edit_page(self, active_page: Any, page_items: Any) -> None:
+            self.save_calls += 1
+            raise RuntimeError("injected original save cause")
+
+    adapter = AlwaysFailsToSaveAdapter(transport=cast(Any, _ProshopTransport(page)))
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(BunjangEditItem(listing=listing, sku=sku) for sku, listing in entries)
+    )
+
+    assert adapter.save_calls == 4
+    assert any(
+        "프로상점 페이지 저장 복구 재시도 한도 초과 "
+        "(마지막 원인: injected original save cause)" in outcome.error_detail
+        for outcome in outcomes.values()
+    )
 
 
 def test_normal_view_verification_polls_empty_price_and_accepts_inputs_and_ellipses() -> None:
