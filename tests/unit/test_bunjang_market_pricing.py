@@ -80,11 +80,7 @@ class _FakeTransport:
         self.html_calls.append(url)
         host = urlparse(url).netloc
         platform = (
-            "karrot"
-            if "daangn.com" in host
-            else "joongna"
-            if "joongna.com" in host
-            else host
+            "karrot" if "daangn.com" in host else "joongna" if "joongna.com" in host else host
         )
         return self.html_by_platform.get(platform, "")
 
@@ -258,8 +254,7 @@ def _jsonld_karrot_rows(*rows: tuple[str, int]) -> str:
 
 def _joongna_cards(*rows: tuple[str, int]) -> str:
     return "".join(
-        f'<a href="/product/{index}"><img alt="{title} 이미지">'
-        f"<span>{price:,}원</span></a>"
+        f'<a href="/product/{index}"><img alt="{title} 이미지"><span>{price:,}원</span></a>'
         for index, (title, price) in enumerate(rows, start=1)
     )
 
@@ -476,21 +471,27 @@ def test_karrot_three_consecutive_timeouts_open_circuit_breaker() -> None:
     transport = TimeoutTransport()
     client = BunjangMarketPriceClient(transport=transport)  # type: ignore[arg-type]
     for _ in range(3):
-        assert client._fetch_html_platform(
+        assert (
+            client._fetch_html_platform(
+                "karrot",
+                "Test Brand jacket",
+                brand="Test Brand",
+                category="자켓",
+                gender_target=GenderTarget.MEN,
+            )
+            == []
+        )
+
+    assert (
+        client._fetch_html_platform(
             "karrot",
             "Test Brand jacket",
             brand="Test Brand",
             category="자켓",
             gender_target=GenderTarget.MEN,
-        ) == []
-
-    assert client._fetch_html_platform(
-        "karrot",
-        "Test Brand jacket",
-        brand="Test Brand",
-        category="자켓",
-        gender_target=GenderTarget.MEN,
-    ) == []
+        )
+        == []
+    )
     assert transport.calls == 3
     assert transport.timeouts == [3.0, 3.0, 3.0]
 
@@ -500,3 +501,197 @@ def test_korean_brand_alias_does_not_match_partial_brand_substrings() -> None:
     assert _korean_brand_query_alias("POLO Ralph Lauren") == "폴로"
     assert _korean_brand_query_alias("DYNAMIC LABEL") is None
     assert _korean_brand_query_alias("POLOSHIRT LABEL") is None
+
+
+def test_adult_search_hard_blocks_kids_in_narrow_and_wide_queries() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    narrow = build_search_query(
+        ["스트라이프"], brand="Brand", category="자켓", gender_target=GenderTarget.MEN
+    )
+    wide = build_wide_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.MEN)
+    transport = _FakeTransport(
+        {
+            narrow: {
+                "list": [
+                    _row("Brand 남성 스트라이프 자켓 성인", 30_000, pid="adult"),
+                    _row("Brand 아동 스트라이프 자켓", 20_000, pid="child"),
+                    _row("Brand 키즈 스트라이프 자켓", 20_000, pid="kids"),
+                    _row("Brand 주니어 스트라이프 자켓", 20_000, pid="junior"),
+                    _row("Brand 스트라이프 자켓 140호", 20_000, pid="size"),
+                    _row(
+                        "Brand 스트라이프 자켓 옵션",
+                        20_000,
+                        pid="size-attribute",
+                        size="140호",
+                    ),
+                ]
+            },
+            wide: {
+                "list": [
+                    _row("Brand 공용 자켓 성인 A", 30_000, pid="wide-adult-a"),
+                    _row("Brand 남성 자켓 성인 B", 32_000, pid="wide-adult-b"),
+                    _row("Brand 키즈 자켓", 20_000, pid="wide-kids"),
+                    _row("Brand 주니어 자켓", 20_000, pid="wide-junior"),
+                    _row("Brand 자켓 140호", 20_000, pid="wide-size"),
+                    _row(
+                        "Brand 자켓 옵션",
+                        20_000,
+                        pid="wide-size-attribute",
+                        attributes={"size": "140호"},
+                    ),
+                ]
+            },
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Brand",
+        category="자켓",
+        search_keywords=["스트라이프"],
+        gender_target=GenderTarget.MEN,
+    )
+
+    titles = [str(item["title"]) for item in estimate.sample_listings]
+    assert len(transport.calls) == 2
+    assert all(
+        not any(term in title for term in ("아동", "키즈", "주니어", "140호")) for title in titles
+    )
+    assert estimate.sample_count == 3
+
+
+def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    narrow = build_search_query(
+        ["스트라이프"], brand="Brand", category="자켓", gender_target=GenderTarget.MEN
+    )
+    wide = build_wide_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.MEN)
+    enough_transport = _FakeTransport(
+        {
+            narrow: {
+                "list": [
+                    _row("Brand 여성 스트라이프 자켓", 24_000, pid="women"),
+                    _row("Brand 남성 스트라이프 자켓 A", 30_000, pid="men-a"),
+                    _row("Brand 남성 스트라이프 자켓 B", 32_000, pid="men-b"),
+                    _row("Brand 남성 스트라이프 자켓 C", 34_000, pid="men-c"),
+                    _row("Brand 공용 스트라이프 자켓", 31_000, pid="unisex"),
+                    _row("Brand women stripe 자켓", 29_000, pid="english-women"),
+                ]
+            },
+            wide: {"list": [_row("Brand 여성 자켓 확장", 24_000, pid="wide-women")]},
+        }
+    )
+    enough = BunjangMarketPriceClient(transport=enough_transport).estimate(
+        brand="Brand",
+        category="자켓",
+        search_keywords=["스트라이프"],
+        gender_target=GenderTarget.MEN,
+    )
+    assert len(enough_transport.calls) == 1
+    assert all(
+        "여성" not in str(item["title"]) and "women" not in str(item["title"]).casefold()
+        for item in enough.sample_listings
+    )
+    assert any("공용" in str(item["title"]) for item in enough.sample_listings)
+
+    short_transport = _FakeTransport(
+        {
+            narrow: {
+                "list": [
+                    _row("Brand 남성 스트라이프 자켓 A", 30_000, pid="short-men-a"),
+                    _row("Brand 남성 스트라이프 자켓 B", 32_000, pid="short-men-b"),
+                ]
+            },
+            wide: {
+                "list": [
+                    _row("Brand women 자켓 확장", 28_000, pid="wide-women-short"),
+                    _row("Brand 공용 자켓 확장", 31_000, pid="wide-unisex-short"),
+                ]
+            },
+        }
+    )
+    expanded = BunjangMarketPriceClient(transport=short_transport).estimate(
+        brand="Brand",
+        category="자켓",
+        search_keywords=["스트라이프"],
+        gender_target=GenderTarget.MEN,
+    )
+    assert len(short_transport.calls) == 2
+    assert any("women" in str(item["title"]).casefold() for item in expanded.sample_listings)
+    assert any("공용" in str(item["title"]) for item in expanded.sample_listings)
+
+
+def test_kids_search_never_adds_adults_when_any_kids_samples_exist() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    query = build_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.KIDS)
+    transport = _FakeTransport(
+        {
+            query: {
+                "list": [
+                    _row("Brand 키즈 자켓 A", 20_000, pid="kids-a"),
+                    _row("Brand 아동 자켓 B", 22_000, pid="kids-b"),
+                    _row("Brand 남성 자켓 성인", 30_000, pid="adult"),
+                ]
+            }
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Brand", category="자켓", gender_target=GenderTarget.KIDS
+    )
+
+    assert len(transport.calls) == 2
+    assert estimate.sample_count == 2
+    assert all("남성" not in str(item["title"]) for item in estimate.sample_listings)
+    assert any("키즈" in str(item["title"]) for item in estimate.sample_listings)
+
+
+def test_kids_search_allows_adult_fallback_only_when_first_pass_has_no_kids() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    query = build_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.KIDS)
+    transport = _FakeTransport(
+        {
+            query: {
+                "list": [
+                    _row("Brand 남성 자켓 성인", 30_000, pid="adult"),
+                ]
+            }
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Brand", category="자켓", gender_target=GenderTarget.KIDS
+    )
+
+    assert len(transport.calls) == 2
+    assert estimate.sample_count == 1
+    assert any("남성" in str(item["title"]) for item in estimate.sample_listings)
+
+
+def test_kids_search_keeps_first_pass_kids_only_when_sample_is_sufficient() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    query = build_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.KIDS)
+    transport = _FakeTransport(
+        {
+            query: {
+                "list": [
+                    _row("Brand 키즈 자켓 A", 20_000, pid="kids-a"),
+                    _row("Brand 아동 자켓 B", 22_000, pid="kids-b"),
+                    _row("Brand 주니어 자켓 C", 24_000, pid="kids-c"),
+                    _row("Brand 남성 자켓 성인", 30_000, pid="adult"),
+                ]
+            }
+        }
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Brand", category="자켓", gender_target=GenderTarget.KIDS
+    )
+
+    assert len(transport.calls) == 1
+    assert estimate.sample_count == 3
+    assert all("남성" not in str(item["title"]) for item in estimate.sample_listings)

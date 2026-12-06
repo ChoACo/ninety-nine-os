@@ -121,9 +121,7 @@ UI_NOISE_KEYWORDS = frozenset(
         "번개페이",
     }
 )
-UI_NOISE_KEYS = frozenset(
-    re.sub(r"\s+", "", keyword).casefold() for keyword in UI_NOISE_KEYWORDS
-)
+UI_NOISE_KEYS = frozenset(re.sub(r"\s+", "", keyword).casefold() for keyword in UI_NOISE_KEYWORDS)
 LOW_PRICE_CATEGORY_TERMS = (
     "액세서리",
     "악세서리",
@@ -172,6 +170,40 @@ GENDER_EXCLUSION_TERMS: dict[GenderTarget, tuple[str, ...]] = {
     ),
     GenderTarget.UNISEX: ("키즈", "아동", "주니어", "베이비"),
 }
+KIDS_LISTING_TERMS = (
+    "아동",
+    "주니어",
+    "유아",
+    "키즈",
+    "kids",
+    "junior",
+    "youth",
+    "baby",
+    "베이비",
+    "초등",
+    "남아",
+    "여아",
+    "토들러",
+    "toddler",
+)
+_KIDS_SIZE_RE = re.compile(
+    r"(?<![0-9a-z])(?:100|110|120|130|140|150|160)\s*호(?![0-9])"
+    r"|(?<![0-9a-z])(?:[2-8]t)(?![0-9a-z])",
+    re.IGNORECASE,
+)
+_MALE_ONLY_TERMS = ("남성", "남자", "남성용", "맨즈", "mens", "men", "male")
+_FEMALE_ONLY_TERMS = (
+    "여성",
+    "여자",
+    "여성용",
+    "우먼",
+    "레이디",
+    "women",
+    "woman",
+    "ladies",
+    "female",
+)
+_UNISEX_TERMS = ("공용", "남녀공용", "유니섹스", "unisex")
 
 CORE_CATEGORY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("원피스",), "원피스"),
@@ -256,9 +288,7 @@ _PRICE_RE = re.compile(
     r"(?P<unit>만원|만\s*원|천원|천\s*원|원)",
     re.IGNORECASE,
 )
-_MIXED_MAN_RE = re.compile(
-    r"(?P<man>\d+(?:\.\d+)?)\s*만\s*(?P<thousand>\d+(?:\.\d+)?)?\s*천?\s*원"
-)
+_MIXED_MAN_RE = re.compile(r"(?P<man>\d+(?:\.\d+)?)\s*만\s*(?P<thousand>\d+(?:\.\d+)?)?\s*천?\s*원")
 
 PriceSource = Literal[
     "bunjang_live",
@@ -289,6 +319,7 @@ class MarketListing:
     query: str = ""
     platform: str = "bunjang"
     updated_at_ts: float | None = None
+    attributes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,17 +523,12 @@ def build_clean_query(
         else re.findall(r"[0-9A-Za-z가-힣]+", brand_name)[:2]
     )
     all_brand_tokens = {
-        token.casefold()
-        for token in re.findall(r"[0-9A-Za-z가-힣]+", _compact_text(brand))
+        token.casefold() for token in re.findall(r"[0-9A-Za-z가-힣]+", _compact_text(brand))
     }
     candidates = (
-        [search_keywords]
-        if isinstance(search_keywords, str)
-        else list(search_keywords or [])
+        [search_keywords] if isinstance(search_keywords, str) else list(search_keywords or [])
     )
-    search_context = " ".join(
-        _compact_text(item) for item in [*candidates, *(features or [])]
-    )
+    search_context = " ".join(_compact_text(item) for item in [*candidates, *(features or [])])
     category_token = _core_category(category)
     if category_token in {"", "상의", "하의", "아우터", "의류", "기타"}:
         inferred_category = _core_category(
@@ -512,13 +538,11 @@ def build_clean_query(
             category_token = inferred_category
     target = _normalize_gender_target(gender_target)
     if target in {GenderTarget.KIDS, GenderTarget.WOMEN}:
-        market_brand = (
-            "폴로" if is_ralph_lauren else (brand_tokens[0] if brand_tokens else "")
-        )
+        market_brand = "폴로" if is_ralph_lauren else (brand_tokens[0] if brand_tokens else "")
         gender_word = "키즈" if target == GenderTarget.KIDS else "여성"
-        return " ".join(
-            token for token in (market_brand, gender_word, category_token) if token
-        )[:80].strip()
+        return " ".join(token for token in (market_brand, gender_word, category_token) if token)[
+            :80
+        ].strip()
     category_terms = {
         token.casefold()
         for keywords, output in CORE_CATEGORY_RULES
@@ -527,14 +551,12 @@ def build_clean_query(
     feature_token = ""
     if include_feature:
         is_burberry = "버버리" in brand_key or "burberry" in brand_key
-        context_key = re.sub(
-            r"[^0-9A-Za-z가-힣]", "", search_context
-        ).casefold()
+        context_key = re.sub(r"[^0-9A-Za-z가-힣]", "", search_context).casefold()
         if is_burberry and "노바체크" in context_key:
             feature_token = "노바체크"
         elif is_burberry and "체크" in context_key:
             feature_token = "체크"
-        for source in ([] if feature_token else [*(features or []), *candidates]):
+        for source in [] if feature_token else [*(features or []), *candidates]:
             for token in re.findall(r"[0-9A-Za-z가-힣]+", _compact_text(source)):
                 key = token.casefold()
                 if (
@@ -554,9 +576,7 @@ def build_clean_query(
         output.append(feature_token)
     elif feature_token and len(output) == 1:
         output.append(feature_token)
-    if category_token and category_token.casefold() not in {
-        token.casefold() for token in output
-    }:
+    if category_token and category_token.casefold() not in {token.casefold() for token in output}:
         output.append(category_token)
     if not output and feature_token:
         output.append(feature_token)
@@ -631,19 +651,14 @@ def parse_price(value: object) -> int | None:
     mixed = _MIXED_MAN_RE.search(text)
     if mixed:
         return round(
-            float(mixed.group("man")) * 10_000
-            + float(mixed.group("thousand") or 0) * 1_000
+            float(mixed.group("man")) * 10_000 + float(mixed.group("thousand") or 0) * 1_000
         )
     match = _PRICE_RE.search(text)
     if not match:
         if not re.fullmatch(r"\s*\d[\d,]*(?:\.\d+)?\s*", text):
             return None
         digits = text.replace(",", "").strip()
-        return (
-            round(float(digits))
-            if digits and len(digits.split(".")[0]) <= 9
-            else None
-        )
+        return round(float(digits)) if digits and len(digits.split(".")[0]) <= 9 else None
     number = float(match.group("value").replace(",", ""))
     unit = re.sub(r"\s+", "", match.group("unit").lower())
     multiplier = 10_000 if unit == "만원" else 1_000 if unit == "천원" else 1
@@ -661,9 +676,7 @@ def infer_status(value: object) -> ListingStatus:
 
 def _contains_title_term(title: str, term: str) -> bool:
     normalized_term = _compact_text(term).casefold()
-    return normalized_term in title or normalized_term.replace(" ", "") in title.replace(
-        " ", ""
-    )
+    return normalized_term in title or normalized_term.replace(" ", "") in title.replace(" ", "")
 
 
 def _query_relevance_tokens(query: object) -> list[str]:
@@ -718,6 +731,7 @@ def _listing_rejection_reason(
     brand: str,
     category: str,
     gender_target: GenderTarget,
+    gender_scope: Literal["strict", "broad"] = "strict",
 ) -> str:
     compact_title = _compact_text(listing.title)
     title = compact_title.casefold()
@@ -729,10 +743,7 @@ def _listing_rejection_reason(
         return "ui_noise"
     if _is_advertisement_title(compact_title):
         return "advertisement"
-    if any(
-        _contains_title_term(compact_title, term)
-        for term in COMMON_NON_CLOTHING_TERMS
-    ):
+    if any(_contains_title_term(compact_title, term) for term in COMMON_NON_CLOTHING_TERMS):
         return "non_clothing"
     if _BUNDLE_RE.search(title):
         return "bundle_price"
@@ -746,38 +757,95 @@ def _listing_rejection_reason(
             else "invalid_price"
         )
 
+    classification_text = " ".join((compact_title, *listing.attributes)).casefold()
+    if _is_kids_listing(classification_text) and gender_target != GenderTarget.KIDS:
+        return "kids_mismatch"
+    if gender_target == GenderTarget.KIDS and gender_scope == "strict":
+        if not _is_kids_listing(classification_text):
+            return "adult_mismatch"
+    elif gender_scope == "strict" and gender_target in {
+        GenderTarget.MEN,
+        GenderTarget.WOMEN,
+        GenderTarget.UNISEX,
+    }:
+        if _is_other_gender_listing(classification_text, gender_target):
+            return "gender_mismatch"
+
     aliases = market_brand_aliases(brand)
-    if brand and aliases and not any(
-        _contains_title_term(title, alias) for alias in aliases
-    ):
+    if brand and aliases and not any(_contains_title_term(title, alias) for alias in aliases):
         return "brand_mismatch"
     core_category = _core_category(category)
     if core_category:
         terms = next(
-            (
-                terms
-                for terms, output in CORE_CATEGORY_RULES
-                if output == core_category
-            ),
+            (terms for terms, output in CORE_CATEGORY_RULES if output == core_category),
             (),
         )
         if terms and not any(
-            _contains_title_term(compact_title, term)
-            for term in (*terms, core_category)
+            _contains_title_term(compact_title, term) for term in (*terms, core_category)
         ):
             return "category_mismatch"
-    if any(
-        _contains_title_term(compact_title, term)
-        for term in GENDER_EXCLUSION_TERMS[gender_target]
-    ):
-        return "gender_mismatch"
     query_tokens = _query_relevance_tokens(listing.query)
     if query_tokens and not any(
-        token in title or token.replace(" ", "") in title_key
-        for token in query_tokens
+        token in title or token.replace(" ", "") in title_key for token in query_tokens
     ):
         return "query_mismatch"
     return ""
+
+
+def _is_kids_listing(text: str) -> bool:
+    normalized = _compact_text(text).casefold()
+    return _KIDS_SIZE_RE.search(normalized) is not None or any(
+        _contains_audience_term(normalized, term) for term in KIDS_LISTING_TERMS
+    )
+
+
+def _contains_audience_term(text: str, term: str) -> bool:
+    normalized_term = term.casefold()
+    if re.fullmatch(r"[a-z]+", normalized_term):
+        return (
+            re.search(rf"(?<![a-z]){re.escape(normalized_term)}(?![a-z])", text.casefold())
+            is not None
+        )
+    return _contains_title_term(text.casefold(), normalized_term)
+
+
+def _is_other_gender_listing(text: str, target: GenderTarget) -> bool:
+    normalized = _compact_text(text).casefold()
+    if any(_contains_audience_term(normalized, term) for term in _UNISEX_TERMS):
+        return False
+    has_male = any(_contains_audience_term(normalized, term) for term in _MALE_ONLY_TERMS)
+    has_female = any(_contains_audience_term(normalized, term) for term in _FEMALE_ONLY_TERMS)
+    if target == GenderTarget.MEN:
+        return has_female and not has_male
+    if target == GenderTarget.WOMEN:
+        return has_male and not has_female
+    if target == GenderTarget.UNISEX:
+        return has_male != has_female
+    return False
+
+
+def _listing_attributes(mapping: Mapping[str, Any]) -> tuple[str, ...]:
+    values: list[str] = []
+    for key in (
+        "attributes",
+        "attribute",
+        "options",
+        "option",
+        "size",
+        "category",
+        "categoryName",
+        "gender",
+        "genderTarget",
+        "productType",
+    ):
+        value = mapping.get(key)
+        if isinstance(value, Mapping):
+            values.extend(str(item) for item in value.values() if item is not None)
+        elif isinstance(value, (list, tuple)):
+            values.extend(str(item) for item in value if item is not None)
+        elif value is not None:
+            values.append(str(value))
+    return tuple(values)
 
 
 def _deduplicate_listings(
@@ -789,8 +857,7 @@ def _deduplicate_listings(
         key = (identity, int(listing.price))
         current = unique.get(key)
         if current is None or (
-            listing.status == ListingStatus.SOLD
-            and current.status != ListingStatus.SOLD
+            listing.status == ListingStatus.SOLD and current.status != ListingStatus.SOLD
         ):
             unique[key] = listing
     return list(unique.values())
@@ -817,9 +884,7 @@ def _quantile(sorted_values: Sequence[int], ratio: float) -> float:
     if lower == upper:
         return float(sorted_values[lower])
     fraction = position - lower
-    return (
-        sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
-    )
+    return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
 
 
 def remove_iqr_outliers(prices: Sequence[int]) -> list[int]:
@@ -850,11 +915,7 @@ def _density_peak_cluster(
     if len(prices) <= 2:
         return ordered
 
-    gaps = [
-        right - left
-        for left, right in zip(prices, prices[1:], strict=False)
-        if right > left
-    ]
+    gaps = [right - left for left, right in zip(prices, prices[1:], strict=False) if right > left]
     median_gap = float(statistics.median(gaps)) if gaps else 0.0
     q1, q3 = _quantile(prices, 0.25), _quantile(prices, 0.75)
     iqr = q3 - q1
@@ -866,13 +927,11 @@ def _density_peak_cluster(
     best_cluster: list[tuple[int, float, bool]] = []
     best_key: tuple[float, int, float, float, float] | None = None
     for center in sorted(set(prices)):
-        cluster = [
-            sample for sample in ordered if abs(sample[0] - center) <= radius
-        ]
+        cluster = [sample for sample in ordered if abs(sample[0] - center) <= radius]
         total_weight = sum(weight for _price, weight, _sold in cluster)
-        weighted_mean = sum(
-            price * weight for price, weight, _sold in cluster
-        ) / (total_weight or 1.0)
+        weighted_mean = sum(price * weight for price, weight, _sold in cluster) / (
+            total_weight or 1.0
+        )
         spread = cluster[-1][0] - cluster[0][0]
         key = (
             total_weight,
@@ -921,9 +980,7 @@ def _calculate_statistics(
         )
         for item in listings
     ]
-    cleaned_prices = clean_prices(
-        price for price, _is_sold, _weight in raw_samples
-    )
+    cleaned_prices = clean_prices(price for price, _is_sold, _weight in raw_samples)
     valid_prices = remove_iqr_outliers(cleaned_prices)
     if not valid_prices:
         return BunjangPriceEstimate(
@@ -950,29 +1007,23 @@ def _calculate_statistics(
             )
             remaining[normalized] -= 1
     valid_samples = [
-        (price, is_sold, weight)
-        for _item, price, is_sold, weight in valid_listing_samples
+        (price, is_sold, weight) for _item, price, is_sold, weight in valid_listing_samples
     ]
 
     if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
         effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
         total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
         clean_average = round(
-            sum(price * weight for price, _is_sold, weight in valid_samples)
-            / (total_weight or 1.0)
+            sum(price * weight for price, _is_sold, weight in valid_samples) / (total_weight or 1.0)
         )
     else:
         cluster = _density_peak_cluster(
-            [
-                (price, weight, is_sold)
-                for price, is_sold, weight in valid_samples
-            ]
+            [(price, weight, is_sold) for price, is_sold, weight in valid_samples]
         )
         effective_prices = sorted(price for price, _weight, _is_sold in cluster)
         total_weight = sum(weight for _price, weight, _sold in cluster)
         clean_average = round(
-            sum(price * weight for price, weight, _sold in cluster)
-            / (total_weight or 1.0)
+            sum(price * weight for price, weight, _sold in cluster) / (total_weight or 1.0)
         )
 
     effective_counter = {price: effective_prices.count(price) for price in set(effective_prices)}
@@ -981,9 +1032,7 @@ def _calculate_statistics(
         if effective_counter.get(price, 0) > 0:
             sold_count += bool(is_sold)
             effective_counter[price] -= 1
-    recommended = int(
-        round((clean_average * RECOMMENDATION_RATIO) / 1_000) * 1_000
-    )
+    recommended = int(round((clean_average * RECOMMENDATION_RATIO) / 1_000) * 1_000)
     selected_listings = [item for item, _price, _is_sold, _weight in valid_listing_samples]
     valid_median = statistics.median(valid_prices)
     selected_listings.sort(
@@ -1084,6 +1133,7 @@ def _parse_rows(
     category: str,
     gender_target: GenderTarget,
     platform: str = "bunjang",
+    gender_scope: Literal["strict", "broad"] = "strict",
 ) -> list[MarketListing]:
     listings: list[MarketListing] = []
     for row in rows:
@@ -1102,20 +1152,18 @@ def _parse_rows(
             title=title[:240],
             price=price,
             status=status,
-            url=(
-                f"https://m.bunjang.co.kr/products/{product_id}"
-                if product_id
-                else ""
-            ),
+            url=(f"https://m.bunjang.co.kr/products/{product_id}" if product_id else ""),
             query=query,
             platform=platform,
             updated_at_ts=_listing_timestamp_from_mapping(row),
+            attributes=_listing_attributes(row),
         )
         if _listing_rejection_reason(
             listing,
             brand=brand,
             category=category,
             gender_target=gender_target,
+            gender_scope=gender_scope,
         ):
             continue
         listings.append(listing)
@@ -1190,18 +1238,14 @@ class _ListingHtmlParser(HTMLParser):
         self.root = _HtmlNode("document")
         self._stack = [self.root]
 
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         parent = self._stack[-1]
         node = _HtmlNode(tag.casefold(), dict(attrs), parent)
         parent.children.append(node)
         if tag.casefold() not in self._VOID_TAGS:
             self._stack.append(node)
 
-    def handle_startendtag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         parent = self._stack[-1]
         parent.children.append(_HtmlNode(tag.casefold(), dict(attrs), parent))
 
@@ -1259,6 +1303,7 @@ def _parse_json_market_listings(
     brand: str,
     category: str,
     gender_target: GenderTarget,
+    gender_scope: Literal["strict", "broad"] = "strict",
 ) -> list[MarketListing]:
     listings: list[MarketListing] = []
     for mapping in _walk_mappings(payload):
@@ -1301,10 +1346,7 @@ def _parse_json_market_listings(
             None,
         )
         if not url_value and platform == "bunjang" and candidate.get("pid"):
-            url_value = (
-                f"https://m.bunjang.co.kr/products/"
-                f"{_compact_text(candidate.get('pid'))}"
-            )
+            url_value = f"https://m.bunjang.co.kr/products/{_compact_text(candidate.get('pid'))}"
         listing = MarketListing(
             title=title[:240],
             price=price,
@@ -1313,12 +1355,14 @@ def _parse_json_market_listings(
             query=query,
             platform=platform,
             updated_at_ts=_listing_timestamp_from_mapping(candidate),
+            attributes=_listing_attributes(candidate),
         )
         if not _listing_rejection_reason(
             listing,
             brand=brand,
             category=category,
             gender_target=gender_target,
+            gender_scope=gender_scope,
         ):
             listings.append(listing)
     return _deduplicate_listings(listings)
@@ -1333,6 +1377,7 @@ def _parse_html_market_listings(
     brand: str,
     category: str,
     gender_target: GenderTarget,
+    gender_scope: Literal["strict", "broad"] = "strict",
 ) -> list[MarketListing]:
     parser = _ListingHtmlParser()
     parser.feed(html)
@@ -1353,6 +1398,7 @@ def _parse_html_market_listings(
                 brand=brand,
                 category=category,
                 gender_target=gender_target,
+                gender_scope=gender_scope,
             )
         )
 
@@ -1399,6 +1445,7 @@ def _parse_html_market_listings(
             brand=brand,
             category=category,
             gender_target=gender_target,
+            gender_scope=gender_scope,
         ):
             listings.append(listing)
     return _deduplicate_listings(listings)
@@ -1457,9 +1504,7 @@ class BunjangMarketPriceClient:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds}")
         if page_size < 1:
             raise ValueError(f"page_size must be >= 1, got {page_size}")
-        self._transport = transport or UrllibHttpTransport(
-            timeout_seconds=timeout_seconds
-        )
+        self._transport = transport or UrllibHttpTransport(timeout_seconds=timeout_seconds)
         self._timeout_seconds = float(timeout_seconds)
         self._page_size = int(page_size)
         self._min_samples = max(1, int(min_samples))
@@ -1527,15 +1572,18 @@ class BunjangMarketPriceClient:
         if bunjang_estimate.sample_count >= self._min_samples:
             return bunjang_estimate
 
+        allow_adult_fallback = target != GenderTarget.KIDS or bunjang_estimate.sample_count == 0
         used_wide_query = False
         if bunjang_estimate.sample_count < self._min_samples and (
-            wide_query and wide_query.casefold() != narrow_query.casefold()
+            wide_query
+            and (wide_query.casefold() != narrow_query.casefold() or target == GenderTarget.KIDS)
         ):
             wide_listings = self._fetch_bunjang(
                 wide_query,
                 brand=brand,
                 category=category,
                 gender_target=target,
+                gender_scope=("broad" if allow_adult_fallback else "strict"),
             )
             listings.extend(wide_listings)
             if wide_listings:
@@ -1553,7 +1601,7 @@ class BunjangMarketPriceClient:
             return replace(bunjang_estimate, used_wide_query=used_wide_query)
 
         korean_alias = _korean_brand_query_alias(brand)
-        if korean_alias is not None and narrow_query:
+        if korean_alias is not None and narrow_query and allow_adult_fallback:
             alias_query = build_clean_query(
                 search_keywords,
                 brand=korean_alias,
@@ -1571,6 +1619,7 @@ class BunjangMarketPriceClient:
                     brand=brand,
                     category=category,
                     gender_target=target,
+                    gender_scope=("broad" if allow_adult_fallback else "strict"),
                 )
                 listings.extend(alias_listings)
                 if alias_listings:
@@ -1583,9 +1632,7 @@ class BunjangMarketPriceClient:
                         platforms_used=("bunjang",) if listings else (),
                     )
                     if alias_estimate.sample_count >= self._min_samples:
-                        return replace(
-                            alias_estimate, used_wide_query=used_wide_query
-                        )
+                        return replace(alias_estimate, used_wide_query=used_wide_query)
 
         fallback_query = wide_query or narrow_query
         if fallback_query:
@@ -1596,6 +1643,7 @@ class BunjangMarketPriceClient:
                     brand=brand,
                     category=category,
                     gender_target=target,
+                    gender_scope=("broad" if allow_adult_fallback else "strict"),
                 )
             )
         listings = _deduplicate_listings(listings)
@@ -1616,6 +1664,7 @@ class BunjangMarketPriceClient:
                     brand=brand,
                     category=category,
                     gender_target=target,
+                    gender_scope="broad",
                 )
             )
         listings = _deduplicate_listings(listings)
@@ -1662,6 +1711,7 @@ class BunjangMarketPriceClient:
         brand: str,
         category: str,
         gender_target: GenderTarget,
+        gender_scope: Literal["strict", "broad"] = "strict",
     ) -> list[MarketListing]:
         try:
             payload = self._transport.get_json(
@@ -1679,6 +1729,7 @@ class BunjangMarketPriceClient:
                 brand=brand,
                 category=category,
                 gender_target=gender_target,
+                gender_scope=gender_scope,
             )
         except Exception as exc:
             logger.warning("Bunjang market search failed (query=%r): %s", query, exc)
@@ -1692,6 +1743,7 @@ class BunjangMarketPriceClient:
         brand: str,
         category: str,
         gender_target: GenderTarget,
+        gender_scope: Literal["strict", "broad"] = "strict",
     ) -> list[MarketListing]:
         with self._platform_circuit_lock:
             if self._platform_cooldown_until[platform] > time.monotonic():
@@ -1732,18 +1784,15 @@ class BunjangMarketPriceClient:
                 brand=brand,
                 category=category,
                 gender_target=gender_target,
+                gender_scope=gender_scope,
             )
         except Exception as exc:
             if isinstance(exc, (TimeoutError, URLError, ConnectionError, OSError)):
                 with self._platform_circuit_lock:
                     self._platform_error_counts[platform] += 1
-                    if (
-                        self._platform_error_counts[platform]
-                        >= PLATFORM_CIRCUIT_BREAKER_FAILURES
-                    ):
+                    if self._platform_error_counts[platform] >= PLATFORM_CIRCUIT_BREAKER_FAILURES:
                         self._platform_cooldown_until[platform] = (
-                            time.monotonic()
-                            + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                            time.monotonic() + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
                         )
             logger.warning(
                 "%s market search failed (query=%r): %s",
@@ -1767,15 +1816,9 @@ def resolve_market_recommended_price(
         base_price = estimate.recommended_krw
         source = estimate.source
     else:
-        base_price = (
-            0
-            if isinstance(llm_price_krw, bool)
-            else max(0, int(llm_price_krw))
-        )
+        base_price = 0 if isinstance(llm_price_krw, bool) else max(0, int(llm_price_krw))
         source = "global_ai_fallback"
-    guarded_price = (
-        protect_vintage_price(base_price, vintage_tier) if base_price > 0 else 0
-    )
+    guarded_price = protect_vintage_price(base_price, vintage_tier) if base_price > 0 else 0
     return PriceDecision(
         recommended_krw=guarded_price,
         source=source,

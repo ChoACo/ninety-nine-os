@@ -12,6 +12,7 @@ from nnos.domain.entities import KST, ChannelListing, Sku
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.domain.normalization import remove_title_color_words
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
+from nnos.intelligence.sales_learner import SalesPricingLearner, StoreSalesBenchmark
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.optimization_repo import (
@@ -32,11 +33,7 @@ LONG_UNSOLD_DAYS = 21
 
 
 def _integer(value: object) -> int | None:
-    return (
-        value
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
-        else None
-    )
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _parse_market_date(value: object) -> date | None:
@@ -71,6 +68,7 @@ class OptimizationAdvisor:
         self._listings = ListingRepository(db)
         self._skus = SkuRepository(db)
         self._proposals = OptimizationProposalRepository(db)
+        self._sales = SalesPricingLearner(db)
         self._now = (now or datetime.now(KST)).astimezone(KST)
 
     def diagnose(self) -> list[OptimizationProposal]:
@@ -107,8 +105,7 @@ class OptimizationAdvisor:
             return None
 
         modified_at = _parse_market_date(
-            payload.get("bunjang_modified_at")
-            or attributes.get("bunjang_modified_at")
+            payload.get("bunjang_modified_at") or attributes.get("bunjang_modified_at")
         )
         if modified_at is not None:
             days_since_modified = (self._now.date() - modified_at).days
@@ -125,12 +122,25 @@ class OptimizationAdvisor:
             return None
         average_views = views / max(1, age_days) if views is not None else None
         tier = str(attributes.get("market_tier") or "NON_MAINSTREAM").upper()
+        benchmark = self._sales.store_benchmark(sku.brand, sku.category, tier)
+        learned_days = benchmark.avg_days_to_sell if benchmark is not None else None
+        price_wait_days = max(7, round(learned_days * 1.3)) if learned_days is not None else None
+        price_wait_elapsed = (
+            age_days > price_wait_days if price_wait_days is not None else age_days >= 7
+        )
         season = str(attributes.get("garment_season") or "ALL_SEASON").upper()
         season_status = season_status_for_month(season, self._now.month)
         defer_markdown = attributes.get("defer_markdown_until_season") is True
         high_end_off_season = tier == "HIGH_END" and season_status == "OFF_SEASON"
 
         diagnosis: DiagnosisCode | None = None
+        benchmark_view_resistance = (
+            benchmark is not None
+            and benchmark.avg_views_at_sale is not None
+            and views is not None
+            and views >= benchmark.avg_views_at_sale * 1.2
+            and price_wait_elapsed
+        )
         if (
             defer_markdown
             and tier == "HIGH_END"
@@ -141,22 +151,26 @@ class OptimizationAdvisor:
             )
         ):
             diagnosis = "SEASON_READY"
+        elif benchmark_view_resistance:
+            diagnosis = "PRICE_RESISTANCE"
         elif (
-            age_days >= 10
+            (age_days > price_wait_days if price_wait_days is not None else age_days >= 10)
             and views is not None
             and views >= LOW_CONVERSION_MINIMUM_VIEWS
-            and (likes == 0 or age_days >= LONG_UNSOLD_DAYS)
+            and (
+                likes == 0
+                or age_days
+                >= (price_wait_days + 1 if price_wait_days is not None else LONG_UNSOLD_DAYS)
+            )
         ):
             diagnosis = "LOW_CONVERSION"
-        elif age_days >= 7 and (
+        elif price_wait_elapsed and (
             (average_views is not None and average_views >= GOOD_EXPOSURE_DAILY_VIEWS)
             or (likes or 0) >= 2
         ):
             diagnosis = "PRICE_RESISTANCE"
         elif (
-            age_days >= 7
-            and average_views is not None
-            and average_views < LOW_EXPOSURE_DAILY_VIEWS
+            age_days >= 7 and average_views is not None and average_views < LOW_EXPOSURE_DAILY_VIEWS
         ):
             diagnosis = "LOW_EXPOSURE"
         if diagnosis is None:
@@ -188,6 +202,7 @@ class OptimizationAdvisor:
                 sku,
                 tier=tier,
                 defer_price=high_end_off_season,
+                benchmark=benchmark,
             )
         elif diagnosis == "LOW_EXPOSURE":
             proposal_type = self._set_search_proposal(proposed_payload, sku)
@@ -199,6 +214,7 @@ class OptimizationAdvisor:
                 sku,
                 tier=tier,
                 defer_price=high_end_off_season,
+                benchmark=benchmark,
             )
 
         if not self._has_actionable_change(current_payload, proposed_payload):
@@ -211,6 +227,11 @@ class OptimizationAdvisor:
             average_views=average_views,
             season_status=season_status,
             price_deferred=high_end_off_season,
+            benchmark=benchmark,
+            current_price=sku.base_list_price_krw,
+            proposed_price=int(
+                proposed_payload.get("base_list_price_krw", sku.base_list_price_krw)
+            ),
         )
         return self._proposals.upsert_pending_proposal(
             sku_id=sku.sku_id,
@@ -233,11 +254,7 @@ class OptimizationAdvisor:
         season_status: str,
     ) -> dict[str, Any]:
         hashtags = sku.attributes.get("hashtags")
-        tags = (
-            [str(item) for item in hashtags]
-            if isinstance(hashtags, (list, tuple))
-            else []
-        )
+        tags = [str(item) for item in hashtags] if isinstance(hashtags, (list, tuple)) else []
         return {
             "title": sku.title,
             "description": sku.description,
@@ -259,9 +276,27 @@ class OptimizationAdvisor:
 
     @staticmethod
     def _set_price_proposal(
-        proposed: dict[str, Any], sku: Sku, *, tier: str, defer_price: bool
+        proposed: dict[str, Any],
+        sku: Sku,
+        *,
+        tier: str,
+        defer_price: bool,
+        benchmark: StoreSalesBenchmark | None = None,
     ) -> None:
         if defer_price:
+            return
+        if benchmark is not None and benchmark.median_sold_price_krw < sku.base_list_price_krw:
+            current = sku.base_list_price_krw
+            midpoint = (current + benchmark.median_sold_price_krw) / 2
+            rounded_midpoint = int((midpoint + 500) // 1_000) * 1_000
+            minimum_for_reduction_cap = ((current * 85 + 99_999) // 100_000) * 1_000
+            target = max(
+                MINIMUM_LIST_PRICE_KRW,
+                minimum_for_reduction_cap,
+                rounded_midpoint,
+            )
+            if target < current:
+                proposed["base_list_price_krw"] = target
             return
         reduction = 3_000 if tier == "NON_MAINSTREAM" else 2_000
         target = max(
@@ -272,16 +307,12 @@ class OptimizationAdvisor:
             proposed["base_list_price_krw"] = target
 
     @staticmethod
-    def _set_search_proposal(
-        proposed: dict[str, Any], sku: Sku
-    ) -> ProposalType:
+    def _set_search_proposal(proposed: dict[str, Any], sku: Sku) -> ProposalType:
         attributes = sku.attributes
         existing_tags = proposed.get("hashtags", [])
         raw_features = attributes.get("features", [])
         features = (
-            [str(item) for item in raw_features]
-            if isinstance(raw_features, (list, tuple))
-            else []
+            [str(item) for item in raw_features] if isinstance(raw_features, (list, tuple)) else []
         )
         generated = build_bunjang_hashtags(
             brand=sku.brand,
@@ -297,16 +328,14 @@ class OptimizationAdvisor:
             return "TAGS"
 
         key_terms = [
-            term.strip()
-            for term in (sku.size, sku.brand, sku.category, *features)
-            if term.strip()
+            term.strip() for term in (sku.size, sku.brand, sku.category, *features) if term.strip()
         ]
         title_key = sku.title.casefold()
         missing = [term for term in key_terms if term.casefold() not in title_key]
         if missing:
-            candidate = remove_title_color_words(
-                " ".join((*missing[:2], sku.title)), sku.brand
-            )[:40].rstrip()
+            candidate = remove_title_color_words(" ".join((*missing[:2], sku.title)), sku.brand)[
+                :40
+            ].rstrip()
             if candidate and candidate != sku.title:
                 proposed["title"] = candidate
                 return "TITLE"
@@ -335,14 +364,8 @@ class OptimizationAdvisor:
             proposed["description"] = f"{header}\n\n{description}".strip()[:2_000]
 
     @staticmethod
-    def _has_actionable_change(
-        current: Mapping[str, Any], proposed: Mapping[str, Any]
-    ) -> bool:
-        return any(
-            current.get(key) != value
-            for key, value in proposed.items()
-            if key != "metrics"
-        )
+    def _has_actionable_change(current: Mapping[str, Any], proposed: Mapping[str, Any]) -> bool:
+        return any(current.get(key) != value for key, value in proposed.items() if key != "metrics")
 
     @staticmethod
     def _reason_text(
@@ -354,6 +377,9 @@ class OptimizationAdvisor:
         average_views: float | None,
         season_status: str,
         price_deferred: bool,
+        benchmark: StoreSalesBenchmark | None = None,
+        current_price: int = 0,
+        proposed_price: int = 0,
     ) -> str:
         view_text = (
             f"조회 {views}회(일평균 {average_views:.2f}회)"
@@ -361,8 +387,7 @@ class OptimizationAdvisor:
             else "조회 미제공"
         )
         metric_text = (
-            f"등록 {age_days}일 · {view_text} · "
-            f"찜 {likes if likes is not None else '미제공'}회"
+            f"등록 {age_days}일 · {view_text} · 찜 {likes if likes is not None else '미제공'}회"
         )
         reasons = {
             "PRICE_RESISTANCE": "유입은 충분하지만 미판매 상태여서 가격 저항 가능성이 있습니다.",
@@ -371,10 +396,22 @@ class OptimizationAdvisor:
             "SEASON_READY": "고가 상품의 제철이 도래해 가격 관리를 시작할 수 있습니다.",
         }
         suffix = " 가격 인하는 역시즌 보류 정책으로 제외했습니다." if price_deferred else ""
-        return (
-            f"{reasons[diagnosis]} {metric_text} · {season_status}"
-            f"{suffix}"
-        )
+        learning_text = ""
+        if benchmark is not None:
+            details = [
+                f"우리 상점 과거 {benchmark.sample_count}건 중앙값 "
+                f"{benchmark.median_sold_price_krw:,}원"
+            ]
+            if benchmark.avg_days_to_sell is not None:
+                details.append(f"평균 {benchmark.avg_days_to_sell:.0f}일 판매 기준")
+            if benchmark.avg_views_at_sale is not None:
+                details.append(f"평균 판매 조회 {benchmark.avg_views_at_sale:.0f}회")
+            learning_text = " " + " · ".join(details)
+            if current_price > 0 and proposed_price < current_price:
+                learning_text += (
+                    f" / 현재 {age_days}일차 {current_price:,}원 → {proposed_price:,}원 조정 제안"
+                )
+        return f"{reasons[diagnosis]} {metric_text} · {season_status}{learning_text}{suffix}"
 
 
 __all__ = ["OptimizationAdvisor"]

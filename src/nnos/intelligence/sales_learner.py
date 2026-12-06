@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -37,6 +38,17 @@ class SalesLearningResult:
     historical_sample_count: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class StoreSalesBenchmark:
+    """Realized shop-sale statistics for a qualified product/tier bucket."""
+
+    median_sold_price_krw: int
+    avg_days_to_sell: float | None
+    avg_views_at_sale: float | None
+    sample_count: int
+    basis: str
+
+
 def _parse_sold_month(record: HistoricalSaleRecord) -> tuple[int, int] | None:
     try:
         sold = datetime.fromisoformat(record.sold_at.replace("Z", "+00:00"))
@@ -45,9 +57,7 @@ def _parse_sold_month(record: HistoricalSaleRecord) -> tuple[int, int] | None:
     return sold.year, sold.month
 
 
-def _recency_weight(
-    record: HistoricalSaleRecord, *, current_month: int
-) -> float:
+def _recency_weight(record: HistoricalSaleRecord, *, current_month: int) -> float:
     sold_month = _parse_sold_month(record)
     if sold_month is None:
         month_delta = (current_month - record.sold_month) % 12
@@ -64,12 +74,8 @@ def _recency_weight(
     return 0.8
 
 
-def _weighted_median(
-    records: list[HistoricalSaleRecord], weights: list[float]
-) -> int:
-    ordered = sorted(
-        zip(records, weights, strict=True), key=lambda pair: pair[0].sold_price_krw
-    )
+def _weighted_median(records: list[HistoricalSaleRecord], weights: list[float]) -> int:
+    ordered = sorted(zip(records, weights, strict=True), key=lambda pair: pair[0].sold_price_krw)
     midpoint = sum(weight for _, weight in ordered) / 2
     cumulative = 0.0
     for record, weight in ordered:
@@ -157,9 +163,7 @@ class SalesPricingLearner:
 
         # Three or more OS outcomes always outrank the historical seed.
         if len(chosen_outcomes) >= 3:
-            return self._learn_from_outcomes(
-                chosen_outcomes, chosen_outcome_basis, target_days
-            )
+            return self._learn_from_outcomes(chosen_outcomes, chosen_outcome_basis, target_days)
 
         historical_candidates: list[tuple[str, list[HistoricalSaleRecord]]] = []
         if normalized_brand and normalized_category:
@@ -199,10 +203,7 @@ class SalesPricingLearner:
             month = current_month or datetime.now(KST).month
             if not 1 <= month <= 12:
                 raise ValueError("current_month must be between 1 and 12")
-            weights = [
-                _recency_weight(record, current_month=month)
-                for record in chosen_records
-            ]
+            weights = [_recency_weight(record, current_month=month) for record in chosen_records]
             median_price = _weighted_median(chosen_records, weights)
             sale_days = [
                 (record.days_to_sell, weight)
@@ -252,9 +253,7 @@ class SalesPricingLearner:
         # Keep the prior below-threshold OS diagnostic behavior when no seeded
         # bucket qualifies; small samples never affect a price.
         if chosen_outcomes:
-            result = self._learn_from_outcomes(
-                chosen_outcomes, chosen_outcome_basis, target_days
-            )
+            result = self._learn_from_outcomes(chosen_outcomes, chosen_outcome_basis, target_days)
             return SalesLearningResult(
                 learned_multiplier=result.learned_multiplier,
                 sample_count=result.sample_count,
@@ -282,8 +281,7 @@ class SalesPricingLearner:
         ratios = [
             outcome.final_sold_price_krw / outcome.initial_list_price_krw
             for outcome in chosen
-            if outcome.initial_list_price_krw > 0
-            and outcome.final_sold_price_krw > 0
+            if outcome.initial_list_price_krw > 0 and outcome.final_sold_price_krw > 0
         ]
         realization_ratio = statistics.median(ratios) if ratios else None
         sale_days = [
@@ -349,5 +347,85 @@ class SalesPricingLearner:
             current_month=current_month,
         )
 
+    def store_benchmark(
+        self, brand: str, category: str, market_tier: str
+    ) -> StoreSalesBenchmark | None:
+        """Return the narrowest >=3-sale bucket from OS and imported history."""
+        tier = str(market_tier or "MAINSTREAM").strip().upper()
+        normalized_brand = brand.strip().casefold()
+        normalized_category = category.strip().casefold()
+        outcomes = self._outcomes.list_sale_outcomes(market_tier=tier)
+        history = self._historical.list_records(market_tier=tier)
 
-__all__ = ["SalesLearningResult", "SalesPricingLearner"]
+        def matches_exact(
+            record: SaleOutcome | HistoricalSaleRecord,
+        ) -> bool:
+            return bool(
+                normalized_brand
+                and record.brand.strip().casefold() == normalized_brand
+                and normalized_category
+                and record.category.strip().casefold() == normalized_category
+            )
+
+        def matches_brand(record: SaleOutcome | HistoricalSaleRecord) -> bool:
+            return bool(normalized_brand and record.brand.strip().casefold() == normalized_brand)
+
+        def matches_category(record: SaleOutcome | HistoricalSaleRecord) -> bool:
+            return bool(
+                normalized_category and record.category.strip().casefold() == normalized_category
+            )
+
+        candidates: tuple[tuple[str, Callable[[SaleOutcome | HistoricalSaleRecord], bool]], ...] = (
+            (
+                "brand_category_tier",
+                matches_exact,
+            ),
+            ("brand_tier", matches_brand),
+            (
+                "category_tier",
+                matches_category,
+            ),
+        )
+        for basis, matches in candidates:
+            matched_outcomes = [record for record in outcomes if matches(record)]
+            matched_history = [record for record in history if matches(record)]
+            count = len(matched_outcomes) + len(matched_history)
+            if count < 3:
+                continue
+            prices = [record.final_sold_price_krw for record in matched_outcomes] + [
+                record.sold_price_krw for record in matched_history
+            ]
+            days = [
+                record.days_to_sell
+                for record in matched_outcomes
+                if record.days_to_sell is not None
+            ] + [
+                record.days_to_sell for record in matched_history if record.days_to_sell is not None
+            ]
+            views = [
+                record.views_at_sale
+                for record in matched_outcomes
+                if record.views_at_sale is not None
+            ] + [
+                record.views_at_sale
+                for record in matched_history
+                if record.views_at_sale is not None
+            ]
+            source_basis = basis
+            if matched_outcomes and matched_history:
+                source_basis += " (OS + historical)"
+            elif matched_outcomes:
+                source_basis += " (OS)"
+            else:
+                source_basis += " (historical)"
+            return StoreSalesBenchmark(
+                median_sold_price_krw=round(statistics.median(prices)),
+                avg_days_to_sell=statistics.fmean(days) if days else None,
+                avg_views_at_sale=statistics.fmean(views) if views else None,
+                sample_count=count,
+                basis=source_basis,
+            )
+        return None
+
+
+__all__ = ["SalesLearningResult", "SalesPricingLearner", "StoreSalesBenchmark"]

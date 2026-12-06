@@ -7,8 +7,10 @@ from nnos.domain.entities import KST, kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.intelligence.optimization_advisor import OptimizationAdvisor
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.historical_sale_repo import HistoricalSaleRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.optimization_repo import OptimizationProposalRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -186,7 +188,120 @@ def test_rejected_diagnosis_is_not_reproposed_for_fourteen_days(
         repository = OptimizationProposalRepository(db)
         repository.reject_proposal(proposal.proposal_id, "가격 인하를 원하지 않음")
 
-        assert repository.is_recently_rejected(
-            sku_id, proposal.diagnosis_code, within_days=14
-        )
+        assert repository.is_recently_rejected(sku_id, proposal.diagnosis_code, within_days=14)
         assert OptimizationAdvisor(db, now=now + timedelta(days=10)).diagnose() == []
+
+
+def test_advisor_uses_370_sale_benchmark_for_wait_price_and_reason(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 10, 12, tzinfo=KST)
+    with LedgerDatabase(tmp_path / "advisor-learned-benchmark.sqlite3") as db:
+        outcome_ids = [
+            _create_active_listing(
+                db,
+                suffix=f"LEARNED-{index}",
+                now=now,
+                age_days=30,
+                price=42_000,
+                views=20,
+            )
+            for index in range(2)
+        ]
+        outcomes = SaleOutcomeRepository(db)
+        for sku_id in outcome_ids:
+            outcomes.upsert_sale_outcome(
+                sku_id=sku_id,
+                channel_code="BUNJANG",
+                initial_list_price_krw=42_000,
+                final_sold_price_krw=34_000,
+                sold_at="2026-11-01T12:00:00+09:00",
+                source="MANUAL_CONFIRM",
+                brand="Brand",
+                category="자켓",
+                market_tier="NON_MAINSTREAM",
+                days_to_sell=12,
+                views_at_sale=10,
+            )
+
+        history = HistoricalSaleRepository(db)
+        for index in range(368):
+            history.insert_if_absent(
+                external_order_id=f"bench-{index}",
+                raw_title=f"Brand 자켓 학습 {index}",
+                sold_price_krw=34_000,
+                sold_at="2026-11-01T12:00:00+09:00",
+                sold_month=11,
+                brand="Brand",
+                category="자켓",
+                market_tier="NON_MAINSTREAM",
+                days_to_sell=12,
+                views_at_sale=10,
+            )
+
+        sku_id = _create_active_listing(
+            db,
+            suffix="LEARNED-TARGET",
+            now=now,
+            age_days=22,
+            price=42_000,
+            views=13,
+            likes=0,
+        )
+
+        proposal = next(
+            item for item in OptimizationAdvisor(db, now=now).diagnose() if item.sku_id == sku_id
+        )
+
+        assert proposal.diagnosis_code == "PRICE_RESISTANCE"
+        assert proposal.proposed_payload["base_list_price_krw"] == 38_000
+        assert "우리 상점 과거 370건 중앙값 34,000원" in proposal.reason_text
+        assert "평균 12일 판매 기준" in proposal.reason_text
+        assert "평균 판매 조회 10회" in proposal.reason_text
+        assert "현재 22일차 42,000원 → 38,000원 조정 제안" in proposal.reason_text
+
+
+def test_advisor_honors_learned_sale_delay_before_markdown(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 10, 12, tzinfo=KST)
+    with LedgerDatabase(tmp_path / "advisor-learned-delay.sqlite3") as db:
+        ids = [
+            _create_active_listing(
+                db,
+                suffix=f"DELAY-SALE-{index}",
+                now=now,
+                age_days=40,
+                price=40_000,
+                views=10,
+            )
+            for index in range(3)
+        ]
+        outcomes = SaleOutcomeRepository(db)
+        for sku_id in ids:
+            outcomes.upsert_sale_outcome(
+                sku_id=sku_id,
+                channel_code="BUNJANG",
+                initial_list_price_krw=40_000,
+                final_sold_price_krw=38_000,
+                sold_at="2026-11-01T12:00:00+09:00",
+                source="MANUAL_CONFIRM",
+                brand="Brand",
+                category="자켓",
+                market_tier="NON_MAINSTREAM",
+                days_to_sell=30,
+                views_at_sale=8,
+            )
+        target = _create_active_listing(
+            db,
+            suffix="DELAY-TARGET",
+            now=now,
+            age_days=15,
+            price=42_000,
+            views=20,
+            likes=0,
+        )
+
+        proposals = OptimizationAdvisor(db, now=now).diagnose()
+
+        assert all(item.sku_id != target for item in proposals)
