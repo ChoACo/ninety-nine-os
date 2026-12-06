@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QMessageBox
@@ -541,3 +542,62 @@ def test_manual_sale_outcome_marks_sold_and_allows_post_sale_correction(
         assert corrected.initial_list_price_krw == 25_000
         assert corrected.sold_at == first_sold_at
 
+
+@pytest.mark.parametrize(
+    "initial_state,progression",
+    [
+        (SkuState.SOURCED, ()),
+        (SkuState.PHOTOGRAPHED, (SkuState.PHOTOGRAPHED,)),
+        (SkuState.ANALYZED, (SkuState.PHOTOGRAPHED, SkuState.ANALYZED)),
+        (
+            SkuState.LISTED,
+            (SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED),
+        ),
+        (
+            SkuState.ROTATING,
+            (
+                SkuState.PHOTOGRAPHED,
+                SkuState.ANALYZED,
+                SkuState.LISTED,
+                SkuState.ROTATING,
+            ),
+        ),
+    ],
+)
+def test_manual_sale_outcome_advances_pre_listing_states_legally(
+    tmp_path: Path,
+    initial_state: SkuState,
+    progression: tuple[SkuState, ...],
+) -> None:
+    with LedgerDatabase(tmp_path / f"manual-sale-{initial_state.value}.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = uow.register_sku(
+            sku_code=f"NN-MANUAL-{initial_state.value}",
+            content_uid=f"manual-{initial_state.value}",
+            title="수동 판매 확정 테스트 상품",
+            sourcing_cost_krw=5_000,
+            base_list_price_krw=25_000,
+        )
+        for state in progression:
+            uow.transition_sku_state(
+                sku.sku_id,
+                state,
+                event_type=f"TEST_{state.value}",
+                actor="test",
+            )
+        runtime = _runtime(db, uow, _OpsAdapter())
+
+        outcome = runtime.record_manual_sale_outcome(
+            sku.sku_id, 21_000, "DIRECT_CHAT", "현장 직거래"
+        )
+
+        sold = SkuRepository(db).get_sku(sku.sku_id)
+        outcomes = SaleOutcomeRepository(db).list_sale_outcomes()
+        assert sold is not None
+        assert sold.state == SkuState.SOLD
+        assert sold.final_sold_price == 21_000
+        assert len(outcomes) == 1
+        assert outcomes[0] == outcome
+        assert outcome.source == "MANUAL_CONFIRM"
+        assert outcome.channel_code == "DIRECT_CHAT"
+        assert outcome.final_sold_price_krw == 21_000

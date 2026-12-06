@@ -3373,11 +3373,16 @@ class StudioWorkspace(QWidget):
                 dialog.notes,
             )
         except Exception as exc:
-            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+            detail = f"{type(exc).__name__}: {exc}"
+            self.status_message.emit(detail)
+            QMessageBox.warning(self, "판매 확정 실패", detail)
             return
-        self.status_message.emit(
-            f"{sku.sku_code} 실거래가 {dialog.final_price_krw:,}원을 기록했습니다."
+        message = (
+            f"{sku.sku_code} 상품을 {dialog.final_price_krw:,}원으로 판매 확정했습니다.\n"
+            f"판매 채널: {dialog.channel_code}"
         )
+        self.status_message.emit(message)
+        QMessageBox.information(self, "판매 확정 완료", message)
         self.refresh()
         refreshed = self._repository.get_sku(sku.sku_id)
         if refreshed is not None:

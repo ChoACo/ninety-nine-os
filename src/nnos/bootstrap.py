@@ -681,6 +681,29 @@ class NnosRuntime:
                 if existing is None:
                     sold_at = corrected.sold_at or sold_at
             else:
+                # Manual confirmations can arrive before a listing exists. Walk
+                # the canonical lifecycle with audited UoW transitions instead
+                # of trying an illegal direct transition to SOLD.
+                current = repository.get_sku(sku_id)
+                if current is None:
+                    raise ValueError(f"SKU not found: {sku_id}")
+                next_state = {
+                    SkuState.SOURCED: SkuState.PHOTOGRAPHED,
+                    SkuState.PHOTOGRAPHED: SkuState.ANALYZED,
+                    SkuState.ANALYZED: SkuState.LISTED,
+                }
+                while current.state not in {SkuState.LISTED, SkuState.ROTATING}:
+                    destination = next_state.get(current.state)
+                    if destination is None:
+                        raise ValueError(
+                            f"{current.state.value} 상태의 상품은 판매 확정할 수 없습니다."
+                        )
+                    current = self.unit_of_work.transition_sku_state(
+                        sku_id,
+                        destination,
+                        event_type="MANUAL_SALE_PREPARATION",
+                        actor="manual_sale_outcome",
+                    )
                 locked = self.unit_of_work.record_sold_and_lock_channels(
                     SoldTransitionCommand(
                         sku_id=sku_id,

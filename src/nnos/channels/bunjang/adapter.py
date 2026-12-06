@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from nnos.channels.base import (
     ChannelAdapter,
@@ -60,6 +60,10 @@ from nnos.channels.bunjang.selectors import (
     POSSIBLE_LABEL,
     PROSHOP_ALL_DATE_RANGE_SELECTOR,
     PROSHOP_BULK_SAVE_API_PATH,
+    PROSHOP_DELETE_API_METHOD,
+    PROSHOP_DELETE_API_PATH,
+    PROSHOP_DELETE_BACKDROP_SELECTOR,
+    PROSHOP_DELETE_CONFIRM_LABEL,
     PROSHOP_DESCRIPTION_DONE_LABEL,
     PROSHOP_DESCRIPTION_MODAL_HEADING,
     PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
@@ -2579,6 +2583,42 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                 f"failed={sorted(failed_ids)!r}"
             )
 
+    @staticmethod
+    def _is_proshop_delete_response(response: Any, remote_ids: set[str]) -> bool:
+        request = getattr(response, "request", None)
+        if (
+            request is None
+            or str(getattr(request, "method", "")).upper()
+            != PROSHOP_DELETE_API_METHOD
+            or urlsplit(str(getattr(response, "url", ""))).path
+            != PROSHOP_DELETE_API_PATH
+        ):
+            return False
+        requested_ids = {
+            remote_id.strip()
+            for value in parse_qs(urlsplit(str(response.url)).query).get("pids", [])
+            for remote_id in value.split(",")
+            if remote_id.strip()
+        }
+        return requested_ids == remote_ids
+
+    @staticmethod
+    def _verify_proshop_delete_response(response: Any) -> None:
+        if getattr(response, "ok", False) is not True:
+            raise RuntimeError(
+                "프로상점 삭제 API가 성공 응답(ok == True)을 반환하지 않았습니다: "
+                f"status={getattr(response, 'status', 'unknown')}"
+            )
+
+    @staticmethod
+    def _wait_for_proshop_delete_modal_closed(page: Any) -> None:
+        page.locator(PROSHOP_DELETE_BACKDROP_SELECTOR).wait_for(
+            state="detached", timeout=30_000
+        )
+        page.get_by_role(
+            "button", name=PROSHOP_DELETE_CONFIRM_LABEL, exact=True
+        ).wait_for(state="detached", timeout=30_000)
+
     @classmethod
     def _scan_proshop_pid_states(
         cls, page: Any, target_ids: set[str]
@@ -2681,6 +2721,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         page: Any = None
         listener: Any = None
         dialog_accepted = False
+        delete_confirmation_clicked = False
         try:
             with self.transport.acquire_session("bunjang_manage_batch_mutation"):
                 self.transport.ensure_single_tab()
@@ -2888,8 +2929,40 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 self._select_only_state_rows(page, columns, target_ids)
                                 action = page.locator(action_selector)
                                 self._wait_for_proshop_action_enabled(page, action)
+                                expect_response = getattr(page, "expect_response", None)
+                                if not callable(expect_response):
+                                    raise RuntimeError(
+                                        "상품 삭제 API 응답을 검증할 수 없습니다."
+                                    )
                                 attempted = True
-                                action.click()
+                                with expect_response(
+                                    lambda response, expected_ids=target_ids: (
+                                        self._is_proshop_delete_response(
+                                            response, expected_ids
+                                        )
+                                    ),
+                                    timeout=30_000,
+                                ) as response_info:
+                                    action.click()
+                                    confirm = page.get_by_role(
+                                        "button",
+                                        name=PROSHOP_DELETE_CONFIRM_LABEL,
+                                        exact=True,
+                                    )
+                                    confirm.first.wait_for(
+                                        state="visible", timeout=5_000
+                                    )
+                                    if confirm.count() != 1:
+                                        raise RuntimeError(
+                                            "상품 삭제 확인 모달의 실제 확인 버튼을 "
+                                            "정확히 하나 찾지 못했습니다."
+                                        )
+                                    confirm.click()
+                                    delete_confirmation_clicked = True
+                                self._verify_proshop_delete_response(
+                                    response_info.value
+                                )
+                                self._wait_for_proshop_delete_modal_closed(page)
 
                             destination_filter = (
                                 ALL_HIDDEN_STATUS_LABEL
@@ -2927,7 +3000,10 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                             ),
                                             metadata={
                                                 "dialog_accepted": dialog_accepted,
-                                                "api_verified": hidden is not None,
+                                                "confirmation_clicked": (
+                                                    delete_confirmation_clicked
+                                                ),
+                                                "api_verified": hidden is not None or delete,
                                             },
                                         )
                                     )

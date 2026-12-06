@@ -2510,6 +2510,12 @@ def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
         studio_workspace_module._SaleOutcomeDialog, "exec", accept_dialog
     )  # type: ignore[attr-defined]
     messages: list[str] = []
+    sale_popups: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        studio_workspace_module.QMessageBox,
+        "information",
+        lambda _parent, title, text: sale_popups.append((title, text)),
+    )
     workspace.status_message.connect(messages.append)
 
     workspace.record_sale_outcome_button.click()
@@ -2519,6 +2525,10 @@ def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
     assert sold is not None
     assert sold.state == SkuState.SOLD
     assert sold.final_sold_price == 27_000
+    assert all(
+        workspace.inventory_list.item(row).data(256) != sku_id
+        for row in range(workspace.inventory_list.count())
+    )
     assert len(outcomes) == 1
     first = outcomes[0]
     assert first.source == "MANUAL_CONFIRM"
@@ -2526,9 +2536,13 @@ def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
     assert first.initial_list_price_krw == 25_000
     assert first.final_sold_price_krw == 27_000
     assert first.notes == "채팅 네고"
+    assert sale_popups[-1][0] == "판매 확정 완료"
+    assert "27,000원" in sale_popups[-1][1]
+    assert "DIRECT_CHAT" in sale_popups[-1][1]
     first_outcome_id = first.outcome_id
     first_sold_at = first.sold_at
-    assert "실거래가 27,000원을 기록했습니다." in messages[-1]
+    assert "27,000원" in messages[-1]
+    assert "DIRECT_CHAT" in messages[-1]
 
     workspace.record_sale_outcome_button.click()
 
@@ -2545,7 +2559,45 @@ def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
     assert updated.final_sold_price_krw == 26_000
     assert updated.notes == "사후 네고가 수정"
     assert updated.sold_at == first_sold_at
-    assert "실거래가 26,000원을 기록했습니다." in messages[-1]
+    assert "26,000원" in messages[-1]
+    assert "KARROT" in messages[-1]
+    assert sale_popups[-1][0] == "판매 확정 완료"
+    assert "26,000원" in sale_popups[-1][1]
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_manual_sale_failure_shows_reason_in_warning_popup(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "MANUAL-SALE-FAILURE")
+
+    def fail_sale(*_args: object) -> None:
+        raise ValueError("폐기된 상품은 판매 확정할 수 없습니다.")
+
+    workspace = StudioWorkspace(ledger_db, record_sale_outcome_command=fail_sale)  # type: ignore[arg-type]
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, sku_id))
+    monkeypatch.setattr(
+        studio_workspace_module._SaleOutcomeDialog,
+        "exec",
+        lambda _dialog: QDialog.DialogCode.Accepted.value,
+    )
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        studio_workspace_module.QMessageBox,
+        "warning",
+        lambda _parent, title, text: warnings.append((title, text)),
+    )
+
+    workspace.record_sale_outcome_button.click()
+
+    assert warnings == [
+        (
+            "판매 확정 실패",
+            "ValueError: 폐기된 상품은 판매 확정할 수 없습니다.",
+        )
+    ]
     workspace.close()
     _ = qapp
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import quote
 
 import pytest
 from bs4 import BeautifulSoup
@@ -34,6 +35,10 @@ from nnos.channels.bunjang.selectors import (
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
     PROSHOP_ALL_DATE_RANGE_SELECTOR,
+    PROSHOP_DELETE_API_METHOD,
+    PROSHOP_DELETE_API_PATH,
+    PROSHOP_DELETE_BACKDROP_SELECTOR,
+    PROSHOP_DELETE_CONFIRM_LABEL,
     PROSHOP_DESCRIPTION_DONE_LABEL,
     PROSHOP_DESCRIPTION_MODAL_HEADING,
     PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR,
@@ -272,7 +277,9 @@ class _ProshopPage:
         )
         self.last_save_response: Any | None = None
         self.last_state_response: Any | None = None
+        self.last_delete_response: Any | None = None
         self.pending_hidden_rows: list[_ProshopRow] = []
+        self.pending_delete_rows: list[_ProshopRow] = []
         self.title_query = ""
         self.search_result_pids: set[str] | None = None
         self.edit_button_disabled_when_no_results = False
@@ -335,6 +342,8 @@ class _ProshopPage:
             return _ProshopLocator(self, "hidden_filter_area")
         if selector == PROSHOP_TITLE_SEARCH_INPUT_SELECTOR:
             return _ProshopLocator(self, "title_search")
+        if selector == PROSHOP_DELETE_BACKDROP_SELECTOR:
+            return _ProshopLocator(self, "delete_backdrop")
         if selector == "body":
             return _ProshopLocator(self, "body")
         if selector == PROSHOP_DESCRIPTION_TEXTAREA_SELECTOR:
@@ -450,13 +459,17 @@ class _ProshopPage:
         response_info.value = next(
             (
                 response
-                for response in (self.last_state_response, self.last_save_response)
+                for response in (
+                    self.last_state_response,
+                    self.last_save_response,
+                    self.last_delete_response,
+                )
                 if response is not None and predicate(response)
             ),
             None,
         )
         if response_info.value is None:
-            raise AssertionError("Expected Proshop bulk save PATCH response was not observed")
+            raise AssertionError("Expected Proshop mutation response was not observed")
 
     def set_hidden_response(self, rows: Sequence[_ProshopRow], *, hidden: bool) -> None:
         payload = [
@@ -595,6 +608,8 @@ class _ProshopLocator:
     def count(self) -> int:
         if self.kind == "body":
             return 1
+        if self.kind == "delete_backdrop":
+            return int(self.page.modal == "delete-confirm")
         if self.kind == "generic_tables":
             return int(self.page.auxiliary_table) + int(
                 self.page.search_delay_remaining == 0
@@ -748,6 +763,8 @@ class _ProshopLocator:
             return self.page.modal == "size" and not self.page.size_modal_unsupported
         if name == PROSHOP_HIDE_CONFIRM_LABEL:
             return self.page.modal == "hide-confirm"
+        if name == PROSHOP_DELETE_CONFIRM_LABEL:
+            return self.page.modal == "delete-confirm"
         if name == PROSHOP_SAVE_DONE_LABEL:
             return self.page.modal == "save"
         if name == "취소":
@@ -857,15 +874,10 @@ class _ProshopLocator:
                 self.page.modal = "hide-confirm"
                 self.page.events.append("hide-confirm-open")
                 return
-            for row in selected:
-                self.page.all_rows.remove(row)
-                self.page.server_rows = [
-                    server_row
-                    for server_row in self.page.server_rows
-                    if server_row.pid != row.pid
-                ]
-                row.selected = False
-            self.page.events.append(f"batch-{operation}:{','.join(row.pid for row in selected)}")
+            self.page.pending_delete_rows = selected
+            self.page.last_delete_response = None
+            self.page.modal = "delete-confirm"
+            self.page.events.append("delete-confirm-open")
             return
         if self.kind == "tag_button":
             assert self.index is not None
@@ -1002,6 +1014,28 @@ class _ProshopLocator:
             self.page.events.append(
                 f"batch-hide:{','.join(row.pid for row in changed_rows)}"
             )
+        elif name == PROSHOP_DELETE_CONFIRM_LABEL:
+            deleted_rows = list(self.page.pending_delete_rows)
+            remote_ids = [row.pid for row in deleted_rows]
+            self.page.events.append("delete-confirm-click")
+            request_url = (
+                f"https://api.bunjang.co.kr{PROSHOP_DELETE_API_PATH}"
+                f"?pids={quote(','.join(remote_ids), safe='')}"
+            )
+            self.page.last_delete_response = SimpleNamespace(
+                url=request_url,
+                request=SimpleNamespace(method=PROSHOP_DELETE_API_METHOD),
+                ok=True,
+                status=204,
+            )
+            self.page.events.append("delete-api-response")
+            for row in deleted_rows:
+                self.page.all_rows.remove(row)
+                row.selected = False
+            self.page.server_rows = deepcopy(self.page.all_rows)
+            self.page.pending_delete_rows.clear()
+            self.page.modal = None
+            self.page.events.append("delete-modal-dismissed")
         elif name == SAVE_SELECTED_LABEL:
             self.page.modal = "save"
             self.page.events.append("save-confirm-open")
@@ -1112,6 +1146,9 @@ class _ProshopLocator:
             if self.page.modal == "save":
                 selected = sum(row.selected for row in self.page.rows)
                 return f"선택하신 상품 {selected}개의 수정/편집내용을 저장하시겠습니까?"
+            if self.page.modal == "delete-confirm":
+                selected = len(self.page.pending_delete_rows)
+                return f"선택하신 {selected}개의 상품을 삭제하시겠습니까?"
             if (
                 self.page.search_delay_remaining == 0
                 and self.page.filtered_row_count == 0
@@ -1247,6 +1284,15 @@ class _ProshopLocator:
     def wait_for(self, *, state: str, timeout: int | None = None) -> None:
         _ = timeout
         present = self.count() > 0
+        if self.kind == "delete_backdrop" and state == "detached" and not present:
+            self.page.events.append("wait-delete-backdrop-detached")
+        if (
+            self.kind == "role_button"
+            and self.target == PROSHOP_DELETE_CONFIRM_LABEL
+            and state == "detached"
+            and not present
+        ):
+            self.page.events.append("wait-delete-confirm-detached")
         while (
             state == "visible"
             and not present
@@ -2444,6 +2490,55 @@ def test_delete_batch_clears_zero_result_title_search_and_falls_back(
     assert "title-search-fill:판매자가 바꾼 삭제 대상의 예전 제목" in page.events
     assert "title-search-fill:" in page.events
     assert page.events.count("filter:전체") == 1
+    assert page.last_delete_response is not None
+    assert page.last_delete_response.request.method == "DELETE"
+    assert page.last_delete_response.url.endswith(
+        f"{PROSHOP_DELETE_API_PATH}?pids=900000001"
+    )
+    assert page.last_delete_response.ok is True
+    delete_events = (
+        "delete-confirm-open",
+        "delete-confirm-click",
+        "delete-api-response",
+        "delete-modal-dismissed",
+        "wait-delete-backdrop-detached",
+        "wait-delete-confirm-detached",
+    )
+    event_indexes = [page.events.index(event) for event in delete_events]
+    assert event_indexes == sorted(event_indexes)
+
+
+def test_delete_batch_matches_all_pids_in_observed_comma_separated_request(
+    ledger_db: Any,
+) -> None:
+    _first_sku_id, first_listing = _add_sku_and_listing(
+        ledger_db, suffix="DELETE-MULTI-01", remote_id="900000001"
+    )
+    _second_sku_id, second_listing = _add_sku_and_listing(
+        ledger_db, suffix="DELETE-MULTI-02", remote_id="900000002"
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[0].pid = first_listing.remote_listing_id or ""
+    page.all_rows[1].pid = second_listing.remote_listing_id or ""
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    outcomes = adapter.delete_listings_remote_batch([first_listing, second_listing])
+
+    assert all(
+        outcomes[listing.listing_id].succeeded
+        and outcomes[listing.listing_id].verified
+        for listing in (first_listing, second_listing)
+    )
+    assert page.last_delete_response is not None
+    assert page.last_delete_response.url.endswith(
+        f"{PROSHOP_DELETE_API_PATH}?pids=900000001%2C900000002"
+    )
+    assert page.events.count("delete-confirm-click") == 1
+    assert page.events.index("delete-api-response") < page.events.index(
+        "wait-delete-backdrop-detached"
+    )
+    assert not page.all_rows
 
 
 def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
