@@ -86,6 +86,7 @@ class LedgerDatabase:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA cache_size = -64000;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         with self._registry_lock:
             self._open_connections.add(conn)
@@ -254,11 +255,15 @@ class LedgerDatabase:
             foreign_keys = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
             synchronous = int(conn.execute("PRAGMA synchronous;").fetchone()[0])
             busy_timeout = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+            cache_size = int(conn.execute("PRAGMA cache_size;").fetchone()[0])
+            temp_store = int(conn.execute("PRAGMA temp_store;").fetchone()[0])
         return {
             "journal_mode": journal_mode,
             "foreign_keys": foreign_keys,
             "synchronous": synchronous,
             "busy_timeout": busy_timeout,
+            "cache_size": cache_size,
+            "temp_store": temp_store,
         }
 
     def wal_checkpoint(self, mode: CheckpointMode = "PASSIVE") -> tuple[int, int, int]:

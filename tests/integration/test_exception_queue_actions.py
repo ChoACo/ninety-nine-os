@@ -18,7 +18,7 @@ from nnos.ledger.unit_of_work import LedgerUnitOfWork
 def test_intake_navigation_button_is_hidden_by_default(qapp: object, ledger_db: object) -> None:
     window = MissionControlWindow(ledger_db)
     try:
-        assert window.nav_buttons[3].isHidden()
+        assert window.nav_buttons[4].isHidden()
         assert window.intake is not None
     finally:
         window.close()

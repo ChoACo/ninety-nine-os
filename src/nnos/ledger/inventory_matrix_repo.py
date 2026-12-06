@@ -1,0 +1,311 @@
+"""Single-query read model for the Bunjang inventory matrix."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any
+
+from nnos.domain.entities import KST, kst_now
+from nnos.intelligence.pricing_engine_v2 import season_status_for_month
+from nnos.ledger.connection import LedgerDatabase
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryMatrixRow:
+    """A SKU and its best-effort Bunjang/media projection for one virtualized row."""
+
+    sku_id: str
+    pid: str
+    title: str
+    brand: str
+    category: str
+    gender_target: str
+    size: str
+    market_tier: str
+    visual_grade: str
+    sku_state: str
+    season_status: str
+    price_krw: int
+    ai_price_krw: int | None
+    listing_status: str
+    hidden: bool | None
+    sync_status: str
+    registered_at: str | None
+    age_days: int | None
+    views: int | None
+    likes: int | None
+    thumbnail_path: str | None
+    tags: tuple[str, ...]
+    lock_version: int
+
+    @property
+    def daily_views(self) -> float | None:
+        if self.views is None or self.age_days is None:
+            return None
+        return self.views / max(1, self.age_days)
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryMatrixFilters:
+    """Supported matrix filter values; ``ALL`` disables a categorical filter."""
+
+    search: str = ""
+    visibility: str = "ALL"
+    sync: str = "ALL"
+    market_tier: str = "ALL"
+    visual_grade: str = "ALL"
+    season: str = "ALL"
+    gender: str = "ALL"
+    category: str = "ALL"
+    age: str = "ALL"
+
+
+def _as_object(value: object) -> dict[str, Any]:
+    try:
+        decoded = json.loads(str(value or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
+def _date_value(value: object) -> date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=KST)
+    return parsed.astimezone(KST).date()
+
+
+class InventoryMatrixRepository:
+    """Fetch all matrix rows using one joined SQLite read (no per-SKU lookups)."""
+
+    def __init__(self, db: LedgerDatabase) -> None:
+        self._db = db
+
+    def list_rows(
+        self,
+        filters: InventoryMatrixFilters | None = None,
+        *,
+        now: datetime | None = None,
+        include_terminal: bool = False,
+    ) -> list[InventoryMatrixRow]:
+        options = filters or InventoryMatrixFilters()
+        captured = now or kst_now()
+        if captured.tzinfo is None:
+            captured = captured.replace(tzinfo=KST)
+        today = captured.astimezone(KST).date()
+        clauses = ["(l.channel_code = 'bunjang' OR l.channel_code IS NULL)"]
+        if not include_terminal:
+            clauses.append("s.state NOT IN ('SOLD', 'LIQUIDATED')")
+        search = options.search.strip()
+        params: list[object] = []
+        if search:
+            like = f"%{search}%"
+            clauses.append(
+                "(s.title LIKE ? COLLATE NOCASE OR s.brand LIKE ? COLLATE NOCASE "
+                "OR COALESCE(l.remote_listing_id, '') LIKE ? COLLATE NOCASE "
+                "OR COALESCE(json_extract(s.attributes_json, '$.hashtags'), '') "
+                "LIKE ? COLLATE NOCASE)"
+            )
+            params.extend((like, like, like, like))
+        for option, expression in (
+            (
+                options.market_tier,
+                "upper(COALESCE(json_extract(s.attributes_json, '$.market_tier'), 'MAINSTREAM'))",
+            ),
+            (
+                options.visual_grade,
+                "upper(COALESCE(json_extract(s.attributes_json, '$.visual_condition_grade'), 'A'))",
+            ),
+            (options.gender, "s.gender_target"),
+            (options.category, "s.category"),
+        ):
+            if option != "ALL":
+                clauses.append(f"{expression} = ?")
+                params.append(
+                    option.upper()
+                    if option in {options.market_tier, options.visual_grade, options.gender}
+                    else option
+                )
+        if options.visibility == "VISIBLE":
+            clauses.append(
+                "COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), "
+                "json_extract(l.channel_payload_json, '$.bunjang_hidden'), 0) = 0 "
+                "AND l.listing_status = 'ACTIVE'"
+            )
+        elif options.visibility == "HIDDEN":
+            clauses.append(
+                "(COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), "
+                "json_extract(l.channel_payload_json, '$.bunjang_hidden'), 0) = 1 "
+                "OR l.listing_status = 'DELISTED')"
+            )
+        if options.sync == "SYNCED":
+            clauses.append(
+                "l.last_synced_at IS NOT NULL AND l.error_detail = '' "
+                "AND COALESCE(json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0) = 0 "
+                "AND COALESCE(json_array_length(json_extract(s.attributes_json, "
+                "'$.bunjang_dirty_fields')), 0) = 0"
+            )
+        elif options.sync == "DIRTY":
+            clauses.append(
+                "(COALESCE(json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0) = 1 "
+                "OR COALESCE(json_array_length(json_extract(s.attributes_json, "
+                "'$.bunjang_dirty_fields')), 0) > 0 OR l.last_synced_at IS NULL) "
+                "AND COALESCE(l.error_detail, '') = ''"
+            )
+        elif options.sync == "ERROR":
+            clauses.append(
+                "(COALESCE(l.error_detail, '') != '' OR l.listing_status = 'RECONCILE_REQUIRED')"
+            )
+
+        sql = f"""
+            WITH ranked_listing AS (
+                SELECT l.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY l.sku_id
+                           ORDER BY CASE l.listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                                    l.updated_at DESC, l.listing_id
+                       ) AS row_number
+                FROM channel_listings AS l
+                WHERE l.channel_code = 'bunjang'
+            ), ranked_media AS (
+                SELECT m.sku_id,
+                       COALESCE(m.studio_path, m.original_path) AS thumbnail_path,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY m.sku_id
+                           ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id
+                       ) AS row_number
+                FROM sku_media AS m
+                WHERE m.storage_tier != 'PURGED_VECTOR_KEPT'
+            )
+            SELECT s.sku_id, s.title, s.brand, s.category, s.gender_target, s.size,
+                   s.state, s.base_list_price_krw, s.lock_version, s.attributes_json,
+                   s.first_listed_at, s.sourced_at,
+                   l.remote_listing_id, l.listed_price_krw, l.listing_status,
+                   l.last_synced_at, l.error_detail, l.channel_payload_json, l.published_at,
+                   m.thumbnail_path
+            FROM skus AS s
+            LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+            LEFT JOIN ranked_media AS m ON m.sku_id = s.sku_id AND m.row_number = 1
+            WHERE {" AND ".join(clauses)}
+            ORDER BY COALESCE(l.published_at, s.first_listed_at, s.sourced_at) DESC,
+                     s.sku_code ASC;
+        """
+        with self._db.read_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        result: list[InventoryMatrixRow] = []
+        for row in rows:
+            attributes = _as_object(row["attributes_json"])
+            payload = _as_object(row["channel_payload_json"])
+            registered_value = (
+                payload.get("bunjang_registered_at")
+                or attributes.get("bunjang_registered_at")
+                or row["published_at"]
+                or row["first_listed_at"]
+            )
+            registered_date = _date_value(registered_value)
+            age_days = max(0, (today - registered_date).days) if registered_date else None
+            tags_value = attributes.get("hashtags", [])
+            if isinstance(tags_value, str):
+                tags = tuple(
+                    tag.strip().removeprefix("#") for tag in tags_value.split(",") if tag.strip()
+                )
+            elif isinstance(tags_value, list):
+                tags = tuple(
+                    str(tag).strip().removeprefix("#") for tag in tags_value if str(tag).strip()
+                )
+            else:
+                tags = ()
+            dirty_fields = attributes.get("bunjang_dirty_fields")
+            dirty = attributes.get("bunjang_sync_dirty") is True or bool(
+                dirty_fields if isinstance(dirty_fields, list) else []
+            )
+            error_detail = str(row["error_detail"] or "")
+            sync_status = (
+                "ERROR"
+                if error_detail or row["listing_status"] == "RECONCILE_REQUIRED"
+                else "DIRTY"
+                if dirty or row["last_synced_at"] is None
+                else "SYNCED"
+            )
+            hidden_value = attributes.get("bunjang_hidden", payload.get("bunjang_hidden"))
+            hidden = (
+                hidden_value
+                if isinstance(hidden_value, bool)
+                else (row["listing_status"] == "DELISTED" if row["listing_status"] else None)
+            )
+            views = _non_negative_int(attributes.get("bunjang_views", payload.get("bunjang_views")))
+            likes = _non_negative_int(attributes.get("bunjang_likes", payload.get("bunjang_likes")))
+            price = _non_negative_int(row["listed_price_krw"])
+            ai_price = _non_negative_int(
+                attributes.get("ai_recommended_price_krw", attributes.get("ai_suggested_price_krw"))
+            )
+            if ai_price is None and isinstance(attributes.get("bunjang_price_evidence"), dict):
+                ai_price = _non_negative_int(
+                    attributes["bunjang_price_evidence"].get("recommended_krw")
+                )
+            garment_season = str(attributes.get("garment_season") or "ALL_SEASON").upper()
+            current_season_status = season_status_for_month(garment_season, today.month)
+            result.append(
+                InventoryMatrixRow(
+                    sku_id=str(row["sku_id"]),
+                    pid=str(row["remote_listing_id"] or ""),
+                    title=str(row["title"] or ""),
+                    brand=str(row["brand"] or ""),
+                    category=str(row["category"] or ""),
+                    gender_target=str(row["gender_target"] or ""),
+                    size=str(row["size"] or ""),
+                    market_tier=str(attributes.get("market_tier") or "MAINSTREAM").upper(),
+                    visual_grade=str(attributes.get("visual_condition_grade") or "A").upper(),
+                    sku_state=str(row["state"]),
+                    season_status=current_season_status,
+                    price_krw=price or _non_negative_int(row["base_list_price_krw"]) or 0,
+                    ai_price_krw=ai_price,
+                    listing_status=str(row["listing_status"] or "DRAFT"),
+                    hidden=hidden,
+                    sync_status=sync_status,
+                    registered_at=str(registered_value) if registered_value else None,
+                    age_days=age_days,
+                    views=views,
+                    likes=likes,
+                    thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
+                    tags=tags,
+                    lock_version=int(row["lock_version"]),
+                )
+            )
+        if options.season != "ALL":
+            result = [item for item in result if item.season_status == options.season.upper()]
+        if options.age == "ALL":
+            return result
+        thresholds = {"7+": 7, "14+": 14, "30+": 30}
+        if options.age not in thresholds:
+            raise ValueError(f"지원하지 않는 경과일 필터: {options.age}")
+        minimum_days = thresholds[options.age]
+        return [
+            item for item in result if item.age_days is not None and item.age_days >= minimum_days
+        ]
+
+
+__all__ = ["InventoryMatrixFilters", "InventoryMatrixRepository", "InventoryMatrixRow"]

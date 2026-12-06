@@ -2991,6 +2991,21 @@ class StudioWorkspace(QWidget):
         for sku_id, card in self._inventory_cards.items():
             card.set_selected(sku_id in selected_ids)
 
+    def select_sku(self, sku_id: str) -> bool:
+        """Refresh the list and select a SKU by stable ledger identity."""
+        for attempt in range(2):
+            for row in range(self.inventory_list.count()):
+                item = self.inventory_list.item(row)
+                if item is not None and str(item.data(Qt.ItemDataRole.UserRole)) == sku_id:
+                    self.inventory_list.setCurrentRow(row)
+                    self.inventory_list.scrollToItem(item)
+                    return True
+            if attempt == 0:
+                self.state_filter.setCurrentIndex(0)
+                self.refresh()
+        self.status_message.emit(f"상품 작업실 목록에서 SKU를 찾지 못했습니다: {sku_id}")
+        return False
+
     def _select_sku(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:

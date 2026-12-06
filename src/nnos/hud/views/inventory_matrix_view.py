@@ -1,0 +1,766 @@
+"""Virtualized, searchable Bunjang inventory management matrix."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any, cast
+
+from PyQt6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QSize,
+    QSortFilterProxyModel,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QCloseEvent, QImage, QImageReader, QPixmap
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QSpinBox,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.domain.entities import KST
+from nnos.hud.theme import DARK_MONOCHROME_QSS
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.inventory_matrix_repo import (
+    InventoryMatrixFilters,
+    InventoryMatrixRepository,
+    InventoryMatrixRow,
+)
+
+_HEADERS = (
+    "선택",
+    "사진",
+    "PID",
+    "상품명",
+    "브랜드",
+    "카테고리",
+    "성별/사이즈",
+    "등급",
+    "상태",
+    "시즌",
+    "현재가",
+    "AI추천가",
+    "노출",
+    "동기화",
+    "등록일/경과",
+    "조회/일평균 · 찜",
+)
+_INVALID_INDEX = QModelIndex()
+_TIER_LABELS = {"NON_MAINSTREAM": "비주류", "MAINSTREAM": "주류", "HIGH_END": "고가"}
+
+
+class InventoryTableModel(QAbstractTableModel):
+    """Small Python row store presented through Qt's virtualized table API."""
+
+    thumbnail_loaded = pyqtSignal(str, object, arguments=())
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rows: list[InventoryMatrixRow] = []
+        self._checked: set[str] = set()
+        self._thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
+        self._thumbnail_limit = 1_000
+        self._pending_thumbnails: set[str] = set()
+        self._thumbnail_executor = ThreadPoolExecutor(
+            max_workers=3, thread_name_prefix="nnos-matrix-thumbnail"
+        )
+        self.thumbnail_loaded.connect(self._cache_thumbnail)
+
+    @property
+    def rows(self) -> tuple[InventoryMatrixRow, ...]:
+        return tuple(self._rows)
+
+    @property
+    def checked_sku_ids(self) -> tuple[str, ...]:
+        return tuple(row.sku_id for row in self._rows if row.sku_id in self._checked)
+
+    def set_rows(self, rows: list[InventoryMatrixRow]) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        available = {row.sku_id for row in rows}
+        self._checked.intersection_update(available)
+        self.endResetModel()
+
+    def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
+        return 0 if parent.isValid() else len(_HEADERS)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> Any:
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return _HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid() or not 0 <= index.row() < len(self._rows):
+            return None
+        row = self._rows[index.row()]
+        column = index.column()
+        if role == Qt.ItemDataRole.UserRole:
+            return self._sort_value(row, column)
+        if column == 0 and role == Qt.ItemDataRole.CheckStateRole:
+            return Qt.CheckState.Checked if row.sku_id in self._checked else Qt.CheckState.Unchecked
+        if column == 1 and role == Qt.ItemDataRole.DecorationRole and row.thumbnail_path:
+            return self._thumbnail(row.thumbnail_path)
+        if role == Qt.ItemDataRole.TextAlignmentRole and column in {0, 10, 11, 14, 15}:
+            return int(Qt.AlignmentFlag.AlignCenter)
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        values = (
+            "",
+            "",
+            row.pid or "—",
+            row.title,
+            row.brand or "—",
+            row.category,
+            f"{row.gender_target} / {row.size}",
+            row.visual_grade,
+            row.sku_state,
+            row.season_status,
+            f"{row.price_krw:,}원",
+            f"{row.ai_price_krw:,}원" if row.ai_price_krw is not None else "—",
+            "숨김" if row.hidden is True else "노출" if row.hidden is False else "미확인",
+            row.sync_status,
+            f"{row.registered_at or '미등록'} "
+            f"({row.age_days if row.age_days is not None else '—'}일)",
+            self._views_text(row),
+        )
+        return values[column]
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if index.column() == 0:
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
+        return flags
+
+    def setData(
+        self,
+        index: QModelIndex,
+        value: Any,
+        role: int = Qt.ItemDataRole.EditRole,
+    ) -> bool:
+        if not index.isValid() or index.column() != 0 or role != Qt.ItemDataRole.CheckStateRole:
+            return False
+        sku_id = self._rows[index.row()].sku_id
+        if value == Qt.CheckState.Checked.value or value == Qt.CheckState.Checked:
+            self._checked.add(sku_id)
+        else:
+            self._checked.discard(sku_id)
+        self.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
+        return True
+
+    @staticmethod
+    def _sort_value(row: InventoryMatrixRow, column: int) -> Any:
+        registered_timestamp = -1.0
+        if row.registered_at:
+            try:
+                registered = datetime.fromisoformat(row.registered_at.replace("Z", "+00:00"))
+                if registered.tzinfo is None:
+                    registered = registered.replace(tzinfo=KST)
+                registered_timestamp = registered.timestamp()
+            except ValueError:
+                registered_timestamp = -1.0
+        values: tuple[Any, ...] = (
+            row.sku_id,
+            row.thumbnail_path or "",
+            row.pid,
+            row.title.casefold(),
+            row.brand.casefold(),
+            row.category.casefold(),
+            f"{row.gender_target} {row.size}".casefold(),
+            row.visual_grade,
+            row.sku_state,
+            row.season_status,
+            row.price_krw,
+            row.ai_price_krw if row.ai_price_krw is not None else -1,
+            row.hidden if row.hidden is not None else False,
+            row.sync_status,
+            registered_timestamp,
+            row.views if row.views is not None else -1,
+        )
+        return values[column]
+
+    @staticmethod
+    def _views_text(row: InventoryMatrixRow) -> str:
+        views = f"조회 {row.views:,}" if row.views is not None else "조회 —"
+        daily = f"일 {row.daily_views:.1f}" if row.daily_views is not None else "일 —"
+        likes = f"찜 {row.likes:,}" if row.likes is not None else "찜 —"
+        return f"{views} / {daily} · {likes}"
+
+    def _thumbnail(self, path_text: str) -> QPixmap:
+        cached = self._thumbnails.get(path_text)
+        if cached is not None:
+            self._thumbnails.move_to_end(path_text)
+            return cached
+        if path_text not in self._pending_thumbnails and len(self._pending_thumbnails) < 64:
+            self._pending_thumbnails.add(path_text)
+            future = self._thumbnail_executor.submit(self._decode_thumbnail, path_text)
+
+            def publish(completed: Future[QImage], source: str = path_text) -> None:
+                self._publish_thumbnail(source, completed)
+
+            future.add_done_callback(publish)
+        return QPixmap()
+
+    @staticmethod
+    def _decode_thumbnail(path_text: str) -> QImage:
+        try:
+            path = Path(path_text)
+            if not path.is_file():
+                return QImage()
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            reader.setScaledSize(QSize(40, 40))
+            return reader.read()
+        except OSError:
+            return QImage()
+
+    def _publish_thumbnail(self, path_text: str, future: Future[QImage]) -> None:
+        try:
+            image = future.result()
+        except Exception:
+            image = QImage()
+        self.thumbnail_loaded.emit(path_text, image)
+
+    @pyqtSlot(str, object)
+    def _cache_thumbnail(self, path_text: str, image: object) -> None:
+        self._pending_thumbnails.discard(path_text)
+        pixmap = (
+            QPixmap.fromImage(image)
+            if isinstance(image, QImage) and not image.isNull()
+            else QPixmap()
+        )
+        self._thumbnails[path_text] = pixmap
+        self._thumbnails.move_to_end(path_text)
+        while len(self._thumbnails) > self._thumbnail_limit:
+            self._thumbnails.popitem(last=False)
+        for row_number, row in enumerate(self._rows):
+            if row.thumbnail_path == path_text:
+                index = self.index(row_number, 1)
+                self.dataChanged.emit(index, index, [Qt.ItemDataRole.DecorationRole])
+
+    def close(self) -> None:
+        """Stop queued disk decoders when the matrix screen is disposed."""
+        self._thumbnail_executor.shutdown(wait=False, cancel_futures=True)
+
+
+class InventorySortProxyModel(QSortFilterProxyModel):
+    """Sort rows using typed values instead of their formatted display strings."""
+
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        source_model = self.sourceModel()
+        if source_model is None:
+            return False
+        typed_model = cast(InventoryTableModel, source_model)
+        left_value = typed_model.data(left, Qt.ItemDataRole.UserRole)
+        right_value = typed_model.data(right, Qt.ItemDataRole.UserRole)
+        return bool(left_value < right_value)
+
+
+class _MatrixTask(QThread):
+    progress = pyqtSignal(int, int, str, arguments=())
+    completed = pyqtSignal(bool, object, arguments=())
+
+    def __init__(
+        self,
+        operation: Callable[[Callable[[int, int, str], None]], object],
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation(self.progress.emit)
+        except Exception as exc:
+            self.completed.emit(False, f"{type(exc).__name__}: {exc}")
+        else:
+            self.completed.emit(True, result)
+
+
+class InventoryMatrixView(QWidget):
+    """Inventory matrix screen with debounced filters and worker-backed actions."""
+
+    open_in_studio_requested = pyqtSignal(str, arguments=())
+
+    def __init__(
+        self, db: LedgerDatabase, runtime: object | None = None, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._db = db
+        self._runtime = runtime
+        self._task: _MatrixTask | None = None
+        self._task_action = ""
+        self._filter_widgets: dict[str, QComboBox] = {}
+        self.setStyleSheet(DARK_MONOCHROME_QSS)
+        self._build_ui()
+        self.reload()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(8)
+        title = QLabel("상품 통합 관리")
+        title.setStyleSheet("font-size: 20px; font-weight: 700; color: #f4f4f5;")
+        root.addWidget(title)
+
+        first_bar = QHBoxLayout()
+        self.search = QComboBox()
+        self.search.setEditable(True)
+        self.search.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.search.setPlaceholderText("상품명 · 브랜드 · PID · 태그 검색")
+        search_line = self.search.lineEdit()
+        if search_line is None:
+            raise RuntimeError("검색창 입력 위젯을 만들지 못했습니다.")
+        search_line.setPlaceholderText("상품명 · 브랜드 · PID · 태그 검색")
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(200)
+        search_line.textChanged.connect(self._debounce.start)
+        self._debounce.timeout.connect(self.reload)
+        first_bar.addWidget(self.search, 3)
+        self._add_filter(first_bar, "visibility", "노출", ("ALL", "VISIBLE", "HIDDEN"))
+        self._add_filter(first_bar, "sync", "동기화", ("ALL", "SYNCED", "DIRTY", "ERROR"))
+        self._add_filter(
+            first_bar,
+            "market_tier",
+            "3-Tier",
+            ("ALL", "NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"),
+        )
+        self._add_filter(
+            first_bar,
+            "visual_grade",
+            "시각 등급",
+            ("ALL", "S", "A+", "A", "B", "C"),
+        )
+        self._add_filter(
+            first_bar,
+            "season",
+            "시즌",
+            ("ALL", "PEAK", "SHOULDER", "OFF_SEASON"),
+        )
+        root.addLayout(first_bar)
+
+        second_bar = QHBoxLayout()
+        self._add_filter(second_bar, "gender", "성별", ("ALL", "MEN", "WOMEN", "UNISEX", "KIDS"))
+        self._add_filter(second_bar, "category", "카테고리", ("ALL",))
+        self._add_filter(second_bar, "age", "경과일", ("ALL", "7+", "14+", "30+"))
+        clear_button = QPushButton("필터 초기화")
+        clear_button.clicked.connect(self.reset_filters)
+        second_bar.addWidget(clear_button)
+        second_bar.addStretch(1)
+        self.count_label = QLabel("총 0건 / 선택 0건")
+        second_bar.addWidget(self.count_label)
+        root.addLayout(second_bar)
+
+        self.model = InventoryTableModel(self)
+        self.proxy = InventorySortProxyModel(self)
+        self.proxy.setSourceModel(self.model)
+        self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSortingEnabled(True)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
+        vertical_header = self.table.verticalHeader()
+        horizontal_header = self.table.horizontalHeader()
+        if vertical_header is None or horizontal_header is None:
+            raise RuntimeError("재고 테이블 헤더를 만들지 못했습니다.")
+        vertical_header.setVisible(False)
+        vertical_header.setDefaultSectionSize(44)
+        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        horizontal_header.setStretchLastSection(True)
+        self.table.setColumnWidth(0, 42)
+        self.table.setColumnWidth(1, 54)
+        self.table.setColumnWidth(3, 270)
+        self.table.setColumnWidth(14, 170)
+        self.table.setColumnWidth(15, 180)
+        self.table.doubleClicked.connect(self._open_studio)
+        self.model.dataChanged.connect(self._update_count)
+        self.proxy.rowsInserted.connect(self._update_count)
+        self.proxy.rowsRemoved.connect(self._update_count)
+        root.addWidget(self.table, 1)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setVisible(False)
+        root.addWidget(self.progress)
+        actions = QHBoxLayout()
+        self._action_buttons: list[QPushButton] = []
+        self._add_action(actions, "👁 일괄 숨김해제", lambda ids: self._run_hidden(ids, False))
+        self._add_action(actions, "🙈 일괄 상품숨김", lambda ids: self._run_hidden(ids, True))
+        self._add_action(actions, "🚀 일괄 번개 수정반영", self._run_push)
+        self._add_action(actions, "✨ 일괄 AI 재분석", self._run_analysis)
+        self._add_action(actions, "💰 일괄 가격조정", self._run_price_adjustment)
+        self._add_action(actions, "🗑 일괄 원격삭제", self._run_delete)
+        root.addLayout(actions)
+
+    def _add_filter(
+        self,
+        layout: QHBoxLayout,
+        key: str,
+        label: str,
+        options: tuple[str, ...],
+    ) -> None:
+        combo = QComboBox()
+        combo.setMinimumWidth(112)
+        if key == "category":
+            combo.addItem("ALL", "ALL")
+        else:
+            labels = {
+                "ALL": "전체",
+                "VISIBLE": "노출중",
+                "HIDDEN": "숨김",
+                "SYNCED": "반영완료",
+                "DIRTY": "미반영",
+                "ERROR": "오류",
+                "NON_MAINSTREAM": "비주류",
+                "MAINSTREAM": "주류",
+                "HIGH_END": "고가",
+                "PEAK": "제철",
+                "SHOULDER": "간절기",
+                "OFF_SEASON": "역시즌",
+                "7+": "7일+",
+                "14+": "14일+",
+                "30+": "30일+",
+            }
+            for item in options:
+                combo.addItem(labels.get(item, item), item)
+        combo.currentIndexChanged.connect(self.reload)
+        self._filter_widgets[key] = combo
+        layout.addWidget(QLabel(label))
+        layout.addWidget(combo)
+
+    def _add_action(
+        self, layout: QHBoxLayout, text: str, callback: Callable[[tuple[str, ...]], None]
+    ) -> None:
+        button = QPushButton(text)
+        button.clicked.connect(
+            lambda _checked=False, action=callback: action(self.model.checked_sku_ids)
+        )
+        self._action_buttons.append(button)
+        layout.addWidget(button)
+
+    def _filters(self) -> InventoryMatrixFilters:
+        values = {
+            key: str(widget.currentData() or "ALL") for key, widget in self._filter_widgets.items()
+        }
+        values["search"] = self.search.currentText().strip()
+        return InventoryMatrixFilters(**values)
+
+    def reload(self, *_args: object) -> None:
+        if self._task is not None:
+            return
+        filters = self._filters()
+        task = _MatrixTask(
+            lambda _report: InventoryMatrixRepository(self._db).list_rows(filters), self
+        )
+        self._start_task(task, "load")
+
+    def _start_task(self, task: _MatrixTask, action: str) -> None:
+        self._task = task
+        self._task_action = action
+        self.progress.setVisible(action != "load")
+        if action != "load":
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            task.progress.connect(self._show_progress)
+            for button in self._action_buttons:
+                button.setEnabled(False)
+        task.completed.connect(self._finish_task)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_task(self, succeeded: bool, result: object) -> None:
+        action = self._task_action
+        self._task = None
+        self._task_action = ""
+        if action == "load":
+            if succeeded and isinstance(result, list):
+                self.model.set_rows(result)
+                self._populate_categories(result)
+                self._update_count()
+            elif not succeeded:
+                QMessageBox.warning(self, "재고 목록 조회 실패", str(result))
+            return
+        for button in self._action_buttons:
+            button.setEnabled(True)
+        self.progress.setVisible(False)
+        if not succeeded:
+            QMessageBox.warning(self, "일괄 작업 실패", str(result))
+            self.reload()
+            return
+        summary = self._result_summary(result)
+        QMessageBox.information(self, "일괄 작업 결과", summary)
+        self.reload()
+
+    def _show_progress(self, completed: int, total: int, label: str) -> None:
+        self.progress.setRange(0, max(1, total))
+        self.progress.setValue(min(completed, max(1, total)))
+        self.progress.setFormat(f"{label} · {completed}/{total}")
+
+    def _populate_categories(self, rows: list[InventoryMatrixRow]) -> None:
+        combo = self._filter_widgets["category"]
+        current = str(combo.currentData() or "ALL")
+        categories = sorted({row.category for row in rows if row.category})
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("전체", "ALL")
+        for category in categories:
+            combo.addItem(category, category)
+        index = combo.findData(current)
+        combo.setCurrentIndex(max(0, index))
+        combo.blockSignals(False)
+
+    def reset_filters(self) -> None:
+        self.search.setCurrentText("")
+        for combo in self._filter_widgets.values():
+            combo.setCurrentIndex(0)
+        self.reload()
+
+    def _update_count(self, *_args: object) -> None:
+        self.count_label.setText(
+            f"총 {self.proxy.rowCount():,}건 / 선택 {len(self.model.checked_sku_ids):,}건"
+        )
+
+    def _open_studio(self, proxy_index: QModelIndex) -> None:
+        source_index = self.proxy.mapToSource(proxy_index)
+        if source_index.isValid():
+            self.open_in_studio_requested.emit(self.model.rows[source_index.row()].sku_id)
+
+    def _selected(self, ids: tuple[str, ...]) -> bool:
+        if not ids:
+            QMessageBox.information(self, "상품 선택", "먼저 체크박스로 상품을 선택해 주세요.")
+            return False
+        return True
+
+    def _command(self, name: str) -> Callable[..., object] | None:
+        candidate = getattr(self._runtime, name, None)
+        return candidate if callable(candidate) else None
+
+    def _launch(
+        self,
+        title: str,
+        operation: Callable[[Callable[[int, int, str], None]], object],
+    ) -> None:
+        if self._task is not None:
+            QMessageBox.information(self, "작업 진행 중", "현재 작업이 끝난 뒤 다시 시도해 주세요.")
+            return
+        self.progress.setFormat(title)
+        self._start_task(_MatrixTask(operation, self), "action")
+
+    def _run_hidden(self, ids: tuple[str, ...], hidden: bool) -> None:
+        if not self._selected(ids):
+            return
+        command = self._command("set_bunjang_hidden_batch")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "번개장터 숨김 파이프라인이 연결되지 않았습니다."
+            )
+            return
+        self._launch(
+            "숨김 상태 처리 중…",
+            lambda report: command(list(ids), hidden=hidden, progress_callback=report),
+        )
+
+    def _run_push(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        command = self._command("push_bunjang_updates")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "번개장터 수정 파이프라인이 연결되지 않았습니다."
+            )
+            return
+        self._launch(
+            "번개장터 수정 반영 중…",
+            lambda report: command(list(ids), progress_callback=report),
+        )
+
+    def _run_analysis(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        command = self._command("analyze_studio_skus")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "상품 AI 재분석 서비스가 연결되지 않았습니다."
+            )
+            return
+
+        def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
+            analyzed: list[str] = []
+            failed: list[dict[str, str]] = []
+            for index, sku_id in enumerate(ids, start=1):
+                try:
+                    command((sku_id,))
+                    analyzed.append(sku_id)
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"})
+                report(index, len(ids), sku_id)
+            return {
+                "applied_count": len(analyzed),
+                "failed_count": len(failed),
+                "skipped_count": 0,
+                "failed": failed,
+            }
+
+        self._launch("선택 상품 재분석 중…", operation)
+
+    def _run_price_adjustment(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("선택 상품 가격 일괄 조정")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        amount_mode = QRadioButton("금액 조정")
+        amount_mode.setChecked(True)
+        percent_mode = QRadioButton("비율 조정")
+        form.addRow(amount_mode)
+        form.addRow(percent_mode)
+        amount = QSpinBox()
+        amount.setRange(-10_000_000, 10_000_000)
+        amount.setSingleStep(1_000)
+        amount.setSuffix("원")
+        percent = QDoubleSpinBox()
+        percent.setRange(-90.0, 500.0)
+        percent.setDecimals(1)
+        percent.setSuffix("%")
+        form.addRow("조정 금액", amount)
+        form.addRow("조정 비율", percent)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        command = self._command("adjust_bunjang_prices")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "가격 조정 파이프라인이 연결되지 않았습니다."
+            )
+            return
+
+        def operation(_report: Callable[[int, int, str], None]) -> object:
+            adjustment: dict[str, int | float] = (
+                {"amount_krw": amount.value()}
+                if amount_mode.isChecked()
+                else {"percent": percent.value()}
+            )
+            return command(list(ids), progress_callback=_report, **adjustment)
+
+        self._launch("가격 변경 원장 반영 중…", operation)
+
+    def _run_delete(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        answer = QMessageBox.warning(
+            self,
+            "번개장터 원격 삭제 확인",
+            f"선택한 {len(ids)}개 상품을 번개장터에서 삭제합니다.\n"
+            "원격 삭제가 확인된 경우 연결된 원장 상품도 정리됩니다.\n\n계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            QMessageBox.information(self, "원격 삭제", "원격 삭제를 취소했습니다.")
+            return
+        command = self._command("delete_bunjang_remote_and_ledger")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "번개장터 원격 삭제 파이프라인이 연결되지 않았습니다."
+            )
+            return
+        self._launch(
+            "원격 삭제 확인 및 원장 정리 중…",
+            lambda report: command(list(ids), progress_callback=report),
+        )
+
+    @staticmethod
+    def _result_summary(result: object) -> str:
+        if isinstance(result, dict):
+            changed = next(
+                (
+                    result[key]
+                    for key in ("applied_count", "changed_count", "hidden_count", "deleted_count")
+                    if isinstance(result.get(key), int)
+                ),
+                0,
+            )
+            failed = result.get("failed_count", 0)
+            skipped = result.get("skipped_count", 0)
+            return f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
+        if isinstance(result, (list, tuple, set)):
+            return f"완료 · 결과 {len(result)}건"
+        return f"작업 완료 · {result}"
+
+    def prepare_shutdown(self) -> bool:
+        """Wait only for local matrix reads; never block close on remote operations."""
+        task = self._task
+        if task is None:
+            self.model.close()
+            return True
+        if not task.isRunning():
+            task.completed.disconnect(self._finish_task)
+            self._task = None
+            self._task_action = ""
+            self.model.close()
+            return True
+        if self._task_action != "load":
+            return False
+        task.wait()
+        task.completed.disconnect(self._finish_task)
+        self._task = None
+        self._task_action = ""
+        self.model.close()
+        return True
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        if not self.prepare_shutdown():
+            if event is not None:
+                event.ignore()
+            QMessageBox.information(
+                self,
+                "일괄 작업 진행 중",
+                "번개장터 일괄 작업이 끝난 뒤 창을 닫아 주세요.",
+            )
+            return
+        super().closeEvent(event)
+
+
+__all__ = ["InventoryMatrixView", "InventorySortProxyModel", "InventoryTableModel"]

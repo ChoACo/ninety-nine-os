@@ -1091,6 +1091,122 @@ class NnosRuntime:
             "skipped_sku_ids": result["skipped_sku_ids"],
         }
 
+    def adjust_bunjang_prices(
+        self,
+        sku_ids: list[str],
+        *,
+        amount_krw: int | None = None,
+        percent: float | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Apply a validated local batch price change and mark it for sync."""
+        if (amount_krw is None) == (percent is None):
+            raise ValueError("금액 또는 비율 조정 중 하나만 지정해야 합니다.")
+        if amount_krw is not None and (
+            isinstance(amount_krw, bool) or not isinstance(amount_krw, int)
+        ):
+            raise TypeError("가격 조정 금액은 정수 KRW여야 합니다.")
+        if percent is not None and not (-90.0 <= float(percent) <= 500.0):
+            raise ValueError("가격 조정 비율은 -90%~500% 범위여야 합니다.")
+        selected = list(dict.fromkeys(str(sku_id) for sku_id in sku_ids if str(sku_id)))
+        if not selected:
+            return {"changed_count": 0, "failed_count": 0, "skipped_count": 0, "failed": []}
+        changed: list[str] = []
+        skipped: list[str] = []
+        failed: list[dict[str, str]] = []
+        placeholders = ",".join("?" for _ in selected)
+        completed = 0
+
+        def report(sku_id: str) -> None:
+            nonlocal completed
+            completed += 1
+            if progress_callback is not None:
+                progress_callback(completed, len(selected), sku_id)
+
+        with self.db.write_transaction() as conn:
+            rows = conn.execute(
+                f"SELECT sku_id, lock_version, base_list_price_krw, attributes_json "
+                f"FROM skus WHERE sku_id IN ({placeholders});",
+                selected,
+            ).fetchall()
+            by_id = {str(row["sku_id"]): row for row in rows}
+            for sku_id in selected:
+                row = by_id.get(sku_id)
+                if row is None:
+                    skipped.append(sku_id)
+                    report(sku_id)
+                    continue
+                current_price = int(row["base_list_price_krw"])
+                if amount_krw is not None:
+                    requested = current_price + amount_krw
+                else:
+                    if percent is None:
+                        raise ValueError("가격 조정 비율이 지정되지 않았습니다.")
+                    requested = round(current_price * (1.0 + float(percent) / 100.0))
+                target = max(
+                    15_000,
+                    min(100_000_000, int((requested + 500) // 1_000) * 1_000),
+                )
+                if target == current_price:
+                    skipped.append(sku_id)
+                    report(sku_id)
+                    continue
+                try:
+                    raw_attributes = json.loads(str(row["attributes_json"] or "{}"))
+                except (TypeError, ValueError):
+                    raw_attributes = {}
+                attributes = raw_attributes if isinstance(raw_attributes, dict) else {}
+                raw_dirty_fields = attributes.get("bunjang_dirty_fields", [])
+                dirty_fields = (
+                    [str(value) for value in raw_dirty_fields]
+                    if isinstance(raw_dirty_fields, list)
+                    else []
+                )
+                attributes["bunjang_sync_dirty"] = True
+                attributes["bunjang_dirty_fields"] = list(
+                    dict.fromkeys([*dirty_fields, "price"])
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE skus
+                    SET base_list_price_krw = ?, band_list_price_krw = ?,
+                        attributes_json = ?, lock_version = lock_version + 1, updated_at = ?
+                    WHERE sku_id = ? AND lock_version = ?;
+                    """,
+                    (
+                        target,
+                        target,
+                        json.dumps(attributes, ensure_ascii=False, sort_keys=True),
+                        kst_now_iso(),
+                        sku_id,
+                        int(row["lock_version"]),
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    failed.append(
+                        {"sku_id": sku_id, "error": "동시 수정으로 가격을 저장하지 못했습니다."}
+                    )
+                    report(sku_id)
+                    continue
+                conn.execute(
+                    """
+                    UPDATE channel_listings SET listed_price_krw = ?, updated_at = ?
+                    WHERE sku_id = ? AND channel_code = 'bunjang'
+                      AND listing_status NOT IN ('SOLD_HERE', 'DELISTED');
+                    """,
+                    (target, kst_now_iso(), sku_id),
+                )
+                changed.append(sku_id)
+                report(sku_id)
+        return {
+            "changed_count": len(changed),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "changed_sku_ids": changed,
+            "failed": failed,
+            "skipped_sku_ids": skipped,
+        }
+
     def push_bunjang_updates(
         self,
         sku_ids: list[str],

@@ -16,6 +16,9 @@ def test_wal_pragmas_and_idempotent_migrations(tmp_path: Path) -> None:
         assert snap["journal_mode"] == "wal"
         assert snap["foreign_keys"] == 1
         assert snap["busy_timeout"] >= 10_000
+        assert snap["synchronous"] == 1
+        assert snap["cache_size"] == -64_000
+        assert snap["temp_store"] == 2
 
         # Re-running migrate() on an already-migrated DB must be a clean no-op
         assert db.migrate() == []

@@ -46,6 +46,7 @@ from nnos.hud.viewmodels.mission_control_vm import (
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.hud.views.intake_review import IntakeReviewView
+from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
@@ -120,6 +121,7 @@ class MissionControlWindow(QMainWindow):
         outer.addWidget(self._build_master_bar())
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
+        self.inventory_matrix = InventoryMatrixView(db, runtime)
         self.studio = StudioWorkspace(
             db,
             folder_import=runtime.import_studio_folder if runtime is not None else None,
@@ -195,6 +197,7 @@ class MissionControlWindow(QMainWindow):
             ),
         )
         self.stack.addWidget(self.dashboard)
+        self.stack.addWidget(self.inventory_matrix)
         self.stack.addWidget(self.studio)
         self.stack.addWidget(self.exceptions)
         self.stack.addWidget(self.intake)
@@ -209,6 +212,7 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.bunjang_markdowns_requested.connect(
             self._preview_bunjang_markdowns
         )
+        self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
@@ -226,7 +230,7 @@ class MissionControlWindow(QMainWindow):
                 lambda api_key: runtime.set_fal_api_key(api_key)
             )
         self._select_view(0)
-        self.nav_buttons[3].setVisible(show_intake_tab)
+        self.nav_buttons[4].setVisible(show_intake_tab)
         self._set_optimization_pending_count(
             self.optimization.optimization_pending_count
         )
@@ -236,6 +240,10 @@ class MissionControlWindow(QMainWindow):
         self._refresh_timer.timeout.connect(self.view_model.refresh)
         self._refresh_timer.timeout.connect(self.optimization.refresh_pending_count)
         self._refresh_timer.start()
+        self._matrix_refresh_timer = QTimer(self)
+        self._matrix_refresh_timer.setInterval(15_000)
+        self._matrix_refresh_timer.timeout.connect(self.inventory_matrix.reload)
+        self._matrix_refresh_timer.start()
         self.view_model.refresh()
 
     def _build_master_bar(self) -> QWidget:
@@ -276,6 +284,7 @@ class MissionControlWindow(QMainWindow):
         for index, text in enumerate(
             (
                 "관제 대시보드",
+                "상품 통합 관리",
                 "상품 작업실",
                 "예외 승인함 (0)",
                 "신규 사입 출고",
@@ -291,8 +300,8 @@ class MissionControlWindow(QMainWindow):
         return bar
 
     def _set_optimization_pending_count(self, count: int) -> None:
-        if len(self.nav_buttons) > 5:
-            self.nav_buttons[5].setText(f"가격 · 노출 관리 ({count})")
+        if len(self.nav_buttons) > 6:
+            self.nav_buttons[6].setText(f"가격 · 노출 관리 ({count})")
 
     def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
         if self._runtime is None:
@@ -305,7 +314,7 @@ class MissionControlWindow(QMainWindow):
 
     def _select_view(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
-        if index == 5:
+        if index == 6:
             self.optimization.refresh()
         for button_index, button in enumerate(self.nav_buttons):
             button.setStyleSheet(
@@ -364,7 +373,7 @@ class MissionControlWindow(QMainWindow):
                 f"활성 {state.active_count}건 / 동기화 {state.synced_count}건 / "
                 f"대기 {state.pending_count}건 / 오류 {state.error_count}건"
             )
-        self.nav_buttons[2].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
+        self.nav_buttons[3].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
 
     def _handle_exception_action(
         self, item_id: str, action: str, payload: object
@@ -644,6 +653,11 @@ class MissionControlWindow(QMainWindow):
 
     def _refresh_after_command(self) -> None:
         self.view_model.refresh()
+        self.inventory_matrix.reload()
+
+    def _open_sku_in_studio(self, sku_id: str) -> None:
+        self._select_view(2)
+        self.studio.select_sku(sku_id)
 
     def _refresh_after_ledger_reset(self, _counts: object) -> None:
         self.studio.refresh()
@@ -655,7 +669,16 @@ class MissionControlWindow(QMainWindow):
             status_bar.showMessage(message, 8_000)
 
     def closeEvent(self, event: object) -> None:
+        if not self.inventory_matrix.prepare_shutdown():
+            QMessageBox.information(
+                self,
+                "번개 운영 작업 진행 중",
+                "재고 관리의 일괄 작업이 끝난 뒤 프로그램을 닫아 주세요.",
+            )
+            event.ignore()  # type: ignore[attr-defined]
+            return
         self._refresh_timer.stop()
+        self._matrix_refresh_timer.stop()
         self.view_model.close()
         if self._shutdown_command is not None:
             self._shutdown_command()
