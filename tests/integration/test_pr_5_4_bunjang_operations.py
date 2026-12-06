@@ -21,6 +21,7 @@ from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock
@@ -449,3 +450,94 @@ def test_workspace_hide_confirmation_cancel_does_not_execute_command(
     assert calls == []
     workspace.close()
     _ = qapp
+
+
+def test_runtime_bunjang_sync_snapshots_realized_sale_outcome(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "sold-outcome-sync.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        adapter = _OpsAdapter()
+        sku_id, listing = _active_sku(uow, suffix="outcome-sync")
+        adapter.signals = (
+            SoldSignal(
+                channel_code=ChannelCode.BUNJANG,
+                account_id="default",
+                remote_listing_id=listing.remote_listing_id or "",
+                final_sold_price_krw=23_000,
+                detected_at="2026-11-30T10:00:00+09:00",
+                raw_metadata={
+                    "title": "상품 outcome-sync",
+                    "registered_at": "2026-11-20",
+                    "views": 87,
+                    "likes": 5,
+                },
+            ),
+        )
+        runtime = _runtime(db, uow, adapter)
+
+        result = runtime.run_bunjang_sync_sold()
+
+        outcomes = SaleOutcomeRepository(db).list_sale_outcomes()
+        assert result["newly_sold_count"] == 1
+        assert len(outcomes) == 1
+        outcome = outcomes[0]
+        assert outcome.sku_id == sku_id
+        assert outcome.source == "BUNJANG_SYNC"
+        assert outcome.channel_code == "BUNJANG"
+        assert outcome.initial_list_price_krw == 25_000
+        assert outcome.final_sold_price_krw == 23_000
+        assert outcome.days_to_sell == 10
+        assert outcome.views_at_sale == 87
+        assert outcome.likes_at_sale == 5
+
+
+def test_manual_sale_outcome_marks_sold_and_allows_post_sale_correction(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "manual-sale-outcome.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        adapter = _OpsAdapter()
+        sku_id, _listing = _active_sku(uow, suffix="manual-outcome")
+        runtime = _runtime(db, uow, adapter)
+
+        first = runtime.record_manual_sale_outcome(
+            sku_id,
+            28_000,
+            "DIRECT_CHAT",
+            "채팅 네고 1차",
+        )
+
+        sold = SkuRepository(db).get_sku(sku_id)
+        assert sold is not None
+        assert sold.state == SkuState.SOLD
+        assert sold.final_sold_price == 28_000
+        assert sold.sold_channel == ChannelCode.BUNJANG
+        assert first.source == "MANUAL_CONFIRM"
+        assert first.channel_code == "DIRECT_CHAT"
+        assert first.initial_list_price_krw == 25_000
+        assert first.final_sold_price_krw == 28_000
+        assert first.notes == "채팅 네고 1차"
+        first_sold_at = first.sold_at
+        first_outcome_id = first.outcome_id
+
+        corrected = runtime.record_manual_sale_outcome(
+            sku_id,
+            26_000,
+            "KARROT",
+            "사후 네고가 수정",
+        )
+
+        corrected_sku = SkuRepository(db).get_sku(sku_id)
+        outcomes = SaleOutcomeRepository(db).list_sale_outcomes()
+        assert corrected_sku is not None
+        assert corrected_sku.state == SkuState.SOLD
+        assert corrected_sku.final_sold_price == 26_000
+        assert len(outcomes) == 1
+        assert corrected.outcome_id == first_outcome_id
+        assert corrected.final_sold_price_krw == 26_000
+        assert corrected.channel_code == "KARROT"
+        assert corrected.notes == "사후 네고가 수정"
+        assert corrected.initial_list_price_krw == 25_000
+        assert corrected.sold_at == first_sold_at
+

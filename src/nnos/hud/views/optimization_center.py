@@ -28,6 +28,7 @@ from nnos.ledger.optimization_repo import (
     OptimizationProposal,
     OptimizationProposalRepository,
 )
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 
 Operation = Callable[[], object]
 ResultHandler = Callable[[object], None]
@@ -98,6 +99,7 @@ class OptimizationCenter(QWidget):
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(620)
         self._proposals = OptimizationProposalRepository(db)
+        self._sale_outcomes = SaleOutcomeRepository(db)
         self._diagnose_command = diagnose_command
         self._approve_command = approve_command
         self._reject_command = reject_command
@@ -109,6 +111,14 @@ class OptimizationCenter(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
+        self.learning_summary_label = QLabel()
+        self.learning_summary_label.setObjectName("salesLearningSummary")
+        self.learning_summary_label.setWordWrap(True)
+        self.learning_summary_label.setStyleSheet(
+            "QLabel#salesLearningSummary { color: #9a9aa2; font-size: 11px; "
+            "padding-left: 2px; }"
+        )
+        root.addWidget(self.learning_summary_label)
         toolbar = QHBoxLayout()
         self.diagnose_button = QPushButton("🔍 전체 상품 진단 실행")
         self.diagnose_button.clicked.connect(self.run_diagnosis)
@@ -193,11 +203,28 @@ class OptimizationCenter(QWidget):
     def refresh_pending_count(self) -> None:
         self.pending_count_changed.emit(self._proposals.pending_count())
 
+    def _refresh_learning_summary(self) -> None:
+        metrics = self._sale_outcomes.summary_metrics()
+        total_count = int(metrics["total_count"])
+        if total_count <= 0:
+            self.learning_summary_label.setText(
+                "📊 판매 학습 누적 0건 · 실거래가를 기록하면 자체학습이 시작됩니다."
+            )
+            return
+        average_days = float(metrics["average_days_to_sell"])
+        realization = float(metrics["average_realization_ratio"])
+        self.learning_summary_label.setText(
+            f"📊 판매 학습 누적 {total_count}건 · "
+            f"평균 판매소요일 {average_days:.1f}일 · "
+            f"평균 실거래 실현율 {realization * 100:.0f}%"
+        )
+
     @property
     def optimization_pending_count(self) -> int:
         return self._proposals.pending_count()
 
     def refresh(self, *_args: object) -> None:
+        self._refresh_learning_summary()
         status = self.status_filter.currentData()
         entries = self._proposals.list_proposals(
             cast(str | None, status)

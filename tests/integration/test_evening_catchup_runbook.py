@@ -327,6 +327,7 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
         def archive_hook() -> None:
             archive_calls.append("archive")
 
+        sold_hook_calls: list[tuple[str, str]] = []
         scheduler = WakeCatchUpScheduler(
             uow,
             outbox,
@@ -337,6 +338,9 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
             dispatcher,
             clock=lambda: wake_now,
             archive_hook=archive_hook,
+            sold_signal_hook=lambda signal, sku: sold_hook_calls.append(
+                (signal.remote_listing_id, sku.sku_id)
+            ),
             rotation_batch_size=5,
         )
 
@@ -348,6 +352,9 @@ def test_wake_catchup_runs_steps_in_order_and_never_reserves_sold_sku(
         assert report.succeeded
         assert report.completed_steps == WakeCatchUpScheduler.STEP_KEYS
         assert report.sold_signals == 1
+        assert sold_hook_calls == [
+            (sold_signal.remote_listing_id, sold_sku.sku_id)
+        ]
         assert report.liquidated_skus == (expired_sku.sku_id,)
         assert report.planned_for_date == next_weekdays(
             wake_now.date() + timedelta(days=1), 1

@@ -18,7 +18,12 @@ from typing import Any
 from nnos.budget.governor import BudgetGovernor
 from nnos.channels.band.adapter import BandAdapter
 from nnos.channels.band.planner import next_band_schedule
-from nnos.channels.base import ChannelAdapter, MutationOutcome, PublishRequest
+from nnos.channels.base import (
+    ChannelAdapter,
+    MutationOutcome,
+    PublishRequest,
+    SoldSignal,
+)
 from nnos.channels.bunjang.adapter import BunjangAdapter, BunjangEditItem
 from nnos.channels.bunjang.exporter import (
     CONDITION_CODES,
@@ -38,10 +43,13 @@ from nnos.domain.categories import BUNJANG_LEAVES_BY_ID, resolve_category_id
 from nnos.domain.entities import (
     KST,
     PRIORITY_PUBLISH,
+    ChannelListing,
     LiquidateTransitionCommand,
     Sku,
     SkuMedia,
+    SoldTransitionCommand,
     kst_now,
+    kst_now_iso,
 )
 from nnos.domain.enums import (
     BudgetBucket,
@@ -105,8 +113,10 @@ from nnos.intelligence.pricing_engine_v2 import (
     PublicWebRetailPriceClient,
     RetailPriceProvider,
     calculate_price_v2,
+    resolve_market_tier,
     season_status_for_month,
 )
+from nnos.intelligence.sales_learner import SalesPricingLearner
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
@@ -117,6 +127,7 @@ from nnos.ledger.optimization_repo import (
     ProposalStatus,
 )
 from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcome, SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
@@ -164,6 +175,155 @@ def _live_market_pricing_disabled() -> bool:
     return os.environ.get(
         "NNOS_DISABLE_LIVE_MARKET_PRICING", ""
     ).strip().casefold() in {"1", "true", "yes", "on"}
+
+
+_MANUAL_SALE_CHANNEL_MAP: dict[str, ChannelCode] = {
+    "BUNJANG": ChannelCode.BUNJANG,
+    "DIRECT_CHAT": ChannelCode.BUNJANG,
+    "FRUITS": ChannelCode.FRUITS,
+    "BAND": ChannelCode.BAND,
+    "KARROT": ChannelCode.KARROT,
+    "OTHER": ChannelCode.BUNJANG,
+}
+
+
+def _sale_int(value: object) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else None
+    )
+
+
+def _sale_datetime(value: object) -> datetime | None:
+    """Parse Bunjang/ledger sale anchors without ever failing the settlement flow."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    match = re.fullmatch(
+        r"(\d{4})[./-]\s*(\d{1,2})[./-]\s*(\d{1,2})\.?", text
+    )
+    if match:
+        try:
+            parsed = datetime(
+                int(match.group(1)),
+                int(match.group(2)),
+                int(match.group(3)),
+                tzinfo=KST,
+            )
+        except ValueError:
+            return None
+        return parsed
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=KST)
+    return parsed.astimezone(KST)
+
+
+def _sale_days_to_sell(anchor: object, sold_at: str) -> int | None:
+    anchor_dt = _sale_datetime(anchor)
+    sold_dt = _sale_datetime(sold_at)
+    if anchor_dt is None or sold_dt is None:
+        return None
+    return max(0, (sold_dt - anchor_dt).days)
+
+
+def _sale_metadata_for_sku(sku: Sku) -> dict[str, str]:
+    attributes = sku.attributes
+    return {
+        "brand": sku.brand.strip(),
+        "category": sku.category.strip(),
+        "size": sku.size.strip(),
+        "gender_target": sku.gender_target.value,
+        "market_tier": str(attributes.get("market_tier") or "MAINSTREAM").strip(),
+        "visual_condition_grade": str(
+            attributes.get("visual_condition_grade") or "A"
+        ).strip(),
+        "garment_season": str(
+            attributes.get("garment_season") or "ALL_SEASON"
+        ).strip(),
+    }
+
+
+def _sale_initial_list_price(sku: Sku, fallback: int = 0) -> int:
+    """Prefer the pre-markdown Bunjang anchor so realization ratios stay honest."""
+    raw_anchor = sku.attributes.get("bunjang_markdown_base_price_krw")
+    if (
+        isinstance(raw_anchor, int)
+        and not isinstance(raw_anchor, bool)
+        and raw_anchor > 0
+    ):
+        return raw_anchor
+    if fallback > 0:
+        return fallback
+    return sku.base_list_price_krw if sku.base_list_price_krw > 0 else fallback
+
+
+def _snapshot_bunjang_sale_outcome(
+    db: LedgerDatabase,
+    signal: SoldSignal,
+    sku: Sku,
+    listing: ChannelListing | None = None,
+) -> SaleOutcome | None:
+    """Snapshot one Bunjang sale for local self-learning; never fail the sync."""
+    if signal.channel_code is not ChannelCode.BUNJANG:
+        return None
+    try:
+        if listing is None:
+            listing = ListingRepository(db).find_by_remote_listing(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=signal.account_id,
+                remote_listing_id=signal.remote_listing_id,
+            )
+        outcomes = SaleOutcomeRepository(db)
+        existing = outcomes.get_for_sku(sku.sku_id)
+        if existing is not None and existing.source == "MANUAL_CONFIRM":
+            return None
+        sold_at = sku.sold_at or signal.detected_at or kst_now_iso()
+        initial_price = _sale_initial_list_price(
+            sku,
+            listing.listed_price_krw if listing is not None else 0,
+        )
+        if initial_price <= 0:
+            initial_price = signal.final_sold_price_krw
+        attributes = sku.attributes
+        metadata = _sale_metadata_for_sku(sku)
+        views = _sale_int(signal.raw_metadata.get("views"))
+        if views is None:
+            views = _sale_int(attributes.get("bunjang_views"))
+        likes = _sale_int(signal.raw_metadata.get("likes"))
+        if likes is None:
+            likes = _sale_int(attributes.get("bunjang_likes"))
+        return outcomes.upsert_sale_outcome(
+            sku_id=sku.sku_id,
+            channel_code="BUNJANG",
+            initial_list_price_krw=initial_price,
+            final_sold_price_krw=signal.final_sold_price_krw,
+            sold_at=sold_at,
+            source="BUNJANG_SYNC",
+            days_to_sell=_sale_days_to_sell(
+                signal.raw_metadata.get("registered_at")
+                or attributes.get("bunjang_registered_at")
+                or sku.first_listed_at,
+                sold_at,
+            ),
+            views_at_sale=views,
+            likes_at_sale=likes,
+            brand=metadata["brand"],
+            category=metadata["category"],
+            size=metadata["size"],
+            gender_target=metadata["gender_target"],
+            market_tier=metadata["market_tier"],
+            visual_condition_grade=metadata["visual_condition_grade"],
+            garment_season=metadata["garment_season"],
+        )
+    except Exception as exc:
+        # A learning snapshot must never turn a verified sale into a failed sync.
+        logger.warning("Sale outcome snapshot failed for %s: %s", sku.sku_id, exc)
+        return None
 
 
 def _sha256_path(path: Path) -> str:
@@ -386,6 +546,7 @@ class NnosRuntime:
     def run_bunjang_sync_sold(self) -> dict[str, Any]:
         """Scan all Bunjang seller pages and commit only ledger-known sales."""
         listings = ListingRepository(self.db)
+        outcomes = SaleOutcomeRepository(self.db)
         targets_by_adapter: list[tuple[BunjangAdapter, list[Any]]] = []
         for candidate in self.channel_registry.list_by_channel(ChannelCode.BUNJANG):
             if not isinstance(candidate, BunjangAdapter):
@@ -408,16 +569,32 @@ class NnosRuntime:
             for signal in signals:
                 # Seller accounts can contain products imported outside this ledger.
                 # Count their rows, but never create phantom inventory for them.
-                if listings.find_by_remote_listing(
+                listing = listings.find_by_remote_listing(
                     channel_code=ChannelCode.BUNJANG,
                     account_id=adapter.account_id,
                     remote_listing_id=signal.remote_listing_id,
-                ) is None:
+                )
+                if listing is None:
                     continue
                 outcome = self.cross_channel_lock.handle_sold_signal(signal)
                 if outcome.result is not None:
                     title = str(signal.raw_metadata.get("title", "")).strip()
                     newly_sold_titles.append(title or signal.remote_listing_id)
+                    self._record_bunjang_sale_outcome(
+                        signal=signal,
+                        listing=listing,
+                        sku=outcome.result.sku,
+                    )
+                elif outcomes.get_for_sku(listing.sku_id) is None:
+                    # Backfill sales committed before this learning ledger existed,
+                    # without ever overwriting a manual negotiated-price record.
+                    sold_sku = SkuRepository(self.db).get_sku(listing.sku_id)
+                    if sold_sku is not None and sold_sku.state == SkuState.SOLD:
+                        self._record_bunjang_sale_outcome(
+                            signal=signal,
+                            listing=listing,
+                            sku=sold_sku,
+                        )
 
         return {
             "scanned_pages": scanned_pages,
@@ -425,6 +602,105 @@ class NnosRuntime:
             "newly_sold_count": len(newly_sold_titles),
             "newly_sold_titles": newly_sold_titles,
         }
+
+    def _record_bunjang_sale_outcome(
+        self,
+        *,
+        signal: SoldSignal,
+        listing: ChannelListing,
+        sku: Sku,
+    ) -> SaleOutcome | None:
+        """Snapshot one Bunjang sale for local self-learning; never fail the sync."""
+        return _snapshot_bunjang_sale_outcome(self.db, signal, sku, listing)
+
+    def record_manual_sale_outcome(
+        self,
+        sku_id: str,
+        final_sold_price_krw: int,
+        channel_code: str,
+        notes: str = "",
+    ) -> SaleOutcome:
+        """Record an optional external/negotiated sale, or correct an existing one."""
+        if (
+            isinstance(final_sold_price_krw, bool)
+            or not isinstance(final_sold_price_krw, int)
+            or final_sold_price_krw <= 0
+        ):
+            raise ValueError("final_sold_price_krw must be a positive integer")
+        normalized_channel = channel_code.strip().upper()
+        if normalized_channel not in _MANUAL_SALE_CHANNEL_MAP:
+            raise ValueError(f"Unsupported sale channel: {channel_code}")
+        repository = SkuRepository(self.db)
+        outcomes = SaleOutcomeRepository(self.db)
+        sku = repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        if sku.state == SkuState.LIQUIDATED:
+            raise ValueError("폐기된 상품은 판매 확정할 수 없습니다.")
+        existing = outcomes.get_for_sku(sku_id)
+        initial_price = (
+            existing.initial_list_price_krw
+            if existing is not None
+            else _sale_initial_list_price(sku)
+        )
+        if initial_price <= 0:
+            initial_price = final_sold_price_krw
+        sold_at = (
+            existing.sold_at
+            if existing is not None
+            else sku.sold_at or kst_now_iso()
+        )
+        attributes = sku.attributes
+        days_to_sell = (
+            existing.days_to_sell
+            if existing is not None and existing.days_to_sell is not None
+            else _sale_days_to_sell(
+                attributes.get("bunjang_registered_at") or sku.first_listed_at,
+                sold_at,
+            )
+        )
+        metadata = _sale_metadata_for_sku(sku)
+        with self.db.write_transaction():
+            if sku.state == SkuState.SOLD:
+                corrected = self.unit_of_work.correct_sold_price(
+                    sku_id,
+                    final_sold_price_krw,
+                    actor="manual_sale_outcome",
+                )
+                if existing is None:
+                    sold_at = corrected.sold_at or sold_at
+            else:
+                locked = self.unit_of_work.record_sold_and_lock_channels(
+                    SoldTransitionCommand(
+                        sku_id=sku_id,
+                        sold_channel=_MANUAL_SALE_CHANNEL_MAP[normalized_channel],
+                        final_sold_price=final_sold_price_krw,
+                        actor="manual_sale_outcome",
+                        sold_account_id="default",
+                        price_source="MANUAL_CONFIRM",
+                        sold_at=sold_at,
+                    )
+                )
+                sold_at = locked.sku.sold_at or sold_at
+            return outcomes.upsert_sale_outcome(
+                sku_id=sku_id,
+                channel_code=normalized_channel,
+                initial_list_price_krw=initial_price,
+                final_sold_price_krw=final_sold_price_krw,
+                sold_at=sold_at,
+                source="MANUAL_CONFIRM",
+                days_to_sell=days_to_sell,
+                views_at_sale=_sale_int(attributes.get("bunjang_views")),
+                likes_at_sale=_sale_int(attributes.get("bunjang_likes")),
+                notes=notes,
+                brand=metadata["brand"],
+                category=metadata["category"],
+                size=metadata["size"],
+                gender_target=metadata["gender_target"],
+                market_tier=metadata["market_tier"],
+                visual_condition_grade=metadata["visual_condition_grade"],
+                garment_season=metadata["garment_season"],
+            )
 
     def sync_bunjang_live_listings(self) -> dict[str, Any]:
         """Refresh Bunjang remote references/status without replacing local edits."""
@@ -2198,6 +2474,18 @@ class NnosRuntime:
             except Exception as exc:
                 logger.debug("Retail price anchor unavailable: %s", exc)
                 retail_price = None
+            resolved_tier = resolve_market_tier(
+                brand=brand,
+                p50_krw=market_estimate.p50_krw,
+                median_krw=market_estimate.median_krw,
+                sample_count=market_estimate.sample_count,
+                ai_market_tier=ai_market_tier,
+            )
+            learning = SalesPricingLearner(self.db).learn(
+                brand=brand,
+                category=category,
+                market_tier=resolved_tier,
+            )
             pricing_result = calculate_price_v2(
                 estimate=market_estimate,
                 brand=brand,
@@ -2210,6 +2498,10 @@ class NnosRuntime:
                 garment_season=garment_season,
                 llm_price_krw=llm_price_krw,
                 retail_price_krw=retail_price,
+                learned_multiplier=learning.learned_multiplier,
+                learned_sample_count=learning.sample_count,
+                learned_avg_days_to_sell=learning.learned_avg_days_to_sell,
+                learned_basis=learning.learned_basis,
                 vintage_tier=vintage_tier,
             )
             suggested_price: int | None = (
@@ -2254,6 +2546,10 @@ class NnosRuntime:
                 ),
                 "percentile_used": pricing_result.percentile_used,
                 "retail_anchor_warning": pricing_result.retail_anchor_warning,
+                "learned_multiplier": pricing_result.learned_multiplier,
+                "learned_sample_count": pricing_result.learned_sample_count,
+                "learned_avg_days_to_sell": pricing_result.learned_avg_days_to_sell,
+                "learned_basis": pricing_result.learned_basis,
             }
             # Only workroom-entered measurements have an approved provenance.
             measurements = (
@@ -2344,6 +2640,10 @@ class NnosRuntime:
                 )
             updated_ids.append(sku_id)
         return tuple(updated_ids)
+
+    def analyze_sku(self, sku_id: str) -> tuple[str, ...]:
+        """Analyze one SKU through the same learned-pricing path as the studio batch."""
+        return self.analyze_studio_skus((sku_id,))
 
     def save_studio_sku(
         self, sku_id: str, expected_lock_version: int, fields: dict[str, object]
@@ -3364,6 +3664,9 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             registry,
             cross_channel,
             dispatcher,
+            sold_signal_hook=lambda signal, sku: _snapshot_bunjang_sale_outcome(
+                db, signal, sku
+            ),
             sold_media_cleanup_hook=lambda: MediaVaultMaintenance(
                 db, storage
             ).cleanup_sold_media_vault(retention_days=7),

@@ -3047,6 +3047,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
                                 "status": status,
                                 "price_krw": price,
                                 "views": snapshot["bunjang_views"],
+                                "likes": snapshot["bunjang_likes"],
                                 "registered_at": snapshot[
                                     "bunjang_registered_at"
                                 ],

@@ -155,6 +155,9 @@ class MissionControlWindow(QMainWindow):
             bunjang_live_list_sync_command=(
                 runtime.sync_bunjang_live_listings if runtime is not None else None
             ),
+            record_sale_outcome_command=(
+                runtime.record_manual_sale_outcome if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
@@ -295,6 +298,8 @@ class MissionControlWindow(QMainWindow):
 
     def _select_view(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
+        if index == 5:
+            self.optimization.refresh()
         for button_index, button in enumerate(self.nav_buttons):
             button.setStyleSheet(
                 "background: #38383f;" if index == button_index else ""

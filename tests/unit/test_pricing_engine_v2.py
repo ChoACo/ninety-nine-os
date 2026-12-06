@@ -225,6 +225,80 @@ def test_high_end_low_retail_ratio_is_flagged_and_weighted_up() -> None:
     assert result.recommended_krw >= 60_000
 
 
+def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
+    low_estimate = BunjangPriceEstimate(
+        recommended_krw=16_000,
+        median_krw=16_000,
+        p25_krw=12_000,
+        p50_krw=16_000,
+        p75_krw=20_000,
+        sample_count=5,
+        source="bunjang_live",
+    )
+    floored = calculate_price_v2(
+        estimate=low_estimate,
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        learned_multiplier=0.85,
+        learned_sample_count=4,
+        learned_basis="brand_category_tier",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+    assert floored.recommended_krw == 15_000
+    assert floored.learned_multiplier == 0.85
+    assert floored.learned_sample_count == 4
+
+    vintage = calculate_price_v2(
+        estimate=replace(low_estimate, p25_krw=20_000, p50_krw=30_000),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="C",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        learned_multiplier=0.85,
+        vintage_tier="archive",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+    assert vintage.recommended_krw == 50_000
+
+    capped = calculate_price_v2(
+        estimate=_market_estimate(),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        retail_price_krw=30_000,
+        learned_multiplier=1.15,
+        learned_sample_count=4,
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+    assert capped.learned_multiplier == 1.15
+    assert capped.recommended_krw == 22_000
+
+    neutral = calculate_price_v2(
+        estimate=_market_estimate(),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        learned_multiplier=1.15,
+        learned_sample_count=2,
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+    assert neutral.learned_multiplier == 1.0
+    assert neutral.learned_sample_count == 2
+    assert neutral.recommended_krw == 40_000
+
+
 def test_market_tier_uses_brand_market_samples_and_ai_prior() -> None:
     assert resolve_market_tier(
         brand="PRADA", p50_krw=20_000, sample_count=5, ai_market_tier="MAINSTREAM"

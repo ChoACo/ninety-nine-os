@@ -684,6 +684,62 @@ class LedgerUnitOfWork:
                 enqueued_outbox_job_ids=tuple(enqueued_job_ids),
             )
 
+    def correct_sold_price(
+        self,
+        sku_id: str,
+        final_sold_price_krw: int,
+        *,
+        actor: str = "manual_sale_correction",
+    ) -> Sku:
+        """Audit a post-sale negotiated-price correction without re-opening inventory."""
+        if (
+            isinstance(final_sold_price_krw, bool)
+            or not isinstance(final_sold_price_krw, int)
+            or final_sold_price_krw <= 0
+        ):
+            raise ValueError("final_sold_price_krw must be a positive integer")
+        now_str = kst_now_iso()
+        correlation_id = generate_id("cor")
+        with self.db.write_transaction() as conn:
+            current = self._fetch_sku_or_raise(conn, sku_id)
+            if current.state != SkuState.SOLD:
+                raise InventoryAlreadyLockedError(
+                    f"SKU {sku_id} is not SOLD; sale price correction is not applicable"
+                )
+            previous_price = current.final_sold_price
+            cursor = conn.execute(
+                """
+                UPDATE skus
+                SET final_sold_price = ?, lock_version = lock_version + 1, updated_at = ?
+                WHERE sku_id = ? AND lock_version = ? AND state = ?;
+                """,
+                (
+                    final_sold_price_krw,
+                    now_str,
+                    sku_id,
+                    current.lock_version,
+                    SkuState.SOLD.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise OptimisticLockError(f"Concurrent sale correction detected on {sku_id}")
+            self._append_event(
+                conn,
+                sku_id=sku_id,
+                from_state=SkuState.SOLD,
+                to_state=SkuState.SOLD,
+                event_type="SKU_SOLD_PRICE_CORRECTED",
+                actor=actor,
+                correlation_id=correlation_id,
+                payload={
+                    "previous_final_sold_price_krw": previous_price,
+                    "final_sold_price_krw": final_sold_price_krw,
+                    "reason": "manual_sale_outcome_update",
+                },
+                created_at=now_str,
+            )
+            return self._fetch_sku_or_raise(conn, sku_id)
+
     def delete_or_liquidate_sku(
         self,
         sku_id: str,

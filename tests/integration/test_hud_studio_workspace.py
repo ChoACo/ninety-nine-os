@@ -4,13 +4,15 @@ import hashlib
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import Any
 
 from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QFileDialog, QLabel, QListWidget, QMessageBox
+from PyQt6.QtWidgets import QDialog, QFileDialog, QLabel, QListWidget, QMessageBox
 
+import nnos.hud.views.studio_workspace as studio_workspace_module
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.config.paths import StorageConfig
 from nnos.domain.entities import LiquidateTransitionCommand
@@ -40,6 +42,7 @@ from nnos.intelligence.grouping import group_images_by_capture_time
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -523,7 +526,7 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
     )
 
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    assert workspace.state_filter.count() == 5
+    assert workspace.state_filter.count() == 6
     workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
     assert {
         workspace.inventory_list.item(row).data(256)
@@ -2338,6 +2341,10 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["season_status"] == "SHOULDER"
     assert evidence["percentile_used"] == "P50"
     assert evidence["size_liquidity_factor"] == 1.0
+    assert evidence["learned_multiplier"] == 1.0
+    assert evidence["learned_sample_count"] == 0
+    assert evidence["learned_avg_days_to_sell"] is None
+    assert evidence["learned_basis"] == "none"
     assert market.calls[0]["brand"] == "Test Brand"
     assert market.calls[0]["category"] == "코트"
 
@@ -2364,6 +2371,9 @@ def test_studio_price_evidence_displays_v2_pricing_reasoning(
                 "season_status": "PEAK",
                 "retail_price_krw": 290_000,
                 "defer_markdown_until_season": False,
+                "learned_multiplier": 1.04,
+                "learned_sample_count": 12,
+                "learned_basis": "brand_category_tier",
             },
         },
     )
@@ -2371,9 +2381,90 @@ def test_studio_price_evidence_displays_v2_pricing_reasoning(
 
     assert workspace.price_evidence_label.text() == (
         "추천가 58,000원 · 고가 · 상태 A+ (P75) · 제철 · 신품가 참고 290,000원"
+        " · 자체학습 +4% (판매 12건)"
     )
     workspace.close()
     _ = qapp
+
+
+def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "MANUAL-SALE")
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    for state in (SkuState.ANALYZED, SkuState.LISTED):
+        uow.transition_sku_state(
+            sku_id,
+            state,
+            event_type=f"TEST_{state.value}",
+            actor="studio_test",
+        )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    runtime.unit_of_work = uow
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        record_sale_outcome_command=runtime.record_manual_sale_outcome,
+    )
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, sku_id))
+    replies = iter(
+        (
+            ("DIRECT_CHAT", 27_000, "채팅 네고"),
+            ("KARROT", 26_000, "사후 네고가 수정"),
+        )
+    )
+
+    def accept_dialog(dialog: Any) -> int:
+        channel, price, notes = next(replies)
+        dialog.price_input.setValue(price)
+        dialog.channel_input.setCurrentIndex(dialog.channel_input.findData(channel))
+        dialog.notes_input.setText(notes)
+        return QDialog.DialogCode.Accepted.value
+
+    monkeypatch.setattr(
+        studio_workspace_module._SaleOutcomeDialog, "exec", accept_dialog
+    )  # type: ignore[attr-defined]
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+
+    workspace.record_sale_outcome_button.click()
+
+    outcomes = SaleOutcomeRepository(ledger_db).list_sale_outcomes()  # type: ignore[arg-type]
+    sold = SkuRepository(ledger_db).get_sku(sku_id)  # type: ignore[arg-type]
+    assert sold is not None
+    assert sold.state == SkuState.SOLD
+    assert sold.final_sold_price == 27_000
+    assert len(outcomes) == 1
+    first = outcomes[0]
+    assert first.source == "MANUAL_CONFIRM"
+    assert first.channel_code == "DIRECT_CHAT"
+    assert first.initial_list_price_krw == 25_000
+    assert first.final_sold_price_krw == 27_000
+    assert first.notes == "채팅 네고"
+    first_outcome_id = first.outcome_id
+    first_sold_at = first.sold_at
+    assert "실거래가 27,000원을 기록했습니다." in messages[-1]
+
+    workspace.record_sale_outcome_button.click()
+
+    corrected_outcomes = SaleOutcomeRepository(ledger_db).list_sale_outcomes()  # type: ignore[arg-type]
+    corrected = SkuRepository(ledger_db).get_sku(sku_id)  # type: ignore[arg-type]
+    assert corrected is not None
+    assert corrected.state == SkuState.SOLD
+    assert corrected.final_sold_price == 26_000
+    assert len(corrected_outcomes) == 1
+    updated = corrected_outcomes[0]
+    assert updated.outcome_id == first_outcome_id
+    assert updated.channel_code == "KARROT"
+    assert updated.initial_list_price_krw == 25_000
+    assert updated.final_sold_price_krw == 26_000
+    assert updated.notes == "사후 네고가 수정"
+    assert updated.sold_at == first_sold_at
+    assert "실거래가 26,000원을 기록했습니다." in messages[-1]
+    workspace.close()
+    _ = qapp
+
 
 
 def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(

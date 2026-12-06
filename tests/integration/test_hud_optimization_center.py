@@ -8,6 +8,7 @@ from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.optimization_repo import OptimizationProposalRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
@@ -131,5 +132,41 @@ def test_optimization_center_edits_and_approves_proposal_to_dirty_sku(
     }
     assert saved_proposal is not None and saved_proposal.status == "APPROVED"
     assert saved_proposal.proposed_payload["base_list_price_krw"] == 27_000
+    center.close()
+    _ = qapp
+
+
+def test_optimization_center_shows_learned_sale_summary(
+    qapp: object, ledger_db: object
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    sku = uow.register_sku(
+        sku_code="NN-OPT-SUMMARY",
+        content_uid="optimization-summary-content",
+        title="Brand 코트 M",
+        brand="Brand",
+        size="M",
+        category="코트",
+        base_list_price_krw=100_000,
+    )
+    SaleOutcomeRepository(ledger_db).upsert_sale_outcome(  # type: ignore[arg-type]
+        sku_id=sku.sku_id,
+        channel_code="BUNJANG",
+        brand="Brand",
+        category="코트",
+        market_tier="MAINSTREAM",
+        initial_list_price_krw=100_000,
+        final_sold_price_krw=90_000,
+        days_to_sell=9,
+        sold_at="2026-11-30T10:00:00+09:00",
+        source="BUNJANG_SYNC",
+    )
+
+    center = OptimizationCenter(ledger_db)  # type: ignore[arg-type]
+
+    assert center.learning_summary_label.text() == (
+        "📊 판매 학습 누적 1건 · 평균 판매소요일 9.0일 · "
+        "평균 실거래 실현율 90%"
+    )
     center.close()
     _ = qapp

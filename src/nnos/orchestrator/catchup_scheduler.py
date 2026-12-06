@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -43,6 +44,7 @@ from nnos.orchestrator.cross_channel_lock import (
 from nnos.transports.sleep_guard import PowerEvent
 
 DEFAULT_MIN_MARKDOWN_PRICE_KRW: int = 15_000
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +144,7 @@ class WakeCatchUpScheduler:
         archive_hook: Callable[[], object] | None = None,
         sold_media_cleanup_hook: Callable[[], object] | None = None,
         orphan_media_cleanup_hook: Callable[[], object] | None = None,
+        sold_signal_hook: Callable[[SoldSignal, Sku], object] | None = None,
         markdown_rules: tuple[MarkdownRule, ...] = DEFAULT_MARKDOWN_RULES,
         minimum_sale_price_krw: int = 10_000,
         reserve_buffer_days: int = 1,
@@ -168,6 +171,7 @@ class WakeCatchUpScheduler:
         self._archive_hook = archive_hook
         self._sold_media_cleanup_hook = sold_media_cleanup_hook
         self._orphan_media_cleanup_hook = orphan_media_cleanup_hook
+        self._sold_signal_hook = sold_signal_hook
         self._markdown_rules = tuple(sorted(markdown_rules, key=lambda rule: rule.after_days))
         self._minimum_sale_price_krw = minimum_sale_price_krw
         self._reserve_buffer_days = reserve_buffer_days
@@ -285,6 +289,13 @@ class WakeCatchUpScheduler:
             if outcome.duplicate_sale_conflict:
                 state["duplicate_sale_conflicts"].append(outcome.conflict_detail)
                 continue
+            if outcome.result is not None and self._sold_signal_hook is not None:
+                try:
+                    self._sold_signal_hook(signal, outcome.result.sku)
+                except Exception:
+                    logger.exception(
+                        "Sold-signal hook failed for %s", signal.remote_listing_id
+                    )
             self._drain(state, job_types=(OutboxJobType.DELIST,))
 
     def _step_2(self, now: str, _wake_epoch_id: str, state: dict[str, Any]) -> None:

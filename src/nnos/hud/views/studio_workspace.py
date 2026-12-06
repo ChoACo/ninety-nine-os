@@ -30,6 +30,8 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -81,6 +83,7 @@ RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 BatchBunjangCommand = Callable[..., object]
 ManualBunjangExportCommand = Callable[[list[str], Path], object]
+RecordSaleOutcomeCommand = Callable[[str, int, str, str], object]
 BunjangRecoveryImport = Callable[[Path], object]
 HideBunjangCommand = Callable[[list[str]], object]
 PushBunjangUpdatesCommand = Callable[..., object]
@@ -131,6 +134,57 @@ class _BackgroundTask(QThread):
             self.outcome.emit(False, f"{type(exc).__name__}: {exc}")
         else:
             self.outcome.emit(True, result)
+
+
+class _SaleOutcomeDialog(QDialog):
+    """Small optional form for manually confirming actual proceeds."""
+
+    def __init__(self, current_price_krw: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("판매 확정 · 실거래가 기록")
+        self.setMinimumWidth(380)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.price_input = QSpinBox()
+        self.price_input.setRange(1, 100_000_000)
+        self.price_input.setSingleStep(1_000)
+        self.price_input.setSuffix("원")
+        self.price_input.setValue(max(1, current_price_krw))
+        form.addRow("최종 실거래가", self.price_input)
+        self.channel_input = QComboBox()
+        for label, code in (
+            ("번개장터", "BUNJANG"),
+            ("채팅 네고", "DIRECT_CHAT"),
+            ("당근", "KARROT"),
+            ("후루츠", "FRUITS"),
+            ("밴드", "BAND"),
+            ("기타", "OTHER"),
+        ):
+            self.channel_input.addItem(label, code)
+        form.addRow("판매 채널", self.channel_input)
+        self.notes_input = QLineEdit()
+        self.notes_input.setPlaceholderText("선택 · 네고/판매 메모")
+        form.addRow("메모", self.notes_input)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def final_price_krw(self) -> int:
+        return self.price_input.value()
+
+    @property
+    def channel_code(self) -> str:
+        return str(self.channel_input.currentData())
+
+    @property
+    def notes(self) -> str:
+        return self.notes_input.text().strip()
 
 
 class _InventoryList(QListWidget):
@@ -207,6 +261,7 @@ _STATE_FILTERS = (
     ("작업 대기 (미등록)", "UNLISTED"),
     ("활성 재고 (등록 완료)", "LISTED_ACTIVE"),
     ("전체 활성", "ACTIVE"),
+    ("판매완료 · 실거래가 수정", SkuState.SOLD.value),
     ("폐기됨", SkuState.LIQUIDATED.value),
     ("번개 미반영 (수정됨)", "BUNJANG_DIRTY"),
 )
@@ -628,6 +683,7 @@ class StudioWorkspace(QWidget):
         set_bunjang_hidden_batch_command: SetBunjangHiddenBatchCommand | None = None,
         delete_bunjang_remote_command: DeleteBunjangRemoteCommand | None = None,
         bunjang_live_list_sync_command: BunjangLiveListSyncCommand | None = None,
+        record_sale_outcome_command: RecordSaleOutcomeCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -650,6 +706,7 @@ class StudioWorkspace(QWidget):
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
         self._bunjang_live_list_sync_command = bunjang_live_list_sync_command
+        self._record_sale_outcome_command = record_sale_outcome_command
         self._show_vton_controls = show_vton_controls
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
@@ -949,6 +1006,13 @@ class StudioWorkspace(QWidget):
             "QLabel#priceEvidence { color: #9a9aa2; font-size: 11px; padding-left: 2px; }"
         )
         form.addRow(self.price_evidence_label)
+        self.record_sale_outcome_button = QPushButton("💰 판매 확정 · 실거래가 기록")
+        self.record_sale_outcome_button.setToolTip(
+            "번개 동기화와 별도로 외부 판매/채팅 네고 실수령가를 선택 입력합니다."
+        )
+        self.record_sale_outcome_button.clicked.connect(self._record_sale_outcome)
+        self._job_buttons.append(self.record_sale_outcome_button)
+        form.addRow(self.record_sale_outcome_button)
 
         self.title_input = QLineEdit()
         self.brand_input = QLineEdit()
@@ -3015,6 +3079,23 @@ class StudioWorkspace(QWidget):
                     details.append("제철까지 마크다운 보류")
                 if evidence.get("retail_anchor_warning"):
                     details.append("신품가 대비 시세 저평가 확인")
+                learned_count = _non_negative_int(
+                    evidence.get("learned_sample_count")
+                )
+                learned_multiplier = evidence.get("learned_multiplier")
+                learned_basis = str(evidence.get("learned_basis") or "none")
+                if (
+                    learned_count is not None
+                    and learned_count >= 3
+                    and learned_basis != "none"
+                    and isinstance(learned_multiplier, (int, float))
+                    and not isinstance(learned_multiplier, bool)
+                ):
+                    percent = round((float(learned_multiplier) - 1.0) * 100)
+                    percent_text = f"{percent:+d}%" if percent else "0%"
+                    details.append(
+                        f"자체학습 {percent_text} (판매 {learned_count}건)"
+                    )
                 return " · ".join(details)
             market_recommended = _non_negative_int(evidence.get("recommended_krw"))
             if market_recommended is not None and market_recommended > 0:
@@ -3244,6 +3325,42 @@ class StudioWorkspace(QWidget):
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _record_sale_outcome(self, *_args: object) -> None:
+        sku = self._current_sku
+        if sku is None:
+            self.status_message.emit("판매 확정할 상품을 선택하세요.")
+            return
+        command = self._record_sale_outcome_command
+        if command is None:
+            self.status_message.emit("판매 확정 서비스가 연결되지 않았습니다.")
+            return
+        default_price = (
+            sku.final_sold_price
+            if sku.final_sold_price is not None and sku.final_sold_price > 0
+            else sku.base_list_price_krw
+        )
+        dialog = _SaleOutcomeDialog(default_price, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            command(
+                sku.sku_id,
+                dialog.final_price_krw,
+                dialog.channel_code,
+                dialog.notes,
+            )
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+            return
+        self.status_message.emit(
+            f"{sku.sku_code} 실거래가 {dialog.final_price_krw:,}원을 기록했습니다."
+        )
+        self.refresh()
+        refreshed = self._repository.get_sku(sku.sku_id)
+        if refreshed is not None:
+            self._current_sku = refreshed
+            self._bind_sku(refreshed)
 
     def _render_media(self) -> None:
         if self._preview_mode == "vton" and not any(

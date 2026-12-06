@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
 import threading
@@ -30,6 +31,7 @@ SeasonStatus = Literal["PEAK", "SHOULDER", "OFF_SEASON"]
 RETAIL_REQUEST_TIMEOUT_SECONDS = 3.0
 RETAIL_CIRCUIT_BREAKER_FAILURES = 3
 RETAIL_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
+MINIMUM_RECOMMENDED_PRICE_KRW = 15_000
 _HIGH_END_BRANDS = frozenset(
     {
         "ACNE STUDIOS",
@@ -136,6 +138,10 @@ class PricingEngineV2Result:
     defer_markdown_until_season: bool
     percentile_used: str
     retail_anchor_warning: str = ""
+    learned_multiplier: float = 1.0
+    learned_sample_count: int = 0
+    learned_avg_days_to_sell: float | None = None
+    learned_basis: str = "none"
 
 
 def _brand_key(value: object) -> str:
@@ -257,6 +263,10 @@ def calculate_price_v2(
     garment_season: str,
     llm_price_krw: int = 0,
     retail_price_krw: int | None = None,
+    learned_multiplier: float = 1.0,
+    learned_sample_count: int = 0,
+    learned_avg_days_to_sell: float | None = None,
+    learned_basis: str = "none",
     vintage_tier: object = "standard",
     now: datetime | None = None,
 ) -> PricingEngineV2Result:
@@ -296,7 +306,22 @@ def calculate_price_v2(
     elif season_status == "OFF_SEASON" and tier == "NON_MAINSTREAM":
         multiplier = 0.85
     defer_markdown = season_status == "OFF_SEASON" and tier == "HIGH_END"
-    price = market_price * factor * multiplier
+    safe_sample_count = (
+        max(0, int(learned_sample_count))
+        if isinstance(learned_sample_count, int)
+        and not isinstance(learned_sample_count, bool)
+        else 0
+    )
+    safe_learned_multiplier = (
+        float(learned_multiplier)
+        if isinstance(learned_multiplier, int | float)
+        and not isinstance(learned_multiplier, bool)
+        and math.isfinite(float(learned_multiplier))
+        and safe_sample_count >= 3
+        else 1.0
+    )
+    safe_learned_multiplier = min(1.15, max(0.85, safe_learned_multiplier))
+    price = market_price * factor * multiplier * safe_learned_multiplier
 
     retail_price = (
         retail_price_krw
@@ -323,19 +348,25 @@ def calculate_price_v2(
         anchor_warning = "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
 
     if price > 0:
-        price = protect_vintage_price(round(price), vintage_tier)
+        price = max(
+            protect_vintage_price(round(price), vintage_tier),
+            MINIMUM_RECOMMENDED_PRICE_KRW,
+        )
+    effective_floor = max(
+        protect_vintage_price(0, vintage_tier),
+        MINIMUM_RECOMMENDED_PRICE_KRW if price > 0 else 0,
+    )
     if retail_price is not None:
         cap_ratio = 0.85 if grade in {"S", "A+"} else 0.75
         cap = int(retail_price * cap_ratio // 1_000) * 1_000
-        vintage_floor = protect_vintage_price(0, vintage_tier)
-        if cap >= vintage_floor:
+        if cap >= effective_floor:
             price = min(price, cap)
-        elif vintage_floor > 0:
+        elif effective_floor > 0:
             anchor_warning = anchor_warning or "RETAIL_CAP_CONFLICTS_WITH_VINTAGE_FLOOR"
     recommended = _round_to_thousand(price)
     if retail_price is not None:
         cap = int(retail_price * (0.85 if grade in {"S", "A+"} else 0.75) // 1_000) * 1_000
-        if cap >= protect_vintage_price(0, vintage_tier):
+        if cap >= effective_floor:
             recommended = min(recommended, cap)
 
     return PricingEngineV2Result(
@@ -350,6 +381,16 @@ def calculate_price_v2(
         defer_markdown_until_season=defer_markdown,
         percentile_used=percentile,
         retail_anchor_warning=anchor_warning,
+        learned_multiplier=safe_learned_multiplier,
+        learned_sample_count=safe_sample_count,
+        learned_avg_days_to_sell=(
+            learned_avg_days_to_sell
+            if isinstance(learned_avg_days_to_sell, int | float)
+            and not isinstance(learned_avg_days_to_sell, bool)
+            and math.isfinite(float(learned_avg_days_to_sell))
+            else None
+        ),
+        learned_basis=str(learned_basis or "none"),
     )
 
 
@@ -441,6 +482,7 @@ RetailPriceClient = PublicWebRetailPriceClient
 __all__ = [
     "GarmentSeason",
     "MarketTier",
+    "MINIMUM_RECOMMENDED_PRICE_KRW",
     "PricingEngineV2Result",
     "PublicWebRetailPriceClient",
     "RetailPriceClient",
