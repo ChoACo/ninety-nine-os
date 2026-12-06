@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from typing import Any
 
-from nnos.channels.band.planner import next_weekdays, select_rotation_batch
+from nnos.channels.band.planner import next_band_reservation_datetime, select_rotation_batch
 from nnos.channels.base import SoldSignal
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.band_eligibility import evaluate_band_transfer_eligibility
@@ -190,9 +190,7 @@ class WakeCatchUpScheduler:
         now = self._normalize_kst(now_kst or self._clock())
         now_iso = now.isoformat(timespec="milliseconds")
         wake_epoch_id = f"{wake_reason.value}:{now_iso}"
-        target_plan_date = next_weekdays(
-            now.date() + timedelta(days=self._reserve_buffer_days), 1
-        )[0]
+        target_plan_date = next_band_reservation_datetime(now).date()
         report_state: dict[str, Any] = {
             "completed_steps": [],
             "errors": [],

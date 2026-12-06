@@ -11,19 +11,31 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from nnos.channels.band.planner import next_band_reservation_datetime
+from nnos.domain.entities import kst_now
+from nnos.domain.enums import GenderTarget
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
+from nnos.intelligence.band_disposal_selector import (
+    BandDisposalCandidate,
+    BandDisposalSelector,
+)
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.historical_sale_repo import HistoricalSaleRepository
 from nnos.ledger.optimization_repo import (
@@ -99,6 +111,7 @@ class OptimizationCenter(QWidget):
         approve_command: Callable[..., object] | None = None,
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
+        approve_band_disposal_command: Callable[..., object] | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(620)
@@ -111,14 +124,29 @@ class OptimizationCenter(QWidget):
         self._approve_command = approve_command
         self._reject_command = reject_command
         self._apply_approved_command = apply_approved_command
+        self._approve_band_disposal_command = approve_band_disposal_command
         self._entries: dict[str, OptimizationProposal] = {}
+        self._band_candidates: dict[str, BandDisposalCandidate] = {}
         self._active_task: _OptimizationTask | None = None
         self._task_handler: ResultHandler | None = None
         self._price_evidence_dialog: PriceEvidenceDialog | None = None
+        self._band_result_dialog: QMessageBox | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
+        self.subtabs = QTabWidget()
+        self.bunjang_tab = QWidget()
+        self.bunjang_layout = QVBoxLayout(self.bunjang_tab)
+        self.bunjang_layout.setContentsMargins(0, 0, 0, 0)
+        self.bunjang_layout.setSpacing(10)
+        self.subtabs.addTab(self.bunjang_tab, "📊 번개 가격 · 노출 제안")
+        self.band_tab = QWidget()
+        band_layout = QVBoxLayout(self.band_tab)
+        band_layout.setContentsMargins(8, 8, 8, 8)
+        band_layout.setSpacing(10)
+        self.subtabs.addTab(self.band_tab, "🏷 밴드 저가 처분 추천 (15~60벌)")
+        root.addWidget(self.subtabs)
         self.learning_summary_label = QLabel()
         self.learning_summary_label.setObjectName("salesLearningSummary")
         self.learning_summary_label.setWordWrap(True)
@@ -126,7 +154,7 @@ class OptimizationCenter(QWidget):
             "QLabel#salesLearningSummary { color: #9a9aa2; font-size: 11px; "
             "padding-left: 2px; }"
         )
-        root.addWidget(self.learning_summary_label)
+        self.bunjang_layout.addWidget(self.learning_summary_label)
         toolbar = QHBoxLayout()
         self.diagnose_button = QPushButton("🔍 전체 상품 진단 실행")
         self.diagnose_button.clicked.connect(self.run_diagnosis)
@@ -144,7 +172,7 @@ class OptimizationCenter(QWidget):
         self.apply_approved_button.clicked.connect(self.apply_approved)
         toolbar.addWidget(self.apply_approved_button)
         toolbar.addStretch(1)
-        root.addLayout(toolbar)
+        self.bunjang_layout.addLayout(toolbar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -212,9 +240,165 @@ class OptimizationCenter(QWidget):
         splitter.addWidget(panel)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 6)
-        root.addWidget(splitter, 1)
+        self.bunjang_layout.addWidget(splitter, 1)
+
+        band_header = QHBoxLayout()
+        self.band_schedule_label = QLabel()
+        self.band_schedule_label.setStyleSheet("font-size: 14px; font-weight: 650;")
+        band_header.addWidget(self.band_schedule_label)
+        band_header.addStretch(1)
+        self.generate_band_recommendations_button = QPushButton("🔍 밴드 처분 추천 생성")
+        self.generate_band_recommendations_button.clicked.connect(
+            self.generate_band_recommendations
+        )
+        band_header.addWidget(self.generate_band_recommendations_button)
+        band_layout.addLayout(band_header)
+        self.band_recommendation_summary = QLabel("추천을 생성해 주세요.")
+        band_layout.addWidget(self.band_recommendation_summary)
+        self.band_recommendation_table = QTableWidget(0, 8)
+        self.band_recommendation_table.setHorizontalHeaderLabels(
+            [
+                "선택",
+                "상품명",
+                "성별",
+                "등급",
+                "번개 현재가",
+                "경과일",
+                "경매 시작가",
+                "선정 사유",
+            ]
+        )
+        self.band_recommendation_table.setAlternatingRowColors(True)
+        self.band_recommendation_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        header = self.band_recommendation_table.horizontalHeader()
+        assert header is not None
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        self.band_recommendation_table.setColumnWidth(0, 52)
+        self.band_recommendation_table.setColumnWidth(2, 72)
+        self.band_recommendation_table.setColumnWidth(3, 72)
+        self.band_recommendation_table.setColumnWidth(4, 100)
+        self.band_recommendation_table.setColumnWidth(5, 72)
+        self.band_recommendation_table.setColumnWidth(6, 115)
+        band_layout.addWidget(self.band_recommendation_table, 1)
+        self.approve_band_reservations_button = QPushButton(
+            "🚀 선택 상품 밴드 예약 승인"
+        )
+        self.approve_band_reservations_button.clicked.connect(
+            self.approve_selected_band_reservations
+        )
+        self.approve_band_reservations_button.setEnabled(
+            self._approve_band_disposal_command is not None
+        )
+        band_layout.addWidget(self.approve_band_reservations_button)
+        self._update_band_schedule_label()
 
         self.refresh()
+
+    def _update_band_schedule_label(self) -> None:
+        now = kst_now()
+        target = next_band_reservation_datetime(now)
+        day_label = "오늘" if target.date() == now.date() else "익일"
+        self.band_schedule_label.setText(
+            f"예약 예정: {day_label} 10:00 · {target.date().isoformat()}"
+        )
+
+    def generate_band_recommendations(self) -> None:
+        """Refresh the low-price disposal shortlist from the ledger snapshot."""
+        self._update_band_schedule_label()
+        try:
+            recommendation = BandDisposalSelector(self._skus.db).recommend()
+        except Exception as exc:
+            self.status_message.emit(f"밴드 처분 추천 생성 실패: {type(exc).__name__}: {exc}")
+            return
+        self._band_candidates = {
+            item.sku_id: item for item in recommendation.candidates
+        }
+        table = self.band_recommendation_table
+        table.setRowCount(len(recommendation.candidates))
+        for row, candidate in enumerate(recommendation.candidates):
+            sku = candidate.sku
+            selection = QTableWidgetItem()
+            selection.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            selection.setCheckState(Qt.CheckState.Checked)
+            selection.setData(Qt.ItemDataRole.UserRole, candidate.sku_id)
+            table.setItem(row, 0, selection)
+            table.setItem(row, 1, QTableWidgetItem(sku.title or sku.sku_code))
+            table.setItem(row, 2, QTableWidgetItem(_gender_label(sku.gender_target)))
+            table.setItem(row, 3, QTableWidgetItem(candidate.market_tier))
+            table.setItem(
+                row,
+                4,
+                QTableWidgetItem(f"₩{sku.base_list_price_krw:,}"),
+            )
+            table.setItem(row, 5, QTableWidgetItem(f"{candidate.age_days}일"))
+            price_input = QSpinBox()
+            minimum, maximum = _band_disposal_price_range(sku.gender_target)
+            price_input.setRange(minimum, maximum)
+            price_input.setSingleStep(1_000)
+            price_input.setSuffix("원")
+            price_input.setValue(candidate.starting_price_krw)
+            table.setCellWidget(row, 6, price_input)
+            table.setItem(row, 7, QTableWidgetItem(candidate.reason))
+        self.band_recommendation_summary.setText(
+            f"처분 풀 {recommendation.eligible_pool_count}벌 중 "
+            f"{len(recommendation.candidates)}벌 추천"
+        )
+        self.approve_band_reservations_button.setEnabled(
+            bool(recommendation.candidates)
+            and self._approve_band_disposal_command is not None
+            and self._active_task is None
+        )
+
+    def approve_selected_band_reservations(self) -> None:
+        command = self._approve_band_disposal_command
+        if command is None:
+            self.status_message.emit("밴드 예약 승인 서비스가 연결되지 않았습니다.")
+            return
+        selected_prices: dict[str, int] = {}
+        for row in range(self.band_recommendation_table.rowCount()):
+            selection = self.band_recommendation_table.item(row, 0)
+            if selection is None or selection.checkState() != Qt.CheckState.Checked:
+                continue
+            sku_id = str(selection.data(Qt.ItemDataRole.UserRole) or "")
+            price_input = self.band_recommendation_table.cellWidget(row, 6)
+            if sku_id and isinstance(price_input, QSpinBox):
+                selected_prices[sku_id] = price_input.value()
+        if not selected_prices:
+            self.status_message.emit("예약 승인할 상품을 하나 이상 선택해 주세요.")
+            return
+        self._start_task(
+            f"선택 상품 {len(selected_prices)}벌 밴드 예약 큐 등록 중...",
+            lambda: command(selected_prices),
+            self._finish_band_approval,
+        )
+
+    def _finish_band_approval(self, result: object) -> None:
+        if not isinstance(result, Mapping):
+            self.status_message.emit(f"밴드 예약 큐 결과를 확인할 수 없습니다: {result}")
+            return
+        queued = result.get("queued_count", 0)
+        skipped = result.get("skipped_count", 0)
+        scheduled = str(result.get("scheduled_for_kst") or "예약 일시 미제공")
+        self.generate_band_recommendations()
+        self.status_message.emit(
+            f"밴드 처분 예약 승인 완료 · 큐 등록 {queued}건 · 건너뜀 {skipped}건"
+        )
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("밴드 처분 예약 승인 결과")
+        dialog.setText(
+            f"예약 기준: {scheduled}\n큐 등록: {queued}건\n건너뜀: {skipped}건"
+        )
+        dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._band_result_dialog = dialog
+        dialog.open()
 
     def refresh_pending_count(self) -> None:
         self.pending_count_changed.emit(self._proposals.pending_count())
@@ -561,6 +745,12 @@ class OptimizationCenter(QWidget):
         self.apply_approved_button.setEnabled(
             enabled and self._apply_approved_command is not None
         )
+        self.generate_band_recommendations_button.setEnabled(enabled)
+        self.approve_band_reservations_button.setEnabled(
+            enabled
+            and self._approve_band_disposal_command is not None
+            and self.band_recommendation_table.rowCount() > 0
+        )
         if not enabled:
             self.approve_button.setEnabled(False)
             self.apply_now_button.setEnabled(False)
@@ -584,6 +774,21 @@ def _format_tags(value: object) -> str:
     if isinstance(value, (list, tuple)):
         return ", ".join(str(item) for item in value)
     return ""
+
+
+def _band_disposal_price_range(gender_target: GenderTarget) -> tuple[int, int]:
+    if gender_target in {GenderTarget.WOMEN, GenderTarget.KIDS}:
+        return 3_000, 7_000
+    return 7_000, 10_000
+
+
+def _gender_label(gender_target: GenderTarget) -> str:
+    return {
+        GenderTarget.MEN: "남성",
+        GenderTarget.WOMEN: "여성",
+        GenderTarget.KIDS: "아동",
+        GenderTarget.UNISEX: "공용",
+    }[gender_target]
 
 
 __all__ = ["OptimizationCenter"]

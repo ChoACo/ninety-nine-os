@@ -11,13 +11,16 @@ import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from nnos.budget.governor import BudgetGovernor
 from nnos.channels.band.adapter import BandAdapter
-from nnos.channels.band.planner import next_band_schedule
+from nnos.channels.band.planner import (
+    next_band_reservation_datetime,
+    next_band_schedule,
+)
 from nnos.channels.base import (
     ChannelAdapter,
     MutationOutcome,
@@ -52,8 +55,10 @@ from nnos.domain.entities import (
     kst_now_iso,
 )
 from nnos.domain.enums import (
+    BandRotationStatus,
     BudgetBucket,
     ChannelCode,
+    GenderTarget,
     ListingStatus,
     MediaRole,
     OutboxJobStatus,
@@ -93,6 +98,7 @@ from nnos.gpu.studio.vton_fashn_fal import (
 )
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.gpu.worker import LocalGPUWorker, LocalPerceptionResult
+from nnos.intelligence.band_disposal_selector import BandDisposalSelector
 from nnos.intelligence.bunjang_market_pricing import (
     BunjangMarketPriceClient,
     BunjangPriceEstimate,
@@ -157,6 +163,12 @@ from nnos.transports.web_cdp import (
 logger = logging.getLogger(__name__)
 _BUNJANG_FOLDER_NAME = re.compile(r"^(\d+)_(.+)$")
 _BUNJANG_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _band_disposal_price_range(gender_target: GenderTarget) -> tuple[int, int]:
+    if gender_target in {GenderTarget.WOMEN, GenderTarget.KIDS}:
+        return 3_000, 7_000
+    return 7_000, 10_000
 
 
 def _recovery_image_sort_key(path: Path) -> tuple[tuple[int, object], ...]:
@@ -3673,6 +3685,137 @@ class NnosRuntime:
             raise RuntimeError("이 채널은 전용 WebCDP Chrome 로그인을 지원하지 않습니다.")
         opened = transport.open(background=False)
         return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
+
+    def approve_band_disposal_reservations(
+        self,
+        starting_prices: dict[str, int],
+        *,
+        now_kst: datetime | None = None,
+    ) -> dict[str, object]:
+        """Persist approved disposal prices and enqueue BAND reservation jobs.
+
+        This is intentionally a queue-only operation: the existing outbox
+        dispatcher and BandAdapter retain responsibility for remote submission,
+        comment protection, and reconciliation.
+        """
+        if not starting_prices:
+            return {"queued_count": 0, "skipped_count": 0, "scheduled_for_kst": None}
+        now = now_kst or kst_now()
+        target = next_band_reservation_datetime(now)
+        recommendation = BandDisposalSelector(self.db, clock=now).recommend()
+        candidates = {item.sku_id: item for item in recommendation.candidates}
+        unknown = sorted(set(starting_prices) - set(candidates))
+        if unknown:
+            raise ValueError(
+                "밴드 처분 대상에서 제외되었거나 최신 추천에 없는 상품: "
+                + ", ".join(unknown)
+            )
+
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        rotations = BandRotationRepository(self.db)
+        outbox = OutboxRepository(self.db)
+        queued_ids: list[str] = []
+        base_now = now.isoformat(timespec="milliseconds")
+        with self.db.write_transaction():
+            for index, (sku_id, price) in enumerate(starting_prices.items()):
+                candidate = candidates[sku_id]
+                minimum, maximum = _band_disposal_price_range(candidate.sku.gender_target)
+                if (
+                    isinstance(price, bool)
+                    or not isinstance(price, int)
+                    or not minimum <= price <= maximum
+                ):
+                    raise ValueError(
+                        f"{sku_id} 경매 시작가는 {minimum:,}~{maximum:,}원이어야 합니다."
+                    )
+                sku = repository.get_sku(sku_id)
+                if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                    raise ValueError(f"예약할 수 없는 상품 상태입니다: {sku_id}")
+                repository.update_sku(
+                    sku_id,
+                    expected_lock_version=sku.lock_version,
+                    band_list_price_krw=price,
+                )
+
+                scheduled = target + timedelta(minutes=index * 10)
+                account_id = "default" if index % 2 == 0 else "slot2"
+                body = (
+                    f"🏷 저가 처분 경매\n{sku.title}\n"
+                    f"경매 시작가 ₩{price:,}\n"
+                    f"상태: {sku.condition_grade}\n댓글로 입찰해 주세요."
+                )
+                payload: dict[str, Any] = {
+                    "price_krw": price,
+                    "scheduled_for_kst": scheduled.isoformat(timespec="seconds"),
+                    "title": sku.title,
+                    "body": body,
+                    "extra_payload": {"disposal_sale": True},
+                }
+                listing = listings.create_listing(
+                    sku_id=sku_id,
+                    channel_code=ChannelCode.BAND,
+                    account_id=account_id,
+                    listed_price_krw=price,
+                    listing_status=ListingStatus.DRAFT,
+                    channel_payload=payload,
+                )
+                job, _created = outbox.enqueue(
+                    idempotency_key=f"band-disposal:{sku_id}:{target.date().isoformat()}",
+                    job_type=OutboxJobType.PUBLISH,
+                    sku_id=sku_id,
+                    listing_id=listing.listing_id,
+                    channel_code=ChannelCode.BAND,
+                    account_id=account_id,
+                    priority=PRIORITY_PUBLISH,
+                    payload=payload,
+                    now=base_now,
+                )
+                current_rotation = rotations.get_rotation(sku_id)
+                exposure_count = (
+                    current_rotation.exposure_count + 1 if current_rotation is not None else 1
+                )
+                first_posted_at = (
+                    current_rotation.first_posted_at
+                    if current_rotation is not None and current_rotation.first_posted_at
+                    else scheduled.isoformat(timespec="seconds")
+                )
+                rotation_fields: dict[str, object] = {
+                    "rotation_status": BandRotationStatus.SCHEDULED,
+                    "next_account_slot": "slot2" if account_id == "default" else "default",
+                    "exposure_count": exposure_count,
+                    "first_posted_at": first_posted_at,
+                    "last_posted_at": scheduled.isoformat(timespec="seconds"),
+                    "cooldown_until_kst": (scheduled + timedelta(days=2)).isoformat(
+                        timespec="seconds"
+                    ),
+                    "expires_at_kst": (scheduled + timedelta(days=14)).isoformat(
+                        timespec="seconds"
+                    ),
+                    "band_body_text": body,
+                }
+                if current_rotation is None:
+                    rotations.create_rotation(
+                        sku_id,
+                        rotation_status=BandRotationStatus.SCHEDULED,
+                        next_account_slot=str(rotation_fields["next_account_slot"]),
+                        exposure_count=exposure_count,
+                        first_posted_at=first_posted_at,
+                        last_posted_at=str(rotation_fields["last_posted_at"]),
+                        cooldown_until_kst=str(rotation_fields["cooldown_until_kst"]),
+                        expires_at_kst=str(rotation_fields["expires_at_kst"]),
+                        band_body_text=body,
+                    )
+                else:
+                    rotations.update_rotation(sku_id, now=base_now, **rotation_fields)
+                queued_ids.append(job.job_id)
+
+        return {
+            "queued_count": len(queued_ids),
+            "skipped_count": 0,
+            "job_ids": tuple(queued_ids),
+            "scheduled_for_kst": target.isoformat(timespec="seconds"),
+        }
 
     def prepare_channel_listing(self, sku_id: str, channel: str) -> str:
         """Queue and dispatch one operator-requested listing via its real adapter."""

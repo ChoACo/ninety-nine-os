@@ -73,6 +73,9 @@ def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
             badge.text() == "SUCCEEDED"
             for _label, badge in window.dashboard.checkpoint_rows.values()
         )
+        assert window.dashboard.checkpoint_rows[
+            "BAND_NEXT_DAY_10AM_RESERVE"
+        ][0].text() == "익일 10:00 밴드 예약 · 2026-12-02"
         assert window.dashboard.catchup_button.isEnabled()
         assert window.budget_bars["intake"].value() == 80
         assert window.budget_bars["ops"].value() == 100

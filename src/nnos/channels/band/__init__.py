@@ -32,6 +32,8 @@ from nnos.channels.band.planner import (
     PendingBandJob,
     PlannedSlot,
     RotationPlan,
+    next_band_reservation_datetime,
+    next_band_schedule,
     next_weekdays,
     select_rotation_batch,
 )
@@ -75,6 +77,8 @@ __all__ = [
     "canonicalize_post_url",
     "format_band_listing_body",
     "has_my_posts_boundaries",
+    "next_band_reservation_datetime",
+    "next_band_schedule",
     "next_weekdays",
     "normalize_post_lines",
     "parse_my_posts_html",

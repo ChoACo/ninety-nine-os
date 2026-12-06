@@ -36,7 +36,7 @@ _CHECKPOINT_LABELS = {
     "SYNC_SOLD_ALL": "전 채널 판매 동기화",
     "LIQUIDATE_14D": "14일 경과 재고 정리",
     "PRICE_MARKDOWN": "가격 인하",
-    "BAND_NEXT_DAY_10AM_RESERVE": "익일 10:00 밴드 예약",
+    "BAND_NEXT_DAY_10AM_RESERVE": "밴드 10:00 예약",
     "IDLE_MAINTENANCE": "유휴 정비",
 }
 _TIER_LABELS = {
@@ -255,12 +255,16 @@ class DashboardView(QWidget):
             status = checkpoint.status
             detail = checkpoint.detail.strip() if status == "FAILED" else ""
             if key == "BAND_NEXT_DAY_10AM_RESERVE" and checkpoint.succeeded:
-                date_suffix = (
-                    f" · {checkpoint.last_planned_for_date}"
-                    if checkpoint.last_planned_for_date
-                    else ""
-                )
-                label_text = f"{_CHECKPOINT_LABELS[key]}{date_suffix}"
+                planned_date = checkpoint.last_planned_for_date
+                if planned_date:
+                    day_label = (
+                        "오늘"
+                        if planned_date == snapshot.captured_at.date().isoformat()
+                        else "익일"
+                    )
+                    label_text = f"{day_label} 10:00 밴드 예약 · {planned_date}"
+                else:
+                    label_text = _CHECKPOINT_LABELS[key]
             else:
                 label_text = _CHECKPOINT_LABELS[key]
             if detail:

@@ -191,6 +191,9 @@ class MissionControlWindow(QMainWindow):
             apply_approved_command=(
                 runtime.apply_approved_optimization_proposals if runtime is not None else None
             ),
+            approve_band_disposal_command=(
+                runtime.approve_band_disposal_reservations if runtime is not None else None
+            ),
         )
         self.stack.addWidget(self.dashboard)
         self.stack.addWidget(self.inventory_matrix)

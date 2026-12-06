@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
 
 from nnos.domain.entities import KST, BandRotation, kst_now
@@ -90,9 +90,20 @@ def next_weekdays(start: date, count: int) -> list[date]:
 
 
 def next_band_schedule(now: datetime | None = None) -> str:
-    """Return the next weekday 10:00 KST slot used by intake and rotation planning."""
+    """Return the next reservable 10:00 KST slot (30-minute minimum lead time)."""
     candidate = _default_start(now)
     return candidate.isoformat(timespec="seconds")
+
+
+def next_band_reservation_datetime(now: datetime | None = None) -> datetime:
+    """Choose today when 10:00 is at least 30 minutes away, otherwise tomorrow."""
+    current = _as_kst(now) if now is not None else kst_now()
+    if current is None:
+        current = kst_now()
+    today_slot = datetime.combine(current.date(), time(hour=10), tzinfo=KST)
+    if current + timedelta(minutes=30) <= today_slot:
+        return today_slot
+    return today_slot + timedelta(days=1)
 
 
 def select_rotation_batch(
@@ -293,18 +304,7 @@ def _date_of(value: datetime | str | None) -> date | None:
 
 
 def _default_start(now: datetime | None = None) -> datetime:
-    current = _as_kst(now) if now is not None else kst_now()
-    if current is None:
-        current = kst_now()
-    candidate = (current + timedelta(days=1)).replace(
-        hour=10,
-        minute=0,
-        second=0,
-        microsecond=0,
-    )
-    while candidate.weekday() >= 5:
-        candidate += timedelta(days=1)
-    return candidate
+    return next_band_reservation_datetime(now)
 
 
 def _expiry_date(item: BandRotation, expire_days: int) -> date | None:
@@ -369,5 +369,6 @@ __all__ = [
     "RotationPlan",
     "next_weekdays",
     "next_band_schedule",
+    "next_band_reservation_datetime",
     "select_rotation_batch",
 ]

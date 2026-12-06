@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-from nnos.channels.band.planner import next_band_schedule
+from nnos.channels.band.planner import next_weekdays
 from nnos.channels.base import (
     MutationOutcome,
     PublishOutcome,
@@ -176,7 +176,8 @@ class OutboxDispatcher:
                     and bool(outcome.channel_payload.get("capacity_full"))
                 ):
                     dispatch_time = datetime.fromisoformat(now)
-                    scheduled = datetime.fromisoformat(next_band_schedule(dispatch_time))
+                    next_weekday = next_weekdays(dispatch_time.date() + timedelta(days=1), 1)[0]
+                    scheduled = datetime.combine(next_weekday, time(hour=10), tzinfo=KST)
                     self._outbox.defer_job(
                         job.job_id,
                         scheduled_for_kst=scheduled.isoformat(timespec="seconds"),

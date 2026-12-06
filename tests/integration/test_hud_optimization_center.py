@@ -1,14 +1,20 @@
 from __future__ import annotations
 
-from PyQt6.QtCore import QTimer
+from datetime import datetime
+
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QSpinBox
 
 from nnos.bootstrap import NnosRuntime
-from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.channels.band.planner import next_band_reservation_datetime
+from nnos.domain.entities import KST
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, OutboxJobType, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.optimization_repo import OptimizationProposalRepository
+from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
@@ -30,6 +36,8 @@ def test_mission_control_inserts_inventory_matrix_before_studio_and_optimization
     assert window.stack.widget(2) is window.studio
     assert window.stack.widget(6) is window.optimization
     assert window.optimization.force_diagnose_button.text() == "⚡ 강제 진단 (수정일 무시)"
+    assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
+    assert window.optimization.subtabs.tabText(1) == "🏷 밴드 저가 처분 추천 (15~60벌)"
     window.close()
     _ = qapp
 
@@ -224,5 +232,92 @@ def test_optimization_center_shows_learned_sale_summary(qapp: object, ledger_db:
         "📊 판매 학습 누적 1건 (OS 1건 · 과거 이력 0건) · "
         "OS 평균 판매소요일 9.0일 · OS 평균 실현율 90%"
     )
+    center.close()
+    _ = qapp
+
+
+def test_band_disposal_tab_queues_only_selected_skus_and_persists_edited_price(
+    qapp: object, ledger_db: object
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    sku_repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku_ids: dict[str, str] = {}
+    for suffix, gender in (("WOMAN", GenderTarget.WOMEN), ("MAN", GenderTarget.MEN)):
+        sku = uow.register_sku(
+            sku_code=f"NN-BAND-APPROVAL-{suffix}",
+            content_uid=f"band-approval-{suffix}",
+            title=f"처분 추천 {suffix}",
+            gender_target=gender,
+            category="상의",
+            base_list_price_krw=30_000,
+        )
+        for state in (SkuState.PHOTOGRAPHED, SkuState.ANALYZED, SkuState.LISTED):
+            uow.transition_sku_state(
+                sku.sku_id,
+                state,
+                event_type=f"TEST_{state.value}",
+                actor="band_disposal_test",
+            )
+        current = sku_repository.get_sku(sku.sku_id)
+        assert current is not None
+        sku_repository.update_sku(
+            sku.sku_id,
+            expected_lock_version=current.lock_version,
+            attributes={"market_tier": "NON_MAINSTREAM", "bunjang_views": 0},
+        )
+        sku_ids[suffix] = sku.sku_id
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    fixed_now = datetime(2026, 12, 7, 7, 24, tzinfo=KST)
+    center = OptimizationCenter(
+        ledger_db,  # type: ignore[arg-type]
+        approve_band_disposal_command=lambda prices: runtime.approve_band_disposal_reservations(
+            prices, now_kst=fixed_now
+        ),
+    )
+    center.subtabs.setCurrentIndex(1)
+    center.generate_band_recommendations()
+    assert center.band_recommendation_table.rowCount() == 2
+
+    for row in range(center.band_recommendation_table.rowCount()):
+        selection = center.band_recommendation_table.item(row, 0)
+        assert selection is not None
+        sku_id = str(selection.data(Qt.ItemDataRole.UserRole))
+        selection.setCheckState(
+            Qt.CheckState.Checked
+            if sku_id == sku_ids["WOMAN"]
+            else Qt.CheckState.Unchecked
+        )
+        if sku_id == sku_ids["WOMAN"]:
+            price = center.band_recommendation_table.cellWidget(row, 6)
+            assert isinstance(price, QSpinBox)
+            price.setValue(4_000)
+
+    center.approve_band_reservations_button.click()
+    for _ in range(500):
+        QTest.qWait(10)
+        if center._active_task is None:
+            break
+    else:
+        raise AssertionError("Band disposal reservation approval did not finish")
+
+    selected = sku_repository.get_sku(sku_ids["WOMAN"])
+    unselected = sku_repository.get_sku(sku_ids["MAN"])
+    assert selected is not None and selected.band_list_price_krw == 4_000
+    assert unselected is not None and unselected.band_list_price_krw == 0
+    jobs = [
+        job
+        for job in OutboxRepository(ledger_db).list_jobs()
+        if job.channel_code == ChannelCode.BAND and job.job_type == OutboxJobType.PUBLISH
+    ]
+    assert len(jobs) == 1
+    assert jobs[0].sku_id == sku_ids["WOMAN"]
+    assert jobs[0].payload["price_krw"] == 4_000
+    assert jobs[0].payload["scheduled_for_kst"] == (
+        next_band_reservation_datetime(fixed_now).isoformat(timespec="seconds")
+    )
+    assert center._band_result_dialog is not None
+    center._band_result_dialog.close()
     center.close()
     _ = qapp
