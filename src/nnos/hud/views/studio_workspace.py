@@ -68,6 +68,7 @@ from nnos.domain.media_order import (
 from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
+from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
@@ -718,6 +719,7 @@ class StudioWorkspace(QWidget):
         self._selected_media: SkuMedia | None = None
         self._preview_mode = "original"
         self._ai_recommended_price: int | None = None
+        self._price_evidence_dialog: PriceEvidenceDialog | None = None
         self._inventory_cards: dict[str, _InventoryCard] = {}
         self._inventory_items: dict[str, QListWidgetItem] = {}
         self._filmstrip_widgets: dict[str, _FilmstripThumbnail] = {}
@@ -990,6 +992,14 @@ class StudioWorkspace(QWidget):
         self.ai_price_button.clicked.connect(self.apply_ai_recommended_price)
         self.ai_price_button.setToolTip("마지막 AI 분석에서 저장한 추천 가격을 적용합니다.")
         price_row.addWidget(self.ai_price_button)
+        self.price_evidence_button = QPushButton("📊 가격 산정 근거")
+        self.price_evidence_button.setObjectName("priceEvidenceButton")
+        self.price_evidence_button.setToolTip(
+            "저장된 국내 시세 매물과 단계별 가격 산출 근거를 확인합니다."
+        )
+        self.price_evidence_button.clicked.connect(self.show_price_evidence)
+        self.price_evidence_button.setEnabled(False)
+        price_row.addWidget(self.price_evidence_button)
         for amount, label in ((-5_000, "-5천"), (-1_000, "-1천"), (1_000, "+1천"), (5_000, "+5천")):
             button = QPushButton(label)
             button.clicked.connect(
@@ -3012,6 +3022,7 @@ class StudioWorkspace(QWidget):
             str(evidence.get("query") or "") if isinstance(evidence, Mapping) else ""
         )
         self.ai_price_button.setEnabled(self._ai_recommended_price is not None)
+        self.price_evidence_button.setEnabled(isinstance(evidence, Mapping))
         self.ai_price_button.setText(
             "AI 추천가 적용" if self._ai_recommended_price is not None else "AI 추천가"
         )
@@ -3205,6 +3216,17 @@ class StudioWorkspace(QWidget):
             return
         self.price_input.setValue(self._ai_recommended_price)
         self.status_message.emit(f"AI 추천가 {self._ai_recommended_price:,}원을 적용했습니다.")
+
+    def show_price_evidence(self, *_args: object) -> None:
+        sku = self._current_sku
+        if sku is None:
+            return
+        evidence = sku.attributes.get("bunjang_price_evidence")
+        if not isinstance(evidence, Mapping):
+            return
+        dialog = PriceEvidenceDialog(evidence, self)
+        self._price_evidence_dialog = dialog
+        dialog.exec()
 
     def _update_readiness_badges(self, sku: Sku | None = None) -> None:
         current = sku or self._current_sku

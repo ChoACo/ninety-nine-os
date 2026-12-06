@@ -142,6 +142,7 @@ class PricingEngineV2Result:
     learned_sample_count: int = 0
     learned_avg_days_to_sell: float | None = None
     learned_basis: str = "none"
+    pricing_steps: tuple[dict[str, object], ...] = ()
 
 
 def _brand_key(value: object) -> str:
@@ -291,6 +292,16 @@ def calculate_price_v2(
     if market_price <= 0:
         market_price = max(0, llm_price_krw) or median
 
+    p50_price = estimate.p50_krw or estimate.median_krw
+    p75_clamped = (
+        estimate.sample_count >= 3
+        and grade in {"S", "A+"}
+        and p50_price > 0
+        and estimate.p75_krw > p50_price * 1.6
+    )
+    if p75_clamped:
+        market_price = min(estimate.p75_krw, round(p50_price * 1.35))
+
     factor = size_liquidity_factor(size, gender_target)
     effective_now = (now or datetime.now(KST)).astimezone(KST)
     season = str(garment_season or "ALL_SEASON").strip().upper()
@@ -321,7 +332,10 @@ def calculate_price_v2(
         else 1.0
     )
     safe_learned_multiplier = min(1.15, max(0.85, safe_learned_multiplier))
-    price = market_price * factor * multiplier * safe_learned_multiplier
+    size_adjusted_price = market_price * factor
+    seasonal_adjusted_price = size_adjusted_price * multiplier
+    learned_adjusted_price = seasonal_adjusted_price * safe_learned_multiplier
+    price = learned_adjusted_price
 
     retail_price = (
         retail_price_krw
@@ -347,6 +361,46 @@ def calculate_price_v2(
         price = max(price, round(retail_price * 0.12), weighted)
         anchor_warning = "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
 
+    tier_labels = {
+        "NON_MAINSTREAM": "비주류",
+        "MAINSTREAM": "주류",
+        "HIGH_END": "고가",
+    }
+    season_labels = {"PEAK": "제철", "SHOULDER": "환절기", "OFF_SEASON": "역시즌"}
+    grade_percentile = f"{percentile}"
+    if estimate.sample_count >= 3:
+        base_basis = (
+            f"국내 시세 {grade_percentile} · 표본 {estimate.sample_count}건 · "
+            f"판매완료 {estimate.sold_count}건"
+        )
+        if p75_clamped:
+            base_basis += f" · 이상 분포 방어 P75→P50×1.35 ({market_price:,}원)"
+    else:
+        base_basis = f"국내 표본 부족 · 글로벌 AI 추정가 {market_price:,}원"
+    avg_days = (
+        f" · 평균 {learned_avg_days_to_sell:.1f}일"
+        if isinstance(learned_avg_days_to_sell, int | float)
+        and not isinstance(learned_avg_days_to_sell, bool)
+        and math.isfinite(float(learned_avg_days_to_sell))
+        else ""
+    )
+    if retail_price is None:
+        retail_basis = "신품 참고가 없음 · 상한 캡/저평가 보정 미적용"
+    else:
+        cap_ratio = 0.85 if grade in {"S", "A+"} else 0.75
+        cap_price = int(retail_price * cap_ratio // 1_000) * 1_000
+        anchor_action = (
+            "저평가 보정 발동"
+            if anchor_warning == "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
+            else "저평가 보정 미발동"
+        )
+        retail_basis = (
+            f"신품 참고가 {retail_price:,}원 · 상한 {cap_ratio:.0%} "
+            f"({cap_price:,}원) · {anchor_action}"
+        )
+        if anchor_warning:
+            retail_basis += f" · {anchor_warning}"
+
     if price > 0:
         price = max(
             protect_vintage_price(round(price), vintage_tier),
@@ -368,6 +422,49 @@ def calculate_price_v2(
         cap = int(retail_price * (0.85 if grade in {"S", "A+"} else 0.75) // 1_000) * 1_000
         if cap >= effective_floor:
             recommended = min(recommended, cap)
+
+    pricing_steps: tuple[dict[str, object], ...] = (
+        {
+            "stage": "기준가",
+            "basis": base_basis,
+            "amount_krw": int(market_price),
+        },
+        {
+            "stage": "사이즈 유동성",
+            "basis": f"사이즈 {size or '미지정'} · 계수 {factor:.2f}×",
+            "amount_krw": int(round(size_adjusted_price)),
+        },
+        {
+            "stage": "계절성 · 3-Tier",
+            "basis": (
+                f"{tier_labels[tier]} × {season_labels[season_status]} · "
+                f"계수 {multiplier:.2f}×"
+            ),
+            "amount_krw": int(round(seasonal_adjusted_price)),
+        },
+        {
+            "stage": "자체 판매학습",
+            "basis": (
+                f"계수 {safe_learned_multiplier:.2f}× · "
+                f"표본 {safe_sample_count}건{avg_days} · 기준 {learned_basis or 'none'}"
+            ),
+            "amount_krw": int(round(learned_adjusted_price)),
+        },
+        {
+            "stage": "신품가 앵커",
+            "basis": retail_basis,
+            "amount_krw": int(round(price)),
+        },
+        {
+            "stage": "하한선 · 반올림",
+            "basis": (
+                f"15,000원 하한 · 빈티지 보호 하한 "
+                f"{protect_vintage_price(0, vintage_tier):,}원 · "
+                "최종 1,000원 단위 반올림"
+            ),
+            "amount_krw": recommended,
+        },
+    )
 
     return PricingEngineV2Result(
         recommended_krw=recommended,
@@ -391,6 +488,7 @@ def calculate_price_v2(
             else None
         ),
         learned_basis=str(learned_basis or "none"),
+        pricing_steps=pricing_steps,
     )
 
 

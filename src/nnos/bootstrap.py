@@ -2524,6 +2524,10 @@ class NnosRuntime:
                 "p75_krw": market_estimate.p75_krw,
                 "recent_sold_count": market_estimate.recent_sold_count,
                 "sample_count": market_estimate.sample_count,
+                "sold_count": market_estimate.sold_count,
+                "comparables": [
+                    dict(listing) for listing in market_estimate.sample_listings
+                ],
                 "query": market_estimate.query,
                 "source": (
                     market_estimate.source
@@ -2536,6 +2540,7 @@ class NnosRuntime:
                 "vintage_tier": vintage_tier,
                 "market_tier": pricing_result.market_tier,
                 "visual_condition_grade": pricing_result.visual_condition_grade,
+                "condition_grade": condition,
                 "condition_signals": condition_signals,
                 "garment_season": pricing_result.garment_season,
                 "season_status": pricing_result.season_status,
@@ -2550,6 +2555,9 @@ class NnosRuntime:
                 "learned_sample_count": pricing_result.learned_sample_count,
                 "learned_avg_days_to_sell": pricing_result.learned_avg_days_to_sell,
                 "learned_basis": pricing_result.learned_basis,
+                "pricing_steps": [
+                    dict(step) for step in pricing_result.pricing_steps
+                ],
             }
             # Only workroom-entered measurements have an approved provenance.
             measurements = (

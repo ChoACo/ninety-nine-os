@@ -15,6 +15,7 @@ import re
 import statistics
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -298,6 +299,7 @@ class BunjangPriceEstimate:
     p50_krw: int = 0
     p75_krw: int = 0
     recent_sold_count: int = 0
+    sample_listings: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -920,13 +922,19 @@ def _calculate_statistics(
             ),
         )
 
-    remaining = {price: valid_prices.count(price) for price in set(valid_prices)}
-    valid_samples: list[tuple[int, bool, float]] = []
-    for price, is_sold, weight in raw_samples:
-        normalized = round(float(price))
-        if remaining.get(normalized, 0) > 0:
-            valid_samples.append((normalized, is_sold, weight))
+    remaining = Counter(valid_prices)
+    valid_listing_samples: list[tuple[MarketListing, int, bool, float]] = []
+    for item in listings:
+        normalized = round(float(item.price))
+        if remaining[normalized] > 0:
+            valid_listing_samples.append(
+                (item, normalized, item.status == ListingStatus.SOLD, listing_weight(item))
+            )
             remaining[normalized] -= 1
+    valid_samples = [
+        (price, is_sold, weight)
+        for _item, price, is_sold, weight in valid_listing_samples
+    ]
 
     if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
         effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
@@ -958,6 +966,28 @@ def _calculate_statistics(
     recommended = int(
         round((clean_average * RECOMMENDATION_RATIO) / 1_000) * 1_000
     )
+    selected_listings = [item for item, _price, _is_sold, _weight in valid_listing_samples]
+    valid_median = statistics.median(valid_prices)
+    selected_listings.sort(
+        key=lambda item: (
+            item.status != ListingStatus.SOLD,
+            abs(item.price - valid_median),
+            item.title.casefold(),
+        )
+    )
+    sample_listing_records: list[dict[str, object]] = []
+    for item in selected_listings[:12]:
+        sample_listing_records.append(
+            {
+                "platform": item.platform,
+                "status": item.status.value,
+                "price_krw": int(item.price),
+                "title": item.title,
+                "url": item.url,
+                "updated_at_ts": item.updated_at_ts,
+            }
+        )
+    sample_listings = tuple(sample_listing_records)
     return BunjangPriceEstimate(
         recommended_krw=max(0, recommended),
         min_krw=effective_prices[0],
@@ -980,6 +1010,7 @@ def _calculate_statistics(
             for item in listings
             if item.price in valid_prices
         ),
+        sample_listings=sample_listings,
     )
 
 

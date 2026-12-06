@@ -125,6 +125,10 @@ def test_live_estimate_filters_ads_and_outliers_and_rounds_recommendation() -> N
     assert estimate.max_krw == 40_000
     assert estimate.sold_count == 1
     assert estimate.outlier_count == 1
+    assert len(estimate.sample_listings) == 5
+    assert estimate.sample_listings[0]["status"] == "sold"
+    assert estimate.sample_listings[0]["price_krw"] == 30_000
+    assert all(item["price_krw"] != 900_000 for item in estimate.sample_listings)
     assert len(transport.calls) == 1
 
 

@@ -7,10 +7,16 @@ from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QDialog, QFileDialog, QLabel, QListWidget, QMessageBox
+from PyQt6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QLabel,
+    QListWidget,
+    QMessageBox,
+)
 
 import nnos.hud.views.studio_workspace as studio_workspace_module
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
@@ -2310,8 +2316,19 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
                 median_krw=12_000,
                 max_krw=14_000,
                 sample_count=5,
+                sold_count=2,
                 query="테스트브랜드 코트",
                 source="bunjang_live",
+                sample_listings=(
+                    {
+                        "platform": "bunjang",
+                        "status": "sold",
+                        "price_krw": 12_000,
+                        "title": "테스트브랜드 코트 참고 매물",
+                        "url": "https://m.bunjang.co.kr/products/12345",
+                        "updated_at_ts": 1_800_000_000.0,
+                    },
+                ),
             )
 
     runtime = NnosRuntime.__new__(NnosRuntime)
@@ -2335,6 +2352,17 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["recommended_krw"] == 30_000
     assert evidence["market_recommended_krw"] == 12_000
     assert evidence["sample_count"] == 5
+    assert evidence["sold_count"] == 2
+    assert evidence["comparables"] == [
+        {
+            "platform": "bunjang",
+            "status": "sold",
+            "price_krw": 12_000,
+            "title": "테스트브랜드 코트 참고 매물",
+            "url": "https://m.bunjang.co.kr/products/12345",
+            "updated_at_ts": 1_800_000_000.0,
+        }
+    ]
     assert evidence["visual_condition_grade"] == "A"
     assert evidence["condition_signals"] == ["소매 미세 사용감"]
     assert evidence["market_tier"] == "NON_MAINSTREAM"
@@ -2345,6 +2373,9 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["learned_sample_count"] == 0
     assert evidence["learned_avg_days_to_sell"] is None
     assert evidence["learned_basis"] == "none"
+    assert len(evidence["pricing_steps"]) == 6
+    assert evidence["pricing_steps"][0]["stage"] == "기준가"
+    assert evidence["pricing_steps"][-1]["amount_krw"] == 30_000
     assert market.calls[0]["brand"] == "Test Brand"
     assert market.calls[0]["category"] == "코트"
 
@@ -2374,6 +2405,40 @@ def test_studio_price_evidence_displays_v2_pricing_reasoning(
                 "learned_multiplier": 1.04,
                 "learned_sample_count": 12,
                 "learned_basis": "brand_category_tier",
+                "query": "테스트 브랜드 코트",
+                "min_krw": 35_000,
+                "p25_krw": 45_000,
+                "p50_krw": 52_000,
+                "p75_krw": 65_000,
+                "max_krw": 80_000,
+                "sold_count": 3,
+                "recent_sold_count": 2,
+                "global_ai_estimated_price_krw": 70_000,
+                "condition_grade": "사용감 적음",
+                "condition_signals": ["소매 미세 사용감"],
+                "platforms_used": ["bunjang", "karrot"],
+                "pricing_steps": [
+                    {
+                        "stage": "기준가",
+                        "basis": "국내 시세 P75 · 표본 5건",
+                        "amount_krw": 65_000,
+                    },
+                    {
+                        "stage": "하한선 · 반올림",
+                        "basis": "15,000원 하한 · 1,000원 단위 반올림",
+                        "amount_krw": 58_000,
+                    },
+                ],
+                "comparables": [
+                    {
+                        "platform": "bunjang",
+                        "status": "sold",
+                        "price_krw": 58_000,
+                        "title": "실제 참고 코트",
+                        "url": "https://m.bunjang.co.kr/products/12345",
+                        "updated_at_ts": 1_800_000_000.0,
+                    }
+                ],
             },
         },
     )
@@ -2383,6 +2448,25 @@ def test_studio_price_evidence_displays_v2_pricing_reasoning(
         "추천가 58,000원 · 고가 · 상태 A+ (P75) · 제철 · 신품가 참고 290,000원"
         " · 자체학습 +4% (판매 12건)"
     )
+    assert workspace.price_evidence_button.isEnabled()
+    QTimer.singleShot(
+        0,
+        lambda: (
+            workspace._price_evidence_dialog.accept()
+            if workspace._price_evidence_dialog is not None
+            else None
+        ),
+    )
+    workspace.price_evidence_button.click()
+    dialog = workspace._price_evidence_dialog
+    assert dialog is not None
+    assert dialog.windowTitle() == "가격 산정 근거 상세"
+    assert "테스트 브랜드 코트" in dialog.summary_label.text()
+    assert dialog.steps_table.rowCount() == 2
+    assert dialog.steps_table.item(0, 0).text() == "기준가"
+    assert dialog.steps_table.item(1, 2).text() == "58,000원"
+    assert dialog.comparables_table.rowCount() == 1
+    assert dialog.comparables_table.item(0, 3).text() == "실제 참고 코트"
     workspace.close()
     _ = qapp
 

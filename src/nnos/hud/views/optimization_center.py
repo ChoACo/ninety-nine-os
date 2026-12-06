@@ -23,12 +23,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.optimization_repo import (
     OptimizationProposal,
     OptimizationProposalRepository,
 )
 from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
+from nnos.ledger.sku_repo import SkuRepository
 
 Operation = Callable[[], object]
 ResultHandler = Callable[[object], None]
@@ -100,6 +102,7 @@ class OptimizationCenter(QWidget):
         self.setMinimumHeight(620)
         self._proposals = OptimizationProposalRepository(db)
         self._sale_outcomes = SaleOutcomeRepository(db)
+        self._skus = SkuRepository(db)
         self._diagnose_command = diagnose_command
         self._approve_command = approve_command
         self._reject_command = reject_command
@@ -107,6 +110,7 @@ class OptimizationCenter(QWidget):
         self._entries: dict[str, OptimizationProposal] = {}
         self._active_task: _OptimizationTask | None = None
         self._task_handler: ResultHandler | None = None
+        self._price_evidence_dialog: PriceEvidenceDialog | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
@@ -165,6 +169,11 @@ class OptimizationCenter(QWidget):
             "background: #202024; border-radius: 6px; padding: 8px;"
         )
         detail.addWidget(self.comparison_label)
+        self.price_evidence_button = QPushButton("📊 가격 산정 근거")
+        self.price_evidence_button.setObjectName("priceEvidenceButton")
+        self.price_evidence_button.clicked.connect(self.show_price_evidence)
+        self.price_evidence_button.setEnabled(False)
+        detail.addWidget(self.price_evidence_button)
 
         form = QFormLayout()
         self.price_input = QSpinBox()
@@ -292,6 +301,9 @@ class OptimizationCenter(QWidget):
         if proposal is None:
             self._clear_detail()
             return
+        sku = self._skus.get_sku(proposal.sku_id)
+        sku_evidence = sku.attributes.get("bunjang_price_evidence") if sku else None
+        self.price_evidence_button.setEnabled(isinstance(sku_evidence, Mapping))
         current_payload = proposal.current_payload
         proposed = proposal.proposed_payload
         metrics = current_payload.get("metrics", {})
@@ -365,8 +377,22 @@ class OptimizationCenter(QWidget):
         self.title_input.clear()
         self.tags_input.clear()
         self.description_input.clear()
+        self.price_evidence_button.setEnabled(False)
         for button in (self.approve_button, self.apply_now_button, self.reject_button):
             button.setEnabled(False)
+
+    def show_price_evidence(self) -> None:
+        proposal_id = self._selected_proposal_id()
+        proposal = self._entries.get(proposal_id)
+        if proposal is None:
+            return
+        sku = self._skus.get_sku(proposal.sku_id)
+        evidence = sku.attributes.get("bunjang_price_evidence") if sku else None
+        if not isinstance(evidence, Mapping):
+            return
+        dialog = PriceEvidenceDialog(evidence, self)
+        self._price_evidence_dialog = dialog
+        dialog.exec()
 
     def _edited_payload(self) -> dict[str, object]:
         return {

@@ -65,6 +65,46 @@ def test_visual_condition_grade_maps_to_market_percentile() -> None:
     assert fallback.market_price_krw == 44_800
 
 
+def test_extreme_p75_is_clamped_for_top_visual_grades_and_steps_are_recorded() -> None:
+    result = calculate_price_v2(
+        estimate=BunjangPriceEstimate(
+            median_krw=100_000,
+            p25_krw=80_000,
+            p50_krw=100_000,
+            p75_krw=320_000,
+            sample_count=12,
+            sold_count=4,
+            source="bunjang_live",
+        ),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A+",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        learned_multiplier=1.05,
+        learned_sample_count=6,
+        learned_avg_days_to_sell=18.5,
+        learned_basis="brand_category_tier",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+
+    assert result.market_price_krw == round(100_000 * 1.35)
+    assert result.percentile_used == "P75"
+    assert result.recommended_krw == 142_000
+    assert [step["stage"] for step in result.pricing_steps] == [
+        "기준가",
+        "사이즈 유동성",
+        "계절성 · 3-Tier",
+        "자체 판매학습",
+        "신품가 앵커",
+        "하한선 · 반올림",
+    ]
+    assert result.pricing_steps[0]["amount_krw"] == 135_000
+    assert "이상 분포 방어" in str(result.pricing_steps[0]["basis"])
+    assert result.pricing_steps[-1]["amount_krw"] == result.recommended_krw
+
+
 def test_december_off_season_branches_by_market_tier() -> None:
     common = {
         "estimate": BunjangPriceEstimate(),

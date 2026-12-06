@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from PyQt6.QtCore import QTimer
 from PyQt6.QtTest import QTest
 
 from nnos.bootstrap import NnosRuntime
@@ -55,7 +56,22 @@ def test_optimization_center_edits_and_approves_proposal_to_dirty_sku(
     sku = sku_repository.update_sku(
         sku.sku_id,
         expected_lock_version=sku.lock_version,
-        attributes={"hashtags": ["기존태그"], "bunjang_sync_dirty": False},
+        attributes={
+            "hashtags": ["기존태그"],
+            "bunjang_sync_dirty": False,
+            "bunjang_price_evidence": {
+                "recommended_krw": 30_000,
+                "sample_count": 4,
+                "query": "Brand 자켓",
+                "pricing_steps": [
+                    {
+                        "stage": "기준가",
+                        "basis": "국내 시세 P50",
+                        "amount_krw": 30_000,
+                    }
+                ],
+            },
+        },
     )
     ListingRepository(ledger_db).create_listing(
         sku_id=sku.sku_id,
@@ -101,6 +117,22 @@ def test_optimization_center_edits_and_approves_proposal_to_dirty_sku(
         apply_approved_command=runtime.apply_approved_optimization_proposals,
     )
     center.proposal_list.setCurrentRow(0)
+    assert center.price_evidence_button.isEnabled()
+    QTimer.singleShot(
+        0,
+        lambda: (
+            center._price_evidence_dialog.accept()
+            if center._price_evidence_dialog is not None
+            else None
+        ),
+    )
+    center.price_evidence_button.click()
+    evidence_dialog = center._price_evidence_dialog
+    assert evidence_dialog is not None
+    assert evidence_dialog.steps_table.rowCount() == 1
+    assert evidence_dialog.comparables_table.item(0, 0).text() == (
+        "상세 매물 목록은 해당 상품 재분석 후 표시됩니다"
+    )
     center.title_input.setText("Brand 자켓 M · 검색 강화")
     center.price_input.setValue(27_000)
     center.tags_input.setText("Brand, 자켓, M, 검색강화")
