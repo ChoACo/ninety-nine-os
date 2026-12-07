@@ -75,7 +75,7 @@ class _SessionPrewarmTask(QThread):
 
     def run(self) -> None:
         try:
-            self._transport.open(background=True)  # type: ignore[attr-defined]
+            self._transport.open()  # type: ignore[attr-defined]
         except Exception as exc:
             self.completed.emit(False, f"번개장터 백그라운드 세션 예열 실패: {exc}")
         else:
@@ -126,7 +126,7 @@ class MissionControlWindow(QMainWindow):
         runtime: NnosRuntime | None = None,
         storage: StorageConfig | None = None,
         show_intake_tab: bool = False,
-        prewarm_cdp: bool = True,
+        prewarm_cdp: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -974,7 +974,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         session_shutdown_command=runtime.close_transports,
         runtime=runtime,
         storage=storage,
-        prewarm_cdp=not args.smoke_test,
+        prewarm_cdp=False,
     )
     window.show()
     if args.smoke_test:

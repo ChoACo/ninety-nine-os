@@ -41,7 +41,7 @@ class _Transport:
         self.page = _Page()
 
     def open(self, *, background: bool) -> SimpleNamespace:
-        assert background is True
+        assert background is False
         return SimpleNamespace(connected=True)
 
     def acquire_session(self, _purpose: str) -> object:

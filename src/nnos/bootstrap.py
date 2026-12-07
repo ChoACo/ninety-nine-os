@@ -377,7 +377,6 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
                         storage.app_root / "profiles" / channel.value / account_id
                     ),
                     forensics_root=storage.forensics_root,
-                    background=True,
                 )
                 adapter: ChannelAdapter[Any]
                 if channel == ChannelCode.BUNJANG:

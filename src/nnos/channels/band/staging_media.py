@@ -64,7 +64,7 @@ class BandStagingMedia:
         folder.mkdir(parents=True, exist_ok=True)
         _mark_hidden(folder)
 
-        health = self._transport.open(background=True)
+        health = self._transport.open(background=False)
         if not health.connected:
             raise RuntimeError("번개장터 전용 Chrome 연결을 확인하지 못했습니다.")
 

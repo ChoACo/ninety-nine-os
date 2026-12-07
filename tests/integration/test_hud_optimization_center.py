@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from datetime import datetime
 
 from PyQt6.QtCore import Qt, QTimer
@@ -39,6 +40,48 @@ def test_mission_control_inserts_inventory_matrix_before_studio_and_optimization
     assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
     assert window.optimization.subtabs.tabText(1) == "🏷 밴드 저가 처분 추천 (15~60벌)"
     window.close()
+    _ = qapp
+
+
+def test_mission_control_does_not_prewarm_chrome_but_keeps_safe_shutdown(
+    qapp: object, ledger_db: object
+) -> None:
+    class Transport:
+        def __init__(self) -> None:
+            self.open_calls: list[bool] = []
+            self.attention_callback: object | None = None
+
+        def open(self, *, background: bool = False) -> None:
+            self.open_calls.append(background)
+
+        def bring_to_foreground(self) -> None:
+            return
+
+        def send_to_background(self) -> None:
+            return
+
+    transport = Transport()
+
+    class Registry:
+        @staticmethod
+        def get(_channel: ChannelCode, _account_id: str) -> object:
+            return type("Adapter", (), {"transport": transport})()
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    runtime.channel_registry = Registry()  # type: ignore[assignment]
+    shutdown_calls: list[str] = []
+    window = MissionControlWindow(
+        ledger_db,  # type: ignore[arg-type]
+        runtime=runtime,
+        shutdown_command=lambda: None,
+        session_shutdown_command=lambda: shutdown_calls.append("closed"),
+    )
+    QTest.qWait(20)
+
+    assert transport.open_calls == []
+    window.close()
+    assert shutdown_calls == ["closed"]
     _ = qapp
 
 
@@ -93,6 +136,85 @@ def test_optimization_center_bulk_approves_pending_with_one_click(
     assert center.apply_approved_button.text() == "🚀 승인 건 번개 일괄 반영 (2)"
     assert center.apply_approved_button.isEnabled()
     center.close()
+    _ = qapp
+
+
+def test_optimization_progress_bar_updates_during_bulk_approval_and_apply(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    from conftest import create_sku
+
+    sku_id = create_sku(ledger_db, "OPT-PROGRESS")  # type: ignore[arg-type]
+    proposals = OptimizationProposalRepository(ledger_db)  # type: ignore[arg-type]
+    proposal = proposals.upsert_pending_proposal(
+        sku_id=sku_id,
+        proposal_type="PRICE",
+        diagnosis_code="PRICE_RESISTANCE",
+        reason_text="진행률 테스트",
+        current_payload={"base_list_price_krw": 30_000},
+        proposed_payload={"base_list_price_krw": 27_000},
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+
+    def run_slow_task(
+        center: OptimizationCenter,
+        action: str,
+        *,
+        expected_label: str,
+    ) -> None:
+        progress_sent = threading.Event()
+        continue_task = threading.Event()
+
+        def operation(*, progress_callback: object) -> dict[str, int]:
+            callback = progress_callback
+            callback(3, 25, expected_label)  # type: ignore[operator]
+            progress_sent.set()
+            assert continue_task.wait(timeout=3)
+            return {"approved_count": 1, "failed_count": 0}
+
+        if action == "approve":
+            center._approve_all_command = operation
+            center.refresh_pending_count()
+            center.approve_all_pending()
+        else:
+            center._apply_approved_command = operation
+            center.apply_approved_button.setEnabled(True)
+            center.apply_approved()
+
+        assert progress_sent.wait(timeout=2)
+        for _ in range(100):
+            QTest.qWait(5)
+            if center.progress_label.text().endswith("(3/25)"):
+                break
+        assert center.progress_label.text() == f"{expected_label} (3/25)"
+        assert center.progress_bar.maximum() == 25
+        assert center.progress_bar.value() == 3
+        continue_task.set()
+        for _ in range(500):
+            QTest.qWait(10)
+            if center._active_task is None:
+                break
+        else:
+            raise AssertionError("Optimization task did not finish")
+        assert center.progress_bar.value() == 100
+        assert "완료" in center.progress_label.text()
+
+    center = OptimizationCenter(ledger_db)  # type: ignore[arg-type]
+    run_slow_task(center, "approve", expected_label="승인 중...")
+    if center._result_dialog is not None:
+        center._result_dialog.close()
+    center.close()
+
+    proposals.approve_proposal(proposal.proposal_id)
+    apply_center = OptimizationCenter(ledger_db)  # type: ignore[arg-type]
+    run_slow_task(apply_center, "apply", expected_label="번개 반영 중...")
+    if apply_center._result_dialog is not None:
+        apply_center._result_dialog.close()
+    apply_center.close()
     _ = qapp
 
 
@@ -371,6 +493,12 @@ def test_band_disposal_tab_queues_only_selected_skus_and_persists_edited_price(
     )
     center.subtabs.setCurrentIndex(1)
     center.generate_band_recommendations()
+    for _ in range(500):
+        QTest.qWait(10)
+        if center._active_task is None:
+            break
+    else:
+        raise AssertionError("Band disposal recommendations did not finish")
     assert center.band_recommendation_table.rowCount() == 2
 
     for row in range(center.band_recommendation_table.rowCount()):

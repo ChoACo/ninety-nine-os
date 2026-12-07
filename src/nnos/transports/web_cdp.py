@@ -455,7 +455,7 @@ def build_chrome_launch_arguments(
     background: bool = False,
     extra_flags: Sequence[str] = (),
 ) -> list[str]:
-    """Construct verified Chrome CLI arguments strictly banning ``--restore-last-session``."""
+    """Build Chrome CLI args; the default is visible, with off-screen mode opt-in only."""
     for flag in extra_flags:
         normalized_flag = flag.strip().split("=", 1)[0].lower()
         if normalized_flag in FORBIDDEN_CHROME_FLAGS:
@@ -474,6 +474,7 @@ def build_chrome_launch_arguments(
         "--no-default-browser-check",
     ]
     if background:
+        # Keep this legacy option explicit; normal transport operations must be visible.
         arguments.extend(
             [
                 "--window-position=-32000,-32000",

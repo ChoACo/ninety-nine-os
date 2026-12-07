@@ -40,7 +40,10 @@ def kst_now() -> datetime:
 
 class OptimizationServiceMixin(RuntimeServiceMixin):
     def apply_approved_optimization_proposals(
-        self, proposal_ids: list[str] | None = None
+        self,
+        proposal_ids: list[str] | None = None,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Use the verified Proshop edit-mode pipeline for approved SKU changes."""
         proposals_repo = OptimizationProposalRepository(self.db)
@@ -62,7 +65,16 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
                 "failed": [],
                 "skipped_sku_ids": [],
             }
-        result = self.push_bunjang_updates(sku_ids)
+        result = self.push_bunjang_updates(
+            sku_ids,
+            progress_callback=(
+                None
+                if progress_callback is None
+                else lambda current, total, label: progress_callback(
+                    current, total, "번개 반영 중..."
+                )
+            ),
+        )
         applied_skus = set(str(sku_id) for sku_id in result["applied_sku_ids"])
         applied_proposal_ids: list[str] = []
         for proposal in candidates:
@@ -77,7 +89,11 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
     def optimization_approved_count(self) -> int:
         return OptimizationProposalRepository(self.db).approved_count()
 
-    def approve_all_pending_optimization_proposals(self) -> dict[str, Any]:
+    def approve_all_pending_optimization_proposals(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         """Approve every PENDING proposal in one operator action.
 
         Each proposal still walks the normal approval path so price floors and
@@ -89,7 +105,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         approved_proposal_ids: list[str] = []
         approved_sku_ids: list[str] = []
         failures: list[dict[str, str]] = []
-        for proposal in pending:
+        for index, proposal in enumerate(pending, start=1):
             try:
                 result = self.approve_optimization_proposal(proposal.proposal_id)
             except Exception as exc:
@@ -100,11 +116,15 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 )
+                if progress_callback is not None:
+                    progress_callback(index, len(pending), "승인 중...")
                 continue
             approved = result.get("proposal")
             if isinstance(approved, OptimizationProposal):
                 approved_proposal_ids.append(approved.proposal_id)
                 approved_sku_ids.append(approved.sku_id)
+            if progress_callback is not None:
+                progress_callback(index, len(pending), "승인 중...")
         return {
             "approved_count": len(approved_proposal_ids),
             "approved_proposal_ids": approved_proposal_ids,
@@ -120,6 +140,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         edited_payload: Mapping[str, Any] | None = None,
         *,
         apply_immediately: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Persist approved edits, mark the SKU dirty, and optionally push immediately."""
         proposals = OptimizationProposalRepository(self.db)
@@ -230,9 +251,13 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
             "changed_sku_ids": [sku.sku_id],
         }
         if apply_immediately:
-            applied = self.apply_approved_optimization_proposals([proposal_id])
+            applied = self.apply_approved_optimization_proposals(
+                [proposal_id], progress_callback=progress_callback
+            )
             result["apply_result"] = applied
             result["applied"] = proposal_id in applied["applied_proposal_ids"]
+        elif progress_callback is not None:
+            progress_callback(1, 1, "승인 완료")
         return result
 
     def approve_band_disposal_reservations(
@@ -240,6 +265,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         starting_prices: dict[str, int],
         *,
         now_kst: datetime | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, object]:
         """Persist approved disposal prices and enqueue BAND reservation jobs.
 
@@ -358,6 +384,8 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
                 else:
                     rotations.update_rotation(sku_id, now=base_now, **rotation_fields)
                 queued_ids.append(job.job_id)
+                if progress_callback is not None:
+                    progress_callback(index + 1, len(starting_prices), "밴드 예약 중...")
 
         return {
             "queued_count": len(queued_ids),

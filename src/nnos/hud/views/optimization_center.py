@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from inspect import Parameter, signature
 from typing import cast
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -46,8 +48,9 @@ from nnos.ledger.optimization_repo import (
 from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 
-Operation = Callable[[], object]
 ResultHandler = Callable[[object], None]
+ProgressReporter = Callable[[int, int, str], None]
+ProgressOperation = Callable[[ProgressReporter], object]
 
 _STATUS_FILTERS: tuple[tuple[str, str | None], ...] = (
     ("대기중", "PENDING"),
@@ -81,15 +84,18 @@ _STATUS_LABELS = {
 
 
 class _OptimizationTask(QThread):
+    progress_updated = pyqtSignal(int, int, str, arguments=())
     completed = pyqtSignal(bool, object, arguments=())
 
-    def __init__(self, operation: Operation, parent: QWidget) -> None:
+    def __init__(self, operation: ProgressOperation, parent: QWidget, label: str) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._label = label
 
     def run(self) -> None:
         try:
-            result = self._operation()
+            self.progress_updated.emit(0, 0, self._label)
+            result = self._operation(self.progress_updated.emit)
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -133,8 +139,11 @@ class OptimizationCenter(QWidget):
         self._band_candidates: dict[str, BandDisposalCandidate] = {}
         self._active_task: _OptimizationTask | None = None
         self._task_handler: ResultHandler | None = None
+        self._task_label = ""
+        self._task_has_popup = True
         self._price_evidence_dialog: PriceEvidenceDialog | None = None
         self._band_result_dialog: QMessageBox | None = None
+        self._result_dialog: QMessageBox | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
@@ -180,6 +189,9 @@ class OptimizationCenter(QWidget):
         toolbar.addWidget(self.apply_approved_button)
         toolbar.addStretch(1)
         self.bunjang_layout.addLayout(toolbar)
+        self.progress_label, self.progress_bar = self._add_progress_row(
+            self.bunjang_layout, "optimizationProgressLabel", "optimizationProgressBar"
+        )
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -260,6 +272,13 @@ class OptimizationCenter(QWidget):
         )
         band_header.addWidget(self.generate_band_recommendations_button)
         band_layout.addLayout(band_header)
+        self.band_progress_label, self.band_progress_bar = self._add_progress_row(
+            band_layout, "bandOptimizationProgressLabel", "bandOptimizationProgressBar"
+        )
+        self._progress_widgets = [
+            (self.progress_label, self.progress_bar),
+            (self.band_progress_label, self.band_progress_bar),
+        ]
         self.band_recommendation_summary = QLabel("추천을 생성해 주세요.")
         band_layout.addWidget(self.band_recommendation_summary)
         self.band_recommendation_table = QTableWidget(0, 9)
@@ -306,6 +325,31 @@ class OptimizationCenter(QWidget):
 
         self.refresh()
 
+    @staticmethod
+    def _add_progress_row(
+        layout: QVBoxLayout, label_name: str, bar_name: str
+    ) -> tuple[QLabel, QProgressBar]:
+        row = QHBoxLayout()
+        label = QLabel("대기 중")
+        label.setObjectName(label_name)
+        label.setMinimumWidth(240)
+        row.addWidget(label, 1)
+        bar = QProgressBar()
+        bar.setObjectName(bar_name)
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(8)
+        bar.setMinimumWidth(220)
+        bar.setStyleSheet(
+            "QProgressBar { background: #29292d; border: 0; border-radius: 4px; } "
+            "QProgressBar::chunk { background: #f4f4f5; border-radius: 4px; }"
+        )
+        bar.setVisible(False)
+        row.addWidget(bar)
+        layout.addLayout(row)
+        return label, bar
+
     def _update_band_schedule_label(self) -> None:
         now = kst_now()
         target = next_band_reservation_datetime(now)
@@ -317,17 +361,38 @@ class OptimizationCenter(QWidget):
     def generate_band_recommendations(self) -> None:
         """Refresh the low-price disposal shortlist from the ledger snapshot."""
         self._update_band_schedule_label()
+        self._start_task(
+            "밴드 처분 추천 생성 중...",
+            self._load_band_recommendations,
+            self._finish_band_recommendations,
+            progress_label="밴드 처분 추천 생성 중...",
+        )
+
+    def _load_band_recommendations(self, report: ProgressReporter) -> object:
+        return BandDisposalSelector(self._skus.db).recommend(
+            progress_callback=lambda current, total, _label: report(
+                current, total, "밴드 처분 추천 생성 중..."
+            )
+        )
+
+    def _finish_band_recommendations(self, payload: object) -> None:
+        if not hasattr(payload, "candidates"):
+            return
+        self._render_band_recommendations(payload)
+
+    def _render_band_recommendations(self, recommendation: object) -> None:
         try:
-            recommendation = BandDisposalSelector(self._skus.db).recommend()
+            candidates = recommendation.candidates  # type: ignore[attr-defined]
+            eligible_pool_count = recommendation.eligible_pool_count  # type: ignore[attr-defined]
         except Exception as exc:
             self.status_message.emit(f"밴드 처분 추천 생성 실패: {type(exc).__name__}: {exc}")
             return
         self._band_candidates = {
-            item.sku_id: item for item in recommendation.candidates
+            item.sku_id: item for item in candidates
         }
         table = self.band_recommendation_table
-        table.setRowCount(len(recommendation.candidates))
-        for row, candidate in enumerate(recommendation.candidates):
+        table.setRowCount(len(candidates))
+        for row, candidate in enumerate(candidates):
             sku = candidate.sku
             selection = QTableWidgetItem()
             selection.setFlags(
@@ -362,11 +427,10 @@ class OptimizationCenter(QWidget):
             table.setCellWidget(row, 7, price_input)
             table.setItem(row, 8, QTableWidgetItem(candidate.reason))
         self.band_recommendation_summary.setText(
-            f"처분 풀 {recommendation.eligible_pool_count}벌 중 "
-            f"{len(recommendation.candidates)}벌 추천"
+            f"처분 풀 {eligible_pool_count}벌 중 {len(candidates)}벌 추천"
         )
         self.approve_band_reservations_button.setEnabled(
-            bool(recommendation.candidates)
+            bool(candidates)
             and self._approve_band_disposal_command is not None
             and self._active_task is None
         )
@@ -390,8 +454,15 @@ class OptimizationCenter(QWidget):
             return
         self._start_task(
             f"선택 상품 {len(selected_prices)}벌 밴드 예약 큐 등록 중...",
-            lambda: command(selected_prices),
+            lambda report: _invoke_with_progress(
+                command,
+                report,
+                selected_prices,
+                progress_label="밴드 예약 중...",
+            ),
             self._finish_band_approval,
+            popup=False,
+            progress_label="밴드 예약 중...",
         )
 
     def _finish_band_approval(self, result: object) -> None:
@@ -401,7 +472,13 @@ class OptimizationCenter(QWidget):
         queued = result.get("queued_count", 0)
         skipped = result.get("skipped_count", 0)
         scheduled = str(result.get("scheduled_for_kst") or "예약 일시 미제공")
-        self.generate_band_recommendations()
+        self._update_band_schedule_label()
+        try:
+            self._render_band_recommendations(BandDisposalSelector(self._skus.db).recommend())
+        except Exception as exc:
+            self.status_message.emit(
+                f"밴드 처분 추천 갱신 실패: {type(exc).__name__}: {exc}"
+            )
         self.status_message.emit(
             f"밴드 처분 예약 승인 완료 · 큐 등록 {queued}건 · 건너뜀 {skipped}건"
         )
@@ -569,8 +646,11 @@ class OptimizationCenter(QWidget):
             return
         self._start_task(
             "전체 번개 상품 진단 중...",
-            command,
+            lambda report: _invoke_with_progress(
+                command, report, progress_label="진단 중..."
+            ),
             self._finish_diagnosis,
+            progress_label="진단 중...",
         )
 
     @pyqtSlot()
@@ -581,8 +661,11 @@ class OptimizationCenter(QWidget):
             return
         self._start_task(
             "수정일 쿨다운을 무시하고 전체 번개 상품 강제 진단 중...",
-            command,
+            lambda report: _invoke_with_progress(
+                command, report, progress_label="강제 진단 중..."
+            ),
             self._finish_forced_diagnosis,
+            progress_label="강제 진단 중...",
         )
 
     def _finish_forced_diagnosis(self, result: object) -> None:
@@ -729,12 +812,16 @@ class OptimizationCenter(QWidget):
         payload = self._edited_payload()
         self._start_task(
             "제안 원장 저장 및 번개 반영 중..." if apply_immediately else "제안 승인 저장 중...",
-            lambda: command(
+            lambda report: _invoke_with_progress(
+                command,
+                report,
                 proposal_id,
                 payload,
                 apply_immediately=apply_immediately,
+                progress_label=("번개 반영 중..." if apply_immediately else "승인 중..."),
             ),
             lambda result: self._finish_approval(result, apply_immediately),
+            progress_label=("번개 반영 중..." if apply_immediately else "승인 중..."),
         )
 
     def _finish_approval(self, result: object, apply_immediately: bool) -> None:
@@ -790,8 +877,11 @@ class OptimizationCenter(QWidget):
             return
         self._start_task(
             f"대기 {pending:,}건 일괄 승인 중...",
-            command,
+            lambda report: _invoke_with_progress(
+                command, report, progress_label="승인 중..."
+            ),
             self._finish_bulk_approval,
+            progress_label="승인 중...",
         )
 
     def _finish_bulk_approval(self, result: object) -> None:
@@ -815,8 +905,11 @@ class OptimizationCenter(QWidget):
             return
         self._start_task(
             "승인한 번개 수정 반영 중...",
-            command,
+            lambda report: _invoke_with_progress(
+                command, report, progress_label="번개 반영 중..."
+            ),
             self._finish_batch_apply,
+            progress_label="번개 반영 중...",
         )
 
     def _finish_batch_apply(self, result: object) -> None:
@@ -833,16 +926,26 @@ class OptimizationCenter(QWidget):
     def _start_task(
         self,
         label: str,
-        operation: Operation,
+        operation: ProgressOperation,
         handler: ResultHandler,
+        *,
+        popup: bool = True,
+        progress_label: str | None = None,
     ) -> None:
         if self._active_task is not None:
             return
         self.status_message.emit(label)
         self._set_task_buttons(False)
-        task = _OptimizationTask(operation, self)
+        self._task_label = label
+        self._task_has_popup = popup
+        for label_widget, progress_bar in self._progress_widgets:
+            label_widget.setText(progress_label or label)
+            progress_bar.setRange(0, 0)
+            progress_bar.setVisible(True)
+        task = _OptimizationTask(operation, self, progress_label or label)
         self._active_task = task
         self._task_handler = handler
+        task.progress_updated.connect(self._update_progress)
         task.completed.connect(self._finish_task)
         task.finished.connect(task.deleteLater)
         task.start()
@@ -857,13 +960,46 @@ class OptimizationCenter(QWidget):
         handler = self._task_handler
         self._task_handler = None
         if not succeeded:
-            self.status_message.emit(str(result))
+            message = str(result)
+            for progress_label, progress_bar in self._progress_widgets:
+                progress_label.setText(f"작업 실패: {message}")
+                progress_bar.setRange(0, 100)
+                progress_bar.setValue(0)
+            self.status_message.emit(message)
             return
         if handler is not None:
             try:
                 handler(result)
             except Exception as exc:
                 self.status_message.emit(f"{type(exc).__name__}: {exc}")
+        summary = _completion_summary(self._task_label, result)
+        for progress_label, progress_bar in self._progress_widgets:
+            progress_label.setText(summary)
+            progress_bar.setRange(0, 100)
+            progress_bar.setValue(100)
+        if self._task_has_popup:
+            dialog = QMessageBox(
+                QMessageBox.Icon.Information,
+                self._task_label,
+                summary,
+                parent=self,
+            )
+            dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._result_dialog = dialog
+            dialog.open()
+
+    @pyqtSlot(int, int, str)
+    def _update_progress(self, current: int, total: int, label: str) -> None:
+        for progress_label, progress_bar in self._progress_widgets:
+            progress_label.setText(
+                f"{label} ({current}/{total})" if total > 0 else f"{label} (0/0)"
+            )
+            if total <= 0:
+                progress_bar.setRange(0, 0)
+            else:
+                progress_bar.setRange(0, total)
+                progress_bar.setValue(min(max(current, 0), total))
 
     def _set_task_buttons(self, enabled: bool) -> None:
         self.diagnose_button.setEnabled(enabled and self._diagnose_command is not None)
@@ -881,6 +1017,62 @@ class OptimizationCenter(QWidget):
             self.approve_button.setEnabled(False)
             self.apply_now_button.setEnabled(False)
             self.reject_button.setEnabled(False)
+
+
+def _invoke_with_progress(
+    command: Callable[..., object],
+    report: ProgressReporter,
+    *args: object,
+    progress_label: str,
+    **kwargs: object,
+) -> object:
+    """Pass a progress callback when supported, retaining simple injected test commands."""
+    try:
+        parameters = signature(command).parameters.values()
+        supports_progress = any(
+            parameter.name == "progress_callback"
+            or parameter.kind is Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+    except (TypeError, ValueError):
+        supports_progress = False
+    if supports_progress:
+        kwargs["progress_callback"] = (
+            lambda current, total, _detail: report(current, total, progress_label)
+        )
+        return command(*args, **kwargs)
+    report(0, 0, progress_label)
+    result = command(*args, **kwargs)
+    report(1, 1, progress_label)
+    return result
+
+
+def _completion_summary(label: str, result: object) -> str:
+    if isinstance(result, (list, tuple)):
+        operation = "강제 진단" if "강제" in label else "상품 진단"
+        return f"{operation} 완료 · 신규/갱신 제안 {len(result)}건"
+    if isinstance(result, Mapping):
+        if "queued_count" in result:
+            return (
+                f"밴드 예약 완료 · 큐 등록 {result.get('queued_count', 0)}건 · "
+                f"건너뜀 {result.get('skipped_count', 0)}건"
+            )
+        if "approved_count" in result:
+            return (
+                f"대기 건 승인 완료 · 승인 {result.get('approved_count', 0)}건 · "
+                f"실패 {result.get('failed_count', 0)}건"
+            )
+        if "applied_count" in result:
+            return (
+                f"번개 반영 완료 · 적용 {result.get('applied_count', 0)}건 · "
+                f"실패 {result.get('failed_count', 0)}건 · "
+                f"건너뜀 {result.get('skipped_count', 0)}건"
+            )
+        if result.get("applied") is True:
+            return "제안 승인 및 번개 반영 완료"
+        if "proposal" in result:
+            return "제안 승인 완료"
+    return f"{label.rstrip('. ')} 완료"
 
 
 def _non_negative_int(value: object) -> int | None:

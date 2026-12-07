@@ -423,6 +423,35 @@ def test_background_window_uses_real_chrome_and_foreground_reuses_existing_sessi
     }
 
 
+def test_default_transport_launches_visible_and_closes_chrome_safely(
+    tmp_path: Path,
+) -> None:
+    chrome_exe = tmp_path / "chrome.exe"
+    chrome_exe.write_bytes(b"MZ")
+    profile_root = tmp_path / "visible" / "default"
+    cluster = FakeChromeCluster(profile_root / "chrome-profile", chrome_exe=chrome_exe)
+    transport = WebCDPTransport(
+        channel_name="bunjang",
+        target_url="https://seller.bunjang.co.kr/proshop/upload",
+        profile_root=profile_root,
+        http_client=cluster,
+        launcher=cluster,
+        connector=FakeCdpConnector(cluster),
+        sleep_fn=cluster.tick_sleep_poll,
+        close_settle_sec=0,
+    )
+
+    transport.open()
+
+    arguments = transport.last_launch_arguments
+    assert "--window-position=-32000,-32000" not in arguments
+    assert "--start-minimized" not in arguments
+    assert cluster.spawn_history
+    transport.close()
+    assert cluster.browser_close_sent is True
+    assert cluster.running is False
+
+
 def test_cdp_handle_reconnects_across_threads_disconnect_and_closed_page(tmp_path: Path) -> None:
     chrome_exe = tmp_path / "chrome.exe"
     chrome_exe.write_bytes(b"MZ")

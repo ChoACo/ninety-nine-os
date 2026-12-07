@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -55,16 +56,29 @@ class BandDisposalSelector:
         self._skus = SkuRepository(db)
         self._now = _as_kst(clock or kst_now())
 
-    def recommend(self) -> BandDisposalRecommendation:
+    def recommend(
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> BandDisposalRecommendation:
         """Return the prioritized daily recommendations and eligible pool count."""
         excluded = self._already_reserved_skus()
-        eligible = [
-            candidate
+        targets = [
+            sku
             for state in _RECOMMENDATION_STATES
             for sku in self._skus.list_by_state(state)
-            if sku.sku_id not in excluded
-            if (candidate := self._candidate(sku)) is not None
         ]
+        eligible: list[BandDisposalCandidate] = []
+        for index, sku in enumerate(targets, start=1):
+            if progress_callback is not None:
+                progress_callback(index, len(targets), "밴드 추천 분석 중...")
+            if sku.sku_id in excluded:
+                continue
+            candidate = self._candidate(sku)
+            if candidate is not None:
+                eligible.append(candidate)
+        if progress_callback is not None and not targets:
+            progress_callback(0, 0, "밴드 추천 분석 중...")
         eligible.sort(
             key=lambda item: (
                 -item.age_days,
