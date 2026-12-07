@@ -1326,12 +1326,16 @@ class StudioWorkspace(QWidget):
         for sku in self._skus:
             media = media_by_sku[sku.sku_id]
             visible_media = effective_media(media)
-            primary = next(
-                (entry for entry in visible_media if entry.media_role == MediaRole.STUDIO_SHADOW),
-                None,
-            )
+            primary = next((entry for entry in visible_media if entry.is_primary), None)
             if primary is None:
-                primary = next((entry for entry in visible_media if entry.is_primary), None)
+                primary = next(
+                    (
+                        entry
+                        for entry in visible_media
+                        if entry.media_role == MediaRole.STUDIO_SHADOW
+                    ),
+                    None,
+                )
             if primary is None and visible_media:
                 primary = visible_media[0]
             thumbnail = (

@@ -1853,21 +1853,31 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             reference_paths=references,
             model=model,
             gender_target=sku.gender_target.value,
+            brand=sku.brand,
+            category=sku.category,
+            garment_season=str(sku.attributes.get("garment_season") or "ALL_SEASON"),
         )
         vault = Path(self.storage.media_vault_dir)
         vault.mkdir(parents=True, exist_ok=True)
         destination = vault / f"lookbook_{sku.sku_code}_{uuid4().hex}.jpg"
         normalize_lookbook_jpeg(generated, destination)
         digest = _sha256_path(destination)
-        repository.add_media(
+        lookbook_media = repository.add_media(
             sku_id=sku_id,
             original_path=str(destination),
             original_sha256=digest,
             media_role=MediaRole.STUDIO_VTON,
             shot_type=ShotType.FRONT,
-            sort_order=max((item.sort_order for item in media), default=-1) + 1,
+            sort_order=0,
             studio_path=str(destination),
             studio_sha256=digest,
-            is_primary=False,
+            is_primary=True,
         )
+        # Preserve every existing photo while promoting this generated lookbook
+        # to the first persisted position and representative image.
+        existing_ids = tuple(
+            item.media_id
+            for item in sorted(media, key=lambda item: (item.sort_order, item.media_id))
+        )
+        repository.reorder_media(sku_id, (lookbook_media.media_id, *existing_ids))
         return (str(destination),)

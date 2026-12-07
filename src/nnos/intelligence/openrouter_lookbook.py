@@ -40,22 +40,88 @@ def _data_url(path: Path) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
 
 
-def editorial_prompt(*, gender_target: str) -> str:
+def _editorial_concept(
+    *, brand: str, category: str, garment_season: str
+) -> tuple[str, str]:
+    garment_context = " ".join((brand, category, garment_season)).casefold()
+    if any(
+        token in garment_context
+        for token in (
+            "winter", "겨울", "다운", "패딩", "푸퍼", "puffer", "down jacket",
+            "아우터",
+        )
+    ):
+        return (
+            "WINTER_URBAN_EDITORIAL",
+            "A winter-afternoon street editorial in Seongsu or Hannam, in front of "
+            "modern concrete architecture and broad steps. Quiet, composed urban air; "
+            "soft natural winter daylight. The model walks naturally or rests one hand "
+            "in a pocket, photographed from a relaxed three-quarter angle.",
+        )
+    if any(
+        token in garment_context
+        for token in ("golf", "골프", "outdoor", "아웃도어", "windbreaker", "바람막이")
+    ):
+        return (
+            "MODERN_LIFESTYLE_OUTDOOR",
+            "An open-air lifestyle editorial on a refined modern resort terrace, with "
+            "natural stone, considered landscaping and soft daylight. Keep the scene "
+            "spacious, understated and contemporary.",
+        )
+    if any(
+        token in garment_context
+        for token in (
+            "coat", "trench", "jacket", "blazer", "contemporary", "코트", "트렌치",
+            "자켓", "재킷", "블레이저", "컨템포러리",
+        )
+    ):
+        return (
+            "GALLERY_ARCHITECTURAL",
+            "A high-fashion editorial in a minimal gallery lobby or a stone arcade, "
+            "near a large window casting soft directional sunlight and dramatic, "
+            "natural shadows. Compose to reveal the garment's elegant silhouette.",
+        )
+    return (
+        "CAFE_STREET_CANDID",
+        "A candid editorial at a European- or Seongsu-inspired cafe terrace or a quiet "
+        "alley combining warm wood and stone walls. Golden-hour natural light; the "
+        "model leans lightly on a wall or railing, or looks naturally just off camera.",
+    )
+
+
+def editorial_prompt(
+    *,
+    gender_target: str,
+    brand: str = "",
+    category: str = "",
+    garment_season: str = "",
+) -> str:
     audience = {
         "MEN": "a male adult model",
         "WOMEN": "a female adult model",
         "KIDS": "an age-appropriate child model",
         "UNISEX": "a model whose styling suits the garment",
     }.get(gender_target.upper(), "a model whose styling suits the garment")
+    concept_name, location_direction = _editorial_concept(
+        brand=brand, category=category, garment_season=garment_season
+    )
     return (
-        "Create a photorealistic Korean minimalist select-shop editorial try-on image, "
-        "similar in restraint to 29CM/Musinsa studio photography. Use " + audience + ". "
-        "Dress the model in the exact garment shown in the reference images. Preserve "
-        "its color, fabric texture, logos already present, every button/zipper, collar, "
-        "pattern, silhouette and fit without redesign or substitution. Clean #F5F5F3 "
-        "off-white studio background, soft natural daylight, natural comfortable fit, "
-        "full garment visible, centered square composition. References show the garment; "
-        "ignore any background in them. " + _NO_TEXT
+        "Create a photorealistic GQ / POPEYE / W Korea / Kinfolk-inspired Korean "
+        "fashion-magazine editorial try-on image. Use " + audience + ". "
+        f"Editorial concept: {concept_name}. {location_direction} "
+        "NEVER flat plain white wall, NEVER studio backdrop, NEVER stiff front-facing "
+        "catalog pose, NEVER passport-photo expression or rigid mannequin stance. "
+        "Use a natural 50mm or 85mm lens at f/2.0 with gentle shallow depth of field: "
+        "let the background fall softly out of focus while the garment's texture, "
+        "existing logo and silhouette remain crisp and unmistakably the hero. Add "
+        "subtle natural film grain and editorial color grading. Style the full outfit "
+        "with coordinated bottoms and shoes, without distracting from the garment. "
+        "The reference garment must be preserved with 100% fidelity: do not alter, "
+        "reinterpret, replace or redesign its exact color, fabric and texture "
+        "(including corduroy, wool or nylon), existing logo or embroidered patch, "
+        "buttons, zipper, collar, pattern, proportions, fit or silhouette. "
+        "Show the full outfit in a polished, natural editorial composition. "
+        "References show the garment; ignore their background. " + _NO_TEXT
     )
 
 
@@ -149,6 +215,9 @@ class OpenRouterLookbookClient:
         reference_paths: tuple[str | Path, ...],
         model: str = DEFAULT_LOOKBOOK_MODEL,
         gender_target: str = "UNISEX",
+        brand: str = "",
+        category: str = "",
+        garment_season: str = "",
     ) -> bytes:
         if model not in {model_id for model_id, _cost in LOOKBOOK_MODELS.values()}:
             raise ValueError(f"Unsupported OpenRouter lookbook model: {model}")
@@ -165,7 +234,15 @@ class OpenRouterLookbookClient:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": editorial_prompt(gender_target=gender_target)},
+                        {
+                            "type": "text",
+                            "text": editorial_prompt(
+                                gender_target=gender_target,
+                                brand=brand,
+                                category=category,
+                                garment_season=garment_season,
+                            ),
+                        },
                         *image_parts,
                     ],
                 }

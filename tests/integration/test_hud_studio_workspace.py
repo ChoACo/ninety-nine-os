@@ -1709,6 +1709,56 @@ def test_filmstrip_shows_numbered_thumbnails_without_tags_or_filenames(
     _ = qapp
 
 
+def test_completed_lookbook_is_selected_as_primary_in_workspace(
+    qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    original = _write_photo(tmp_path / "lookbook-source.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "LOOKBOOK-PRIMARY", (original,))
+    repository = SkuRepository(ledger_db)
+    generated_path = _write_photo(tmp_path / "lookbook-generated.jpg")
+    lookbook = repository.add_media(
+        sku_id=sku_id,
+        original_path=str(generated_path),
+        original_sha256=hashlib.sha256(generated_path.read_bytes()).hexdigest(),
+        media_role=MediaRole.STUDIO_VTON,
+        shot_type=ShotType.FRONT,
+        sort_order=0,
+        studio_path=str(generated_path),
+        is_primary=True,
+    )
+    existing = repository.list_media(sku_id)
+    repository.reorder_media(
+        sku_id,
+        (
+            lookbook.media_id,
+            *(
+                item.media_id
+                for item in sorted(
+                    (item for item in existing if item.media_id != lookbook.media_id),
+                    key=lambda item: (item.sort_order, item.media_id),
+                )
+            ),
+        ),
+    )
+
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    workspace._finish_studio((str(generated_path),))
+
+    assert workspace._selected_media is not None
+    assert workspace._selected_media.media_id == lookbook.media_id
+    assert workspace._selected_media.is_primary is True
+    assert workspace._preview_mode == "vton"
+    assert workspace._media_preview_path(workspace._selected_media) == str(generated_path)
+    assert workspace._media_thumbnail_path(workspace._selected_media) == str(
+        generated_path
+    )
+    current = workspace.filmstrip.currentItem()
+    assert current is not None
+    assert current.data(256) == lookbook.media_id
+    workspace.close()
+    _ = qapp
+
+
 def test_filmstrip_and_inventory_show_cutouts_instead_of_replaced_originals(
     qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
 ) -> None:

@@ -12,6 +12,7 @@ from nnos.config.paths import StorageConfig
 from nnos.domain.enums import GenderTarget, MediaRole, ShotType
 from nnos.intelligence.openrouter_lookbook import (
     OpenRouterLookbookClient,
+    editorial_prompt,
     normalize_lookbook_jpeg,
 )
 from nnos.ledger.sku_repo import SkuRepository
@@ -47,7 +48,32 @@ def test_openrouter_image_response_is_extracted_and_normalized(tmp_path: Path) -
         assert not image.getexif()
 
 
-def test_lookbook_appends_studio_vton_without_changing_front(
+def test_editorial_prompt_selects_garment_concepts_and_preserves_constraints() -> None:
+    examples = (
+        ("다운 패딩", "WINTER_URBAN_EDITORIAL", "modern concrete architecture"),
+        ("코트", "GALLERY_ARCHITECTURAL", "minimal gallery lobby"),
+        ("후드티", "CAFE_STREET_CANDID", "Golden-hour natural light"),
+        ("골프 바람막이", "MODERN_LIFESTYLE_OUTDOOR", "modern resort terrace"),
+    )
+    for category, concept, location in examples:
+        prompt = editorial_prompt(
+            gender_target="MEN",
+            brand="Test brand",
+            category=category,
+            garment_season="ALL_SEASON",
+        )
+        assert concept in prompt
+        assert location in prompt
+        assert "NEVER flat plain white wall" in prompt
+        assert "NEVER stiff front-facing catalog pose" in prompt
+        assert "100% fidelity" in prompt
+        assert "fabric and texture" in prompt
+        assert "embroidered patch" in prompt
+        assert "Strictly NO text" in prompt
+        assert "NO AI watermark" in prompt
+
+
+def test_lookbook_promotes_new_studio_vton_without_changing_original(
     ledger_db: object, tmp_path: Path
 ) -> None:
     repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
@@ -55,8 +81,15 @@ def test_lookbook_appends_studio_vton_without_changing_front(
         sku_code="NN-LOOKBOOK-TEST",
         content_uid="lookbook-test-content",
         title="테스트 의류",
+        brand="Editorial brand",
+        category="코트",
         base_list_price_krw=150_000,
         gender_target=GenderTarget.MEN,
+    )
+    sku = repository.update_sku(
+        sku.sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={"garment_season": "WINTER"},
     )
     front_path = tmp_path / "front.jpg"
     Image.new("RGB", (120, 160), "#303840").save(front_path)
@@ -71,9 +104,13 @@ def test_lookbook_appends_studio_vton_without_changing_front(
 
     class FakeLookbookClient:
         references: tuple[Path, ...] = ()
+        generate_arguments: dict[str, object] = {}
 
         def generate(self, **kwargs: object) -> bytes:
             self.references = tuple(Path(item) for item in kwargs["reference_paths"])  # type: ignore[arg-type]
+            self.generate_arguments = {
+                key: kwargs[key] for key in ("brand", "category", "garment_season")
+            }
             image_path = tmp_path / "generated.png"
             Image.new("RGB", (70, 100), "#8c6a52").save(image_path)
             return image_path.read_bytes()
@@ -89,9 +126,17 @@ def test_lookbook_appends_studio_vton_without_changing_front(
     lookbook = [item for item in media if item.media_role == MediaRole.STUDIO_VTON]
     assert len(lookbook) == 1
     assert lookbook[0].original_path == generated[0]
-    assert lookbook[0].is_primary is False
+    assert lookbook[0].sort_order == 0
+    assert lookbook[0].is_primary is True
+    assert refreshed_front.is_primary is False
+    assert refreshed_front.sort_order >= 1
     assert Path(generated[0]).parent == storage.media_vault_dir
     assert client.references == (front_path,)
+    assert client.generate_arguments == {
+        "brand": "Editorial brand",
+        "category": "코트",
+        "garment_season": "WINTER",
+    }
     assert refreshed_front.original_path == str(front_path)
     refreshed_digest = hashlib.sha256(
         Path(refreshed_front.original_path).read_bytes()
@@ -147,3 +192,49 @@ def test_lookbook_falls_back_to_primary_original_without_front_shot(
 
     assert generated
     assert client.references == (primary_path,)
+
+
+def test_lookbook_falls_back_to_first_original_when_no_primary_or_front(
+    ledger_db: object, tmp_path: Path
+) -> None:
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = LedgerUnitOfWork(ledger_db).register_sku(
+        sku_code="NN-LOOKBOOK-FIRST-FALLBACK",
+        content_uid="lookbook-first-fallback-content",
+        title="미분류 의류",
+        base_list_price_krw=150_000,
+        gender_target=GenderTarget.MEN,
+    )
+    original_path = tmp_path / "unclassified.jpg"
+    Image.new("RGB", (120, 160), "#59636d").save(original_path)
+    repository.add_media(
+        sku_id=sku.sku_id,
+        original_path=str(original_path),
+        original_sha256=hashlib.sha256(original_path.read_bytes()).hexdigest(),
+        shot_type=ShotType.BACK,
+        is_primary=False,
+    )
+
+    class FakeLookbookClient:
+        references: tuple[Path, ...] = ()
+
+        def generate(self, **kwargs: object) -> bytes:
+            self.references = tuple(
+                Path(item) for item in kwargs["reference_paths"]  # type: ignore[arg-type]
+            )
+            output = tmp_path / "generated-first-fallback.png"
+            Image.new("RGB", (70, 100), "#8c6a52").save(output)
+            return output.read_bytes()
+
+    client = FakeLookbookClient()
+    runtime_like = SimpleNamespace(
+        db=ledger_db,
+        storage=StorageConfig.load(app_root=tmp_path / "first-fallback-app"),
+        lookbook_client=client,
+    )
+    generated = AnalysisServiceMixin.render_openrouter_lookbook(
+        runtime_like, sku.sku_id, "google/gemini-3.1-flash-image"
+    )
+
+    assert generated
+    assert client.references == (original_path,)
