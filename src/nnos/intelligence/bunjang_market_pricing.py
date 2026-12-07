@@ -742,6 +742,63 @@ def _row_is_advertisement(row: Mapping[Any, Any]) -> bool:
     return False
 
 
+def _registered_other_brand_conflict(title: str, brand: str) -> bool:
+    """Return whether a listing names a registered brand other than the target."""
+    target_aliases = {
+        re.sub(r"[^0-9A-Za-z가-힣]", "", alias).upper()
+        for alias in market_brand_aliases(brand)
+    }
+    target_aliases.discard("")
+    target_keys = {
+        key
+        for key, (korean, english) in BRAND_ALIAS_TABLE.items()
+        if key in target_aliases
+        or re.sub(r"[^0-9A-Za-z가-힣]", "", korean).upper() in target_aliases
+        or re.sub(r"[^0-9A-Za-z가-힣]", "", english).upper() in target_aliases
+    }
+    normalized_title = title.casefold()
+    for key, (korean, english) in BRAND_ALIAS_TABLE.items():
+        if key in target_keys:
+            continue
+        korean_alias = korean.strip()
+        korean_key = re.sub(r"[^0-9A-Za-z가-힣]", "", korean_alias).upper()
+        korean_length = len(re.sub(r"[^가-힣]", "", korean_alias))
+        is_target_fragment = any(
+            korean_key in target_alias and korean_key != target_alias
+            for target_alias in target_aliases
+        )
+        if (
+            korean_length >= 3
+            and not is_target_fragment
+            and korean_alias.casefold() in normalized_title
+        ):
+            return True
+        english_words = re.findall(r"[A-Za-z]+", english)
+        english_phrases = [english_words]
+        if len(english_words) >= 2:
+            english_phrases.append(english_words[-2:])
+        english_phrases.extend([[word] for word in english_words if len(word) >= 5])
+        english_phrases.append([key])
+        for phrase in english_phrases:
+            compact = "".join(phrase)
+            if len(compact) < 5:
+                continue
+            compact_key = compact.upper()
+            if any(
+                compact_key in target_alias and compact_key != target_alias
+                for target_alias in target_aliases
+            ):
+                continue
+            phrase_pattern = r"\s+".join(re.escape(word) for word in phrase)
+            if re.search(
+                rf"(?<![A-Za-z]){phrase_pattern}(?![A-Za-z])",
+                title,
+                flags=re.IGNORECASE,
+            ):
+                return True
+    return False
+
+
 def _listing_rejection_reason(
     listing: MarketListing,
     *,
@@ -775,6 +832,9 @@ def _listing_rejection_reason(
             if listing.price < _minimum_price_for_query(listing.query)
             else "invalid_price"
         )
+
+    if brand and _registered_other_brand_conflict(compact_title, brand):
+        return "other_brand_conflict"
 
     classification_text = " ".join((compact_title, *listing.attributes)).casefold()
     if _is_kids_listing(classification_text) and gender_target != GenderTarget.KIDS:

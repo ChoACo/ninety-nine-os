@@ -49,6 +49,7 @@ from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.image_canvas import AspectImageCanvas, load_image_pixmap
 from nnos.intelligence.bunjang_market_pricing import BunjangPriceEstimate
 from nnos.intelligence.grouping import group_images_by_capture_time
+from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -1037,6 +1038,8 @@ def test_same_studio_images_reuse_vision_analysis_cache(
                     "condition_signals": [],
                     "garment_season": "ALL_SEASON",
                     "market_tier": "MAINSTREAM",
+                    "model_line": "",
+                    "style_code": "",
                     "material": "",
                     "measurement_source": "none",
                     "item_comment": "무난한 실루엣의 코트입니다.",
@@ -1053,11 +1056,27 @@ def test_same_studio_images_reuse_vision_analysis_cache(
     runtime.openrouter_client = OpenRouter()
     runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
 
+    pricing_cache = AiPricingCacheRepository(ledger_db)
+    pricing_cache.save_comparable_judgment(
+        "old-judge-cache", {"kept_indices": []}, sku_id=sku_id
+    )
+    pricing_cache.save_web_anchor(
+        "old-web-anchor-cache", {"used_mid_krw": 123_000}, sku_id=sku_id
+    )
+
     assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
     assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
     assert runtime.openrouter_client.calls == 1
     assert runtime.analyze_studio_skus((sku_id,), force_refresh=True) == (sku_id,)
     assert runtime.openrouter_client.calls == 2
+    assert pricing_cache.get_comparable_judgment("old-judge-cache") is None
+    assert pricing_cache.get_web_anchor("old-web-anchor-cache") is None
+    with ledger_db.read_connection() as conn:
+        refreshed_vision_rows = conn.execute(
+            "SELECT COUNT(*) AS count FROM vision_analysis_cache WHERE sku_id = ?;",
+            (sku_id,),
+        ).fetchone()
+    assert int(refreshed_vision_rows["count"]) == 1
 
 
 def test_manual_brand_correction_learns_the_previous_brand_alias(
@@ -1242,7 +1261,10 @@ def test_studio_analysis_preserves_manually_locked_brand_and_gender(
     runtime.save_studio_sku(
         brand_sku_id,
         brand_sku.lock_version,
-        {"brand": "DAKS"},
+        {
+            "brand": "DAKS",
+            "attributes": {"model_line": "MEXICO 66 NM", "style_code": "1183C522-200"},
+        },
     )
     runtime.save_studio_sku(
         gender_sku_id,
@@ -1256,11 +1278,17 @@ def test_studio_analysis_preserves_manually_locked_brand_and_gender(
     updated_gender = repository.get_sku(gender_sku_id)
     assert updated_brand is not None and updated_brand.brand == "DAKS"
     assert updated_gender is not None and updated_gender.gender_target == GenderTarget.KIDS
-    assert updated_brand.attributes["manual_locked_fields"] == ["brand"]
+    assert updated_brand.attributes["manual_locked_fields"] == [
+        "brand", "model_line", "style_code"
+    ]
     assert updated_gender.attributes["manual_locked_fields"] == ["gender_target"]
     assert "[사용자 확정 값 — 절대 변경 금지] 브랜드=DAKS" in client.prompts[0]
+    assert "모델명/라인=MEXICO 66 NM" in client.prompts[0]
+    assert "품번=1183C522-200" in client.prompts[0]
     assert "[사용자 확정 값 — 절대 변경 금지] 성별=KIDS" in client.prompts[1]
     assert provider.calls[0]["brand"] == "DAKS"
+    assert provider.calls[0]["model_line"] == "MEXICO 66 NM"
+    assert provider.calls[0]["style_code"] == "1183C522-200"
     assert provider.calls[1]["gender_target"] == "KIDS"
 
 

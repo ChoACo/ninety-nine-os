@@ -97,3 +97,53 @@ def test_lookbook_appends_studio_vton_without_changing_front(
         Path(refreshed_front.original_path).read_bytes()
     ).hexdigest()
     assert refreshed_digest == front_digest
+
+
+def test_lookbook_falls_back_to_primary_original_without_front_shot(
+    ledger_db: object, tmp_path: Path
+) -> None:
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = LedgerUnitOfWork(ledger_db).register_sku(
+        sku_code="NN-LOOKBOOK-FALLBACK",
+        content_uid="lookbook-fallback-content",
+        title="정면 미분류 의류",
+        base_list_price_krw=150_000,
+        gender_target=GenderTarget.MEN,
+    )
+    first_path = tmp_path / "back.jpg"
+    primary_path = tmp_path / "detail-primary.jpg"
+    Image.new("RGB", (120, 160), "#303840").save(first_path)
+    Image.new("RGB", (120, 160), "#59636d").save(primary_path)
+    for path, shot_type, is_primary in (
+        (first_path, ShotType.BACK, False),
+        (primary_path, ShotType.DETAIL, True),
+    ):
+        repository.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(path),
+            original_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            shot_type=shot_type,
+            is_primary=is_primary,
+        )
+
+    class FakeLookbookClient:
+        references: tuple[Path, ...] = ()
+
+        def generate(self, **kwargs: object) -> bytes:
+            self.references = tuple(
+                Path(item) for item in kwargs["reference_paths"]  # type: ignore[arg-type]
+            )
+            output = tmp_path / "generated-fallback.png"
+            Image.new("RGB", (70, 100), "#8c6a52").save(output)
+            return output.read_bytes()
+
+    client = FakeLookbookClient()
+    storage = StorageConfig.load(app_root=tmp_path / "fallback-app")
+    runtime_like = SimpleNamespace(db=ledger_db, storage=storage, lookbook_client=client)
+
+    generated = AnalysisServiceMixin.render_openrouter_lookbook(
+        runtime_like, sku.sku_id, "google/gemini-3.1-flash-image"
+    )
+
+    assert generated
+    assert client.references == (primary_path,)

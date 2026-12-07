@@ -1558,19 +1558,23 @@ class OpenRouterClient:
                 ],
                 "temperature": temperature,
                 "max_tokens": lease.max_tokens,
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": f"catalog_{validated_role}",
-                        "strict": True,
-                        "schema": schema,
-                    },
-                },
+                "response_format": (
+                    {"type": "json_object"}
+                    if allow_web_plugin
+                    else {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": f"catalog_{validated_role}",
+                            "strict": True,
+                            "schema": schema,
+                        },
+                    }
+                ),
             }
             if not relax_provider_routing:
                 payload["provider"] = {"sort": "price", "require_parameters": True}
             if lease.allow_web_plugin:
-                payload["plugins"] = [{"id": "web", "max_results": 5}]
+                payload["plugins"] = [{"id": "web", "max_results": 3}]
 
             started_ns = time.perf_counter_ns()
             try:
@@ -1738,6 +1742,7 @@ class OpenRouterClient:
         gender_target: str = "",
         cache: object | None = None,
         sku_id: str | None = None,
+        force_refresh: bool = False,
     ) -> dict[str, Any] | None:
         """Use governed web search to retrieve cited new/used price anchors.
 
@@ -1756,7 +1761,11 @@ class OpenRouterClient:
             gender_target=gender_target,
         )
         try:
-            cached = cache_repo.get_web_anchor(cache_key) if cache_repo is not None else None
+            cached = (
+                cache_repo.get_web_anchor(cache_key)
+                if cache_repo is not None and not force_refresh
+                else None
+            )
             if cached is not None:
                 return _normalize_web_market_anchor(cached)
             prompt = (
@@ -1768,7 +1777,10 @@ class OpenRouterClient:
                 "섞지 마세요. "
                 "품번이 있으면 품번 일치를 최우선으로 확인하세요. 최대 5개 근거 출처의 제목과 "
                 "실제 URL을 "
-                "반환하고 추측 URL을 만들지 마세요. confidence는 근거 강도입니다.\n상품: "
+                "반환하고 추측 URL을 만들지 마세요. confidence는 근거 강도입니다. "
+                "응답은 다음 JSON 스키마에 맞추고 JSON 객체만 출력하세요: "
+                + json.dumps(WEB_MARKET_ANCHOR_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+                + "\n상품: "
                 + json.dumps(
                     {
                         "brand": brand,
@@ -1789,10 +1801,11 @@ class OpenRouterClient:
                 sku_id=sku_id,
                 extra_cache_context={"ai_pricing_cache_key": cache_key},
                 response_schema=WEB_MARKET_ANCHOR_SCHEMA,
+                force_refresh=force_refresh,
             )
             anchor = _normalize_web_market_anchor(result.data)
             if cache_repo is not None:
-                cache_repo.save_web_anchor(cache_key, anchor)
+                cache_repo.save_web_anchor(cache_key, anchor, sku_id=sku_id)
             return anchor
         except Exception:
             return None

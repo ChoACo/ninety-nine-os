@@ -17,18 +17,6 @@ from nnos.intelligence.bunjang_market_pricing import (
 from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
 
 MAX_COMPARABLE_JUDGE_CANDIDATES = 25
-_PREMIUM_MODEL_TOKENS = (
-    "NM",
-    "NIPPONMADE",
-    "PURPLELABEL",
-    "BLACKLABEL",
-    "LOROPIANA",
-    "GORETEX",
-    "GTX",
-    "RRL",
-    "1996",
-    "PRO",
-)
 COMPARABLE_JUDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -95,7 +83,8 @@ def comparable_judge_prompt(
         "없는 동일 브랜드·동일 품목 정상 중고품은 과도하게 제거하지 마세요.\n"
         "모든 후보를 점검해 입력 인덱스를 그대로 반환하세요. rejected에는 제외 사유를 "
         "한국어로 간결히 씁니다. "
-        "근거가 불충분한 매물은 보수적으로 유지하세요. JSON 외 문장은 출력하지 마세요.\n"
+        "제목에 타깃과 다른 브랜드명(예: 노스페이스, 리리앤코 등)이 조금이라도 보이면 "
+        "예외 없이 제외하세요. JSON 외 문장은 출력하지 마세요.\n"
         "타깃: "
         + json.dumps(
             {
@@ -121,17 +110,8 @@ def should_lookup_web_market_anchor(
     model_line: str,
     retail_price_krw: int | None,
 ) -> bool:
-    """Gate paid web lookup on sparse evidence or a premium missing retail anchor."""
-    model_key = re.sub(r"[^0-9A-Z가-힣]", "", model_line.upper())
-    premium_model = any(token in model_key for token in _PREMIUM_MODEL_TOKENS)
-    return domestic_sample_count < 3 or (
-        (
-            market_tier.strip().upper() == "HIGH_END"
-            or bool(style_code.strip())
-            or premium_model
-        )
-        and retail_price_krw is None
-    )
+    """Gate paid web lookup strictly on fewer than three domestic comparables."""
+    return domestic_sample_count < 3
 
 
 def lookup_web_market_anchor_if_needed(
@@ -147,6 +127,7 @@ def lookup_web_market_anchor_if_needed(
     gender_target: str,
     cache: AiPricingCacheRepository | None = None,
     sku_id: str | None = None,
+    force_refresh: bool = False,
 ) -> tuple[dict[str, object] | None, bool]:
     """Attempt the governed web anchor only when the cost-control gate opens."""
     if not should_lookup_web_market_anchor(
@@ -169,6 +150,7 @@ def lookup_web_market_anchor_if_needed(
             gender_target=gender_target,
             cache=cache,
             sku_id=sku_id,
+            force_refresh=force_refresh,
         )
     except Exception:
         return None, True
@@ -195,6 +177,8 @@ class ComparableJudge:
         style_code: str = "",
         category: str,
         gender_target: str,
+        sku_id: str | None = None,
+        force_refresh: bool = False,
     ) -> ComparableJudgeResult:
         """Filter false matches, preserving program output on every AI failure."""
         candidates = tuple(
@@ -239,7 +223,11 @@ class ComparableJudge:
             candidates=candidate_payload,
         )
         try:
-            response = self.cache.get_comparable_judgment(cache_key) if self.cache else None
+            response = (
+                self.cache.get_comparable_judgment(cache_key)
+                if self.cache is not None and not force_refresh
+                else None
+            )
             if response is None:
                 call_role = getattr(self.client, "call_role", None)
                 if not callable(call_role):
@@ -259,13 +247,15 @@ class ComparableJudge:
                     max_tokens=700,
                     response_schema=COMPARABLE_JUDGE_SCHEMA,
                     extra_cache_context={"ai_pricing_cache_key": cache_key},
+                    sku_id=sku_id,
+                    force_refresh=force_refresh,
                 )
                 raw_data = getattr(response_result, "data", response_result)
                 if not isinstance(raw_data, Mapping):
                     return self._fallback(estimate, candidates, "검수 응답 형식 오류")
                 response = dict(raw_data)
                 if self.cache is not None:
-                    self.cache.save_comparable_judgment(cache_key, response)
+                    self.cache.save_comparable_judgment(cache_key, response, sku_id=sku_id)
 
             kept_indices, rejected = _validate_judgment(response, len(ordered))
             kept = tuple(ordered[index] for index in kept_indices)

@@ -615,6 +615,22 @@ def test_retail_new_titles_are_rejected_and_style_code_is_weighted() -> None:
     ) == 2.25
 
 
+def test_other_registered_brand_is_rejected_before_ai_judgment() -> None:
+    listing = MarketListing(
+        "노스페이스 800 서밋 시리즈 다운 자켓",
+        500_000,
+        ListingStatus.AVAILABLE,
+        query="시리즈 다운 자켓",
+    )
+
+    assert _listing_rejection_reason(
+        listing,
+        brand="SERIES / series;",
+        category="다운 자켓",
+        gender_target=GenderTarget.UNISEX,
+    ) == "other_brand_conflict"
+
+
 def test_single_live_result_merges_recent_warehouse_samples(tmp_path: Path) -> None:
     db = LedgerDatabase(tmp_path / "hybrid-market.sqlite3")
     try:

@@ -29,6 +29,7 @@ from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
 
 LoginCommand = Callable[[str, str], str]
 LedgerResetCommand = Callable[[], dict[str, int]]
+AiCacheClearCommand = Callable[[], dict[str, int]]
 
 _CHANNELS = (
     ("bunjang", "default", "번개장터 로그인"),
@@ -56,6 +57,7 @@ class SettingsView(QWidget):
         *,
         login_command: LoginCommand | None = None,
         reset_ledger_command: LedgerResetCommand | None = None,
+        clear_ai_cache_command: AiCacheClearCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -63,6 +65,7 @@ class SettingsView(QWidget):
         self._secure_store = secure_store
         self._login_command = login_command
         self._reset_ledger_command = reset_ledger_command
+        self._clear_ai_cache_command = clear_ai_cache_command
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(14)
@@ -215,6 +218,9 @@ class SettingsView(QWidget):
                 "API 키, Chrome 로그인 세션, 원본 사진 파일은 유지됩니다."
             )
         )
+        self.clear_ai_caches_button = QPushButton("🧹 전체 AI 캐시 초기화")
+        self.clear_ai_caches_button.clicked.connect(self._clear_ai_caches)
+        data_layout.addWidget(self.clear_ai_caches_button)
         self.reset_inventory_button = QPushButton("🧹 상품 원장 전체 초기화")
         self.reset_inventory_button.clicked.connect(self._reset_inventory_ledger)
         data_layout.addWidget(self.reset_inventory_button)
@@ -265,6 +271,33 @@ class SettingsView(QWidget):
             counts = self._reset_ledger_command()
             self.inventory_ledger_reset.emit(counts)
             self.status_message.emit("상품 원장을 초기화했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _clear_ai_caches(self) -> None:
+        if self._clear_ai_cache_command is None:
+            self.status_message.emit("AI 캐시 초기화 서비스가 연결되지 않았습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "전체 AI 캐시 초기화",
+            "상품 분석·비교 매물 검수·웹 시세 앵커 캐시를 모두 삭제합니다.\n"
+            "다음 분석에서는 AI 호출이 다시 발생할 수 있습니다.\n\n"
+            "계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            counts = self._clear_ai_cache_command()
+            total = sum(max(0, count) for count in counts.values())
+            details = " · ".join(f"{name}: {count:,}건" for name, count in counts.items())
+            message = f"전체 AI 캐시 초기화 완료 · 총 {total:,}건"
+            if details:
+                message += f" ({details})"
+            self.status_message.emit(message)
+            QMessageBox.information(self, "AI 캐시 초기화 완료", message)
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 

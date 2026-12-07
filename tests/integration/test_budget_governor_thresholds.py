@@ -230,7 +230,8 @@ def test_79_to_80_percent_boundary_forces_degraded_model_and_disables_web_plugin
         normal_payload = transport.calls[0]["payload"]
         assert normal_payload["model"] == NORMAL_ROLE_MODELS["research"]
         assert normal_payload["max_tokens"] == 1_000
-        assert normal_payload.get("plugins") == [{"id": "web", "max_results": 5}]
+        assert normal_payload.get("plugins") == [{"id": "web", "max_results": 3}]
+        assert normal_payload["response_format"] == {"type": "json_object"}
 
         # Advance OPS settled spend to exactly 3_990_000 (79.8%) so next call crosses >= 80.0%
         bridge_lease = governor.acquire_lease(

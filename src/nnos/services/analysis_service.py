@@ -658,19 +658,22 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             for name in lockable_fields
             if name in fields and fields[name] != getattr(current, name)
         }
+        attributes_value = fields.get("attributes")
+        attributes = (
+            dict(attributes_value)
+            if isinstance(attributes_value, dict)
+            else dict(current.attributes)
+        )
+        for name in ("model_line", "style_code"):
+            if name in attributes and attributes.get(name) != current.attributes.get(name):
+                manually_changed.add(name)
         if manually_changed:
-            attributes_value = fields.get("attributes")
-            attributes = (
-                dict(attributes_value)
-                if isinstance(attributes_value, dict)
-                else dict(current.attributes)
-            )
             existing_locked = attributes.get("manual_locked_fields", [])
             existing_locked_names = existing_locked if isinstance(existing_locked, list) else []
             locked = {
                 str(item)
                 for item in existing_locked_names
-                if str(item) in lockable_fields
+                if str(item) in (*lockable_fields, "model_line", "style_code")
             }
             attributes["manual_locked_fields"] = sorted(locked | manually_changed)
             fields["attributes"] = attributes
@@ -760,18 +763,24 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             sku = repository.get_sku(sku_id)
             if sku is None:
                 continue
+            if force_refresh:
+                VisionCacheRepository(self.db).invalidate_for_sku(sku_id)
+                AiPricingCacheRepository(self.db).invalidate_for_sku(sku_id)
             raw_locked_fields = sku.attributes.get("manual_locked_fields", [])
             locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
             locked_fields = {
                 str(item)
                 for item in locked_field_names
-                if str(item) in {"brand", "gender_target", "size", "category"}
+                if str(item)
+                in {"brand", "gender_target", "size", "category", "model_line", "style_code"}
             }
             locked_values: dict[str, str] = {
                 "brand": sku.brand,
                 "gender_target": sku.gender_target.value,
                 "size": sku.size,
                 "category": sku.category,
+                "model_line": str(sku.attributes.get("model_line") or ""),
+                "style_code": str(sku.attributes.get("style_code") or ""),
             }
             lock_prompt = ""
             if locked_fields:
@@ -780,10 +789,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "gender_target": "성별",
                     "size": "사이즈",
                     "category": "카테고리",
+                    "model_line": "모델명/라인",
+                    "style_code": "품번",
                 }
                 confirmed = ", ".join(
                     f"{lock_labels[name]}={locked_values[name]}"
-                    for name in ("brand", "gender_target", "size", "category")
+                    for name in (
+                        "brand", "gender_target", "size", "category", "model_line", "style_code"
+                    )
                     if name in locked_fields
                 )
                 lock_prompt = (
@@ -1019,6 +1032,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     image_sha256_sequence=image_hashes,
                     locked_fields=locked_cache_values,
                     payload=response_data,
+                    sku_id=sku_id,
                 )
             else:
                 response_data = cached_analysis
@@ -1046,7 +1060,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             locked_fields = {
                 str(item)
                 for item in locked_field_names
-                if str(item) in {"brand", "gender_target", "size", "category"}
+                if str(item)
+                in {"brand", "gender_target", "size", "category", "model_line", "style_code"}
             }
             if "brand" in locked_fields:
                 data["brand"] = current.brand
@@ -1056,6 +1071,10 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data["size"] = current.size
             if "category" in locked_fields:
                 data["category"] = current.category
+            if "model_line" in locked_fields:
+                data["model_line"] = str(current.attributes.get("model_line") or "")
+            if "style_code" in locked_fields:
+                data["style_code"] = str(current.attributes.get("style_code") or "")
             locked_category = str(data.get("category") or current.category)
             evidence = [
                 *facts,
@@ -1277,6 +1296,17 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 retail_price = None
 
             ai_pricing_cache = AiPricingCacheRepository(self.db)
+            if force_refresh:
+                web_anchor_key = AiPricingCacheRepository.web_anchor_key(
+                    brand=brand,
+                    model_line=model_line,
+                    style_code=style_code,
+                    category=category,
+                    gender_target=str(
+                        data.get("gender_target") or current.gender_target.value
+                    ),
+                )
+                ai_pricing_cache.invalidate_web_anchor_key(web_anchor_key)
             judge_result = ComparableJudge(
                 getattr(self, "openrouter_client", None), ai_pricing_cache
             ).review_estimate(
@@ -1288,6 +1318,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 gender_target=str(
                     data.get("gender_target") or current.gender_target.value
                 ),
+                sku_id=sku_id,
+                force_refresh=force_refresh,
             )
             market_estimate = judge_result.estimate
             resolved_tier = resolve_market_tier(
@@ -1310,6 +1342,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 gender_target=str(data.get("gender_target") or current.gender_target.value),
                 cache=ai_pricing_cache,
                 sku_id=sku_id,
+                force_refresh=force_refresh,
             )
 
             anchor_confidence = str((web_anchor or {}).get("confidence") or "").upper()
@@ -1590,6 +1623,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             updated_ids.append(sku_id)
         return tuple(updated_ids)
 
+    def clear_all_ai_caches(self) -> dict[str, int]:
+        """Clear all durable vision, comparable-judgment, and web-anchor caches."""
+        vision_count = VisionCacheRepository(self.db).clear_all()
+        pricing_counts = AiPricingCacheRepository(self.db).clear_all()
+        return {"vision_analysis_cache": vision_count, **pricing_counts}
+
     def update_studio_shot_type(self, media_id: str, shot_type: ShotType) -> SkuMedia:
         """Persist a manually reviewed media shot classification."""
         return SkuRepository(self.db).update_media(media_id, shot_type=shot_type)
@@ -1778,7 +1817,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
         front = next((item for item in originals if item.shot_type == ShotType.FRONT), None)
         if front is None:
-            raise ValueError("정면(FRONT) 원본 사진이 없어 착샷을 생성할 수 없습니다.")
+            front = next((item for item in originals if item.is_primary), None)
+        if front is None and originals:
+            front = originals[0]
+        if front is None:
+            raise ValueError("착샷을 생성할 원본 사진이 없습니다.")
         front_shadow = next(
             (
                 item for item in media
@@ -1795,7 +1838,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             else front.original_path
         )
         detail = next(
-            (item for item in originals if item.shot_type in {ShotType.DETAIL, ShotType.UPPER}),
+            (
+                item
+                for item in originals
+                if item.shot_type in {ShotType.DETAIL, ShotType.UPPER}
+                and Path(item.original_path) != front_path
+            ),
             None,
         )
         references: tuple[Path, ...] = (front_path,)

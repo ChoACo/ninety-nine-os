@@ -55,7 +55,16 @@ class VisionCacheRepository:
             value = json.loads(str(row["payload_json"]))
         except (TypeError, ValueError):
             return None
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            return None
+        if "model_line" not in value or "style_code" not in value:
+            with self.db.write_transaction() as conn:
+                conn.execute(
+                    "DELETE FROM vision_analysis_cache WHERE cache_key = ?;",
+                    (cache_key,),
+                )
+            return None
+        return value
 
     def save_analysis(
         self,
@@ -65,6 +74,7 @@ class VisionCacheRepository:
         image_sha256_sequence: Iterable[str],
         locked_fields: Mapping[str, object] | Iterable[str],
         payload: Mapping[str, Any],
+        sku_id: str | None = None,
     ) -> None:
         images = [str(value).lower() for value in image_sha256_sequence]
         locked = (
@@ -78,14 +88,15 @@ class VisionCacheRepository:
                 """
                 INSERT INTO vision_analysis_cache(
                     cache_key, model_name, image_sha256_sequence_json,
-                    locked_fields_json, payload_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    locked_fields_json, payload_json, updated_at, sku_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     model_name = excluded.model_name,
                     image_sha256_sequence_json = excluded.image_sha256_sequence_json,
                     locked_fields_json = excluded.locked_fields_json,
                     payload_json = excluded.payload_json,
-                    updated_at = excluded.updated_at;
+                    updated_at = excluded.updated_at,
+                    sku_id = excluded.sku_id;
                 """,
                 (
                     cache_key,
@@ -94,8 +105,23 @@ class VisionCacheRepository:
                     json.dumps(locked, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                     json.dumps(dict(payload), ensure_ascii=False, sort_keys=True),
                     now,
+                    sku_id,
                 ),
             )
+
+    def invalidate_for_sku(self, sku_id: str) -> int:
+        """Delete vision results owned by one SKU and return the deleted count."""
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM vision_analysis_cache WHERE sku_id = ?;", (sku_id,)
+            )
+            return max(0, int(cursor.rowcount))
+
+    def clear_all(self) -> int:
+        """Delete every vision-analysis cache entry."""
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute("DELETE FROM vision_analysis_cache;")
+            return max(0, int(cursor.rowcount))
 
     def learn_brand_alias(self, raw_text_pattern: object, canonical_brand: object) -> None:
         raw = str(raw_text_pattern or "").strip()

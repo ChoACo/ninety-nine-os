@@ -83,24 +83,28 @@ class AiPricingCacheRepository:
         return self._get("comparable_judge_cache", cache_key)
 
     def save_comparable_judgment(
-        self, cache_key: str, response: Mapping[str, Any]
+        self, cache_key: str, response: Mapping[str, Any], *, sku_id: str | None = None
     ) -> None:
         self._save(
             "comparable_judge_cache",
             cache_key,
             response,
             ttl_seconds=COMPARABLE_JUDGE_TTL_SECONDS,
+            sku_id=sku_id,
         )
 
     def get_web_anchor(self, cache_key: str) -> dict[str, Any] | None:
         return self._get("web_anchor_cache", cache_key)
 
-    def save_web_anchor(self, cache_key: str, response: Mapping[str, Any]) -> None:
+    def save_web_anchor(
+        self, cache_key: str, response: Mapping[str, Any], *, sku_id: str | None = None
+    ) -> None:
         self._save(
             "web_anchor_cache",
             cache_key,
             response,
             ttl_seconds=WEB_ANCHOR_TTL_SECONDS,
+            sku_id=sku_id,
         )
 
     def _get(self, table: str, cache_key: str) -> dict[str, Any] | None:
@@ -130,6 +134,7 @@ class AiPricingCacheRepository:
         response: Mapping[str, Any],
         *,
         ttl_seconds: int,
+        sku_id: str | None = None,
     ) -> None:
         if table not in {"comparable_judge_cache", "web_anchor_cache"}:
             raise ValueError("Unsupported AI pricing cache table")
@@ -137,20 +142,48 @@ class AiPricingCacheRepository:
         with self.db.write_transaction() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {table}(cache_key, response_json, created_at, expires_at_ts)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO {table}(cache_key, response_json, created_at, expires_at_ts, sku_id)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     response_json = excluded.response_json,
                     created_at = excluded.created_at,
-                    expires_at_ts = excluded.expires_at_ts;
+                    expires_at_ts = excluded.expires_at_ts,
+                    sku_id = excluded.sku_id;
                 """,
                 (
                     cache_key,
                     json.dumps(dict(response), ensure_ascii=False, sort_keys=True),
                     now,
                     time.time() + ttl_seconds,
+                    sku_id,
                 ),
             )
+
+    def invalidate_for_sku(self, sku_id: str) -> dict[str, int]:
+        """Delete comparable and web-anchor entries owned by one SKU."""
+        counts: dict[str, int] = {}
+        with self.db.write_transaction() as conn:
+            for table in ("comparable_judge_cache", "web_anchor_cache"):
+                cursor = conn.execute(f"DELETE FROM {table} WHERE sku_id = ?;", (sku_id,))
+                counts[table] = max(0, int(cursor.rowcount))
+        return counts
+
+    def invalidate_web_anchor_key(self, cache_key: str) -> int:
+        """Delete one product-specific web anchor, including pre-ownership rows."""
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM web_anchor_cache WHERE cache_key = ?;", (cache_key,)
+            )
+            return max(0, int(cursor.rowcount))
+
+    def clear_all(self) -> dict[str, int]:
+        """Delete all comparable-judgment and web-anchor entries."""
+        counts: dict[str, int] = {}
+        with self.db.write_transaction() as conn:
+            for table in ("comparable_judge_cache", "web_anchor_cache"):
+                cursor = conn.execute(f"DELETE FROM {table};")
+                counts[table] = max(0, int(cursor.rowcount))
+        return counts
 
 
 __all__ = [

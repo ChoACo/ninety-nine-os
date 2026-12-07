@@ -43,7 +43,7 @@ DEGRADED_80_THRESHOLD_MICRO_USD: int = 4_000_000  # 80% of $5.00 = $4.00
 TOKENS_PER_IMAGE_ESTIMATE: int = 280
 WEB_PLUGIN_SURCHARGE_MICRO_USD: int = 20_000  # $0.02 conservative surcharge for web plugin
 
-NORMAL_FAILOVER_MODEL: str = "openai/gpt-4.1-mini"
+NORMAL_FAILOVER_MODEL: str = "openai/gpt-4.1-nano"
 DEGRADED_80_FAILOVER_MODEL: str = "openai/gpt-4.1-nano"
 
 _DATE_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")

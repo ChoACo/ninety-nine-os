@@ -79,7 +79,7 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 FolderImport = Callable[[Path], object]
-AnalyzeCommand = Callable[[tuple[str, ...]], object]
+AnalyzeCommand = Callable[..., object]
 StudioCommand = Callable[..., object]
 TryonCommand = Callable[[str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
@@ -783,6 +783,13 @@ class StudioWorkspace(QWidget):
         self.analyze_selected_button.clicked.connect(self._analyze_selected)
         self._job_buttons.append(self.analyze_selected_button)
         toolbar.addWidget(self.analyze_selected_button)
+        self.force_refresh_selected_button = QPushButton("🔄 캐시 무시 재분석")
+        self.force_refresh_selected_button.setToolTip(
+            "선택 상품의 분석·시세 검수·웹 앵커 캐시를 무시하고 새로 분석합니다."
+        )
+        self.force_refresh_selected_button.clicked.connect(self._force_refresh_selected)
+        self._job_buttons.append(self.force_refresh_selected_button)
+        toolbar.addWidget(self.force_refresh_selected_button)
         self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
         self.analyze_all_button.clicked.connect(self._analyze_all)
         self._job_buttons.append(self.analyze_all_button)
@@ -1059,8 +1066,24 @@ class StudioWorkspace(QWidget):
         self.title_input = QLineEdit()
         self.brand_input = QLineEdit()
         self.category_input = QLineEdit()
+        self.model_line_input = QLineEdit()
+        self.model_line_input.setPlaceholderText("예: MEXICO 66 NM")
+        self.style_code_input = QLineEdit()
+        self.style_code_input.setPlaceholderText("예: 1183C522-200")
         form.addRow("상품명", self.title_input)
         form.addRow("브랜드", self.brand_input)
+        model_code_row = QHBoxLayout()
+        model_line_column = QVBoxLayout()
+        model_line_column.addWidget(QLabel("모델명/라인"))
+        model_line_column.addWidget(self.model_line_input)
+        style_code_column = QVBoxLayout()
+        style_code_column.addWidget(QLabel("품번"))
+        style_code_column.addWidget(self.style_code_input)
+        model_code_row.addLayout(model_line_column)
+        model_code_row.addLayout(style_code_column)
+        model_code_widget = QWidget()
+        model_code_widget.setLayout(model_code_row)
+        form.addRow("모델 식별", model_code_widget)
         form.addRow("카테고리", self.category_input)
         self.gender_input = _ChipGroup(
             (("남성", GenderTarget.MEN.value), ("여성", GenderTarget.WOMEN.value),
@@ -2144,10 +2167,33 @@ class StudioWorkspace(QWidget):
     def _analyze_selected(self) -> None:
         self._run_analysis(self._selected_ids())
 
+    def _force_refresh_selected(self) -> None:
+        sku_ids = self._selected_ids()
+        current = self._current_sku
+        if current is not None and current.sku_id in sku_ids and self._save_command is not None:
+            attributes = dict(current.attributes)
+            attributes["model_line"] = self.model_line_input.text().strip()
+            attributes["style_code"] = self.style_code_input.text().strip()
+            try:
+                self._current_sku = self._save_command(
+                    current.sku_id,
+                    current.lock_version,
+                    {"attributes": attributes},
+                )
+                self._bind_sku(self._current_sku)
+            except Exception as exc:
+                self.status_message.emit(
+                    f"모델명/품번 저장 실패: {type(exc).__name__}: {exc}"
+                )
+                return
+        self._run_analysis(sku_ids, force_refresh=True)
+
     def _analyze_all(self) -> None:
         self._run_analysis(tuple(sku.sku_id for sku in self._skus))
 
-    def _run_analysis(self, sku_ids: tuple[str, ...]) -> None:
+    def _run_analysis(
+        self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
+    ) -> None:
         if not sku_ids:
             self.status_message.emit("분석할 상품을 선택하세요.")
             return
@@ -2163,7 +2209,10 @@ class StudioWorkspace(QWidget):
             def analyze_one(sku_id: str) -> tuple[str, str | None]:
                 self.sku_progress.emit(sku_id, "AI 분석 중...")
                 try:
-                    command((sku_id,))
+                    if force_refresh:
+                        command((sku_id,), force_refresh=True)
+                    else:
+                        command((sku_id,))
                     return sku_id, None
                 except Exception as exc:
                     return sku_id, f"{type(exc).__name__}: {exc}"
@@ -3002,6 +3051,8 @@ class StudioWorkspace(QWidget):
         )
         self.title_input.setText(sku.title)
         self.brand_input.setText(sku.brand)
+        self.model_line_input.setText(str(sku.attributes.get("model_line") or ""))
+        self.style_code_input.setText(str(sku.attributes.get("style_code") or ""))
         self.category_input.setText(sku.category)
         self.gender_input.set_selected(sku.gender_target.value)
         if self.size_input.set_selected(sku.size):
@@ -3312,6 +3363,11 @@ class StudioWorkspace(QWidget):
                 "description": self.description_input.toPlainText().strip(),
                 "base_list_price_krw": self.price_input.value(),
                 "band_list_price_krw": self.price_input.value(),
+                "attributes": {
+                    **sku.attributes,
+                    "model_line": self.model_line_input.text().strip(),
+                    "style_code": self.style_code_input.text().strip(),
+                },
             }
             updated = self._save_command(
                 sku.sku_id,

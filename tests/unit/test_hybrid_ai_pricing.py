@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nnos.budget.pricing_table import NORMAL_FAILOVER_MODEL
 from nnos.domain.enums import GenderTarget
 from nnos.intelligence.bunjang_market_pricing import (
     BunjangPriceEstimate,
@@ -28,6 +29,8 @@ from nnos.intelligence.openrouter_client import (
 from nnos.intelligence.pricing_engine_v2 import calculate_price_v2
 from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.vision_cache_repo import VisionCacheRepository
+from nnos.services.analysis_service import AnalysisServiceMixin
 
 
 class _FakeRoleClient:
@@ -141,6 +144,60 @@ def test_judge_cache_hit_avoids_second_openrouter_call(tmp_path: Path) -> None:
         db.close()
 
 
+def test_force_refresh_bypasses_and_replaces_judge_cache(tmp_path: Path) -> None:
+    db = LedgerDatabase(tmp_path / "force-judge-cache.sqlite3")
+    try:
+        cache = AiPricingCacheRepository(db)
+        client = _FakeRoleClient(_judge_response([3]))
+        judge = ComparableJudge(client, cache)
+        kwargs = {
+            "brand": "SERIES",
+            "model_line": "코듀로이 워크",
+            "category": "자켓",
+            "gender_target": "MEN",
+            "sku_id": "sku-force-judge",
+        }
+
+        judge.review_estimate(_comparable_estimate(), **kwargs)
+        judge.review_estimate(_comparable_estimate(), **kwargs)
+        refreshed = judge.review_estimate(
+            _comparable_estimate(), **kwargs, force_refresh=True
+        )
+
+        assert refreshed.applied is True
+        assert len(client.calls) == 2
+        assert client.calls[-1][2]["force_refresh"] is True
+    finally:
+        db.close()
+
+
+def test_clear_all_ai_caches_reports_each_deleted_count(tmp_path: Path) -> None:
+    db = LedgerDatabase(tmp_path / "clear-all-ai-cache.sqlite3")
+    try:
+        vision = VisionCacheRepository(db)
+        vision.save_analysis(
+            cache_key="vision-one",
+            model_name="writing",
+            image_sha256_sequence=("a" * 64,),
+            locked_fields=(),
+            payload={"model_line": "", "style_code": ""},
+            sku_id="sku-clear",
+        )
+        pricing = AiPricingCacheRepository(db)
+        pricing.save_comparable_judgment("judge-one", {"kept_indices": []}, sku_id="sku-clear")
+        pricing.save_web_anchor("anchor-one", {"used_mid_krw": 10_000}, sku_id="sku-clear")
+
+        counts = AnalysisServiceMixin.clear_all_ai_caches(SimpleNamespace(db=db))
+
+        assert counts == {
+            "vision_analysis_cache": 1,
+            "comparable_judge_cache": 1,
+            "web_anchor_cache": 1,
+        }
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(
     "error",
     [TimeoutError("timed out"), RuntimeError("budget limit exceeded")],
@@ -190,13 +247,17 @@ def test_all_rejected_routes_to_web_anchor_only_when_gate_requires_it() -> None:
         model_line="",
         retail_price_krw=100_000,
     )
-    assert should_lookup_web_market_anchor(
+    assert not should_lookup_web_market_anchor(
         domestic_sample_count=3,
         market_tier="HIGH_END",
         style_code="1183C522-200",
         model_line="MEXICO 66 NM",
         retail_price_krw=None,
     )
+
+
+def test_normal_failover_model_is_the_low_cost_nano() -> None:
+    assert NORMAL_FAILOVER_MODEL == "openai/gpt-4.1-nano"
 
 
 def test_web_lookup_callback_is_not_called_for_three_regular_comparables() -> None:
@@ -263,17 +324,23 @@ def test_web_anchor_uses_governed_web_role_and_custom_ttl_cache(tmp_path: Path) 
             "category": "스니커즈",
             "gender_target": "UNISEX",
             "cache": cache,
+            "sku_id": "sku-anchor",
         }
 
         first = client.lookup_web_market_anchor(**kwargs)
         second = client.lookup_web_market_anchor(**kwargs)
+        refreshed = client.lookup_web_market_anchor(**kwargs, force_refresh=True)
 
         assert first == second
+        assert refreshed == first
         assert first is not None and first["used_mid_krw"] == 240_000
-        assert len(role_client.calls) == 1
+        assert len(role_client.calls) == 2
         assert role_client.calls[0][0] == "anchor"
         assert role_client.calls[0][2]["allow_web_plugin"] is True
         assert role_client.calls[0][2]["response_schema"] == WEB_MARKET_ANCHOR_SCHEMA
+        assert '"properties"' in role_client.calls[0][1]
+        assert '"used_mid_krw"' in role_client.calls[0][1]
+        assert role_client.calls[1][2]["force_refresh"] is True
     finally:
         db.close()
 

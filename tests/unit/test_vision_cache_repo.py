@@ -24,7 +24,12 @@ def test_vision_analysis_cache_round_trips_payload(tmp_path: Path) -> None:
     try:
         repo = VisionCacheRepository(db)
         key = repo.make_cache_key("writing-model", ("a" * 64,), ())
-        payload = {"brand": "DAKS", "gender_target": "KIDS"}
+        payload = {
+            "brand": "DAKS",
+            "gender_target": "KIDS",
+            "model_line": "",
+            "style_code": "",
+        }
 
         assert repo.get_analysis(key) is None
         repo.save_analysis(
@@ -36,6 +41,30 @@ def test_vision_analysis_cache_round_trips_payload(tmp_path: Path) -> None:
         )
 
         assert repo.get_analysis(key) == payload
+    finally:
+        db.close()
+
+
+def test_pre_pr_14_4_payload_without_model_or_style_is_invalidated(tmp_path: Path) -> None:
+    db = LedgerDatabase(tmp_path / "legacy-vision-cache.sqlite3")
+    try:
+        repo = VisionCacheRepository(db)
+        key = repo.make_cache_key("writing-model", ("c" * 64,), ())
+        repo.save_analysis(
+            cache_key=key,
+            model_name="writing-model",
+            image_sha256_sequence=("c" * 64,),
+            locked_fields=(),
+            payload={"brand": "DAKS"},
+            sku_id="legacy-sku",
+        )
+
+        assert repo.get_analysis(key) is None
+        with db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM vision_analysis_cache WHERE cache_key = ?;", (key,)
+            ).fetchone()
+        assert row is None
     finally:
         db.close()
 

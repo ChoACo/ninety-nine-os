@@ -221,6 +221,7 @@ class MissionControlWindow(QMainWindow):
             secure_store,
             login_command=runtime.open_channel_login if runtime is not None else None,
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
+            clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
         )
         self.settings.bunjang_recovery_requested.connect(
             self._run_bunjang_recovery_import
