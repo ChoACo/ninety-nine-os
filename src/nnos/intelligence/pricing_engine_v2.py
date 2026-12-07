@@ -249,29 +249,131 @@ def resolve_market_tier(
     return "NON_MAINSTREAM"
 
 
-def size_liquidity_factor(size: object, gender_target: object) -> float:
-    """Return the modest demand factor for common versus extreme garment sizes."""
+def size_liquidity_factor(
+    size: object, gender_target: object, category: str = ""
+) -> float:
+    """Return category-aware liquidity for common versus extreme sizes."""
     normalized = re.sub(r"\s+", "", str(size or "")).upper()
     gender = str(getattr(gender_target, "value", gender_target) or "").upper()
-    if gender in {GenderTarget.MEN.value, "MALE", "MAN", "남성", "남자"}:
-        if normalized in {"M", "L", "XL", "95", "100", "105"} or normalized in {
-            str(value) for value in range(30, 35)
-        }:
-            return 1.0
-        if normalized in {"XS", "XXS", "3XL", "XXXL", "4XL"}:
-            return 0.90
-        numeric = re.fullmatch(r"(\d+)(?:이하|이상)?", normalized)
-        if numeric and (int(numeric.group(1)) <= 27 or int(numeric.group(1)) >= 38):
-            return 0.90
-    elif gender in {GenderTarget.WOMEN.value, "FEMALE", "WOMAN", "여성", "여자"}:
-        if normalized in {"S", "M", "55", "66", "FREE"}:
-            return 1.0
-        if normalized in {"XXS", "XXL"}:
+    category_key = re.sub(r"\s+", "", str(category or "")).casefold()
+    female = gender in {GenderTarget.WOMEN.value, "FEMALE", "WOMAN", "여성", "여자"}
+    bottoms = any(
+        token in category_key
+        for token in (
+            "바지", "팬츠", "데님", "청바지", "슬랙스", "반바지", "트레이닝", "조거", "치노"
+        )
+    )
+    footwear = any(
+        token in category_key
+        for token in ("신발", "스니커즈", "운동화", "구두", "부츠", "로퍼", "샌들")
+    )
+    if normalized in {"S", "M", "L", "XL", "FREE"}:
+        return 1.0
+    if footwear:
+        numeric = re.fullmatch(r"(\d+)(?:MM)?", normalized)
+        if numeric:
+            shoe_size = int(numeric.group(1))
+            return 0.92 if shoe_size <= 225 or shoe_size >= 295 else 1.0
+        return 1.0
+    if bottoms:
+        numeric = re.search(r"\d+", normalized)
+        if numeric:
+            waist = int(numeric.group())
+            if 28 <= waist <= 34:
+                return 1.0
+            if waist <= 26 or waist >= 38:
+                return 0.90
+        return 1.0
+
+    if female and normalized in {"XXS", "XXL"}:
+        return 0.92
+    if normalized in {"XXS", "XS", "3XL", "XXXL", "4XL"}:
+        return 0.90
+    numeric = re.fullmatch(r"(\d+)(?:이하|이상)?", normalized)
+    if numeric:
+        value = int(numeric.group(1))
+        if female and (value >= 88 or normalized.endswith("이상")):
             return 0.92
-        numeric = re.fullmatch(r"(\d+)(?:이상)?", normalized)
-        if numeric and int(numeric.group(1)) >= 88:
-            return 0.92
+        upper_or_unspecified = not category_key or not bottoms and not footwear
+        if upper_or_unspecified:
+            if 44 <= value <= 54:
+                return 1.0
+            if 85 <= value <= 115:
+                return 0.90 if value in {85, 115} else 1.0
+            if value <= 42 or value >= 56:
+                return 0.90
     return 1.0
+
+
+def estimate_nobrand_fair_price_krw(
+    *,
+    category: str,
+    material: str,
+    title: str,
+    design_appeal: str,
+    visual_condition_grade: str,
+    ai_suggested_price_krw: int,
+) -> tuple[int, str]:
+    """Estimate the realistic Bunjang consumer price for no-brand apparel."""
+    category_text = f"{category} {title}".casefold()
+    if any(token in category_text for token in ("티셔츠", "반팔", "나시")):
+        minimum, middle, maximum = 6_000, 9_000, 13_000
+    elif any(
+        token in category_text
+        for token in ("셔츠", "남방", "블라우스", "맨투맨", "후드", "니트", "가디건")
+    ):
+        minimum, middle, maximum = 9_000, 14_000, 22_000
+    elif any(
+        token in category_text
+        for token in ("팬츠", "슬랙스", "데님", "청바지", "스커트", "원피스")
+    ):
+        minimum, middle, maximum = 10_000, 15_000, 24_000
+    elif any(token in category_text for token in ("코트", "패딩", "다운", "무스탕", "가죽자켓")):
+        minimum, middle, maximum = 18_000, 27_000, 42_000
+    elif any(
+        token in category_text
+        for token in ("자켓", "재킷", "점퍼", "블루종", "바람막이", "베스트")
+    ):
+        minimum, middle, maximum = 13_000, 19_000, 29_000
+    elif any(
+        token in category_text
+        for token in ("신발", "가방", "모자", "잡화", "로퍼", "부츠", "스니커즈")
+    ):
+        minimum, middle, maximum = 9_000, 15_000, 25_000
+    else:
+        minimum, middle, maximum = 9_000, 14_000, 22_000
+
+    fabric_text = f"{material} {title}".casefold().replace(" ", "")
+    premium = (
+        "캐시미어", "울", "모100", "모혼방", "모헤어", "실크", "리얼레더", "소가죽", "양가죽",
+        "구스다운", "덕다운", "핸드메이드",
+    )
+    mid_tier = ("코듀로이", "데님", "면100", "코튼", "트위드", "스웨이드", "린넨")
+    if any(token in fabric_text for token in premium):
+        material_factor, ceiling_factor = 1.30, 1.35
+    elif any(token in fabric_text for token in mid_tier):
+        material_factor, ceiling_factor = 1.10, 1.10
+    else:
+        material_factor, ceiling_factor = 1.00, 1.00
+    appeal = str(design_appeal or "MEDIUM").upper()
+    design_factor = {"HIGH": 1.15, "LOW": 0.80}.get(appeal, 1.00)
+    grade = str(visual_condition_grade or "A").upper()
+    condition_factor = {"S": 1.15, "A+": 1.05, "B": 0.82, "C": 0.65}.get(grade, 1.00)
+    floor_bound = round(minimum * material_factor)
+    ceil_bound = round(maximum * ceiling_factor)
+    formula_price = min(
+        ceil_bound,
+        max(floor_bound, round(middle * material_factor * design_factor * condition_factor)),
+    )
+    ai_price = max(0, int(ai_suggested_price_krw))
+    blended = round((formula_price + ai_price) / 2) if ai_price else formula_price
+    final_price = min(ceil_bound, max(floor_bound, blended))
+    evidence = (
+        f"품목대 {minimum:,}/{middle:,}/{maximum:,}원 · 소재 {material_factor:.2f}×"
+        f" · 디자인 {design_factor:.2f}× · 상태 {condition_factor:.2f}×"
+        f" · 공식가 {formula_price:,}원 · AI와 50:50 · 범위 {floor_bound:,}~{ceil_bound:,}원"
+    )
+    return final_price, evidence
 
 
 def season_status_for_month(garment_season: object, month: int) -> SeasonStatus:
@@ -332,6 +434,11 @@ def calculate_price_v2(
     vintage_tier: object = "standard",
     rarity_class: object = "STANDARD",
     vintage_signals: object = (),
+    category: str = "",
+    material: str = "",
+    title: str = "",
+    design_appeal: str = "MEDIUM",
+    ai_suggested_price_krw: int = 0,
     now: datetime | None = None,
 ) -> PricingEngineV2Result:
     """Apply condition percentile, tier, liquidity, season and retail-anchor policies."""
@@ -353,6 +460,16 @@ def calculate_price_v2(
     sufficient_market_samples = _market_samples_are_sufficient(estimate)
     if sufficient_market_samples:
         market_price, percentile = _condition_percentile(estimate, grade)
+    elif rarity == "CHEAP_NOBRAND":
+        market_price, nobrand_formula_basis = estimate_nobrand_fair_price_krw(
+            category=category,
+            material=material,
+            title=title,
+            design_appeal=design_appeal,
+            visual_condition_grade=grade,
+            ai_suggested_price_krw=(ai_suggested_price_krw or llm_price_krw),
+        )
+        percentile = "NOBRAND_FAIR_PRICE"
     else:
         market_price = max(0, llm_price_krw)
         percentile = "GLOBAL_AI"
@@ -380,7 +497,13 @@ def calculate_price_v2(
         market_price = round(market_price * ask_ratio)
         percentile = f"{percentile}·ASK_TO_SOLD"
 
-    factor = size_liquidity_factor(size, gender_target)
+    ask_only_factor: float | None = None
+    if sufficient_market_samples and ask_ratio is None and estimate.sold_count == 0:
+        ask_only_factor = 0.92 if tier == "HIGH_END" else 0.90
+        market_price = round(market_price * ask_only_factor)
+        percentile = f"{percentile}·ASK_ONLY"
+
+    factor = size_liquidity_factor(size, gender_target, category)
     effective_now = (now or datetime.now(KST)).astimezone(KST)
     season = str(garment_season or "ALL_SEASON").strip().upper()
     season_value: GarmentSeason = (
@@ -451,8 +574,15 @@ def calculate_price_v2(
         if ask_ratio is not None:
             ratio_basis = f"호가대비 실거래율 {ask_ratio:.0%}"
             base_basis += f" · {ratio_basis}{' 보정 적용' if ask_ratio_applied else ''}"
+        if ask_only_factor is not None:
+            base_basis += f" · 판매중 호가 전용 보정 {ask_only_factor:.2f}×"
     else:
-        base_basis = f"국내 표본 부족 · 글로벌 AI 추정가 {market_price:,}원"
+        if rarity == "CHEAP_NOBRAND":
+            base_basis = (
+                f"보세 체감가 (품목·소재·디자인·상태 반영) · {nobrand_formula_basis}"
+            )
+        else:
+            base_basis = f"국내 표본 부족 · 글로벌 AI 추정가 {market_price:,}원"
     avg_days = (
         f" · 평균 {learned_avg_days_to_sell:.1f}일"
         if isinstance(learned_avg_days_to_sell, int | float)
@@ -718,6 +848,7 @@ __all__ = [
     "SeasonStatus",
     "VisualConditionGrade",
     "calculate_price_v2",
+    "estimate_nobrand_fair_price_krw",
     "resolve_market_tier",
     "resolve_rarity_class",
     "season_status_for_month",

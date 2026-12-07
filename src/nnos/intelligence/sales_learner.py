@@ -180,14 +180,6 @@ class SalesPricingLearner:
                     self._historical.list_records(brand=brand),
                 )
             )
-        if normalized_category:
-            historical_candidates.append(
-                (
-                    "historical_category_tier",
-                    self._historical.list_records(category=category, market_tier=tier),
-                )
-            )
-
         chosen_historical_basis = "none"
         chosen_records: list[HistoricalSaleRecord] = []
         for historical_basis, historical_bucket in historical_candidates:

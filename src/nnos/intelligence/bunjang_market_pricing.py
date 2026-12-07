@@ -1012,6 +1012,25 @@ def _quantile(sorted_values: Sequence[int], ratio: float) -> float:
     return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
 
 
+def _weighted_quantile(samples: Sequence[tuple[int, float]], ratio: float) -> float:
+    """Return an inverse-CDF quantile from positive-weight price samples."""
+    ordered = sorted(
+        (int(price), float(weight))
+        for price, weight in samples
+        if math.isfinite(float(weight)) and weight > 0
+    )
+    if not ordered:
+        return 0.0
+    total_weight = sum(weight for _price, weight in ordered)
+    target = min(1.0, max(0.0, ratio)) * total_weight
+    cumulative = 0.0
+    for price, weight in ordered:
+        cumulative += weight
+        if cumulative >= target:
+            return float(price)
+    return float(ordered[-1][0])
+
+
 def remove_iqr_outliers(prices: Sequence[int]) -> list[int]:
     """Remove only statistical extremes; never impose an apparel price floor."""
 
@@ -1230,6 +1249,9 @@ def _calculate_statistics(
 
     if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
         effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
+        effective_weighted_samples = [
+            (price, weight) for price, _is_sold, weight in valid_samples
+        ]
         total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
         clean_average = round(
             sum(price * weight for price, _is_sold, weight in valid_samples) / (total_weight or 1.0)
@@ -1239,6 +1261,7 @@ def _calculate_statistics(
             [(price, weight, is_sold) for price, is_sold, weight in valid_samples]
         )
         effective_prices = sorted(price for price, _weight, _is_sold in cluster)
+        effective_weighted_samples = [(price, weight) for price, weight, _sold in cluster]
         total_weight = sum(weight for _price, weight, _sold in cluster)
         clean_average = round(
             sum(price * weight for price, weight, _sold in cluster) / (total_weight or 1.0)
@@ -1309,10 +1332,22 @@ def _calculate_statistics(
             }
         )
     sample_listings = tuple(sample_listing_records)
+    p25 = min(
+        effective_prices[-1],
+        max(effective_prices[0], round(_weighted_quantile(effective_weighted_samples, 0.25))),
+    )
+    p50 = min(
+        effective_prices[-1],
+        max(p25, round(_weighted_quantile(effective_weighted_samples, 0.50))),
+    )
+    p75 = min(
+        effective_prices[-1],
+        max(p50, round(_weighted_quantile(effective_weighted_samples, 0.75))),
+    )
     return BunjangPriceEstimate(
         recommended_krw=max(0, recommended),
         min_krw=effective_prices[0],
-        median_krw=round(statistics.median(effective_prices)),
+        median_krw=p50,
         max_krw=effective_prices[-1],
         sample_count=len(valid_prices),
         query=query,
@@ -1321,9 +1356,9 @@ def _calculate_statistics(
         raw_count=len(raw_samples),
         sold_count=sold_count,
         outlier_count=len(cleaned_prices) - len(valid_prices),
-        p25_krw=round(_quantile(effective_prices, 0.25)),
-        p50_krw=round(_quantile(effective_prices, 0.50)),
-        p75_krw=round(_quantile(effective_prices, 0.75)),
+        p25_krw=p25,
+        p50_krw=p50,
+        p75_krw=p75,
         recent_sold_count=sum(
             item.status == ListingStatus.SOLD
             and item.updated_at_ts is not None

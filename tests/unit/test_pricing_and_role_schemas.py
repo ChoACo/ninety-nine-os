@@ -92,6 +92,7 @@ def test_writing_parser_enforces_youth_and_unreadable_label_guardrails() -> None
                                 "search_keywords": ["코트"],
                                 "clean_search_query": "코트",
                                 "ai_suggested_price": 30_000,
+                                "design_appeal": "MEDIUM",
                             }
                         )
                     }

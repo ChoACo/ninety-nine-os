@@ -47,7 +47,6 @@ from . import (
     ModelTemplateNotFoundError,
     ModelTemplateRegistry,
     Path,
-    PublicWebRetailPriceClient,
     RetailPriceProvider,
     RuntimeServiceMixin,
     SalesPricingLearner,
@@ -208,14 +207,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             shot_types,
         )
 
-    def _retail_price_provider(self) -> RetailPriceProvider:
-        """Reuse the bounded public retail client across product-analysis batches."""
+    def _retail_price_provider(self) -> RetailPriceProvider | None:
+        """Return only a custom injected retail provider; never crawl Google by default."""
         injected = getattr(self, "retail_price_provider", None)
         if isinstance(injected, RetailPriceProvider):
             return injected
-        provider = PublicWebRetailPriceClient()
-        self.retail_price_provider = provider
-        return provider
+        return None
 
     def regroup_studio_sku(self, sku_id: str) -> tuple[str, ...]:
         """Rebuild a mistakenly merged SKU as multiple photographed products."""
@@ -1273,27 +1270,27 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ),
                 reference_image_path=reference_image_path,
             )
-            try:
-                retail_provider = self._retail_price_provider()
+            retail_price = None
+            retail_provider = self._retail_price_provider()
+            if retail_provider is not None:
                 try:
-                    retail_price = retail_provider.get_retail_price(
-                        brand=brand,
-                        product=title,
-                        category=category,
-                        style_code=style_code,
-                        model_line=model_line,
-                    )
-                except TypeError:
-                    # Keep older injected providers usable while the built-in
-                    # client receives the more precise model identifiers.
-                    retail_price = retail_provider.get_retail_price(
-                        brand=brand,
-                        product=title,
-                        category=category,
-                    )
-            except Exception as exc:
-                logger.debug("Retail price anchor unavailable: %s", exc)
-                retail_price = None
+                    try:
+                        retail_price = retail_provider.get_retail_price(
+                            brand=brand,
+                            product=title,
+                            category=category,
+                            style_code=style_code,
+                            model_line=model_line,
+                        )
+                    except TypeError:
+                        # Preserve compatibility with older injected providers.
+                        retail_price = retail_provider.get_retail_price(
+                            brand=brand,
+                            product=title,
+                            category=category,
+                        )
+                except Exception as exc:
+                    logger.debug("Retail price anchor unavailable: %s", exc)
 
             ai_pricing_cache = AiPricingCacheRepository(self.db)
             if force_refresh:
@@ -1405,6 +1402,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 vintage_tier=vintage_tier,
                 rarity_class=rarity_class,
                 vintage_signals=vintage_signals,
+                category=category,
+                material=material,
+                title=title,
+                design_appeal=str(data.get("design_appeal") or "MEDIUM"),
+                ai_suggested_price_krw=llm_price_krw,
             )
             suggested_price: int | None = (
                 pricing_result.recommended_krw

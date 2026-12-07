@@ -22,6 +22,7 @@ def _market_estimate() -> BunjangPriceEstimate:
         recommended_krw=40_000,
         median_krw=40_000,
         sample_count=5,
+        sold_count=1,
         p25_krw=20_000,
         p50_krw=40_000,
         p75_krw=60_000,
@@ -172,7 +173,7 @@ def test_december_off_season_branches_by_market_tier() -> None:
 
 def test_gender_specific_size_liquidity_factors() -> None:
     assert size_liquidity_factor("100", GenderTarget.MEN) == 1.0
-    assert size_liquidity_factor("32", GenderTarget.MEN) == 1.0
+    assert size_liquidity_factor("32", GenderTarget.MEN, "데님 팬츠") == 1.0
     assert size_liquidity_factor("XS", GenderTarget.MEN) == 0.9
     assert size_liquidity_factor("40", GenderTarget.MEN) == 0.9
     assert size_liquidity_factor("27이하", GenderTarget.MEN) == 0.9
@@ -181,7 +182,7 @@ def test_gender_specific_size_liquidity_factors() -> None:
     assert size_liquidity_factor("XXL", GenderTarget.WOMEN) == 0.92
     assert size_liquidity_factor("88", GenderTarget.WOMEN) == 0.92
     assert size_liquidity_factor("88이상", GenderTarget.WOMEN) == 0.92
-    assert size_liquidity_factor("XS", GenderTarget.UNISEX) == 1.0
+    assert size_liquidity_factor("XS", GenderTarget.UNISEX) == 0.9
 
 
 def test_retail_caps_and_failed_public_lookup_fall_back_without_interrupting() -> None:
@@ -300,6 +301,7 @@ def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
         p50_krw=16_000,
         p75_krw=20_000,
         sample_count=5,
+        sold_count=1,
         source="bunjang_live",
     )
     floored = calculate_price_v2(
@@ -434,7 +436,7 @@ def test_cheap_no_brand_and_low_market_prices_are_not_raised_to_fifteen_thousand
         now=datetime(2026, 6, 15, tzinfo=KST),
     )
 
-    assert cheap.recommended_krw == 5_000
+    assert cheap.recommended_krw == 10_000
     assert market.recommended_krw == 7_000
 
 

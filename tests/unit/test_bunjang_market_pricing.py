@@ -526,9 +526,9 @@ def test_recent_sold_weight_and_price_percentiles_are_preserved() -> None:
     # Six-band freshness and the 60-day AVAILABLE ask penalty are both applied.
     assert estimate.recommended_krw == 28_000
     assert (estimate.p25_krw, estimate.p50_krw, estimate.p75_krw) == (
-        32_500,
-        35_000,
-        37_500,
+        30_000,
+        30_000,
+        30_000,
     )
     assert estimate.recent_sold_count == 1
 
