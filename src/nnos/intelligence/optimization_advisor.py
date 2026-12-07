@@ -23,7 +23,7 @@ from nnos.ledger.optimization_repo import (
 )
 from nnos.ledger.sku_repo import SkuRepository
 
-MINIMUM_LIST_PRICE_KRW = 15_000
+MINIMUM_LIST_PRICE_KRW = 5_000
 RECENT_MODIFICATION_DAYS = 3
 RECENT_REJECTION_DAYS = 14
 LOW_EXPOSURE_DAILY_VIEWS = 0.7
@@ -290,6 +290,22 @@ class OptimizationAdvisor:
         }
 
     @staticmethod
+    def _minimum_price_for_sku(sku: Sku, tier: str) -> int:
+        attributes = sku.attributes
+        if (
+            str(attributes.get("rarity_class") or "").upper() == "CHEAP_NOBRAND"
+            or sku.base_list_price_krw < 15_000
+        ):
+            return MINIMUM_LIST_PRICE_KRW
+        evidence = attributes.get("bunjang_price_evidence")
+        if isinstance(evidence, Mapping):
+            sample_count = _integer(evidence.get("sample_count")) or 0
+            sold_count = _integer(evidence.get("sold_count")) or 0
+            if sample_count >= 5 or (sold_count >= 2 and sample_count >= 3):
+                return MINIMUM_LIST_PRICE_KRW
+        return 10_000 if tier == "NON_MAINSTREAM" else 15_000
+
+    @staticmethod
     def _set_price_proposal(
         proposed: dict[str, Any],
         sku: Sku,
@@ -305,8 +321,9 @@ class OptimizationAdvisor:
             midpoint = (current + benchmark.median_sold_price_krw) / 2
             rounded_midpoint = int((midpoint + 500) // 1_000) * 1_000
             minimum_for_reduction_cap = ((current * 85 + 99_999) // 100_000) * 1_000
+            minimum_price = OptimizationAdvisor._minimum_price_for_sku(sku, tier)
             target = max(
-                MINIMUM_LIST_PRICE_KRW,
+                minimum_price,
                 minimum_for_reduction_cap,
                 rounded_midpoint,
             )
@@ -314,8 +331,9 @@ class OptimizationAdvisor:
                 proposed["base_list_price_krw"] = target
             return
         reduction = 3_000 if tier == "NON_MAINSTREAM" else 2_000
+        minimum_price = OptimizationAdvisor._minimum_price_for_sku(sku, tier)
         target = max(
-            MINIMUM_LIST_PRICE_KRW,
+            minimum_price,
             ((sku.base_list_price_krw - reduction + 500) // 1_000) * 1_000,
         )
         if target < sku.base_list_price_krw:

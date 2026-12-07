@@ -5,10 +5,11 @@ from .proshop_common import (
     BULK_DELETE_PRODUCT_SELECTOR,
     BULK_HIDE_PRODUCT_SELECTOR,
     BUNJANG_MANAGE_URL,
-    HIDDEN_STATUS_LABEL,
+    HIDDEN_STATUS_OPTIONS_SELECTOR,
     MANAGE_ROWS_SELECTOR,
     MANAGE_TABLE_SELECTOR,
     MAX_MANAGE_PAGES,
+    PROSHOP_ALL_DATE_RANGE_SELECTOR,
     PROSHOP_DELETE_API_METHOD,
     PROSHOP_DELETE_API_PATH,
     PROSHOP_DELETE_BACKDROP_SELECTOR,
@@ -28,11 +29,60 @@ from .proshop_common import (
     Sequence,
     parse_qs,
     replace,
+    time,
     urlsplit,
 )
 
 
 class ProshopStateMixin(ProshopCommonMixin):
+    @staticmethod
+    def _select_all_status_filters(page: Any) -> None:
+        date_range_all = page.locator(PROSHOP_ALL_DATE_RANGE_SELECTOR)
+        if date_range_all.count() != 1:
+            raise RuntimeError("프로상점 조회기간 전체 옵션을 확인하지 못했습니다.")
+        selected_date = date_range_all.get_attribute("data-selected")
+        if selected_date != "true":
+            date_range_all.click()
+        if (
+            date_range_all.get_attribute("data-selected") is not None
+            and date_range_all.get_attribute("data-selected") != "true"
+        ):
+            raise RuntimeError("프로상점 조회기간 전체 선택을 확인하지 못했습니다.")
+
+        if not ProshopCommonMixin._select_manage_hidden_filter(
+            page, ALL_HIDDEN_STATUS_LABEL
+        ):
+            raise RuntimeError("숨김상태: 전체 목록을 검색하지 못했습니다.")
+        selected_all = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR).filter(
+            has=page.get_by_text(ALL_HIDDEN_STATUS_LABEL, exact=True)
+        )
+        if (
+            selected_all.count() != 1
+            or selected_all.get_attribute("data-selected") != "true"
+        ):
+            raise RuntimeError("숨김상태: 전체 선택을 확인하지 못했습니다.")
+
+    def _wait_for_row_hidden_action(
+        self,
+        page: Any,
+        remote_id: str,
+        columns: Mapping[str, int],
+        expected_state: str,
+        *,
+        timeout_seconds: float = 5.0,
+    ) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                row = self._find_manage_row(page, remote_id, columns)
+                if row is not None and self._row_hidden_action(row, columns) == expected_state:
+                    return True
+            except Exception:
+                # The row may be detached during Proshop's immediate re-render.
+                pass
+            page.wait_for_timeout(100)
+        return False
+
     def delete_listing_remote(self, listing: ChannelListing) -> MutationOutcome:
         """Delete one remote listing only after locating its exact row in the captured UI."""
         remote_id = listing.remote_listing_id
@@ -190,20 +240,16 @@ class ProshopStateMixin(ProshopCommonMixin):
         if not by_pid:
             return outcomes
 
-        source_filter = (
-            ALL_HIDDEN_STATUS_LABEL
-            if delete
-            else UNHIDDEN_STATUS_LABEL
-            if hidden
-            else HIDDEN_STATUS_LABEL
-        )
+        # A target PID must be discovered independently of the ledger's possibly
+        # stale visibility state. All hide/unhide work is based on the live row.
+        source_filter = ALL_HIDDEN_STATUS_LABEL
         action_selector = BULK_DELETE_PRODUCT_SELECTOR if delete else BULK_HIDE_PRODUCT_SELECTOR
         action_label = "삭제" if delete else "상품숨김" if hidden else "숨김해제"
         completed_pids: set[str] = set()
         previous_signature: tuple[str, ...] | None = None
         page_number = 0
         title_pids: dict[str, set[str]] = {}
-        if len(by_pid) <= PROSHOP_TITLE_SEARCH_MAX_ITEMS:
+        if delete and len(by_pid) <= PROSHOP_TITLE_SEARCH_MAX_ITEMS:
             for pid, listing in by_pid.items():
                 title = listing.channel_payload.get("bunjang_remote_title")
                 if isinstance(title, str) and title.strip():
@@ -223,13 +269,13 @@ class ProshopStateMixin(ProshopCommonMixin):
                     page.goto(BUNJANG_MANAGE_URL)
                 self._wait_for_hidden_status_filter(page)
                 if title_search_active:
-                    self._select_manage_hidden_filter(page, source_filter)
+                    self._select_all_status_filters(page)
                 else:
                     title_input = page.locator(PROSHOP_TITLE_SEARCH_INPUT_SELECTOR)
                     if title_input.count() != 1:
                         raise RuntimeError("프로상점 상품명 검색 입력칸을 비우지 못했습니다.")
                     title_input.fill("")
-                    self._select_manage_hidden_filter(page, source_filter)
+                    self._select_all_status_filters(page)
 
                 max_iterations = MAX_MANAGE_PAGES + 2 * len(title_searches) + 2
                 for _iteration in range(max_iterations):
@@ -290,6 +336,54 @@ class ProshopStateMixin(ProshopCommonMixin):
                         signature.append(pid)
                         if pid in by_pid and pid not in completed_pids:
                             current_rows.append((pid, row))
+
+                    if current_rows:
+                        if hidden is not None and not delete:
+                            desired_state = "hidden" if hidden else "visible"
+                            already_in_state: list[tuple[str, Any]] = []
+                            rows_needing_action: list[tuple[str, Any]] = []
+                            for pid, row in current_rows:
+                                actual_state = self._row_hidden_action(row, columns)
+                                if actual_state == desired_state:
+                                    already_in_state.append((pid, row))
+                                else:
+                                    rows_needing_action.append((pid, row))
+                            current_rows = rows_needing_action
+                            for pid, _row in already_in_state:
+                                listing = by_pid[pid]
+                                outcome = MutationOutcome.verified_ok(
+                                    remote_listing_id=pid,
+                                    detail=(
+                                        f"번개장터 PID {pid}가 이미 요청한 숨김 상태입니다."
+                                    ),
+                                    metadata={
+                                        "already_in_state": True,
+                                        "actual_hidden": hidden,
+                                        "api_verified": False,
+                                    },
+                                )
+                                completed_pids.add(pid)
+                                page_outcome = {listing.listing_id: outcome}
+                                if page_callback is not None:
+                                    try:
+                                        override = page_callback((listing,), page_outcome)
+                                        if override is not None:
+                                            page_outcome.update(override)
+                                    except Exception as exc:
+                                        page_outcome[listing.listing_id] = (
+                                            MutationOutcome.quarantine_reconcile(
+                                                remote_listing_id=pid,
+                                                error_detail=(
+                                                    "숨김 상태는 이미 일치하지만 원장 커밋에 "
+                                                    f"실패했습니다: {exc}"
+                                                ),
+                                                forensic_bundle=self._mutation_forensics(
+                                                    "bunjang_manage_batch_mutation_failed"
+                                                ),
+                                                metadata={"mutation_attempted": False},
+                                            )
+                                        )
+                                outcomes.update(page_outcome)
 
                     if current_rows:
                         if hidden is False:
@@ -364,6 +458,13 @@ class ProshopStateMixin(ProshopCommonMixin):
                                     self._verify_proshop_hidden_state_response(
                                         response_info.value, {next_pid}
                                     )
+                                    if not self._wait_for_row_hidden_action(
+                                        page, next_pid, columns, "visible"
+                                    ):
+                                        raise RuntimeError(
+                                            f"PID {next_pid}의 숨김해제 후 행 상태가 "
+                                            "변경되지 않았습니다."
+                                        )
                                     row_outcome = MutationOutcome.verified_ok(
                                         remote_listing_id=next_pid,
                                         detail=(
@@ -505,20 +606,24 @@ class ProshopStateMixin(ProshopCommonMixin):
                                 self._verify_proshop_delete_response(response_info.value)
                                 self._wait_for_proshop_delete_modal_closed(page)
 
-                            destination_filter = (
-                                ALL_HIDDEN_STATUS_LABEL
-                                if delete
-                                else HIDDEN_STATUS_LABEL
-                                if hidden
-                                else UNHIDDEN_STATUS_LABEL
-                            )
-                            self._select_manage_hidden_filter(page, destination_filter)
                             if delete:
-                                _states, found_ids = self._scan_proshop_pid_states(page, target_ids)
-                                verified_ids = target_ids.difference(found_ids)
+                                self._select_manage_hidden_filter(
+                                    page, ALL_HIDDEN_STATUS_LABEL
+                                )
+                                _states, deleted_ids = self._scan_proshop_pid_states(
+                                    page, target_ids
+                                )
+                                verified_ids = target_ids.difference(deleted_ids)
                             else:
-                                states, found_ids = self._scan_proshop_pid_states(page, target_ids)
-                                expected_state = "hidden" if hidden else "visible"
+                                states: dict[str, str] = {}
+                                found_ids: set[str] = set()
+                                for pid in target_ids:
+                                    expected_state = "hidden" if hidden else "visible"
+                                    if self._wait_for_row_hidden_action(
+                                        page, pid, columns, expected_state
+                                    ):
+                                        found_ids.add(pid)
+                                        states[pid] = expected_state
                                 verified_ids = {
                                     pid
                                     for pid in target_ids
@@ -553,7 +658,6 @@ class ProshopStateMixin(ProshopCommonMixin):
                                             metadata={"mutation_attempted": attempted},
                                         )
                                     )
-                            self._select_manage_hidden_filter(page, source_filter)
                         except Exception as exc:
                             for listing in page_listings:
                                 pid = listing.remote_listing_id or ""
@@ -707,9 +811,12 @@ class ProshopStateMixin(ProshopCommonMixin):
     def _verify_proshop_hidden_state_response(
         response: Any, remote_ids: set[str]
     ) -> None:
-        if not bool(getattr(response, "ok", False)):
+        if (
+            not bool(getattr(response, "ok", False))
+            or getattr(response, "status", None) != 200
+        ):
             raise RuntimeError(
-                "프로상점 숨김 API가 성공 응답을 반환하지 않았습니다: "
+                "프로상점 숨김 API가 HTTP 200 OK를 반환하지 않았습니다: "
                 f"status={getattr(response, 'status', 'unknown')}"
             )
         try:
@@ -744,5 +851,3 @@ class ProshopStateMixin(ProshopCommonMixin):
         page.get_by_role(
             "button", name=PROSHOP_DELETE_CONFIRM_LABEL, exact=True
         ).wait_for(state="detached", timeout=30_000)
-
-

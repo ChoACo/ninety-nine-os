@@ -125,11 +125,37 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         target_price = values.get("base_list_price_krw", sku.base_list_price_krw)
         if isinstance(target_price, bool) or not isinstance(target_price, int):
             raise ValueError("제안 가격은 정수 KRW여야 합니다.")
-        if target_price != sku.base_list_price_krw and target_price < 15_000:
-            raise ValueError("번개 가격 제안은 15,000원 미만으로 승인할 수 없습니다.")
+        attributes = sku.attributes
+        evidence = attributes.get("bunjang_price_evidence")
+        sample_count = (
+            evidence.get("sample_count", 0) if isinstance(evidence, Mapping) else 0
+        )
+        sold_count = evidence.get("sold_count", 0) if isinstance(evidence, Mapping) else 0
+        market_is_reliable = (
+            isinstance(sample_count, int)
+            and not isinstance(sample_count, bool)
+            and isinstance(sold_count, int)
+            and not isinstance(sold_count, bool)
+            and (sample_count >= 5 or (sold_count >= 2 and sample_count >= 3))
+        )
+        low_price_floor = (
+            str(attributes.get("rarity_class") or "").upper() == "CHEAP_NOBRAND"
+            or sku.base_list_price_krw < 15_000
+            or market_is_reliable
+        )
+        minimum_price = 5_000 if low_price_floor else (
+            10_000
+            if str(attributes.get("market_tier") or "NON_MAINSTREAM").upper()
+            == "NON_MAINSTREAM"
+            else 15_000
+        )
+        if target_price != sku.base_list_price_krw and target_price < minimum_price:
+            raise ValueError(
+                f"번개 가격 제안은 {minimum_price:,}원 미만으로 승인할 수 없습니다."
+            )
         if target_price != sku.base_list_price_krw:
             target_price = ((target_price + 500) // 1_000) * 1_000
-            target_price = max(15_000, target_price)
+            target_price = max(minimum_price, target_price)
         if target_price != sku.base_list_price_krw:
             fields["base_list_price_krw"] = target_price
             fields["band_list_price_krw"] = target_price

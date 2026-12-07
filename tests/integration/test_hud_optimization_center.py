@@ -202,6 +202,45 @@ def test_optimization_center_edits_and_approves_proposal_to_dirty_sku(
     _ = qapp
 
 
+def test_cheap_listing_price_approval_accepts_five_thousand_floor(
+    ledger_db: object,
+) -> None:
+    uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
+    sku = uow.register_sku(
+        sku_code="NN-OPT-CHEAP-FLOOR",
+        content_uid="optimization-cheap-floor-content",
+        title="보세 기본 티셔츠",
+        brand="노브랜드",
+        size="M",
+        category="티셔츠",
+        base_list_price_krw=12_000,
+    )
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = repository.get_sku(sku.sku_id)
+    assert sku is not None
+    sku = repository.update_sku(
+        sku.sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={"rarity_class": "CHEAP_NOBRAND"},
+    )
+    proposal = OptimizationProposalRepository(ledger_db).upsert_pending_proposal(
+        sku_id=sku.sku_id,
+        proposal_type="PRICE",
+        diagnosis_code="PRICE_RESISTANCE",
+        reason_text="보세 상품의 가격 조정 제안",
+        current_payload={"base_list_price_krw": 12_000},
+        proposed_payload={"base_list_price_krw": 5_000},
+    )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+
+    result = runtime.approve_optimization_proposal(proposal.proposal_id)
+
+    approved = SkuRepository(ledger_db).get_sku(sku.sku_id)  # type: ignore[arg-type]
+    assert result["proposal"].status == "APPROVED"
+    assert approved is not None and approved.base_list_price_krw == 5_000
+
+
 def test_optimization_center_shows_learned_sale_summary(qapp: object, ledger_db: object) -> None:
     uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
     sku = uow.register_sku(

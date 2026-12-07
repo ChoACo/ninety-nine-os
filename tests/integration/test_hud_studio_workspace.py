@@ -2492,12 +2492,12 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
 
     updated = SkuRepository(ledger_db).get_sku(sku_id)
     assert updated is not None
-    assert updated.base_list_price_krw == 30_000
-    assert updated.attributes["ai_recommended_price_krw"] == 30_000
+    assert updated.base_list_price_krw == 12_000
+    assert updated.attributes["ai_recommended_price_krw"] == 12_000
     evidence = updated.attributes["bunjang_price_evidence"]
     assert isinstance(evidence, dict)
     assert evidence["source"] == "bunjang_live"
-    assert evidence["recommended_krw"] == 30_000
+    assert evidence["recommended_krw"] == 12_000
     assert evidence["market_recommended_krw"] == 12_000
     assert evidence["sample_count"] == 5
     assert evidence["sold_count"] == 2
@@ -2523,7 +2523,7 @@ def test_analyze_studio_sku_uses_live_bunjang_evidence_and_vintage_guard(
     assert evidence["learned_basis"] == "none"
     assert len(evidence["pricing_steps"]) == 6
     assert evidence["pricing_steps"][0]["stage"] == "기준가"
-    assert evidence["pricing_steps"][-1]["amount_krw"] == 30_000
+    assert evidence["pricing_steps"][-1]["amount_krw"] == 12_000
     assert market.calls[0]["brand"] == "Test Brand"
     assert market.calls[0]["category"] == "코트"
 

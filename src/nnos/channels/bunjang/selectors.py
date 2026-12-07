@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 BULK_UPLOAD_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload/upload"
+BULK_UPLOAD_QUEUE_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-upload"
 # Backwards-compatible name used by channel routing and existing integrations.
 DEFAULT_BUNJANG_URL = BULK_UPLOAD_URL
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
@@ -119,6 +120,7 @@ __all__ = [
     "BUNJANG_ORDERING_EMPTY_LABEL",
     "BUNJANG_ORDERING_SOLD_STATUSES",
     "BULK_UPLOAD_URL",
+    "BULK_UPLOAD_QUEUE_URL",
     "DEFAULT_BUNJANG_URL",
     "EDIT_MODE_EXIT_LABEL",
     "EDIT_MODE_LABEL",

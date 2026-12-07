@@ -9,6 +9,7 @@ from .proshop_common import (
     BUNJANG_ORDERING_AUTH_HEADER,
     BUNJANG_ORDERING_SOLD_STATUSES,
     BUNJANG_ORDERING_URL,
+    HIDDEN_STATUS_OPTIONS_SELECTOR,
     KST,
     MANAGE_ROWS_SELECTOR,
     MAX_MANAGE_PAGES,
@@ -82,6 +83,16 @@ class ProshopSyncMixin(ProshopCommonMixin):
             try:
                 if not self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL):
                     return {"listings": [], "scanned_pages": 0, "scanned_rows": 0}
+                selected_all = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR).filter(
+                    has=page.get_by_text(ALL_HIDDEN_STATUS_LABEL, exact=True)
+                )
+                if (
+                    selected_all.count() != 1
+                    or selected_all.get_attribute("data-selected") != "true"
+                ):
+                    raise RuntimeError(
+                        "실시간 동기화 전에 숨김상태: 전체 선택을 확인하지 못했습니다."
+                    )
                 columns = self._manage_columns(page)
                 products: list[dict[str, Any]] = []
                 seen_pids: set[str] = set()
@@ -370,4 +381,3 @@ class ProshopSyncMixin(ProshopCommonMixin):
             finally:
                 if listener_attached and callable(getattr(page, "remove_listener", None)):
                     page.remove_listener("response", capture_orders_response)
-

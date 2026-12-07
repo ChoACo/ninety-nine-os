@@ -2404,8 +2404,9 @@ def test_hidden_batch_uses_remote_title_search_with_exact_pid(
     assert result["changed_count"] == 1, (result, page.events, result["failed"])
     assert page.all_rows[0].hidden is True
     assert page.all_rows[1].hidden is False
-    assert f"title-search-fill:{remote_title}" in page.events
-    assert page.events.count("filter:숨김해제") == 1
+    assert "title-search-fill:" in page.events
+    assert f"title-search-fill:{remote_title}" not in page.events
+    assert page.events.count("filter:전체") == 1
     assert page.events.count("hide-confirm-open") == 1
     assert page.events.count("batch-hide:900000001") == 1
     assert page.last_state_response is not None
@@ -2465,7 +2466,9 @@ def test_hidden_batch_search_threshold_and_large_page_early_stop() -> None:
 
     searched_page, searched_outcomes = run_batch(PROSHOP_TITLE_SEARCH_MAX_ITEMS)
     assert all(item.succeeded and item.verified for item in searched_outcomes.values())
-    assert f"title-search-fill:{remote_title}" in searched_page.events
+    assert "title-search-fill:" in searched_page.events
+    assert f"title-search-fill:{remote_title}" not in searched_page.events
+    assert searched_page.events.count("filter:전체") == 1
     assert all(row.hidden for row in searched_page.all_rows)
 
     page_first, page_outcomes = run_batch(PROSHOP_TITLE_SEARCH_MAX_ITEMS + 1)
@@ -2502,13 +2505,71 @@ def test_unhide_batch_uses_real_row_action_and_waits_for_api(
     outcome = outcomes[listing.listing_id]
     assert outcome.succeeded and outcome.verified
     assert page.all_rows[0].hidden is False
-    assert page.events.count("filter:숨김") == 1
+    assert page.events.count("filter:전체") == 1
     assert page.events.count("filter:숨김해제") == 0
     assert page.events.count("row-unhide:900000001") == 1
     assert page.last_state_response is not None
     assert page.last_state_response.request.post_data_json == [
         {"pid": 900000001, "isHidden": False}
     ]
+
+
+def test_hide_request_already_hidden_repairs_local_state_without_clicking(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="HIDE-ALREADY-HIDDEN",
+        status=ListingStatus.ACTIVE,
+        remote_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), auxiliary_table=False)
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    result = _runtime(ledger_db, adapter).set_bunjang_hidden_batch([sku_id], hidden=True)
+
+    refreshed_listing = ListingRepository(ledger_db).get_listing(listing.listing_id)
+    refreshed_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert result["failed_count"] == 0
+    assert result["changed_count"] == 1
+    assert refreshed_listing is not None
+    assert refreshed_listing.listing_status == ListingStatus.DELISTED
+    assert refreshed_sku is not None and refreshed_sku.attributes["bunjang_hidden"] is True
+    assert page.last_state_response is None
+    assert "hide-confirm-open" not in page.events
+    assert "row-unhide:900000001" not in page.events
+    assert page.events.count("filter:전체") >= 1
+
+
+def test_hide_request_finds_remote_visible_pid_when_local_state_is_delisted(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="HIDE-LOCAL-REMOTE-MISMATCH",
+        status=ListingStatus.DELISTED,
+        remote_id="900000001",
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), auxiliary_table=False)
+    page.all_rows[0].pid = listing.remote_listing_id or ""
+    page.all_rows[0].hidden = False
+    page.server_rows = deepcopy(page.all_rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    result = _runtime(ledger_db, adapter).set_bunjang_hidden_batch([sku_id], hidden=True)
+
+    refreshed_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert result["failed_count"] == 0
+    assert result["changed_count"] == 1
+    assert page.last_state_response is not None
+    assert page.last_state_response.status == 200
+    assert page.last_state_response.request.post_data_json == [
+        {"pid": 900000001, "isHidden": True}
+    ]
+    assert refreshed_sku is not None and refreshed_sku.attributes["bunjang_hidden"] is True
 
 
 def test_large_unhide_batch_reloads_rows_and_commits_each_verified_pid(
@@ -2854,6 +2915,58 @@ def test_normal_view_verification_polls_empty_price_and_accepts_inputs_and_ellip
     adapter._verify_proshop_normal_view(page, [prepared])
 
     assert page.waited_ms >= 100
+
+
+def test_patch_verified_normal_view_reloads_once_for_delayed_dom_commit() -> None:
+    class DelayedNormalViewPage(_ProshopPage):
+        reload_count = 0
+
+        def evaluate(self, expression: str, *_args: object) -> object:
+            result = super().evaluate(expression, *_args)
+            if (
+                "const required = ['상품번호'" in expression
+                and self.reload_count == 0
+                and isinstance(result, dict)
+            ):
+                rows = result.get("rows")
+                if isinstance(rows, list) and rows:
+                    rows[0]["상품명"] = "아직 리렌더되지 않은 이전 제목"
+            return result
+
+        def reload(self, *, wait_until: str, timeout: int) -> None:
+            assert wait_until == "domcontentloaded"
+            assert timeout == 30_000
+            self.reload_count += 1
+
+    page = DelayedNormalViewPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        normal_view_title_input=True,
+        normal_view_price_input=True,
+    )
+    page.edit_mode = False
+    page.hidden_filter = "전체"
+    row = page.all_rows[0]
+    row.title = "저장된 새 제목"
+    row.price = "31,000"
+    prepared = SimpleNamespace(
+        remote_id=row.pid,
+        title=row.title,
+        price_krw=31_000,
+        description=row.description,
+    )
+    adapter = BunjangAdapter(
+        transport=cast(Any, _ProshopTransport(page)),
+        verify_timeout_ms=8_000,
+        poll_interval_ms=100,
+    )
+
+    failures = adapter._verify_proshop_normal_view(
+        page, [prepared], patch_verified=True
+    )
+
+    assert failures == {}
+    assert page.reload_count == 1
+    assert page.waited_ms >= 1_000
 
 
 def test_normal_view_description_ellipsis_ignores_collapsed_whitespace() -> None:

@@ -67,6 +67,27 @@ def kst_now() -> datetime:
 
 
 class BunjangServiceMixin(RuntimeServiceMixin):
+    @staticmethod
+    def _minimum_bunjang_markdown_price(sku: Sku) -> int:
+        attributes = sku.attributes
+        evidence = attributes.get("bunjang_price_evidence")
+        sample_count = evidence.get("sample_count", 0) if isinstance(evidence, Mapping) else 0
+        sold_count = evidence.get("sold_count", 0) if isinstance(evidence, Mapping) else 0
+        reliable_market = (
+            isinstance(sample_count, int)
+            and not isinstance(sample_count, bool)
+            and isinstance(sold_count, int)
+            and not isinstance(sold_count, bool)
+            and (sample_count >= 5 or (sold_count >= 2 and sample_count >= 3))
+        )
+        if (
+            str(attributes.get("rarity_class") or "").upper() == "CHEAP_NOBRAND"
+            or sku.base_list_price_krw < 15_000
+            or reliable_market
+        ):
+            return 5_000
+        return DEFAULT_MIN_MARKDOWN_PRICE_KRW
+
     def run_bunjang_sync_sold(
         self,
         *,
@@ -395,7 +416,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     }
                 )
                 continue
-            minimum_price = max(DEFAULT_MIN_MARKDOWN_PRICE_KRW, sku.sourcing_cost_krw)
+            minimum_price = max(
+                self._minimum_bunjang_markdown_price(sku), sku.sourcing_cost_krw
+            )
             new_price = max(int(candidate["target_price_krw"]), minimum_price)
             if new_price >= listing.listed_price_krw:
                 skipped.append(listing.sku_id)
@@ -1042,14 +1065,14 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         changed: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
-        expected_status = ListingStatus.ACTIVE if hidden else ListingStatus.DELISTED
+        desired_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
         target_listings = [
             listing
             for sku_id in selected
             for listing in listings.list_for_sku(sku_id)
             if listing.channel_code == ChannelCode.BUNJANG
             and listing.remote_listing_id
-            and listing.listing_status == expected_status
+            and listing.listing_status in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
         ]
         by_sku: dict[str, list[Any]] = {}
         for listing in target_listings:
@@ -1107,12 +1130,13 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 if outcome.succeeded and outcome.verified:
                     try:
                         with self.db.write_transaction():
-                            listings.transition_listing(
-                                listing.listing_id,
-                                ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE,
-                                expected_from=expected_status,
-                                error_detail="",
-                            )
+                            if listing.listing_status != desired_status:
+                                listings.transition_listing(
+                                    listing.listing_id,
+                                    desired_status,
+                                    expected_from=listing.listing_status,
+                                    error_detail="",
+                                )
                             current_sku = skus.get_sku(listing.sku_id)
                             if current_sku is None:
                                 raise RuntimeError(f"SKU {listing.sku_id}를 찾을 수 없습니다.")
@@ -1136,7 +1160,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                             listings.transition_listing(
                                 listing.listing_id,
                                 ListingStatus.RECONCILE_REQUIRED,
-                                expected_from=expected_status,
+                                expected_from=listing.listing_status,
                                 error_detail=outcome.error_detail or outcome.detail,
                             )
                     except Exception:
@@ -1864,7 +1888,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 base_price,
                 cost_floor_krw=sku.sourcing_cost_krw,
                 minimum_price_krw=max(
-                    DEFAULT_MIN_MARKDOWN_PRICE_KRW,
+                    self._minimum_bunjang_markdown_price(sku),
                     sku.sourcing_cost_krw,
                     rule.minimum_price_krw or 0,
                 ),
@@ -2159,4 +2183,3 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     },
                 )
         return listing
-

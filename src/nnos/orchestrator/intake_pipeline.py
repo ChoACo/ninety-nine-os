@@ -61,6 +61,7 @@ from nnos.intelligence.openrouter_client import (
     ImagePayload,
     OpenRouterClient,
 )
+from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -630,6 +631,11 @@ class IntakePipeline:
         vintage_signals = ai_data.get("vintage_signals", [])
         if not isinstance(vintage_signals, Sequence) or isinstance(vintage_signals, str):
             vintage_signals = []
+        rarity_class = resolve_rarity_class(
+            brand=brand,
+            rarity_class=ai_data.get("rarity_class", "STANDARD"),
+            vintage_signals=vintage_signals,
+        )
         features_value = ai_data.get("features")
         features = features_value if isinstance(features_value, list) else []
         hashtags = build_bunjang_hashtags(
@@ -659,10 +665,23 @@ class IntakePipeline:
             if isinstance(raw_price, int) and not isinstance(raw_price, bool) and raw_price >= 0
             else None
         )
-        price = protect_vintage_price(
-            recommended_price if recommended_price is not None else sourcing_cost_krw,
-            vintage_tier,
+        unprotected_price = (
+            recommended_price if recommended_price is not None else sourcing_cost_krw
         )
+        if rarity_class == "CHEAP_NOBRAND":
+            price = max(3_000, unprotected_price)
+        elif rarity_class == "MANIAC_VINTAGE" or str(
+            ai_data.get("market_tier") or ""
+        ).upper() == "HIGH_END":
+            price = protect_vintage_price(unprotected_price, vintage_tier)
+        else:
+            minimum = (
+                15_000
+                if str(ai_data.get("market_tier") or "").upper()
+                in {"MAINSTREAM", "HIGH_END"}
+                else 10_000
+            )
+            price = max(minimum, unprotected_price)
         updated = self._skus.get_sku(sku.sku_id)
         if updated is None:
             raise RuntimeError(f"Created SKU disappeared: {sku.sku_id}")
@@ -690,6 +709,7 @@ class IntakePipeline:
                 "intake_ai_skipped": skip_paid,
                 "vintage_tier": vintage_tier,
                 "vintage_signals": list(vintage_signals),
+                "rarity_class": rarity_class,
                 "hashtags": hashtags,
                 "measurements_source": None,
                 "ai_suggested_price_krw": recommended_price if paid_call else None,

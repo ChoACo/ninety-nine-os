@@ -38,6 +38,7 @@ from .proshop_common import (
     time,
     urlsplit,
 )
+from .selectors import BULK_UPLOAD_QUEUE_URL
 
 
 def image_chunks(
@@ -221,8 +222,14 @@ class BulkUploadMixin(ProshopCommonMixin):
                 submit_phase["value"] = True
                 submit_button.click()
                 phase = "제출 완료 확인"
-                if not self._wait_for_empty_queue(page):
-                    raise TimeoutError("제출 후 대기 행 0개를 확인하지 못했습니다.")
+                expected_products = self._expected_workbook_products(
+                    bundle.excel_path, len(requests)
+                )
+                if not self._confirm_bulk_queue_submission(page, expected_products):
+                    raise TimeoutError(
+                        "등록 대기 목록에서 방금 제출한 배치의 접수/대기/완료 상태를 "
+                        "확인하지 못했습니다."
+                    )
                 for candidate in list(page.context.pages):
                     if (
                         candidate is not page
@@ -237,9 +244,6 @@ class BulkUploadMixin(ProshopCommonMixin):
                     # submitted and confirmed empty. This intentionally fails
                     # closed if a pre-existing identical listing makes matching
                     # ambiguous; never leave the upload screen before submit.
-                    expected_products = self._expected_workbook_products(
-                        bundle.excel_path, len(requests)
-                    )
                     reconcile_deadline = time.monotonic() + 30.0
                     while True:
                         after_managed = self._managed_product_rows(
@@ -526,6 +530,44 @@ class BulkUploadMixin(ProshopCommonMixin):
                 return True
             if total is None and self._row_count(page) == 0:
                 return True
+            page.wait_for_timeout(self._poll_interval_ms)
+        return False
+
+    def _confirm_bulk_queue_submission(
+        self, page: Any, expected_products: Sequence[tuple[str, int]]
+    ) -> bool:
+        """Confirm the submitted titles in the seller's registration queue."""
+        queue_path = urlsplit(BULK_UPLOAD_QUEUE_URL).path.rstrip("/")
+        current_path = urlsplit(str(getattr(page, "url", ""))).path.rstrip("/")
+        if current_path != queue_path:
+            redirect_wait_seconds = min(
+                5.0, max(1.0, self._queue_empty_timeout_ms / 1_000)
+            )
+            redirect_deadline = time.monotonic() + redirect_wait_seconds
+            while current_path != queue_path and time.monotonic() < redirect_deadline:
+                page.wait_for_timeout(self._poll_interval_ms)
+                current_path = urlsplit(str(getattr(page, "url", ""))).path.rstrip("/")
+        if current_path != queue_path:
+            page.goto(BULK_UPLOAD_QUEUE_URL)
+
+        deadline = time.monotonic() + max(10.0, self._queue_empty_timeout_ms / 1_000)
+        expected_titles = [" ".join(title.split()) for title, _price in expected_products]
+        while time.monotonic() < deadline:
+            current = urlsplit(str(getattr(page, "url", ""))).path.rstrip("/")
+            if current == queue_path:
+                body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
+                folded_body = body.casefold()
+                titles_present = all(title.casefold() in folded_body for title in expected_titles)
+                has_submission_state = bool(
+                    re.search(r"대기|완료|접수|진행|성공", body)
+                )
+                # A completed batch may already have left the active rows; in
+                # that case require an explicit completion/acceptance message.
+                completed_empty_queue = self._queue_total(page) == 0 and bool(
+                    re.search(r"등록\s*(?:완료|접수)|접수\s*완료|성공", body)
+                )
+                if (titles_present and has_submission_state) or completed_empty_queue:
+                    return True
             page.wait_for_timeout(self._poll_interval_ms)
         return False
 

@@ -285,6 +285,8 @@ class ProshopEditMixin(ProshopCommonMixin):
         columns: Mapping[str, int],
         page_items: Sequence[_PreparedBunjangEdit],
         before_hidden: Mapping[str, str],
+        *,
+        patch_verified: bool = False,
     ) -> tuple[list[_PreparedBunjangEdit], dict[str, str]]:
         exit_button = page.get_by_role(
             "button", name=EDIT_MODE_EXIT_LABEL, exact=True
@@ -297,7 +299,9 @@ class ProshopEditMixin(ProshopCommonMixin):
             edit_mode_visible = False
         failed_by_pid: dict[str, str] = {}
         if not edit_mode_visible:
-            failed_by_pid = self._verify_proshop_normal_view(page, page_items)
+            failed_by_pid = self._verify_proshop_normal_view(
+                page, page_items, patch_verified=patch_verified
+            )
             return (
                 [item for item in page_items if item.remote_id not in failed_by_pid],
                 failed_by_pid,
@@ -467,9 +471,12 @@ class ProshopEditMixin(ProshopCommonMixin):
         ) as response_info:
             save_done.click()
         response = response_info.value
-        if not bool(getattr(response, "ok", False)):
+        if (
+            not bool(getattr(response, "ok", False))
+            or getattr(response, "status", None) != 200
+        ):
             raise RuntimeError(
-                "상품 일괄 저장 요청이 성공 응답을 반환하지 않았습니다: "
+                "상품 일괄 저장 요청이 HTTP 200 OK를 반환하지 않았습니다: "
                 f"status={getattr(response, 'status', 'unknown')}"
             )
         self._verify_proshop_save_payload(response, page_items)
@@ -878,6 +885,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                                                     updated_title = next(
                                                         iter(changed_titles)
                                                     )
+                                                    page.wait_for_timeout(500)
                                                     if not self._search_manage_product_title(
                                                         page, updated_title
                                                     ):
@@ -896,6 +904,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                                             columns,
                                             verified_page_items,
                                             before_hidden,
+                                            patch_verified=True,
                                         )
                                     else:
                                         self._verify_proshop_inline_rows(
@@ -1449,9 +1458,12 @@ class ProshopEditMixin(ProshopCommonMixin):
         with expect_response(self._is_proshop_bulk_save_response, timeout=90_000) as response_info:
             save_done.click()
         response = response_info.value
-        if not bool(getattr(response, "ok", False)):
+        if (
+            not bool(getattr(response, "ok", False))
+            or getattr(response, "status", None) != 200
+        ):
             raise RuntimeError(
-                "상품 일괄 저장 요청이 성공 응답을 반환하지 않았습니다: "
+                "상품 일괄 저장 요청이 HTTP 200 OK를 반환하지 않았습니다: "
                 f"status={getattr(response, 'status', 'unknown')}"
             )
         request = getattr(response, "request", None)
@@ -1680,7 +1692,11 @@ class ProshopEditMixin(ProshopCommonMixin):
         )
 
     def _verify_proshop_normal_view(
-        self, page: Any, page_items: Sequence[_PreparedBunjangEdit]
+        self,
+        page: Any,
+        page_items: Sequence[_PreparedBunjangEdit],
+        *,
+        patch_verified: bool = False,
     ) -> dict[str, str]:
         """Return PID-scoped normal-view failures using one DOM snapshot per poll."""
         deadline = time.monotonic() + self._verify_timeout_ms / 1000
@@ -1716,6 +1732,7 @@ class ProshopEditMixin(ProshopCommonMixin):
             });
           return {headers, rows};
         }"""
+        reloads = 0
         while time.monotonic() < deadline:
             try:
                 snapshot = page.evaluate(snapshot_script)
@@ -1738,6 +1755,24 @@ class ProshopEditMixin(ProshopCommonMixin):
                         ).append(row)
                 for pid, prepared in tuple(unresolved.items()):
                     matches = rows_by_pid.get(pid, [])
+                    if not matches:
+                        located = self._find_manage_row_across_pages(page, pid)
+                        if located is not None:
+                            refreshed = page.evaluate(snapshot_script)
+                            if isinstance(refreshed, Mapping):
+                                refreshed_rows = refreshed.get("rows", ())
+                                if isinstance(refreshed_rows, Sequence) and not isinstance(
+                                    refreshed_rows, str | bytes
+                                ):
+                                    for refreshed_row in refreshed_rows:
+                                        if isinstance(refreshed_row, Mapping):
+                                            rows_by_pid.setdefault(
+                                                str(
+                                                    refreshed_row.get("상품번호", "")
+                                                ).strip(),
+                                                [],
+                                            ).append(refreshed_row)
+                            matches = rows_by_pid.get(pid, [])
                     if not matches:
                         last_error_by_pid[pid] = (
                             f"일반 보기에서 PID {pid} 행을 찾지 못했습니다."
@@ -1801,7 +1836,18 @@ class ProshopEditMixin(ProshopCommonMixin):
                         f"일반 보기 테이블 스냅샷 확인 실패 PID {pid}: {exc}"
                     )
             if unresolved:
-                page.wait_for_timeout(self._poll_interval_ms)
+                if patch_verified:
+                    if reloads >= 3:
+                        break
+                    page.wait_for_timeout(1_000)
+                    reload_page = getattr(page, "reload", None)
+                    if callable(reload_page):
+                        reload_page(wait_until="domcontentloaded", timeout=30_000)
+                    else:
+                        page.goto(BUNJANG_MANAGE_URL)
+                    reloads += 1
+                else:
+                    page.wait_for_timeout(self._poll_interval_ms)
 
         return {
             pid: last_error_by_pid.get(
@@ -1839,5 +1885,3 @@ class ProshopEditMixin(ProshopCommonMixin):
         except Exception:
             pass
         self._dismiss_proshop_save_confirmation(page)
-
-

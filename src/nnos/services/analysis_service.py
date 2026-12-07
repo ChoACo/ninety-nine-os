@@ -9,6 +9,7 @@ from nnos.intelligence.grouping import (
     IGNORED_FOLDER_NAMES,
     discover_images,
 )
+from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
@@ -1078,6 +1079,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 if isinstance(raw_signals, list)
                 else []
             )
+            rarity_class = resolve_rarity_class(
+                brand=brand,
+                rarity_class=(
+                    data.get("rarity_class")
+                    or current.attributes.get("rarity_class")
+                    or "STANDARD"
+                ),
+                vintage_signals=vintage_signals,
+            )
             condition = str(data.get("condition") or current.condition_grade)
             visual_grade = str(
                 data.get("visual_condition_grade")
@@ -1192,17 +1202,22 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 learned_basis=learning.learned_basis,
                 learned_historical_median_krw=learning.historical_median_krw,
                 vintage_tier=vintage_tier,
+                rarity_class=rarity_class,
+                vintage_signals=vintage_signals,
             )
             suggested_price: int | None = (
                 pricing_result.recommended_krw
                 if pricing_result.recommended_krw > 0
                 else None
             )
+            market_samples_sufficient = market_estimate.sample_count >= 5 or (
+                market_estimate.sold_count >= 2 and market_estimate.sample_count >= 3
+            )
             price_evidence: dict[str, object] = {
                 "recommended_krw": pricing_result.recommended_krw,
                 "market_recommended_krw": (
                     pricing_result.market_price_krw
-                    if market_estimate.sample_count >= 3
+                    if market_samples_sufficient
                     else 0
                 ),
                 "min_krw": market_estimate.min_krw,
@@ -1220,13 +1235,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "query": market_estimate.query,
                 "source": (
                     market_estimate.source
-                    if market_estimate.sample_count >= 3
+                    if market_samples_sufficient
                     else "global_ai_fallback"
                 ),
                 "platforms_used": list(market_estimate.platforms_used),
                 "global_ai_estimated_price_krw": llm_price_krw,
                 "llm_suggested_price_krw": llm_price_krw,
                 "vintage_tier": vintage_tier,
+                "rarity_class": rarity_class,
                 "market_tier": pricing_result.market_tier,
                 "visual_condition_grade": pricing_result.visual_condition_grade,
                 "condition_grade": condition,
@@ -1299,6 +1315,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "bunjang_price_evidence": price_evidence,
                     "vintage_tier": vintage_tier,
                     "vintage_signals": vintage_signals,
+                    "rarity_class": rarity_class,
                     "market_tier": pricing_result.market_tier,
                     "visual_condition_grade": pricing_result.visual_condition_grade,
                     "condition_signals": condition_signals,

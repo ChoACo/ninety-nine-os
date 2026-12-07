@@ -261,8 +261,8 @@ def test_high_end_low_retail_ratio_is_flagged_and_weighted_up() -> None:
         llm_price_krw=100_000,
         retail_price_krw=500_000,
     )
-    assert result.retail_anchor_warning == "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
-    assert result.recommended_krw >= 60_000
+    assert result.retail_anchor_warning == ""
+    assert result.recommended_krw == 20_000
 
 
 def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
@@ -288,12 +288,18 @@ def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
         learned_basis="brand_category_tier",
         now=datetime(2026, 6, 15, tzinfo=KST),
     )
-    assert floored.recommended_krw == 15_000
+    assert floored.recommended_krw == 14_000
     assert floored.learned_multiplier == 0.85
     assert floored.learned_sample_count == 4
 
     vintage = calculate_price_v2(
-        estimate=replace(low_estimate, p25_krw=20_000, p50_krw=30_000),
+        estimate=replace(
+            low_estimate,
+            p25_krw=20_000,
+            p50_krw=30_000,
+            sample_count=2,
+            sold_count=0,
+        ),
         brand="Unknown Label",
         size="M",
         gender_target=GenderTarget.MEN,
@@ -302,6 +308,8 @@ def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
         garment_season="ALL_SEASON",
         learned_multiplier=0.85,
         vintage_tier="archive",
+        rarity_class="MANIAC_VINTAGE",
+        vintage_signals=["실물 USA 목택 및 아카이브 연대 표기"],
         now=datetime(2026, 6, 15, tzinfo=KST),
     )
     assert vintage.recommended_krw == 50_000
@@ -337,6 +345,89 @@ def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:
     assert neutral.learned_multiplier == 1.0
     assert neutral.learned_sample_count == 2
     assert neutral.recommended_krw == 40_000
+
+
+def test_reliable_local_market_disables_fixed_vintage_floor() -> None:
+    result = calculate_price_v2(
+        estimate=BunjangPriceEstimate(
+            recommended_krw=15_000,
+            median_krw=15_000,
+            p25_krw=15_000,
+            p50_krw=15_000,
+            p75_krw=18_000,
+            sample_count=6,
+            sold_count=1,
+            source="bunjang_live",
+        ),
+        brand="Local Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="NON_MAINSTREAM",
+        garment_season="ALL_SEASON",
+        vintage_tier="semi_vintage",
+        rarity_class="STANDARD",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+
+    assert 15_000 <= result.recommended_krw <= 18_000
+    assert "국내 시세 충분(6건)" in str(result.pricing_steps[-1]["basis"])
+    assert "고정 빈티지 하한 미적용" in str(result.pricing_steps[-1]["basis"])
+
+
+def test_cheap_no_brand_and_low_market_prices_are_not_raised_to_fifteen_thousand() -> None:
+    cheap = calculate_price_v2(
+        estimate=BunjangPriceEstimate(),
+        brand="노브랜드",
+        size="M",
+        gender_target=GenderTarget.UNISEX,
+        visual_condition_grade="A",
+        market_tier="NON_MAINSTREAM",
+        garment_season="ALL_SEASON",
+        llm_price_krw=5_000,
+        rarity_class="CHEAP_NOBRAND",
+    )
+    market = calculate_price_v2(
+        estimate=BunjangPriceEstimate(
+            recommended_krw=7_000,
+            median_krw=7_000,
+            p25_krw=7_000,
+            p50_krw=7_000,
+            p75_krw=8_000,
+            sample_count=6,
+            sold_count=2,
+            source="bunjang_live",
+        ),
+        brand="Everyday Label",
+        size="M",
+        gender_target=GenderTarget.UNISEX,
+        visual_condition_grade="A",
+        market_tier="NON_MAINSTREAM",
+        garment_season="ALL_SEASON",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+
+    assert cheap.recommended_krw == 5_000
+    assert market.recommended_krw == 7_000
+
+
+def test_maniac_vintage_uses_protection_when_domestic_market_is_empty() -> None:
+    result = calculate_price_v2(
+        estimate=BunjangPriceEstimate(),
+        brand="Archive Label",
+        size="M",
+        gender_target=GenderTarget.UNISEX,
+        visual_condition_grade="A",
+        market_tier="NON_MAINSTREAM",
+        garment_season="ALL_SEASON",
+        llm_price_krw=18_000,
+        vintage_tier="semi_vintage",
+        rarity_class="MANIAC_VINTAGE",
+        vintage_signals=["실물 목택 USA 표기, 구형 로고"],
+    )
+
+    assert result.recommended_krw == 30_000
+    assert "빈티지 보호 하한 30,000원" in str(result.pricing_steps[-1]["basis"])
 
 
 def test_market_tier_uses_brand_market_samples_and_ai_prior() -> None:

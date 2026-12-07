@@ -127,6 +127,10 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "styling": {"type": "string", "maxLength": 400},
         "vintage_tier": {"type": "string", "enum": ["standard", "semi_vintage", "archive"]},
         "vintage_signals": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+        "rarity_class": {
+            "type": "string",
+            "enum": ["CHEAP_NOBRAND", "STANDARD", "MANIAC_VINTAGE"],
+        },
         "condition": {
             "type": "string",
             "enum": ["새상품", "사용감 없음", "사용감 적음", "사용감 많음", "확인 필요"],
@@ -189,6 +193,7 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "styling",
         "vintage_tier",
         "vintage_signals",
+        "rarity_class",
         "condition",
         "condition_notes",
         "visual_condition_grade",
@@ -267,6 +272,11 @@ INTAKE_CATALOG_PROMPT = (
     "중심으로 정확히 2문장 작성하세요. 옷걸이 촬영이므로 모델 언급, 사진에서 보이지 않는 소재, "
     "사용감 공지 반복, 사진상 확인되지 않는다는 상투 문구, 근거 없는 제조 연도 추정은 금지합니다. "
     "styling에는 하의·이너·아우터·신발을 활용한 실전 코디를 1~2문장 제안하세요.\n"
+    "rarity_class는 CHEAP_NOBRAND/STANDARD/MANIAC_VINTAGE 중 하나로 분류하세요. "
+    "노브랜드·보세·테무/알리·무명 저가 의류, 목택 훼손으로 브랜드 가치가 확인되지 않는 상품은 "
+    "CHEAP_NOBRAND입니다. MANIAC_VINTAGE는 목택/케어택에서 실물 브랜드와 연대·USA/Japan/"
+    "Italy/France 등 원산지·고급 원단/부자재 근거가 확인되고 vintage_signals에 그 근거를 "
+    "기록한 희귀 빈티지/매니악/아카이브에만 사용하세요. 그 외 일반 브랜드 의류는 STANDARD입니다. "
     "vintage_tier는 standard/semi_vintage/archive 중 고르고 vintage_signals에는 사진/OCR에서 "
     "확인한 근거만 기재합니다. 구형 목택·올드 로고·90s~00s 폰트·USA/Japan/Italy/UK/France "
     "원산지 택·울/캐시미어/모헤어/리얼 레더/구스다운/셀비지·헤리티지 아웃도어·디자이너 및 "
@@ -1062,6 +1072,8 @@ def _parse_strict_completion(
         parsed.setdefault("condition_signals", [])
         parsed.setdefault("garment_season", "ALL_SEASON")
         parsed.setdefault("market_tier", "MAINSTREAM")
+        parsed.setdefault("vintage_signals", [])
+        parsed.setdefault("rarity_class", "STANDARD")
         size_evidence = " ".join(
             str(parsed.get(key) or "")
             for key in ("size", "title", "clean_search_query")
@@ -1085,6 +1097,22 @@ def _parse_strict_completion(
             flags=re.IGNORECASE,
         ):
             parsed["brand"] = "노브랜드"
+        brand_key = re.sub(r"[^0-9A-Z가-힣]", "", str(parsed.get("brand") or "").upper())
+        generic_brand_keys = {
+            re.sub(r"[^0-9A-Z가-힣]", "", value.upper())
+            for value in ("", "노브랜드", "보세", "빈티지", "기타")
+        }
+        signals = parsed.get("vintage_signals")
+        has_physical_signals = isinstance(signals, list) and any(
+            isinstance(signal, str) and signal.strip() for signal in signals
+        )
+        rarity = str(parsed.get("rarity_class") or "STANDARD").strip().upper()
+        if brand_key in generic_brand_keys and not has_physical_signals:
+            parsed["rarity_class"] = "CHEAP_NOBRAND"
+        elif rarity in {"CHEAP_NOBRAND", "STANDARD", "MANIAC_VINTAGE"}:
+            parsed["rarity_class"] = rarity
+        else:
+            parsed["rarity_class"] = "STANDARD"
         parsed = _normalize_visual_condition_fields(parsed)
 
     validate_against_schema(parsed, role_schema(role))

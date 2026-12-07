@@ -21,6 +21,7 @@ from nnos.channels.bunjang.adapter import (
 )
 from nnos.channels.bunjang.exporter import stage_upload_bundle
 from nnos.channels.bunjang.selectors import (
+    BULK_UPLOAD_QUEUE_URL,
     BULK_UPLOAD_URL,
     BUNJANG_MANAGE_URL,
     BUNJANG_ORDERING_API_ORIGIN,
@@ -150,6 +151,8 @@ class _Locator:
             self.page.register_clicks += 1
             if self.page.transport.submit_empties_queue:
                 self.page.total = 0
+                self.page.url = BULK_UPLOAD_QUEUE_URL
+                self.page.body_text = "등록 대기 목록 · 통합 테스트 맨투맨 · 등록 대기"
         elif self.role == "button" and self.name == IMAGE_UPLOAD_CLOSE_LABEL:
             self.page.close_clicks += 1
             self.page.closed = True
@@ -493,8 +496,9 @@ def test_submit_reads_manage_ids_only_after_bulk_upload_and_registration(
     outcomes = _adapter(tmp_path, transport).publish_batch((_request(image),), submit=True)
 
     assert outcomes[0].succeeded and outcomes[0].verified
-    assert reads == [(BULK_UPLOAD_URL, 0, 1, 1)]
+    assert reads == [(BULK_UPLOAD_QUEUE_URL, 0, 1, 1)]
     assert transport.page.navigation == [BULK_UPLOAD_URL, BUNJANG_MANAGE_URL]
+    assert transport.page.url == BUNJANG_MANAGE_URL
 
 
 def test_submit_retries_newest_prefix_until_published_pid_is_visible(

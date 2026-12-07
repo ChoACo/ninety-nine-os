@@ -24,6 +24,7 @@ from nnos.intelligence.bunjang_market_pricing import (
 )
 
 MarketTier = Literal["NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"]
+RarityClass = Literal["CHEAP_NOBRAND", "STANDARD", "MANIAC_VINTAGE"]
 VisualConditionGrade = Literal["S", "A+", "A", "B", "C"]
 GarmentSeason = Literal["SPRING_FALL", "SUMMER", "WINTER", "ALL_SEASON"]
 SeasonStatus = Literal["PEAK", "SHOULDER", "OFF_SEASON"]
@@ -31,7 +32,9 @@ SeasonStatus = Literal["PEAK", "SHOULDER", "OFF_SEASON"]
 RETAIL_REQUEST_TIMEOUT_SECONDS = 3.0
 RETAIL_CIRCUIT_BREAKER_FAILURES = 3
 RETAIL_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
-MINIMUM_RECOMMENDED_PRICE_KRW = 15_000
+MINIMUM_RECOMMENDED_PRICE_KRW = 3_000
+MINIMUM_STANDARD_PRICE_KRW = 5_000
+_LOW_VALUE_BRANDS = frozenset({"", "노브랜드", "보세", "빈티지", "기타"})
 _HIGH_END_BRANDS = frozenset(
     {
         "ACNE STUDIOS",
@@ -148,6 +151,31 @@ class PricingEngineV2Result:
 
 def _brand_key(value: object) -> str:
     return re.sub(r"[^0-9A-Z가-힣]", "", str(value or "").upper())
+
+
+def resolve_rarity_class(
+    *, brand: str, rarity_class: object = "STANDARD", vintage_signals: object = ()
+) -> RarityClass:
+    """Normalize model rarity labels and fail closed for unsupported no-brand claims."""
+    signals = (
+        [str(signal).strip() for signal in vintage_signals if str(signal).strip()]
+        if isinstance(vintage_signals, (list, tuple, set, frozenset))
+        else []
+    )
+    brand_key = _brand_key(brand)
+    low_value_brand_keys = {_brand_key(value) for value in _LOW_VALUE_BRANDS}
+    if brand_key in low_value_brand_keys and not signals:
+        return "CHEAP_NOBRAND"
+    value = str(rarity_class or "STANDARD").strip().upper()
+    if value in {"CHEAP_NOBRAND", "MANIAC_VINTAGE"}:
+        return value  # type: ignore[return-value]
+    return "STANDARD"
+
+
+def _market_samples_are_sufficient(estimate: BunjangPriceEstimate) -> bool:
+    return estimate.sample_count >= 5 or (
+        estimate.sold_count >= 2 and estimate.sample_count >= 3
+    )
 
 
 def _tier_brand_keys(brands: frozenset[str]) -> frozenset[str]:
@@ -271,6 +299,8 @@ def calculate_price_v2(
     learned_basis: str = "none",
     learned_historical_median_krw: int | None = None,
     vintage_tier: object = "standard",
+    rarity_class: object = "STANDARD",
+    vintage_signals: object = (),
     now: datetime | None = None,
 ) -> PricingEngineV2Result:
     """Apply condition percentile, tier, liquidity, season and retail-anchor policies."""
@@ -286,7 +316,11 @@ def calculate_price_v2(
         sample_count=estimate.sample_count,
         ai_market_tier=market_tier,
     )
-    if estimate.sample_count >= 3:
+    rarity = resolve_rarity_class(
+        brand=brand, rarity_class=rarity_class, vintage_signals=vintage_signals
+    )
+    sufficient_market_samples = _market_samples_are_sufficient(estimate)
+    if sufficient_market_samples:
         market_price, percentile = _condition_percentile(estimate, grade)
     else:
         market_price = max(0, llm_price_krw)
@@ -296,7 +330,7 @@ def calculate_price_v2(
 
     p50_price = estimate.p50_krw or estimate.median_krw
     p75_clamped = (
-        estimate.sample_count >= 3
+        sufficient_market_samples
         and grade in {"S", "A+"}
         and p50_price > 0
         and estimate.p75_krw > p50_price * 1.6
@@ -351,6 +385,7 @@ def calculate_price_v2(
         retail_price is not None
         and estimate.sample_count >= 3
         and tier == "HIGH_END"
+        and not sufficient_market_samples
         and grade in {"S", "A+", "A"}
         and price < retail_price * 0.12
     ):
@@ -370,7 +405,7 @@ def calculate_price_v2(
     }
     season_labels = {"PEAK": "제철", "SHOULDER": "환절기", "OFF_SEASON": "역시즌"}
     grade_percentile = f"{percentile}"
-    if estimate.sample_count >= 3:
+    if sufficient_market_samples:
         base_basis = (
             f"국내 시세 {grade_percentile} · 표본 {estimate.sample_count}건 · "
             f"판매완료 {estimate.sold_count}건"
@@ -410,15 +445,29 @@ def calculate_price_v2(
         if anchor_warning:
             retail_basis += f" · {anchor_warning}"
 
-    if price > 0:
-        price = max(
-            protect_vintage_price(round(price), vintage_tier),
-            MINIMUM_RECOMMENDED_PRICE_KRW,
-        )
-    effective_floor = max(
-        protect_vintage_price(0, vintage_tier),
-        MINIMUM_RECOMMENDED_PRICE_KRW if price > 0 else 0,
+    apply_vintage_protection = (
+        not sufficient_market_samples
+        and (rarity == "MANIAC_VINTAGE" or tier == "HIGH_END")
     )
+    if rarity == "CHEAP_NOBRAND":
+        minimum_price = MINIMUM_RECOMMENDED_PRICE_KRW
+    elif sufficient_market_samples:
+        minimum_price = MINIMUM_STANDARD_PRICE_KRW
+    elif tier in {"MAINSTREAM", "HIGH_END"}:
+        minimum_price = 15_000
+    else:
+        minimum_price = 10_000
+    vintage_floor = (
+        protect_vintage_price(0, vintage_tier) if apply_vintage_protection else 0
+    )
+    effective_floor = max(minimum_price, vintage_floor) if price > 0 else 0
+    if price > 0:
+        protected_price = (
+            protect_vintage_price(round(price), vintage_tier)
+            if apply_vintage_protection
+            else round(price)
+        )
+        price = max(protected_price, minimum_price, vintage_floor)
     if retail_price is not None:
         cap_ratio = 0.85 if grade in {"S", "A+"} else 0.75
         cap = int(retail_price * cap_ratio // 1_000) * 1_000
@@ -468,9 +517,26 @@ def calculate_price_v2(
         {
             "stage": "하한선 · 반올림",
             "basis": (
-                f"15,000원 하한 · 빈티지 보호 하한 "
-                f"{protect_vintage_price(0, vintage_tier):,}원 · "
-                "최종 1,000원 단위 반올림"
+                (
+                    f"CHEAP_NOBRAND · 최저 {minimum_price:,}원 · 빈티지 하한 미적용"
+                    if rarity == "CHEAP_NOBRAND"
+                    else (
+                        f"국내 시세 충분({estimate.sample_count}건) → "
+                        "고정 빈티지 하한 미적용 · 시장가 우선 · 최소 5,000원"
+                        if sufficient_market_samples
+                        else (
+                            f"국내 표본 부족({estimate.sample_count}건) · "
+                            f"기본 하한 {minimum_price:,}원 · "
+                            f"빈티지 보호 하한 {vintage_floor:,}원"
+                            if apply_vintage_protection
+                            else (
+                                f"국내 표본 부족({estimate.sample_count}건) · "
+                                f"기본 하한 {minimum_price:,}원"
+                            )
+                        )
+                    )
+                )
+                + " · 최종 1,000원 단위 반올림"
             ),
             "amount_krw": recommended,
         },
@@ -597,6 +663,7 @@ RetailPriceClient = PublicWebRetailPriceClient
 __all__ = [
     "GarmentSeason",
     "MarketTier",
+    "RarityClass",
     "MINIMUM_RECOMMENDED_PRICE_KRW",
     "PricingEngineV2Result",
     "PublicWebRetailPriceClient",
@@ -606,6 +673,7 @@ __all__ = [
     "VisualConditionGrade",
     "calculate_price_v2",
     "resolve_market_tier",
+    "resolve_rarity_class",
     "season_status_for_month",
     "size_liquidity_factor",
 ]

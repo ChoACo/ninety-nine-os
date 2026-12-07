@@ -153,7 +153,7 @@ def test_advisor_price_floor_search_only_high_end_hold_and_recent_edit_filter(
         by_sku = {proposal.sku_id: proposal for proposal in proposals}
 
         assert by_sku[price_id].diagnosis_code == "PRICE_RESISTANCE"
-        assert by_sku[price_id].proposed_payload["base_list_price_krw"] == 15_000
+        assert by_sku[price_id].proposed_payload["base_list_price_krw"] == 14_000
         assert by_sku[likes_only_id].diagnosis_code == "PRICE_RESISTANCE"
         assert by_sku[exposure_id].diagnosis_code == "LOW_EXPOSURE"
         assert by_sku[exposure_id].proposal_type in {"TITLE", "TAGS"}
