@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -678,13 +677,10 @@ class StudioWorkspace(QWidget):
         regroup_command: RegroupCommand | None = None,
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
-        manual_bunjang_export_command: ManualBunjangExportCommand | None = None,
-        bunjang_recovery_import: BunjangRecoveryImport | None = None,
         hide_bunjang_command: HideBunjangCommand | None = None,
         push_bunjang_updates_command: PushBunjangUpdatesCommand | None = None,
         set_bunjang_hidden_batch_command: SetBunjangHiddenBatchCommand | None = None,
         delete_bunjang_remote_command: DeleteBunjangRemoteCommand | None = None,
-        bunjang_live_list_sync_command: BunjangLiveListSyncCommand | None = None,
         record_sale_outcome_command: RecordSaleOutcomeCommand | None = None,
         show_vton_controls: bool = False,
     ) -> None:
@@ -701,13 +697,10 @@ class StudioWorkspace(QWidget):
         self._regroup_command = regroup_command
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
-        self._manual_bunjang_export_command = manual_bunjang_export_command
-        self._bunjang_recovery_import = bunjang_recovery_import
         self._hide_bunjang_command = hide_bunjang_command
         self._push_bunjang_updates_command = push_bunjang_updates_command
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
-        self._bunjang_live_list_sync_command = bunjang_live_list_sync_command
         self._record_sale_outcome_command = record_sale_outcome_command
         self._show_vton_controls = show_vton_controls
         self._active_task: _BackgroundTask | None = None
@@ -742,7 +735,7 @@ class StudioWorkspace(QWidget):
         splitter.addWidget(self._build_review_panel())
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 6)
-        splitter.setStretchFactor(2, 3)
+        splitter.setStretchFactor(2, 4)
         root.addWidget(splitter, 1)
         status_row = QHBoxLayout()
         self.progress_label = QLabel("대기 중")
@@ -764,19 +757,6 @@ class StudioWorkspace(QWidget):
 
     def _build_toolbar(self) -> QWidget:
         toolbar = QHBoxLayout()
-        recovery_group = QWidget()
-        recovery_row = QHBoxLayout(recovery_group)
-        recovery_row.setContentsMargins(0, 0, 0, 0)
-        recovery_row.setSpacing(6)
-        self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기")
-        self.bunjang_recovery_button.clicked.connect(self._choose_bunjang_recovery_folder)
-        self._job_buttons.append(self.bunjang_recovery_button)
-        recovery_row.addWidget(self.bunjang_recovery_button)
-        self.bunjang_live_sync_button = QPushButton("🔄 번개 리스트 동기화")
-        self.bunjang_live_sync_button.clicked.connect(self._sync_bunjang_live_list)
-        self._job_buttons.append(self.bunjang_live_sync_button)
-        recovery_row.addWidget(self.bunjang_live_sync_button)
-        toolbar.addWidget(recovery_group)
         self.import_button = QPushButton("📁 촬영 폴더 불러오기")
         self.import_button.clicked.connect(self._choose_folder)
         self._job_buttons.append(self.import_button)
@@ -802,12 +782,6 @@ class StudioWorkspace(QWidget):
         self.vton_button.setVisible(self._show_vton_controls)
         self._job_buttons.append(self.vton_button)
         toolbar.addWidget(self.vton_button)
-        self.manual_bunjang_export_button = QPushButton("📦 번개 50벌씩 내보내기")
-        self.manual_bunjang_export_button.clicked.connect(
-            self._choose_bunjang_manual_export
-        )
-        self._job_buttons.append(self.manual_bunjang_export_button)
-        toolbar.addWidget(self.manual_bunjang_export_button)
         toolbar.addStretch(1)
         self.state_filter = QComboBox()
         for label, state in _STATE_FILTERS:
@@ -1122,56 +1096,27 @@ class StudioWorkspace(QWidget):
         self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
         self._job_buttons.append(self.bunjang_all_button)
         actions.addWidget(self.bunjang_all_button, 1, 1)
-        self.bunjang_test_button = QPushButton("🧪 번개 준비 테스트")
-        self.bunjang_test_button.setToolTip(
-            "실제 등록 없이 번개장터 엑셀·이미지 업로드와 전체 행 검수까지만 확인합니다."
-        )
-        self.bunjang_test_button.clicked.connect(self._publish_bunjang_test)
-        self._job_buttons.append(self.bunjang_test_button)
-        actions.addWidget(self.bunjang_test_button, 2, 0)
-        self.band_selected_button = QPushButton("🏷 밴드 선택 예약 추가")
-        self.band_selected_button.clicked.connect(
-            lambda: self._request_channel_batch("band", self._selected_sku_ids())
-        )
-        self._job_buttons.append(self.band_selected_button)
-        actions.addWidget(self.band_selected_button, 2, 1)
-        self.fruits_selected_button = QPushButton("🍎 후루츠 선택 등록")
-        self.fruits_selected_button.clicked.connect(
-            lambda: self._request_channel_batch("fruits", self._selected_sku_ids())
-        )
-        self._job_buttons.append(self.fruits_selected_button)
-        actions.addWidget(self.fruits_selected_button, 3, 0)
-        self.fruits_all_button = QPushButton("🍎 후루츠 전체 등록")
-        self.fruits_all_button.clicked.connect(
-            lambda: self._request_channel_batch("fruits", self._unlisted_sku_ids())
-        )
-        self._job_buttons.append(self.fruits_all_button)
-        actions.addWidget(self.fruits_all_button, 3, 1)
         self.hide_bunjang_button = QPushButton("🙈 번개 상품숨김")
         self.hide_bunjang_button.setToolTip(
             "선택한 활성 번개장터 상품을 상품숨김 처리합니다. 판매완료로 변경하지 않습니다."
         )
         self.hide_bunjang_button.clicked.connect(self._hide_bunjang_selected)
         self._job_buttons.append(self.hide_bunjang_button)
-        actions.addWidget(self.hide_bunjang_button, 4, 0)
+        actions.addWidget(self.hide_bunjang_button, 2, 0)
         self.unhide_bunjang_button = QPushButton("👁 번개 숨김 해제")
         self.unhide_bunjang_button.clicked.connect(self._unhide_bunjang_selected)
         self._job_buttons.append(self.unhide_bunjang_button)
-        actions.addWidget(self.unhide_bunjang_button, 4, 1)
+        actions.addWidget(self.unhide_bunjang_button, 2, 1)
         self.push_bunjang_selected_button = QPushButton("🔄 선택 번개 수정 반영")
         self.push_bunjang_selected_button.clicked.connect(self._push_bunjang_selected)
         self._job_buttons.append(self.push_bunjang_selected_button)
-        actions.addWidget(self.push_bunjang_selected_button, 5, 0)
-        self.push_bunjang_dirty_button = QPushButton("🚀 미반영 전체 번개 반영")
-        self.push_bunjang_dirty_button.clicked.connect(self._push_bunjang_dirty)
-        self._job_buttons.append(self.push_bunjang_dirty_button)
-        actions.addWidget(self.push_bunjang_dirty_button, 5, 1)
+        actions.addWidget(self.push_bunjang_selected_button, 3, 0)
         self.delete_bunjang_remote_button = QPushButton("🗑 번개 원격 삭제")
         self.delete_bunjang_remote_button.clicked.connect(
             self._delete_bunjang_remote_selected
         )
         self._job_buttons.append(self.delete_bunjang_remote_button)
-        actions.addWidget(self.delete_bunjang_remote_button, 6, 0, 1, 2)
+        actions.addWidget(self.delete_bunjang_remote_button, 3, 1)
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
@@ -1500,24 +1445,6 @@ class StudioWorkspace(QWidget):
                 linked.append(sku_id)
         return linked
 
-    def _all_dirty_bunjang_sku_ids(self) -> list[str]:
-        with self._repository.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT s.sku_id FROM skus AS s
-                WHERE json_extract(s.attributes_json, '$.bunjang_sync_dirty') = 1
-                  AND EXISTS (
-                    SELECT 1 FROM channel_listings AS l
-                    WHERE l.sku_id = s.sku_id
-                      AND l.channel_code = 'bunjang'
-                      AND l.remote_listing_id IS NOT NULL
-                      AND l.remote_listing_id != ''
-                  )
-                ORDER BY s.sku_id;
-                """
-            ).fetchall()
-        return [str(row["sku_id"]) for row in rows]
-
     def _push_bunjang_selected(self) -> None:
         sku_ids = self._linked_bunjang_sku_ids(self._selected_sku_ids())
         if not sku_ids:
@@ -1540,31 +1467,6 @@ class StudioWorkspace(QWidget):
             self._push_bunjang_updates_command,
             "번개 반영 중...",
             "번개 수정 반영",
-            "applied_count",
-        )
-
-    def _push_bunjang_dirty(self) -> None:
-        sku_ids = self._all_dirty_bunjang_sku_ids()
-        if not sku_ids:
-            QMessageBox.information(
-                self, "미반영 전체 번개 반영", "현재 번개 미반영 상품이 없습니다."
-            )
-            return
-        answer = QMessageBox.question(
-            self,
-            "미반영 전체 번개 반영 확인",
-            f"번개 미반영 상품 {len(sku_ids)}벌을 번개장터에 일괄 수정 반영합니다. "
-            "(숨김 상태는 유지됩니다)",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self._start_bunjang_control_task(
-            sku_ids,
-            self._push_bunjang_updates_command,
-            "번개 반영 중...",
-            "번개 수정 일괄 반영",
             "applied_count",
         )
 
@@ -1727,85 +1629,6 @@ class StudioWorkspace(QWidget):
             lambda progress: command(Path(folder)),
             self._finish_folder_import,
         )
-
-    def _choose_bunjang_recovery_folder(self) -> None:
-        default_folder = Path.home() / "Desktop" / "bunjang_photo_recovery"
-        folder = QFileDialog.getExistingDirectory(
-            self,
-            "번개장터 복구 폴더 불러오기",
-            str(default_folder),
-        )
-        if not folder:
-            return
-        command = self._bunjang_recovery_import
-        if command is None:
-            self.status_message.emit("번개장터 원장 인입 서비스가 연결되지 않았습니다.")
-            return
-        self._start_background_task(
-            "번개장터 복구 원장 인입 중...",
-            lambda _progress: command(Path(folder)),
-            self._finish_bunjang_recovery_import,
-        )
-
-    def _sync_bunjang_live_list(self) -> None:
-        command = self._bunjang_live_list_sync_command
-        if command is None:
-            QMessageBox.warning(
-                self,
-                "번개 리스트 동기화",
-                "번개장터 실시간 목록 동기화 서비스가 연결되지 않았습니다.",
-            )
-            return
-
-        def run(progress: ProgressReporter) -> object:
-            progress(0, 0, "번개장터 전체 목록 스캔 중...")
-            return command()
-
-        self._start_background_task(
-            "번개장터 실시간 목록 동기화 중...",
-            run,
-            self._finish_bunjang_live_list_sync,
-        )
-
-    def _finish_bunjang_live_list_sync(self, result: object) -> None:
-        data = result if isinstance(result, Mapping) else {}
-        matched = int(data.get("matched_count", 0))
-        auto_linked = int(data.get("auto_linked_count", 0))
-        visible = int(data.get("visible_count", 0))
-        hidden = int(data.get("hidden_count", 0))
-        unregistered = int(data.get("unregistered_count", 0))
-        unconfirmed = int(data.get("unconfirmed_count", 0))
-        message = (
-            f"동기화 완료 · 매칭 {matched}건 (노출 {visible}건 / 숨김 {hidden}건) · "
-            f"신규 자동 연결 {auto_linked}건 · "
-            f"원장 미등록 번개 상품 {unregistered}건 · "
-            f"번개 미확인(판매/삭제 추정) {unconfirmed}건"
-        )
-        self.refresh()
-        self.status_message.emit(message)
-        QMessageBox.information(self, "번개 리스트 동기화", message)
-
-    def _finish_bunjang_recovery_import(self, result: object) -> None:
-        data = result if isinstance(result, Mapping) else {}
-        imported = int(data.get("imported_count", 0))
-        skipped_existing = int(data.get("skipped_existing", 0))
-        skipped_invalid = int(data.get("skipped_invalid", 0))
-        sku_ids = data.get("sku_ids", ())
-        message = (
-            f"번개 원장 인입 완료 · 신규 연결 {imported}벌 / "
-            f"기존 중복 {skipped_existing}벌"
-        )
-        if skipped_invalid:
-            message += f" · 유효하지 않아 건너뜀 {skipped_invalid}벌"
-        if isinstance(sku_ids, (tuple, list)) and sku_ids:
-            if self.state_filter.currentData() == "BUNJANG_DIRTY":
-                listed_filter = self.state_filter.findData("LISTED_ACTIVE")
-                if listed_filter >= 0:
-                    self.state_filter.setCurrentIndex(listed_filter)
-            self._current_sku = self._repository.get_sku(str(sku_ids[0]))
-        self.refresh()
-        self.status_message.emit(message)
-        QMessageBox.information(self, "번개 원장 1:1 불러오기", message)
 
     def _finish_folder_import(self, result: object) -> None:
         created_ids = getattr(result, "created_sku_ids", result)
@@ -2592,130 +2415,6 @@ class StudioWorkspace(QWidget):
 
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
-
-    def _publish_bunjang_test(self) -> None:
-        selected = list(self._selected_sku_ids())
-        has_selection = bool(selected)
-        if not selected:
-            current_id = (
-                self._current_sku.sku_id if self._current_sku is not None else None
-            )
-            selected = [current_id] if current_id else self._unlisted_sku_ids()[:3]
-        ready_ids = self._ready_bunjang_ids(selected)
-        if not has_selection:
-            ready_ids = ready_ids[:3]
-        if not ready_ids:
-            self.status_message.emit("번개장터 준비 테스트에 사용할 준비 완료 상품이 없습니다.")
-            return
-        answer = QMessageBox.question(
-            self,
-            "번개장터 준비 테스트",
-            f"선택한 {len(ready_ids)}벌로 엑셀·이미지 업로드와 전체 행 검수까지만 진행합니다.\n"
-            "실제 등록 버튼은 누르지 않으며 DB 상태도 변경하지 않습니다. 계속하시겠습니까?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        command = self._bunjang_batch_command
-        if command is None:
-            self.status_message.emit("번개장터 일괄 등록 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_batch(command, ready_ids, submit=False)
-
-    def _choose_bunjang_manual_export(self) -> None:
-        selected_ids = list(
-            dict.fromkeys(
-                str(item.data(Qt.ItemDataRole.UserRole))
-                for item in self.inventory_list.selectedItems()
-            )
-        )
-        sku_ids = selected_ids if len(selected_ids) >= 2 else [
-            sku.sku_id for sku in self._skus
-        ]
-        if not sku_ids:
-            self.status_message.emit("내보낼 상품이 없습니다.")
-            return
-        folder_count = (len(sku_ids) + 49) // 50
-        answer = QMessageBox.question(
-            self,
-            "번개장터 수동 일괄등록용 내보내기",
-            f"총 {len(sku_ids)}벌 → 50벌씩 {folder_count}개 폴더를 생성합니다.\n"
-            "준비되지 않은 상품은 건너뜁니다. 계속하시겠습니까?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        command = self._manual_bunjang_export_command
-        if command is None:
-            self.status_message.emit(
-                "번개장터 수동 일괄등록 내보내기 서비스가 연결되지 않았습니다."
-            )
-            return
-
-        timestamp = datetime.now(UTC).astimezone().strftime("%Y%m%d_%H%M%S")
-        default_root = Path.home() / "Desktop" / f"bunjang_export_{timestamp}"
-        created_default = not default_root.exists()
-        try:
-            default_root.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            default_root = Path.home() / f"bunjang_export_{timestamp}"
-            created_default = not default_root.exists()
-            default_root.mkdir(parents=True, exist_ok=True)
-        output_root_text = QFileDialog.getExistingDirectory(
-            self,
-            "번개장터 배치 폴더 저장 위치 선택",
-            str(default_root),
-        )
-        if not output_root_text:
-            if created_default and default_root.is_dir() and not any(default_root.iterdir()):
-                default_root.rmdir()
-            return
-        output_root = Path(output_root_text).expanduser().resolve()
-        if created_default and output_root != default_root.resolve() and default_root.is_dir():
-            if not any(default_root.iterdir()):
-                default_root.rmdir()
-        ids = tuple(sku_ids)
-
-        def operation(progress: ProgressReporter) -> object:
-            progress(0, len(ids), "번개장터 수동 배치 폴더 생성 중...")
-            return command(list(ids), output_root)
-
-        def finish_export(result: object) -> None:
-            batch_roots = tuple(getattr(result, "batch_roots", ()))
-            exported = tuple(getattr(result, "exported_sku_ids", ()))
-            skipped = tuple(getattr(result, "skipped", ()))
-            root = Path(getattr(result, "output_root", output_root))
-            message = (
-                f"생성된 배치 폴더: {len(batch_roots)}개\n"
-                f"내보낸 상품: {len(exported)}벌\n"
-                f"미준비로 건너뜀: {len(skipped)}벌\n"
-                f"저장 위치: {root}"
-            )
-            if skipped:
-                reasons: dict[str, int] = {}
-                for _sku, reason in skipped:
-                    reasons[str(reason)] = reasons.get(str(reason), 0) + 1
-                message += "\n\n건너뜀 사유 요약:\n" + "\n".join(
-                    f"• {reason} ({count}벌)"
-                    for reason, count in sorted(
-                        reasons.items(), key=lambda item: (-item[1], item[0])
-                    )[:5]
-                )
-            QMessageBox.information(self, "번개장터 내보내기 완료", message)
-            opener = getattr(os, "startfile", None)
-            if callable(opener):
-                try:
-                    opener(str(root))
-                except OSError:
-                    pass
-
-        self._start_background_task(
-            f"번개장터 수동 내보내기 · {len(ids)}벌",
-            operation,
-            finish_export,
-        )
 
     def _publish_bunjang(self, sku_ids: Sequence[str], *, all_items: bool) -> None:
         ready_ids = self._ready_bunjang_ids(sku_ids)

@@ -142,12 +142,6 @@ class MissionControlWindow(QMainWindow):
             regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
             channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
             bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
-            manual_bunjang_export_command=(
-                runtime.export_bunjang_manual_batches if runtime is not None else None
-            ),
-            bunjang_recovery_import=(
-                runtime.import_bunjang_recovery_folder if runtime is not None else None
-            ),
             hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
             push_bunjang_updates_command=(
                 runtime.push_bunjang_updates if runtime is not None else None
@@ -157,9 +151,6 @@ class MissionControlWindow(QMainWindow):
             ),
             delete_bunjang_remote_command=(
                 runtime.delete_bunjang_remote_and_ledger if runtime is not None else None
-            ),
-            bunjang_live_list_sync_command=(
-                runtime.sync_bunjang_live_listings if runtime is not None else None
             ),
             record_sale_outcome_command=(
                 runtime.record_manual_sale_outcome if runtime is not None else None
@@ -173,6 +164,9 @@ class MissionControlWindow(QMainWindow):
             SecureStore(default_secure_store_path(effective_storage)),
             login_command=runtime.open_channel_login if runtime is not None else None,
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
+        )
+        self.settings.bunjang_recovery_requested.connect(
+            self._run_bunjang_recovery_import
         )
         self.optimization = OptimizationCenter(
             db,
@@ -209,7 +203,6 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
         self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
         self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
-        self.dashboard.bunjang_markdowns_requested.connect(self._preview_bunjang_markdowns)
         self.dashboard.optimization_requested.connect(lambda: self._select_view(6))
         self.dashboard.sku_open_requested.connect(self._open_sku_in_studio)
         self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
@@ -537,6 +530,7 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.clear_command_progress()
         for button in self.dashboard.operation_buttons:
             button.setEnabled(True)
+        self.settings.bunjang_recovery_button.setEnabled(True)
         if not succeeded:
             self._bunjang_task_handler = None
             QMessageBox.warning(self, "번개 운영 작업 실패", str(result))
@@ -576,6 +570,18 @@ class MissionControlWindow(QMainWindow):
             progress_operation=lambda report: runtime.sync_bunjang_live_listings(
                 progress_callback=report
             ),
+        )
+
+    def _run_bunjang_recovery_import(self, folder: str) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self._show_error("번개장터 원장 인입 서비스가 연결되지 않았습니다.")
+            return
+        self.settings.bunjang_recovery_button.setEnabled(False)
+        self._start_bunjang_task(
+            "번개장터 복구 원장 인입 중...",
+            lambda: runtime.import_bunjang_recovery_folder(Path(folder)),
+            self._show_bunjang_recovery_result,
         )
 
     def _show_bunjang_list_sync_result(self, payload: object) -> None:
@@ -652,69 +658,18 @@ class MissionControlWindow(QMainWindow):
             message += f"\n\n{title_text}"
         QMessageBox.information(self, "번개 판매 동기화", message)
 
-    def _preview_bunjang_markdowns(self) -> None:
-        if self._runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_task(
-            "번개장터 가격인하 대상 확인 중...",
-            self._runtime.preview_bunjang_markdowns,
-            self._confirm_bunjang_markdowns,
-        )
-
-    def _confirm_bunjang_markdowns(self, payload: object) -> None:
-        candidates = payload if isinstance(payload, list) else []
-        if not candidates:
-            QMessageBox.information(
-                self,
-                "번개 D+3/D+6 가격인하",
-                "현재 D+3/D+6 가격인하 대상 상품이 없습니다.",
-            )
-            return
-        lines = [
-            f"• {item.get('title') or item.get('sku_code')} "
-            f"{int(item.get('current_price_krw', 0)):,}원 → "
-            f"{int(item.get('target_price_krw', 0)):,}원 "
-            f"(D+{item.get('markdown_after_days')}, {item.get('age_days')}일 경과)"
-            for item in candidates[:12]
-            if isinstance(item, dict)
-        ]
-        if len(candidates) > 12:
-            lines.append(f"외 {len(candidates) - 12}건")
-        answer = QMessageBox.question(
-            self,
-            "번개 D+3/D+6 가격인하 확인",
-            f"인하 대상 {len(candidates)}건:\n" + "\n".join(lines) + "\n\n진행하시겠습니까?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            self._show_error("번개장터 가격인하를 취소했습니다.")
-            return
-        if self._runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        runtime = self._runtime
-        approved_ids = list(dict.fromkeys(str(item["sku_id"]) for item in candidates))
-        self._start_bunjang_task(
-            "승인한 번개장터 가격인하 적용 중...",
-            lambda: runtime.apply_bunjang_markdowns(approved_ids),
-            self._show_bunjang_markdown_result,
-            progress_operation=lambda report: runtime.apply_bunjang_markdowns(
-                approved_ids, progress_callback=report
-            ),
-        )
-
-    def _show_bunjang_markdown_result(self, payload: object) -> None:
+    def _show_bunjang_recovery_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
-        QMessageBox.information(
-            self,
-            "번개장터 가격인하 결과",
-            "가격 인하 작업 완료 · "
-            f"적용 {result.get('applied_count', 0)}건 · "
-            f"확인 필요 {result.get('failed_count', 0)}건 · "
-            f"건너뜀 {result.get('skipped_count', 0)}건",
+        imported = int(result.get("imported_count", 0))
+        skipped_existing = int(result.get("skipped_existing", 0))
+        skipped_invalid = int(result.get("skipped_invalid", 0))
+        message = (
+            f"번개 원장 인입 완료 · 신규 연결 {imported}벌 / "
+            f"기존 중복 {skipped_existing}벌"
         )
+        if skipped_invalid:
+            message += f" · 유효하지 않아 건너뜀 {skipped_invalid}벌"
+        QMessageBox.information(self, "번개 원장 1:1 불러오기", message)
 
     def _show_bunjang_apply_dirty_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}

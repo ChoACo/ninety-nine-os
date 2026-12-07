@@ -116,16 +116,12 @@ def test_studio_review_price_rows_and_action_buttons_use_compact_grid(
         reconcile_widget: (0, 1, 1, 1),
         workspace.bunjang_selected_button: (1, 0, 1, 1),
         workspace.bunjang_all_button: (1, 1, 1, 1),
-        workspace.bunjang_test_button: (2, 0, 1, 1),
-        workspace.band_selected_button: (2, 1, 1, 1),
-        workspace.fruits_selected_button: (3, 0, 1, 1),
-        workspace.fruits_all_button: (3, 1, 1, 1),
-        workspace.hide_bunjang_button: (4, 0, 1, 1),
-        workspace.unhide_bunjang_button: (4, 1, 1, 1),
-        workspace.push_bunjang_selected_button: (5, 0, 1, 1),
-        workspace.push_bunjang_dirty_button: (5, 1, 1, 1),
-        workspace.delete_bunjang_remote_button: (6, 0, 1, 2),
+        workspace.hide_bunjang_button: (2, 0, 1, 1),
+        workspace.unhide_bunjang_button: (2, 1, 1, 1),
+        workspace.push_bunjang_selected_button: (3, 0, 1, 1),
+        workspace.delete_bunjang_remote_button: (3, 1, 1, 1),
     }
+    assert grid.count() == 8
     for button, expected in expected_positions.items():
         index = grid.indexOf(button)
         assert index >= 0
@@ -133,74 +129,36 @@ def test_studio_review_price_rows_and_action_buttons_use_compact_grid(
     workspace.close()
 
 
-def test_studio_bunjang_live_sync_button_runs_background_and_refreshes_badges(
-    qapp: object, ledger_db: object, monkeypatch: object
+def test_studio_hides_duplicate_and_legacy_bunjang_actions(
+    qapp: object, ledger_db: object, tmp_path: Path
 ) -> None:
-    sku_id = _create_linked_bunjang_sku(
-        ledger_db, "LIVE-SYNC-BUTTON", dirty=True, hidden=False
-    )
-    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
-    messages: list[str] = []
-    calls: list[bool] = []
-
-    def sync() -> dict[str, int]:
-        calls.append(True)
-        sku = repository.get_sku(sku_id)
-        assert sku is not None
-        attributes = dict(sku.attributes)
-        attributes.update(
-            {
-                "bunjang_hidden": True,
-                "bunjang_registered_at": "2026-08-26",
-                "bunjang_views": 87,
-            }
-        )
-        repository.update_sku(
-            sku_id, expected_lock_version=sku.lock_version, attributes=attributes
-        )
-        return {
-            "matched_count": 1,
-            "auto_linked_count": 0,
-            "visible_count": 0,
-            "hidden_count": 1,
-            "unregistered_count": 2,
-            "unconfirmed_count": 3,
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    labels = {button.text() for button in workspace.findChildren(QPushButton)}
+    assert {
+        "📁 촬영 폴더 불러오기",
+        "✨ 선택 AI 분석",
+        "✨ 전체 AI 분석",
+        "🎨 스튜디오 누끼",
+        "🎨 전체 스튜디오 누끼",
+    } <= labels
+    assert not labels.intersection(
+        {
+            "📥 번개 원장 1:1 불러오기",
+            "🔄 번개 리스트 동기화",
+            "📦 번개 50벌씩 내보내기",
+            "🧪 번개 준비 테스트",
+            "🍎 후루츠 선택 등록",
+            "🍎 후루츠 전체 등록",
+            "🏷 밴드 선택 예약 추가",
+            "🚀 미반영 전체 번개 반영",
         }
-
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda _parent, _title, message: messages.append(message),
-    )  # type: ignore[attr-defined]
-    workspace = StudioWorkspace(
-        ledger_db,  # type: ignore[arg-type]
-        bunjang_live_list_sync_command=sync,
     )
-    dirty_index = workspace.state_filter.findData("BUNJANG_DIRTY")
-    assert dirty_index >= 0
-    workspace.state_filter.setCurrentIndex(dirty_index)
-    workspace.status_message.connect(messages.append)
-
-    assert workspace.bunjang_live_sync_button.text() == "🔄 번개 리스트 동기화"
-    assert workspace.bunjang_live_sync_button.parentWidget() is (
-        workspace.bunjang_recovery_button.parentWidget()
+    settings = SettingsView(
+        StorageConfig.load(app_root=tmp_path),
+        SimpleNamespace(get=lambda _key: ""),  # type: ignore[arg-type]
     )
-    workspace.bunjang_live_sync_button.click()
-    _wait_for_background_task(workspace)
-
-    card = workspace.inventory_cards[sku_id]
-    assert "숨김" in card.state_label.text()
-    assert "2026-08-26" in card.state_label.text()
-    assert "87" in card.state_label.text()
-    assert "숨김" in workspace.bunjang_sync_label.text()
-    assert "2026-08-26" in workspace.bunjang_sync_label.text()
-    assert "87" in workspace.bunjang_sync_label.text()
-    assert calls == [True]
-    assert messages[-1] == (
-        "동기화 완료 · 매칭 1건 (노출 0건 / 숨김 1건) · 신규 자동 연결 0건 · "
-        "원장 미등록 번개 상품 2건 · "
-        "번개 미확인(판매/삭제 추정) 3건"
-    )
+    assert settings.bunjang_recovery_button.text() == "📥 번개 원장 1:1 불러오기"
+    settings.close()
     workspace.close()
     _ = qapp
 
@@ -2138,56 +2096,6 @@ def test_bunjang_selected_and_all_buttons_send_multiple_ready_skus_as_one_batch(
     _ = qapp
 
 
-def test_bunjang_prepare_test_button_calls_command_with_submit_false(
-    qapp: object,
-    ledger_db: object,
-    tmp_path: Path,
-    monkeypatch: object,
-) -> None:
-    sku_ids = [
-        _create_ready_bunjang_sku(ledger_db, tmp_path, f"PREP-{index}")
-        for index in range(2)
-    ]
-    calls: list[tuple[list[str], bool]] = []
-
-    def command(ids: list[str], *, submit: bool = True, **_kwargs: object) -> str:
-        calls.append((list(ids), submit))
-        return f"prepared {len(ids)}"
-
-    workspace = StudioWorkspace(
-        ledger_db,  # type: ignore[arg-type]
-        bunjang_batch_command=command,
-    )
-
-    def run_immediately(label: str, operation: object, handler: object) -> None:
-        _ = label
-        result = operation(lambda *_args: None)  # type: ignore[operator]
-        handler(result)  # type: ignore[operator]
-
-    monkeypatch.setattr(workspace, "_start_background_task", run_immediately)
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
-    try:
-        assert workspace.bunjang_test_button.text() == "🧪 번개 준비 테스트"
-        for sku_id in sku_ids:
-            workspace._inventory_items[sku_id].setSelected(True)
-        workspace._publish_bunjang_test()
-
-        assert len(calls) == 1
-        called_ids, submit = calls[0]
-        assert submit is False
-        assert set(called_ids) == set(sku_ids)
-        for sku_id in sku_ids:
-            listings = ListingRepository(ledger_db).list_for_sku(sku_id)  # type: ignore[arg-type]
-            assert listings == []
-    finally:
-        workspace.close()
-    _ = qapp
-
-
 def test_studio_all_skips_existing_continues_failures_and_updates_busy_card_thumbnail(
     qapp: object,
     ledger_db: object,
@@ -2859,58 +2767,6 @@ def test_bunjang_failure_popup_uses_pid_and_title_not_internal_sku_id(
     assert "PID remote-PUSH-FAIL · Studio item BUNJANG-PUSH-FAIL" in completion_messages[0]
     assert "원격 검증 실패" in completion_messages[0]
     assert sku_id not in completion_messages[0]
-    workspace.close()
-    _ = qapp
-
-
-def test_bunjang_dirty_batch_includes_only_dirty_remote_linked_skus(
-    qapp: object, ledger_db: object, monkeypatch: object
-) -> None:
-    dirty_ids = [
-        _create_linked_bunjang_sku(ledger_db, f"DIRTY-{index}", dirty=True)
-        for index in range(2)
-    ]
-    clean_id = _create_linked_bunjang_sku(ledger_db, "CLEAN", dirty=False)
-    unlinked_dirty = _create_photographed_sku(ledger_db, "BUNJANG-UNLINKED")
-    sku = SkuRepository(ledger_db).get_sku(unlinked_dirty)
-    assert sku is not None
-    attributes = dict(sku.attributes)
-    attributes["bunjang_sync_dirty"] = True
-    SkuRepository(ledger_db).update_sku(
-        unlinked_dirty, expected_lock_version=sku.lock_version, attributes=attributes
-    )
-    calls: list[list[str]] = []
-
-    def push(ids: list[str], **kwargs: object) -> dict[str, object]:
-        calls.append(list(ids))
-        callback = kwargs["progress_callback"]
-        for index, sku_id in enumerate(ids, start=1):
-            callback(index, len(ids), sku_id)  # type: ignore[operator]
-        return {
-            "applied_count": len(ids),
-            "failed_count": 0,
-            "skipped_count": 0,
-            "failed": [],
-        }
-
-    workspace = StudioWorkspace(
-        ledger_db,  # type: ignore[arg-type]
-        push_bunjang_updates_command=push,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
-    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
-
-    workspace.push_bunjang_dirty_button.click()
-    _wait_for_background_task(workspace)
-
-    assert len(calls) == 1
-    assert set(calls[0]) == set(dirty_ids)
-    assert clean_id not in calls[0]
-    assert unlinked_dirty not in calls[0]
     workspace.close()
     _ = qapp
 

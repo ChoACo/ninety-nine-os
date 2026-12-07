@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -41,6 +43,7 @@ class SettingsView(QWidget):
     api_key_saved = pyqtSignal(str, arguments=())
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
+    bunjang_recovery_requested = pyqtSignal(str, arguments=())
 
     def __init__(
         self,
@@ -172,7 +175,11 @@ class SettingsView(QWidget):
         data_card = QFrame()
         data_card.setObjectName("card")
         data_layout = QVBoxLayout(data_card)
-        data_layout.addWidget(QLabel("데이터 관리"))
+        data_layout.addWidget(QLabel("데이터 유틸리티"))
+        self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기")
+        self.bunjang_recovery_button.setToolTip("기존 번개 사진 복구 폴더를 원장에 1회 연결합니다.")
+        self.bunjang_recovery_button.clicked.connect(self._choose_bunjang_recovery_folder)
+        data_layout.addWidget(self.bunjang_recovery_button)
         data_layout.addWidget(
             QLabel(
                 "상품 목록·리스팅·출고 큐·예외 승인함만 초기화합니다. "
@@ -184,7 +191,6 @@ class SettingsView(QWidget):
         data_layout.addWidget(self.reset_inventory_button)
         root.addWidget(data_card)
         root.addStretch(1)
-
         if not show_vton_controls:
             # Keep the dormant premium try-on widgets and their signals intact
             # for callers that opt in, but focus the default settings screen on
@@ -200,6 +206,16 @@ class SettingsView(QWidget):
                 self.open_vton_templates_button,
             ):
                 widget.setVisible(False)
+
+    def _choose_bunjang_recovery_folder(self) -> None:
+        default_folder = Path.home() / "Desktop" / "bunjang_photo_recovery"
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "번개장터 복구 폴더 불러오기",
+            str(default_folder),
+        )
+        if folder:
+            self.bunjang_recovery_requested.emit(folder)
 
     def _reset_inventory_ledger(self) -> None:
         if self._reset_ledger_command is None:

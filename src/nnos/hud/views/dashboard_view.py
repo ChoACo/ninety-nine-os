@@ -54,7 +54,6 @@ class DashboardView(QWidget):
     bunjang_sync_sold_requested = pyqtSignal(arguments=())
     bunjang_diagnose_requested = pyqtSignal(arguments=())
     bunjang_apply_dirty_requested = pyqtSignal(arguments=())
-    bunjang_markdowns_requested = pyqtSignal(arguments=())
     optimization_requested = pyqtSignal(arguments=())
     sku_open_requested = pyqtSignal(str, arguments=())
 
@@ -153,18 +152,15 @@ class DashboardView(QWidget):
         self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화")
         self.bunjang_diagnose_button = QPushButton("🔍 전체 가격·노출 진단")
         self.bunjang_apply_dirty_button = QPushButton("🚀 미반영 전체 반영")
-        self.bunjang_markdowns_button = QPushButton("📉 D+N 가격인하")
         self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
         self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
         self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
         self.bunjang_apply_dirty_button.clicked.connect(self.bunjang_apply_dirty_requested.emit)
-        self.bunjang_markdowns_button.clicked.connect(self.bunjang_markdowns_requested.emit)
         for button in (
             self.bunjang_sync_list_button,
             self.bunjang_sync_sold_button,
             self.bunjang_diagnose_button,
             self.bunjang_apply_dirty_button,
-            self.bunjang_markdowns_button,
         ):
             buttons.addWidget(button)
         self.operation_buttons = (
@@ -172,7 +168,6 @@ class DashboardView(QWidget):
             self.bunjang_sync_sold_button,
             self.bunjang_diagnose_button,
             self.bunjang_apply_dirty_button,
-            self.bunjang_markdowns_button,
         )
         operations_layout.addLayout(buttons)
         self.command_progress = QProgressBar()

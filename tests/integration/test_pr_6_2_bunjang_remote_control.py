@@ -151,6 +151,7 @@ class _ProshopPage:
     ) -> None:
         soup = BeautifulSoup(fixture_html, "html.parser")
         self.url = BUNJANG_MANAGE_URL
+        self.goto_urls: list[str] = []
         self.all_rows: list[_ProshopRow] = []
         for row in soup.select("table tbody tr[role='row']"):
             cells = row.select("td[role='cell']")
@@ -499,6 +500,7 @@ class _ProshopPage:
         )
 
     def goto(self, url: str) -> None:
+        self.goto_urls.append(url)
         self.url = url
         if url == BUNJANG_MANAGE_URL:
             self.all_rows = deepcopy(self.server_rows)
@@ -3298,6 +3300,32 @@ def test_live_proshop_sync_waits_for_short_last_page_rows_to_replace() -> None:
     assert page.events.count("next-page") == 1
     assert page.events.count("wait-for-page-transition") == 1
     assert page.waited_ms >= 750
+
+
+def test_live_proshop_sync_reloads_first_page_on_every_run() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=20,
+        auxiliary_table=False,
+    )
+    for index in range(45):
+        row = deepcopy(page.all_rows[0])
+        row.pid = str(900020000 + index)
+        row.title = f"Repeated sync product {index + 1}"
+        page.all_rows.append(row)
+    page.server_rows = deepcopy(page.all_rows)
+    expected_pids = [row.pid for row in page.all_rows]
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    first_result = adapter.sync_proshop_listings()
+    assert page.page_index == 2
+    second_result = adapter.sync_proshop_listings()
+
+    assert page.goto_urls == [BUNJANG_MANAGE_URL, BUNJANG_MANAGE_URL]
+    assert second_result["scanned_pages"] == 3
+    assert second_result["scanned_rows"] == len(expected_pids)
+    assert [item["remote_listing_id"] for item in second_result["listings"]] == expected_pids
+    assert first_result["listings"] == second_result["listings"]
 
 
 def test_proshop_size_xxl_maps_to_2xl_through_details_modal() -> None:

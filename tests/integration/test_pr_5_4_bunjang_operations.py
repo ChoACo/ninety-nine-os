@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -17,7 +16,6 @@ from nnos.channels.bunjang.adapter import BunjangAdapter
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.entities import KST, ChannelListing
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
-from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
@@ -374,54 +372,33 @@ def test_runtime_hide_calls_only_bunjang_delist_and_keeps_other_channels_active(
 
 def test_dashboard_emits_bunjang_actions(qapp: object) -> None:
     dashboard = DashboardView()
-    sync_calls: list[bool] = []
-    markdown_calls: list[bool] = []
-    dashboard.bunjang_sync_sold_requested.connect(lambda: sync_calls.append(True))
-    dashboard.bunjang_markdowns_requested.connect(lambda: markdown_calls.append(True))
+    sync_list_calls: list[bool] = []
+    sync_sold_calls: list[bool] = []
+    diagnosis_calls: list[bool] = []
+    apply_calls: list[bool] = []
+    assert len(dashboard.operation_buttons) == 4
+    assert [button.text() for button in dashboard.operation_buttons] == [
+        "🔄 번개 리스트 동기화",
+        "🔄 번개 판매 동기화",
+        "🔍 전체 가격·노출 진단",
+        "🚀 미반영 전체 반영",
+    ]
+    dashboard.bunjang_sync_list_requested.connect(lambda: sync_list_calls.append(True))
+    dashboard.bunjang_sync_sold_requested.connect(lambda: sync_sold_calls.append(True))
+    dashboard.bunjang_diagnose_requested.connect(lambda: diagnosis_calls.append(True))
+    dashboard.bunjang_apply_dirty_requested.connect(lambda: apply_calls.append(True))
 
+    QTest.mouseClick(dashboard.bunjang_sync_list_button, Qt.MouseButton.LeftButton)
     QTest.mouseClick(dashboard.bunjang_sync_sold_button, Qt.MouseButton.LeftButton)
-    QTest.mouseClick(dashboard.bunjang_markdowns_button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(dashboard.bunjang_diagnose_button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(dashboard.bunjang_apply_dirty_button, Qt.MouseButton.LeftButton)
 
-    assert sync_calls == [True]
-    assert markdown_calls == [True]
+    assert sync_list_calls == [True]
+    assert sync_sold_calls == [True]
+    assert diagnosis_calls == [True]
+    assert apply_calls == [True]
     dashboard.close()
     _ = qapp
-
-
-def test_dashboard_markdown_confirmation_cancel_does_not_apply(
-    monkeypatch: Any,
-) -> None:
-    calls: list[list[str]] = []
-    messages: list[str] = []
-    runtime = SimpleNamespace(
-        apply_bunjang_markdowns=lambda sku_ids: calls.append(sku_ids)
-    )
-    window = SimpleNamespace(
-        _runtime=runtime,
-        _show_error=messages.append,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
-    )
-
-    MissionControlWindow._confirm_bunjang_markdowns(
-        window,  # type: ignore[arg-type]
-        [
-            {
-                "sku_id": "sku-approved-preview",
-                "title": "나이키 맨투맨",
-                "current_price_krw": 25_000,
-                "target_price_krw": 23_000,
-                "markdown_after_days": 3,
-                "age_days": 4,
-            }
-        ],
-    )
-
-    assert calls == []
-    assert messages == ["번개장터 가격인하를 취소했습니다."]
 
 
 def test_workspace_hide_confirmation_cancel_does_not_execute_command(

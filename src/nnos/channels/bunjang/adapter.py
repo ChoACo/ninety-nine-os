@@ -4036,8 +4036,7 @@ class BunjangAdapter(ChannelAdapter[WebCDPTransport]):
         with self.transport.acquire_session("bunjang_sync_proshop_listings"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()
-            if not self._is_manage_url(page.url):
-                page.goto(BUNJANG_MANAGE_URL)
+            page.goto(BUNJANG_MANAGE_URL)
             self._wait_for_hidden_status_filter(page)
             date_range_all = page.locator(PROSHOP_ALL_DATE_RANGE_SELECTOR)
             if date_range_all.count() != 1:
