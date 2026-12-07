@@ -605,6 +605,10 @@ def test_merge_moves_media_and_liquidates_source_sku(
         for row in range(workspace.inventory_list.count())
         for item in (workspace.inventory_list.item(row),)
     )
+    with ledger_db.read_connection() as connection:  # type: ignore[attr-defined]
+        assert connection.execute(
+            "SELECT COUNT(*) FROM grouping_boundary_history WHERE is_cut = 0;"
+        ).fetchone()[0] == 1
     workspace.close()
     _ = qapp
 
@@ -637,6 +641,10 @@ def test_split_selected_photos_creates_photographed_sku(
         event.event_type == "SKU_MEDIA_SPLIT"
         for event in LedgerUnitOfWork(ledger_db).list_events(source_id)  # type: ignore[arg-type]
     )
+    with ledger_db.read_connection() as connection:  # type: ignore[attr-defined]
+        assert connection.execute(
+            "SELECT COUNT(*) FROM grouping_boundary_history WHERE is_cut = 1;"
+        ).fetchone()[0] == 1
     workspace.close()
     _ = qapp
 

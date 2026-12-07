@@ -2,6 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from nnos.intelligence.grouping import (
+    DERIVED_IMAGE_SUFFIXES,
+    IGNORED_FOLDER_NAMES,
+    discover_images,
+)
+from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
+
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
@@ -58,6 +65,7 @@ from . import (
     resolve_category_id,
     resolve_market_tier,
     select_vision_image_indices,
+    sort_images_chronologically,
     sort_media_standard,
     standard_media_sort_orders,
     studio_shadow_original_map,
@@ -140,12 +148,26 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         captured_times: dict[Path, datetime] | None = None,
     ) -> tuple[list[list[Path]], dict[str, str] | None]:
         shot_types = self._classify_studio_shots(paths) or fallback_shot_types
+        ordered_paths = sort_images_chronologically(paths, captured_times)
+        type_by_path = shot_types or {}
+        cache = GroupingCacheRepository(self.db)
+        learned_decisions = cache.get_learned_decisions(
+            (cache.sha256_file(path) for path in ordered_paths),
+            (type_by_path.get(str(path), ShotType.ETC.value) for path in ordered_paths),
+        )
         return (
             group_images_by_capture_time(
-                paths, shot_types=shot_types, captured_times=captured_times
+                paths,
+                shot_types=shot_types,
+                captured_times=captured_times,
+                learned_decisions=learned_decisions,
             )
             if shot_types is not None
-            else group_images_by_capture_time(paths, captured_times=captured_times),
+            else group_images_by_capture_time(
+                paths,
+                captured_times=captured_times,
+                learned_decisions=learned_decisions,
+            ),
             shot_types,
         )
 
@@ -437,12 +459,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Group and register photos as PHOTOGRAPHED SKUs without publishing them."""
         if not directory.is_dir():
             raise ValueError(f"촬영 폴더를 찾을 수 없습니다: {directory}")
-        supported = {".jpg", ".jpeg", ".png", ".webp"}
-        ignored_markers = ("원본사진", "확인요망", "확인 요망 상품", ".ninety-nine-studio")
-        derived_suffixes = ("_studio.jpg", "_studio.png", "_studio_tmp.jpg", "_clean.jpg")
+        supported = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic"}
+        ignored_markers = (*IGNORED_FOLDER_NAMES, "확인 요망 상품")
+        derived_suffixes = (*DERIVED_IMAGE_SUFFIXES, "_studio_tmp.jpg")
 
         def image_files(folder: Path, *, recursive: bool = True) -> list[Path]:
-            candidates = folder.rglob("*") if recursive else folder.iterdir()
+            if folder.name.casefold() in {marker.casefold() for marker in ignored_markers}:
+                return []
+            candidates = discover_images(folder) if recursive else folder.iterdir()
             return sorted(
                 path
                 for path in candidates
@@ -492,6 +516,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
 
         self._managed_media_roots()
         repository = SkuRepository(self.db)
+        classification_cache = GroupingCacheRepository(self.db)
         created: list[str] = []
         duplicate_count = 0
         liquidated_duplicate_count = 0
@@ -523,6 +548,22 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     for index, source in enumerate(photos):
                         destination = vault_paths[source]
                         digest = _sha256_path(destination)
+                        source_classification = classification_cache.get_classification(
+                            classification_cache.sha256_file(source)
+                        )
+                        if source_classification is not None:
+                            classification_cache.cache_classification(
+                                sha256=digest,
+                                shot_type=source_classification["shot_type"],
+                                confidence=float(source_classification["confidence"]),
+                                rotation_degrees=int(
+                                    source_classification["rotation_degrees"]
+                                ),
+                                rotation_confidence=float(
+                                    source_classification["rotation_confidence"]
+                                ),
+                                model=str(source_classification["model"]),
+                            )
                         shot_type = ShotType(
                             classified_shots.get(str(source), ShotType.UNKNOWN.value)
                         )
@@ -1268,10 +1309,19 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             raise ValueError("스튜디오 처리할 원본 사진이 없습니다.")
         source_paths = [Path(item.original_path) for item in front_back]
         output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        classification_cache = GroupingCacheRepository(self.db)
+        studio_sources = [
+            classification_cache.apply_rotation_correction(
+                path,
+                output_path=output_dir / f".{path.stem}_upright{path.suffix}",
+            )
+            for path in source_paths
+        ]
         try:
             bundle = self.gpu_worker.render_studio_assets(
                 sku_id,
-                source_paths,
+                studio_sources,
                 StudioPipelineSpec(
                     output_dir=output_dir,
                     enable_virtual_tryon=mode == "vton",
@@ -1289,6 +1339,10 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "~/.u2net/u2net.onnx에 두거나 U2NET_HOME을 설정하세요. "
                 f"상세 오류: {exc}"
             ) from exc
+        finally:
+            for corrected, original in zip(studio_sources, source_paths, strict=True):
+                if corrected != original:
+                    corrected.unlink(missing_ok=True)
         results = list(bundle.studio_results)
         if bundle.vton_result is not None:
             results.append(bundle.vton_result)

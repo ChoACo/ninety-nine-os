@@ -129,6 +129,7 @@ from nnos.intelligence.sales_learner import SalesPricingLearner
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.optimization_repo import (
     OptimizationProposal,
@@ -208,7 +209,11 @@ class NnosRuntime(
     def set_openrouter_api_key(self, api_key: str) -> None:
         """Replace the optional governed OpenRouter client after secure settings change."""
         self.openrouter_client = (
-            OpenRouterClient(api_key=api_key, governor=self.budget_governor)
+            OpenRouterClient(
+                api_key=api_key,
+                governor=self.budget_governor,
+                grouping_cache_repo=GroupingCacheRepository(self.db),
+            )
             if api_key.strip()
             else None
         )
@@ -413,7 +418,13 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             or secure_store.get("openrouter_api_key")
         )
         openrouter = (
-            OpenRouterClient(api_key=api_key, governor=budget) if api_key else None
+            OpenRouterClient(
+                api_key=api_key,
+                governor=budget,
+                grouping_cache_repo=GroupingCacheRepository(db),
+            )
+            if api_key
+            else None
         )
         fal_key = resolve_fal_api_key(secure_store)
         fal_backend = FalFashnVtonBackend(

@@ -70,6 +70,8 @@ from nnos.domain.uid import compute_item_uid
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
+from nnos.intelligence.grouping import sort_images_chronologically
+from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
@@ -1882,6 +1884,47 @@ class StudioWorkspace(QWidget):
         self.progress_label.setText(message)
         self.status_message.emit(message)
 
+    def _learn_merged_boundaries(
+        self,
+        target_media: Sequence[SkuMedia],
+        source_media_by_id: Mapping[str, Sequence[SkuMedia]],
+    ) -> None:
+        """Record the exact adjacent photos whose product boundary the user merged."""
+        all_media = [*target_media]
+        media_owner = {item.media_id: "target" for item in target_media}
+        for source_id, media_items in source_media_by_id.items():
+            all_media.extend(media_items)
+            media_owner.update({item.media_id: source_id for item in media_items})
+        by_path = {str(Path(item.original_path)): item for item in all_media}
+        captured_times: dict[Path, datetime] = {}
+        for item in all_media:
+            if item.captured_at is None:
+                continue
+            try:
+                captured_at = datetime.fromisoformat(item.captured_at)
+            except ValueError:
+                continue
+            if captured_at.tzinfo is None:
+                captured_at = captured_at.replace(tzinfo=UTC)
+            captured_times[Path(item.original_path)] = captured_at
+        ordered_paths = sort_images_chronologically(
+            (Path(item.original_path) for item in all_media),
+            captured_times,
+        )
+        cache = GroupingCacheRepository(self._uow.db)
+        for before_path, after_path in zip(ordered_paths, ordered_paths[1:], strict=False):
+            before = by_path[str(before_path)]
+            after = by_path[str(after_path)]
+            if media_owner[before.media_id] == media_owner[after.media_id]:
+                continue
+            cache.record_boundary_decision(
+                after_image_sha256=before.original_sha256,
+                before_image_sha256=after.original_sha256,
+                after_shot_type=before.shot_type.value,
+                before_shot_type=after.shot_type.value,
+                is_cut=False,
+            )
+
     def merge_selected_skus(self, *_args: object) -> None:
         sku_ids = self._selected_ids()
         if len(sku_ids) < 2:
@@ -1894,6 +1937,11 @@ class StudioWorkspace(QWidget):
                 raise ValueError("판매/폐기된 상품은 병합 대상으로 사용할 수 없습니다.")
             with self._uow.db.write_transaction():
                 moved_ids: list[str] = []
+                source_media_by_id = {
+                    source_id: self._repository.list_media(source_id)
+                    for source_id in source_ids
+                }
+                target_media_before = self._repository.list_media(target_id)
                 for source_id in source_ids:
                     source = self._repository.get_sku(source_id)
                     if source is None or source.state in {
@@ -1910,6 +1958,10 @@ class StudioWorkspace(QWidget):
                             reason=f"merged_into:{target_id}",
                         )
                     )
+                self._learn_merged_boundaries(
+                    target_media_before,
+                    source_media_by_id,
+                )
                 self._uow.record_sku_media_change(
                     target_id,
                     event_type="SKU_MEDIA_MERGED",
@@ -1985,6 +2037,18 @@ class StudioWorkspace(QWidget):
                         "media_ids": list(media_ids),
                     },
                 )
+                selected_set = set(media_ids)
+                cache = GroupingCacheRepository(self._uow.db)
+                for before, after in zip(current_media, current_media[1:], strict=False):
+                    if (before.media_id in selected_set) == (after.media_id in selected_set):
+                        continue
+                    cache.record_boundary_decision(
+                        after_image_sha256=before.original_sha256,
+                        before_image_sha256=after.original_sha256,
+                        after_shot_type=before.shot_type.value,
+                        before_shot_type=after.shot_type.value,
+                        is_cut=True,
+                    )
             self.status_message.emit(f"사진을 새 상품 {created.sku_code}으로 분리했습니다.")
             self.refresh()
         except Exception as exc:

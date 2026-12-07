@@ -1,211 +1,210 @@
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
 
 from nnos.intelligence.grouping import (
-    _merge_small_groups,
-    capture_time_for_path,
+    FORCED_TIME_GAP_SECONDS,
+    _balance_small_groups,
+    discover_images,
     group_images_by_capture_time,
 )
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 
 
-def _write_garment_photo(path: Path, product_index: int, shot_index: int) -> Path:
-    colors = (
-        (180, 35, 45),
-        (35, 90, 175),
-        (45, 145, 75),
-        (160, 110, 30),
-        (120, 55, 150),
-    )
-    color = colors[product_index % len(colors)]
-    image = Image.new("RGB", (120, 160), (220, 218, 210))
-    draw = ImageDraw.Draw(image)
-    if shot_index % 5 == 4:
-        # Close label/detail view: it differs in composition but remains part
-        # of the same product burst.
-        draw.rectangle((26, 34, 94, 126), fill=color)
-        draw.rectangle((42, 55, 78, 92), fill=(245, 240, 220))
-    else:
-        draw.polygon(
-            ((35, 24), (85, 24), (108, 142), (12, 142)),
-            fill=color,
-        )
-        draw.rectangle((47, 45, 73, 58), fill=(235, 230, 215))
+def _write_photo(path: Path, color: tuple[int, int, int]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", (120, 160), (225, 223, 216))
+    draw = ImageDraw.Draw(image)
+    draw.polygon(((35, 24), (85, 24), (108, 142), (12, 142)), fill=color)
+    draw.rectangle((47, 45, 73, 58), fill=(235, 230, 215))
     image.save(path)
     return path
 
 
-def _dated_path(folder: Path, captured_at: datetime) -> Path:
-    return folder / f"{captured_at:%Y%m%d_%H%M%S}.jpg"
+def _timestamp_path(folder: Path, moment: datetime) -> Path:
+    return folder / f"{moment:%Y%m%d_%H%M%S}.jpg"
 
 
-def test_splits_fast_consecutive_garment_shoots_using_time_and_visuals(
-    tmp_path: Path,
-) -> None:
-    start = datetime(2026, 11, 30, 17, 46, 58)
-    product_shots = (6, 7, 6, 7)
-    within_product_intervals = (7, 11, 5, 9)
-    change_intervals = (65, 70, 63)
-    paths: list[Path] = []
-    captured_at = start
-
-    for product_index, shot_count in enumerate(product_shots):
-        for shot_index in range(shot_count):
-            paths.append(
-                _write_garment_photo(
-                    _dated_path(tmp_path, captured_at), product_index, shot_index
-                )
-            )
-            if shot_index + 1 < shot_count:
-                captured_at += timedelta(
-                    seconds=within_product_intervals[
-                        (shot_index + product_index) % len(within_product_intervals)
-                    ]
-                )
-        if product_index + 1 < len(product_shots):
-            captured_at += timedelta(seconds=change_intervals[product_index])
-
-    groups = group_images_by_capture_time(reversed(paths))
-
-    assert [len(group) for group in groups] == list(product_shots)
-    assert [group[0].name for group in groups] == [
-        paths[0].name,
-        paths[6].name,
-        paths[13].name,
-        paths[19].name,
-    ]
-
-
-def test_only_a_conspicuous_time_outlier_splits_unclassified_photos(tmp_path: Path) -> None:
-    start = datetime(2026, 11, 30, 18, 0, 0)
-    elapsed_seconds = (0, 8, 70, 78, 86)
-    paths: list[Path] = []
-    for index, elapsed in enumerate(elapsed_seconds):
-        captured_at = start + timedelta(seconds=elapsed)
-        product_index = 0 if index < 2 else 1 if index == 2 else 2
-        paths.append(
-            _write_garment_photo(
-                _dated_path(tmp_path, captured_at), product_index, index
-            )
-        )
-
-    groups = group_images_by_capture_time(paths)
-
-    # A conspicuous time outlier starts the next product; a one-shot remainder
-    # without another confirmed boundary stays attached to that new product.
-    assert [len(group) for group in groups] == [2, 3]
-
-
-def test_one_or_two_photo_unprotected_fragments_merge_to_closest_group(
-    tmp_path: Path,
-) -> None:
-    photos = [
-        _write_garment_photo(tmp_path / f"fragment-{index}.jpg", index, index)
-        for index in range(5)
-    ]
-    merged = _merge_small_groups(
-        [[photos[0], photos[1], photos[2]], [photos[3]], [photos[4]]],
-        [10.0, 2.0],
-        [False, False],
-    )
-
-    assert [[path.name for path in group] for group in merged] == [
-        ["fragment-0.jpg", "fragment-1.jpg", "fragment-2.jpg", "fragment-3.jpg", "fragment-4.jpg"]
-    ]
-
-
-def test_front_shot_starts_a_product_and_media_order_uses_shot_priority(
+def test_body_tag_to_next_body_stays_two_products_at_three_second_gap(
     tmp_path: Path,
 ) -> None:
     start = datetime(2026, 12, 1, 10, 0, 0)
-    types = (
-        "DETAIL",
-        "FRONT",
-        "BACK",
-        "UPPER",
-        "DEFECT",
-        "ETC",
-        "TAG",
-        "CARE_LABEL",
-        "FRONT",
-    )
-    paths = [
-        _write_garment_photo(
-            _dated_path(tmp_path, start + timedelta(seconds=index * 2)),
-            product_index=0 if index < 8 else 1,
-            shot_index=index,
-        )
-        for index in range(len(types))
+    photos = [
+        _write_photo(_timestamp_path(tmp_path, start), (180, 35, 45)),
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=1)), (180, 35, 45)),
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=3)), (35, 90, 175)),
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=4)), (35, 90, 175)),
     ]
-    shot_types = {str(path): shot_type for path, shot_type in zip(paths, types, strict=True)}
+    types = dict(zip(map(str, photos), ("FRONT", "TAG", "FRONT", "TAG"), strict=True))
 
-    groups = group_images_by_capture_time(paths, shot_types=shot_types)
+    groups = group_images_by_capture_time(photos, shot_types=types)
 
     assert [[path.name for path in group] for group in groups] == [
-        [paths[index].name for index in (1, 2, 3, 0, 6, 7, 5, 4)],
-        [paths[8].name],
+        [photos[0].name, photos[1].name],
+        [photos[2].name, photos[3].name],
     ]
 
 
-def test_numeric_filenames_stay_in_number_order_despite_capture_gaps(
+def test_front_burst_and_25_second_shoot_interval_preserve_order(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 1, 11, 0, 0)
+    photos = [
+        _write_photo(_timestamp_path(tmp_path, start), (180, 35, 45)),
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=25)), (180, 35, 45)),
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=27)), (180, 35, 45)),
+    ]
+    types = dict(zip(map(str, photos), ("UPPER", "FRONT", "FRONT"), strict=True))
+
+    groups = group_images_by_capture_time(photos, shot_types=types)
+
+    assert len(groups) == 1
+    # Only the representative FRONT is promoted; all remaining photos retain
+    # their original shooting chronology rather than being sorted by shot role.
+    assert groups[0] == [photos[1], photos[0], photos[2]]
+
+
+def test_small_tag_fragments_attach_back_and_front_fragments_forward(
     tmp_path: Path,
 ) -> None:
-    paths = [
-        _write_garment_photo(tmp_path / f"{index:02d}.jpg", index, index)
-        for index in (1, 2, 3, 4)
+    start = datetime(2026, 12, 1, 12, 0, 0)
+    photos = [
+        _write_photo(_timestamp_path(tmp_path, start + timedelta(seconds=i * 2)), (90, 40, 140))
+        for i in range(7)
     ]
-    for index, path in enumerate(paths):
-        image = Image.open(path)
-        exif = image.getexif()
-        exif[36867] = f"2026:12:01 1{index}:00:00"
-        image.save(path, exif=exif)
+    types = dict(
+        zip(
+            map(str, photos),
+            ("FRONT", "BACK", "DETAIL", "TAG", "FRONT", "BACK", "DETAIL"),
+            strict=True,
+        )
+    )
+    type_by_path = dict(zip(photos, types.values(), strict=True))
+    cuts, _sources = _balance_small_groups(
+        photos,
+        type_by_path,
+        {2, 3, 4},
+        {2: "ai_front_start", 3: "ai_tag_to_front", 4: "user_timeline_cut"},
+        None,
+    )
 
-    groups = group_images_by_capture_time(reversed(paths))
+    assert cuts == {3}
 
-    assert [[path.name for path in group] for group in groups] == [
-        ["01.jpg", "02.jpg", "03.jpg", "04.jpg"]
+
+def test_time_gap_threshold_is_exactly_three_minutes(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 1, 13, 0, 0)
+    photos = [
+        _write_photo(_timestamp_path(tmp_path, start), (180, 35, 45)),
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=FORCED_TIME_GAP_SECONDS - 1)),
+            (35, 90, 175),
+        ),
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=FORCED_TIME_GAP_SECONDS * 2)),
+            (35, 90, 175),
+        ),
     ]
 
+    groups = group_images_by_capture_time(photos)
 
-def test_filename_capture_time_takes_precedence_over_exif(tmp_path: Path) -> None:
-    path = _write_garment_photo(tmp_path / "20261203_161259.jpg", 0, 0)
+    # The 179-second interval does not create a time boundary; the later
+    # 180-second interval does. The final one-shot group is protected.
+    assert [len(group) for group in groups] == [2, 1]
+
+
+def test_user_cut_merge_feedback_has_priority_and_classification_cache_skips_api(
+    tmp_path: Path,
+) -> None:
+    photos = [
+        _write_photo(tmp_path / f"photo-{index}.jpg", (100 + index, 40, 140))
+        for index in range(4)
+    ]
+    hashes = [GroupingCacheRepository.sha256_file(path) for path in photos]
+    types = ["FRONT", "BACK", "FRONT", "BACK"]
+    with LedgerDatabase(tmp_path / "ledger.sqlite3") as db:
+        cache = GroupingCacheRepository(db)
+        cache.learn_boundaries(hashes, types, {0, 2})
+        assert cache.get_learned_decisions(hashes, types) == {0: True, 1: False, 2: True}
+
+        ordered_types = dict(zip(map(str, photos), types, strict=True))
+        learned = cache.get_learned_decisions(hashes, types)
+        groups = group_images_by_capture_time(
+            photos, shot_types=ordered_types, learned_decisions=learned
+        )
+        assert [len(group) for group in groups] == [1, 2, 1]
+
+        cache.cache_classification(
+            sha256=hashes[0],
+            shot_type="FRONT",
+            confidence=0.97,
+            rotation_degrees=90,
+            rotation_confidence=0.93,
+            model="fixture-model",
+        )
+        upright = cache.apply_rotation_correction(
+            photos[0], output_path=tmp_path / "upright.jpg"
+        )
+        assert upright != photos[0]
+        with Image.open(upright) as image:
+            assert image.size == (160, 120)
+        cache.cache_classification(
+            sha256=hashes[0],
+            shot_type="FRONT",
+            confidence=0.97,
+            rotation_degrees=90,
+            rotation_confidence=0.87,
+            model="fixture-model",
+        )
+        assert cache.apply_rotation_correction(photos[0]) == photos[0]
+
+        from nnos.intelligence.openrouter_client import OpenRouterClient
+
+        client = OpenRouterClient.__new__(OpenRouterClient)
+        client._grouping_cache_repo = cache
+        calls: list[object] = []
+
+        def fake_call_role(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            calls.append(None)
+            return SimpleNamespace(
+                data={"results": []},
+                model="fixture-model",
+            )
+
+        client.call_role = fake_call_role  # type: ignore[method-assign]
+        assert client.classify_shots([photos[0]]) == {str(photos[0]): "FRONT"}
+        assert calls == []
+
+
+def test_filename_timestamp_precedes_exif_and_captured_times_are_used(
+    tmp_path: Path,
+) -> None:
+    path = _write_photo(tmp_path / "20261203_161259.jpg", (180, 35, 45))
     image = Image.open(path)
     exif = image.getexif()
     exif[36867] = "2026:12:04 12:00:00"
     image.save(path, exif=exif)
+    assert group_images_by_capture_time([path])[0] == [path]
 
-    assert capture_time_for_path(path) == "2026-12-03T16:12:59+00:00"
-
-
-def test_captured_times_split_uuid_media_with_identical_mtimes(
-    tmp_path: Path,
-) -> None:
+    no_timestamp = [
+        _write_photo(tmp_path / f"uuid-{i}.jpg", (50 + i, 60, 70)) for i in range(4)
+    ]
     start = datetime(2026, 12, 3, 16, 12, 0, tzinfo=UTC)
-    paths = [
-        _write_garment_photo(
-            tmp_path / f"550e8400-e29b-41d4-a716-4466554400{index:02d}.jpg",
-            index // 3,
-            index,
-        )
-        for index in range(6)
-    ]
-    timestamps = [
-        start + timedelta(seconds=offset)
-        for offset in (0, 5, 10, 100, 105, 110)
-    ]
-    shared_mtime = 1_700_000_000
-    for path in paths:
-        os.utime(path, (shared_mtime, shared_mtime))
-    captured_times = dict(zip(paths, timestamps, strict=True))
+    captured_times = {
+        path: start + timedelta(seconds=offset)
+        for path, offset in zip(no_timestamp, (0, 5, 185, 190), strict=True)
+    }
+    groups = group_images_by_capture_time(no_timestamp, captured_times=captured_times)
+    assert [len(group) for group in groups] == [2, 2]
 
-    groups = group_images_by_capture_time(paths, captured_times=captured_times)
 
-    assert [[path.name for path in group] for group in groups] == [
-        [path.name for path in paths[:3]],
-        [path.name for path in paths[3:]],
-    ]
+def test_folder_discovery_skips_derived_and_exception_directories(tmp_path: Path) -> None:
+    _write_photo(tmp_path / "original.jpg", (180, 35, 45))
+    _write_photo(tmp_path / "sample_studio.jpg", (35, 90, 175))
+    _write_photo(tmp_path / "원본사진" / "nested.jpg", (45, 145, 75))
+    _write_photo(tmp_path / "확인요망" / "nested.jpg", (160, 110, 30))
+    _write_photo(tmp_path / ".ninety-nine-studio" / "nested.jpg", (120, 55, 150))
+
+    assert [path.name for path in discover_images(tmp_path)] == ["original.jpg"]

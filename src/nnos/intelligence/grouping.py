@@ -1,12 +1,11 @@
-"""Timestamp and visual-change based photo grouping for studio-folder intake."""
+"""Timestamp and verified shot-type based photo grouping for folder intake."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import median
 from typing import cast
 
 from PIL import Image, UnidentifiedImageError
@@ -14,14 +13,16 @@ from PIL import Image, UnidentifiedImageError
 from nnos.domain.media_order import SHOT_TYPE_PRIORITY
 
 FORCED_TIME_GAP_SECONDS = 180.0
-MIN_PRODUCT_IMAGES = 3
-MIN_ADAPTIVE_GAP_SECONDS = 20.0
-MAX_ADAPTIVE_GAP_SECONDS = 25.0
-MIN_VISUAL_DISTANCE = 0.09
 FRONT_BURST_MAX_SECONDS = 5.0
-MIN_PRODUCT_BOUNDARY_GAP_SECONDS = 60.0
-OUTLIER_GAP_MULTIPLIER = 4.0
+FRONT_BURST_SIMILARITY_MAX_SECONDS = 15.0
+MIN_PRODUCT_IMAGES = 3
+MIN_VISUAL_DISTANCE = 0.09
+DERIVED_IMAGE_SUFFIXES = ("_studio.jpg", "_studio.png", "_clean.jpg", "_clean.png")
+IGNORED_FOLDER_NAMES = frozenset({"원본사진", "확인요망", ".ninety-nine-studio"})
 _FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
+_TAG_TYPES = frozenset({"TAG", "CARE_LABEL"})
+_BODY_TYPES = frozenset({"FRONT", "BACK", "UPPER", "DETAIL"})
+_LOCKED_BOUNDARIES = frozenset({"time_gap_split", "learned_boundary"})
 
 
 def _filename_capture_time(path: Path) -> datetime | None:
@@ -87,18 +88,12 @@ def _natural_key(path: Path) -> tuple[tuple[int, int | str], ...]:
     )
 
 
-def _numeric_image_groups(paths: list[Path]) -> list[list[Path]] | None:
-    """Group an all-numeric filename set by strict ``1`` SKU boundaries.
-
-    Returning ``None`` is intentional: callers then retain the established
-    camera timestamp/visual grouping path without changing its behavior.
-    """
+def _numeric_image_groups(paths: Sequence[Path]) -> list[list[Path]] | None:
+    """Retain camera-app numbered-folder SKU starts (``1.jpg``, ``2.jpg``...)."""
     if not paths or any(not path.stem.isdigit() for path in paths):
         return None
-
-    ordered = sorted(paths, key=lambda path: (int(path.stem), _natural_key(path)))
     groups: list[list[Path]] = []
-    for path in ordered:
+    for path in sorted(paths, key=lambda item: (int(item.stem), _natural_key(item))):
         if int(path.stem) == 1 and groups:
             groups.append([path])
         elif groups:
@@ -108,42 +103,56 @@ def _numeric_image_groups(paths: list[Path]) -> list[list[Path]] | None:
     return groups
 
 
+def discover_images(folder: str | Path) -> list[Path]:
+    """Recursively discover source photos, excluding generated and exception files."""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Not a directory: {root}")
+    ignored_names = {item.casefold() for item in IGNORED_FOLDER_NAMES}
+    if root.name.casefold() in ignored_names:
+        return []
+    extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic"}
+    paths = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.casefold() not in extensions:
+            continue
+        if any(path.name.casefold().endswith(suffix) for suffix in DERIVED_IMAGE_SUFFIXES):
+            continue
+        try:
+            directories = path.resolve().relative_to(root).parts[:-1]
+        except ValueError:
+            continue
+        if any(name.casefold() in ignored_names for name in directories):
+            continue
+        paths.append(path)
+    return paths
+
+
 def _visual_signature(path: Path) -> tuple[tuple[float, ...], ...] | None:
-    """Build a compact color, brightness, and spatial-layout thumbnail signature."""
+    """Build a small color/layout signature for cautious FRONT burst matching."""
     try:
         with Image.open(path) as image:
             thumbnail = image.convert("RGB")
             thumbnail.thumbnail((32, 32), Image.Resampling.BILINEAR)
-            # Use a fixed canvas so comparisons also capture framing/layout changes.
             canvas = Image.new("RGB", (32, 32), (0, 0, 0))
             canvas.paste(
                 thumbnail,
                 ((32 - thumbnail.width) // 2, (32 - thumbnail.height) // 2),
             )
-
         pixels = cast(
             list[tuple[int, int, int]],
-            list(
-                canvas.resize((16, 16), Image.Resampling.BILINEAR).get_flattened_data()
-            ),
+            list(canvas.resize((16, 16), Image.Resampling.BILINEAR).get_flattened_data()),
         )
-        channel_histograms: list[list[int]] = [[0] * 8 for _ in range(3)]
-        brightness_total = 0.0
+        histograms: list[list[int]] = [[0] * 8 for _ in range(3)]
         for pixel in pixels:
             for channel, value in enumerate(pixel):
-                channel_histograms[channel][min(value // 32, 7)] += 1
-            brightness_total += (
-                0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]
-            ) / 255.0
-        pixel_count = float(len(pixels))
-        color_histogram = tuple(
-            count / pixel_count for histogram in channel_histograms for count in histogram
-        )
-        brightness = brightness_total / pixel_count
+                histograms[channel][min(value // 32, 7)] += 1
+        count = float(len(pixels))
+        histogram = tuple(value / count for channel in histograms for value in channel)
         layout_image = canvas.convert("L").resize((8, 8), Image.Resampling.BILINEAR)
-        raw_layout = cast(list[int], list(layout_image.get_flattened_data()))
-        layout = tuple(value / 255.0 for value in raw_layout)
-        return color_histogram, (brightness,), layout
+        layout_pixels = cast(list[int], list(layout_image.get_flattened_data()))
+        layout = tuple(value / 255.0 for value in layout_pixels)
+        return histogram, layout
     except (OSError, UnidentifiedImageError):
         return None
 
@@ -154,21 +163,13 @@ def _visual_distance(
 ) -> float | None:
     if first is None or second is None:
         return None
-    first_histogram, first_brightness, first_layout = first
-    second_histogram, second_brightness, second_layout = second
     histogram_distance = sum(
-        abs(left - right)
-        for left, right in zip(first_histogram, second_histogram, strict=True)
+        abs(left - right) for left, right in zip(first[0], second[0], strict=True)
     ) / 6.0
-    brightness_distance = abs(first_brightness[0] - second_brightness[0])
     layout_distance = sum(
-        abs(left - right) for left, right in zip(first_layout, second_layout, strict=True)
-    ) / len(first_layout)
-    return (
-        0.4 * histogram_distance
-        + 0.15 * brightness_distance
-        + 0.45 * layout_distance
-    )
+        abs(left - right) for left, right in zip(first[1], second[1], strict=True)
+    ) / len(first[1])
+    return 0.4 * histogram_distance + 0.6 * layout_distance
 
 
 def _elapsed_seconds(
@@ -187,98 +188,22 @@ def _elapsed_seconds(
     return max(0.0, (current_time - previous_time).total_seconds())
 
 
-def _adaptive_gap_threshold(deltas: Iterable[float]) -> float:
-    regular_intervals = [delta for delta in deltas if 0 < delta < FORCED_TIME_GAP_SECONDS]
-    if not regular_intervals:
-        return MIN_ADAPTIVE_GAP_SECONDS
-    # Twice the typical interval separates 3-15s photo bursts from fast changes.
-    return max(
-        MIN_ADAPTIVE_GAP_SECONDS,
-        min(MAX_ADAPTIVE_GAP_SECONDS, median(regular_intervals) * 2.0),
-    )
+def _normalize_shot_type(value: object) -> str:
+    return str(getattr(value, "value", value or "ETC")).upper()
 
 
-def _merge_small_groups(
-    groups: list[list[Path]],
-    boundaries: list[float | None],
-    protected_boundaries: list[bool] | None = None,
-) -> list[list[Path]]:
-    """Merge one/two-shot fragments unless a clear product boundary protects them."""
-    protected = protected_boundaries or [False] * len(boundaries)
-
-    def boundary_distance(index: int) -> float:
-        boundary = boundaries[index]
-        return boundary if boundary is not None else float("inf")
-
-    while len(groups) > 1:
-        merge_choice: tuple[int, int] | None = None
-        for small_index, group in enumerate(groups):
-            if len(group) >= MIN_PRODUCT_IMAGES:
-                continue
-            candidates = [
-                index
-                for index in (small_index - 1, small_index)
-                if 0 <= index < len(boundaries) and not protected[index]
-            ]
-            if candidates:
-                merge_choice = (small_index, min(candidates, key=boundary_distance))
-                break
-        if merge_choice is None:
-            break
-        _, removed_boundary = merge_choice
-
-        groups[removed_boundary].extend(groups[removed_boundary + 1])
-        del groups[removed_boundary + 1]
-        del boundaries[removed_boundary]
-        del protected[removed_boundary]
-    return groups
-
-
-def _is_outlier_gap(delta: float | None, deltas: Iterable[float]) -> bool:
-    """Require a conspicuous, at-least-one-minute gap to create a time boundary."""
-    if delta is None or delta < MIN_PRODUCT_BOUNDARY_GAP_SECONDS:
-        return False
-    regular = [value for value in deltas if 0 < value < MIN_PRODUCT_BOUNDARY_GAP_SECONDS]
-    threshold = (
-        max(MIN_PRODUCT_BOUNDARY_GAP_SECONDS, median(regular) * OUTLIER_GAP_MULTIPLIER)
-        if regular
-        else FORCED_TIME_GAP_SECONDS
-    )
-    return delta >= threshold
-
-
-def group_images_by_capture_time(
+def sort_images_chronologically(
     paths: Iterable[str | Path],
-    *,
-    shot_types: Mapping[str, object] | None = None,
     captured_times: Mapping[Path, datetime] | None = None,
-) -> list[list[Path]]:
-    """Sort captures and split fast garment-change bursts using time and visuals.
-
-    EXIF capture time and ``YYYYMMDD_HHMMSS`` filenames establish chronology.
-    Gaps around 20-25 seconds are considered boundaries only when adjacent
-    thumbnail color, brightness, or composition also changes substantially.
-    """
+) -> list[Path]:
+    """Sort consistently with grouping: filename timestamp, EXIF, then fallback."""
     candidates = [Path(path) for path in paths]
-    if not candidates:
-        return []
-    numeric_groups = _numeric_image_groups(candidates)
-    if numeric_groups is not None:
-        return numeric_groups
     captured = {
-        path: (
-            captured_times.get(path) if captured_times is not None else None
-        ) or _capture_time(path)
+        path: (captured_times.get(path) if captured_times is not None else None)
+        or _capture_time(path)
         for path in candidates
     }
-    reliable_captured: dict[Path, datetime] = {}
-    for path in candidates:
-        capture_time = (
-            captured_times.get(path) if captured_times is not None else None
-        ) or _reliable_capture_time(path)
-        if capture_time is not None:
-            reliable_captured[path] = capture_time
-    ordered = sorted(
+    return sorted(
         candidates,
         key=lambda path: (
             0 if captured[path] is not None else 1,
@@ -288,93 +213,193 @@ def group_images_by_capture_time(
         ),
     )
 
-    if shot_types is not None:
-        type_by_path: dict[Path, str] = {}
-        for path in ordered:
-            raw_type = shot_types.get(str(path))
-            if raw_type is None:
-                raw_type = shot_types.get(str(path.resolve()))
-            type_by_path[path] = str(getattr(raw_type, "value", raw_type or "ETC"))
 
-        classified_groups: list[list[Path]] = [[ordered[0]]]
-        capture_deltas = [
-            delta
-            for previous, current in zip(ordered, ordered[1:], strict=False)
-            if (
-                (delta := _elapsed_seconds(previous, current, reliable_captured))
-                is not None
-                and delta > 0
-            )
-        ]
-        group_boundaries: list[float | None] = []
-        protected_boundaries: list[bool] = []
-        for previous, current in zip(ordered, ordered[1:], strict=False):
-            delta = _elapsed_seconds(previous, current, reliable_captured)
-            previous_type = type_by_path[previous]
-            current_type = type_by_path[current]
-            front_burst = (
-                previous_type == "FRONT"
-                and current_type == "FRONT"
-                and delta is not None
-                and delta <= FRONT_BURST_MAX_SECONDS
-            )
-            current_group_has_front = any(
-                type_by_path[path] == "FRONT" for path in classified_groups[-1]
-            )
-            boundary = _is_outlier_gap(delta, capture_deltas) or (
-                current_type == "FRONT" and current_group_has_front and not front_burst
-            )
-            if boundary:
-                classified_groups.append([current])
-                group_boundaries.append(delta)
-                protected_boundaries.append(True)
-            else:
-                classified_groups[-1].append(current)
-        classified_groups = _merge_small_groups(
-            classified_groups,
-            group_boundaries,
-            protected_boundaries,
+def _boundary_source(
+    previous_type: str,
+    current_type: str,
+    delta: float | None,
+    previous_path: Path,
+    current_path: Path,
+    current_group: Sequence[Path],
+    type_by_path: Mapping[Path, str],
+    signatures: dict[Path, tuple[tuple[float, ...], ...] | None],
+) -> str | None:
+    if delta is not None and delta >= FORCED_TIME_GAP_SECONDS:
+        return "time_gap_split"
+    if previous_type in _TAG_TYPES and current_type not in _TAG_TYPES:
+        if current_type in _BODY_TYPES:
+            return "ai_tag_to_front" if current_type == "FRONT" else "ai_tag_to_body"
+    if current_type != "FRONT" or not any(type_by_path[path] == "FRONT" for path in current_group):
+        return None
+    if delta is not None and delta <= FRONT_BURST_MAX_SECONDS:
+        return None
+    has_body_or_tag = any(
+        type_by_path[path] in {"BACK", "TAG", "CARE_LABEL"} for path in current_group
+    )
+    if not has_body_or_tag and delta is not None and delta <= FRONT_BURST_SIMILARITY_MAX_SECONDS:
+        if previous_path not in signatures:
+            signatures[previous_path] = _visual_signature(previous_path)
+        if current_path not in signatures:
+            signatures[current_path] = _visual_signature(current_path)
+        distance = _visual_distance(signatures[previous_path], signatures[current_path])
+        if distance is not None and distance <= MIN_VISUAL_DISTANCE:
+            return None
+    return "ai_front_start"
+
+
+def _balance_small_groups(
+    ordered: Sequence[Path],
+    type_by_path: Mapping[Path, str],
+    cuts: set[int],
+    sources: dict[int, str],
+    captured_times: Mapping[Path, datetime] | None,
+) -> tuple[set[int], dict[int, str]]:
+    """Score adjacent boundaries and absorb only unprotected 1-2-photo fragments."""
+
+    def groups() -> list[tuple[int, int]]:
+        starts = [0, *(cut + 1 for cut in sorted(cuts))]
+        ends = [*sorted(cuts), len(ordered) - 1]
+        return list(zip(starts, ends, strict=True)) if ordered else []
+
+    while True:
+        current_groups = groups()
+        fragment_index = next(
+            (
+                i
+                for i, (start, end) in enumerate(current_groups)
+                if end - start + 1 < MIN_PRODUCT_IMAGES
+            ),
+            None,
         )
-        for group in classified_groups:
-            group.sort(
-                key=lambda path: (
-                    SHOT_TYPE_PRIORITY.get(type_by_path[path], 99),
-                    captured[path] or datetime.max.replace(tzinfo=UTC),
-                    _natural_key(path),
+        if fragment_index is None or len(current_groups) < 2:
+            break
+        start, end = current_groups[fragment_index]
+        fragment_types = {type_by_path[ordered[index]] for index in range(start, end + 1)}
+        candidates: list[tuple[float, int]] = []
+        if fragment_index > 0:
+            boundary = start - 1
+            if sources.get(boundary) not in _LOCKED_BOUNDARIES:
+                delta = _elapsed_seconds(ordered[boundary], ordered[start], captured_times)
+                score = 60.0 if delta is None else delta
+                if fragment_types <= _TAG_TYPES:
+                    score -= 100.0
+                is_tag_to_front = (
+                    type_by_path[ordered[boundary]] in _TAG_TYPES
+                    and type_by_path[ordered[start]] == "FRONT"
                 )
-            )
-        return classified_groups
+                if is_tag_to_front:
+                    score += 100.0
+                if score < 100.0 and not is_tag_to_front:
+                    candidates.append((score, boundary))
+        if fragment_index < len(current_groups) - 1:
+            boundary = end
+            if sources.get(boundary) not in _LOCKED_BOUNDARIES:
+                delta = _elapsed_seconds(ordered[end], ordered[end + 1], captured_times)
+                score = 60.0 if delta is None else delta
+                if type_by_path[ordered[start]] == "FRONT":
+                    score -= 10.0
+                is_tag_to_front = (
+                    type_by_path[ordered[end]] in _TAG_TYPES
+                    and type_by_path[ordered[end + 1]] == "FRONT"
+                )
+                if is_tag_to_front:
+                    score += 100.0
+                if score < 100.0 and not is_tag_to_front:
+                    candidates.append((score, boundary))
+        if not candidates:
+            break
+        _, removed_boundary = min(candidates, key=lambda item: item[0])
+        cuts.discard(removed_boundary)
+        sources.pop(removed_boundary, None)
+    return cuts, sources
 
-    deltas = [
-        delta
-        for previous, current in zip(ordered, ordered[1:], strict=False)
-        if (delta := _elapsed_seconds(previous, current, reliable_captured)) is not None
-    ]
 
-    groups: list[list[Path]] = [[ordered[0]]]
-    boundaries: list[float | None] = []
-    time_protected_boundaries: list[bool] = []
-    for previous, current in zip(ordered, ordered[1:], strict=False):
-        delta = _elapsed_seconds(previous, current, reliable_captured)
-        is_boundary = _is_outlier_gap(delta, deltas)
-        if is_boundary:
-            groups.append([current])
-            boundaries.append(delta)
-            time_protected_boundaries.append(True)
-        else:
-            groups[-1].append(current)
+def group_images_by_capture_time(
+    paths: Iterable[str | Path],
+    *,
+    shot_types: Mapping[str, object] | None = None,
+    captured_times: Mapping[Path, datetime] | None = None,
+    learned_decisions: Mapping[int, bool] | None = None,
+) -> list[list[Path]]:
+    """Group images by filename/EXIF chronology, verified shot types, and learned cuts.
 
-    return _merge_small_groups(groups, boundaries, time_protected_boundaries)
+    Filename ``YYYYMMDD_HHMMSS`` timestamps take precedence for ordering. Only a
+    reliable 180-second gap creates a forced time boundary; short intervals are
+    interpreted through the shot sequence, not as product boundaries.
+    """
+    candidates = [Path(path) for path in paths]
+    if not candidates:
+        return []
+    if shot_types is None and not learned_decisions and captured_times is None:
+        numeric_groups = _numeric_image_groups(candidates)
+        if numeric_groups is not None:
+            return numeric_groups
+    reliable: dict[Path, datetime] = {}
+    for path in candidates:
+        value = (
+            captured_times.get(path) if captured_times is not None else None
+        ) or _reliable_capture_time(path)
+        if value is not None:
+            reliable[path] = value
+    ordered = sort_images_chronologically(candidates, captured_times)
+    type_by_path: dict[Path, str] = {}
+    for path in ordered:
+        raw_type = None if shot_types is None else shot_types.get(str(path))
+        if raw_type is None and shot_types is not None:
+            raw_type = shot_types.get(str(path.resolve()))
+        type_by_path[path] = _normalize_shot_type(raw_type)
+    signatures: dict[Path, tuple[tuple[float, ...], ...] | None] = {}
+
+    cuts: set[int] = set()
+    sources: dict[int, str] = {}
+    learned = learned_decisions or {}
+    for index in range(1, len(ordered)):
+        boundary_index = index - 1
+        if boundary_index in learned:
+            if learned[boundary_index]:
+                cuts.add(boundary_index)
+                sources[boundary_index] = "learned_boundary"
+            else:
+                sources[boundary_index] = "learned_merge"
+            continue
+        previous, current = ordered[index - 1], ordered[index]
+        source = _boundary_source(
+            type_by_path[previous],
+            type_by_path[current],
+            _elapsed_seconds(previous, current, reliable),
+            previous,
+            current,
+            ordered[max(0, (max(cuts) + 1 if cuts else 0)) : index],
+            type_by_path,
+            signatures,
+        )
+        if source is not None:
+            cuts.add(boundary_index)
+            sources[boundary_index] = source
+
+    cuts, _ = _balance_small_groups(ordered, type_by_path, cuts, sources, reliable)
+    starts = [0, *(index + 1 for index in sorted(cuts))]
+    ends = [*sorted(cuts), len(ordered) - 1]
+    result: list[list[Path]] = []
+    for start, end in zip(starts, ends, strict=True):
+        group = list(ordered[start : end + 1])
+        front = next((path for path in group if type_by_path[path] == "FRONT"), None)
+        if front is not None:
+            group = [front, *(path for path in group if path != front)]
+        result.append(group)
+    return result
 
 
 __all__ = [
-    "FRONT_BURST_MAX_SECONDS",
+    "DERIVED_IMAGE_SUFFIXES",
     "FORCED_TIME_GAP_SECONDS",
-    "MAX_ADAPTIVE_GAP_SECONDS",
-    "MIN_ADAPTIVE_GAP_SECONDS",
+    "FRONT_BURST_MAX_SECONDS",
+    "IGNORED_FOLDER_NAMES",
     "MIN_PRODUCT_IMAGES",
     "MIN_VISUAL_DISTANCE",
     "SHOT_TYPE_PRIORITY",
     "capture_time_for_path",
+    "discover_images",
     "group_images_by_capture_time",
+    "sort_images_chronologically",
 ]

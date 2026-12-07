@@ -37,6 +37,7 @@ from nnos.budget.pricing_table import (
 from nnos.domain.enums import BudgetBucket, BudgetMode
 from nnos.domain.media_order import SHOT_TYPE_PRIORITY
 from nnos.domain.normalization import remove_title_color_words
+from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
 ROUTING_SCHEMA_VERSION = "nnos-roles-v2.3"
@@ -1198,6 +1199,7 @@ class OpenRouterClient:
         max_attempts: int = 3,
         rate_limit_backoff_sec: float = 0.8,
         sleep_fn: Callable[[float], None] = time.sleep,
+        grouping_cache_repo: GroupingCacheRepository | None = None,
     ) -> None:
         if not api_key.strip():
             raise ValueError("OpenRouter API key must be non-empty")
@@ -1211,6 +1213,7 @@ class OpenRouterClient:
         self._max_attempts = int(max_attempts)
         self._rate_limit_backoff_sec = max(0.0, float(rate_limit_backoff_sec))
         self._sleep_fn = sleep_fn
+        self._grouping_cache_repo = grouping_cache_repo
 
     @staticmethod
     def _is_endpoint_unavailable(exc: BaseException) -> bool:
@@ -1651,8 +1654,23 @@ class OpenRouterClient:
         if not paths:
             return {}
         classified: dict[str, str] = {}
-        for offset in range(0, len(paths), 6):
-            chunk = [Path(path) for path in paths[offset : offset + 6]]
+        missing: list[Path] = []
+        path_hashes: dict[Path, str] = {}
+        if self._grouping_cache_repo is not None:
+            for raw_path in paths:
+                path = Path(raw_path)
+                digest = self._grouping_cache_repo.sha256_file(path)
+                path_hashes[path] = digest
+                cached = self._grouping_cache_repo.get_classification(digest)
+                if cached is None:
+                    missing.append(path)
+                else:
+                    classified[str(raw_path)] = str(cached["shot_type"])
+        else:
+            missing = [Path(path) for path in paths]
+
+        for offset in range(0, len(missing), 6):
+            chunk = missing[offset : offset + 6]
             payloads = [_shot_classification_payload(path) for path in chunk]
             result = self.call_role(
                 "grouping",
@@ -1664,8 +1682,10 @@ class OpenRouterClient:
                     "DEFECT는 명확한 손상, TAG는 브랜드 택, CARE_LABEL은 세탁 라벨, "
                     "ETC는 의류와 무관한 사진입니다. "
                     "전체 의류가 보이면 FRONT 또는 BACK으로 분류하고 ETC로 미루지 마세요. "
-                    "다른 항목은 defect_kind=NONE, defect_evidence는 빈 문자열, "
-                    "rotation_degrees와 rotation_confidence는 0으로 반환하세요."
+                    "분류 confidence를 0~1로 기록하고, 사진이 옆/거꾸로 촬영되었으면 "
+                    "정방향 보정 각도(0, 90, 180, 270)와 rotation_confidence를 기록하세요. "
+                    "확실한 회전이 없으면 rotation_degrees=0으로 반환하고, "
+                    "다른 항목은 defect_kind=NONE, defect_evidence는 빈 문자열로 반환하세요."
                 ),
                 bucket=bucket,
                 images=payloads,
@@ -1679,16 +1699,28 @@ class OpenRouterClient:
             entries = result.data.get("results")
             if not isinstance(entries, list):
                 raise OpenRouterSchemaError("사진 샷 분류 결과가 올바르지 않습니다.")
-            by_index = {
-                int(entry["index"]): str(entry["shot_type"])
+            entries_by_index = {
+                int(entry["index"]): entry
                 for entry in entries
                 if isinstance(entry, Mapping)
                 and isinstance(entry.get("index"), int)
                 and isinstance(entry.get("shot_type"), str)
             }
-            if set(by_index) != set(range(len(chunk))):
+            if set(entries_by_index) != set(range(len(chunk))):
                 raise OpenRouterSchemaError("사진 샷 분류 결과의 index가 누락되었습니다.")
             classified.update(
-                (str(path), by_index[index]) for index, path in enumerate(chunk)
+                (str(path), str(entries_by_index[index]["shot_type"]))
+                for index, path in enumerate(chunk)
             )
+            if self._grouping_cache_repo is not None:
+                for index, path in enumerate(chunk):
+                    entry = entries_by_index[index]
+                    self._grouping_cache_repo.cache_classification(
+                        sha256=path_hashes[path],
+                        shot_type=str(entry["shot_type"]),
+                        confidence=float(entry.get("confidence", 0.0)),
+                        rotation_degrees=int(entry.get("rotation_degrees", 0)),
+                        rotation_confidence=float(entry.get("rotation_confidence", 0.0)),
+                        model=result.model,
+                    )
         return classified

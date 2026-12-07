@@ -110,6 +110,7 @@ from nnos.intelligence.bunjang_market_pricing import (
 from nnos.intelligence.grouping import (
     capture_time_for_path,
     group_images_by_capture_time,
+    sort_images_chronologically,
 )
 from nnos.intelligence.openrouter_client import (
     KOREAN_COPY_REQUIREMENT,
@@ -533,6 +534,7 @@ __all__ = [
     'select_vision_image_indices',
     'shutil',
     'sort_media_standard',
+    'sort_images_chronologically',
     'stage_upload_bundle',
     'standard_media_sort_orders',
     'studio_shadow_original_map',
