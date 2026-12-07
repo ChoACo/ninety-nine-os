@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
@@ -135,12 +137,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         paths: list[Path],
         *,
         fallback_shot_types: dict[str, str] | None = None,
+        captured_times: dict[Path, datetime] | None = None,
     ) -> tuple[list[list[Path]], dict[str, str] | None]:
         shot_types = self._classify_studio_shots(paths) or fallback_shot_types
         return (
-            group_images_by_capture_time(paths, shot_types=shot_types)
+            group_images_by_capture_time(
+                paths, shot_types=shot_types, captured_times=captured_times
+            )
             if shot_types is not None
-            else group_images_by_capture_time(paths),
+            else group_images_by_capture_time(paths, captured_times=captured_times),
             shot_types,
         )
 
@@ -178,9 +183,21 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             for value in existing_shot_types.values()
         ):
             existing_shot_types = {}
+        captured_times: dict[Path, datetime] = {}
+        for item in originals:
+            if item.captured_at is None:
+                continue
+            try:
+                captured_at = datetime.fromisoformat(item.captured_at)
+            except ValueError:
+                continue
+            if captured_at.tzinfo is None:
+                captured_at = captured_at.replace(tzinfo=UTC)
+            captured_times[Path(item.original_path)] = captured_at
         groups, shot_types = self._group_studio_photos(
             paths,
             fallback_shot_types=existing_shot_types or None,
+            captured_times=captured_times,
         )
         if len(groups) < 2:
             raise ValueError(
@@ -1357,4 +1374,3 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             )
         self._persist_standard_media_order(repository, sku_id)
         return tuple(created)
-

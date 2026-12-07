@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from nnos.intelligence.grouping import _merge_small_groups, group_images_by_capture_time
+from nnos.intelligence.grouping import (
+    _merge_small_groups,
+    capture_time_for_path,
+    group_images_by_capture_time,
+)
 
 
 def _write_garment_photo(path: Path, product_index: int, shot_index: int) -> Path:
@@ -164,4 +169,43 @@ def test_numeric_filenames_stay_in_number_order_despite_capture_gaps(
 
     assert [[path.name for path in group] for group in groups] == [
         ["01.jpg", "02.jpg", "03.jpg", "04.jpg"]
+    ]
+
+
+def test_filename_capture_time_takes_precedence_over_exif(tmp_path: Path) -> None:
+    path = _write_garment_photo(tmp_path / "20261203_161259.jpg", 0, 0)
+    image = Image.open(path)
+    exif = image.getexif()
+    exif[36867] = "2026:12:04 12:00:00"
+    image.save(path, exif=exif)
+
+    assert capture_time_for_path(path) == "2026-12-03T16:12:59+00:00"
+
+
+def test_captured_times_split_uuid_media_with_identical_mtimes(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 12, 3, 16, 12, 0, tzinfo=UTC)
+    paths = [
+        _write_garment_photo(
+            tmp_path / f"550e8400-e29b-41d4-a716-4466554400{index:02d}.jpg",
+            index // 3,
+            index,
+        )
+        for index in range(6)
+    ]
+    timestamps = [
+        start + timedelta(seconds=offset)
+        for offset in (0, 5, 10, 100, 105, 110)
+    ]
+    shared_mtime = 1_700_000_000
+    for path in paths:
+        os.utime(path, (shared_mtime, shared_mtime))
+    captured_times = dict(zip(paths, timestamps, strict=True))
+
+    groups = group_images_by_capture_time(paths, captured_times=captured_times)
+
+    assert [[path.name for path in group] for group in groups] == [
+        [path.name for path in paths[:3]],
+        [path.name for path in paths[3:]],
     ]

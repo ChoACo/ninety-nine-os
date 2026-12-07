@@ -59,7 +59,7 @@ def _exif_capture_time(path: Path) -> datetime | None:
 
 
 def _capture_time(path: Path) -> datetime | None:
-    captured = _exif_capture_time(path) or _filename_capture_time(path)
+    captured = _filename_capture_time(path) or _exif_capture_time(path)
     if captured is not None:
         return captured
     try:
@@ -70,7 +70,7 @@ def _capture_time(path: Path) -> datetime | None:
 
 def _reliable_capture_time(path: Path) -> datetime | None:
     """Return camera capture metadata, excluding filesystem modification time."""
-    return _exif_capture_time(path) or _filename_capture_time(path)
+    return _filename_capture_time(path) or _exif_capture_time(path)
 
 
 def capture_time_for_path(path: str | Path) -> str | None:
@@ -171,9 +171,17 @@ def _visual_distance(
     )
 
 
-def _elapsed_seconds(previous: Path, current: Path) -> float | None:
-    previous_time = _reliable_capture_time(previous)
-    current_time = _reliable_capture_time(current)
+def _elapsed_seconds(
+    previous: Path,
+    current: Path,
+    captured_times: Mapping[Path, datetime] | None = None,
+) -> float | None:
+    previous_time = (
+        captured_times.get(previous) if captured_times is not None else None
+    ) or _reliable_capture_time(previous)
+    current_time = (
+        captured_times.get(current) if captured_times is not None else None
+    ) or _reliable_capture_time(current)
     if previous_time is None or current_time is None:
         return None
     return max(0.0, (current_time - previous_time).total_seconds())
@@ -243,6 +251,7 @@ def group_images_by_capture_time(
     paths: Iterable[str | Path],
     *,
     shot_types: Mapping[str, object] | None = None,
+    captured_times: Mapping[Path, datetime] | None = None,
 ) -> list[list[Path]]:
     """Sort captures and split fast garment-change bursts using time and visuals.
 
@@ -256,7 +265,19 @@ def group_images_by_capture_time(
     numeric_groups = _numeric_image_groups(candidates)
     if numeric_groups is not None:
         return numeric_groups
-    captured = {path: _capture_time(path) for path in candidates}
+    captured = {
+        path: (
+            captured_times.get(path) if captured_times is not None else None
+        ) or _capture_time(path)
+        for path in candidates
+    }
+    reliable_captured: dict[Path, datetime] = {}
+    for path in candidates:
+        capture_time = (
+            captured_times.get(path) if captured_times is not None else None
+        ) or _reliable_capture_time(path)
+        if capture_time is not None:
+            reliable_captured[path] = capture_time
     ordered = sorted(
         candidates,
         key=lambda path: (
@@ -279,12 +300,16 @@ def group_images_by_capture_time(
         capture_deltas = [
             delta
             for previous, current in zip(ordered, ordered[1:], strict=False)
-            if (delta := _elapsed_seconds(previous, current)) is not None and delta > 0
+            if (
+                (delta := _elapsed_seconds(previous, current, reliable_captured))
+                is not None
+                and delta > 0
+            )
         ]
         group_boundaries: list[float | None] = []
         protected_boundaries: list[bool] = []
         for previous, current in zip(ordered, ordered[1:], strict=False):
-            delta = _elapsed_seconds(previous, current)
+            delta = _elapsed_seconds(previous, current, reliable_captured)
             previous_type = type_by_path[previous]
             current_type = type_by_path[current]
             front_burst = (
@@ -314,7 +339,7 @@ def group_images_by_capture_time(
             group.sort(
                 key=lambda path: (
                     SHOT_TYPE_PRIORITY.get(type_by_path[path], 99),
-                    _capture_time(path) or datetime.max.replace(tzinfo=UTC),
+                    captured[path] or datetime.max.replace(tzinfo=UTC),
                     _natural_key(path),
                 )
             )
@@ -323,14 +348,14 @@ def group_images_by_capture_time(
     deltas = [
         delta
         for previous, current in zip(ordered, ordered[1:], strict=False)
-        if (delta := _elapsed_seconds(previous, current)) is not None
+        if (delta := _elapsed_seconds(previous, current, reliable_captured)) is not None
     ]
 
     groups: list[list[Path]] = [[ordered[0]]]
     boundaries: list[float | None] = []
     time_protected_boundaries: list[bool] = []
     for previous, current in zip(ordered, ordered[1:], strict=False):
-        delta = _elapsed_seconds(previous, current)
+        delta = _elapsed_seconds(previous, current, reliable_captured)
         is_boundary = _is_outlier_gap(delta, deltas)
         if is_boundary:
             groups.append([current])
