@@ -2938,6 +2938,7 @@ class StudioWorkspace(QWidget):
                 "bunjang": "번개",
                 "karrot": "당근",
                 "joongna": "중고나라",
+                "fruitsfamily": "후루츠패밀리",
             }
             if source == "global_ai_fallback":
                 amount = f"{recommended:,}원" if recommended is not None else "-"
@@ -2949,6 +2950,7 @@ class StudioWorkspace(QWidget):
                 "bunjang_live",
                 "karrot_live",
                 "joongna_live",
+                "fruitsfamily_live",
                 "multi_kr_live",
             } and sample_count > 0 and recommended is not None:
                 used_labels = [
@@ -2960,6 +2962,7 @@ class StudioWorkspace(QWidget):
                     "bunjang_live": "번개",
                     "karrot_live": "당근",
                     "joongna_live": "중고나라",
+                    "fruitsfamily_live": "후루츠패밀리",
                     "multi_kr_live": "국내 통합",
                 }[source]
                 return (

@@ -125,6 +125,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         style_code: str,
         features: list[str] | None,
         gender_target: str,
+        market_tier: str = "",
     ) -> BunjangPriceEstimate:
         """Fetch live Bunjang evidence without ever failing catalog analysis."""
         provider = self._market_price_provider()
@@ -138,6 +139,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 style_code=style_code,
                 features=features,
                 gender_target=gender_target,
+                market_tier=market_tier,
             )
         except Exception as exc:
             logger.warning("Bunjang market pricing unavailable: %s", exc)
@@ -1140,6 +1142,10 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 features=features,
                 gender_target=str(
                     data.get("gender_target") or current.gender_target.value
+                ),
+                market_tier=resolve_market_tier(
+                    brand=brand,
+                    ai_market_tier=ai_market_tier,
                 ),
             )
             try:

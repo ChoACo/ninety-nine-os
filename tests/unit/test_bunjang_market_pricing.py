@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -14,6 +15,7 @@ from nnos.intelligence.bunjang_market_pricing import (
     MarketListing,
     _calculate_statistics,
     _contains_title_term,
+    _density_peak_cluster,
     _korean_brand_query_alias,
     build_search_query,
     build_wide_search_query,
@@ -81,7 +83,13 @@ class _FakeTransport:
         self.html_calls.append(url)
         host = urlparse(url).netloc
         platform = (
-            "karrot" if "daangn.com" in host else "joongna" if "joongna.com" in host else host
+            "karrot"
+            if "daangn.com" in host
+            else "joongna"
+            if "joongna.com" in host
+            else "fruitsfamily"
+            if "fruitsfamily.com" in host
+            else host
         )
         return self.html_by_platform.get(platform, "")
 
@@ -292,6 +300,53 @@ def _joongna_cards(*rows: tuple[str, int]) -> str:
     )
 
 
+def _fruitsfamily_cards(*rows: tuple[str, int]) -> str:
+    return "".join(
+        f'<a href="/product/ff-{index}"><img alt="{title} 이미지">'
+        f"<span>{price:,}원</span></a>"
+        for index, (title, price) in enumerate(rows, start=1)
+    )
+
+
+def _jsonld_fruitsfamily_rows(*rows: tuple[str, int]) -> str:
+    import json
+
+    items = [
+        {
+            "@type": "Product",
+            "name": title,
+            "url": f"https://fruitsfamily.com/product/{index}",
+            "offers": {
+                "@type": "Offer",
+                "price": str(price),
+                "priceCurrency": "KRW",
+                "availability": "https://schema.org/InStock",
+            },
+        }
+        for index, (title, price) in enumerate(rows, start=1)
+    ]
+    return '<script type="application/ld+json">' + json.dumps(items) + "</script>"
+
+
+def _next_data_fruitsfamily_rows(*rows: tuple[str, int]) -> str:
+    import json
+
+    items = [
+        {
+            "productName": title,
+            "salePrice": price,
+            "productUrl": f"/products/next-{index}",
+            "saleStatus": "available",
+        }
+        for index, (title, price) in enumerate(rows, start=1)
+    ]
+    return (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps({"props": {"pageProps": {"products": items}}})
+        + "</script>"
+    )
+
+
 def test_bunjang_three_samples_skip_karrot_and_joongna() -> None:
     narrow = build_search_query(brand="Test Brand", category="코트")
     transport = _FakeTransport(
@@ -351,7 +406,7 @@ def test_bunjang_404_falls_through_to_karrot_success() -> None:
     assert estimate.sample_count == 3
     assert estimate.source == "karrot_live"
     assert estimate.platforms_used == ("karrot",)
-    assert len(transport.html_calls) == 1
+    assert len(transport.html_calls) == 3
     assert "daangn.com/kr/buy-sell/" in transport.html_calls[0]
 
 
@@ -377,7 +432,7 @@ def test_insufficient_bunjang_and_karrot_samples_add_joongna() -> None:
     assert estimate.sample_count == 4
     assert estimate.source == "multi_kr_live"
     assert estimate.platforms_used == ("bunjang", "karrot", "joongna")
-    assert len(transport.html_calls) == 2
+    assert len(transport.html_calls) == 3
 
 
 def test_all_domestic_platforms_shortfall_uses_global_ai_and_vintage_floor() -> None:
@@ -732,3 +787,191 @@ def test_kids_search_keeps_first_pass_kids_only_when_sample_is_sufficient() -> N
     assert len(transport.calls) == 1
     assert estimate.sample_count == 3
     assert all("남성" not in str(item["title"]) for item in estimate.sample_listings)
+
+
+def test_fruitsfamily_html_and_jsonld_are_parsed_as_fruitsfamily_listings() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    transport = _FakeTransport(
+        html_by_platform={
+            "fruitsfamily": _jsonld_fruitsfamily_rows(
+                ("Test Brand 코트 JSON", 30_000)
+            )
+            + _next_data_fruitsfamily_rows(("Test Brand 코트 Next", 35_000))
+            + _fruitsfamily_cards(("Test Brand 코트 HTML", 40_000))
+        }
+    )
+    client = BunjangMarketPriceClient(transport=transport)
+
+    listings = client._fetch_html_platform(
+        "fruitsfamily",
+        "Test Brand 코트",
+        brand="Test Brand",
+        category="코트",
+        gender_target=GenderTarget.MEN,
+    )
+
+    assert {item.title for item in listings} == {
+        "Test Brand 코트 JSON",
+        "Test Brand 코트 Next",
+        "Test Brand 코트 HTML",
+    }
+    assert {item.platform for item in listings} == {"fruitsfamily"}
+    assert {item.price for item in listings} == {30_000, 35_000, 40_000}
+    assert all("fruitsfamily.com" in item.url for item in listings)
+    assert len(transport.html_calls) == 1
+
+
+def test_fruitsfamily_three_consecutive_timeouts_open_circuit_breaker() -> None:
+    from nnos.domain.enums import GenderTarget
+
+    class TimeoutTransport:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.timeouts: list[float] = []
+
+        def get_json(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> Mapping[str, Any]:
+            del headers, timeout_sec
+            return {}
+
+        def get_text(
+            self,
+            _url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> str:
+            del headers
+            self.calls += 1
+            self.timeouts.append(timeout_sec)
+            raise TimeoutError("timed out")
+
+    transport = TimeoutTransport()
+    client = BunjangMarketPriceClient(transport=transport)  # type: ignore[arg-type]
+    for _ in range(3):
+        assert client._fetch_html_platform(
+            "fruitsfamily",
+            "Test Brand 코트",
+            brand="Test Brand",
+            category="코트",
+            gender_target=GenderTarget.MEN,
+        ) == []
+
+    assert client._fetch_html_platform(
+        "fruitsfamily",
+        "Test Brand 코트",
+        brand="Test Brand",
+        category="코트",
+        gender_target=GenderTarget.MEN,
+    ) == []
+    assert transport.calls == 3
+    assert transport.timeouts == [3.0, 3.0, 3.0]
+
+
+def test_high_end_bunjang_estimate_includes_fruitsfamily_comparables() -> None:
+    query = build_search_query(brand="Test Brand", category="코트")
+    transport = _FakeTransport(
+        {
+            query: {
+                "list": [
+                    _row("Test Brand 코트 Bunjang A", 30_000, pid="b1"),
+                    _row("Test Brand 코트 Bunjang B", 40_000, pid="b2"),
+                    _row("Test Brand 코트 Bunjang C", 50_000, pid="b3"),
+                ]
+            }
+        },
+        html_by_platform={
+            "fruitsfamily": _jsonld_fruitsfamily_rows(
+                ("Test Brand 코트 Fruits", 45_000)
+            )
+        },
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트", market_tier="HIGH_END"
+    )
+
+    assert estimate.sample_count == 4
+    assert estimate.source == "multi_kr_live"
+    assert estimate.platforms_used == ("bunjang", "fruitsfamily")
+    assert any(item["platform"] == "fruitsfamily" for item in estimate.sample_listings)
+    assert len(transport.html_calls) == 1
+
+
+def test_shortfall_fallbacks_run_concurrently_and_isolate_one_timeout() -> None:
+    query = build_search_query(brand="Test Brand", category="코트")
+    all_started = threading.Event()
+    lock = threading.Lock()
+
+    class ConcurrentTransport:
+        def __init__(self) -> None:
+            self.active = 0
+            self.max_active = 0
+
+        def get_json(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> Mapping[str, Any]:
+            del headers, timeout_sec
+            requested = parse_qs(urlparse(url).query)["q"][0]
+            assert requested == query
+            return {"list": [_row("Test Brand 코트 Bunjang", 20_000, pid="b1")]}
+
+        def get_text(
+            self,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_sec: float,
+        ) -> str:
+            del headers, timeout_sec
+            host = urlparse(url).netloc
+            with lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                if self.active == 3:
+                    all_started.set()
+            all_started.wait(timeout=1.0)
+            with lock:
+                self.active -= 1
+            if "fruitsfamily.com" in host:
+                raise TimeoutError("FruitsFamily timed out")
+            if "daangn.com" in host:
+                return _jsonld_karrot_rows(("Test Brand 코트 Karrot", 30_000))
+            return _joongna_cards(
+                ("Test Brand 코트 Joongna A", 40_000),
+                ("Test Brand 코트 Joongna B", 50_000),
+            )
+
+    transport = ConcurrentTransport()
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Test Brand", category="코트"
+    )
+
+    assert transport.max_active == 3
+    assert estimate.sample_count == 4
+    assert estimate.platforms_used == ("bunjang", "karrot", "joongna")
+    assert estimate.source == "multi_kr_live"
+
+
+def test_density_cluster_iqr_radius_cap_excludes_high_price_outlier() -> None:
+    samples = [
+        *((100_000, 1.0, False),) * 3,
+        *((120_000, 1.0, False),) * 3,
+        (400_000, 1.0, False),
+        (900_000, 1.0, False),
+    ]
+
+    cluster = _density_peak_cluster(samples)
+
+    assert len(cluster) == 6
+    assert {price for price, _weight, _sold in cluster} == {100_000, 120_000}

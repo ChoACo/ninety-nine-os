@@ -22,6 +22,7 @@ _PLATFORM_LABELS = {
     "bunjang": "번개장터",
     "karrot": "당근",
     "joongna": "중고나라",
+    "fruitsfamily": "후루츠패밀리",
 }
 _TIER_LABELS = {
     "NON_MAINSTREAM": "비주류",

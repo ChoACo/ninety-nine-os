@@ -17,19 +17,19 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Literal, Protocol, cast, runtime_checkable
-from urllib.error import URLError
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, quote_plus, urlencode, urljoin
 from urllib.request import Request, urlopen
 
 from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
-from nnos.domain.normalization import canonical_brand
+from nnos.domain.normalization import canonical_brand, is_luxury_brand
 
 # Keep the historical constant name as a compatibility alias; find_v2 itself
 # returned 404 during the direct live verification on 2026-12-04.
@@ -37,6 +37,7 @@ BUNJANG_SEARCH_URL = "https://api.bunjang.co.kr/api/search/v8/web/search"
 BUNJANG_FIND_URL = BUNJANG_SEARCH_URL
 KARROT_SEARCH_URL = "https://www.daangn.com/kr/buy-sell/"
 JOONGNA_SEARCH_URL = "https://web.joongna.com/search/"
+FRUITSFAMILY_SEARCH_URL = "https://fruitsfamily.com/search/"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_USER_AGENT = "NinetyNineOS/2.1 (local desktop app)"
 MIN_VALID_PRICE_KRW = 501
@@ -294,6 +295,7 @@ PriceSource = Literal[
     "bunjang_live",
     "karrot_live",
     "joongna_live",
+    "fruitsfamily_live",
     "multi_kr_live",
     "global_ai_fallback",
 ]
@@ -444,6 +446,7 @@ class BunjangPriceProvider(Protocol):
         style_code: str = "",
         features: Sequence[str] | None = None,
         gender_target: GenderTarget | str = GenderTarget.MEN,
+        market_tier: str = "",
     ) -> BunjangPriceEstimate:
         """Return live price evidence, or an empty estimate on any failure."""
         ...
@@ -1053,8 +1056,17 @@ def _calculate_statistics(
             item.title.casefold(),
         )
     )
+    comparable_listings: list[MarketListing] = []
+    represented_platforms: set[str] = set()
+    for item in selected_listings:
+        if item.platform not in represented_platforms:
+            comparable_listings.append(item)
+            represented_platforms.add(item.platform)
+    comparable_listings.extend(
+        item for item in selected_listings if item not in comparable_listings
+    )
     sample_listing_records: list[dict[str, object]] = []
-    for item in selected_listings[:12]:
+    for item in comparable_listings[:12]:
         sample_listing_records.append(
             {
                 "platform": item.platform,
@@ -1395,22 +1407,27 @@ def _parse_html_market_listings(
     listings: list[MarketListing] = []
     for script in parser.root.descendants():
         script_type = str(script.attrs.get("type") or "").casefold()
-        if script.tag != "script" or script_type != "application/ld+json":
+        script_id = str(script.attrs.get("id") or "").casefold()
+        if script.tag != "script" or not (
+            script_type == "application/ld+json" or script_id == "__next_data__"
+        ):
             continue
         try:
             payload: object = json.loads(" ".join(script.parts).strip())
         except (TypeError, json.JSONDecodeError):
             continue
+        parsed_json_listings = _parse_json_market_listings(
+            payload,
+            query=query,
+            platform=platform,
+            brand=brand,
+            category=category,
+            gender_target=gender_target,
+            gender_scope=gender_scope,
+        )
         listings.extend(
-            _parse_json_market_listings(
-                payload,
-                query=query,
-                platform=platform,
-                brand=brand,
-                category=category,
-                gender_target=gender_target,
-                gender_scope=gender_scope,
-            )
+            replace(item, url=urljoin(base_url, item.url) if item.url else "")
+            for item in parsed_json_listings
         )
 
     marker = "/kr/buy-sell/" if platform == "karrot" else "/product/"
@@ -1418,9 +1435,13 @@ def _parse_html_market_listings(
         href = str(anchor.attrs.get("href") or "")
         absolute_url = urljoin(base_url, href)
         path = absolute_url.split("?", maxsplit=1)[0]
-        if marker not in path or (
-            platform == "joongna" and not re.search(r"/product/\d+/?$", path)
-        ):
+        if platform == "fruitsfamily":
+            valid_path = re.search(r"/products?/[^/]+/?$", path) is not None
+        else:
+            valid_path = marker in path and (
+                platform != "joongna" or re.search(r"/product/\d+/?$", path) is not None
+            )
+        if not valid_path:
             continue
         card = anchor
         price = parse_price(anchor.text())
@@ -1463,7 +1484,7 @@ def _parse_html_market_listings(
 
 
 def _platforms_in_order(listings: Sequence[MarketListing]) -> tuple[str, ...]:
-    order = ("bunjang", "karrot", "joongna")
+    order = ("bunjang", "karrot", "joongna", "fruitsfamily")
     found = {listing.platform for listing in listings}
     return tuple(platform for platform in order if platform in found)
 
@@ -1478,6 +1499,8 @@ def _market_source(listings: Sequence[MarketListing]) -> PriceSource:
         return "karrot_live"
     if platforms == ("joongna",):
         return "joongna_live"
+    if platforms == ("fruitsfamily",):
+        return "fruitsfamily_live"
     return "global_ai_fallback"
 
 
@@ -1526,8 +1549,12 @@ class BunjangMarketPriceClient:
             "Origin": "https://m.bunjang.co.kr",
             "Referer": "https://m.bunjang.co.kr/",
         }
-        self._platform_error_counts = {"karrot": 0, "joongna": 0}
-        self._platform_cooldown_until = {"karrot": 0.0, "joongna": 0.0}
+        self._platform_error_counts = {"karrot": 0, "joongna": 0, "fruitsfamily": 0}
+        self._platform_cooldown_until = {
+            "karrot": 0.0,
+            "joongna": 0.0,
+            "fruitsfamily": 0.0,
+        }
         self._platform_circuit_lock = threading.Lock()
 
     @property
@@ -1544,10 +1571,14 @@ class BunjangMarketPriceClient:
         style_code: str = "",
         features: Sequence[str] | None = None,
         gender_target: GenderTarget | str = GenderTarget.MEN,
+        market_tier: str = "",
     ) -> BunjangPriceEstimate:
         """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
         target = _normalize_gender_target(gender_target)
+        high_end_request = (
+            str(market_tier or "").strip().upper() == "HIGH_END" or is_luxury_brand(brand)
+        )
         narrow_query = build_search_query(
             search_keywords,
             brand=brand,
@@ -1580,8 +1611,13 @@ class BunjangMarketPriceClient:
             source="bunjang_live",
             platforms_used=("bunjang",) if bunjang_listings else (),
         )
+        high_end_request = high_end_request or (
+            bunjang_estimate.sample_count >= self._min_samples
+            and (bunjang_estimate.p50_krw or bunjang_estimate.median_krw) >= 150_000
+        )
         if bunjang_estimate.sample_count >= self._min_samples:
-            return bunjang_estimate
+            if not high_end_request:
+                return bunjang_estimate
 
         allow_adult_fallback = target != GenderTarget.KIDS
         used_wide_query = False
@@ -1609,7 +1645,8 @@ class BunjangMarketPriceClient:
             platforms_used=("bunjang",) if listings else (),
         )
         if bunjang_estimate.sample_count >= self._min_samples:
-            return replace(bunjang_estimate, used_wide_query=used_wide_query)
+            if not high_end_request:
+                return replace(bunjang_estimate, used_wide_query=used_wide_query)
 
         if target == GenderTarget.KIDS and bunjang_estimate.sample_count < self._min_samples:
             adult_fallback_query = build_clean_query(
@@ -1640,7 +1677,8 @@ class BunjangMarketPriceClient:
                         platforms_used=("bunjang",),
                     )
                     if bunjang_estimate.sample_count >= self._min_samples:
-                        return replace(bunjang_estimate, used_wide_query=used_wide_query)
+                        if not high_end_request:
+                            return replace(bunjang_estimate, used_wide_query=used_wide_query)
 
         korean_alias = _korean_brand_query_alias(brand)
         if korean_alias is not None and narrow_query and allow_adult_fallback:
@@ -1673,14 +1711,40 @@ class BunjangMarketPriceClient:
                         source="bunjang_live",
                         platforms_used=("bunjang",) if listings else (),
                     )
+                    bunjang_estimate = alias_estimate
                     if alias_estimate.sample_count >= self._min_samples:
-                        return replace(alias_estimate, used_wide_query=used_wide_query)
+                        if not high_end_request:
+                            return replace(alias_estimate, used_wide_query=used_wide_query)
 
         fallback_query = wide_query or narrow_query
+        if bunjang_estimate.sample_count >= self._min_samples and high_end_request:
+            fruits_listings = (
+                self._fetch_fallback_platforms(
+                    ("fruitsfamily",),
+                    fallback_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                    gender_scope=("broad" if allow_adult_fallback else "strict"),
+                )
+                if fallback_query
+                else []
+            )
+            combined = _deduplicate_listings([*listings, *fruits_listings])
+            return replace(
+                _calculate_statistics(
+                    combined,
+                    query=effective_query,
+                    source=_market_source(combined),
+                    platforms_used=_platforms_in_order(combined),
+                ),
+                used_wide_query=used_wide_query,
+            )
+
         if fallback_query:
             listings.extend(
-                self._fetch_html_platform(
-                    "karrot",
+                self._fetch_fallback_platforms(
+                    ("karrot", "joongna", "fruitsfamily"),
                     fallback_query,
                     brand=brand,
                     category=category,
@@ -1698,31 +1762,6 @@ class BunjangMarketPriceClient:
         if estimate.sample_count >= self._min_samples:
             return replace(estimate, used_wide_query=used_wide_query)
 
-        if fallback_query:
-            listings.extend(
-                self._fetch_html_platform(
-                    "joongna",
-                    fallback_query,
-                    brand=brand,
-                    category=category,
-                    gender_target=target,
-                    gender_scope="broad",
-                )
-            )
-        listings = _deduplicate_listings(listings)
-        platforms = _platforms_in_order(listings)
-        estimate = _calculate_statistics(
-            listings,
-            query=fallback_query,
-            source=_market_source(listings),
-            platforms_used=platforms,
-        )
-        if estimate.sample_count >= self._min_samples:
-            return replace(
-                estimate,
-                used_wide_query=used_wide_query,
-            )
-
         # Fewer than three domestic comparables are not a live-market quote.
         # The writing-stage LLM suggestion is treated as the global resale
         # fallback (KREAM/eBay/Grailed-style comparables), then vintage-guarded.
@@ -1731,7 +1770,7 @@ class BunjangMarketPriceClient:
                 listings,
                 query=fallback_query,
                 source="global_ai_fallback",
-                platforms_used=platforms,
+                platforms_used=_platforms_in_order(listings),
             ),
             used_wide_query=used_wide_query,
         )
@@ -1779,7 +1818,7 @@ class BunjangMarketPriceClient:
 
     def _fetch_html_platform(
         self,
-        platform: Literal["karrot", "joongna"],
+        platform: Literal["karrot", "joongna", "fruitsfamily"],
         query: str,
         *,
         brand: str,
@@ -1797,9 +1836,12 @@ class BunjangMarketPriceClient:
         if platform == "karrot":
             url = f"{KARROT_SEARCH_URL}?{urlencode({'search': query})}"
             origin = "https://www.daangn.com"
-        else:
+        elif platform == "joongna":
             url = f"{JOONGNA_SEARCH_URL}{quote(query, safe='')}"
             origin = "https://web.joongna.com"
+        else:
+            url = f"{FRUITSFAMILY_SEARCH_URL}{quote_plus(query)}"
+            origin = "https://fruitsfamily.com"
         headers = {
             "User-Agent": self._headers["User-Agent"],
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
@@ -1829,20 +1871,49 @@ class BunjangMarketPriceClient:
                 gender_scope=gender_scope,
             )
         except Exception as exc:
-            if isinstance(exc, (TimeoutError, URLError, ConnectionError, OSError)):
-                with self._platform_circuit_lock:
-                    self._platform_error_counts[platform] += 1
-                    if self._platform_error_counts[platform] >= PLATFORM_CIRCUIT_BREAKER_FAILURES:
-                        self._platform_cooldown_until[platform] = (
-                            time.monotonic() + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
-                        )
+            with self._platform_circuit_lock:
+                self._platform_error_counts[platform] += 1
+                if self._platform_error_counts[platform] >= PLATFORM_CIRCUIT_BREAKER_FAILURES:
+                    self._platform_cooldown_until[platform] = (
+                        time.monotonic() + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    )
             logger.warning(
                 "%s market search failed (query=%r): %s",
-                "Karrot" if platform == "karrot" else "Joongna",
+                {
+                    "karrot": "Karrot",
+                    "joongna": "Joongna",
+                    "fruitsfamily": "FruitsFamily",
+                }[platform],
                 query,
                 exc,
             )
             return []
+
+    def _fetch_fallback_platforms(
+        self,
+        platforms: Sequence[Literal["karrot", "joongna", "fruitsfamily"]],
+        query: str,
+        *,
+        brand: str,
+        category: str,
+        gender_target: GenderTarget,
+        gender_scope: Literal["strict", "broad"] = "strict",
+    ) -> list[MarketListing]:
+        """Query independent public fallback sites concurrently and isolate errors."""
+
+        def fetch(platform: Literal["karrot", "joongna", "fruitsfamily"]) -> list[MarketListing]:
+            return self._fetch_html_platform(
+                platform,
+                query,
+                brand=brand,
+                category=category,
+                gender_target=gender_target,
+                gender_scope=gender_scope,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            results = executor.map(fetch, platforms)
+            return [listing for platform_listings in results for listing in platform_listings]
 
 
 def resolve_market_recommended_price(
