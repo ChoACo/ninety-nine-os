@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from PIL import Image
+
+from nnos.config.paths import StorageConfig
+from nnos.domain.enums import GenderTarget, MediaRole, ShotType
+from nnos.intelligence.openrouter_lookbook import (
+    OpenRouterLookbookClient,
+    normalize_lookbook_jpeg,
+)
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.services.analysis_service import AnalysisServiceMixin
+
+
+def test_openrouter_image_response_is_extracted_and_normalized(tmp_path: Path) -> None:
+    source = tmp_path / "front.jpg"
+    Image.new("RGB", (120, 160), "navy").save(source)
+    encoded = tmp_path / "provider.png"
+    Image.new("RGB", (80, 100), "#96785a").save(encoded)
+    image_url = "data:image/png;base64," + base64.b64encode(encoded.read_bytes()).decode()
+    calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def mock_request(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append((url, headers, payload))
+        return {"choices": [{"message": {"images": [{"image_url": {"url": image_url}}]}}]}
+
+    client = OpenRouterLookbookClient("sk-or-test", request_json=mock_request)
+    image_bytes = client.generate(
+        reference_paths=(source,), model="google/gemini-3.1-flash-image", gender_target="WOMEN"
+    )
+    assert image_bytes.startswith(b"\x89PNG")
+    assert calls[0][1]["Authorization"] == "Bearer sk-or-test"
+    request_text = str(calls[0][2])
+    assert "Strictly NO text" in request_text
+    assert "female adult model" in request_text
+    destination = normalize_lookbook_jpeg(image_bytes, tmp_path / "clean.jpg")
+    with Image.open(destination) as image:
+        assert image.size == (1_200, 1_200)
+        assert image.format == "JPEG"
+        assert not image.getexif()
+
+
+def test_lookbook_appends_studio_vton_without_changing_front(
+    ledger_db: object, tmp_path: Path
+) -> None:
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    sku = LedgerUnitOfWork(ledger_db).register_sku(
+        sku_code="NN-LOOKBOOK-TEST",
+        content_uid="lookbook-test-content",
+        title="테스트 의류",
+        base_list_price_krw=150_000,
+        gender_target=GenderTarget.MEN,
+    )
+    front_path = tmp_path / "front.jpg"
+    Image.new("RGB", (120, 160), "#303840").save(front_path)
+    front_digest = hashlib.sha256(front_path.read_bytes()).hexdigest()
+    front = repository.add_media(
+        sku_id=sku.sku_id,
+        original_path=str(front_path),
+        original_sha256=front_digest,
+        shot_type=ShotType.FRONT,
+        is_primary=True,
+    )
+
+    class FakeLookbookClient:
+        references: tuple[Path, ...] = ()
+
+        def generate(self, **kwargs: object) -> bytes:
+            self.references = tuple(Path(item) for item in kwargs["reference_paths"])  # type: ignore[arg-type]
+            image_path = tmp_path / "generated.png"
+            Image.new("RGB", (70, 100), "#8c6a52").save(image_path)
+            return image_path.read_bytes()
+
+    client = FakeLookbookClient()
+    storage = StorageConfig.load(app_root=tmp_path / "app")
+    runtime_like = SimpleNamespace(db=ledger_db, storage=storage, lookbook_client=client)
+    generated = AnalysisServiceMixin.render_openrouter_lookbook(
+        runtime_like, sku.sku_id, "google/gemini-3.1-flash-image"
+    )
+    media = repository.list_media(sku.sku_id)
+    refreshed_front = next(item for item in media if item.media_id == front.media_id)
+    lookbook = [item for item in media if item.media_role == MediaRole.STUDIO_VTON]
+    assert len(lookbook) == 1
+    assert lookbook[0].original_path == generated[0]
+    assert lookbook[0].is_primary is False
+    assert Path(generated[0]).parent == storage.media_vault_dir
+    assert client.references == (front_path,)
+    assert refreshed_front.original_path == str(front_path)
+    refreshed_digest = hashlib.sha256(
+        Path(refreshed_front.original_path).read_bytes()
+    ).hexdigest()
+    assert refreshed_digest == front_digest

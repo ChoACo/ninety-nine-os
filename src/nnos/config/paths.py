@@ -183,6 +183,7 @@ class StorageConfig:
         """Create required storage directories on their configured drives."""
         self.app_root.mkdir(parents=True, exist_ok=True)
         (self.app_root / "media_vault").mkdir(parents=True, exist_ok=True)
+        (self.app_root / "studio_backgrounds").mkdir(parents=True, exist_ok=True)
         self.ledger_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.model_cache_root.mkdir(parents=True, exist_ok=True)
         self.hot_media_root.mkdir(parents=True, exist_ok=True)

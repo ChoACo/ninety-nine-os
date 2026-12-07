@@ -17,6 +17,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 from nnos.domain.enums import MediaRole, ShotType
 from nnos.gpu._studio_types import StudioRenderResult, StudioRenderSpec
+from nnos.gpu.studio.background_composer import EditorialBackgroundComposer
 from nnos.gpu.studio.segmenter_birefnet import (
     BiRefNetSegmenter,
     LoadableSegmentationBackend,
@@ -345,34 +346,20 @@ class StudioShadowCompositor:
         source = self._open_source(spec.source_image_path)
         segmented = self._segment_source(source)
         canvas_size = (spec.canvas_width, spec.canvas_height)
-        garment, position = _fit_garment_to_canvas(
-            segmented,
-            canvas_size,
-            spec.padding_ratio,
-        )
-        background = _build_gradient_background(
-            canvas_size[0],
-            canvas_size[1],
-            top_rgb=self._background_top_rgb,
-            bottom_rgb=self._background_bottom_rgb,
-        )
-        canvas = background.convert("RGBA")
-        if spec.enable_natural_shadow:
-            canvas = _compose_natural_shadow(
-                canvas,
-                garment,
-                position,
-                spec.shadow_opacity,
-            )
-        canvas.paste(garment, position, garment)
-
         output_path = self._resolve_output_path(spec)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        canvas.convert("RGB").save(
-            output_path,
-            format="JPEG",
-            quality=self._jpeg_quality,
-            optimize=True,
+        backgrounds_dir = spec.extra_options.get("backgrounds_dir")
+        composer = EditorialBackgroundComposer(
+            Path(str(backgrounds_dir)) if backgrounds_dir else None
+        )
+        composer.compose(
+            segmented,
+            requested=str(spec.extra_options.get("background_preset", "AUTO")),
+            market_tier=str(spec.extra_options.get("market_tier", "")),
+            base_list_price_krw=int(spec.extra_options.get("base_list_price_krw", 0)),
+            watermark=bool(spec.extra_options.get("watermark", True)),
+            natural_shadow=spec.enable_natural_shadow,
+            output_path=output_path,
+            size=canvas_size,
         )
         return StudioRenderResult(
             output_image_path=output_path,

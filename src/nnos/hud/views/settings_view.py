@@ -8,6 +8,8 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -44,6 +46,7 @@ class SettingsView(QWidget):
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
+    studio_settings_saved = pyqtSignal(object, arguments=())
 
     def __init__(
         self,
@@ -142,6 +145,32 @@ class SettingsView(QWidget):
         )
         self.luxury_brands.setText(self._secure_store.get("luxury_brands"))
         root.addWidget(config_card)
+
+        studio_card = QFrame()
+        studio_card.setObjectName("card")
+        studio_layout = QFormLayout(studio_card)
+        self.studio_background_combo = QComboBox()
+        for label, value in (
+            ("자동", "AUTO"),
+            ("에디토리얼 오프화이트", "EDITORIAL_OFFWHITE"),
+            ("소프트 쿨그레이", "SOFT_COOL_GRAY"),
+            ("웜스톤", "WARM_STONE"),
+            ("순백", "PURE_WHITE"),
+        ):
+            self.studio_background_combo.addItem(label, value)
+        stored_preset = self._secure_store.get("studio_background_preset") or "AUTO"
+        preset_index = self.studio_background_combo.findData(stored_preset)
+        self.studio_background_combo.setCurrentIndex(max(0, preset_index))
+        studio_layout.addRow("스튜디오 배경 기본값", self.studio_background_combo)
+        self.studio_watermark_checkbox = QCheckBox("99 / NINETY-NINE 워터마크 표시")
+        self.studio_watermark_checkbox.setChecked(
+            self._secure_store.get("studio_watermark") != "false"
+        )
+        studio_layout.addRow("워터마크", self.studio_watermark_checkbox)
+        self.save_studio_settings_button = QPushButton("스튜디오 설정 저장")
+        self.save_studio_settings_button.clicked.connect(self._save_studio_settings)
+        studio_layout.addRow(self.save_studio_settings_button)
+        root.addWidget(studio_card)
 
         storage_card = QFrame()
         storage_card.setObjectName("card")
@@ -302,6 +331,22 @@ class SettingsView(QWidget):
             self._secure_store.set("band_price_table", self.band_price_table.toPlainText())
             self._secure_store.set("luxury_brands", self.luxury_brands.text().strip())
             self.status_message.emit("밴드 가격표와 명품 브랜드 목록을 저장했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _save_studio_settings(self) -> None:
+        preferences: dict[str, object] = {
+            "background_preset": str(self.studio_background_combo.currentData()),
+            "watermark": self.studio_watermark_checkbox.isChecked(),
+        }
+        try:
+            self._secure_store.set(
+                "studio_background_preset", str(preferences["background_preset"])
+            )
+            watermark_value = "true" if preferences["watermark"] else "false"
+            self._secure_store.set("studio_watermark", watermark_value)
+            self.studio_settings_saved.emit(preferences)
+            self.status_message.emit("스튜디오 배경과 99 워터마크 설정을 저장했습니다.")
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 

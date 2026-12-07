@@ -117,6 +117,7 @@ from nnos.intelligence.openrouter_client import (
     ensure_korean_catalog_copy,
     select_vision_image_indices,
 )
+from nnos.intelligence.openrouter_lookbook import OpenRouterLookbookClient
 from nnos.intelligence.optimization_advisor import OptimizationAdvisor
 from nnos.intelligence.pricing_engine_v2 import (
     PublicWebRetailPriceClient,
@@ -188,6 +189,9 @@ class NnosRuntime(
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
     fal_vton_backend: FalFashnVtonBackend | None = None
+    lookbook_client: OpenRouterLookbookClient | None = None
+    studio_background_preset: str = "AUTO"
+    studio_watermark: bool = True
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
     retail_price_provider: RetailPriceProvider | None = None
@@ -218,6 +222,14 @@ class NnosRuntime(
             if api_key.strip()
             else None
         )
+        self.lookbook_client = OpenRouterLookbookClient(api_key) if api_key.strip() else None
+
+    def configure_studio_preferences(self, preferences: dict[str, object]) -> None:
+        """Apply persisted editorial defaults from the settings view."""
+        preset = str(preferences.get("background_preset", "AUTO")).upper()
+        if preset in {"AUTO", "EDITORIAL_OFFWHITE", "SOFT_COOL_GRAY", "WARM_STONE", "PURE_WHITE"}:
+            self.studio_background_preset = preset
+        self.studio_watermark = bool(preferences.get("watermark", True))
 
     def _media_vault_dir(self) -> Path:
         storage = getattr(self, "storage", None)
@@ -477,6 +489,9 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             catchup_scheduler=scheduler,
             intake_pipeline=intake,
             openrouter_client=openrouter,
+            lookbook_client=OpenRouterLookbookClient(api_key) if api_key else None,
+            studio_background_preset=secure_store.get("studio_background_preset") or "AUTO",
+            studio_watermark=secure_store.get("studio_watermark") != "false",
             fal_vton_backend=fal_backend,
             use_local_siglip=use_local_siglip,
         )
@@ -545,6 +560,7 @@ __all__ = [
     'MutationOutcome',
     'NnosRuntime',
     'OpenRouterClient',
+    'OpenRouterLookbookClient',
     'OptimizationAdvisor',
     'OptimizationProposal',
     'OptimizationProposalRepository',

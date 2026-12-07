@@ -1,5 +1,13 @@
 """Tier-B & Tier-C studio GPU plug-ins: BiRefNet shadow compositing & optional CatVTON."""
 
+from nnos.gpu.studio.background_composer import (
+    CANVAS_SIZE,
+    JPEG_QUALITY,
+    EditorialBackgroundComposer,
+    StudioBackground,
+    garment_mean_luminance,
+    select_background,
+)
 from nnos.gpu.studio.segmenter_birefnet import (
     BIREFNET_ESTIMATED_VRAM_MB,
     DEFAULT_BIREFNET_MODEL_ID,
@@ -76,6 +84,7 @@ from nnos.gpu.studio.vton_fashn_fal import (
 __all__ = [
     "BACKGROUND_BOTTOM_RGB",
     "BACKGROUND_TOP_RGB",
+    "CANVAS_SIZE",
     "BIREFNET_ESTIMATED_VRAM_MB",
     "CATVTON_ESTIMATED_VRAM_MB",
     "CATVTON_PLUGIN_ID",
@@ -90,6 +99,7 @@ __all__ = [
     "DEFAULT_STUDIO_CANVAS_SIZE",
     "DEFAULT_U2NET_FILENAME",
     "DEFAULT_VTON_TEMPLATE_ID",
+    "EditorialBackgroundComposer",
     "FAL_API_KEY_ENV",
     "FAL_API_KEY_STORE_NAME",
     "FASHN_ESTIMATED_COST_KRW",
@@ -103,6 +113,7 @@ __all__ = [
     "FashnVtonError",
     "HttpTransport",
     "KNOWN_VTON_TEMPLATE_IDS",
+    "JPEG_QUALITY",
     "STUDIO_ELIGIBLE_SHOTS",
     "STUDIO_ESTIMATED_VRAM_MB",
     "STUDIO_PLUGIN_ID",
@@ -123,14 +134,17 @@ __all__ = [
     "RmbgBiRefNetBackend",
     "SegmentationBackend",
     "StudioShadowCompositor",
+    "StudioBackground",
     "VtonBackend",
     "VtonRenderOutcome",
     "build_vton_output_filename",
     "compute_sha256",
+    "garment_mean_luminance",
     "default_u2net_model_path",
     "encode_jpeg_data_uri",
     "map_fashn_category",
     "resolve_fal_api_key",
+    "select_background",
     "resolve_u2net_model_path",
     "default_vton_templates_dir",
     "infer_garment_part",

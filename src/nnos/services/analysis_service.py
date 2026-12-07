@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
 from nnos.domain.normalization import enforce_audience_guardrail
@@ -8,6 +9,10 @@ from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
     IGNORED_FOLDER_NAMES,
     discover_images,
+)
+from nnos.intelligence.openrouter_lookbook import (
+    DEFAULT_LOOKBOOK_MODEL,
+    normalize_lookbook_jpeg,
 )
 from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
@@ -1414,7 +1419,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Persist a manually reviewed media shot classification."""
         return SkuRepository(self.db).update_media(media_id, shot_type=shot_type)
 
-    def render_studio_sku(self, sku_id: str, mode: str) -> tuple[str, ...]:
+    def render_studio_sku(
+        self, sku_id: str, mode: str, background_preset: str | None = None
+    ) -> tuple[str, ...]:
         """Create studio cutout and optional CatVTON media through the serialized GPU worker."""
         from nnos.gpu._studio_types import StudioPipelineSpec
 
@@ -1447,6 +1454,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         source_paths = [Path(item.original_path) for item in front_back]
         output_dir = self.storage.hot_media_root / sku.sku_code / "studio"
         output_dir.mkdir(parents=True, exist_ok=True)
+        app_root = getattr(self.storage, "app_root", None)
+        if not isinstance(app_root, str | Path):
+            app_root = self.storage.hot_media_root.parent
         classification_cache = GroupingCacheRepository(self.db)
         studio_sources = [
             classification_cache.apply_rotation_correction(
@@ -1463,7 +1473,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     output_dir=output_dir,
                     enable_virtual_tryon=mode == "vton",
                     garment_category=sku.category,
-                    extra_options={"gender_target": sku.gender_target},
+                    extra_options={
+                        "gender_target": sku.gender_target,
+                        "background_preset": background_preset
+                        or getattr(self, "studio_background_preset", "AUTO"),
+                        "watermark": getattr(self, "studio_watermark", True),
+                        "market_tier": str(sku.attributes.get("market_tier", "")),
+                        "base_list_price_krw": sku.base_list_price_krw,
+                        "backgrounds_dir": str(Path(app_root) / "studio_backgrounds"),
+                    },
                 ),
             )
         except GpuError as exc:
@@ -1565,3 +1583,68 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             )
         self._persist_standard_media_order(repository, sku_id)
         return tuple(created)
+
+    def render_studio_with_background(self, sku_id: str, background_preset: str) -> tuple[str, ...]:
+        """Re-render an item's local cutout with a one-off selected background."""
+        return self.render_studio_sku(sku_id, "shadow", background_preset)
+
+    def render_openrouter_lookbook(
+        self, sku_id: str, model: str = DEFAULT_LOOKBOOK_MODEL
+    ) -> tuple[str, ...]:
+        """Generate one extra STUDIO_VTON editorial image without changing originals."""
+        client = getattr(self, "lookbook_client", None)
+        if client is None:
+            raise RuntimeError("OpenRouter API 키를 설정한 뒤 고가 착샷 생성을 실행하세요.")
+        repository = SkuRepository(self.db)
+        sku = repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"SKU not found: {sku_id}")
+        media = repository.list_media(sku_id)
+        originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
+        front = next((item for item in originals if item.shot_type == ShotType.FRONT), None)
+        if front is None:
+            raise ValueError("정면(FRONT) 원본 사진이 없어 착샷을 생성할 수 없습니다.")
+        front_shadow = next(
+            (
+                item for item in media
+                if item.media_role == MediaRole.STUDIO_SHADOW
+                and item.shot_type == ShotType.FRONT
+                and (item.studio_path or item.original_path)
+                and Path(item.studio_path or item.original_path).is_file()
+            ),
+            None,
+        )
+        front_path = Path(
+            (front_shadow.studio_path or front_shadow.original_path)
+            if front_shadow is not None
+            else front.original_path
+        )
+        detail = next(
+            (item for item in originals if item.shot_type in {ShotType.DETAIL, ShotType.UPPER}),
+            None,
+        )
+        references: tuple[Path, ...] = (front_path,)
+        if detail is not None and Path(detail.original_path).is_file():
+            references = (*references, Path(detail.original_path))
+        generated = client.generate(
+            reference_paths=references,
+            model=model,
+            gender_target=sku.gender_target.value,
+        )
+        vault = Path(self.storage.media_vault_dir)
+        vault.mkdir(parents=True, exist_ok=True)
+        destination = vault / f"lookbook_{sku.sku_code}_{uuid4().hex}.jpg"
+        normalize_lookbook_jpeg(generated, destination)
+        digest = _sha256_path(destination)
+        repository.add_media(
+            sku_id=sku_id,
+            original_path=str(destination),
+            original_sha256=digest,
+            media_role=MediaRole.STUDIO_VTON,
+            shot_type=ShotType.FRONT,
+            sort_order=max((item.sort_order for item in media), default=-1) + 1,
+            studio_path=str(destination),
+            studio_sha256=digest,
+            is_primary=False,
+        )
+        return (str(destination),)

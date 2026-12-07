@@ -159,12 +159,32 @@ class MissionControlWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
         self.inventory_matrix = InventoryMatrixView(db, runtime)
+        effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
+        secure_store = SecureStore(default_secure_store_path(effective_storage))
+        studio_preferences = {
+            "background_preset": secure_store.get("studio_background_preset") or "AUTO",
+            "watermark": secure_store.get("studio_watermark") != "false",
+        }
+        if runtime is not None:
+            runtime.configure_studio_preferences(studio_preferences)
         self.studio = StudioWorkspace(
             db,
             folder_import=runtime.import_studio_folder if runtime is not None else None,
             analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
             studio_command=runtime.render_studio_sku if runtime is not None else None,
             tryon_command=runtime.render_premium_tryon if runtime is not None else None,
+            lookbook_command=runtime.render_openrouter_lookbook if runtime is not None else None,
+            studio_background_command=(
+                runtime.render_studio_with_background if runtime is not None else None
+            ),
+            studio_background_default=(
+                runtime.studio_background_preset if runtime is not None else "AUTO"
+            ),
+            custom_backgrounds=tuple(
+                path.name
+                for path in (effective_storage.app_root / "studio_backgrounds").glob("*")
+                if path.is_file() and path.suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp"}
+            ),
             save_command=runtime.save_studio_sku if runtime is not None else None,
             shot_type_command=(runtime.update_studio_shot_type if runtime is not None else None),
             regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
@@ -186,10 +206,9 @@ class MissionControlWindow(QMainWindow):
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
-        effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
         self.settings = SettingsView(
             effective_storage,
-            SecureStore(default_secure_store_path(effective_storage)),
+            secure_store,
             login_command=runtime.open_channel_login if runtime is not None else None,
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
         )
@@ -250,6 +269,11 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.settings.status_message.connect(self._show_error)
+        self.settings.studio_settings_saved.connect(
+            lambda preferences: runtime.configure_studio_preferences(preferences)
+            if runtime is not None
+            else None
+        )
         self.settings.inventory_ledger_reset.connect(self._refresh_after_ledger_reset)
         if runtime is not None:
             self.settings.api_key_saved.connect(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -79,12 +80,13 @@ from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 FolderImport = Callable[[Path], object]
 AnalyzeCommand = Callable[[tuple[str, ...]], object]
-StudioCommand = Callable[[str, str], object]
+StudioCommand = Callable[..., object]
 TryonCommand = Callable[[str], object]
 SaveCommand = Callable[[str, int, dict[str, object]], Sku]
 ShotTypeCommand = Callable[[str, ShotType], SkuMedia]
 RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
+LookbookCommand = Callable[[str, str], object]
 BatchBunjangCommand = Callable[..., object]
 ManualBunjangExportCommand = Callable[[list[str], Path], object]
 RecordSaleOutcomeCommand = Callable[[str, int, str, str], object]
@@ -118,6 +120,10 @@ PREMIUM_TRYON_CONFIRMATION_TEXT = (
     "선택한 상품 1벌에만 상업용 FASHN 모델 착샷을 생성합니다.\n"
     "예상 비용: 약 $0.075 (약 100원)\n\n"
     "진행하시겠습니까?"
+)
+LOOKBOOK_MODEL_OPTIONS = (
+    ("Gemini 3.1 Flash Image (~95원)", "google/gemini-3.1-flash-image", 95),
+    ("GPT Image 2 (~20원)", "openai/gpt-image-2", 20),
 )
 
 
@@ -676,6 +682,10 @@ class StudioWorkspace(QWidget):
         analyze_command: AnalyzeCommand | None = None,
         studio_command: StudioCommand | None = None,
         tryon_command: TryonCommand | None = None,
+        lookbook_command: LookbookCommand | None = None,
+        studio_background_command: Callable[[str, str], object] | None = None,
+        studio_background_default: str = "AUTO",
+        custom_backgrounds: tuple[str, ...] = (),
         save_command: SaveCommand | None = None,
         shot_type_command: ShotTypeCommand | None = None,
         regroup_command: RegroupCommand | None = None,
@@ -696,6 +706,10 @@ class StudioWorkspace(QWidget):
         self._analyze_command = analyze_command
         self._studio_command = studio_command
         self._tryon_command = tryon_command
+        self._lookbook_command = lookbook_command
+        self._studio_background_command = studio_background_command
+        self._studio_background_default = studio_background_default
+        self._custom_backgrounds = custom_backgrounds
         self._save_command = save_command
         self._shot_type_command = shot_type_command
         self._regroup_command = regroup_command
@@ -781,6 +795,28 @@ class StudioWorkspace(QWidget):
         self.studio_all_button.clicked.connect(self._run_studio_all)
         self._job_buttons.append(self.studio_all_button)
         toolbar.addWidget(self.studio_all_button)
+        self.studio_background_combo = QComboBox()
+        for label, value in (
+            ("자동 배경", "AUTO"),
+            ("오프화이트", "EDITORIAL_OFFWHITE"),
+            ("쿨그레이", "SOFT_COOL_GRAY"),
+            ("웜스톤", "WARM_STONE"),
+            ("순백", "PURE_WHITE"),
+        ):
+            self.studio_background_combo.addItem(label, value)
+        for filename in self._custom_backgrounds:
+            self.studio_background_combo.addItem(f"사용자 배경 · {filename}", filename)
+        background_index = self.studio_background_combo.findData(self._studio_background_default)
+        self.studio_background_combo.setCurrentIndex(max(0, background_index))
+        toolbar.addWidget(self.studio_background_combo)
+        self.apply_studio_background_button = QPushButton("배경 변경 재합성")
+        self.apply_studio_background_button.clicked.connect(self._apply_studio_background)
+        self._job_buttons.append(self.apply_studio_background_button)
+        toolbar.addWidget(self.apply_studio_background_button)
+        self.lookbook_button = QPushButton("✨ 고가 착샷 생성 (OpenRouter)")
+        self.lookbook_button.clicked.connect(self._request_openrouter_lookbook)
+        self._job_buttons.append(self.lookbook_button)
+        toolbar.addWidget(self.lookbook_button)
         self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
         self.vton_button.clicked.connect(self._request_premium_tryon)
         self.vton_button.setVisible(self._show_vton_controls)
@@ -2234,6 +2270,100 @@ class StudioWorkspace(QWidget):
             self._finish_studio,
         )
 
+    def _request_openrouter_lookbook(self, *_args: object) -> None:
+        """Require explicit model/cost approval before a paid lookbook request."""
+        sku = self._current_sku
+        command = self._lookbook_command
+        if sku is None:
+            self.status_message.emit("착샷을 생성할 상품 1벌을 선택하세요.")
+            return
+        if command is None:
+            self.status_message.emit("OpenRouter 착샷 서비스가 연결되지 않았습니다.")
+            return
+        model = self._confirm_openrouter_lookbook(sku.base_list_price_krw)
+        if model is None:
+            self.status_message.emit(
+                "OpenRouter 착샷 생성을 취소했습니다. API를 호출하지 않았습니다."
+            )
+            return
+        sku_id = sku.sku_id
+
+        def generate(_progress: ProgressReporter) -> object:
+            return command(sku_id, model)
+
+        self._start_background_task(
+            "OpenRouter 에디토리얼 착샷 생성 중...",
+            self._with_sku_progress(sku_id, "에디토리얼 착샷 생성 중...", generate),
+            self._finish_studio,
+        )
+
+    def _confirm_openrouter_lookbook(self, price_krw: int) -> str | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("OpenRouter 에디토리얼 착샷 비용 확인")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("생성 모델과 예상 1장 비용을 확인해 주세요."))
+        model_combo = QComboBox()
+        for label, model, cost in LOOKBOOK_MODEL_OPTIONS:
+            model_combo.addItem(label, (model, cost))
+        layout.addWidget(model_combo)
+        if price_krw < 100_000:
+            warning = QLabel("현재 10만원 미만 상품입니다. 그래도 착샷을 생성할까요?")
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+        cost_label = QLabel()
+        layout.addWidget(cost_label)
+
+        def update_cost(_index: int = 0) -> None:
+            selected = model_combo.currentData()
+            cost_label.setText(f"예상 비용: 약 {selected[1]}원 / 1장")
+
+        model_combo.currentIndexChanged.connect(update_cost)
+        update_cost()
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.Cancel
+        )
+        yes_button = buttons.button(QDialogButtonBox.StandardButton.Yes)
+        if yes_button is not None:
+            yes_button.setText("비용 확인 후 생성")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        selected = model_combo.currentData()
+        return str(selected[0])
+
+    def _apply_studio_background(self, *_args: object) -> None:
+        sku = self._current_sku
+        command = self._studio_background_command
+        if sku is None or command is None:
+            self.status_message.emit("배경을 다시 합성할 상품 또는 서비스가 없습니다.")
+            return
+        sku_id = sku.sku_id
+        preset = str(self.studio_background_combo.currentData())
+
+        def compose(_progress: ProgressReporter) -> object:
+            return command(sku_id, preset)
+
+        self._start_background_task(
+            "스튜디오 배경 재합성 중...",
+            self._with_sku_progress(sku_id, "배경 재합성 중...", compose),
+            self._finish_studio,
+        )
+
+    def _call_studio_command(self, command: StudioCommand, sku_id: str, mode: str) -> object:
+        """Pass the selected background when supported, preserving older injected callbacks."""
+        try:
+            parameters = inspect.signature(command).parameters.values()
+            accepts_background = any(
+                item.kind == inspect.Parameter.VAR_POSITIONAL for item in parameters
+            ) or len(inspect.signature(command).parameters) >= 3
+        except (TypeError, ValueError):
+            accepts_background = False
+        if mode == "shadow" and accepts_background:
+            return command(sku_id, mode, str(self.studio_background_combo.currentData()))
+        return command(sku_id, mode)
+
     def _run_studio(self, mode: str) -> None:
         if mode == "shadow":
             self._run_studio_batch(self._selected_ids())
@@ -2254,7 +2384,7 @@ class StudioWorkspace(QWidget):
             self._with_sku_progress(
                 sku_id,
                 stage_label,
-                lambda progress: command(sku_id, mode),
+                lambda progress: self._call_studio_command(command, sku_id, mode),
             ),
             self._finish_studio,
         )
@@ -2345,7 +2475,7 @@ class StudioWorkspace(QWidget):
                 progress(index - 1, total, f"누끼 처리 중... ({index}/{total})")
                 succeeded = False
                 try:
-                    command(sku_id, "shadow")
+                    self._call_studio_command(command, sku_id, "shadow")
                     completed.append(sku_id)
                     succeeded = True
                 except Exception as exc:

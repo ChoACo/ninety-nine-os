@@ -122,7 +122,7 @@ def _open_rgb(path: Path) -> Image.Image:
         return opened.convert("RGB").copy()
 
 
-def test_render_outputs_square_gradient_canvas_with_centered_garment(tmp_path: Path) -> None:
+def test_render_outputs_square_editorial_canvas_with_centered_garment(tmp_path: Path) -> None:
     backend = FakeSegmentationBackend()
     compositor = StudioShadowCompositor(segmenter=backend)
     spec = _make_spec(tmp_path)
@@ -140,13 +140,14 @@ def test_render_outputs_square_gradient_canvas_with_centered_garment(tmp_path: P
 
     top_pixel = rendered.getpixel((24, 24))
     bottom_pixel = rendered.getpixel((24, 1_175))
-    assert top_pixel[0] > bottom_pixel[0] + 6
-    assert abs(top_pixel[0] - 248) <= 5
-    assert abs(top_pixel[1] - 249) <= 5
-    assert abs(top_pixel[2] - 250) <= 5
-    assert abs(bottom_pixel[0] - 236) <= 5
-    assert abs(bottom_pixel[1] - 239) <= 5
-    assert abs(bottom_pixel[2] - 242) <= 5
+    assert all(
+        abs(value - expected) <= 6
+        for value, expected in zip(top_pixel, (245, 245, 243), strict=True)
+    )
+    assert all(
+        abs(value - expected) <= 6
+        for value, expected in zip(bottom_pixel, (245, 245, 243), strict=True)
+    )
     assert top_pixel != (255, 255, 255)
 
     left, top, right, bottom = _garment_bbox(rendered)
@@ -230,7 +231,7 @@ def test_natural_shadow_darkens_pixels_below_garment(tmp_path: Path) -> None:
     plain_luma = _mean_luminance(plain, strip)
     assert shadow_luma < plain_luma - 8.0
 
-    # The gradient backdrop far away from the garment stays identical in both renders.
+    # The editorial backdrop far away from the garment stays identical in both renders.
     corner_strip = (10, 50, 60, 150)
     assert abs(_mean_luminance(shadowed, corner_strip) - _mean_luminance(plain, corner_strip)) < 2.0
 

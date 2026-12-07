@@ -87,6 +87,22 @@ def test_studio_workspace_hides_dormant_vton_controls_by_default(
     _ = qapp
 
 
+def test_openrouter_lookbook_cancel_never_calls_generation_command(
+    qapp: object, ledger_db: object
+) -> None:
+    calls: list[tuple[str, str]] = []
+    workspace = StudioWorkspace(
+        ledger_db,  # type: ignore[arg-type]
+        lookbook_command=lambda sku_id, model: calls.append((sku_id, model)),
+    )
+    workspace._current_sku = SimpleNamespace(sku_id="sku-cancel", base_list_price_krw=50_000)
+    workspace._confirm_openrouter_lookbook = lambda _price: None  # type: ignore[method-assign]
+    workspace._request_openrouter_lookbook()
+    assert calls == []
+    workspace.close()
+    _ = qapp
+
+
 def test_studio_review_price_rows_and_action_buttons_use_compact_grid(
     qapp: object, ledger_db: object
 ) -> None:
