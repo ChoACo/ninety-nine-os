@@ -383,7 +383,9 @@ def test_band_disposal_tab_queues_only_selected_skus_and_persists_edited_price(
             else Qt.CheckState.Unchecked
         )
         if sku_id == sku_ids["WOMAN"]:
-            price = center.band_recommendation_table.cellWidget(row, 6)
+            schedule = center.band_recommendation_table.item(row, 6)
+            assert schedule is not None and schedule.text()
+            price = center.band_recommendation_table.cellWidget(row, 7)
             assert isinstance(price, QSpinBox)
             price.setValue(4_000)
 

@@ -18,6 +18,7 @@ from nnos.channels.base import (
     SoldSignal,
 )
 from nnos.channels.registry import ChannelRegistry
+from nnos.config.paths import StorageConfig
 from nnos.domain.enums import (
     BandRotationStatus,
     ChannelCode,
@@ -450,6 +451,110 @@ def test_band_capacity_full_job_is_deferred_instead_of_quarantined(tmp_path: Pat
         assert ListingRepository(db).get_listing(listing.listing_id).listing_status == (
             ListingStatus.DRAFT
         )  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("publish_succeeds", [True, False])
+def test_band_staging_media_is_deleted_only_after_verified_reservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    publish_succeeds: bool,
+) -> None:
+    class _Staging:
+        def __init__(self, storage: StorageConfig, _transport: object) -> None:
+            self._root = storage.app_root / ".band_staging"
+
+        def stage(self, *, sku_id: str, pid: str) -> tuple[Path, tuple[Path, ...]]:
+            folder = self._root / pid
+            folder.mkdir(parents=True)
+            photos = tuple(folder / f"{index:02d}.jpg" for index in range(1, 4))
+            for photo in photos:
+                photo.write_bytes(b"staged")
+            return folder, photos
+
+        def cleanup(self, folder: Path) -> bool:
+            import shutil
+
+            shutil.rmtree(folder)
+            return True
+
+    class _BandResultAdapter(_PublishAdapter):
+        def publish(self, request: PublishRequest) -> PublishOutcome:
+            self.request = request
+            if publish_succeeds:
+                return PublishOutcome.verified_reserved(
+                    remote_listing_id="reserved://default/2026-12-08T10:00:00+09:00/item",
+                    channel_payload={"body_text": "M 테스트\n10.000"},
+                )
+            return PublishOutcome(
+                succeeded=False,
+                verified=False,
+                listing_status=ListingStatus.DRAFT,
+                error_detail="simulated publish failure",
+                channel_payload={"submitted": False},
+            )
+
+    monkeypatch.setattr(
+        "nnos.orchestrator.cross_channel_lock.BandStagingMedia", _Staging
+    )
+    storage = StorageConfig.load(app_root=tmp_path / "app")
+    with LedgerDatabase(tmp_path / "band-staging.sqlite3") as db:
+        uow = LedgerUnitOfWork(db)
+        sku = SkuRepository(db).create_sku(
+            sku_code="BAND-STAGING",
+            content_uid="content-band-staging",
+            state=SkuState.LISTED,
+            title="Staging 상품",
+            brand="테스트",
+            size="M",
+            category="니트",
+            base_list_price_krw=20_000,
+            attributes={"bunjang_pid": "123456789"},
+        )
+        listing = ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BAND,
+            listed_price_krw=10_000,
+        )
+        outbox = OutboxRepository(db)
+        job, _created = outbox.enqueue(
+            idempotency_key="band-staging-dispatch",
+            job_type=OutboxJobType.PUBLISH,
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BAND,
+            listing_id=listing.listing_id,
+            payload={
+                "price_krw": 10_000,
+                "scheduled_for_kst": "2026-12-08T10:00:00+09:00",
+            },
+        )
+        registry = ChannelRegistry()
+        registry.register(_PublishAdapter(ChannelCode.BUNJANG))
+        band_adapter = _BandResultAdapter(ChannelCode.BAND)
+        registry.register(band_adapter)
+        dispatcher = OutboxDispatcher(
+            uow,
+            outbox,
+            registry,
+            _SleepGuard(),  # type: ignore[arg-type]
+            storage=storage,
+        )
+
+        report = dispatcher.drain(
+            max_jobs=1,
+            worker_id="band-staging-test",
+            job_types=(OutboxJobType.PUBLISH,),
+            job_id=job.job_id,
+        )
+
+    stage_dir = storage.app_root / ".band_staging" / "123456789"
+    assert band_adapter.request is not None
+    assert len(band_adapter.request.media_paths) == 3
+    if publish_succeeds:
+        assert report.completed == (job.job_id,)
+        assert not stage_dir.exists()
+    else:
+        assert report.failed == (job.job_id,)
+        assert stage_dir.is_dir()
 
 
 def test_bunjang_pre_submit_failure_is_failed_and_explicitly_retryable(

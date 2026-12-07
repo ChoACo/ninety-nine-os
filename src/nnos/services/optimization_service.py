@@ -287,7 +287,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
                     band_list_price_krw=price,
                 )
 
-                scheduled = target + timedelta(minutes=index * 10)
+                scheduled = target + timedelta(minutes=index * 2)
                 account_id = "default" if index % 2 == 0 else "slot2"
                 body = (
                     f"🏷 저가 처분 경매\n{sku.title}\n"
@@ -335,7 +335,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
                     "exposure_count": exposure_count,
                     "first_posted_at": first_posted_at,
                     "last_posted_at": scheduled.isoformat(timespec="seconds"),
-                    "cooldown_until_kst": (scheduled + timedelta(days=2)).isoformat(
+                    "cooldown_until_kst": (scheduled + timedelta(days=14)).isoformat(
                         timespec="seconds"
                     ),
                     "expires_at_kst": (scheduled + timedelta(days=14)).isoformat(

@@ -402,7 +402,7 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             transports=registry.transports(),
         )
         outbox = OutboxRepository(db)
-        dispatcher = OutboxDispatcher(uow, outbox, registry, sleep_guard)
+        dispatcher = OutboxDispatcher(uow, outbox, registry, sleep_guard, storage=storage)
         cross_channel = CrossChannelLock(uow)
         lifecycle = StorageLifecycleManager(
             db,

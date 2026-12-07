@@ -81,7 +81,7 @@ def test_friday_to_monday_weekend_boundary() -> None:
         start_dt=FRIDAY_START,
         days_count=3,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
     )
     assert list(plan.assignments) == [
         FRIDAY,
@@ -106,20 +106,20 @@ def test_weekdays_only_false_includes_weekend() -> None:
     ]
 
 
-def test_cooldown_two_days_blocks_adjacent_dates() -> None:
+def test_fourteen_day_cooldown_blocks_recent_and_consecutive_dates() -> None:
     plan = select_rotation_batch(
         [
             _rotation(
                 "sku-a",
-                last_posted_at=datetime(2026, 12, 6, 10, 0, tzinfo=KST),
+                last_posted_at=datetime(2026, 11, 20, 10, 0, tzinfo=KST),
             )
         ],
         start_dt=START,
         days_count=5,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
     )
-    assert _assigned_dates(plan) == [TUESDAY, THURSDAY]
+    assert _assigned_dates(plan) == [MONDAY]
 
 
 def test_planned_slots_also_respect_cooldown() -> None:
@@ -128,14 +128,14 @@ def test_planned_slots_also_respect_cooldown() -> None:
         start_dt=START,
         days_count=5,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
     )
-    assert _assigned_dates(plan) == [MONDAY, WEDNESDAY, FRIDAY]
+    assert _assigned_dates(plan) == [MONDAY]
 
 
-def test_cooldown_below_two_days_rejected() -> None:
-    with pytest.raises(ValueError, match="쿨다운"):
-        select_rotation_batch([_rotation("sku-a")], start_dt=START, cooldown_days=1)
+def test_cooldown_below_fourteen_days_rejected() -> None:
+    with pytest.raises(ValueError, match="14일"):
+        select_rotation_batch([_rotation("sku-a")], start_dt=START, cooldown_days=13)
 
 
 def test_item_expiring_during_window_is_excluded_for_entire_window() -> None:
@@ -160,7 +160,7 @@ def test_item_expiring_during_window_is_excluded_for_entire_window() -> None:
         start_dt=START,
         days_count=5,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
     )
     assigned = set(_assigned_sku_ids(plan))
     assert "sku-expiring-thursday" not in assigned
@@ -179,7 +179,7 @@ def test_item_expiring_after_window_is_allowed() -> None:
         start_dt=START,
         days_count=5,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
     )
     assert "sku-healthy" in _assigned_sku_ids(plan)
 
@@ -203,17 +203,17 @@ def test_priority_prefers_lower_exposure_then_older_last_post() -> None:
     high_exposure = _rotation(
         "sku-high-exposure",
         exposure_count=2,
-        last_posted_at=datetime(2026, 11, 20, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 15, 10, 0, tzinfo=KST),
     )
     recent_post = _rotation(
         "sku-recent",
         exposure_count=0,
-        last_posted_at=datetime(2026, 12, 5, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 21, 10, 0, tzinfo=KST),
     )
     older_post = _rotation(
         "sku-older",
         exposure_count=0,
-        last_posted_at=datetime(2026, 12, 4, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 20, 10, 0, tzinfo=KST),
     )
     plan = select_rotation_batch(
         [high_exposure, recent_post, older_post],
@@ -228,12 +228,12 @@ def test_priority_breaks_expiry_tie_before_sku_id() -> None:
     later_expiry = _rotation(
         "sku-a-late-expiry",
         first_posted_at=datetime(2026, 12, 3, 10, 0, tzinfo=KST),
-        last_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 1, 10, 0, tzinfo=KST),
     )
     earlier_expiry = _rotation(
         "sku-z-early-expiry",
         first_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
-        last_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 1, 10, 0, tzinfo=KST),
     )
     plan = select_rotation_batch(
         [later_expiry, earlier_expiry],
@@ -250,12 +250,12 @@ def test_priority_uses_sku_id_as_final_tiebreaker() -> None:
     first = _rotation(
         "sku-a",
         first_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
-        last_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 1, 10, 0, tzinfo=KST),
     )
     second = _rotation(
         "sku-b",
         first_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
-        last_posted_at=datetime(2026, 12, 1, 10, 0, tzinfo=KST),
+        last_posted_at=datetime(2026, 11, 1, 10, 0, tzinfo=KST),
     )
     plan = select_rotation_batch(
         [second, first],
@@ -335,7 +335,7 @@ def test_two_account_balance_across_multiple_days() -> None:
     ]
 
 
-def test_default_slot_interval_places_all_slots_at_same_time() -> None:
+def test_default_slot_interval_places_posts_two_minutes_apart() -> None:
     items = [_rotation(f"sku-{index}") for index in range(3)]
     plan = select_rotation_batch(
         items,
@@ -343,13 +343,15 @@ def test_default_slot_interval_places_all_slots_at_same_time() -> None:
         days_count=1,
         daily_target=3,
     )
-    assert {slot.scheduled_at for slot in plan.assignments[MONDAY]} == {
-        "2026-12-07T10:00:00+09:00"
-    }
+    assert [slot.scheduled_at for slot in plan.assignments[MONDAY]] == [
+        "2026-12-07T10:00:00+09:00",
+        "2026-12-07T10:02:00+09:00",
+        "2026-12-07T10:04:00+09:00",
+    ]
 
 
 def test_unsupported_slot_interval_rejected() -> None:
-    with pytest.raises(ValueError, match="0분 또는 10분"):
+    with pytest.raises(ValueError, match="0분, 2분 또는 10분"):
         select_rotation_batch(
             [_rotation("sku-a")],
             start_dt=START,
@@ -358,12 +360,12 @@ def test_unsupported_slot_interval_rejected() -> None:
 
 
 def test_non_aligned_start_time_rejected() -> None:
-    with pytest.raises(ValueError, match="10분 단위"):
+    with pytest.raises(ValueError, match="2분 단위"):
         select_rotation_batch(
             [_rotation("sku-a")],
             start_dt=datetime(2026, 12, 7, 10, 5, tzinfo=KST),
         )
-    with pytest.raises(ValueError, match="10분 단위"):
+    with pytest.raises(ValueError, match="2분 단위"):
         select_rotation_batch(
             [_rotation("sku-a")],
             start_dt=datetime(2026, 12, 7, 10, 0, 30, tzinfo=KST),
@@ -389,7 +391,7 @@ def test_pending_job_reserves_cooldown_around_its_date() -> None:
         start_dt=START,
         days_count=4,
         daily_target=1,
-        cooldown_days=2,
+        cooldown_days=14,
         pending_jobs=[
             PendingBandJob(
                 sku_id="sku-a",
@@ -397,7 +399,7 @@ def test_pending_job_reserves_cooldown_around_its_date() -> None:
             )
         ],
     )
-    assert _assigned_dates(plan) == [THURSDAY]
+    assert _assigned_dates(plan) == []
 
 
 def test_planned_slot_exposes_account_slot_alias() -> None:

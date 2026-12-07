@@ -7,8 +7,15 @@ import pytest
 
 from nnos.channels.band.planner import next_band_reservation_datetime
 from nnos.domain.entities import KST, SoldTransitionCommand
-from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
+from nnos.domain.enums import (
+    BandRotationStatus,
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    SkuState,
+)
 from nnos.intelligence.band_disposal_selector import BandDisposalSelector
+from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
@@ -33,6 +40,8 @@ def _add_sku(
     state: SkuState = SkuState.LISTED,
     views: int | None = 0,
     condition: str = "사용감 적음",
+    brand: str = "브랜드",
+    category: str = "니트",
 ) -> str:
     attributes: dict[str, object] = {"market_tier": tier}
     if views is not None:
@@ -42,6 +51,8 @@ def _add_sku(
         content_uid=f"band-disposal-{code}",
         state=state,
         title=f"상품 {code}",
+        brand=brand,
+        category=category,
         gender_target=gender,
         condition_grade=condition,
         base_list_price_krw=price,
@@ -153,3 +164,62 @@ def test_selector_excludes_band_reserved_skus(ledger_db: LedgerDatabase) -> None
     assert BandDisposalSelector(
         ledger_db, clock=datetime(2026, 12, 7, 8, 0, tzinfo=KST)
     ).recommend().eligible_pool_count == 0
+
+
+def test_selector_enforces_fourteen_day_rotation_cooldown(
+    ledger_db: LedgerDatabase,
+) -> None:
+    today = _add_sku(ledger_db, "TODAY")
+    recent = _add_sku(ledger_db, "RECENT")
+    older = _add_sku(ledger_db, "OLDER")
+    rotations = BandRotationRepository(ledger_db)
+    for sku_id, posted_at in (
+        (today, "2026-12-07T10:00:00+09:00"),
+        (recent, "2026-11-30T10:00:00+09:00"),
+        (older, "2026-11-22T10:00:00+09:00"),
+    ):
+        rotations.create_rotation(
+            sku_id,
+            exposure_count=1,
+            last_posted_at=posted_at,
+            rotation_status=BandRotationStatus.ELIGIBLE,
+        )
+
+    selected = {
+        item.sku_id
+        for item in BandDisposalSelector(
+            ledger_db, clock=datetime(2026, 12, 7, 8, 0, tzinfo=KST)
+        ).select()
+    }
+
+    assert today not in selected
+    assert recent not in selected
+    assert older in selected
+
+
+def test_recommendation_interleaves_brands_and_assigns_two_minute_slots(
+    ledger_db: LedgerDatabase,
+) -> None:
+    for brand_index, brand in enumerate(("브랜드A", "브랜드B")):
+        for index in range(10):
+            _add_sku(
+                ledger_db,
+                f"BRAND-{brand_index}-{index:02d}",
+                brand=brand,
+                category="니트",
+            )
+
+    recommendation = BandDisposalSelector(
+        ledger_db, clock=datetime(2026, 12, 7, 8, 0, tzinfo=KST)
+    ).recommend()
+    brands = [candidate.sku.brand for candidate in recommendation.candidates]
+    slots = [candidate.scheduled_for_kst for candidate in recommendation.candidates]
+
+    assert len(brands) == 15
+    assert all(left != right for left, right in zip(brands, brands[1:], strict=False))
+    assert abs(brands.count("브랜드A") - brands.count("브랜드B")) <= 1
+    assert slots[:3] == [
+        "2026-12-07T10:00:00+09:00",
+        "2026-12-07T10:02:00+09:00",
+        "2026-12-07T10:04:00+09:00",
+    ]

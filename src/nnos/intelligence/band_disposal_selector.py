@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 from typing import Any
 
+from nnos.channels.band.planner import next_band_reservation_datetime
 from nnos.domain.entities import KST, Sku, kst_now
 from nnos.domain.enums import (
     BandRotationStatus,
@@ -31,6 +32,7 @@ class BandDisposalCandidate:
     market_tier: str
     starting_price_krw: int
     reason: str
+    scheduled_for_kst: str = ""
 
     @property
     def sku_id(self) -> str:
@@ -77,7 +79,18 @@ class BandDisposalSelector:
             if pool_count < 15
             else min(60, max(15, pool_count // 5))
         )
-        return BandDisposalRecommendation(pool_count, tuple(eligible[:recommendation_count]))
+        selected = _interleave_candidates(eligible)[:recommendation_count]
+        first_slot = next_band_reservation_datetime(self._now)
+        scheduled = tuple(
+            replace(
+                candidate,
+                scheduled_for_kst=(first_slot + timedelta(minutes=index * 2)).isoformat(
+                    timespec="seconds"
+                ),
+            )
+            for index, candidate in enumerate(selected)
+        )
+        return BandDisposalRecommendation(pool_count, scheduled)
 
     def select(self) -> tuple[BandDisposalCandidate, ...]:
         """Convenience API returning only the recommended subset."""
@@ -133,33 +146,60 @@ class BandDisposalSelector:
         with self._db.read_connection() as conn:
             listing_rows = conn.execute(
                 """
-                SELECT sku_id, listing_status, remote_listing_id
+                SELECT sku_id, listing_status, remote_listing_id, published_at,
+                       updated_at, channel_payload_json
                 FROM channel_listings WHERE channel_code = ?;
                 """,
                 (ChannelCode.BAND.value,),
             ).fetchall()
             for row in listing_rows:
-                if str(row["listing_status"]) != "DRAFT" or row["remote_listing_id"]:
+                status = str(row["listing_status"])
+                payload = _json_object(row["channel_payload_json"])
+                scheduled = _date_time(payload.get("scheduled_for_kst"))
+                published = _date_time(row["published_at"] or row["updated_at"])
+                anchor = scheduled or published
+                is_recent = anchor is not None and (
+                    anchor >= self._now or self._now - anchor < timedelta(days=14)
+                )
+                if status == "RECONCILE_REQUIRED" or (
+                    status != "DRAFT" and (is_recent or anchor is None)
+                ):
                     excluded.add(str(row["sku_id"]))
 
             job_rows = conn.execute(
                 """
-                SELECT sku_id FROM outbox_jobs
+                SELECT sku_id, status, created_at, payload_json FROM outbox_jobs
                 WHERE channel_code = ? AND job_type = ?;
                 """,
                 (ChannelCode.BAND.value, OutboxJobType.PUBLISH.value),
             ).fetchall()
-            excluded.update(str(row["sku_id"]) for row in job_rows)
+            for row in job_rows:
+                created = _date_time(row["created_at"])
+                if (
+                    str(row["status"]) in {"PENDING", "IN_FLIGHT", "RECONCILE_REQUIRED"}
+                    or created is None
+                    or self._now - created < timedelta(days=14)
+                ):
+                    excluded.add(str(row["sku_id"]))
 
             rotation_rows = conn.execute(
-                "SELECT sku_id, rotation_status, exposure_count FROM band_rotation_state;"
+                "SELECT sku_id, rotation_status, exposure_count, last_posted_at "
+                "FROM band_rotation_state;"
             ).fetchall()
-            excluded.update(
-                str(row["sku_id"])
-                for row in rotation_rows
-                if str(row["rotation_status"]) != BandRotationStatus.ELIGIBLE.value
-                or int(row["exposure_count"]) > 0
-            )
+            for row in rotation_rows:
+                status = str(row["rotation_status"])
+                last_posted = _date_time(row["last_posted_at"])
+                recent = last_posted is not None and (
+                    last_posted >= self._now or self._now - last_posted < timedelta(days=14)
+                )
+                if (
+                    status in {BandRotationStatus.SOLD.value, BandRotationStatus.EXPIRED_14D.value}
+                    or status == BandRotationStatus.PAUSED.value
+                    or recent
+                    or (int(row["exposure_count"]) > 0 and last_posted is None)
+                    or (status == BandRotationStatus.SCHEDULED.value and last_posted is None)
+                ):
+                    excluded.add(str(row["sku_id"]))
         return excluded
 
 
@@ -190,6 +230,63 @@ def _non_negative_int(value: object) -> int | None:
 
 def _as_kst(value: datetime) -> datetime:
     return value.replace(tzinfo=KST) if value.tzinfo is None else value.astimezone(KST)
+
+
+def _date_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=KST) if parsed.tzinfo is None else parsed.astimezone(KST)
+
+
+def _json_object(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        return {}
+    try:
+        import json
+
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _interleave_candidates(
+    candidates: list[BandDisposalCandidate],
+) -> list[BandDisposalCandidate]:
+    """Round-robin priority-ranked stock while avoiding repeated brand/category/gender."""
+    remaining = list(candidates)
+    result: list[BandDisposalCandidate] = []
+    usage: dict[str, dict[str, int]] = {key: {} for key in ("brand", "category", "gender")}
+
+    def dimensions(candidate: BandDisposalCandidate) -> dict[str, str]:
+        return {
+            "brand": candidate.sku.brand.strip().casefold() or "(브랜드 미상)",
+            "category": candidate.sku.category.strip().casefold() or "(종류 미상)",
+            "gender": candidate.sku.gender_target.value,
+        }
+
+    while remaining:
+        previous = dimensions(result[-1]) if result else {}
+        scored: list[tuple[tuple[int, int, int, int, int], int]] = []
+        for index, candidate in enumerate(remaining):
+            values = dimensions(candidate)
+            repeats = sum(values[key] == previous.get(key) for key in values)
+            counts = [usage[key].get(values[key], 0) for key in values]
+            # Prefer full interleaving first, then balance each dimension, preserving
+            # selector priority as the deterministic final tie-breaker.
+            scored.append(((repeats, max(counts), sum(counts), counts[0], index), index))
+        _, selected_index = min(scored)
+        selected = remaining.pop(selected_index)
+        result.append(selected)
+        for key, value in dimensions(selected).items():
+            usage[key][value] = usage[key].get(value, 0) + 1
+    return result
 
 
 __all__ = [

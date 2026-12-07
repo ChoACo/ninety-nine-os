@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import cast
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
@@ -261,7 +262,7 @@ class OptimizationCenter(QWidget):
         band_layout.addLayout(band_header)
         self.band_recommendation_summary = QLabel("추천을 생성해 주세요.")
         band_layout.addWidget(self.band_recommendation_summary)
-        self.band_recommendation_table = QTableWidget(0, 8)
+        self.band_recommendation_table = QTableWidget(0, 9)
         self.band_recommendation_table.setHorizontalHeaderLabels(
             [
                 "선택",
@@ -270,6 +271,7 @@ class OptimizationCenter(QWidget):
                 "등급",
                 "번개 현재가",
                 "경과일",
+                "예정 예약 시각",
                 "경매 시작가",
                 "선정 사유",
             ]
@@ -281,13 +283,14 @@ class OptimizationCenter(QWidget):
         header = self.band_recommendation_table.horizontalHeader()
         assert header is not None
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         self.band_recommendation_table.setColumnWidth(0, 52)
         self.band_recommendation_table.setColumnWidth(2, 72)
         self.band_recommendation_table.setColumnWidth(3, 72)
         self.band_recommendation_table.setColumnWidth(4, 100)
         self.band_recommendation_table.setColumnWidth(5, 72)
         self.band_recommendation_table.setColumnWidth(6, 115)
+        self.band_recommendation_table.setColumnWidth(7, 115)
         band_layout.addWidget(self.band_recommendation_table, 1)
         self.approve_band_reservations_button = QPushButton(
             "🚀 선택 상품 밴드 예약 승인"
@@ -344,14 +347,20 @@ class OptimizationCenter(QWidget):
                 QTableWidgetItem(f"₩{sku.base_list_price_krw:,}"),
             )
             table.setItem(row, 5, QTableWidgetItem(f"{candidate.age_days}일"))
+            scheduled_text = ""
+            if candidate.scheduled_for_kst:
+                scheduled_text = datetime.fromisoformat(
+                    candidate.scheduled_for_kst
+                ).strftime("%m-%d %H:%M")
+            table.setItem(row, 6, QTableWidgetItem(scheduled_text))
             price_input = QSpinBox()
             minimum, maximum = _band_disposal_price_range(sku.gender_target)
             price_input.setRange(minimum, maximum)
             price_input.setSingleStep(1_000)
             price_input.setSuffix("원")
             price_input.setValue(candidate.starting_price_krw)
-            table.setCellWidget(row, 6, price_input)
-            table.setItem(row, 7, QTableWidgetItem(candidate.reason))
+            table.setCellWidget(row, 7, price_input)
+            table.setItem(row, 8, QTableWidgetItem(candidate.reason))
         self.band_recommendation_summary.setText(
             f"처분 풀 {recommendation.eligible_pool_count}벌 중 "
             f"{len(recommendation.candidates)}벌 추천"
@@ -373,7 +382,7 @@ class OptimizationCenter(QWidget):
             if selection is None or selection.checkState() != Qt.CheckState.Checked:
                 continue
             sku_id = str(selection.data(Qt.ItemDataRole.UserRole) or "")
-            price_input = self.band_recommendation_table.cellWidget(row, 6)
+            price_input = self.band_recommendation_table.cellWidget(row, 7)
             if sku_id and isinstance(price_input, QSpinBox):
                 selected_prices[sku_id] = price_input.value()
         if not selected_prices:

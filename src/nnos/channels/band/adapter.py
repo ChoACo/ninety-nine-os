@@ -704,8 +704,8 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
         if when.tzinfo is None:
             raise ValueError("예약 시간은 시간대(KST)가 포함된 ISO 형식이어야 합니다.")
         when_kst = when.astimezone(KST)
-        if when_kst.minute % 10 != 0 or when_kst.second != 0 or when_kst.microsecond != 0:
-            raise ValueError("예약 시간은 초 단위 없이 10분 단위로 설정해야 합니다.")
+        if when_kst.minute % 2 != 0 or when_kst.second != 0 or when_kst.microsecond != 0:
+            raise ValueError("예약 시간은 초 단위 없이 2분 단위로 설정해야 합니다.")
         if self._now_fn is not None:
             now_kst = self._now_fn().astimezone(KST)
             if when_kst <= now_kst:
@@ -1035,6 +1035,7 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                 )
             except Exception as exc:
                 if saving:
+                    self._bring_session_to_foreground()
                     logger.error(
                         "Uncertain BAND reservation submit for SKU %s on %s; "
                         "quarantining to RECONCILE_REQUIRED without retry: %s",
@@ -1062,6 +1063,7 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                     self.transport.transport_id,
                     exc,
                 )
+                self._bring_session_to_foreground()
                 if page is not None:
                     try:
                         cancel_btn = page.get_by_role(
@@ -1088,6 +1090,19 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                         "dry_run": effective_dry_run,
                     },
                 )
+
+    def _bring_session_to_foreground(self) -> None:
+        """Surface a blocked or unexpected BAND screen without launching Chrome."""
+        bring_to_foreground = getattr(self.transport, "bring_to_foreground", None)
+        if not callable(bring_to_foreground):
+            return
+        try:
+            bring_to_foreground()
+        except Exception:
+            logger.warning(
+                "Unable to bring the existing BAND session to foreground",
+                exc_info=True,
+            )
 
     def _open_verified_my_posts(
         self,
@@ -1299,6 +1314,7 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                     "경계 검증에 실패하여 공동 전체 피드 스캔을 차단했습니다."
                 )
                 logger.error(error_msg)
+                self._bring_session_to_foreground()
                 bundle = self.transport.capture_forensics("band_sync_sold_my_posts_boundary_failed")
                 forensic_bundles.append(bundle)
                 self._last_sync_diagnostics = BandSyncDiagnostics(
@@ -1753,10 +1769,10 @@ class BandAdapter(ChannelAdapter[WebCDPTransport]):
                     )
 
                 target_card, card_locator = located
-                if (
-                    reason.upper().find("SOLD_ON_BUNJANG") >= 0
-                    or reason.upper().find("SOLD_ON_FRUITS") >= 0
-                ) and target_card.comment_count > 0:
+                # Never delete a post with public comments, regardless of which
+                # channel triggered the cross-channel delist. Preserve the thread
+                # and add only the seller's sold-out notice.
+                if target_card.comment_count > 0:
                     return self._comment_sold_out_and_verify(
                         page,
                         target_card=target_card,

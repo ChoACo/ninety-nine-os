@@ -22,7 +22,7 @@ from nnos.domain.entities import KST, BandRotation, kst_now
 from nnos.domain.enums import BandRotationStatus
 
 DEFAULT_ACCOUNT_SLOTS: tuple[str, ...] = ("default", "slot2")
-ALLOWED_SLOT_INTERVALS_MINUTES: frozenset[int] = frozenset({0, 10})
+ALLOWED_SLOT_INTERVALS_MINUTES: frozenset[int] = frozenset({0, 2, 10})
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,9 +112,9 @@ def select_rotation_batch(
     start_dt: datetime | None = None,
     days_count: int = 5,
     daily_target: int = 10,
-    cooldown_days: int = 2,
+    cooldown_days: int = 14,
     expire_days: int = 14,
-    slot_interval_minutes: int = 0,
+    slot_interval_minutes: int = 2,
     weekdays_only: bool = True,
     account_slots: Sequence[str] = DEFAULT_ACCOUNT_SLOTS,
     pending_jobs: Sequence[PendingBandJob] = (),
@@ -129,12 +129,12 @@ def select_rotation_batch(
 
     if days_count < 1 or daily_target < 1:
         raise ValueError("배정 일수와 일일 목표 수량은 1 이상이어야 합니다.")
-    if cooldown_days < 2:
-        raise ValueError("연속 날짜 중복 방지를 위해 쿨다운은 최소 2일이어야 합니다.")
+    if cooldown_days < 14:
+        raise ValueError("연속 예약 및 최근 게시 중복 방지를 위해 쿨다운은 최소 14일이어야 합니다.")
     if expire_days < 1:
         raise ValueError("만료 일수는 1 이상이어야 합니다.")
     if slot_interval_minutes not in ALLOWED_SLOT_INTERVALS_MINUTES:
-        raise ValueError("같은 날 시간 간격은 0분 또는 10분만 지원합니다.")
+        raise ValueError("같은 날 시간 간격은 0분, 2분 또는 10분만 지원합니다.")
 
     slots = tuple(
         dict.fromkeys(value.strip() for value in account_slots if value and value.strip())
@@ -145,8 +145,8 @@ def select_rotation_batch(
     start = _as_kst(start_dt) if start_dt is not None else _default_start()
     if start is None:
         start = _default_start()
-    if start.minute % 10 or start.second or start.microsecond:
-        raise ValueError("첫 예약 시각은 초 없이 10분 단위여야 합니다.")
+    if start.minute % 2 or start.second or start.microsecond:
+        raise ValueError("첫 예약 시각은 초 없이 2분 단위여야 합니다.")
 
     target_dates = (
         next_weekdays(start.date(), days_count)

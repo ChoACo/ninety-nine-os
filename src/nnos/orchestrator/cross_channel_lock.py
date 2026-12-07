@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from nnos.channels.band.planner import next_weekdays
+from nnos.channels.band.staging_media import BandStagingMedia, cleanup_staging_for_paths
 from nnos.channels.base import (
     MutationOutcome,
     PublishOutcome,
@@ -16,6 +18,7 @@ from nnos.channels.base import (
     SoldSignal,
 )
 from nnos.channels.registry import ChannelRegistry
+from nnos.config.paths import StorageConfig
 from nnos.domain.entities import (
     KST,
     ChannelListing,
@@ -41,6 +44,8 @@ from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.transports.sleep_guard import SleepGuard
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,12 +133,14 @@ class OutboxDispatcher:
         sleep_guard: SleepGuard,
         *,
         clock: Callable[[], datetime] = kst_now,
+        storage: StorageConfig | None = None,
     ) -> None:
         self._uow = unit_of_work
         self._outbox = outbox_repo
         self._registry = channel_registry
         self._sleep_guard = sleep_guard
         self._clock = clock
+        self._storage = storage
         self._listings = ListingRepository(unit_of_work.db)
         self._skus = SkuRepository(unit_of_work.db)
         self._rotations = BandRotationRepository(unit_of_work.db)
@@ -267,6 +274,14 @@ class OutboxDispatcher:
             if sku is None:
                 raise ValueError(f"Publish SKU not found: {job.sku_id}")
             paths = self._media_paths(job.sku_id)
+            staging: BandStagingMedia | None = None
+            if job.channel_code == ChannelCode.BAND and len(paths) < 3 and self._storage:
+                bunjang_account, pid = self._bunjang_photo_source(sku.sku_id, sku.attributes)
+                if pid:
+                    source = self._registry.get(ChannelCode.BUNJANG, bunjang_account)
+                    staging = BandStagingMedia(self._storage, source.transport)
+                    _staging_dir, downloaded = staging.stage(sku_id=sku.sku_id, pid=pid)
+                    paths = (*paths, *downloaded[: max(0, 10 - len(paths))])
             request = PublishRequest(
                 sku=sku,
                 channel_code=job.channel_code,
@@ -303,6 +318,17 @@ class OutboxDispatcher:
                 )
             if _is_verified_success(publish_result):
                 self._record_publish_success(job, request, publish_result, now=now)
+                if staging is not None:
+                    try:
+                        cleanup_staging_for_paths(staging, tuple(Path(path) for path in paths))
+                    except Exception:
+                        # A verified reservation is durable; cleanup failure leaves
+                        # the hidden directory available for manual inspection.
+                        logger.warning(
+                            "Verified BAND reservation left staging media for SKU %s",
+                            job.sku_id,
+                            exc_info=True,
+                        )
             return publish_result
         raise ValueError(f"Unsupported outbox job type: {job.job_type.value}")
 
@@ -323,7 +349,33 @@ class OutboxDispatcher:
             if item.storage_tier == StorageTier.HOT_SSD
             and item.media_role != MediaRole.STUDIO_VTON
         ]
-        return tuple(Path(item.original_path) for item in effective_media(media))
+        return tuple(
+            Path(item.original_path)
+            for item in effective_media(media)
+            if Path(item.original_path).is_file()
+        )
+
+    def _bunjang_photo_source(
+        self, sku_id: str, attributes: dict[str, Any]
+    ) -> tuple[str, str | None]:
+        pid = str(attributes.get("bunjang_pid") or "").strip()
+        account_id = str(attributes.get("bunjang_account_id") or "default").strip() or "default"
+        with self._uow.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT account_id, remote_listing_id
+                FROM channel_listings
+                WHERE sku_id = ? AND channel_code = ?
+                  AND remote_listing_id IS NOT NULL AND remote_listing_id != ''
+                ORDER BY updated_at DESC;
+                """,
+                (sku_id, ChannelCode.BUNJANG.value),
+            ).fetchall()
+        for row in rows:
+            remote_id = str(row["remote_listing_id"] or "").strip()
+            if remote_id.isdigit():
+                return str(row["account_id"] or account_id), remote_id or pid
+        return account_id, pid if pid.isdigit() else None
 
     @staticmethod
     def _publish_extra_payload(job: OutboxJob) -> dict[str, Any]:
@@ -416,7 +468,7 @@ class OutboxDispatcher:
                 exposure_count=1,
                 first_posted_at=scheduled.isoformat(),
                 last_posted_at=scheduled.isoformat(),
-                cooldown_until_kst=(scheduled + timedelta(days=2)).isoformat(),
+                cooldown_until_kst=(scheduled + timedelta(days=14)).isoformat(),
                 expires_at_kst=expires_at,
                 band_body_text=body_text,
             )
@@ -432,7 +484,7 @@ class OutboxDispatcher:
             changes.update(
                 exposure_count=current.exposure_count + 1,
                 last_posted_at=scheduled.isoformat(),
-                cooldown_until_kst=(scheduled + timedelta(days=2)).isoformat(),
+                cooldown_until_kst=(scheduled + timedelta(days=14)).isoformat(),
             )
         self._rotations.update_rotation(job.sku_id, now=now, **changes)
 

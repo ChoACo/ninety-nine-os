@@ -1657,9 +1657,9 @@ def test_delist_and_update_price_verified_vs_unverified_reconcile_quarantine(
 
 
 @pytest.mark.parametrize("comment_count", [0, 1])
-@pytest.mark.parametrize("sold_channel", ["BUNJANG", "FRUITS"])
-def test_cross_market_sale_deletes_empty_band_post_or_comments_sold_out(
-    tmp_path: Path, comment_count: int, sold_channel: str
+@pytest.mark.parametrize("reason", ["SOLD_ON_BUNJANG", "SOLD_ON_FRUITS", "MANUAL_DELIST"])
+def test_commented_band_post_is_never_deleted_for_any_delist_reason(
+    tmp_path: Path, comment_count: int, reason: str
 ) -> None:
     harness = MockBandCdpHarness(tmp_path)
     adapter = BandAdapter(
@@ -1692,7 +1692,7 @@ def test_cross_market_sale_deletes_empty_band_post_or_comments_sold_out(
         remote_url=entry.canonical_url,
     )
 
-    result = adapter.delist(listing, reason=f"SOLD_ON_{sold_channel}")
+    result = adapter.delist(listing, reason=reason)
     assert result.succeeded and result.verified
     if comment_count == 0:
         assert harness.state.my_posts == []
