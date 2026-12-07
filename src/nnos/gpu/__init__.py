@@ -95,6 +95,13 @@ from nnos.gpu.studio import (
     validate_template_path,
     verify_sha256,
 )
+from nnos.gpu.visual_embedder import (
+    DEFAULT_VISUAL_MODEL,
+    FALLBACK_VISUAL_MODEL,
+    FallbackVisualEmbedder,
+    LocalSiglipVisualEmbedder,
+    VisualEmbedder,
+)
 from nnos.gpu.vram_orchestrator import (
     DEFAULT_IDLE_TIMEOUTS_SEC,
     MIN_BLACKWELL_CUDA_VERSION,
@@ -157,6 +164,7 @@ __all__ = [
     "DEFAULT_STUDIO_CANVAS_SIZE",
     "DEFAULT_U2NET_FILENAME",
     "DEFAULT_VISUAL_RAG_MIN_SIMILARITY",
+    "DEFAULT_VISUAL_MODEL",
     "DEFAULT_VTON_TEMPLATE_ID",
     "EmbeddingRepository",
     "FAL_API_KEY_ENV",
@@ -164,6 +172,7 @@ __all__ = [
     "FASHN_ESTIMATED_COST_KRW",
     "FASHN_ESTIMATED_COST_USD",
     "FASHN_LOCAL_VRAM_MB",
+    "FALLBACK_VISUAL_MODEL",
     "FalFashnVtonBackend",
     "FashnConfigurationError",
     "FashnHttpError",
@@ -186,6 +195,7 @@ __all__ = [
     "LoadableSegmentationBackend",
     "LocalGPUWorker",
     "LocalLabelFacts",
+    "LocalSiglipVisualEmbedder",
     "LocalPerceptionResult",
     "MIN_BLACKWELL_CUDA_VERSION",
     "ModelIntegrityError",
@@ -226,6 +236,8 @@ __all__ = [
     "VramSnapshot",
     "VtonBackend",
     "VtonRenderOutcome",
+    "VisualEmbedder",
+    "FallbackVisualEmbedder",
     "build_vton_output_filename",
     "check_blackwell_sm120_compatibility",
     "compute_sha256",

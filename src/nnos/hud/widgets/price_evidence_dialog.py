@@ -42,6 +42,12 @@ def _number(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _similarity(value: object) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return min(1.0, max(0.0, float(value)))
+    return None
+
+
 def _platform(value: object) -> str:
     text = str(value or "")
     return _PLATFORM_LABELS.get(text, text or "미확인")
@@ -103,10 +109,10 @@ class PriceEvidenceDialog(QDialog):
         comparables_title = QLabel("실제 참고된 시세 매물")
         comparables_title.setObjectName("evidenceSection")
         root.addWidget(comparables_title)
-        self.comparables_table = QTableWidget(0, 4)
+        self.comparables_table = QTableWidget(0, 5)
         self.comparables_table.setObjectName("priceComparablesTable")
         self.comparables_table.setHorizontalHeaderLabels(
-            ["플랫폼", "상태", "가격", "상품명"]
+            ["플랫폼", "상태", "가격", "상품명", "유사도"]
         )
         comparables_vertical_header = self.comparables_table.verticalHeader()
         if comparables_vertical_header is not None:
@@ -122,6 +128,7 @@ class PriceEvidenceDialog(QDialog):
             comparables_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
             comparables_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             comparables_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            comparables_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._fill_comparables(evidence)
         self.comparables_table.itemDoubleClicked.connect(self._open_comparable)
         root.addWidget(self.comparables_table, 3)
@@ -156,6 +163,17 @@ class PriceEvidenceDialog(QDialog):
         recent_count = _number(evidence.get("recent_sold_count"))
         warehouse_count = _number(evidence.get("warehouse_sample_count"))
         warehouse_sold_count = _number(evidence.get("warehouse_sold_count"))
+        visual_reranked = evidence.get("visual_reranked") is True
+        visual_matches = _number(evidence.get("visual_matched_count"))
+        avg_similarity = evidence.get("avg_visual_similarity")
+        visual_summary = (
+            "시각 유사도 리랭킹 적용 "
+            f"(매칭 {visual_matches}건 · 평균 유사도 "
+            f"{float(avg_similarity) * 100:.0f}%)"
+            if visual_reranked and isinstance(avg_similarity, int | float)
+            and not isinstance(avg_similarity, bool)
+            else "시각 유사도 리랭킹 미적용"
+        )
         raw_ask_ratio = evidence.get("ask_to_sold_ratio")
         ask_ratio_text = (
             f"{float(raw_ask_ratio) * 100:.1f}%"
@@ -179,6 +197,7 @@ class PriceEvidenceDialog(QDialog):
                 f"판매완료 {sold_count}건 / 최근 90일 {recent_count}건",
                 f"로컬 웨어하우스 축적 표본 {warehouse_count}건 · 판매완료 "
                 f"{warehouse_sold_count}건 · 호가대비 실거래율 {ask_ratio_text}",
+                visual_summary,
                 f"시세 분포 (최저 · P25 · P50 · P75 · 최고): {distribution}",
                 f"등급: {tier}  ·  상태: {condition}  ·  시각 상태: {visual_grade} "
                 f"({signal_text})  ·  시즌: {season}",
@@ -223,9 +242,16 @@ class PriceEvidenceDialog(QDialog):
             if isinstance(raw_comparables, list | tuple)
             else []
         )
+        comparables.sort(
+            key=lambda comparable: (
+                _similarity(comparable.get("visual_similarity")) is None,
+                -(_similarity(comparable.get("visual_similarity")) or 0.0),
+                str(comparable.get("status") or "").casefold() != "sold",
+            )
+        )
         if not comparables:
             self.comparables_table.setRowCount(1)
-            self.comparables_table.setSpan(0, 0, 1, 4)
+            self.comparables_table.setSpan(0, 0, 1, 5)
             item = QTableWidgetItem("상세 매물 목록은 해당 상품 재분석 후 표시됩니다")
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.comparables_table.setItem(0, 0, item)
@@ -240,11 +266,18 @@ class PriceEvidenceDialog(QDialog):
                 if status_raw.casefold() in {"available", "selling"}
                 else status_raw or "미확인"
             )
+            raw_similarity = _similarity(comparable.get("visual_similarity"))
+            similarity = (
+                f"{min(100, max(0, round(float(raw_similarity) * 100)))}%"
+                if raw_similarity is not None
+                else "-"
+            )
             values = (
                 _platform(comparable.get("platform")),
                 status,
                 _money(comparable.get("price_krw")),
                 str(comparable.get("title") or "제목 없음"),
+                similarity,
             )
             url = str(comparable.get("url") or "")
             for column, value in enumerate(values):

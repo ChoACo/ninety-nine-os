@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pytest
+from PIL import Image
+from PyQt6.QtWidgets import QApplication
+
+from nnos.domain.enums import GenderTarget
+from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
+from nnos.intelligence.bunjang_market_pricing import (
+    ListingStatus,
+    MarketListing,
+    _calculate_statistics,
+    _parse_html_market_listings,
+    _parse_json_market_listings,
+    _parse_rows,
+)
+from nnos.intelligence.visual_reranker import VisualMarketReranker, thumbnail_vector_key
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.visual_vector_repo import VisualVectorRepository
+
+
+class _ReferenceOnlyEmbedder:
+    model_id = "visual-test-v1"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.unloads = 0
+        self.batch_sizes: list[int] = []
+
+    def embed_images(self, images: tuple[Image.Image, ...] | list[Image.Image]) -> np.ndarray:
+        self.calls += 1
+        self.batch_sizes.append(len(images))
+        return np.tile(np.asarray([[1.0, 0.0]], dtype=np.float32), (len(images), 1))
+
+    def unload(self) -> None:
+        self.unloads += 1
+
+
+def _vector_for_similarity(similarity: float) -> np.ndarray:
+    return np.asarray(
+        [similarity, float(np.sqrt(1.0 - similarity**2))],
+        dtype=np.float32,
+    )
+
+
+def test_visual_filter_excludes_three_coats_and_market_price_tracks_seven_jackets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = LedgerDatabase(tmp_path / "visual-rerank.sqlite3")
+    reference_path = tmp_path / "front.png"
+    Image.new("RGB", (8, 8), (255, 0, 0)).save(reference_path)
+    try:
+        repository = VisualVectorRepository(db)
+        listings: list[MarketListing] = []
+        cached: dict[str, np.ndarray] = {}
+        for index in range(10):
+            is_coat = index < 3
+            similarity = 0.35 if is_coat else 0.85
+            thumbnail = f"https://market.example/thumb/{index}.jpg"
+            cached[thumbnail_vector_key(thumbnail)] = _vector_for_similarity(similarity)
+            listings.append(
+                MarketListing(
+                    title=("스톤아일랜드 롱패딩" if is_coat else "스톤아일랜드 셔츠자켓"),
+                    price=(500_000 if is_coat else 130_000),
+                    status=ListingStatus.AVAILABLE,
+                    url=f"https://market.example/listing/{index}",
+                    thumbnail_url=thumbnail,
+                )
+            )
+        repository.upsert_vectors(cached, "visual-test-v1")
+        embedder = _ReferenceOnlyEmbedder()
+        reranker = VisualMarketReranker(repository, embedder=embedder)
+
+        def fail_on_download(_urls: dict[str, str]) -> dict[str, Image.Image]:
+            pytest.fail("A cached thumbnail must not be downloaded again")
+
+        monkeypatch.setattr(reranker, "_download_images", fail_on_download)
+        reranked, applied, matched_count, average = reranker.rerank(reference_path, listings)
+        selected = [item for item in reranked if item.visual_similarity is not None]
+        estimate = _calculate_statistics(
+            selected,
+            query="스톤아일랜드 자켓",
+            source="bunjang_live",
+            platforms_used=("bunjang",),
+        )
+
+        assert applied is True
+        assert matched_count == 7
+        assert average == pytest.approx(0.85, abs=0.002)
+        assert len(reranked) == 7
+        assert all("셔츠자켓" in item.title for item in reranked)
+        assert all(item.visual_similarity == pytest.approx(0.85, abs=0.002) for item in reranked)
+        assert estimate.sample_count == 7
+        assert estimate.recommended_krw == 117_000
+        assert embedder.unloads == 1
+        assert embedder.batch_sizes == [1]
+
+        second_result, _second_applied, _second_count, _second_average = reranker.rerank(
+            reference_path, listings
+        )
+        assert len(second_result) == 7
+        assert embedder.calls == 2
+        assert embedder.batch_sizes == [1, 1]
+    finally:
+        db.close()
+
+
+def test_price_evidence_dialog_shows_similarity_and_visual_summary() -> None:
+    application = QApplication.instance() or QApplication(["visual-evidence-test"])
+    dialog = PriceEvidenceDialog(
+        {
+            "visual_reranked": True,
+            "visual_matched_count": 7,
+            "avg_visual_similarity": 0.85,
+            "comparables": [
+                {
+                    "platform": "bunjang",
+                    "status": "available",
+                    "price_krw": 130_000,
+                    "title": "스톤아일랜드 셔츠자켓",
+                    "visual_similarity": 0.85,
+                }
+            ],
+        }
+    )
+    try:
+        assert "시각 유사도 리랭킹 적용 (매칭 7건 · 평균 유사도 85%)" in (
+            dialog.summary_label.text()
+        )
+        assert [
+            dialog.comparables_table.horizontalHeaderItem(index).text()
+            for index in range(dialog.comparables_table.columnCount())
+        ][-1] == "유사도"
+        assert dialog.comparables_table.item(0, 4).text() == "85%"
+    finally:
+        dialog.close()
+        application.processEvents()
+
+
+def test_thumbnail_url_key_is_sha256_deterministic() -> None:
+    assert thumbnail_vector_key("https://example.com/a.jpg") == thumbnail_vector_key(
+        "https://example.com/a.jpg"
+    )
+    assert thumbnail_vector_key("https://example.com/a.jpg") != thumbnail_vector_key(
+        "https://example.com/b.jpg"
+    )
+
+
+def test_marketplace_json_and_html_parsers_keep_thumbnail_urls() -> None:
+    query = "Stone Island jacket"
+    v8_rows = _parse_rows(
+        [
+            {
+                "pid": "123",
+                "name": query,
+                "price": "120000",
+                "product_image": "https://cdn.example.com/v8.jpg",
+            }
+        ],
+        query=query,
+        brand="",
+        category="",
+        gender_target=GenderTarget.UNISEX,
+    )
+    json_rows = _parse_json_market_listings(
+        {
+            "products": [
+                {
+                    "title": query,
+                    "price": 120_000,
+                    "imageUrl": "https://cdn.example.com/json.jpg",
+                }
+            ]
+        },
+        query=query,
+        platform="bunjang",
+        brand="",
+        category="",
+        gender_target=GenderTarget.UNISEX,
+    )
+    html_rows = _parse_html_market_listings(
+        '<a href="/product/123" aria-label="Stone Island jacket 120,000원">'
+        '<img src="https://cdn.example.com/html.jpg" alt="Stone Island jacket">'
+        "Stone Island jacket 120,000원</a>",
+        base_url="https://market.example",
+        query=query,
+        platform="bunjang",
+        brand="",
+        category="",
+        gender_target=GenderTarget.UNISEX,
+    )
+
+    assert [item.thumbnail_url for item in v8_rows] == ["https://cdn.example.com/v8.jpg"]
+    assert [item.thumbnail_url for item in json_rows] == ["https://cdn.example.com/json.jpg"]
+    assert [item.thumbnail_url for item in html_rows] == ["https://cdn.example.com/html.jpg"]

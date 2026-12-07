@@ -32,7 +32,9 @@ from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
 from nnos.domain.normalization import canonical_brand, is_luxury_brand
 from nnos.intelligence.deterministic_query import DeterministicQueryBuilder
-from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
+from nnos.intelligence.visual_reranker import VisualMarketReranker
+from nnos.ledger.market_warehouse_repo import MAX_WAREHOUSE_ROWS, MarketWarehouseRepository
+from nnos.ledger.visual_vector_repo import VisualVectorRepository
 
 # Keep the historical constant name as a compatibility alias; find_v2 itself
 # returned 404 during the direct live verification on 2026-12-04.
@@ -339,6 +341,8 @@ class MarketListing:
     attributes: tuple[str, ...] = ()
     first_seen_at: str = ""
     is_warehouse: bool = False
+    thumbnail_url: str = ""
+    visual_similarity: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +375,9 @@ class BunjangPriceEstimate:
     ask_to_sold_ratio: float | None = None
     warehouse_sample_count: int = 0
     warehouse_sold_count: int = 0
+    visual_reranked: bool = False
+    visual_matched_count: int = 0
+    avg_visual_similarity: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,6 +474,7 @@ class BunjangPriceProvider(Protocol):
         features: Sequence[str] | None = None,
         gender_target: GenderTarget | str = GenderTarget.MEN,
         market_tier: str = "",
+        reference_image_path: str | None = None,
     ) -> BunjangPriceEstimate:
         """Return live price evidence, or an empty estimate on any failure."""
         ...
@@ -884,6 +892,49 @@ def _listing_attributes(mapping: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(values)
 
 
+def _thumbnail_url(mapping: Mapping[str, Any]) -> str:
+    """Extract common marketplace image URL fields without requiring a schema."""
+    for key in (
+        "product_image",
+        "imageUrl",
+        "image_url",
+        "thumbnail_url",
+        "thumbnailUrl",
+        "thumbnail",
+        "image",
+    ):
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, Mapping):
+            for nested_key in ("url", "src", "origin", "original", "small"):
+                nested_value = value.get(nested_key)
+                if isinstance(nested_value, str) and nested_value.strip():
+                    return nested_value.strip()
+        if isinstance(value, list | tuple):
+            for nested_value in value:
+                if isinstance(nested_value, str) and nested_value.strip():
+                    return nested_value.strip()
+                if isinstance(nested_value, Mapping):
+                    image_url = _thumbnail_url(nested_value)
+                    if image_url:
+                        return image_url
+    return ""
+
+
+def _absolute_thumbnail_url(value: str, platform: str) -> str:
+    raw = value.strip()
+    if not raw:
+        return ""
+    base_urls = {
+        "bunjang": "https://m.bunjang.co.kr/",
+        "karrot": "https://www.daangn.com/",
+        "joongna": "https://web.joongna.com/",
+        "fruitsfamily": "https://fruitsfamily.com/",
+    }
+    return urljoin(base_urls.get(platform, "https://m.bunjang.co.kr/"), raw)
+
+
 def _deduplicate_listings(
     listings: Iterable[MarketListing],
 ) -> list[MarketListing]:
@@ -1049,10 +1100,21 @@ def _calculate_statistics(
         recency_weight = recency_weight_for_age_days(age_days)
         if item.status == ListingStatus.AVAILABLE and _listing_age_days(item, now) >= 60:
             state_weight *= 0.50
+        visual_weight = 1.0
+        if item.visual_similarity is not None:
+            if item.visual_similarity >= 0.80:
+                visual_weight = 2.0
+            elif item.visual_similarity >= 0.70:
+                visual_weight = 1.5
+            elif item.visual_similarity >= 0.60:
+                visual_weight = 1.15
+            else:
+                visual_weight = 0.75
         return (
             state_weight
             * recency_weight
             * _listing_relevance_weight(item, style_code=style_code, features=features)
+            * visual_weight
         )
 
     raw_samples = [
@@ -1146,6 +1208,8 @@ def _calculate_statistics(
     valid_median = statistics.median(valid_prices)
     selected_listings.sort(
         key=lambda item: (
+            item.visual_similarity is None,
+            -(item.visual_similarity or 0.0),
             item.status != ListingStatus.SOLD,
             abs(item.price - valid_median),
             item.title.casefold(),
@@ -1171,6 +1235,8 @@ def _calculate_statistics(
                 "url": item.url,
                 "updated_at_ts": item.updated_at_ts,
                 "is_warehouse": item.is_warehouse,
+                "thumbnail_url": item.thumbnail_url,
+                "visual_similarity": item.visual_similarity,
             }
         )
     sample_listings = tuple(sample_listing_records)
@@ -1298,6 +1364,7 @@ def _parse_rows(
             platform=platform,
             updated_at_ts=_listing_timestamp_from_mapping(row),
             attributes=_listing_attributes(row),
+            thumbnail_url=_absolute_thumbnail_url(_thumbnail_url(row), platform),
         )
         if _listing_rejection_reason(
             listing,
@@ -1497,6 +1564,7 @@ def _parse_json_market_listings(
             platform=platform,
             updated_at_ts=_listing_timestamp_from_mapping(candidate),
             attributes=_listing_attributes(candidate),
+            thumbnail_url=_absolute_thumbnail_url(_thumbnail_url(candidate), platform),
         )
         if not _listing_rejection_reason(
             listing,
@@ -1582,6 +1650,20 @@ def _parse_html_market_listings(
             match = _PRICE_RE.search(text)
             title = _compact_text(text[: match.start()] if match else text)
         title = re.sub(r"\s*(?:이미지|상품 이미지)$", "", title).strip()
+        image_url = ""
+        for node in card.descendants():
+            if node.tag != "img":
+                continue
+            image_url = str(
+                node.attrs.get("src")
+                or node.attrs.get("data-src")
+                or node.attrs.get("data-original")
+                or node.attrs.get("data-lazy-src")
+                or ""
+            ).strip()
+            if image_url:
+                image_url = urljoin(base_url, image_url)
+                break
         listing = MarketListing(
             title=title[:240],
             price=price,
@@ -1589,6 +1671,7 @@ def _parse_html_market_listings(
             url=absolute_url,
             query=query,
             platform=platform,
+            thumbnail_url=image_url,
         )
         if title and not _listing_rejection_reason(
             listing,
@@ -1652,6 +1735,7 @@ class BunjangMarketPriceClient:
         page_size: int = 60,
         min_samples: int = MIN_MARKET_SAMPLE_COUNT,
         warehouse_repository: MarketWarehouseRepository | None = None,
+        visual_reranker: VisualMarketReranker | None = None,
         request_interval_seconds: float = 0.0,
     ) -> None:
         if timeout_seconds <= 0:
@@ -1668,6 +1752,11 @@ class BunjangMarketPriceClient:
         self._request_lock = threading.Lock()
         self._last_request_at = 0.0
         self.warehouse_repository = warehouse_repository
+        self.visual_reranker = visual_reranker or (
+            VisualMarketReranker(VisualVectorRepository(warehouse_repository.db))
+            if warehouse_repository is not None
+            else None
+        )
         self._headers: dict[str, str] = {
             "User-Agent": user_agent,
             "Accept": "application/json",
@@ -1700,6 +1789,7 @@ class BunjangMarketPriceClient:
         features: Sequence[str] | None = None,
         gender_target: GenderTarget | str = GenderTarget.MEN,
         market_tier: str = "",
+        reference_image_path: str | None = None,
     ) -> BunjangPriceEstimate:
         """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
@@ -1768,6 +1858,7 @@ class BunjangMarketPriceClient:
                             "price_krw": item.price,
                             "status": item.status.value,
                             "listing_url": item.url,
+                            "thumbnail_url": item.thumbnail_url,
                             "posted_at_ts": item.updated_at_ts,
                         }
                         for item in selected
@@ -1782,6 +1873,11 @@ class BunjangMarketPriceClient:
                     category_key=_core_category(category),
                     is_kids=target == GenderTarget.KIDS,
                     since=datetime.now(UTC) - timedelta(days=180),
+                    limit=(
+                        80
+                        if reference_image_path and self.visual_reranker is not None
+                        else MAX_WAREHOUSE_ROWS
+                    ),
                 )
                 for row in local_rows:
                     title = str(row.get("title") or "")
@@ -1802,6 +1898,7 @@ class BunjangMarketPriceClient:
                         updated_at_ts=posted_ts,
                         first_seen_at=str(row.get("first_seen_at") or ""),
                         is_warehouse=True,
+                        thumbnail_url=str(row.get("thumbnail_url") or ""),
                     )
                     if _listing_rejection_reason(
                         warehouse_listing,
@@ -1813,6 +1910,17 @@ class BunjangMarketPriceClient:
                         continue
                     merged.append(warehouse_listing)
             merged_listings = _deduplicate_listings(merged)
+            visual_reranked = False
+            visual_matched_count = 0
+            avg_visual_similarity: float | None = None
+            if reference_image_path and self.visual_reranker is not None:
+                merged_listings = merged_listings[:80]
+                (
+                    merged_listings,
+                    visual_reranked,
+                    visual_matched_count,
+                    avg_visual_similarity,
+                ) = self.visual_reranker.rerank(reference_image_path, merged_listings)
             actual_source = _market_source(merged_listings) if merged_listings else source
             result = calculate(
                 merged_listings,
@@ -1822,7 +1930,13 @@ class BunjangMarketPriceClient:
             )
             if result.sample_count < self._min_samples:
                 result = replace(result, source=source)
-            return replace(result, used_wide_query=used_wide)
+            return replace(
+                result,
+                used_wide_query=used_wide,
+                visual_reranked=visual_reranked,
+                visual_matched_count=visual_matched_count,
+                avg_visual_similarity=avg_visual_similarity,
+            )
         if narrow_query:
             listings.extend(
                 self._fetch_bunjang(

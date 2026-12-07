@@ -182,9 +182,10 @@ class MarketWarehouseRepository:
                 if str(existing["status"]) == "AVAILABLE" and db_status == "SOLD":
                     sold_at = db_observed_at
                 conn.execute(
-                    """UPDATE market_warehouse_listings
-                       SET brand_key = ?, category_key = ?, gender_target = ?, is_kids = ?,
-                           title = ?, price_krw = ?, status = ?, thumbnail_url = ?,
+                        """UPDATE market_warehouse_listings
+                        SET brand_key = ?, category_key = ?, gender_target = ?, is_kids = ?,
+                            title = ?, price_krw = ?, status = ?,
+                            thumbnail_url = COALESCE(NULLIF(?, ''), thumbnail_url),
                            listing_url = ?, posted_at_ts = COALESCE(?, posted_at_ts),
                            last_seen_at = ?, observed_sold_at = ?, price_history_json = ?
                        WHERE platform = ? AND remote_key = ?;""",

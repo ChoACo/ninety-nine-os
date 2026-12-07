@@ -133,12 +133,24 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         features: list[str] | None,
         gender_target: str,
         market_tier: str = "",
+        reference_image_path: str | None = None,
     ) -> BunjangPriceEstimate:
         """Fetch live Bunjang evidence without ever failing catalog analysis."""
         provider = self._market_price_provider()
         if provider is None:
             return BunjangPriceEstimate()
         try:
+            if isinstance(provider, BunjangMarketPriceClient) and reference_image_path:
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                    reference_image_path=reference_image_path,
+                )
             return provider.estimate(
                 brand=brand,
                 category=category,
@@ -1164,6 +1176,44 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 if isinstance(raw_features, list)
                 else None
             )
+            reference_media = repository.list_media(sku_id)
+            front_cutout = next(
+                (
+                    item
+                    for item in reference_media
+                    if item.media_role == MediaRole.STUDIO_SHADOW
+                    and item.shot_type == ShotType.FRONT
+                    and Path(item.studio_path or item.original_path).is_file()
+                ),
+                None,
+            )
+            if front_cutout is not None:
+                reference_image_path = front_cutout.studio_path or front_cutout.original_path
+            else:
+                reference_image_path = None
+            front_media = next(
+                (
+                    item
+                    for item in reference_media
+                    if item.media_role == MediaRole.ORIGINAL
+                    and item.shot_type == ShotType.FRONT
+                ),
+                None,
+            )
+            if front_media is None:
+                front_media = next(
+                    (
+                        item
+                        for item in reference_media
+                        if item.media_role == MediaRole.ORIGINAL and item.is_primary
+                    ),
+                    next(
+                        (item for item in reference_media if item.media_role == MediaRole.ORIGINAL),
+                        None,
+                    ),
+                )
+            if reference_image_path is None and front_media is not None:
+                reference_image_path = front_media.original_path
             market_estimate = self._bunjang_market_estimate(
                 brand=brand,
                 category=category,
@@ -1177,6 +1227,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     brand=brand,
                     ai_market_tier=ai_market_tier,
                 ),
+                reference_image_path=reference_image_path,
             )
             try:
                 retail_price = self._retail_price_provider().get_retail_price(
@@ -1252,6 +1303,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "ask_to_sold_ratio": market_estimate.ask_to_sold_ratio,
                 "warehouse_sample_count": market_estimate.warehouse_sample_count,
                 "warehouse_sold_count": market_estimate.warehouse_sold_count,
+                "visual_reranked": market_estimate.visual_reranked,
+                "visual_matched_count": market_estimate.visual_matched_count,
+                "avg_visual_similarity": market_estimate.avg_visual_similarity,
                 "comparables": [
                     dict(listing) for listing in market_estimate.sample_listings
                 ],
