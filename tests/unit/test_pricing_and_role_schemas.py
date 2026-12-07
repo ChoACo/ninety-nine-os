@@ -62,8 +62,10 @@ def test_writing_parser_enforces_youth_and_unreadable_label_guardrails() -> None
                     "message": {
                         "content": json.dumps(
                             {
-                                "brand": "JILL STUART",
-                                "gender_target": "UNISEX",
+                                    "brand": "JILL STUART",
+                                    "model_line": "",
+                                    "style_code": "",
+                                    "gender_target": "UNISEX",
                                 "category": "코트",
                                 "title": "체크 코트",
                                 "size": "XL 13-15Y",
@@ -152,6 +154,8 @@ def test_all_seven_role_schemas_are_strict_and_valid() -> None:
     assert "brand_evidence" in anchor_props
     assert set(band_props) == {"brand", "size", "size_evidence", "category"}
     assert {
+        "model_line",
+        "style_code",
         "material",
         "measurements",
         "item_comment",

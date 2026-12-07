@@ -31,6 +31,7 @@ from urllib.request import Request, urlopen
 from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
 from nnos.domain.normalization import canonical_brand, is_luxury_brand
+from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE
 from nnos.intelligence.deterministic_query import DeterministicQueryBuilder
 from nnos.intelligence.visual_reranker import VisualMarketReranker
 from nnos.ledger.market_warehouse_repo import MAX_WAREHOUSE_ROWS, MarketWarehouseRepository
@@ -40,6 +41,9 @@ from nnos.ledger.visual_vector_repo import VisualVectorRepository
 # returned 404 during the direct live verification on 2026-12-04.
 BUNJANG_SEARCH_URL = "https://api.bunjang.co.kr/api/search/v8/web/search"
 BUNJANG_FIND_URL = BUNJANG_SEARCH_URL
+BUNJANG_SIMILAR_PRODUCTS_URL = (
+    "https://api.bunjang.co.kr/api/rec/v3/products/product-detail"
+)
 KARROT_SEARCH_URL = "https://www.daangn.com/kr/buy-sell/"
 JOONGNA_SEARCH_URL = "https://web.joongna.com/search/"
 FRUITSFAMILY_SEARCH_URL = "https://fruitsfamily.com/search/"
@@ -68,46 +72,7 @@ NEW_RETAIL_TITLE_TERMS = (
 )
 
 _KOREAN_BRAND_ALIASES = {
-    "STONEISLAND": "스톤아일랜드",
-    "BOSS": "휴고보스",
-    "HUGOBOSS": "휴고보스",
-    "LUCKYCHOUETTE": "럭키슈에뜨",
-    "EIDER": "아이더",
-    "HAZZYS": "헤지스",
-    "NATIONALGEOGRAPHIC": "내셔널지오그래픽",
-    "KARLLAGERFELD": "칼라거펠트",
-    "SHESMISS": "쉬즈미스",
-    "KENZO": "겐조",
-    "SYSTEM": "시스템",
-    "DISCOVERY": "디스커버리",
-    "ADIDAS": "아디다스",
-    "LACOSTE": "라코스테",
-    "NEWBALANCE": "뉴발란스",
-    "UNIQLO": "유니클로",
-    "ZARA": "자라",
-    "TOMMYHILFIGER": "타미힐피거",
-    "TOMMY": "타미힐피거",
-    "BEANPOLE": "빈폴",
-    "FREDPERRY": "프레드페리",
-    "NIKE": "나이키",
-    "JORDAN": "조던",
-    "POLHAM": "폴햄",
-    "POLO": "폴로",
-    "BURBERRY": "버버리",
-    "MAISONKITSUNE": "메종키츠네",
-    "RALPHLAUREN": "랄프로렌",
-    "CARHARTT": "칼하트",
-    "THENORTHFACE": "노스페이스",
-    "PATAGONIA": "파타고니아",
-    "LEVIS": "리바이스",
-    "STUSSY": "스투시",
-    "ARCTERYX": "아크테릭스",
-    "MONCLER": "몽클레르",
-    "PRADA": "프라다",
-    "GUCCI": "구찌",
-    "ACNESTUDIOS": "아크네스튜디오",
-    "AMI": "아미",
-    "COMMEDESGARCONS": "꼼데가르송",
+    key: korean for key, (korean, _english) in BRAND_ALIAS_TABLE.items()
 }
 
 SOLD_WORDS = (
@@ -343,6 +308,7 @@ class MarketListing:
     is_warehouse: bool = False
     thumbnail_url: str = ""
     visual_similarity: float | None = None
+    is_similar_product: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,6 +441,8 @@ class BunjangPriceProvider(Protocol):
         gender_target: GenderTarget | str = GenderTarget.MEN,
         market_tier: str = "",
         reference_image_path: str | None = None,
+        model_line: str = "",
+        bunjang_pid: str | None = None,
     ) -> BunjangPriceEstimate:
         """Return live price evidence, or an empty estimate on any failure."""
         ...
@@ -745,6 +713,7 @@ def _row_is_advertisement(row: Mapping[Any, Any]) -> bool:
         return True
     for key in (
         "ad",
+        "isAd",
         "adText",
         "is_ad",
         "advertisement",
@@ -895,6 +864,7 @@ def _listing_attributes(mapping: Mapping[str, Any]) -> tuple[str, ...]:
 def _thumbnail_url(mapping: Mapping[str, Any]) -> str:
     """Extract common marketplace image URL fields without requiring a schema."""
     for key in (
+        "productImage",
         "product_image",
         "imageUrl",
         "image_url",
@@ -926,6 +896,8 @@ def _absolute_thumbnail_url(value: str, platform: str) -> str:
     raw = value.strip()
     if not raw:
         return ""
+    if platform == "bunjang" and "{res}" in raw:
+        raw = raw.replace("{res}", "292")
     base_urls = {
         "bunjang": "https://m.bunjang.co.kr/",
         "karrot": "https://www.daangn.com/",
@@ -1068,6 +1040,8 @@ def _listing_relevance_weight(
     code = _compact_text(style_code)
     if code and _contains_title_term(title, code):
         weight *= 1.8
+    if listing.is_similar_product:
+        weight *= 1.75
     feature_hits = {
         _compact_text(feature).casefold()
         for feature in features
@@ -1077,6 +1051,35 @@ def _listing_relevance_weight(
     if len(feature_hits) >= 2:
         weight *= 1.25
     return weight
+
+
+def _prefer_model_line_samples(
+    listings: Sequence[MarketListing], *, model_line: str, style_code: str = ""
+) -> list[MarketListing]:
+    """Use only matching model/subline evidence once at least two hits exist."""
+    line = _compact_text(model_line)
+    if not line:
+        return list(listings)
+    line_key = re.sub(r"[^0-9A-Za-z가-힣]", "", line).casefold()
+    tokens = [
+        re.sub(r"[^0-9A-Za-z가-힣]", "", token).casefold()
+        for token in re.findall(r"[0-9A-Za-z가-힣]+", line)
+        if len(token) > 1 or token.isdigit()
+    ]
+    code = _compact_text(style_code)
+    matches: list[MarketListing] = []
+    for item in listings:
+        title_key = re.sub(r"[^0-9A-Za-z가-힣]", "", item.title).casefold()
+        title_tokens = {
+            re.sub(r"[^0-9A-Za-z가-힣]", "", token).casefold()
+            for token in re.findall(r"[0-9A-Za-z가-힣]+", item.title)
+        }
+        line_match = bool(line_key and line_key in title_key) or (
+            bool(tokens) and all(token in title_tokens for token in tokens)
+        )
+        if line_match or (code and _contains_title_term(item.title, code)):
+            matches.append(item)
+    return matches if len(matches) >= 2 else list(listings)
 
 
 def _calculate_statistics(
@@ -1341,6 +1344,7 @@ def _parse_rows(
     gender_target: GenderTarget,
     platform: str = "bunjang",
     gender_scope: Literal["strict", "broad"] = "strict",
+    is_similar_product: bool = False,
 ) -> list[MarketListing]:
     listings: list[MarketListing] = []
     for row in rows:
@@ -1348,8 +1352,8 @@ def _parse_rows(
             continue
         if _row_is_advertisement(row):
             continue
-        title = _compact_text(row.get("name") or row.get("title"))
-        price = parse_price(row.get("price"))
+        title = _compact_text(row.get("name") or row.get("title") or row.get("productName"))
+        price = parse_price(row.get("price") or row.get("productPrice"))
         if not title or price is None:
             continue
         status_code = str(row.get("status") or "").strip()
@@ -1365,6 +1369,7 @@ def _parse_rows(
             updated_at_ts=_listing_timestamp_from_mapping(row),
             attributes=_listing_attributes(row),
             thumbnail_url=_absolute_thumbnail_url(_thumbnail_url(row), platform),
+            is_similar_product=is_similar_product,
         )
         if _listing_rejection_reason(
             listing,
@@ -1779,6 +1784,62 @@ class BunjangMarketPriceClient:
         """Return the effective per-request timeout in seconds."""
         return self._timeout_seconds
 
+    def fetch_similar_products(
+        self,
+        bunjang_pid: str,
+        *,
+        brand: str = "",
+        category: str = "",
+        gender_target: GenderTarget | str = GenderTarget.MEN,
+        model_line: str = "",
+    ) -> list[MarketListing]:
+        """Fetch the product-detail recommendation block observed on Bunjang.
+
+        The public web product-detail client calls
+        ``/api/rec/v3/products/product-detail?pid=...`` and returns related rows
+        under ``data.data``. Any API, authorization, or schema failure is a safe
+        empty result so regular keyword search remains available.
+        """
+        pid = _compact_text(bunjang_pid)
+        if not pid or not pid.isdigit():
+            return []
+        try:
+            self._pace_request()
+            payload = self._transport.get_json(
+                f"{BUNJANG_SIMILAR_PRODUCTS_URL}?{urlencode({'pid': pid})}",
+                headers=self._headers,
+                timeout_sec=self._timeout_seconds,
+            )
+            data = payload.get("data")
+            rows = data.get("data") if isinstance(data, Mapping) else None
+            if not isinstance(rows, list):
+                return []
+            query = " ".join(part for part in (brand, _core_category(category)) if part)
+            normalized_rows = [
+                {
+                    **dict(row),
+                    "name": row.get("productName") or row.get("name") or row.get("title"),
+                    "price": row.get("productPrice") or row.get("price"),
+                    "isAd": row.get("isAd", row.get("ad", False)),
+                }
+                for row in rows
+                if isinstance(row, Mapping)
+            ]
+            listings = _parse_rows(
+                normalized_rows,
+                query=query,
+                brand=brand,
+                category=category,
+                gender_target=_normalize_gender_target(gender_target),
+                platform="bunjang",
+                is_similar_product=True,
+            )
+            preferred = _prefer_model_line_samples(listings, model_line=model_line)
+            return preferred
+        except Exception as exc:
+            logger.info("Bunjang similar-product lookup failed safely (pid=%s): %s", pid, exc)
+            return []
+
     def estimate(
         self,
         *,
@@ -1790,6 +1851,8 @@ class BunjangMarketPriceClient:
         gender_target: GenderTarget | str = GenderTarget.MEN,
         market_tier: str = "",
         reference_image_path: str | None = None,
+        model_line: str = "",
+        bunjang_pid: str | None = None,
     ) -> BunjangPriceEstimate:
         """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
@@ -1802,10 +1865,11 @@ class BunjangMarketPriceClient:
             core_category=_core_category(category),
             gender_target=target,
             style_code=style_code,
+            model_line=model_line,
         )
+        ordered_queries = deterministic_queries.queries
         narrow_query = (
-            deterministic_queries.style_query
-            or deterministic_queries.primary_korean_query
+            (ordered_queries[0] if ordered_queries else "")
             or build_search_query(
                 None,
                 brand=brand,
@@ -1814,14 +1878,28 @@ class BunjangMarketPriceClient:
             )
         )
         wide_query = (
-            deterministic_queries.primary_english_query
+            next(
+                (query for query in ordered_queries if query.casefold() != narrow_query.casefold()),
+                "",
+            )
             or build_wide_search_query(
                 brand=brand,
                 category=category,
                 gender_target=target,
             )
         )
-        listings: list[MarketListing] = []
+        similar_listings = (
+            self.fetch_similar_products(
+                bunjang_pid,
+                brand=brand,
+                category=category,
+                gender_target=target,
+                model_line=model_line,
+            )
+            if bunjang_pid
+            else []
+        )
+        listings: list[MarketListing] = list(similar_listings)
         effective_query = narrow_query
 
         def calculate(
@@ -1831,8 +1909,11 @@ class BunjangMarketPriceClient:
             source: PriceSource,
             platforms: tuple[str, ...],
         ) -> BunjangPriceEstimate:
+            prioritized = _prefer_model_line_samples(
+                selected, model_line=model_line, style_code=style_code
+            )
             return _calculate_statistics(
-                selected,
+                prioritized,
                 query=query,
                 source=source,
                 platforms_used=platforms,
@@ -1946,6 +2027,7 @@ class BunjangMarketPriceClient:
                     gender_target=target,
                 )
             )
+        queried = {narrow_query.casefold()} if narrow_query else set()
         bunjang_listings = _deduplicate_listings(listings)
         bunjang_estimate = calculate(
             bunjang_listings,
@@ -1963,9 +2045,44 @@ class BunjangMarketPriceClient:
 
         allow_adult_fallback = target != GenderTarget.KIDS
         used_wide_query = False
+        # Expand through code → model Korean/English → general Korean/English.
+        # Similar-product samples remain in the pool and get extra evidence
+        # weight; all candidates still pass the same ad/category/gender filters.
+        for candidate_query in ordered_queries[1:]:
+            normalized_candidate = candidate_query.casefold()
+            if not candidate_query or normalized_candidate in queried:
+                continue
+            if bunjang_estimate.sample_count >= self._min_samples:
+                break
+            queried.add(normalized_candidate)
+            candidate_rows = self._fetch_bunjang(
+                candidate_query,
+                brand=brand,
+                category=category,
+                gender_target=target,
+            )
+            listings.extend(candidate_rows)
+            if candidate_rows:
+                effective_query = candidate_query
+                used_wide_query = True
+            bunjang_listings = _deduplicate_listings(listings)
+            bunjang_estimate = calculate(
+                bunjang_listings,
+                query=effective_query,
+                source="bunjang_live",
+                platforms=("bunjang",) if bunjang_listings else (),
+            )
+        if bunjang_estimate.sample_count >= self._min_samples and not high_end_request:
+            return finalize(
+                bunjang_listings,
+                query=effective_query,
+                source="bunjang_live",
+                used_wide=used_wide_query,
+            )
+
         if bunjang_estimate.sample_count < self._min_samples and (
             wide_query
-            and (wide_query.casefold() != narrow_query.casefold() or target == GenderTarget.KIDS)
+            and (wide_query.casefold() not in queried or target == GenderTarget.KIDS)
         ):
             wide_listings = self._fetch_bunjang(
                 wide_query,
@@ -1975,6 +2092,7 @@ class BunjangMarketPriceClient:
                 gender_scope=("broad" if allow_adult_fallback else "strict"),
             )
             listings.extend(wide_listings)
+            queried.add(wide_query.casefold())
             if wide_listings:
                 used_wide_query = True
                 effective_query = wide_query

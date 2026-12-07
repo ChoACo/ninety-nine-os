@@ -144,7 +144,13 @@ class RetailPriceProvider(Protocol):
     """Injectable source of a product's new-retail price; unavailable means ``None``."""
 
     def get_retail_price(
-        self, *, brand: str, product: str, category: str = ""
+        self,
+        *,
+        brand: str,
+        product: str,
+        category: str = "",
+        style_code: str = "",
+        model_line: str = "",
     ) -> int | None:
         """Return a verified-looking KRW retail anchor without raising on lookup failure."""
         ...
@@ -419,20 +425,13 @@ def calculate_price_v2(
     anchor_warning = ""
     if (
         retail_price is not None
-        and estimate.sample_count >= 3
-        and tier == "HIGH_END"
-        and not sufficient_market_samples
         and grade in {"S", "A+", "A"}
-        and price < retail_price * 0.12
+        and price < retail_price * 0.25
     ):
-        protected_global = protect_vintage_price(max(0, llm_price_krw), vintage_tier)
-        weighted = (
-            round(price * 0.4 + protected_global * 0.6)
-            if protected_global > 0
-            else round(retail_price * 0.12)
-        )
-        price = max(price, round(retail_price * 0.12), weighted)
-        anchor_warning = "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
+        # A verified new-price anchor plus a strong visual grade should not be
+        # overridden by a likely wrong-line or wrong-model market sample.
+        price = round(retail_price * 0.25)
+        anchor_warning = "신품 참고가 대비 과도한 저평가 의심"
 
     tier_labels = {
         "NON_MAINSTREAM": "비주류",
@@ -474,8 +473,8 @@ def calculate_price_v2(
         cap_ratio = 0.85 if grade in {"S", "A+"} else 0.75
         cap_price = int(retail_price * cap_ratio // 1_000) * 1_000
         anchor_action = (
-            "저평가 보정 발동"
-            if anchor_warning == "HIGH_END_MARKET_BELOW_12_PERCENT_OF_RETAIL"
+            "저평가 의심 하한 보호 및 수동 검토"
+            if anchor_warning == "신품 참고가 대비 과도한 저평가 의심"
             else "저평가 보정 미발동"
         )
         retail_basis = (
@@ -642,7 +641,13 @@ class PublicWebRetailPriceClient:
         self._lock = threading.Lock()
 
     def get_retail_price(
-        self, *, brand: str, product: str, category: str = ""
+        self,
+        *,
+        brand: str,
+        product: str,
+        category: str = "",
+        style_code: str = "",
+        model_line: str = "",
     ) -> int | None:
         if not brand.strip() or not product.strip():
             return None
@@ -651,7 +656,7 @@ class PublicWebRetailPriceClient:
                 return None
         query = " ".join(
             part.strip()
-            for part in (brand, product, category, "정가")
+            for part in (brand, model_line, style_code, product, category, "정가")
             if part.strip()
         )
         url = f"{self.SEARCH_URL}?{urlencode({'q': query})}"

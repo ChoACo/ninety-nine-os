@@ -269,7 +269,7 @@ def test_public_retail_client_extracts_a_marked_retail_anchor() -> None:
     ) == 290_000
 
 
-def test_high_end_low_retail_ratio_is_flagged_and_weighted_up() -> None:
+def test_verified_retail_anchor_guards_good_condition_from_severe_underpricing() -> None:
     result = calculate_price_v2(
         estimate=BunjangPriceEstimate(
             median_krw=20_000,
@@ -288,8 +288,8 @@ def test_high_end_low_retail_ratio_is_flagged_and_weighted_up() -> None:
         llm_price_krw=100_000,
         retail_price_krw=500_000,
     )
-    assert result.retail_anchor_warning == ""
-    assert result.recommended_krw == 20_000
+    assert result.retail_anchor_warning == "신품 참고가 대비 과도한 저평가 의심"
+    assert result.recommended_krw == 125_000
 
 
 def test_learned_multiplier_respects_retail_cap_and_resale_floors() -> None:

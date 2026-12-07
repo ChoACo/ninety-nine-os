@@ -98,6 +98,8 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "brand": {"type": "string"},
+        "model_line": {"type": "string", "maxLength": 120},
+        "style_code": {"type": "string", "maxLength": 80},
         "gender_target": {
             "type": "string",
             "enum": ["MEN", "WOMEN", "KIDS", "UNISEX"],
@@ -180,6 +182,8 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "brand",
+        "model_line",
+        "style_code",
         "gender_target",
         "category",
         "title",
@@ -241,6 +245,11 @@ INTAKE_CATALOG_PROMPT = (
     "케어택의 제조사/판매원(예: LG패션, 삼성물산)은 브랜드가 아니며 목택에 표시된 "
     "브랜드를 우선합니다. 목택의 메인 라벨 옆/아래에 작게 붙은 사이즈 보조 "
     "탭도 확대해 실제 표기를 읽고, 케어택은 혼용률·소재 근거에 사용하세요.\n"
+    "모델명/서브라인(model_line)은 신발 혀·인솔·측면 라벨, 의류 목택·케어라벨에서 "
+    "실제로 읽히는 구체 표기만 추출하세요(예: MEXICO 66 NM, NIPPON MADE, "
+    "코듀로이 워크 자켓, PURPLE LABEL). 품번(style_code)도 라벨에서 판독될 때만 "
+    "기록하세요(예: 1183C522-200). 보이지 않거나 읽을 수 없으면 두 필드 모두 빈 문자열이며, "
+    "브랜드·외형만으로 모델/품번을 추측하지 마세요.\n"
     "실제 표기 사이즈만 기록하고 신체 치수나 권장 사이즈를 표기 사이즈처럼 "
     "만들지 마세요. category는 668개 공식 번개장터 세부 리프에 매핑 가능한 "
     "한국어 품목으로 고르세요(패딩/다운, 코트, 자켓, 점퍼/바람막이, 가디건, "
@@ -263,7 +272,9 @@ INTAKE_CATALOG_PROMPT = (
     "읽히는 경우에만 기록하세요. 그 근거가 없으면 size_source를 'none', size를 '확인 필요'로 "
     "반환하고 M/L/100/Free 등 어떤 사이즈도 절대 추측하지 마세요. 실제 근거가 있으면 "
     "size_source는 목택 'neck_tag', 케어택 'care_tag', 의류 프린트 'garment_print' 중 하나로 "
-    "표시하세요. measurements는 사진에 실제 줄자/자가 놓여 있거나 택에 인쇄된 신체/실측 "
+    "표시하세요. 신발 사이즈는 혀/인솔의 실제 표기를 그대로 구분해 보존하고, 270mm, "
+    "US 9, EU 42.5처럼 단위·체계를 누락하거나 서로 변환해 만들어내지 마세요. "
+    "measurements는 사진에 실제 줄자/자가 놓여 있거나 택에 인쇄된 신체/실측 "
     "치수표를 직접 읽을 수 있을 때만 수치를 기입하세요. 그 외에는 measurement_source를 'none', "
     "measurements를 null로 반환하고 눈대중으로 cm 실측을 절대 만들지 마세요. 근거가 줄자면 "
     "'tape_measure', 읽히는 인쇄 치수표면 'printed_size_chart'로 표시하세요. "

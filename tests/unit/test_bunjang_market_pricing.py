@@ -73,7 +73,8 @@ class _FakeTransport:
     ) -> Mapping[str, Any]:
         del headers, timeout_sec
         self.calls.append(url)
-        query = parse_qs(urlparse(url).query)["q"][0]
+        params = parse_qs(urlparse(url).query)
+        query = params.get("q", [f"pid:{params.get('pid', [''])[0]}"])[0]
         if query in self.errors_by_query:
             raise self.errors_by_query[query]
         if self.error is not None:
@@ -1089,3 +1090,95 @@ def test_density_cluster_iqr_radius_cap_excludes_high_price_outlier() -> None:
 
     assert len(cluster) == 6
     assert {price for price, _weight, _sold in cluster} == {100_000, 120_000}
+
+
+def test_pid_similar_products_merge_and_bunjang_thumbnail_template_is_resolved() -> None:
+    rows = [
+        {
+            "type": "PRODUCT",
+            "pid": f"sim-{index}",
+            "productName": f"시리즈(series) 코듀로이 워크 자켓 {index}",
+            "productPrice": price,
+            "status": 0,
+            "isAd": False,
+            "productImage": (
+                f"https://media.bunjang.co.kr/product/{index}_w{{res}}.jpg?crop=0"
+            ),
+        }
+        for index, price in enumerate((110_000, 100_000, 110_000, 80_000))
+    ]
+    transport = _FakeTransport({"pid:452122662": {"data": {"data": rows}}})
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="series;", category="자켓", bunjang_pid="452122662"
+    )
+
+    assert estimate.sample_count == 4
+    assert {int(item["price_krw"]) for item in estimate.sample_listings} == {
+        80_000,
+        100_000,
+        110_000,
+    }
+    assert estimate.source == "bunjang_live"
+    assert len(estimate.sample_listings) == 4
+    assert all("w292.jpg" in str(item["thumbnail_url"]) for item in estimate.sample_listings)
+    assert any("product-detail?pid=452122662" in url for url in transport.calls)
+
+
+def test_similar_product_api_failure_falls_back_to_regular_bunjang_search() -> None:
+    query = "시리즈 자켓"
+    regular_rows = [
+        _row(f"시리즈 자켓 {letter}", price, pid=str(index))
+        for index, (letter, price) in enumerate(
+            (("A", 60_000), ("B", 70_000), ("C", 80_000))
+        )
+    ]
+    transport = _FakeTransport(
+        {query: {"list": regular_rows}},
+        errors_by_query={"pid:99999": TimeoutError("temporary outage")},
+    )
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="series;", category="자켓", bunjang_pid="99999"
+    )
+
+    assert estimate.sample_count == 3
+    assert estimate.query == query
+    assert estimate.source == "bunjang_live"
+
+
+def test_premium_model_similars_exclude_generic_line_when_two_model_hits_exist() -> None:
+    rows = [
+        {
+            "pid": f"onitsuka-{index}",
+            "productName": title,
+            "productPrice": price,
+            "status": 0,
+            "isAd": False,
+        }
+        for index, (title, price) in enumerate(
+            (
+                ("오니츠카타이거 MEXICO 66 NM 스니커즈", 210_000),
+                ("오니츠카타이거 MEXICO 66 NM 1183C522-200 스니커즈", 220_000),
+                ("오니츠카타이거 기본 스니커즈", 50_000),
+                ("오니츠카타이거 스니커즈 일반형", 60_000),
+            )
+        )
+    ]
+    transport = _FakeTransport({"pid:452": {"data": {"data": rows}}})
+
+    estimate = BunjangMarketPriceClient(transport=transport).estimate(
+        brand="Onitsuka Tiger",
+        category="스니커즈",
+        style_code="1183C522-200",
+        model_line="MEXICO 66 NM",
+        bunjang_pid="452",
+    )
+
+    assert estimate.sample_count == 2
+    assert all("NM" in str(item["title"]) for item in estimate.sample_listings)
+    assert all(int(item["price_krw"]) >= 200_000 for item in estimate.sample_listings)
+    search_calls = [url for url in transport.calls if "?q=" in url]
+    assert parse_qs(urlparse(search_calls[0]).query)["q"][0] == (
+        "오니츠카타이거 1183C522-200"
+    )

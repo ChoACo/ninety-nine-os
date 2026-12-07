@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
+from nnos.domain.enums import ChannelCode
 from nnos.domain.normalization import enforce_audience_guardrail
 from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
@@ -16,6 +17,7 @@ from nnos.intelligence.openrouter_lookbook import (
 )
 from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
@@ -132,6 +134,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         style_code: str,
         features: list[str] | None,
         gender_target: str,
+        model_line: str = "",
+        bunjang_pid: str | None = None,
         market_tier: str = "",
         reference_image_path: str | None = None,
     ) -> BunjangPriceEstimate:
@@ -146,6 +150,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     category=category,
                     search_keywords=search_keywords,
                     style_code=style_code,
+                    model_line=model_line,
+                    bunjang_pid=bunjang_pid,
                     features=features,
                     gender_target=gender_target,
                     market_tier=market_tier,
@@ -156,6 +162,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 category=category,
                 search_keywords=search_keywords,
                 style_code=style_code,
+                model_line=model_line,
+                bunjang_pid=bunjang_pid,
                 features=features,
                 gender_target=gender_target,
                 market_tier=market_tier,
@@ -1214,11 +1222,23 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 )
             if reference_image_path is None and front_media is not None:
                 reference_image_path = front_media.original_path
+            style_code = str(data.get("style_code") or current.attributes.get("style_code") or "")
+            model_line = str(data.get("model_line") or current.attributes.get("model_line") or "")
             market_estimate = self._bunjang_market_estimate(
                 brand=brand,
                 category=category,
                 search_keywords=search_keywords,
-                style_code=str(data.get("style_code") or ""),
+                style_code=style_code,
+                model_line=model_line,
+                bunjang_pid=next(
+                    (
+                        listing.remote_listing_id
+                        for listing in ListingRepository(self.db).list_for_sku(sku_id)
+                        if listing.channel_code == ChannelCode.BUNJANG
+                        and listing.remote_listing_id
+                    ),
+                    None,
+                ),
                 features=features,
                 gender_target=str(
                     data.get("gender_target") or current.gender_target.value
@@ -1230,11 +1250,23 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 reference_image_path=reference_image_path,
             )
             try:
-                retail_price = self._retail_price_provider().get_retail_price(
-                    brand=brand,
-                    product=title,
-                    category=category,
-                )
+                retail_provider = self._retail_price_provider()
+                try:
+                    retail_price = retail_provider.get_retail_price(
+                        brand=brand,
+                        product=title,
+                        category=category,
+                        style_code=style_code,
+                        model_line=model_line,
+                    )
+                except TypeError:
+                    # Keep older injected providers usable while the built-in
+                    # client receives the more precise model identifiers.
+                    retail_price = retail_provider.get_retail_price(
+                        brand=brand,
+                        product=title,
+                        category=category,
+                    )
             except Exception as exc:
                 logger.debug("Retail price anchor unavailable: %s", exc)
                 retail_price = None
@@ -1355,7 +1387,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 else current.base_list_price_krw
             )
             review_reason: str | None = None
-            if (
+            if pricing_result.retail_anchor_warning:
+                review_reason = pricing_result.retail_anchor_warning
+            elif (
                 isinstance(previous_price, int)
                 and previous_price >= 30_000
                 and suggested_price is not None
@@ -1431,6 +1465,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "season_status": pricing_result.season_status,
                     "size_liquidity_factor": pricing_result.size_liquidity_factor,
                     "retail_price_krw": pricing_result.retail_price_krw,
+                    "model_line": model_line,
+                    "style_code": style_code,
                     "defer_markdown_until_season": (
                         pricing_result.defer_markdown_until_season
                     ),
@@ -1439,14 +1475,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "measurements_source": current.attributes.get("measurements_source"),
                     "bunjang_category_id": category_id,
                     "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
-                    **(
-                        {
-                            "price_review_required": True,
-                            "price_review_reason": review_reason,
-                        }
-                        if review_reason is not None
-                        else {}
-                    ),
+                    "price_review_required": review_reason is not None,
+                    "price_review_reason": review_reason or "",
                 },
             }
             if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):

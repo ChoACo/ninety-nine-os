@@ -160,7 +160,7 @@ def test_marketplace_json_and_html_parsers_keep_thumbnail_urls() -> None:
                 "pid": "123",
                 "name": query,
                 "price": "120000",
-                "product_image": "https://cdn.example.com/v8.jpg",
+                "productImage": "https://cdn.example.com/v8_w{res}.jpg",
             }
         ],
         query=query,
@@ -196,6 +196,47 @@ def test_marketplace_json_and_html_parsers_keep_thumbnail_urls() -> None:
         gender_target=GenderTarget.UNISEX,
     )
 
-    assert [item.thumbnail_url for item in v8_rows] == ["https://cdn.example.com/v8.jpg"]
+    assert [item.thumbnail_url for item in v8_rows] == [
+        "https://cdn.example.com/v8_w292.jpg"
+    ]
     assert [item.thumbnail_url for item in json_rows] == ["https://cdn.example.com/json.jpg"]
     assert [item.thumbnail_url for item in html_rows] == ["https://cdn.example.com/html.jpg"]
+
+
+def test_bunjang_product_image_template_reaches_visual_similarity_percent(
+    tmp_path: Path,
+) -> None:
+    db = LedgerDatabase(tmp_path / "bunjang-template-rerank.sqlite3")
+    reference_path = tmp_path / "reference.png"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(reference_path)
+    try:
+        listings = _parse_rows(
+            [
+                {
+                    "pid": "123",
+                    "name": "시리즈 자켓",
+                    "price": 120_000,
+                    "productImage": "https://cdn.example.com/product_w{res}.jpg",
+                }
+            ],
+            query="시리즈 자켓",
+            brand="시리즈",
+            category="자켓",
+            gender_target=GenderTarget.UNISEX,
+        )
+        assert listings[0].thumbnail_url.endswith("product_w292.jpg")
+
+        vectors = VisualVectorRepository(db)
+        vectors.upsert_vectors(
+            {thumbnail_vector_key(listings[0].thumbnail_url): np.asarray([1.0, 0.0])},
+            "visual-test-v1",
+        )
+        reranker = VisualMarketReranker(vectors, embedder=_ReferenceOnlyEmbedder())
+        reranked, applied, matched, average = reranker.rerank(reference_path, listings)
+
+        assert applied is True
+        assert matched == 1
+        assert average == pytest.approx(1.0)
+        assert reranked[0].visual_similarity == pytest.approx(1.0)
+    finally:
+        db.close()
