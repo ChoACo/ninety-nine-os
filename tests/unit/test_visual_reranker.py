@@ -118,6 +118,16 @@ def test_price_evidence_dialog_shows_similarity_and_visual_summary() -> None:
             "visual_reranked": True,
             "visual_matched_count": 7,
             "avg_visual_similarity": 0.85,
+            "ai_judge_applied": True,
+            "ai_judge_candidate_count": 10,
+            "ai_judge_kept_count": 7,
+            "ai_judge_rejected_count": 3,
+            "web_anchor_invoked": True,
+            "web_anchor": {
+                "retail_price_krw": 450_000,
+                "used_mid_krw": 240_000,
+                "sources": [{"title": "KREAM", "url": "https://kream.co.kr/products/123"}],
+            },
             "comparables": [
                 {
                     "platform": "bunjang",
@@ -138,6 +148,12 @@ def test_price_evidence_dialog_shows_similarity_and_visual_summary() -> None:
             for index in range(dialog.comparables_table.columnCount())
         ][-1] == "유사도"
         assert dialog.comparables_table.item(0, 4).text() == "85%"
+        assert "AI 매물 검수: 후보 10건 → 동급 7건 채택 (오매칭 3건 제거)" in (
+            dialog.summary_label.text()
+        )
+        assert "웹검색 실측 앵커: 정가 450,000원 · 중고 실측 240,000원 (KREAM)" in (
+            dialog.summary_label.text()
+        )
     finally:
         dialog.close()
         application.processEvents()

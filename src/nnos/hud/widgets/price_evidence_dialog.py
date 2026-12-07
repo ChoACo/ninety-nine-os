@@ -160,6 +160,39 @@ class PriceEvidenceDialog(QDialog):
             source_label = "미확인"
         sample_count = _number(evidence.get("sample_count"))
         sold_count = _number(evidence.get("sold_count"))
+        judge_applied = evidence.get("ai_judge_applied") is True
+        judge_candidates = _number(evidence.get("ai_judge_candidate_count"))
+        judge_kept = _number(evidence.get("ai_judge_kept_count"))
+        judge_rejected = _number(evidence.get("ai_judge_rejected_count"))
+        judge_status = str(evidence.get("ai_judge_status") or "검수 결과 없음")
+        judge_summary = (
+            f"AI 매물 검수: 후보 {judge_candidates}건 → 동급 {judge_kept}건 채택 "
+            f"(오매칭 {judge_rejected}건 제거)"
+            if judge_applied
+            else f"AI 매물 검수: 미적용 ({judge_status}) · 프로그램 후보 유지 {judge_candidates}건"
+        )
+        web_anchor_invoked = evidence.get("web_anchor_invoked") is True
+        web_anchor_value = evidence.get("web_anchor")
+        web_anchor = web_anchor_value if isinstance(web_anchor_value, Mapping) else {}
+        web_source_values = web_anchor.get("sources")
+        web_source_names = (
+            [
+                str(item.get("title") or "").strip()
+                for item in web_source_values
+                if isinstance(item, Mapping) and str(item.get("title") or "").strip()
+            ]
+            if isinstance(web_source_values, list | tuple)
+            else []
+        )
+        web_anchor_summary = (
+            "웹검색 실측 앵커: "
+            "정가 "
+            f"{_money(web_anchor.get('retail_price_krw') or web_anchor.get('resale_new_krw'))} · "
+            f"중고 실측 {_money(web_anchor.get('used_mid_krw'))} "
+            f"({', '.join(web_source_names) if web_source_names else '확인된 출처 없음'})"
+            if web_anchor_invoked
+            else ""
+        )
         recent_count = _number(evidence.get("recent_sold_count"))
         warehouse_count = _number(evidence.get("warehouse_sample_count"))
         warehouse_sold_count = _number(evidence.get("warehouse_sold_count"))
@@ -195,6 +228,8 @@ class PriceEvidenceDialog(QDialog):
                 f"검색 쿼리: {query}",
                 f"사용 플랫폼: {source_label}  ·  표본 {sample_count}건 / "
                 f"판매완료 {sold_count}건 / 최근 90일 {recent_count}건",
+                judge_summary,
+                *([web_anchor_summary] if web_anchor_summary else []),
                 f"로컬 웨어하우스 축적 표본 {warehouse_count}건 · 판매완료 "
                 f"{warehouse_sold_count}건 · 호가대비 실거래율 {ask_ratio_text}",
                 visual_summary,

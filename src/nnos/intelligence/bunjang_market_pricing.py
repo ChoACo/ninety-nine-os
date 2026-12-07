@@ -344,6 +344,12 @@ class BunjangPriceEstimate:
     visual_reranked: bool = False
     visual_matched_count: int = 0
     avg_visual_similarity: float | None = None
+    judge_applied: bool = False
+    judge_status: str = ""
+    judge_candidate_count: int = 0
+    judge_kept_count: int = 0
+    judge_rejected_count: int = 0
+    judge_rejections: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1208,7 +1214,7 @@ def _calculate_statistics(
         round((recommendation_average * RECOMMENDATION_RATIO) / 1_000) * 1_000
     )
     selected_listings = [item for item, _price, _is_sold, _weight in valid_listing_samples]
-    valid_median = statistics.median(valid_prices)
+    valid_median = statistics.median(effective_prices)
     selected_listings.sort(
         key=lambda item: (
             item.visual_similarity is None,
@@ -1255,9 +1261,9 @@ def _calculate_statistics(
         raw_count=len(raw_samples),
         sold_count=sold_count,
         outlier_count=len(cleaned_prices) - len(valid_prices),
-        p25_krw=round(_quantile(valid_prices, 0.25)),
-        p50_krw=round(_quantile(valid_prices, 0.50)),
-        p75_krw=round(_quantile(valid_prices, 0.75)),
+        p25_krw=round(_quantile(effective_prices, 0.25)),
+        p50_krw=round(_quantile(effective_prices, 0.50)),
+        p75_krw=round(_quantile(effective_prices, 0.75)),
         recent_sold_count=sum(
             item.status == ListingStatus.SOLD
             and item.updated_at_ts is not None

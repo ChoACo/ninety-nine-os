@@ -23,6 +23,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps
@@ -212,6 +213,43 @@ PRODUCT_ANALYSIS_SCHEMA: dict[str, Any] = {
         "search_keywords",
         "clean_search_query",
         "ai_suggested_price",
+    ],
+}
+
+WEB_MARKET_ANCHOR_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "retail_price_krw": {"type": ["integer", "null"], "minimum": 0},
+        "resale_new_krw": {"type": ["integer", "null"], "minimum": 0},
+        "used_low_krw": {"type": ["integer", "null"], "minimum": 0},
+        "used_mid_krw": {"type": ["integer", "null"], "minimum": 0},
+        "used_high_krw": {"type": ["integer", "null"], "minimum": 0},
+        "matched_model_name": {"type": "string", "maxLength": 180},
+        "sources": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "title": {"type": "string", "maxLength": 160},
+                    "url": {"type": "string", "maxLength": 2_000},
+                },
+                "required": ["title", "url"],
+            },
+        },
+        "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
+    },
+    "required": [
+        "retail_price_krw",
+        "resale_new_krw",
+        "used_low_krw",
+        "used_mid_krw",
+        "used_high_krw",
+        "matched_model_name",
+        "sources",
+        "confidence",
     ],
 }
 
@@ -1046,6 +1084,7 @@ def _parse_strict_completion(
     response: Mapping[str, Any],
     *,
     role: str,
+    response_schema: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
     """Parse and schema-validate the OpenRouter completion payload."""
     choices = response.get("choices")
@@ -1127,7 +1166,7 @@ def _parse_strict_completion(
             parsed["rarity_class"] = "STANDARD"
         parsed = _normalize_visual_condition_fields(parsed)
 
-    validate_against_schema(parsed, role_schema(role))
+    validate_against_schema(parsed, response_schema or role_schema(role))
     if role in {"vision", "anchor", "writing"}:
         parsed = ensure_korean_catalog_copy(parsed)
 
@@ -1368,6 +1407,7 @@ class OpenRouterClient:
         max_images: int = VISION_MAX_IMAGE_COUNT,
         sku_id: str | None = None,
         extra_cache_context: Mapping[str, Any] | str | None = None,
+        response_schema: Mapping[str, Any] | None = None,
         force_refresh: bool = False,
     ) -> OpenRouterCallResult:
         """Execute a role call enforcing ``cache -> acquire_lease -> HTTP -> settle/release``."""
@@ -1378,7 +1418,11 @@ class OpenRouterClient:
         resolved_bucket = (
             BudgetBucket(bucket) if bucket is not None else resolve_default_bucket(validated_role)
         )
-        schema = role_schema(validated_role)
+        schema = (
+            dict(response_schema)
+            if response_schema is not None
+            else role_schema(validated_role)
+        )
         images = select_vision_images(images, limit=max(0, max_images))
 
         image_sha256s = [img.sha256_hex for img in images]
@@ -1393,6 +1437,8 @@ class OpenRouterClient:
             combined_extra["references"] = ref_context
         if extra_cache_context is not None:
             combined_extra["caller_context"] = extra_cache_context
+        if response_schema is not None:
+            combined_extra["response_schema"] = schema
 
         cache_key = compute_cache_key(
             role=validated_role,
@@ -1574,6 +1620,7 @@ class OpenRouterClient:
                 parsed_json, annotations = _parse_strict_completion(
                     response,
                     role=validated_role,
+                    response_schema=schema if response_schema is not None else None,
                 )
             except (KeyError, IndexError, TypeError, ValueError) as parse_exc:
                 # HTTP 200 succeeded (tokens billed), but JSON invalid -> settle cost, do NOT cache
@@ -1681,6 +1728,76 @@ class OpenRouterClient:
             "condition_notes": merged_notes,
         }
 
+    def lookup_web_market_anchor(
+        self,
+        *,
+        brand: str,
+        model_line: str = "",
+        style_code: str = "",
+        category: str = "",
+        gender_target: str = "",
+        cache: object | None = None,
+        sku_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Use governed web search to retrieve cited new/used price anchors.
+
+        This is intentionally opt-in: the pricing service decides whether the
+        domestic sample count and missing premium retail anchor justify a call.
+        Network, budget, schema, and cache failures all return ``None``.
+        """
+        from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
+
+        cache_repo = cache if isinstance(cache, AiPricingCacheRepository) else None
+        cache_key = AiPricingCacheRepository.web_anchor_key(
+            brand=brand,
+            model_line=model_line,
+            style_code=style_code,
+            category=category,
+            gender_target=gender_target,
+        )
+        try:
+            cached = cache_repo.get_web_anchor(cache_key) if cache_repo is not None else None
+            if cached is not None:
+                return _normalize_web_market_anchor(cached)
+            prompt = (
+                "웹 검색으로 아래 상품과 정확히 일치하는 모델의 국내 신품 정가/KREAM 새상품가와 "
+                "중고 실거래/매물 가격을 확인하세요. 검색 결과 스니펫 또는 출처 페이지에 실제 KRW "
+                "가격 근거가 보일 때만 해당 숫자를 반환하고, 확인되지 않은 가격 필드는 반드시 "
+                "null입니다. "
+                "신품 가격과 중고 가격을 혼동하지 말고, 일반 라인이나 동명이인 상품의 가격을 "
+                "섞지 마세요. "
+                "품번이 있으면 품번 일치를 최우선으로 확인하세요. 최대 5개 근거 출처의 제목과 "
+                "실제 URL을 "
+                "반환하고 추측 URL을 만들지 마세요. confidence는 근거 강도입니다.\n상품: "
+                + json.dumps(
+                    {
+                        "brand": brand,
+                        "model_line": model_line,
+                        "style_code": style_code,
+                        "category": category,
+                        "gender_target": gender_target,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            result = self.call_role(
+                "anchor",
+                prompt,
+                allow_web_plugin=True,
+                max_tokens=700,
+                sku_id=sku_id,
+                extra_cache_context={"ai_pricing_cache_key": cache_key},
+                response_schema=WEB_MARKET_ANCHOR_SCHEMA,
+            )
+            anchor = _normalize_web_market_anchor(result.data)
+            if cache_repo is not None:
+                cache_repo.save_web_anchor(cache_key, anchor)
+            return anchor
+        except Exception:
+            return None
+
+
     def classify_shots(
         self,
         paths: Sequence[str | Path],
@@ -1766,3 +1883,49 @@ class OpenRouterClient:
                         model=result.model,
                     )
         return classified
+
+
+def _normalize_web_market_anchor(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Reject malformed numeric fields and any price result without citations."""
+    price_keys = (
+        "retail_price_krw",
+        "resale_new_krw",
+        "used_low_krw",
+        "used_mid_krw",
+        "used_high_krw",
+    )
+    normalized: dict[str, Any] = {
+        key: (
+            raw
+            if isinstance((raw := value.get(key)), int)
+            and not isinstance(raw, bool)
+            and raw > 0
+            else None
+        )
+        for key in price_keys
+    }
+    sources_value = value.get("sources")
+    sources: list[dict[str, str]] = []
+    if isinstance(sources_value, list | tuple):
+        for item in sources_value[:5]:
+            if not isinstance(item, Mapping):
+                continue
+            title = str(item.get("title") or "").strip()[:160]
+            url = str(item.get("url") or "").strip()[:2_000]
+            parsed_url = urlparse(url)
+            if title and parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
+                sources.append({"title": title, "url": url})
+    confidence = str(value.get("confidence") or "LOW").upper()
+    if confidence not in {"HIGH", "MEDIUM", "LOW"}:
+        confidence = "LOW"
+    if not sources:
+        normalized.update({key: None for key in price_keys})
+        confidence = "LOW"
+    normalized.update(
+        {
+            "matched_model_name": str(value.get("matched_model_name") or "")[:180],
+            "sources": sources,
+            "confidence": confidence,
+        }
+    )
+    return normalized

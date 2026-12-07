@@ -6,6 +6,10 @@ from uuid import uuid4
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
 from nnos.domain.enums import ChannelCode
 from nnos.domain.normalization import enforce_audience_guardrail
+from nnos.intelligence.comparable_judge import (
+    ComparableJudge,
+    lookup_web_market_anchor_if_needed,
+)
 from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
     IGNORED_FOLDER_NAMES,
@@ -16,6 +20,7 @@ from nnos.intelligence.openrouter_lookbook import (
     normalize_lookbook_jpeg,
 )
 from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
+from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
@@ -1270,6 +1275,21 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             except Exception as exc:
                 logger.debug("Retail price anchor unavailable: %s", exc)
                 retail_price = None
+
+            ai_pricing_cache = AiPricingCacheRepository(self.db)
+            judge_result = ComparableJudge(
+                getattr(self, "openrouter_client", None), ai_pricing_cache
+            ).review_estimate(
+                market_estimate,
+                brand=brand,
+                model_line=model_line,
+                style_code=style_code,
+                category=category,
+                gender_target=str(
+                    data.get("gender_target") or current.gender_target.value
+                ),
+            )
+            market_estimate = judge_result.estimate
             resolved_tier = resolve_market_tier(
                 brand=brand,
                 p50_krw=market_estimate.p50_krw,
@@ -1277,6 +1297,51 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 sample_count=market_estimate.sample_count,
                 ai_market_tier=ai_market_tier,
             )
+
+            web_anchor, web_anchor_invoked = lookup_web_market_anchor_if_needed(
+                getattr(self, "openrouter_client", None),
+                domestic_sample_count=market_estimate.sample_count,
+                market_tier=resolved_tier,
+                style_code=style_code,
+                model_line=model_line,
+                retail_price_krw=retail_price,
+                brand=brand,
+                category=category,
+                gender_target=str(data.get("gender_target") or current.gender_target.value),
+                cache=ai_pricing_cache,
+                sku_id=sku_id,
+            )
+
+            anchor_confidence = str((web_anchor or {}).get("confidence") or "").upper()
+            anchor_sources_value = (web_anchor or {}).get("sources")
+            anchor_has_sources = isinstance(anchor_sources_value, list | tuple) and any(
+                isinstance(source, dict)
+                and str(source.get("url") or "").startswith(("http://", "https://"))
+                for source in anchor_sources_value
+            )
+            anchor_is_trusted = anchor_confidence in {"HIGH", "MEDIUM"} and anchor_has_sources
+            if retail_price is None and anchor_is_trusted:
+                for retail_key in ("retail_price_krw", "resale_new_krw"):
+                    candidate_price = (web_anchor or {}).get(retail_key)
+                    if (
+                        isinstance(candidate_price, int)
+                        and not isinstance(candidate_price, bool)
+                        and candidate_price > 0
+                    ):
+                        retail_price = candidate_price
+                        break
+            used_mid_value = (web_anchor or {}).get("used_mid_krw")
+            web_used_market_price = (
+                used_mid_value
+                if market_estimate.sample_count < 3
+                and anchor_is_trusted
+                and isinstance(used_mid_value, int)
+                and not isinstance(used_mid_value, bool)
+                and used_mid_value > 0
+                else None
+            )
+            pricing_fallback_krw = web_used_market_price or llm_price_krw
+
             learning = SalesPricingLearner(self.db).learn(
                 brand=brand,
                 category=category,
@@ -1284,7 +1349,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 market_price_krw=(
                     market_estimate.p50_krw
                     or market_estimate.median_krw
-                    or llm_price_krw
+                    or pricing_fallback_krw
                 ),
             )
             pricing_result = calculate_price_v2(
@@ -1297,7 +1362,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 visual_condition_grade=visual_grade,
                 market_tier=ai_market_tier,
                 garment_season=garment_season,
-                llm_price_krw=llm_price_krw,
+                llm_price_krw=pricing_fallback_krw,
                 retail_price_krw=retail_price,
                 learned_multiplier=learning.learned_multiplier,
                 learned_sample_count=learning.sample_count,
@@ -1331,6 +1396,17 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "p75_krw": market_estimate.p75_krw,
                 "recent_sold_count": market_estimate.recent_sold_count,
                 "sample_count": market_estimate.sample_count,
+                "ai_judge_applied": market_estimate.judge_applied,
+                "ai_judge_status": market_estimate.judge_status,
+                "ai_judge_candidate_count": market_estimate.judge_candidate_count,
+                "ai_judge_kept_count": market_estimate.judge_kept_count,
+                "ai_judge_rejected_count": market_estimate.judge_rejected_count,
+                "ai_judge_rejections": [
+                    dict(item) for item in market_estimate.judge_rejections
+                ],
+                "web_anchor_invoked": web_anchor_invoked,
+                "web_anchor": web_anchor or {},
+                "web_used_market_price_krw": web_used_market_price,
                 "sold_count": market_estimate.sold_count,
                 "ask_to_sold_ratio": market_estimate.ask_to_sold_ratio,
                 "warehouse_sample_count": market_estimate.warehouse_sample_count,
@@ -1389,6 +1465,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             review_reason: str | None = None
             if pricing_result.retail_anchor_warning:
                 review_reason = pricing_result.retail_anchor_warning
+            elif (
+                market_estimate.judge_applied
+                and market_estimate.judge_kept_count == 0
+                and web_used_market_price is None
+            ):
+                review_reason = (
+                    "AI 매물 검수 후 동급 표본 0건이며 확인 가능한 웹검색 중고 실측가가 없어 "
+                    "수동 검토가 필요합니다."
+                )
             elif (
                 isinstance(previous_price, int)
                 and previous_price >= 30_000
