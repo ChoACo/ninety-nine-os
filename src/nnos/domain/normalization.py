@@ -372,11 +372,14 @@ def enforce_audience_guardrail(
     size: object = "",
     evidence: Iterable[object] = (),
     measurements: Mapping[str, Any] | None = None,
+    manual_locked_fields: Iterable[str] = (),
 ) -> tuple[str, str]:
     """Correct unsupported KIDS classifications while preserving explicit labels."""
 
     target = str(getattr(gender_target, "value", gender_target) or "MEN").upper().strip()
     category_text = str(category or "").strip()
+    if "gender_target" in set(manual_locked_fields):
+        return target, category_text
     evidence_text = " ".join(str(item or "") for item in evidence)
     combined = _KIDS_MASK_RE.sub(" ", f"{brand} {size} {evidence_text}").upper()
     explicit_kids = bool(
@@ -388,6 +391,9 @@ def enforce_audience_guardrail(
             r"\b(?:S|M|L|XL)\s*\(\s*(?:7|8|10|12|14|16|18|20)"
             r"(?:\s*[-~]\s*\d{1,2})?\s*\)|"
             r"(?<!\d)(?:100|110|120|130|140|150|155)\s*CM\b|"
+            r"(?<!\d)(?:158\s*[-–~]\s*170|100\s*[-–~]\s*160)\s*CM\b|"
+            r"(?<!\d)100\s*호\s*[-~～]\s*160\s*호|"
+            r"\b\d{1,2}\s*[-–~]\s*\d{1,2}\s*Y(?:RS?)?\b|"
             r"(?<!\d)(?:120|130|140|150)(?!\d)",
             combined,
             re.I,
@@ -760,6 +766,8 @@ __all__ = [
     "canonical_brand",
     "enforce_size_measurement_evidence",
     "enforce_audience_guardrail",
+    "is_size_exempt_category",
+    "_waist_cm_to_inches",
     "fold_latin_diacritics",
     "is_luxury_brand",
     "normalize_size",

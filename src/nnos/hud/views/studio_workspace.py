@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,7 +109,7 @@ class _StudioBatchResult:
 
 @dataclass(frozen=True, slots=True)
 class _AnalysisBatchResult:
-    """Per-SKU outcomes for a sequential AI analysis batch."""
+    """Per-SKU outcomes for a parallel AI analysis batch."""
 
     completed_sku_ids: tuple[str, ...]
     failures: tuple[tuple[str, str], ...]
@@ -2105,21 +2106,26 @@ class StudioWorkspace(QWidget):
         def analyze(progress: ProgressReporter) -> _AnalysisBatchResult:
             completed: list[str] = []
             failures: list[tuple[str, str]] = []
-            for index, sku_id in enumerate(sku_ids, start=1):
+
+            def analyze_one(sku_id: str) -> tuple[str, str | None]:
                 self.sku_progress.emit(sku_id, "AI 분석 중...")
                 try:
-                    progress(
-                        index - 1,
-                        len(sku_ids),
-                        f"AI 분석 중... ({index}/{len(sku_ids)})",
-                    )
                     command((sku_id,))
-                    completed.append(sku_id)
-                    self.sku_analysis_saved.emit(sku_id)
+                    return sku_id, None
                 except Exception as exc:
-                    failures.append((sku_id, f"{type(exc).__name__}: {exc}"))
+                    return sku_id, f"{type(exc).__name__}: {exc}"
                 finally:
                     self.sku_progress.emit(sku_id, "")
+
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nnos-analysis") as pool:
+                futures = [pool.submit(analyze_one, sku_id) for sku_id in sku_ids]
+                for index, future in enumerate(as_completed(futures), start=1):
+                    sku_id, error = future.result()
+                    if error is None:
+                        completed.append(sku_id)
+                        self.sku_analysis_saved.emit(sku_id)
+                    else:
+                        failures.append((sku_id, error))
                     progress(
                         index,
                         len(sku_ids),

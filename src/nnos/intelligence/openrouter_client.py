@@ -1328,6 +1328,7 @@ class OpenRouterClient:
         max_images: int = VISION_MAX_IMAGE_COUNT,
         sku_id: str | None = None,
         extra_cache_context: Mapping[str, Any] | str | None = None,
+        force_refresh: bool = False,
     ) -> OpenRouterCallResult:
         """Execute a role call enforcing ``cache -> acquire_lease -> HTTP -> settle/release``."""
         validated_role = validate_role(role)
@@ -1361,7 +1362,7 @@ class OpenRouterClient:
         )
 
         # Step 1: Mandatory local SQLite cache lookup ($0 API cost on hit)
-        hit = self._governor.lookup_cache(
+        hit = None if force_refresh else self._governor.lookup_cache(
             cache_key,
             role=validated_role,
             bucket=resolved_bucket,

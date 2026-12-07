@@ -17,6 +17,7 @@ from nnos.domain.categories import (
     resolve_category_id,
 )
 from nnos.domain.normalization import (
+    _waist_cm_to_inches,
     canonical_brand,
     enforce_audience_guardrail,
     enforce_size_measurement_evidence,
@@ -189,6 +190,33 @@ def test_guardrail_preserves_genuine_kids_labels(
         enforce_audience_guardrail(target, category, brand=brand, size=size, evidence=evidence)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("size", "evidence"),
+    [("13-15YRS", ()), ("", ("158-170CM 13-15YRS",)), ("", ("100호~160호",))],
+)
+def test_kids_size_evidence_overrides_unisex_llm_output(
+    size: str, evidence: tuple[str, ...]
+) -> None:
+    assert enforce_audience_guardrail(
+        "UNISEX", "니트", size=size, evidence=evidence
+    ) == ("KIDS", "니트")
+
+
+def test_manual_gender_lock_overrides_kids_evidence() -> None:
+    assert enforce_audience_guardrail(
+        "UNISEX",
+        "니트",
+        size="13-15YRS",
+        manual_locked_fields={"gender_target"},
+    ) == ("UNISEX", "니트")
+
+
+def test_accessory_size_exemption_and_waist_centimeter_conversion() -> None:
+    assert is_size_exempt_category("가방/백팩") is True
+    assert _waist_cm_to_inches("82") == "32"
+    assert normalize_size("허리 82cm", category="바지") == "32"
 
 
 @pytest.mark.parametrize(

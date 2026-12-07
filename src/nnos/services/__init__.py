@@ -141,6 +141,7 @@ from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sale_outcome_repo import SaleOutcome, SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.ledger.vision_cache_repo import VisionCacheRepository
 from nnos.lifecycle.media_archiver import StorageLifecycleManager
 from nnos.media.working_master import (
     MediaVaultMaintenance,
@@ -475,6 +476,7 @@ __all__ = [
     'UTC',
     'WakeCatchUpScheduler',
     'WebCDPTransport',
+    'VisionCacheRepository',
     '_BUNJANG_FOLDER_NAME',
     '_BUNJANG_IMAGE_SUFFIXES',
     '_MANUAL_SALE_CHANNEL_MAP',

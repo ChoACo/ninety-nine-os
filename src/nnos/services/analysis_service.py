@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
+from nnos.domain.normalization import enforce_audience_guardrail
 from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
     IGNORED_FOLDER_NAMES,
@@ -41,6 +43,7 @@ from . import (
     SkuRepository,
     SkuState,
     StudioFolderImportResult,
+    VisionCacheRepository,
     _catalog_title,
     _live_market_pricing_disabled,
     _sha256_path,
@@ -677,6 +680,10 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
 
         repository = SkuRepository(self.db)
         with self.db.write_transaction():
+            if "brand" in manually_changed:
+                VisionCacheRepository(self.db).learn_brand_alias(
+                    current.brand, fields.get("brand", "")
+                )
             updated = repository.update_sku(
                 sku_id,
                 expected_lock_version=expected_lock_version,
@@ -686,11 +693,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             refreshed = repository.get_sku(sku_id)
             return refreshed or updated
 
-    def analyze_sku(self, sku_id: str) -> tuple[str, ...]:
+    def analyze_sku(
+        self, sku_id: str, *, force_refresh: bool = False
+    ) -> tuple[str, ...]:
         """Analyze one SKU through the same learned-pricing path as the studio batch."""
-        return self.analyze_studio_skus((sku_id,))
+        return self.analyze_studio_skus((sku_id,), force_refresh=force_refresh)
 
-    def analyze_studio_skus(self, sku_ids: tuple[str, ...]) -> tuple[str, ...]:
+    def analyze_studio_skus(
+        self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
+    ) -> tuple[str, ...]:
         """Classify missing shots cheaply, then run budget-governed catalog analysis."""
         if self.openrouter_client is None:
             raise RuntimeError("OpenRouter API 키를 설정한 뒤 분석을 실행하세요.")
@@ -898,13 +909,29 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     )
                     for index in select_vision_image_indices(shot_types)
                 ]
-                facts = [{"shot_type": item.shot_type.value} for item in originals]
+                facts = [
+                    {"shot_type": item.shot_type.value, "ocr": item.local_ocr_text}
+                    for item in originals
+                ]
 
-            response = self.openrouter_client.call_role(
-                "writing",
-                KOREAN_COPY_REQUIREMENT
-                + lock_prompt
-                + (
+            vision_cache = VisionCacheRepository(self.db)
+            model_name = NORMAL_ROLE_MODELS["writing"]
+            locked_cache_values = {
+                name: locked_values[name] for name in sorted(locked_fields)
+            }
+            image_hashes = [payload.sha256_hex for payload in payloads]
+            vision_cache_key = vision_cache.make_cache_key(
+                model_name, image_hashes, locked_cache_values
+            )
+            cached_analysis = (
+                None if force_refresh else vision_cache.get_analysis(vision_cache_key)
+            )
+            if cached_analysis is None:
+                response = self.openrouter_client.call_role(
+                    "writing",
+                    KOREAN_COPY_REQUIREMENT
+                    + lock_prompt
+                    + (
                     " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
                     "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
                     "체크 패턴 등 외관보다 절대 우선하세요. "
@@ -927,27 +954,33 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "그 외는 NON_MAINSTREAM으로 분류하고, 확인 근거가 부족하면 과장하지 마세요. "
                     "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
                     "한국어 품목으로 작성하세요.\n"
+                    )
+                    + str(facts),
+                    bucket=analysis_bucket,
+                    images=payloads,
+                    max_tokens=1_200,
+                    sku_id=sku_id,
+                    extra_cache_context={"studio_review": True},
+                    force_refresh=force_refresh,
                 )
-                + str(facts),
-                bucket=analysis_bucket,
-                images=payloads,
-                max_tokens=1_200,
-                sku_id=sku_id,
-                extra_cache_context={"studio_review": True},
-            )
+                response_data = response.data
+                usage_id = response.usage_id
+                vision_cache.save_analysis(
+                    cache_key=vision_cache_key,
+                    model_name=model_name,
+                    image_sha256_sequence=image_hashes,
+                    locked_fields=locked_cache_values,
+                    payload=response_data,
+                )
+            else:
+                response_data = cached_analysis
+                usage_id = "vision_analysis_cache"
             data = enforce_size_measurement_evidence(
-                ensure_korean_catalog_copy(response.data)
+                ensure_korean_catalog_copy(response_data)
             )
             label_ocr_text = " ".join(
                 str(fact.get("ocr") or "") for fact in facts if fact.get("ocr")
             )
-            if "gender_target" not in locked_fields and re.search(
-                r"(?<![A-Z0-9])(?:YRS?|\d{1,2}\s*-\s*\d{1,2}\s*Y|"
-                r"\d{3}\s*-\s*\d{3}\s*CM|140|150|160|BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
-                r"(?![A-Z0-9])",
-                label_ocr_text.upper(),
-            ):
-                data["gender_target"] = "KIDS"
             if "brand" not in locked_fields and re.search(
                 r"(?:목|브랜드)?택.{0,12}(?:찢어|찢김|훼손).{0,12}"
                 r"(?:판독\s*불가|읽을\s*수\s*없|글자.{0,5}(?:안\s*보|확인\s*불가))",
@@ -975,11 +1008,40 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data["size"] = current.size
             if "category" in locked_fields:
                 data["category"] = current.category
+            locked_category = str(data.get("category") or current.category)
+            evidence = [
+                *facts,
+                *[
+                    str(value)
+                    for value in (
+                        label_ocr_text,
+                        current.title,
+                        data.get("size"),
+                        response_data.get("size"),
+                    )
+                ],
+            ]
+            guarded_gender, guarded_category = enforce_audience_guardrail(
+                data.get("gender_target") or current.gender_target,
+                locked_category,
+                brand=data.get("brand") or current.brand,
+                size=data.get("size") or current.size,
+                evidence=evidence,
+                manual_locked_fields=locked_fields,
+            )
+            data["gender_target"] = guarded_gender
+            data["category"] = (
+                current.category if "category" in locked_fields else guarded_category
+            )
             price = data.get("ai_suggested_price")
+            learned_brand = vision_cache.match_learned_brand(
+                data.get("brand"), label_ocr_text
+            )
             brand = (
                 current.brand
                 if "brand" in locked_fields
-                else canonical_brand(str(data.get("brand") or current.brand))
+                else learned_brand
+                or canonical_brand(str(data.get("brand") or current.brand))
             )
             category = (
                 current.category
@@ -1251,25 +1313,26 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
                 fields["base_list_price_krw"] = suggested_price
                 fields["band_list_price_krw"] = suggested_price
-            repository.update_sku(
-                sku_id, expected_lock_version=current.lock_version, **fields
-            )
-            repository.mark_bunjang_sync_dirty(
-                sku_id,
-                ("title", "price", "description", "tags", "category", "brand"),
-            )
-            current = repository.get_sku(sku_id)
-            if current is not None and current.state == SkuState.PHOTOGRAPHED:
-                self.unit_of_work.transition_sku_state(
-                    sku_id,
-                    SkuState.ANALYZED,
-                    event_type="SKU_ANALYZED",
-                    actor="studio_workspace",
-                    payload={
-                        "bucket": analysis_bucket.value,
-                        "usage_id": response.usage_id,
-                    },
+            with self.db.write_transaction():
+                repository.update_sku(
+                    sku_id, expected_lock_version=current.lock_version, **fields
                 )
+                repository.mark_bunjang_sync_dirty(
+                    sku_id,
+                    ("title", "price", "description", "tags", "category", "brand"),
+                )
+                current = repository.get_sku(sku_id)
+                if current is not None and current.state == SkuState.PHOTOGRAPHED:
+                    self.unit_of_work.transition_sku_state(
+                        sku_id,
+                        SkuState.ANALYZED,
+                        event_type="SKU_ANALYZED",
+                        actor="studio_workspace",
+                        payload={
+                            "bucket": analysis_bucket.value,
+                            "usage_id": usage_id,
+                        },
+                    )
             updated_ids.append(sku_id)
         return tuple(updated_ids)
 

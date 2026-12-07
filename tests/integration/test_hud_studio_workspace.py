@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from typing import Any
 
@@ -997,6 +998,82 @@ def test_gpu_dependency_error_falls_back_to_openrouter_for_studio_analysis(
     assert runtime.openrouter_client.calls[0]["bucket"] == BudgetBucket.INTAKE
 
 
+def test_same_studio_images_reuse_vision_analysis_cache(
+    ledger_db: LedgerDatabase, tmp_path: Path
+) -> None:
+    photo = _write_photo(tmp_path / "studio-cache.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "VISION-CACHE", (photo,))
+
+    class OpenRouter:
+        calls = 0
+
+        def call_role(self, _role: str, _prompt: str, **_kwargs: object) -> SimpleNamespace:
+            self.calls += 1
+            return SimpleNamespace(
+                data={
+                    "brand": "DAKS",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "UNISEX",
+                    "condition": "사용감 적음",
+                    "visual_condition_grade": "A",
+                    "condition_signals": [],
+                    "garment_season": "ALL_SEASON",
+                    "market_tier": "MAINSTREAM",
+                    "material": "",
+                    "measurement_source": "none",
+                    "item_comment": "무난한 실루엣의 코트입니다.",
+                    "styling": "",
+                    "ai_suggested_price": 42_000,
+                },
+                usage_id=f"usage-{self.calls}",
+            )
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.use_local_siglip = False
+    runtime.openrouter_client = OpenRouter()
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
+
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+    assert runtime.analyze_studio_skus((sku_id,)) == (sku_id,)
+    assert runtime.openrouter_client.calls == 1
+    assert runtime.analyze_studio_skus((sku_id,), force_refresh=True) == (sku_id,)
+    assert runtime.openrouter_client.calls == 2
+
+
+def test_manual_brand_correction_learns_the_previous_brand_alias(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_photographed_sku(ledger_db, "BRAND-ALIAS-LEARNING")
+    repository = SkuRepository(ledger_db)
+    current = repository.get_sku(sku_id)
+    assert current is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=current.lock_version,
+        brand="DAKS",
+    )
+    current = repository.get_sku(sku_id)
+    assert current is not None
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    corrected = runtime.save_studio_sku(
+        sku_id,
+        current.lock_version,
+        {"brand": "헤지스 / HAZZYS"},
+    )
+
+    assert corrected.brand == "헤지스 / HAZZYS"
+    from nnos.ledger.vision_cache_repo import VisionCacheRepository
+
+    assert VisionCacheRepository(ledger_db).match_learned_brand("DAKS") == (
+        "헤지스 / HAZZYS"
+    )
+
+
 def test_studio_analysis_preserves_manually_locked_brand_and_gender(
     ledger_db: LedgerDatabase, tmp_path: Path
 ) -> None:
@@ -1907,12 +1984,22 @@ def test_analysis_batch_isolates_sku_errors_and_refreshes_saved_review_data(
     )
     repository = SkuRepository(ledger_db)
     processed: list[str] = []
+    active = 0
+    peak_active = 0
+    active_lock = Lock()
     popups: list[str] = []
 
     def analyze(batch: tuple[str, ...]) -> tuple[str, ...]:
+        nonlocal active, peak_active
         sku_id = batch[0]
         processed.append(sku_id)
+        with active_lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        time.sleep(0.03)
         if sku_id == sku_ids[1]:
+            with active_lock:
+                active -= 1
             raise RuntimeError("analysis unavailable")
         current = repository.get_sku(sku_id)
         assert current is not None
@@ -1937,6 +2024,8 @@ def test_analysis_batch_isolates_sku_errors_and_refreshes_saved_review_data(
                 },
             },
         )
+        with active_lock:
+            active -= 1
         return (sku_id,)
 
     monkeypatch.setattr(  # type: ignore[attr-defined]
@@ -1963,8 +2052,9 @@ def test_analysis_batch_isolates_sku_errors_and_refreshes_saved_review_data(
     workspace._run_analysis(sku_ids)
     _wait_for_background_task(workspace)
 
-    assert processed == list(sku_ids)
-    assert [sku_id for sku_id, _title in realtime] == [sku_ids[0], sku_ids[2]]
+    assert set(processed) == set(sku_ids)
+    assert {sku_id for sku_id, _title in realtime} == {sku_ids[0], sku_ids[2]}
+    assert peak_active >= 2
     assert all("분석 완료" in title for _sku_id, title in realtime)
     assert workspace.inventory_cards[sku_ids[0]].title_label.text().startswith("분석 완료")
     assert workspace.inventory_cards[sku_ids[2]].title_label.text().startswith("분석 완료")
