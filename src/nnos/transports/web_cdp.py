@@ -128,12 +128,21 @@ class ChromeProcessLauncher(Protocol):
         """Spawn detached dedicated Chrome process and return its PID if available."""
         ...
 
+    def terminate(self, pid: int) -> None:
+        """Request termination of a Chrome process tree started by this launcher."""
+        ...
+
+    def kill(self, pid: int) -> None:
+        """Force termination of a Chrome process tree started by this launcher."""
+        ...
+
 
 class DefaultChromeProcessLauncher:
     """Standard Windows/desktop Google Chrome locator and detached spawner."""
 
     def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
         self._environ = environ
+        self._processes: dict[int, subprocess.Popen[bytes]] = {}
 
     def resolve_chrome_path(self) -> Path:
         env = os.environ if self._environ is None else self._environ
@@ -157,7 +166,37 @@ class DefaultChromeProcessLauncher:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        self._processes[proc.pid] = proc
         return proc.pid
+
+    def terminate(self, pid: int) -> None:
+        proc = self._processes.get(pid)
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        elif proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    def is_running(self, pid: int) -> bool:
+        """Return whether the Chrome root process started by this launcher is alive."""
+        proc = self._processes.get(pid)
+        return proc is not None and proc.poll() is None
+
+    def kill(self, pid: int) -> None:
+        proc = self._processes.get(pid)
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        elif proc is not None and proc.poll() is None:
+            proc.kill()
 
 
 @runtime_checkable
@@ -217,6 +256,14 @@ class CdpBrowserHandle(Protocol):
         params: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a browser-level CDP command (``Browser.getVersion``, ``Browser.close``)."""
+        ...
+
+    def send_page_cdp(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a page-target CDP command on the primary page."""
         ...
 
     def disconnect(self) -> None:
@@ -324,6 +371,24 @@ class _PlaywrightBrowserAdapter:
             except Exception:
                 pass
 
+    def send_page_cdp(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pages = [page for page in self._primary_context().pages if not page.is_closed()]
+        if not pages:
+            raise TransportConnectionError("전면 표시할 CDP 페이지가 없습니다.")
+        session = self._primary_context().new_cdp_session(pages[0])
+        try:
+            result = session.send(method, dict(params or {}))
+            return dict(result) if isinstance(result, Mapping) else {}
+        finally:
+            try:
+                session.detach()
+            except Exception:
+                pass
+
     def disconnect(self) -> None:
         if self._disconnected:
             return
@@ -409,7 +474,13 @@ def build_chrome_launch_arguments(
         "--no-default-browser-check",
     ]
     if background:
-        arguments.extend(["--headless=new", "--window-size=1440,1000"])
+        arguments.extend(
+            [
+                "--window-position=-32000,-32000",
+                "--window-size=1280,900",
+                "--start-minimized",
+            ]
+        )
     for flag in extra_flags:
         cleaned = flag.strip()
         if cleaned:
@@ -497,6 +568,8 @@ class WebCDPTransport:
         self._handle_lock = threading.RLock()
         self._disposed_stale_handles: int = 0
         self._last_launch_arguments: tuple[str, ...] = ()
+        self._chrome_pid: int | None = None
+        self.attention_callback: Callable[[str], None] | None = None
 
     @property
     def kind(self) -> TransportKind:
@@ -572,6 +645,32 @@ class WebCDPTransport:
         ) as lease:
             try:
                 yield lease
+            except Exception as exc:
+                message = str(exc).casefold()
+                validation_failure = any(
+                    marker in message
+                    for marker in (
+                        "찾지 못",
+                        "확인하지 못",
+                        "검증 실패",
+                        "예상 화면",
+                        "locator",
+                        "selector",
+                        "strict mode",
+                        "not found",
+                        "not visible",
+                    )
+                )
+                already_surfaced = "백그라운드 세션을 화면에 표시했습니다" in str(exc)
+                if (
+                    self._channel_name == "bunjang"
+                    and validation_failure
+                    and not already_surfaced
+                ):
+                    self.require_session_attention(
+                        "번개장터 화면 검증에 실패했습니다. 현재 화면을 확인해 주세요."
+                    )
+                raise
             finally:
                 # Playwright's sync API is thread-affine. A completed worker must
                 # not leave its session for the next QThread/button invocation.
@@ -922,7 +1021,7 @@ class WebCDPTransport:
         )
         self._last_launch_arguments = tuple(arguments)
         self._background = use_background
-        self._launcher.spawn(arguments)
+        self._chrome_pid = self._launcher.spawn(arguments)
 
         for _ in range(self._open_poll_attempts):
             verified = self._probe_verified_endpoint()
@@ -1001,13 +1100,120 @@ class WebCDPTransport:
             },
         )
 
+    def _connect_existing_handle(self) -> CdpBrowserHandle:
+        """Attach to an already-running browser without ever launching Chrome."""
+        verified = self._probe_verified_endpoint()
+        if verified is None:
+            raise TransportConnectionError("실행 중인 전용 Chrome CDP 세션이 없습니다.")
+        active = self._active_handle
+        if (
+            active is not None
+            and active.endpoint == verified.endpoint
+            and self._active_thread_id == threading.get_ident()
+        ):
+            try:
+                if active.is_connected():
+                    return active
+            except Exception:
+                pass
+        self._discard_active_handle(count_as_stale=False)
+        handle = self._resolve_connector().connect(
+            verified.endpoint, ws_debugger_url=verified.ws_debugger_url
+        )
+        self._set_active_handle(handle)
+        return handle
+
+    def bring_to_foreground(self) -> None:
+        """Show the existing CDP session without creating a browser process."""
+        verified = self._probe_verified_endpoint()
+        if verified is None:
+            raise TransportConnectionError("전면 표시할 실행 중인 CDP 세션이 없습니다.")
+        handle = self._connect_existing_handle()
+        page_target = next(
+            (item for item in verified.pages if item.get("type") == "page"), None
+        )
+        params = {"targetId": str(page_target["id"])} if page_target else None
+        window = handle.send_browser_cdp("Browser.getWindowForTarget", params)
+        window_id = window.get("windowId")
+        if window_id is None:
+            raise TransportConnectionError("Chrome 창 ID를 확인하지 못했습니다.")
+        handle.send_browser_cdp(
+            "Browser.setWindowBounds",
+            {"windowId": window_id, "bounds": {"windowState": "normal"}},
+        )
+        handle.send_browser_cdp(
+            "Browser.setWindowBounds",
+            {
+                "windowId": window_id,
+                "bounds": {"left": 120, "top": 80, "width": 1280, "height": 900},
+            },
+        )
+        handle.send_page_cdp("Page.bringToFront")
+
+    def send_to_background(self) -> None:
+        """Minimize and move the existing Chrome window off-screen."""
+        verified = self._probe_verified_endpoint()
+        if verified is None:
+            return
+        handle = self._connect_existing_handle()
+        page_target = next(
+            (item for item in verified.pages if item.get("type") == "page"), None
+        )
+        params = {"targetId": str(page_target["id"])} if page_target else None
+        window = handle.send_browser_cdp("Browser.getWindowForTarget", params)
+        window_id = window.get("windowId")
+        if window_id is None:
+            return
+        handle.send_browser_cdp(
+            "Browser.setWindowBounds",
+            {"windowId": window_id, "bounds": {"windowState": "normal"}},
+        )
+        handle.send_browser_cdp(
+            "Browser.setWindowBounds",
+            {
+                "windowId": window_id,
+                "bounds": {"left": -32000, "top": -32000, "width": 1280, "height": 900},
+            },
+        )
+        handle.send_browser_cdp(
+            "Browser.setWindowBounds",
+            {"windowId": window_id, "bounds": {"windowState": "minimized"}},
+        )
+
+    def require_session_attention(self, reason: str) -> None:
+        """Bring a blocked session forward and notify the owning HUD, if present."""
+        try:
+            self.bring_to_foreground()
+        except Exception as exc:
+            logger.warning("Unable to show blocked %s session: %s", self.transport_id, exc)
+        message = f"{reason} · 로그인 또는 화면 확인이 필요해 백그라운드 세션을 화면에 표시했습니다"
+        callback = self.attention_callback
+        if callback is not None:
+            callback(message)
+
     def _has_profile_lock_files(self) -> bool:
         return any((self._profile_dir / name).exists() for name in CHROME_LOCK_FILENAMES)
+
+    def _chrome_process_is_running(self) -> bool:
+        if self._chrome_pid is None:
+            return False
+        is_running = getattr(self._launcher, "is_running", None)
+        if not callable(is_running):
+            return False
+        try:
+            return bool(is_running(self._chrome_pid))
+        except Exception:
+            return True
 
     def close(self) -> None:
         """Flush cookies, send ``Browser.close`` absorbing socket errors, and await lock release."""
         verified = self._probe_verified_endpoint()
-        if verified is None and self._active_handle is None:
+        if (
+            verified is None
+            and self._active_handle is None
+            and not self._has_profile_lock_files()
+            and not self._chrome_process_is_running()
+        ):
             return
 
         handle = self._active_handle
@@ -1040,12 +1246,54 @@ class WebCDPTransport:
 
         self._discard_active_handle(count_as_stale=False)
 
-        for _ in range(self._close_poll_attempts):
-            if self._probe_verified_endpoint() is None and not self._has_profile_lock_files():
+        close_attempts = min(
+            self._close_poll_attempts,
+            max(1, int(5.0 / max(self._close_poll_interval_sec, 0.01))),
+        )
+        for _ in range(close_attempts):
+            if (
+                self._probe_verified_endpoint() is None
+                and not self._has_profile_lock_files()
+                and not self._chrome_process_is_running()
+            ):
                 if self._close_settle_sec > 0:
                     self._sleep_fn(self._close_settle_sec)
+                self._chrome_pid = None
                 return
             self._sleep_fn(self._close_poll_interval_sec)
+
+        terminate = getattr(self._launcher, "terminate", None)
+        kill = getattr(self._launcher, "kill", None)
+        if self._chrome_pid is not None and callable(terminate):
+            try:
+                terminate(self._chrome_pid)
+            except Exception:
+                logger.exception(
+                    "Failed to terminate dedicated Chrome process %s", self._chrome_pid
+                )
+            for _ in range(max(1, int(5.0 / max(self._close_poll_interval_sec, 0.01)))):
+                if (
+                    self._probe_verified_endpoint() is None
+                    and not self._has_profile_lock_files()
+                    and not self._chrome_process_is_running()
+                ):
+                    self._chrome_pid = None
+                    return
+                self._sleep_fn(self._close_poll_interval_sec)
+        if self._chrome_pid is not None and callable(kill):
+            try:
+                kill(self._chrome_pid)
+            except Exception:
+                logger.exception("Failed to kill dedicated Chrome process %s", self._chrome_pid)
+            for _ in range(20):
+                if (
+                    self._probe_verified_endpoint() is None
+                    and not self._has_profile_lock_files()
+                    and not self._chrome_process_is_running()
+                ):
+                    self._chrome_pid = None
+                    return
+                self._sleep_fn(0.1)
 
         raise TransportConnectionError(
             f"전용 크롬 종료 및 프로필 락 해제를 확인하지 못했습니다 ({self.transport_id})."

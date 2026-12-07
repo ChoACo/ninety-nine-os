@@ -112,7 +112,11 @@ from nnos.domain.normalization import (
     normalize_product_title,
 )
 from nnos.transports.base import TransportHealth, TransportKind
-from nnos.transports.web_cdp import CdpPageHandle, WebCDPTransport
+from nnos.transports.web_cdp import (
+    CdpPageHandle,
+    WebCDPTransport,
+    is_blank_or_newtab_url,
+)
 
 IMAGE_BATCH_LIMIT = 500
 IMAGE_BATCH_MAX_BYTES = 35 * 1024 * 1024
@@ -1017,7 +1021,46 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         page = self._raw_page(handle)
         if hasattr(page, "set_default_timeout"):
             page.set_default_timeout(20_000)
+        self._handle_blocked_page_url(str(getattr(page, "url", "")))
+        on = getattr(page, "on", None)
+        if callable(on):
+            on(
+                "framenavigated",
+                lambda frame: self._handle_blocked_page_url(str(getattr(frame, "url", ""))),
+            )
         return page
+
+    def _handle_blocked_page_url(self, url: str) -> None:
+        """Surface login redirects and foreign screens instead of retrying blindly."""
+        if is_blank_or_newtab_url(url):
+            return
+        actual = urlsplit(url)
+        host = (actual.hostname or "").casefold()
+        path = actual.path.casefold()
+        is_login = (
+            host == "accounts.kakao.com"
+            or "/login" in path
+            or "login" in parse_qs(actual.query)
+            or "redirect" in actual.query.casefold() and "login" in actual.query.casefold()
+        )
+        if is_login:
+            reason = "번개장터 로그인 만료 또는 로그인 리다이렉트가 감지되었습니다."
+        else:
+            owns_url = getattr(self.transport, "is_owned_page_url", None)
+            owned = (
+                bool(owns_url(url))
+                if callable(owns_url)
+                else host in {"seller.bunjang.co.kr", "www.bunjang.co.kr", "bunjang.co.kr"}
+            )
+            if not url or owned:
+                return
+            reason = f"번개장터 예상 화면이 아닌 주소가 감지되었습니다: {url}"
+        require_attention = getattr(self.transport, "require_session_attention", None)
+        if callable(require_attention):
+            require_attention(reason)
+        raise RuntimeError(
+            f"{reason} 로그인 또는 화면 확인이 필요해 백그라운드 세션을 화면에 표시했습니다"
+        )
 
     def _page_url(self, page: Any | None) -> str:
         try:

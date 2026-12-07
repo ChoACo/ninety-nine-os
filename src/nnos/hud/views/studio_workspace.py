@@ -1600,6 +1600,18 @@ class StudioWorkspace(QWidget):
                     reasons.append(f"외 {len(failures) - 10}건")
                 if reasons:
                     message += "\n\n실패 사유:\n" + "\n".join(reasons)
+            skipped_details = result.get("skipped_details", ())
+            if isinstance(skipped_details, (tuple, list)) and skipped_details:
+                reasons = [
+                    f"• {self._bunjang_operator_label(str(item.get('sku_id', '')))}: "
+                    f"{item.get('reason', '수동 검수 필요')}"
+                    for item in skipped_details[:10]
+                    if isinstance(item, Mapping)
+                ]
+                if len(skipped_details) > 10:
+                    reasons.append(f"외 {len(skipped_details) - 10}건")
+                if reasons:
+                    message += "\n\n안전 잠금으로 건너뜀:\n" + "\n".join(reasons)
             QMessageBox.information(self, f"{action_label} 완료", message)
 
         self._start_background_task(
@@ -2695,6 +2707,11 @@ class StudioWorkspace(QWidget):
                 self.status_message.emit(message)
         self._task_success_handler = None
 
+    def has_running_task(self) -> bool:
+        """Return whether a background studio/channel operation is still active."""
+        task = self._active_task
+        return task is not None and task.isRunning()
+
     @pyqtSlot(str, str)
     def _apply_sku_progress(self, sku_id: str, stage_label: str) -> None:
         """Show the inline gauge only on the SKU currently being processed."""
@@ -2841,6 +2858,13 @@ class StudioWorkspace(QWidget):
         self.price_evidence_label.setToolTip(
             str(evidence.get("query") or "") if isinstance(evidence, Mapping) else ""
         )
+        if sku.attributes.get("price_review_required") is True:
+            reason = str(
+                sku.attributes.get("price_review_reason") or "고가/가격급락 수동 검수 필요"
+            )
+            self.status_message.emit(
+                f"⚠ {reason} · 가격 확인 후 💾 수정 저장을 눌러 잠금을 해제하세요."
+            )
         self.ai_price_button.setEnabled(self._ai_recommended_price is not None)
         self.price_evidence_button.setEnabled(isinstance(evidence, Mapping))
         self.ai_price_button.setText(

@@ -1065,6 +1065,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         changed: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
+        skipped_details: list[dict[str, str]] = []
         desired_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
         target_listings = [
             listing
@@ -1081,6 +1082,20 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
         for sku_id in selected:
             sku = skus.get_sku(sku_id)
+            if (
+                not hidden
+                and sku is not None
+                and sku.attributes.get("price_review_required") is True
+            ):
+                skipped.append(sku_id)
+                skipped_details.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": "고가/가격급락 수동 검수 필요 "
+                        "(스튜디오에서 확인 후 수정 저장 시 해제)",
+                    }
+                )
+                continue
             targets = by_sku.get(sku_id, [])
             if sku is None or not targets:
                 skipped.append(sku_id)
@@ -1208,6 +1223,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "changed_sku_ids": changed,
             "failed": failed,
             "skipped_sku_ids": skipped,
+            "skipped_details": skipped_details,
             "hidden": hidden,
         }
 
@@ -1657,6 +1673,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         applied: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
+        skipped_details: list[dict[str, str]] = []
         batches: list[tuple[BunjangAdapter, list[BunjangEditItem]]] = []
         outcomes: dict[str, MutationOutcome | str] = {}
         completed_ids: set[str] = set()
@@ -1683,6 +1700,17 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 if listing.channel_code == ChannelCode.BUNJANG
                 and listing.remote_listing_id
             ]
+            if sku is not None and sku.attributes.get("price_review_required") is True:
+                skipped.append(sku_id)
+                skipped_details.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": "고가/가격급락 수동 검수 필요 "
+                        "(스튜디오에서 확인 후 수정 저장 시 해제)",
+                    }
+                )
+                report_done(sku_id)
+                continue
             if sku is None or not sku_listings:
                 skipped.append(sku_id)
                 report_done(sku_id)
@@ -1825,6 +1853,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "applied_sku_ids": applied,
             "failed": failed,
             "skipped_sku_ids": skipped,
+            "skipped_details": skipped_details,
         }
 
     def preview_bunjang_markdowns(self) -> list[dict[str, Any]]:

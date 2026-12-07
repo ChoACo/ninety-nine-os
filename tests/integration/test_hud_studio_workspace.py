@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from datetime import datetime
 from pathlib import Path
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from PyQt6.QtWidgets import (
 import nnos.hud.views.studio_workspace as studio_workspace_module
 from nnos.bootstrap import NnosRuntime, StudioFolderImportResult
 from nnos.config.paths import StorageConfig
-from nnos.domain.entities import LiquidateTransitionCommand
+from nnos.domain.entities import KST, LiquidateTransitionCommand
 from nnos.domain.enums import (
     BudgetBucket,
     ChannelCode,
@@ -1072,6 +1073,89 @@ def test_manual_brand_correction_learns_the_previous_brand_alias(
     assert VisionCacheRepository(ledger_db).match_learned_brand("DAKS") == (
         "헤지스 / HAZZYS"
     )
+
+
+def test_wooyoungmi_price_drop_is_locked_for_studio_review(
+    ledger_db: LedgerDatabase,
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import nnos.services.analysis_service as analysis_service_module
+    from nnos.intelligence.pricing_engine_v2 import calculate_price_v2 as calculate
+
+    photo = _write_photo(tmp_path / "wooyoungmi-front.jpg")
+    sku_id = _create_photographed_sku(ledger_db, "WOOYOUNGMI-PRICE-REVIEW", (photo,))
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    attributes = dict(sku.attributes)
+    attributes["bunjang_remote_price_krw"] = 180_000
+    sku = repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        brand="WOOYOUNGMI",
+        base_list_price_krw=180_000,
+        attributes=attributes,
+    )
+
+    class OpenRouter:
+        def call_role(self, _role: str, _prompt: str, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                data={
+                    "brand": "WOOYOUNGMI",
+                    "category": "코트",
+                    "size": "M",
+                    "gender_target": "MEN",
+                    "title": "우영미 울 코트",
+                    "seo_title": "우영미 울 코트",
+                    "condition": "양호",
+                    "condition_notes": "양호",
+                    "visual_condition_grade": "A",
+                    "condition_signals": [],
+                    "garment_season": "SUMMER",
+                    "market_tier": "HIGH_END",
+                    "color": "",
+                    "material": "울",
+                    "measurements": None,
+                    "measurement_source": "none",
+                    "item_comment": "상태 좋은 코트입니다.",
+                    "styling": "단정하게 연출하기 좋습니다.",
+                    "hashtags": [],
+                    "search_keywords": ["우영미 코트"],
+                    "ai_suggested_price": 64_000,
+                },
+                usage_id="usage-wooyoungmi-price-review",
+            )
+
+    class MarketProvider:
+        def estimate(self, **_kwargs: object) -> BunjangPriceEstimate:
+            return BunjangPriceEstimate()
+
+    original_calculate = calculate
+
+    def calculate_at_fixed_date(**kwargs: object) -> object:
+        kwargs["now"] = datetime(2026, 12, 8, tzinfo=KST)
+        return original_calculate(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        analysis_service_module,
+        "calculate_price_v2",
+        calculate_at_fixed_date,
+    )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)
+    runtime.use_local_siglip = False
+    runtime.retail_price_provider = _NoRetailPriceProvider()  # type: ignore[assignment]
+    runtime.openrouter_client = OpenRouter()
+    runtime.bunjang_price_client = MarketProvider()
+
+    assert runtime.analyze_sku(sku_id) == (sku_id,)
+    analyzed = repository.get_sku(sku_id)
+    assert analyzed is not None
+    assert analyzed.base_list_price_krw == 64_000
+    assert analyzed.attributes["price_review_required"] is True
+    assert "30% 이상 하락" in str(analyzed.attributes["price_review_reason"])
 
 
 def test_studio_analysis_preserves_manually_locked_brand_and_gender(

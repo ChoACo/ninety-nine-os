@@ -2514,6 +2514,53 @@ def test_unhide_batch_uses_real_row_action_and_waits_for_api(
     ]
 
 
+def test_price_review_lock_skips_bulk_unhide_and_push_until_studio_save(
+    ledger_db: Any,
+) -> None:
+    sku_id, _listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="PRICE-REVIEW",
+        status=ListingStatus.DELISTED,
+        remote_id="900000777",
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    attributes = dict(sku.attributes)
+    attributes["price_review_required"] = True
+    attributes["price_review_reason"] = "기존가 180,000원 대비 64,000원 급락"
+    sku = repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        base_list_price_krw=64_000,
+        attributes=attributes,
+    )
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(transport=cast(Any, object())),
+    )
+
+    unhide = runtime.set_bunjang_hidden_batch([sku_id], hidden=False)
+    pushed = runtime.push_bunjang_updates([sku_id])
+    expected_reason = (
+        "고가/가격급락 수동 검수 필요 (스튜디오에서 확인 후 수정 저장 시 해제)"
+    )
+    assert unhide["changed_count"] == 0
+    assert unhide["skipped_count"] == 1
+    assert unhide["skipped_details"] == [{"sku_id": sku_id, "reason": expected_reason}]
+    assert pushed["applied_count"] == 0
+    assert pushed["skipped_count"] == 1
+    assert pushed["skipped_details"] == [{"sku_id": sku_id, "reason": expected_reason}]
+
+    saved = runtime.save_studio_sku(
+        sku_id,
+        sku.lock_version,
+        {"base_list_price_krw": 64_000},
+    )
+    assert saved.attributes["price_review_required"] is False
+    assert "price_review_reason" not in saved.attributes
+
+
 def test_hide_request_already_hidden_repairs_local_state_without_clicking(
     ledger_db: Any,
 ) -> None:

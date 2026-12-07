@@ -204,6 +204,7 @@ class NnosRuntime(
         if not isinstance(transport, WebCDPTransport):
             raise RuntimeError("이 채널은 전용 WebCDP Chrome 로그인을 지원하지 않습니다.")
         opened = transport.open(background=False)
+        transport.bring_to_foreground()
         return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
 
     def set_openrouter_api_key(self, api_key: str) -> None:
@@ -226,12 +227,33 @@ class NnosRuntime(
         roots = self._managed_media_roots()
         return next(root for root in roots if root.name == "media_vault")
 
-    def shutdown(self) -> None:
-        self.gpu_worker.shutdown(wait=True)
+    def close_transports(self) -> None:
+        """Close all registered browser sessions and report any unconfirmed exit."""
+        errors: list[str] = []
         for transport in self.channel_registry.transports():
             close = getattr(transport, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception as exc:
+                    errors.append(f"{getattr(transport, 'transport_id', transport)}: {exc}")
+        if errors:
+            raise RuntimeError(
+                "일부 전용 Chrome 세션 종료를 확인하지 못했습니다: " + "; ".join(errors)
+            )
+
+    def shutdown(self) -> None:
+        errors: list[str] = []
+        try:
+            self.gpu_worker.shutdown(wait=True)
+        except Exception as exc:
+            errors.append(f"GPU worker: {exc}")
+        try:
+            self.close_transports()
+        except Exception as exc:
+            errors.append(str(exc))
+        if errors:
+            raise RuntimeError("안전 종료를 확인하지 못했습니다: " + "; ".join(errors))
         self.db.close()
 
     def run_intake(self, payload: dict[str, Any]) -> object:
@@ -355,6 +377,7 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
                         storage.app_root / "profiles" / channel.value / account_id
                     ),
                     forensics_root=storage.forensics_root,
+                    background=True,
                 )
                 adapter: ChannelAdapter[Any]
                 if channel == ChannelCode.BUNJANG:

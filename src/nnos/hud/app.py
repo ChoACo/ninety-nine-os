@@ -64,6 +64,24 @@ IntakeCommand = Callable[[dict[str, Any]], object]
 ProgressReporter = Callable[[int, int, str], None]
 
 
+class _SessionPrewarmTask(QThread):
+    """Open the default Bunjang session without blocking the HUD startup."""
+
+    completed = pyqtSignal(bool, str, arguments=())
+
+    def __init__(self, transport: object, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._transport = transport
+
+    def run(self) -> None:
+        try:
+            self._transport.open(background=True)  # type: ignore[attr-defined]
+        except Exception as exc:
+            self.completed.emit(False, f"번개장터 백그라운드 세션 예열 실패: {exc}")
+        else:
+            self.completed.emit(True, "번개장터 백그라운드 세션 예열 완료")
+
+
 class _RuntimeTask(QThread):
     """Run a Bunjang runtime operation without blocking the HUD thread."""
 
@@ -93,6 +111,8 @@ class _RuntimeTask(QThread):
 class MissionControlWindow(QMainWindow):
     """Slim master bar and three focused mission-control screens."""
 
+    session_attention = pyqtSignal(str, arguments=())
+
     def __init__(
         self,
         db: LedgerDatabase,
@@ -102,9 +122,11 @@ class MissionControlWindow(QMainWindow):
         catchup_command: CatchupCommand | None = None,
         intake_command: IntakeCommand | None = None,
         shutdown_command: Callable[[], None] | None = None,
+        session_shutdown_command: Callable[[], None] | None = None,
         runtime: NnosRuntime | None = None,
         storage: StorageConfig | None = None,
         show_intake_tab: bool = False,
+        prewarm_cdp: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -117,6 +139,10 @@ class MissionControlWindow(QMainWindow):
         self._catchup_command = catchup_command
         self._intake_command = intake_command
         self._shutdown_command = shutdown_command
+        self._session_shutdown_command = session_shutdown_command
+        self._prewarm_thread: _SessionPrewarmTask | None = None
+        self._session_transport: object | None = None
+        self._session_visible = False
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
         self._auto_sync_last_run: datetime | None = None
@@ -250,6 +276,17 @@ class MissionControlWindow(QMainWindow):
         self._auto_sync_timer.timeout.connect(self._run_auto_sync)
         self._configure_auto_sync(*self.dashboard.auto_sync_settings)
         self.view_model.refresh()
+        self.session_attention.connect(self._on_session_attention)
+        if runtime is not None:
+            adapter = runtime.channel_registry.get(ChannelCode.BUNJANG, "default")
+            transport = adapter.transport
+            if hasattr(transport, "bring_to_foreground"):
+                self._session_transport = transport
+                transport.attention_callback = self.session_attention.emit
+                if prewarm_cdp:
+                    self._prewarm_thread = _SessionPrewarmTask(transport, self)
+                    self._prewarm_thread.completed.connect(self._on_prewarm_completed)
+                    self._prewarm_thread.start()
 
     def _build_master_bar(self) -> QWidget:
         bar = QFrame()
@@ -302,7 +339,40 @@ class MissionControlWindow(QMainWindow):
             button.clicked.connect(lambda _checked=False, i=index: self._select_view(i))
             self.nav_buttons.append(button)
             layout.addWidget(button)
+        self.session_button = QPushButton("🖥 세션 보기 / 숨기기")
+        self.session_button.setFixedHeight(36)
+        self.session_button.clicked.connect(self._toggle_session_visibility)
+        layout.addWidget(self.session_button)
         return bar
+
+    def _set_session_visible(self, visible: bool) -> None:
+        self._session_visible = visible
+        self.session_button.setText(
+            "🖥 세션 숨기기" if visible else "🖥 세션 보기 / 숨기기"
+        )
+
+    def _toggle_session_visibility(self) -> None:
+        transport = self._session_transport
+        if transport is None:
+            self._show_error("번개장터 CDP 세션이 연결되지 않았습니다.")
+            return
+        try:
+            if self._session_visible:
+                transport.send_to_background()  # type: ignore[attr-defined]
+                self._set_session_visible(False)
+            else:
+                transport.bring_to_foreground()  # type: ignore[attr-defined]
+                self._set_session_visible(True)
+        except Exception as exc:
+            self._show_error(f"세션 창 전환 실패: {exc}")
+
+    def _on_session_attention(self, message: str) -> None:
+        self._set_session_visible(True)
+        self._show_error(message)
+
+    def _on_prewarm_completed(self, succeeded: bool, message: str) -> None:
+        if not succeeded:
+            self._show_error(message)
 
     def _set_optimization_pending_count(self, count: int) -> None:
         if len(self.nav_buttons) > 6:
@@ -759,13 +829,25 @@ class MissionControlWindow(QMainWindow):
 
     def _show_bunjang_apply_dirty_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
-        QMessageBox.information(
-            self,
-            "미반영 상품 번개 반영 결과",
+        message = (
             "수정 반영 작업 완료 · "
             f"적용 {result.get('applied_count', 0)}건 · "
             f"확인 필요 {result.get('failed_count', 0)}건 · "
-            f"건너뜀 {result.get('skipped_count', 0)}건",
+            f"건너뜀 {result.get('skipped_count', 0)}건"
+        )
+        details = result.get("skipped_details", ())
+        if isinstance(details, (list, tuple)) and details:
+            reasons = [
+                str(item.get("reason", ""))
+                for item in details[:10]
+                if isinstance(item, dict) and item.get("reason")
+            ]
+            if reasons:
+                message += "\n\n" + "\n".join(dict.fromkeys(reasons))
+        QMessageBox.information(
+            self,
+            "미반영 상품 번개 반영 결과",
+            message,
         )
 
     def _run_intake(self, payload: object) -> None:
@@ -808,7 +890,14 @@ class MissionControlWindow(QMainWindow):
             status_bar.showMessage(message, 8_000)
 
     def closeEvent(self, event: object) -> None:
-        if not self.inventory_matrix.prepare_shutdown():
+        bunjang_task_running = (
+            self._bunjang_task is not None and self._bunjang_task.isRunning()
+        )
+        if (
+            not self.inventory_matrix.prepare_shutdown()
+            or self.studio.has_running_task()
+            or bunjang_task_running
+        ):
             QMessageBox.information(
                 self,
                 "번개 운영 작업 진행 중",
@@ -816,12 +905,34 @@ class MissionControlWindow(QMainWindow):
             )
             event.ignore()  # type: ignore[attr-defined]
             return
+        if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
+            self._prewarm_thread.wait()
+        if self._session_shutdown_command is not None:
+            try:
+                self._session_shutdown_command()
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Chrome 세션 종료 확인 필요",
+                    f"전용 Chrome 세션을 모두 종료하지 못해 프로그램을 유지합니다.\n{exc}",
+                )
+                event.ignore()  # type: ignore[attr-defined]
+                return
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
         self._auto_sync_timer.stop()
         self.view_model.close()
         if self._shutdown_command is not None:
-            self._shutdown_command()
+            try:
+                self._shutdown_command()
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "안전 종료 확인 필요",
+                    f"프로그램 종료를 확인하지 못했습니다.\n{exc}",
+                )
+                event.ignore()  # type: ignore[attr-defined]
+                return
         else:
             self._db.close()
         super().closeEvent(event)  # type: ignore[arg-type]
@@ -860,8 +971,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
         intake_command=runtime.run_intake,
         shutdown_command=runtime.shutdown,
+        session_shutdown_command=runtime.close_transports,
         runtime=runtime,
         storage=storage,
+        prewarm_cdp=not args.smoke_test,
     )
     window.show()
     if args.smoke_test:

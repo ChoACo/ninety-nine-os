@@ -860,7 +860,19 @@ class InventoryMatrixView(QWidget):
             )
             failed = result.get("failed_count", 0)
             skipped = result.get("skipped_count", 0)
-            return f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
+            summary = f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
+            details = result.get("skipped_details", ())
+            if isinstance(details, (tuple, list)) and details:
+                reasons = list(
+                    dict.fromkeys(
+                        str(item.get("reason"))
+                        for item in details
+                        if isinstance(item, dict) and item.get("reason")
+                    )
+                )
+                if reasons:
+                    summary += "\n" + "\n".join(reasons)
+            return summary
         if isinstance(result, (list, tuple, set)):
             return f"완료 · 결과 {len(result)}건"
         return f"작업 완료 · {result}"

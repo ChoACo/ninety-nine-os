@@ -66,6 +66,8 @@ class FakeChromeCluster:
         self.spawn_history: list[tuple[str, ...]] = []
         self.closed_http_target_ids: list[str] = []
         self.browser_close_sent = False
+        self.browser_cdp_calls: list[tuple[str, Mapping[str, Any] | None]] = []
+        self.page_cdp_calls: list[str] = []
         self.cookies_flushed = False
         self.raise_on_browser_close: Exception | None = None
         self.raise_on_cookies: Exception | None = None
@@ -205,8 +207,8 @@ class FakeCdpBrowserHandle:
         method: str,
         params: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        _ = params
         self.cdp_commands.append(method)
+        self.cluster.browser_cdp_calls.append((method, params))
         if self.stale_after_sleep:
             raise ConnectionResetError("Stale CDP WebSocket after 18h sleep")
         if method == "Storage.getCookies":
@@ -223,6 +225,17 @@ class FakeCdpBrowserHandle:
             if not self.cluster.running:
                 raise ConnectionResetError("Chrome dead")
             return {"product": "Chrome/136.0"}
+        if method == "Browser.getWindowForTarget":
+            return {"windowId": 7, "bounds": {"left": -32000, "top": -32000}}
+        return {}
+
+    def send_page_cdp(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _ = params
+        self.cluster.page_cdp_calls.append(method)
         return {}
 
     def disconnect(self) -> None:
@@ -363,6 +376,51 @@ def test_zombie_and_duplicate_tab_cleanup_and_forbidden_restore_flag(tmp_path: P
 
     primary_page = transport.acquire_primary_page()
     assert primary_page.url == DEFAULT_BAND_URL
+
+
+def test_background_window_uses_real_chrome_and_foreground_reuses_existing_session(
+    tmp_path: Path,
+) -> None:
+    chrome_exe = tmp_path / "chrome.exe"
+    chrome_exe.write_bytes(b"MZ")
+    profile_root = tmp_path / "bunjang" / "default"
+    cluster = FakeChromeCluster(profile_root / "chrome-profile", chrome_exe=chrome_exe)
+    connector = FakeCdpConnector(cluster)
+    transport = WebCDPTransport(
+        channel_name="bunjang",
+        target_url="https://seller.bunjang.co.kr/proshop/upload",
+        profile_root=profile_root,
+        background=True,
+        http_client=cluster,
+        launcher=cluster,
+        connector=connector,
+    )
+    transport.open(background=True)
+    original_spawn_count = len(cluster.spawn_history)
+    assert "--headless" not in transport.last_launch_arguments
+    assert "--window-position=-32000,-32000" in transport.last_launch_arguments
+    assert "--start-minimized" in transport.last_launch_arguments
+
+    transport.bring_to_foreground()
+
+    assert len(cluster.spawn_history) == original_spawn_count
+    browser_commands = [method for method, _params in cluster.browser_cdp_calls]
+    assert browser_commands[-3:] == [
+        "Browser.getWindowForTarget",
+        "Browser.setWindowBounds",
+        "Browser.setWindowBounds",
+    ]
+    assert cluster.page_cdp_calls == ["Page.bringToFront"]
+    bounds_calls = [
+        params
+        for method, params in cluster.browser_cdp_calls
+        if method == "Browser.setWindowBounds"
+    ]
+    assert bounds_calls[0] == {"windowId": 7, "bounds": {"windowState": "normal"}}
+    assert bounds_calls[1] == {
+        "windowId": 7,
+        "bounds": {"left": 120, "top": 80, "width": 1280, "height": 900},
+    }
 
 
 def test_cdp_handle_reconnects_across_threads_disconnect_and_closed_page(tmp_path: Path) -> None:

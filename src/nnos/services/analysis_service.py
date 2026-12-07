@@ -650,6 +650,18 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             )
             attributes["measurements_source"] = "manual"
             fields["attributes"] = attributes
+        reviewed_price = fields.get("base_list_price_krw")
+        if isinstance(reviewed_price, int) and not isinstance(reviewed_price, bool):
+            attributes_value = fields.get("attributes")
+            attributes = (
+                dict(attributes_value)
+                if isinstance(attributes_value, dict)
+                else dict(current.attributes)
+            )
+            if attributes.get("price_review_required") is True:
+                attributes["price_review_required"] = False
+                attributes.pop("price_review_reason", None)
+                fields["attributes"] = attributes
         if "title" in fields:
             fields["title"] = remove_title_color_words(
                 fields["title"], fields.get("brand", current.brand)
@@ -1267,6 +1279,37 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     dict(step) for step in pricing_result.pricing_steps
                 ],
             }
+            remote_price = current.attributes.get("bunjang_remote_price_krw")
+            previous_price = (
+                remote_price
+                if (
+                    isinstance(remote_price, int)
+                    and not isinstance(remote_price, bool)
+                    and remote_price >= 30_000
+                )
+                else current.base_list_price_krw
+            )
+            review_reason: str | None = None
+            if (
+                isinstance(previous_price, int)
+                and previous_price >= 30_000
+                and suggested_price is not None
+                and suggested_price <= previous_price * 0.7
+            ):
+                review_reason = (
+                    f"기존가 {previous_price:,}원 대비 추천가 {suggested_price:,}원으로 "
+                    "30% 이상 하락했습니다."
+                )
+            elif (
+                pricing_result.market_tier == "HIGH_END"
+                and isinstance(previous_price, int)
+                and suggested_price is not None
+                and suggested_price < previous_price
+            ):
+                review_reason = (
+                    f"고가 브랜드 추천가가 기존가 {previous_price:,}원보다 "
+                    f"낮습니다 ({suggested_price:,}원)."
+                )
             # Only workroom-entered measurements have an approved provenance.
             measurements = (
                 current.measurements
@@ -1331,6 +1374,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "measurements_source": current.attributes.get("measurements_source"),
                     "bunjang_category_id": category_id,
                     "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
+                    **(
+                        {
+                            "price_review_required": True,
+                            "price_review_reason": review_reason,
+                        }
+                        if review_reason is not None
+                        else {}
+                    ),
                 },
             }
             if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
