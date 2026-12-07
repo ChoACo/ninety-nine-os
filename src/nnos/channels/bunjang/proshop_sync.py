@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+from .proshop_common import (
+    ALL_HIDDEN_STATUS_LABEL,
+    BUNJANG_MANAGE_URL,
+    BUNJANG_ORDERING_API_ORIGIN,
+    BUNJANG_ORDERING_API_PATH,
+    BUNJANG_ORDERING_API_SORT,
+    BUNJANG_ORDERING_AUTH_HEADER,
+    BUNJANG_ORDERING_SOLD_STATUSES,
+    BUNJANG_ORDERING_URL,
+    KST,
+    MANAGE_ROWS_SELECTOR,
+    MAX_MANAGE_PAGES,
+    PROSHOP_ALL_DATE_RANGE_SELECTOR,
+    PROSHOP_PRODUCTS_API_PATH,
+    PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
+    Any,
+    ChannelListing,
+    ListingStatus,
+    Mapping,
+    ProshopCommonMixin,
+    Sequence,
+    SoldSignal,
+    datetime,
+    normalize_exact_match_title,
+    parse_qs,
+    re,
+    time,
+    timedelta,
+    urlsplit,
+)
+
+
+class ProshopSyncMixin(ProshopCommonMixin):
+    @staticmethod
+    def _capture_proshop_products_response(
+        response: Any, records: dict[str, dict[str, Any]]
+    ) -> None:
+        if (
+            str(getattr(getattr(response, "request", None), "method", "")).upper()
+            != "GET"
+            or urlsplit(str(getattr(response, "url", ""))).path
+            != PROSHOP_PRODUCTS_API_PATH
+        ):
+            return
+        try:
+            payload = response.json()
+        except Exception:
+            return
+        rows = payload.get("data") if isinstance(payload, Mapping) else None
+        if not isinstance(rows, list):
+            return
+        for item in rows:
+            if not isinstance(item, Mapping) or item.get("pid") is None:
+                continue
+            records[str(item["pid"])] = dict(item)
+
+    def sync_proshop_listings(self) -> dict[str, Any]:
+        """Read all live rows and metrics from Proshop's current list once."""
+        with self.transport.acquire_session("bunjang_sync_proshop_listings"):
+            self.transport.ensure_single_tab()
+            page = self._acquire_page()
+            page.goto(BUNJANG_MANAGE_URL)
+            self._wait_for_hidden_status_filter(page)
+            date_range_all = page.locator(PROSHOP_ALL_DATE_RANGE_SELECTOR)
+            if date_range_all.count() != 1:
+                raise RuntimeError("프로상점 조회기간 전체 옵션을 확인하지 못했습니다.")
+            date_range_all.click()
+            title = page.locator(PROSHOP_TITLE_SEARCH_INPUT_SELECTOR)
+            if title.count() != 1:
+                raise RuntimeError("프로상점 상품명 검색 입력칸을 찾지 못했습니다.")
+            title.fill("")
+            api_records: dict[str, dict[str, Any]] = {}
+
+            def api_listener(response: Any) -> None:
+                self._capture_proshop_products_response(response, api_records)
+
+            listener_attached = callable(getattr(page, "on", None))
+            if listener_attached:
+                page.on("response", api_listener)
+            try:
+                if not self._select_manage_hidden_filter(page, ALL_HIDDEN_STATUS_LABEL):
+                    return {"listings": [], "scanned_pages": 0, "scanned_rows": 0}
+                columns = self._manage_columns(page)
+                products: list[dict[str, Any]] = []
+                seen_pids: set[str] = set()
+                previous_signature: tuple[str, ...] | None = None
+                scanned_pages = 0
+                scanned_rows = 0
+                for page_number in range(MAX_MANAGE_PAGES):
+                    scanned_pages += 1
+                    counter = self._manage_page_counter(page)
+                    if counter is None:
+                        raise RuntimeError("실시간 번개 목록의 페이지 범위를 읽지 못했습니다.")
+                    self._wait_for_manage_page_rows(page, counter)
+                    rows = page.locator(MANAGE_ROWS_SELECTOR)
+                    page_signature: list[str] = []
+                    for index in range(rows.count()):
+                        row = rows.nth(index)
+                        snapshot = self._read_proshop_listing_row(
+                            row,
+                            columns,
+                            api_records.get(self._manage_row_id(row, columns)),
+                        )
+                        pid = str(snapshot["remote_listing_id"])
+                        if not pid:
+                            continue
+                        page_signature.append(pid)
+                        scanned_rows += 1
+                        if pid not in seen_pids:
+                            products.append(snapshot)
+                            seen_pids.add(pid)
+                    total, _start, end, counter_text = counter
+                    signature = tuple(page_signature)
+                    if end >= total:
+                        break
+                    if not signature or signature == previous_signature:
+                        raise RuntimeError("실시간 번개 목록 페이지가 반복되었습니다.")
+                    previous_signature = signature
+                    self._advance_manage_page(page, counter_text)
+                    if page_number == MAX_MANAGE_PAGES - 1:
+                        raise RuntimeError(
+                            "실시간 번개 목록 스캔이 페이지 안전 한도에 도달했습니다."
+                        )
+                return {
+                    "listings": products,
+                    "scanned_pages": scanned_pages,
+                    "scanned_rows": scanned_rows,
+                }
+            finally:
+                if listener_attached and callable(
+                    getattr(page, "remove_listener", None)
+                ):
+                    page.remove_listener("response", api_listener)
+
+    def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
+        """Detect recent sales from the authenticated Proshop ordering API."""
+        self._last_sync_sold_stats = {"scanned_pages": 0, "scanned_rows": 0}
+        targets = [
+            listing
+            for listing in active_listings
+            if listing.channel_code == self.channel_code
+            and listing.account_id == self.account_id
+            and listing.listing_status in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+        ]
+        if not targets:
+            return ()
+
+        with self.transport.acquire_session("bunjang_sync_sold"):
+            self.transport.ensure_single_tab()
+            page = self._acquire_page()
+            response_box: list[Any] = []
+
+            def capture_orders_response(response: Any) -> None:
+                parsed = urlsplit(str(getattr(response, "url", "")))
+                request = getattr(response, "request", None)
+                if (
+                    parsed.hostname == urlsplit(BUNJANG_ORDERING_API_ORIGIN).hostname
+                    and parsed.path == BUNJANG_ORDERING_API_PATH
+                    and request is not None
+                    and str(getattr(request, "method", "GET")).upper() == "GET"
+                    and bool(getattr(response, "ok", False))
+                ):
+                    response_box.append(response)
+
+            listener_attached = callable(getattr(page, "on", None))
+            if listener_attached:
+                page.on("response", capture_orders_response)
+            try:
+                page_url = urlsplit(str(getattr(page, "url", "")))
+                ordering_url = urlsplit(BUNJANG_ORDERING_URL)
+                if page_url.hostname != ordering_url.hostname or page_url.path.rstrip(
+                    "/"
+                ) != ordering_url.path.rstrip("/"):
+                    page.goto(BUNJANG_ORDERING_URL)
+                else:
+                    reload_page = getattr(page, "reload", None)
+                    if callable(reload_page):
+                        reload_page(wait_until="domcontentloaded", timeout=30_000)
+
+                deadline = time.monotonic() + 20.0
+                while not response_box and time.monotonic() < deadline:
+                    page.wait_for_timeout(100)
+                if not response_box:
+                    raise TimeoutError(
+                        "주문 관리 화면의 실제 판매주문 API 응답을 확인하지 못했습니다."
+                    )
+                first_response = response_box[0]
+                try:
+                    first_payload = first_response.json()
+                except Exception as exc:
+                    raise RuntimeError("주문 관리 API JSON을 읽지 못했습니다.") from exc
+                if not isinstance(first_payload, Mapping):
+                    raise RuntimeError("주문 관리 API 응답 구조가 올바르지 않습니다.")
+                first_rows = first_payload.get("data")
+                if not isinstance(first_rows, list):
+                    raise RuntimeError("주문 관리 API의 data 목록을 확인하지 못했습니다.")
+                if not first_rows:
+                    return ()
+
+                request = first_response.request
+                all_headers = getattr(request, "all_headers", None)
+                request_headers = (
+                    all_headers() if callable(all_headers) else getattr(request, "headers", {})
+                )
+                token = (
+                    request_headers.get(BUNJANG_ORDERING_AUTH_HEADER)
+                    if isinstance(request_headers, Mapping)
+                    else None
+                )
+                if not isinstance(token, str) or not token:
+                    raise RuntimeError("실제 주문 관리 요청의 인증 헤더를 확인하지 못했습니다.")
+                query = parse_qs(urlsplit(str(first_response.url)).query)
+                sort_value = query.get("sort", [BUNJANG_ORDERING_API_SORT])[0]
+                if sort_value != BUNJANG_ORDERING_API_SORT:
+                    raise RuntimeError("실제 주문 관리 API 정렬 계약이 예상한 최신순과 다릅니다.")
+
+                fetched = page.evaluate(
+                    """async ({origin, path, sort, token, first}) => {
+                      const all = [];
+                      const totalPages = Number(first.totalPages || 0);
+                      if (totalPages > 100) throw new Error('주문 API 페이지 안전 한도 초과');
+                      for (let page = 1; page < totalPages; page += 1) {
+                        const url = new URL(path, origin);
+                        url.searchParams.set('page', String(page));
+                        url.searchParams.set('sort', sort);
+                        const controller = new AbortController();
+                        const timer = window.setTimeout(() => controller.abort(), 15000);
+                        const response = await fetch(url.href, {
+                          method: 'GET', credentials: 'include',
+                          headers: {'x-bun-auth-token': token, 'accept': 'application/json'},
+                          signal: controller.signal
+                        });
+                        window.clearTimeout(timer);
+                        if (!response.ok) throw new Error(`주문 API HTTP ${response.status}`);
+                        const payload = await response.json();
+                        if (!payload || !Array.isArray(payload.data)) {
+                          throw new Error('주문 API 페이지 data 구조 오류');
+                        }
+                        all.push(...payload.data);
+                      }
+                      return {orders: all, pages: Math.max(totalPages, 1)};
+                    }""",
+                    {
+                        "origin": BUNJANG_ORDERING_API_ORIGIN,
+                        "path": BUNJANG_ORDERING_API_PATH,
+                        "sort": sort_value,
+                        "token": token,
+                        "first": {"totalPages": first_payload.get("totalPages", 1)},
+                    },
+                )
+                if not isinstance(fetched, Mapping) or not isinstance(fetched.get("orders"), list):
+                    raise RuntimeError("주문 관리 페이지 조회 결과 형식이 올바르지 않습니다.")
+                orders = [*first_rows, *fetched["orders"]]
+                self._last_sync_sold_stats = {
+                    "scanned_pages": int(fetched.get("pages", 0)),
+                    "scanned_rows": len(orders),
+                }
+                if not orders:
+                    return ()
+
+                by_remote_id: dict[str, list[ChannelListing]] = {}
+                by_title_price: dict[tuple[str, int], list[ChannelListing]] = {}
+                for listing in targets:
+                    if listing.remote_listing_id:
+                        by_remote_id.setdefault(listing.remote_listing_id, []).append(listing)
+                    title = normalize_exact_match_title(
+                        listing.channel_payload.get("bunjang_remote_title")
+                        or listing.channel_payload.get("title")
+                    )
+                    if not title:
+                        continue
+                    prices = {
+                        listing.listed_price_krw,
+                        listing.channel_payload.get("bunjang_remote_price_krw"),
+                    }
+                    for price in prices:
+                        if isinstance(price, int) and not isinstance(price, bool) and price > 0:
+                            by_title_price.setdefault((title, price), []).append(listing)
+
+                cutoff = (datetime.now(KST).date() - timedelta(days=7)).isoformat()
+                accepted_statuses = {
+                    re.sub(r"\s+", "", status) for status in BUNJANG_ORDERING_SOLD_STATUSES
+                }
+                signals: list[SoldSignal] = []
+                seen_orders: set[tuple[str, str]] = set()
+                for order_record in orders:
+                    if not isinstance(order_record, Mapping):
+                        continue
+                    order = order_record.get("order")
+                    order = order if isinstance(order, Mapping) else {}
+                    payment = order_record.get("payment")
+                    payment = payment if isinstance(payment, Mapping) else {}
+                    paid_at = payment.get("setlDoneDateTime")
+                    order_date = order.get("orderDoneDateTime")
+                    sale_date = self._proshop_date(paid_at) or self._proshop_date(order_date)
+                    if sale_date is None or sale_date < cutoff:
+                        continue
+                    product = order_record.get("product")
+                    product = product if isinstance(product, Mapping) else {}
+                    raw_items = order_record.get("items")
+                    items = raw_items if isinstance(raw_items, list) and raw_items else [{}]
+                    for raw_item in items:
+                        item = raw_item if isinstance(raw_item, Mapping) else {}
+                        status = str(
+                            item.get("orderStatusLabel") or order.get("orderStatusLabel") or ""
+                        ).strip()
+                        if re.sub(r"\s+", "", status) not in accepted_statuses:
+                            continue
+                        remote_value = item.get("pid") or product.get("id")
+                        if remote_value is None:
+                            continue
+                        remote_id = str(remote_value).strip()
+                        if not remote_id:
+                            continue
+                        title = str(item.get("name") or product.get("name") or "").strip()
+                        price_value = item.get("price")
+                        if not isinstance(price_value, int) or isinstance(price_value, bool):
+                            price_value = product.get("price")
+                        if (
+                            not isinstance(price_value, int)
+                            or isinstance(price_value, bool)
+                            or price_value <= 0
+                        ):
+                            continue
+
+                        candidates = by_remote_id.get(remote_id, [])
+                        matched = candidates[0] if len(candidates) == 1 else None
+                        if matched is None and title:
+                            fallback = [
+                                listing
+                                for listing in by_title_price.get(
+                                    (normalize_exact_match_title(title), price_value), []
+                                )
+                                if not listing.remote_listing_id
+                                or listing.remote_listing_id == remote_id
+                            ]
+                            if len(fallback) == 1:
+                                matched = fallback[0]
+                        if matched is None:
+                            continue
+                        order_id = str(order.get("id") or "")
+                        signal_key = (order_id, remote_id)
+                        if signal_key in seen_orders:
+                            continue
+                        seen_orders.add(signal_key)
+                        signals.append(
+                            SoldSignal(
+                                channel_code=self.channel_code,
+                                account_id=self.account_id,
+                                remote_listing_id=remote_id,
+                                final_sold_price_krw=price_value,
+                                sku_id=matched.sku_id,
+                                remote_url=matched.remote_url
+                                or f"https://m.bunjang.co.kr/products/{remote_id}",
+                                price_source="ORDER_API_ITEM_PRICE",
+                                raw_metadata={
+                                    "order_id": order_id,
+                                    "title": title,
+                                    "status": status,
+                                    "price_krw": price_value,
+                                    "paid_at": paid_at,
+                                    "order_date": order_date,
+                                    "product_id": remote_id,
+                                },
+                            )
+                        )
+                return tuple(signals)
+            finally:
+                if listener_attached and callable(getattr(page, "remove_listener", None)):
+                    page.remove_listener("response", capture_orders_response)
+
