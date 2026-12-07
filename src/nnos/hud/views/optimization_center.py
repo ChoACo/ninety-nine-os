@@ -100,6 +100,7 @@ class OptimizationCenter(QWidget):
 
     status_message = pyqtSignal(str, arguments=())
     pending_count_changed = pyqtSignal(int, arguments=())
+    proposals_changed = pyqtSignal(object, arguments=())
 
     def __init__(
         self,
@@ -109,6 +110,7 @@ class OptimizationCenter(QWidget):
         diagnose_command: Callable[[], object] | None = None,
         forced_diagnose_command: Callable[[], object] | None = None,
         approve_command: Callable[..., object] | None = None,
+        approve_all_command: Callable[[], object] | None = None,
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
         approve_band_disposal_command: Callable[..., object] | None = None,
@@ -122,6 +124,7 @@ class OptimizationCenter(QWidget):
         self._diagnose_command = diagnose_command
         self._forced_diagnose_command = forced_diagnose_command
         self._approve_command = approve_command
+        self._approve_all_command = approve_all_command
         self._reject_command = reject_command
         self._apply_approved_command = apply_approved_command
         self._approve_band_disposal_command = approve_band_disposal_command
@@ -168,7 +171,10 @@ class OptimizationCenter(QWidget):
             self.status_filter.addItem(label, status)
         self.status_filter.currentIndexChanged.connect(self.refresh)
         toolbar.addWidget(self.status_filter)
-        self.apply_approved_button = QPushButton("🚀 승인 건 번개 일괄 반영")
+        self.approve_all_button = QPushButton("✅ 대기 건 전체 승인")
+        self.approve_all_button.clicked.connect(self.approve_all_pending)
+        toolbar.addWidget(self.approve_all_button)
+        self.apply_approved_button = QPushButton("🚀 승인 건 번개 일괄 반영 (0)")
         self.apply_approved_button.clicked.connect(self.apply_approved)
         toolbar.addWidget(self.apply_approved_button)
         toolbar.addStretch(1)
@@ -401,7 +407,114 @@ class OptimizationCenter(QWidget):
         dialog.open()
 
     def refresh_pending_count(self) -> None:
+        self._update_toolbar_counts()
         self.pending_count_changed.emit(self._proposals.pending_count())
+
+    def _update_toolbar_counts(self, enabled: bool | None = None) -> None:
+        idle = self._active_task is None if enabled is None else enabled
+        pending = self._proposals.pending_count()
+        approved = self._proposals.approved_count()
+        self.approve_all_button.setToolTip(f"대기중 {pending:,}건을 한 번에 승인합니다.")
+        self.approve_all_button.setEnabled(
+            idle and pending > 0 and self._approve_all_command is not None
+        )
+        self.apply_approved_button.setText(
+            f"🚀 승인 건 번개 일괄 반영 ({approved:,})"
+        )
+        self.apply_approved_button.setEnabled(
+            idle and approved > 0 and self._apply_approved_command is not None
+        )
+
+    @property
+    def optimization_approved_count(self) -> int:
+        return self._proposals.approved_count()
+
+    def _proposal_item(self, entry: OptimizationProposal) -> QListWidgetItem:
+        current = entry.current_payload
+        proposed = entry.proposed_payload
+        metrics = current.get("metrics", {})
+        metrics = metrics if isinstance(metrics, Mapping) else {}
+        title = str(current.get("title") or entry.sku_id)
+        days = metrics.get("age_days", "?")
+        views = metrics.get("views", "?")
+        likes = metrics.get("likes")
+        likes_text = str(likes) if isinstance(likes, int) else "미제공"
+        old_price = _non_negative_int(current.get("base_list_price_krw"))
+        new_price = _non_negative_int(proposed.get("base_list_price_krw"))
+        price_text = (
+            f" · {old_price:,}원 → {new_price:,}원"
+            if old_price is not None
+            and new_price is not None
+            and old_price != new_price
+            else ""
+        )
+        label = _DIAGNOSIS_LABELS.get(entry.diagnosis_code, entry.diagnosis_code)
+        item = QListWidgetItem(
+            f"{title}\n{label} · {_STATUS_LABELS[entry.status]}\n"
+            f"등록 {days}일 · 조회 {views} · 찜 {likes_text}{price_text}"
+        )
+        item.setData(Qt.ItemDataRole.UserRole, entry.proposal_id)
+        return item
+
+    def refresh(self, *_args: object) -> None:
+        self._refresh_learning_summary()
+        status = self.status_filter.currentData()
+        entries = self._proposals.list_proposals(
+            cast(str | None, status)
+        )
+        self._entries = {entry.proposal_id: entry for entry in entries}
+        self.proposal_list.clear()
+        for entry in entries:
+            self.proposal_list.addItem(self._proposal_item(entry))
+        if not entries:
+            self._clear_detail()
+        elif self.proposal_list.currentRow() < 0:
+            self.proposal_list.setCurrentRow(0)
+        self.refresh_pending_count()
+        self._set_task_buttons(self._active_task is None)
+
+    def refresh_for_skus(self, sku_ids: object) -> None:
+        """Incrementally refresh proposals for only the SKUs an event touched."""
+        requested: tuple[str, ...]
+        if isinstance(sku_ids, str):
+            requested = (sku_ids,)
+        elif isinstance(sku_ids, (list, tuple, set, frozenset)):
+            requested = tuple(str(sku_id) for sku_id in sku_ids if str(sku_id))
+        else:
+            return
+        if not requested:
+            return
+        selected_id = self._selected_proposal_id()
+        status = cast(str | None, self.status_filter.currentData())
+        entries = self._proposals.list_proposals_for_skus(requested, status)
+        stale_ids = {
+            entry.proposal_id
+            for entry in self._entries.values()
+            if entry.sku_id in requested
+        }
+        for proposal_id in stale_ids:
+            self._entries.pop(proposal_id, None)
+        for row in range(self.proposal_list.count() - 1, -1, -1):
+            item = self.proposal_list.item(row)
+            if item is not None and str(
+                item.data(Qt.ItemDataRole.UserRole)
+            ) in stale_ids:
+                self.proposal_list.takeItem(row)
+        for entry in entries:
+            self._entries[entry.proposal_id] = entry
+            self.proposal_list.addItem(self._proposal_item(entry))
+        if selected_id:
+            for row in range(self.proposal_list.count()):
+                item = self.proposal_list.item(row)
+                if item is not None and str(
+                    item.data(Qt.ItemDataRole.UserRole)
+                ) == selected_id:
+                    self.proposal_list.setCurrentRow(row)
+                    break
+        if not entries and self.proposal_list.count() == 0:
+            self._clear_detail()
+        self.refresh_pending_count()
+        self._set_task_buttons(self._active_task is None)
 
     def _refresh_learning_summary(self) -> None:
         metrics = self._sale_outcomes.summary_metrics()
@@ -438,47 +551,6 @@ class OptimizationCenter(QWidget):
     @property
     def optimization_pending_count(self) -> int:
         return self._proposals.pending_count()
-
-    def refresh(self, *_args: object) -> None:
-        self._refresh_learning_summary()
-        status = self.status_filter.currentData()
-        entries = self._proposals.list_proposals(
-            cast(str | None, status)
-        )
-        self._entries = {entry.proposal_id: entry for entry in entries}
-        self.proposal_list.clear()
-        for entry in entries:
-            current = entry.current_payload
-            proposed = entry.proposed_payload
-            metrics = current.get("metrics", {})
-            metrics = metrics if isinstance(metrics, Mapping) else {}
-            title = str(current.get("title") or entry.sku_id)
-            days = metrics.get("age_days", "?")
-            views = metrics.get("views", "?")
-            likes = metrics.get("likes")
-            likes_text = str(likes) if isinstance(likes, int) else "미제공"
-            old_price = _non_negative_int(current.get("base_list_price_krw"))
-            new_price = _non_negative_int(proposed.get("base_list_price_krw"))
-            price_text = (
-                f" · {old_price:,}원 → {new_price:,}원"
-                if old_price is not None
-                and new_price is not None
-                and old_price != new_price
-                else ""
-            )
-            label = _DIAGNOSIS_LABELS.get(entry.diagnosis_code, entry.diagnosis_code)
-            item = QListWidgetItem(
-                f"{title}\n{label} · {_STATUS_LABELS[entry.status]}\n"
-                f"등록 {days}일 · 조회 {views} · 찜 {likes_text}{price_text}"
-            )
-            item.setData(Qt.ItemDataRole.UserRole, entry.proposal_id)
-            self.proposal_list.addItem(item)
-        if not entries:
-            self._clear_detail()
-        elif self.proposal_list.currentRow() < 0:
-            self.proposal_list.setCurrentRow(0)
-        self.refresh_pending_count()
-        self._set_task_buttons(self._active_task is None)
 
     @pyqtSlot()
     def run_diagnosis(self) -> None:
@@ -658,6 +730,10 @@ class OptimizationCenter(QWidget):
 
     def _finish_approval(self, result: object, apply_immediately: bool) -> None:
         self.refresh()
+        sku_ids: object = ()
+        if isinstance(result, Mapping):
+            sku_ids = result.get("changed_sku_ids") or result.get("sku_id") or ()
+        self.proposals_changed.emit(sku_ids)
         if apply_immediately and isinstance(result, Mapping) and result.get("applied") is True:
             self.status_message.emit("제안 승인 및 번개 반영을 완료했습니다.")
         elif apply_immediately:
@@ -671,15 +747,57 @@ class OptimizationCenter(QWidget):
         proposal_id = self._selected_proposal_id()
         if command is None or not proposal_id:
             return
+        entry = self._entries.get(proposal_id)
+        sku_ids = (entry.sku_id,) if entry is not None else ()
         try:
             command(proposal_id, "작업실에서 운영자 반려")
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
             return
         self.refresh()
+        self.proposals_changed.emit(sku_ids)
         self.status_message.emit(
             "제안을 반려했습니다 · 동일 진단은 14일간 재제안하지 않습니다."
         )
+
+    def approve_all_pending(self) -> None:
+        """Approve every PENDING proposal after one confirmation click."""
+        command = self._approve_all_command
+        if command is None:
+            self.status_message.emit("전체 승인 서비스가 연결되지 않았습니다.")
+            return
+        pending = self._proposals.pending_count()
+        if pending <= 0:
+            self.status_message.emit("승인할 대기 건이 없습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "대기 건 전체 승인",
+            f"{pending:,}건을 모두 원장에 승인 반영할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_task(
+            f"대기 {pending:,}건 일괄 승인 중...",
+            command,
+            self._finish_bulk_approval,
+        )
+
+    def _finish_bulk_approval(self, result: object) -> None:
+        self.refresh()
+        if isinstance(result, Mapping):
+            approved = int(result.get("approved_count", 0) or 0)
+            failed = int(result.get("failed_count", 0) or 0)
+            self.status_message.emit(
+                "대기 건 일괄 승인 완료 · "
+                f"승인 {approved:,}건 · 실패 {failed:,}건 · "
+                "이제 '승인 건 번개 일괄 반영'을 눌러 주세요."
+            )
+            self.proposals_changed.emit(result.get("approved_sku_ids", ()))
+        else:
+            self.status_message.emit("대기 건 일괄 승인을 완료했습니다.")
 
     def apply_approved(self) -> None:
         command = self._apply_approved_command
@@ -695,6 +813,7 @@ class OptimizationCenter(QWidget):
     def _finish_batch_apply(self, result: object) -> None:
         self.refresh()
         if isinstance(result, Mapping):
+            self.proposals_changed.emit(result.get("applied_sku_ids", ()))
             self.status_message.emit(
                 "승인 제안 반영 완료 · "
                 f"적용 {result.get('applied_count', 0)}건 · "
@@ -742,9 +861,7 @@ class OptimizationCenter(QWidget):
         self.force_diagnose_button.setEnabled(
             enabled and self._forced_diagnose_command is not None
         )
-        self.apply_approved_button.setEnabled(
-            enabled and self._apply_approved_command is not None
-        )
+        self._update_toolbar_counts(enabled)
         self.generate_band_recommendations_button.setEnabled(enabled)
         self.approve_band_reservations_button.setEnabled(
             enabled

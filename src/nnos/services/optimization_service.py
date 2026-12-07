@@ -74,6 +74,46 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
     def optimization_pending_count(self) -> int:
         return OptimizationProposalRepository(self.db).pending_count()
 
+    def optimization_approved_count(self) -> int:
+        return OptimizationProposalRepository(self.db).approved_count()
+
+    def approve_all_pending_optimization_proposals(self) -> dict[str, Any]:
+        """Approve every PENDING proposal in one operator action.
+
+        Each proposal still walks the normal approval path so price floors and
+        optimistic locks stay enforced; the SKUs are marked dirty for the next
+        Bunjang edit push.
+        """
+        proposals = OptimizationProposalRepository(self.db)
+        pending = proposals.list_proposals("PENDING")
+        approved_proposal_ids: list[str] = []
+        approved_sku_ids: list[str] = []
+        failures: list[dict[str, str]] = []
+        for proposal in pending:
+            try:
+                result = self.approve_optimization_proposal(proposal.proposal_id)
+            except Exception as exc:
+                failures.append(
+                    {
+                        "proposal_id": proposal.proposal_id,
+                        "sku_id": proposal.sku_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            approved = result.get("proposal")
+            if isinstance(approved, OptimizationProposal):
+                approved_proposal_ids.append(approved.proposal_id)
+                approved_sku_ids.append(approved.sku_id)
+        return {
+            "approved_count": len(approved_proposal_ids),
+            "approved_proposal_ids": approved_proposal_ids,
+            "approved_sku_ids": list(dict.fromkeys(approved_sku_ids)),
+            "failed_count": len(failures),
+            "failed": failures,
+            "pending_count": proposals.pending_count(),
+        }
+
     def approve_optimization_proposal(
         self,
         proposal_id: str,
@@ -186,6 +226,8 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         result: dict[str, Any] = {
             "proposal": approved,
             "applied": False,
+            "sku_id": sku.sku_id,
+            "changed_sku_ids": [sku.sku_id],
         }
         if apply_immediately:
             applied = self.apply_approved_optimization_proposals([proposal_id])

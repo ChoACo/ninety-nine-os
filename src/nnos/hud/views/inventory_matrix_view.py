@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -20,8 +20,16 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QCloseEvent, QImage, QImageReader, QPixmap
+from PyQt6.QtGui import (
+    QCloseEvent,
+    QImage,
+    QImageReader,
+    QKeySequence,
+    QPixmap,
+    QShortcut,
+)
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -100,6 +108,58 @@ class InventoryTableModel(QAbstractTableModel):
         available = {row.sku_id for row in rows}
         self._checked.intersection_update(available)
         self.endResetModel()
+
+    def set_checked_sku_ids(self, sku_ids: Sequence[str], *, checked: bool) -> None:
+        """Select or deselect a batch of rows without rebuilding the whole model."""
+        requested = {str(sku_id) for sku_id in sku_ids if str(sku_id)}
+        if not requested:
+            return
+        if checked:
+            changed = requested - self._checked
+            self._checked.update(requested)
+        else:
+            changed = requested & self._checked
+            self._checked.difference_update(requested)
+        if not changed or not self._rows:
+            return
+        top = self.index(0, 0)
+        bottom = self.index(len(self._rows) - 1, 0)
+        self.dataChanged.emit(top, bottom, [Qt.ItemDataRole.CheckStateRole])
+
+    def update_rows(
+        self, rows: list[InventoryMatrixRow], requested_ids: Sequence[str]
+    ) -> None:
+        """Merge freshly read rows for only the SKUs touched by one ledger event."""
+        requested = {str(sku_id) for sku_id in requested_ids if str(sku_id)}
+        if not requested:
+            return
+        incoming = {row.sku_id: row for row in rows}
+        for row_index in range(len(self._rows) - 1, -1, -1):
+            row = self._rows[row_index]
+            if row.sku_id in requested and row.sku_id not in incoming:
+                self.beginRemoveRows(_INVALID_INDEX, row_index, row_index)
+                del self._rows[row_index]
+                self.endRemoveRows()
+        existing = {row.sku_id: index for index, row in enumerate(self._rows)}
+        changed_rows: list[int] = []
+        appended: list[InventoryMatrixRow] = []
+        for row in rows:
+            existing_index = existing.get(row.sku_id)
+            if existing_index is None:
+                appended.append(row)
+            elif self._rows[existing_index] != row:
+                self._rows[existing_index] = row
+                changed_rows.append(existing_index)
+        for row_index in changed_rows:
+            self.dataChanged.emit(
+                self.index(row_index, 0),
+                self.index(row_index, len(_HEADERS) - 1),
+            )
+        if appended:
+            start = len(self._rows)
+            self.beginInsertRows(_INVALID_INDEX, start, start + len(appended) - 1)
+            self._rows.extend(appended)
+            self.endInsertRows()
 
     def rowCount(self, parent: QModelIndex = _INVALID_INDEX) -> int:
         return 0 if parent.isValid() else len(self._rows)
@@ -310,6 +370,7 @@ class InventoryMatrixView(QWidget):
     """Inventory matrix screen with debounced filters and worker-backed actions."""
 
     open_in_studio_requested = pyqtSignal(str, arguments=())
+    skus_changed = pyqtSignal(object, arguments=())
 
     def __init__(
         self, db: LedgerDatabase, runtime: object | None = None, parent: QWidget | None = None
@@ -376,6 +437,13 @@ class InventoryMatrixView(QWidget):
         clear_button = QPushButton("필터 초기화")
         clear_button.clicked.connect(self.reset_filters)
         second_bar.addWidget(clear_button)
+        self.select_all_checkbox = QCheckBox("☑ 전체 선택 / 해제")
+        self.select_all_checkbox.setTristate(True)
+        self.select_all_checkbox.setToolTip(
+            "현재 필터에 보이는 모든 상품을 선택하거나 해제합니다 (Ctrl+A)."
+        )
+        self.select_all_checkbox.clicked.connect(self._toggle_select_all_visible)
+        second_bar.addWidget(self.select_all_checkbox)
         second_bar.addStretch(1)
         self.count_label = QLabel("총 0건 / 선택 0건")
         second_bar.addWidget(self.count_label)
@@ -405,6 +473,14 @@ class InventoryMatrixView(QWidget):
         self.table.setColumnWidth(14, 170)
         self.table.setColumnWidth(15, 180)
         self.table.doubleClicked.connect(self._open_studio)
+        horizontal_header.sectionClicked.connect(self._header_section_clicked)
+        self._select_all_shortcut = QShortcut(
+            QKeySequence(QKeySequence.StandardKey.SelectAll), self
+        )
+        self._select_all_shortcut.setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        self._select_all_shortcut.activated.connect(self._toggle_select_all_visible)
         self.model.dataChanged.connect(self._update_count)
         self.proxy.rowsInserted.connect(self._update_count)
         self.proxy.rowsRemoved.connect(self._update_count)
@@ -495,8 +571,7 @@ class InventoryMatrixView(QWidget):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             task.progress.connect(self._show_progress)
-            for button in self._action_buttons:
-                button.setEnabled(False)
+        self._update_action_buttons()
         task.completed.connect(self._finish_task)
         task.finished.connect(task.deleteLater)
         task.start()
@@ -512,9 +587,9 @@ class InventoryMatrixView(QWidget):
                 self._update_count()
             elif not succeeded:
                 QMessageBox.warning(self, "재고 목록 조회 실패", str(result))
+            self._update_action_buttons()
             return
-        for button in self._action_buttons:
-            button.setEnabled(True)
+        self._update_action_buttons()
         self.progress.setVisible(False)
         if not succeeded:
             QMessageBox.warning(self, "일괄 작업 실패", str(result))
@@ -522,7 +597,12 @@ class InventoryMatrixView(QWidget):
             return
         summary = self._result_summary(result)
         QMessageBox.information(self, "일괄 작업 결과", summary)
-        self.reload()
+        changed_sku_ids = _changed_sku_ids(result)
+        if changed_sku_ids:
+            self.refresh_sku_ids(changed_sku_ids)
+            self.skus_changed.emit(changed_sku_ids)
+        else:
+            self.reload()
 
     def _show_progress(self, completed: int, total: int, label: str) -> None:
         self.progress.setRange(0, max(1, total))
@@ -552,6 +632,61 @@ class InventoryMatrixView(QWidget):
         self.count_label.setText(
             f"총 {self.proxy.rowCount():,}건 / 선택 {len(self.model.checked_sku_ids):,}건"
         )
+        self._sync_select_all_checkbox()
+        self._update_action_buttons()
+
+    def _visible_sku_ids(self) -> tuple[str, ...]:
+        sku_ids: list[str] = []
+        for row in range(self.proxy.rowCount()):
+            source_index = self.proxy.mapToSource(self.proxy.index(row, 0))
+            if source_index.isValid():
+                sku_ids.append(self.model.rows[source_index.row()].sku_id)
+        return tuple(sku_ids)
+
+    def _header_section_clicked(self, section: int) -> None:
+        if section == 0:
+            self._toggle_select_all_visible()
+
+    def _toggle_select_all_visible(self, *_args: object) -> None:
+        sku_ids = self._visible_sku_ids()
+        if not sku_ids:
+            return
+        checked = set(self.model.checked_sku_ids)
+        all_checked = all(sku_id in checked for sku_id in sku_ids)
+        self.model.set_checked_sku_ids(sku_ids, checked=not all_checked)
+        self._update_count()
+
+    def _sync_select_all_checkbox(self) -> None:
+        sku_ids = self._visible_sku_ids()
+        checked = set(self.model.checked_sku_ids)
+        checked_count = sum(1 for sku_id in sku_ids if sku_id in checked)
+        if sku_ids and checked_count == len(sku_ids):
+            state = Qt.CheckState.Checked
+        elif checked_count:
+            state = Qt.CheckState.PartiallyChecked
+        else:
+            state = Qt.CheckState.Unchecked
+        self.select_all_checkbox.blockSignals(True)
+        self.select_all_checkbox.setCheckState(state)
+        self.select_all_checkbox.blockSignals(False)
+
+    def _update_action_buttons(self) -> None:
+        enabled = self._task is None and bool(self.model.checked_sku_ids)
+        for button in self._action_buttons:
+            button.setEnabled(enabled)
+
+    def refresh_sku_ids(self, sku_ids: Sequence[str]) -> None:
+        """Refresh only the rows touched by one local ledger event."""
+        requested = tuple(
+            dict.fromkeys(str(sku_id) for sku_id in sku_ids if str(sku_id))
+        )
+        if not requested or self._task is not None:
+            return
+        rows = InventoryMatrixRepository(self._db).list_rows(
+            self._filters(), sku_ids=requested
+        )
+        self.model.update_rows(rows, requested)
+        self._update_count()
 
     def _open_studio(self, proxy_index: QModelIndex) -> None:
         source_index = self.proxy.mapToSource(proxy_index)
@@ -631,6 +766,7 @@ class InventoryMatrixView(QWidget):
                 "applied_count": len(analyzed),
                 "failed_count": len(failed),
                 "skipped_count": 0,
+                "applied_sku_ids": analyzed,
                 "failed": failed,
             }
 
@@ -761,6 +897,22 @@ class InventoryMatrixView(QWidget):
             )
             return
         super().closeEvent(event)
+
+
+def _changed_sku_ids(result: object) -> tuple[str, ...]:
+    if not isinstance(result, Mapping):
+        return ()
+    for key in (
+        "applied_sku_ids",
+        "changed_sku_ids",
+        "deleted_sku_ids",
+        "hidden_sku_ids",
+        "analyzed_sku_ids",
+    ):
+        value = result.get(key)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return tuple(str(item) for item in value if str(item))
+    return ()
 
 
 __all__ = ["InventoryMatrixView", "InventorySortProxyModel", "InventoryTableModel"]

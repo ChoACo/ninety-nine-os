@@ -665,6 +665,7 @@ class StudioWorkspace(QWidget):
     sku_progress = pyqtSignal(str, str, arguments=())
     sku_studio_completed = pyqtSignal(str, arguments=())
     sku_analysis_saved = pyqtSignal(str, arguments=())
+    skus_changed = pyqtSignal(object, arguments=())
 
     def __init__(
         self,
@@ -1426,7 +1427,10 @@ class StudioWorkspace(QWidget):
 
     def _finish_bunjang_hide(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
+        hidden_ids = result.get("hidden_sku_ids", ())
         self.refresh()
+        if isinstance(hidden_ids, (list, tuple)) and hidden_ids:
+            self.skus_changed.emit(tuple(str(sku_id) for sku_id in hidden_ids))
         self.status_message.emit(
             "번개 상품숨김 완료 · "
             f"숨김 {result.get('hidden_count', 0)}건 · "
@@ -1573,6 +1577,7 @@ class StudioWorkspace(QWidget):
             }.get(success_key)
             success_ids = result.get(success_ids_key, ()) if success_ids_key else ()
             if isinstance(success_ids, (tuple, list)) and success_ids:
+                self.skus_changed.emit(tuple(str(sku_id) for sku_id in success_ids))
                 labels = [
                     f"• {self._bunjang_operator_label(str(sku_id))}"
                     for sku_id in success_ids[:10]
@@ -3162,6 +3167,7 @@ class StudioWorkspace(QWidget):
             self._current_sku = updated
             self._bind_sku(updated)
             self.status_message.emit(f"{updated.sku_code} 수정 내용을 저장했습니다.")
+            self.skus_changed.emit((updated.sku_id,))
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
@@ -3201,6 +3207,7 @@ class StudioWorkspace(QWidget):
         )
         self.status_message.emit(message)
         QMessageBox.information(self, "판매 확정 완료", message)
+        self.skus_changed.emit((sku.sku_id,))
         self.refresh()
         refreshed = self._repository.get_sku(sku.sku_id)
         if refreshed is not None:

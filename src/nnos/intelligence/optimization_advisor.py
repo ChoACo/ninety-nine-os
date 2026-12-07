@@ -26,6 +26,7 @@ from nnos.ledger.sku_repo import SkuRepository
 MINIMUM_LIST_PRICE_KRW = 5_000
 RECENT_MODIFICATION_DAYS = 3
 RECENT_REJECTION_DAYS = 14
+RECENT_APPLICATION_DAYS = 14
 LOW_EXPOSURE_DAILY_VIEWS = 0.7
 GOOD_EXPOSURE_DAILY_VIEWS = 2.0
 LOW_CONVERSION_MINIMUM_VIEWS = 30
@@ -190,6 +191,19 @@ class OptimizationAdvisor:
             diagnosis = "LOW_EXPOSURE"
         if diagnosis is None:
             return None
+        applied: OptimizationProposal | None = None
+        if self._proposals.is_recently_applied(
+            sku.sku_id,
+            diagnosis,
+            within_days=RECENT_APPLICATION_DAYS,
+            now=self._now,
+        ):
+            applied = self._proposals.recently_applied_proposal(
+                sku.sku_id,
+                diagnosis,
+                within_days=RECENT_APPLICATION_DAYS,
+                now=self._now,
+            )
         if self._proposals.is_recently_rejected(
             sku.sku_id, diagnosis, within_days=RECENT_REJECTION_DAYS
         ):
@@ -234,6 +248,12 @@ class OptimizationAdvisor:
 
         if not self._has_actionable_change(current_payload, proposed_payload):
             return None
+        if applied is not None and not self._price_must_fall_further(
+            proposed_payload, applied
+        ):
+            # The same diagnosis was already applied and the new target is not a
+            # deeper markdown; forced re-diagnosis must not resurrect PENDING.
+            return None
         reason = self._reason_text(
             diagnosis,
             age_days=age_days,
@@ -255,6 +275,7 @@ class OptimizationAdvisor:
             reason_text=reason,
             current_payload=current_payload,
             proposed_payload=proposed_payload,
+            now=self._now,
         )
 
     @staticmethod
@@ -288,6 +309,21 @@ class OptimizationAdvisor:
                 "season_status": season_status,
             },
         }
+
+    @staticmethod
+    def _price_must_fall_further(
+        proposed_payload: Mapping[str, Any], applied: OptimizationProposal
+    ) -> bool:
+        """Allow a re-proposal only when it proposes a deeper markdown."""
+        proposed_price = proposed_payload.get("base_list_price_krw")
+        applied_target = applied.proposed_payload.get("base_list_price_krw")
+        return (
+            isinstance(proposed_price, int)
+            and not isinstance(proposed_price, bool)
+            and isinstance(applied_target, int)
+            and not isinstance(applied_target, bool)
+            and proposed_price < applied_target
+        )
 
     @staticmethod
     def _minimum_price_for_sku(sku: Sku, tier: str) -> int:

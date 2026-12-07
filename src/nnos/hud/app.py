@@ -7,10 +7,11 @@ import os
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -28,7 +29,7 @@ from PyQt6.QtWidgets import (
 from nnos.bootstrap import NnosRuntime, build_runtime
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore, default_secure_store_path
-from nnos.domain.entities import SoldTransitionCommand
+from nnos.domain.entities import SoldTransitionCommand, kst_now
 from nnos.domain.enums import ChannelCode
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
@@ -118,6 +119,7 @@ class MissionControlWindow(QMainWindow):
         self._shutdown_command = shutdown_command
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
+        self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self.view_model = view_model or MissionControlViewModel(db, self)
         self.view_model.snapshot_ready.connect(self._bind_snapshot)
@@ -181,6 +183,11 @@ class MissionControlWindow(QMainWindow):
             approve_command=(
                 runtime.approve_optimization_proposal if runtime is not None else None
             ),
+            approve_all_command=(
+                runtime.approve_all_pending_optimization_proposals
+                if runtime is not None
+                else None
+            ),
             reject_command=(runtime.reject_optimization_proposal if runtime is not None else None),
             apply_approved_command=(
                 runtime.apply_approved_optimization_proposals if runtime is not None else None
@@ -206,11 +213,16 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.optimization_requested.connect(lambda: self._select_view(6))
         self.dashboard.sku_open_requested.connect(self._open_sku_in_studio)
         self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
+        self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
+        self.studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.studio.sku_analysis_saved.connect(self._refresh_skus_incrementally)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
         self.optimization.status_message.connect(self._show_error)
         self.optimization.pending_count_changed.connect(self._set_optimization_pending_count)
+        self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
+        self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.settings.status_message.connect(self._show_error)
         self.settings.inventory_ledger_reset.connect(self._refresh_after_ledger_reset)
         if runtime is not None:
@@ -233,6 +245,10 @@ class MissionControlWindow(QMainWindow):
         self._matrix_refresh_timer.setInterval(15_000)
         self._matrix_refresh_timer.timeout.connect(self.inventory_matrix.reload)
         self._matrix_refresh_timer.start()
+        self._auto_sync_timer = QTimer(self)
+        self._auto_sync_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self._auto_sync_timer.timeout.connect(self._run_auto_sync)
+        self._configure_auto_sync(*self.dashboard.auto_sync_settings)
         self.view_model.refresh()
 
     def _build_master_bar(self) -> QWidget:
@@ -544,6 +560,76 @@ class MissionControlWindow(QMainWindow):
                 self._show_error(f"{type(exc).__name__}: {exc}")
         self._refresh_after_command()
 
+    def _refresh_skus_incrementally(self, payload: object) -> None:
+        """Refresh only the rows touched by one local ledger event."""
+        requested = _sku_ids_from_payload(payload)
+        if not requested:
+            return
+        self.inventory_matrix.refresh_sku_ids(requested)
+        self.optimization.refresh_for_skus(requested)
+        self.view_model.refresh()
+
+    def _configure_auto_sync(self, enabled: bool, minutes: int) -> None:
+        if not enabled or minutes <= 0:
+            self._auto_sync_timer.stop()
+            self.dashboard.set_auto_sync_status(self._auto_sync_last_run, None)
+            return
+        self._auto_sync_timer.setInterval(minutes * 60_000)
+        self._auto_sync_timer.start()
+        self.dashboard.set_auto_sync_status(
+            self._auto_sync_last_run, kst_now() + timedelta(minutes=minutes)
+        )
+
+    def _auto_sync_interval_minutes(self) -> int:
+        enabled, minutes = self.dashboard.auto_sync_settings
+        return minutes if enabled and minutes > 0 else 0
+
+    def _run_auto_sync(self) -> None:
+        minutes = self._auto_sync_interval_minutes()
+        if minutes <= 0:
+            return
+        next_run = kst_now() + timedelta(minutes=minutes)
+        runtime = self._runtime
+        if self._bunjang_task is not None or runtime is None:
+            self.dashboard.set_auto_sync_status(
+                self._auto_sync_last_run, next_run, skipped=True
+            )
+            return
+        self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
+
+        def operation(_report: ProgressReporter) -> object:
+            return {
+                "sold": runtime.run_bunjang_sync_sold(),
+                "listings": runtime.sync_bunjang_live_listings(),
+            }
+
+        task = _RuntimeTask(operation, self, f"{minutes}분 자동 동기화 중...")
+        self._bunjang_task = task
+        self._bunjang_task_handler = None
+        task.completed.connect(self._finish_auto_sync)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_auto_sync(self, succeeded: bool, result: object) -> None:
+        self._bunjang_task = None
+        self._bunjang_task_handler = None
+        self.dashboard.clear_command_progress()
+        minutes = self._auto_sync_interval_minutes()
+        next_run = (
+            kst_now() + timedelta(minutes=minutes) if minutes > 0 else None
+        )
+        if not succeeded:
+            self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
+            self._show_error(f"자동 동기화 실패: {result}")
+            return
+        self._auto_sync_last_run = kst_now()
+        self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
+        self._refresh_after_command()
+        self.optimization.refresh()
+        self._set_optimization_pending_count(
+            self.optimization.optimization_pending_count
+        )
+
     def _run_bunjang_sync_sold(self) -> None:
         runtime = self._runtime
         if runtime is None:
@@ -732,12 +818,21 @@ class MissionControlWindow(QMainWindow):
             return
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
+        self._auto_sync_timer.stop()
         self.view_model.close()
         if self._shutdown_command is not None:
             self._shutdown_command()
         else:
             self._db.close()
         super().closeEvent(event)  # type: ignore[arg-type]
+
+
+def _sku_ids_from_payload(payload: object) -> tuple[str, ...]:
+    if isinstance(payload, str):
+        return (payload,) if payload else ()
+    if isinstance(payload, (list, tuple, set, frozenset)):
+        return tuple(dict.fromkeys(str(item) for item in payload if str(item)))
+    return ()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

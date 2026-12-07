@@ -215,6 +215,45 @@ def test_forced_diagnosis_ignores_only_recent_modified_cooldown(
         assert OptimizationAdvisor(db, now=now).diagnose() == []
 
 
+def test_applied_diagnosis_is_not_resurrected_by_forced_diagnosis(
+    tmp_path: Path,
+) -> None:
+    now = kst_now()
+    with LedgerDatabase(tmp_path / "advisor-applied.sqlite3") as db:
+        sku_id = _create_active_listing(
+            db,
+            suffix="APPLIED",
+            now=now,
+            age_days=9,
+            price=30_000,
+            views=40,
+        )
+        repository = OptimizationProposalRepository(db)
+        first = OptimizationAdvisor(db, now=now).diagnose()
+        proposal = next(item for item in first if item.sku_id == sku_id)
+        repository.approve_proposal(proposal.proposal_id)
+        repository.mark_applied(proposal.proposal_id)
+        assert repository.is_recently_applied(
+            sku_id, proposal.diagnosis_code, within_days=14
+        )
+
+        assert (
+            OptimizationAdvisor(db, now=now + timedelta(days=1)).diagnose(
+                ignore_recent_modified=True
+            )
+            == []
+        )
+        assert repository.list_proposals("PENDING") == []
+        stored = repository.get_proposal(proposal.proposal_id)
+        assert stored is not None and stored.status == "APPLIED"
+
+        reproposed = OptimizationAdvisor(
+            db, now=now + timedelta(days=15)
+        ).diagnose(ignore_recent_modified=True)
+        assert any(item.sku_id == sku_id for item in reproposed)
+        assert len(repository.list_proposals("PENDING")) == 1
+
+
 def test_advisor_uses_370_sale_benchmark_for_wait_price_and_reason(
     tmp_path: Path,
 ) -> None:

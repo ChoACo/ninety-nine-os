@@ -4,7 +4,7 @@ from datetime import datetime
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QSpinBox
+from PyQt6.QtWidgets import QMessageBox, QSpinBox
 
 from nnos.bootstrap import NnosRuntime
 from nnos.channels.band.planner import next_band_reservation_datetime
@@ -39,6 +39,60 @@ def test_mission_control_inserts_inventory_matrix_before_studio_and_optimization
     assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
     assert window.optimization.subtabs.tabText(1) == "🏷 밴드 저가 처분 추천 (15~60벌)"
     window.close()
+    _ = qapp
+
+
+def test_optimization_center_bulk_approves_pending_with_one_click(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    from conftest import create_sku
+
+    sku_ids = [
+        create_sku(ledger_db, "BULK-APPROVE-A"),  # type: ignore[arg-type]
+        create_sku(ledger_db, "BULK-APPROVE-B"),  # type: ignore[arg-type]
+    ]
+    repository = OptimizationProposalRepository(ledger_db)  # type: ignore[arg-type]
+    for index, sku_id in enumerate(sku_ids):
+        repository.upsert_pending_proposal(
+            sku_id=sku_id,
+            proposal_type="PRICE",
+            diagnosis_code="PRICE_RESISTANCE",
+            reason_text=f"일괄 승인 테스트 {index}",
+            current_payload={"base_list_price_krw": 30_000},
+            proposed_payload={"base_list_price_krw": 27_000},
+        )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    prompts: list[str] = []
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        QMessageBox,
+        "question",
+        lambda _parent, _title, text, *_args, **_kwargs: (
+            prompts.append(text) or QMessageBox.StandardButton.Yes
+        ),
+    )
+    center = OptimizationCenter(
+        ledger_db,  # type: ignore[arg-type]
+        approve_all_command=runtime.approve_all_pending_optimization_proposals,
+        apply_approved_command=runtime.apply_approved_optimization_proposals,
+    )
+
+    assert center.apply_approved_button.text() == "🚀 승인 건 번개 일괄 반영 (0)"
+    center.approve_all_button.click()
+    for _ in range(500):
+        QTest.qWait(10)
+        if center._active_task is None:
+            break
+    else:
+        raise AssertionError("Bulk optimization approval did not finish")
+
+    assert prompts == ["2건을 모두 원장에 승인 반영할까요?"]
+    approved = repository.list_proposals("APPROVED")
+    assert {proposal.sku_id for proposal in approved} == set(sku_ids)
+    assert repository.pending_count() == 0
+    assert center.apply_approved_button.text() == "🚀 승인 건 번개 일괄 반영 (2)"
+    assert center.apply_approved_button.isEnabled()
+    center.close()
     _ = qapp
 
 

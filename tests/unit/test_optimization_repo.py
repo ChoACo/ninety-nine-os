@@ -41,6 +41,13 @@ def test_proposal_upsert_approval_application_rejection_and_cooldown(
         assert approved.proposed_payload["base_list_price_krw"] == 26_000
         applied = repository.mark_applied(first.proposal_id)
         assert applied.status == "APPLIED"
+        assert repository.is_recently_applied(
+            sku.sku_id, "PRICE_RESISTANCE", within_days=14
+        )
+        resurrected = repository.upsert_pending_proposal(**base)  # type: ignore[arg-type]
+        assert resurrected.proposal_id == first.proposal_id
+        assert resurrected.status == "APPLIED"
+        assert repository.pending_count() == 0
 
         rejected = repository.upsert_pending_proposal(
             **{

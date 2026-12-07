@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 from nnos.domain.entities import generate_id, kst_now, kst_now_iso
@@ -22,6 +22,7 @@ _DIAGNOSIS_CODES = frozenset(
     {"PRICE_RESISTANCE", "LOW_EXPOSURE", "LOW_CONVERSION", "SEASON_READY"}
 )
 _STATUSES = frozenset({"PENDING", "APPROVED", "APPLIED", "REJECTED"})
+RECENT_APPLIED_DAYS = 14
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,26 @@ class OptimizationProposal:
     rejected_reason: str
     created_at: str
     resolved_at: str | None
+
+
+def _payload_price(payload: Mapping[str, Any]) -> int | None:
+    value = payload.get("base_list_price_krw")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _price_must_fall_further(
+    proposed_payload: Mapping[str, Any], applied: OptimizationProposal
+) -> bool:
+    """A new PENDING row is only justified when its target is a deeper markdown."""
+    proposed_price = _payload_price(proposed_payload)
+    applied_target = _payload_price(applied.proposed_payload)
+    return (
+        proposed_price is not None
+        and applied_target is not None
+        and proposed_price < applied_target
+    )
 
 
 def _json_payload(value: Mapping[str, Any]) -> str:
@@ -88,11 +109,29 @@ class OptimizationProposalRepository:
         reason_text: str,
         current_payload: Mapping[str, Any],
         proposed_payload: Mapping[str, Any],
+        now: datetime | None = None,
     ) -> OptimizationProposal:
         self._validate_type(proposal_type, _PROPOSAL_TYPES, "proposal type")
         self._validate_type(diagnosis_code, _DIAGNOSIS_CODES, "diagnosis code")
-        now = kst_now_iso()
+        now_iso = kst_now_iso()
+        applied_cutoff = (
+            (now or kst_now()) - timedelta(days=RECENT_APPLIED_DAYS)
+        ).isoformat(timespec="milliseconds")
         with self.db.write_transaction() as conn:
+            recently_applied = conn.execute(
+                """
+                SELECT * FROM optimization_proposals
+                WHERE sku_id = ? AND diagnosis_code = ? AND status = 'APPLIED'
+                  AND resolved_at >= ?
+                ORDER BY resolved_at DESC, proposal_id DESC LIMIT 1;
+                """,
+                (sku_id, diagnosis_code, applied_cutoff),
+            ).fetchone()
+            if recently_applied is not None:
+                applied = self._from_row(recently_applied)
+                if not _price_must_fall_further(proposed_payload, applied):
+                    # Never resurrect a freshly applied diagnosis as duplicate PENDING.
+                    return applied
             existing = conn.execute(
                 """
                 SELECT proposal_id FROM optimization_proposals
@@ -115,7 +154,7 @@ class OptimizationProposalRepository:
                         reason_text,
                         _json_payload(current_payload),
                         _json_payload(proposed_payload),
-                        now,
+                        now_iso,
                         proposal_id,
                     ),
                 )
@@ -137,7 +176,7 @@ class OptimizationProposalRepository:
                         reason_text,
                         _json_payload(current_payload),
                         _json_payload(proposed_payload),
-                        now,
+                        now_iso,
                     ),
                 )
             row = conn.execute(
@@ -185,6 +224,37 @@ class OptimizationProposalRepository:
                 "SELECT COUNT(*) FROM optimization_proposals WHERE status = 'PENDING';"
             ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def approved_count(self) -> int:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM optimization_proposals WHERE status = 'APPROVED';"
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_proposals_for_skus(
+        self,
+        sku_ids: Sequence[str],
+        status: ProposalStatus | str | None = None,
+    ) -> list[OptimizationProposal]:
+        """Read only the proposals touched by one incremental ledger event."""
+        requested = tuple(dict.fromkeys(str(sku_id) for sku_id in sku_ids if str(sku_id)))
+        if not requested:
+            return []
+        if status is not None:
+            self._validate_type(status, _STATUSES, "status")
+        placeholders = ",".join("?" for _ in requested)
+        sql = (
+            f"SELECT * FROM optimization_proposals WHERE sku_id IN ({placeholders})"
+        )
+        params: list[object] = list(requested)
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at DESC, proposal_id DESC;"
+        with self.db.read_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._from_row(row) for row in rows]
 
     def has_approved_proposal(
         self, sku_id: str, diagnosis_code: DiagnosisCode | str
@@ -291,6 +361,56 @@ class OptimizationProposalRepository:
                 (sku_id, diagnosis_code, cutoff),
             ).fetchone()
         return row is not None
+
+    def is_recently_applied(
+        self,
+        sku_id: str,
+        diagnosis_code: DiagnosisCode | str,
+        within_days: int = 14,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        self._validate_type(diagnosis_code, _DIAGNOSIS_CODES, "diagnosis code")
+        safe_days = max(0, int(within_days))
+        cutoff = ((now or kst_now()) - timedelta(days=safe_days)).isoformat(
+            timespec="milliseconds"
+        )
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM optimization_proposals
+                WHERE sku_id = ? AND diagnosis_code = ? AND status = 'APPLIED'
+                  AND resolved_at >= ?
+                LIMIT 1;
+                """,
+                (sku_id, diagnosis_code, cutoff),
+            ).fetchone()
+        return row is not None
+
+    def recently_applied_proposal(
+        self,
+        sku_id: str,
+        diagnosis_code: DiagnosisCode | str,
+        within_days: int = 14,
+        *,
+        now: datetime | None = None,
+    ) -> OptimizationProposal | None:
+        self._validate_type(diagnosis_code, _DIAGNOSIS_CODES, "diagnosis code")
+        safe_days = max(0, int(within_days))
+        cutoff = ((now or kst_now()) - timedelta(days=safe_days)).isoformat(
+            timespec="milliseconds"
+        )
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM optimization_proposals
+                WHERE sku_id = ? AND diagnosis_code = ? AND status = 'APPLIED'
+                  AND resolved_at >= ?
+                ORDER BY resolved_at DESC, proposal_id DESC LIMIT 1;
+                """,
+                (sku_id, diagnosis_code, cutoff),
+            ).fetchone()
+        return self._from_row(row) if row is not None else None
 
 
 __all__ = [

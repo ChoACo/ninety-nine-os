@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -56,6 +60,7 @@ class DashboardView(QWidget):
     bunjang_apply_dirty_requested = pyqtSignal(arguments=())
     optimization_requested = pyqtSignal(arguments=())
     sku_open_requested = pyqtSignal(str, arguments=())
+    auto_sync_changed = pyqtSignal(bool, int, arguments=())
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -170,11 +175,61 @@ class DashboardView(QWidget):
             self.bunjang_apply_dirty_button,
         )
         operations_layout.addLayout(buttons)
+        auto_sync_row = QHBoxLayout()
+        self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화 (30분)")
+        self.auto_sync_toggle.setChecked(True)
+        self.auto_sync_toggle.setToolTip(
+            "30분마다 번개 판매·리스트를 백그라운드에서 자동 동기화합니다."
+        )
+        auto_sync_row.addWidget(self.auto_sync_toggle)
+        self.auto_sync_interval = QComboBox()
+        for interval_label, interval_minutes in (
+            ("15분", 15),
+            ("30분", 30),
+            ("60분", 60),
+            ("사용 안 함", 0),
+        ):
+            self.auto_sync_interval.addItem(interval_label, interval_minutes)
+        self.auto_sync_interval.setCurrentIndex(1)
+        auto_sync_row.addWidget(self.auto_sync_interval)
+        self.auto_sync_status = QLabel("마지막 자동 동기화 — · 다음 예정 —")
+        self.auto_sync_status.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        auto_sync_row.addWidget(self.auto_sync_status, 1)
+        operations_layout.addLayout(auto_sync_row)
+        self.auto_sync_toggle.toggled.connect(self._emit_auto_sync_changed)
+        self.auto_sync_interval.currentIndexChanged.connect(self._emit_auto_sync_changed)
         self.command_progress = QProgressBar()
         self.command_progress.setTextVisible(True)
         self.command_progress.setVisible(False)
         operations_layout.addWidget(self.command_progress)
         root.addWidget(operations)
+
+    @property
+    def auto_sync_settings(self) -> tuple[bool, int]:
+        minutes = int(self.auto_sync_interval.currentData() or 0)
+        return self.auto_sync_toggle.isChecked(), minutes
+
+    def _emit_auto_sync_changed(self, *_args: object) -> None:
+        enabled, minutes = self.auto_sync_settings
+        self.auto_sync_toggle.setText(
+            f"⏱ 자동 동기화 ({minutes}분)" if enabled and minutes > 0 else "⏱ 자동 동기화 (꺼짐)"
+        )
+        self.auto_sync_interval.setEnabled(enabled)
+        self.auto_sync_changed.emit(enabled, minutes)
+
+    def set_auto_sync_status(
+        self,
+        last_run: datetime | None,
+        next_run: datetime | None,
+        *,
+        skipped: bool = False,
+    ) -> None:
+        last_text = last_run.strftime("%H:%M") if last_run is not None else "—"
+        next_text = next_run.strftime("%H:%M") if next_run is not None else "—"
+        suffix = " · 이번 회차 건너뜀" if skipped else ""
+        self.auto_sync_status.setText(
+            f"마지막 자동 동기화 {last_text} · 다음 예정 {next_text}{suffix}"
+        )
 
     def _action_list(self, title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
         frame = QFrame()

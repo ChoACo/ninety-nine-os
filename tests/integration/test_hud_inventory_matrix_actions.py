@@ -1,11 +1,54 @@
 from __future__ import annotations
 
 from conftest import create_sku
+from PyQt6.QtTest import QTest
 
 from nnos.bootstrap import NnosRuntime
 from nnos.domain.enums import ChannelCode, ListingStatus
+from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+
+
+def _wait_for_matrix(view: InventoryMatrixView) -> None:
+    for _ in range(500):
+        QTest.qWait(10)
+        if view._task is None:
+            return
+    raise AssertionError("Inventory matrix load did not finish")
+
+
+def test_inventory_matrix_select_all_toggles_filtered_rows_and_actions(
+    qapp: object, ledger_db: object
+) -> None:
+    selected_ids = {
+        create_sku(ledger_db, "SELECT-A"),  # type: ignore[arg-type]
+        create_sku(ledger_db, "SELECT-B"),  # type: ignore[arg-type]
+    }
+    create_sku(ledger_db, "OTHER-C")  # type: ignore[arg-type]
+    view = InventoryMatrixView(ledger_db)  # type: ignore[arg-type]
+    _wait_for_matrix(view)
+
+    view.search.setCurrentText("SELECT")
+    view.reload()
+    _wait_for_matrix(view)
+
+    assert view.proxy.rowCount() == 2
+    assert view.count_label.text() == "총 2건 / 선택 0건"
+    assert not any(button.isEnabled() for button in view._action_buttons)
+
+    view.select_all_checkbox.click()
+    assert set(view.model.checked_sku_ids) == selected_ids
+    assert view.count_label.text() == "총 2건 / 선택 2건"
+    assert all(button.isEnabled() for button in view._action_buttons)
+
+    view.table.horizontalHeader().sectionClicked.emit(0)  # type: ignore[union-attr]
+    assert view.model.checked_sku_ids == ()
+    assert view.count_label.text() == "총 2건 / 선택 0건"
+    assert not any(button.isEnabled() for button in view._action_buttons)
+
+    view.close()
+    _ = qapp
 
 
 def test_inventory_bulk_price_change_uses_optimistic_lock_and_floor(

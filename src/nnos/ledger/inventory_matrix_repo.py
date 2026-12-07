@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -110,6 +111,7 @@ class InventoryMatrixRepository:
         *,
         now: datetime | None = None,
         include_terminal: bool = False,
+        sku_ids: Sequence[str] | None = None,
     ) -> list[InventoryMatrixRow]:
         options = filters or InventoryMatrixFilters()
         captured = now or kst_now()
@@ -121,6 +123,15 @@ class InventoryMatrixRepository:
             clauses.append("s.state NOT IN ('SOLD', 'LIQUIDATED')")
         search = options.search.strip()
         params: list[object] = []
+        if sku_ids is not None:
+            requested = tuple(
+                dict.fromkeys(str(sku_id) for sku_id in sku_ids if str(sku_id))
+            )
+            if not requested:
+                return []
+            placeholders = ",".join("?" for _ in requested)
+            clauses.append(f"s.sku_id IN ({placeholders})")
+            params.extend(requested)
         if search:
             like = f"%{search}%"
             clauses.append(
