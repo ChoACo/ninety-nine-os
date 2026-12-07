@@ -61,6 +61,7 @@ class DashboardView(QWidget):
     optimization_requested = pyqtSignal(arguments=())
     sku_open_requested = pyqtSignal(str, arguments=())
     auto_sync_changed = pyqtSignal(bool, int, arguments=())
+    market_harvest_requested = pyqtSignal(arguments=())
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -102,6 +103,22 @@ class DashboardView(QWidget):
         if isinstance(optimization_label, _ClickableLabel):
             optimization_label.clicked.connect(self.optimization_requested.emit)
             optimization_label.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        warehouse_card = QFrame()
+        warehouse_card.setObjectName("card")
+        warehouse_layout = QHBoxLayout(warehouse_card)
+        warehouse_layout.setContentsMargins(12, 8, 12, 8)
+        self.market_warehouse_summary = QLabel("🌐 시세 DB: 누적 0건 (판매완료 0건)")
+        self.market_warehouse_summary.setStyleSheet("font-size: 13px; font-weight: 600;")
+        warehouse_layout.addWidget(self.market_warehouse_summary, 1)
+        self.market_harvest_button = QPushButton("📥 우리 상점 브랜드 시세 DB 보강")
+        self.market_harvest_button.clicked.connect(self.market_harvest_requested.emit)
+        warehouse_layout.addWidget(self.market_harvest_button)
+        root.addWidget(warehouse_card)
+        self.market_harvest_progress = QProgressBar()
+        self.market_harvest_progress.setTextVisible(True)
+        self.market_harvest_progress.setVisible(False)
+        root.addWidget(self.market_harvest_progress)
 
         self.portfolio_frame = QFrame()
         self.portfolio_frame.setObjectName("card")
@@ -359,6 +376,29 @@ class DashboardView(QWidget):
         self.command_progress.setVisible(False)
         self.command_progress.setRange(0, 100)
         self.command_progress.setValue(0)
+
+    def set_market_warehouse_summary(self, total: int, sold: int) -> None:
+        """Render accumulated market listing and sold-observation totals."""
+        self.market_warehouse_summary.setText(
+            f"🌐 시세 DB: 누적 {max(0, total):,}건 (판매완료 {max(0, sold):,}건)"
+        )
+
+    def show_market_harvest_progress(self, completed: int, total: int, label: str) -> None:
+        """Render background target-harvest progress."""
+        self.market_harvest_progress.setVisible(True)
+        if total <= 0:
+            self.market_harvest_progress.setRange(0, 0)
+            self.market_harvest_progress.setFormat(label)
+            return
+        self.market_harvest_progress.setRange(0, total)
+        self.market_harvest_progress.setValue(min(completed, total))
+        self.market_harvest_progress.setFormat(f"{label} · {completed:,}/{total:,}")
+
+    def clear_market_harvest_progress(self) -> None:
+        """Hide target-harvest progress after completion."""
+        self.market_harvest_progress.setVisible(False)
+        self.market_harvest_progress.setRange(0, 100)
+        self.market_harvest_progress.setValue(0)
 
 
 __all__ = ["DashboardView"]

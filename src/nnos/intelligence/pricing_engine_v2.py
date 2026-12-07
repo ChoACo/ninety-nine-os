@@ -170,6 +170,7 @@ class PricingEngineV2Result:
     learned_avg_days_to_sell: float | None = None
     learned_basis: str = "none"
     learned_historical_median_krw: int | None = None
+    ask_to_sold_ratio: float | None = None
     pricing_steps: tuple[dict[str, object], ...] = ()
 
 
@@ -362,6 +363,17 @@ def calculate_price_v2(
     if p75_clamped:
         market_price = min(estimate.p75_krw, round(p50_price * 1.35))
 
+    ask_ratio = estimate.ask_to_sold_ratio
+    ask_ratio_applied = (
+        sufficient_market_samples
+        and ask_ratio is not None
+        and estimate.sample_count > 0
+        and estimate.sold_count / estimate.sample_count < 0.5
+    )
+    if ask_ratio_applied and ask_ratio is not None:
+        market_price = round(market_price * ask_ratio)
+        percentile = f"{percentile}·ASK_TO_SOLD"
+
     factor = size_liquidity_factor(size, gender_target)
     effective_now = (now or datetime.now(KST)).astimezone(KST)
     season = str(garment_season or "ALL_SEASON").strip().upper()
@@ -435,7 +447,11 @@ def calculate_price_v2(
             f"판매완료 {estimate.sold_count}건"
         )
         if p75_clamped:
-            base_basis += f" · 이상 분포 방어 P75→P50×1.35 ({market_price:,}원)"
+            p75_guarded_price = min(estimate.p75_krw, round(p50_price * 1.35))
+            base_basis += f" · 이상 분포 방어 P75→P50×1.35 ({p75_guarded_price:,}원)"
+        if ask_ratio is not None:
+            ratio_basis = f"호가대비 실거래율 {ask_ratio:.0%}"
+            base_basis += f" · {ratio_basis}{' 보정 적용' if ask_ratio_applied else ''}"
     else:
         base_basis = f"국내 표본 부족 · 글로벌 AI 추정가 {market_price:,}원"
     avg_days = (
@@ -595,6 +611,7 @@ def calculate_price_v2(
             and learned_historical_median_krw > 0
             else None
         ),
+        ask_to_sold_ratio=ask_ratio,
         pricing_steps=pricing_steps,
     )
 

@@ -16,6 +16,7 @@ from nnos.intelligence.openrouter_lookbook import (
 )
 from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
@@ -436,7 +437,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             return injected
         if _live_market_pricing_disabled():
             return None
-        provider = BunjangMarketPriceClient()
+        provider = BunjangMarketPriceClient(
+            warehouse_repository=MarketWarehouseRepository(self.db)
+        )
         self.bunjang_price_client = provider
         return provider
 
@@ -1246,6 +1249,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "recent_sold_count": market_estimate.recent_sold_count,
                 "sample_count": market_estimate.sample_count,
                 "sold_count": market_estimate.sold_count,
+                "ask_to_sold_ratio": market_estimate.ask_to_sold_ratio,
+                "warehouse_sample_count": market_estimate.warehouse_sample_count,
+                "warehouse_sold_count": market_estimate.warehouse_sold_count,
                 "comparables": [
                     dict(listing) for listing in market_estimate.sample_listings
                 ],

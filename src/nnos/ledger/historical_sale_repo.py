@@ -180,6 +180,7 @@ class HistoricalSaleRepository:
         brand: str | None = None,
         category: str | None = None,
         market_tier: str | None = None,
+        limit: int | None = None,
     ) -> list[HistoricalSaleRecord]:
         clauses: list[str] = []
         params: list[str] = []
@@ -192,11 +193,14 @@ class HistoricalSaleRepository:
                 clauses.append(f"lower(trim({column})) = lower(?)")
                 params.append(value.strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_clause = " LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(str(max(0, int(limit))))
         with self.db.read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM historical_sale_records "
-                f"{where} ORDER BY sold_at DESC, record_id DESC;",
-                params,
+                f"{where} ORDER BY sold_at DESC, record_id DESC{limit_clause};",
+                tuple(params),
             ).fetchall()
         return [self._from_row(row) for row in rows]
 

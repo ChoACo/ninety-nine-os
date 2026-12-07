@@ -15,11 +15,12 @@ import re
 import statistics
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from html import unescape
 from html.parser import HTMLParser
@@ -30,6 +31,8 @@ from urllib.request import Request, urlopen
 from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
 from nnos.domain.normalization import canonical_brand, is_luxury_brand
+from nnos.intelligence.deterministic_query import DeterministicQueryBuilder
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 
 # Keep the historical constant name as a compatibility alias; find_v2 itself
 # returned 404 during the direct live verification on 2026-12-04.
@@ -49,6 +52,18 @@ RECOMMENDATION_RATIO = 0.90
 HTML_FALLBACK_TIMEOUT_SECONDS = 3.0
 PLATFORM_CIRCUIT_BREAKER_FAILURES = 3
 PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 120.0
+NEW_RETAIL_TITLE_TERMS = (
+    "미개봉",
+    "새상품",
+    "택달린",
+    "택 달린",
+    "백화점 정가",
+    "공홈 정가",
+    "정품 새제품",
+    "정품 새 상품",
+    "새제품",
+    "미사용 새상품",
+)
 
 _KOREAN_BRAND_ALIASES = {
     "STONEISLAND": "스톤아일랜드",
@@ -322,6 +337,8 @@ class MarketListing:
     platform: str = "bunjang"
     updated_at_ts: float | None = None
     attributes: tuple[str, ...] = ()
+    first_seen_at: str = ""
+    is_warehouse: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +368,9 @@ class BunjangPriceEstimate:
     p75_krw: int = 0
     recent_sold_count: int = 0
     sample_listings: tuple[dict[str, object], ...] = ()
+    ask_to_sold_ratio: float | None = None
+    warehouse_sample_count: int = 0
+    warehouse_sold_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,6 +777,8 @@ def _listing_rejection_reason(
         return "ui_noise"
     if _is_advertisement_title(compact_title):
         return "advertisement"
+    if any(_contains_title_term(compact_title, term) for term in NEW_RETAIL_TITLE_TERMS):
+        return "new_retail"
     if any(_contains_title_term(compact_title, term) for term in COMMON_NON_CLOTHING_TERMS):
         return "non_clothing"
     if _BUNDLE_RE.search(title):
@@ -938,26 +960,72 @@ def _density_peak_cluster(
         radius = min(radius, max(5_000.0, iqr * 0.75))
 
     overall_median = float(statistics.median(prices))
-    best_cluster: list[tuple[int, float, bool]] = []
+    weight_prefix = [0.0]
+    price_weight_prefix = [0.0]
+    for price, weight, _sold in ordered:
+        weight_prefix.append(weight_prefix[-1] + weight)
+        price_weight_prefix.append(price_weight_prefix[-1] + price * weight)
+    best_bounds = (0, len(ordered))
     best_key: tuple[float, int, float, float, float] | None = None
     for center in sorted(set(prices)):
-        cluster = [sample for sample in ordered if abs(sample[0] - center) <= radius]
-        total_weight = sum(weight for _price, weight, _sold in cluster)
-        weighted_mean = sum(price * weight for price, weight, _sold in cluster) / (
+        left = bisect_left(prices, center - radius)
+        right = bisect_right(prices, center + radius)
+        total_weight = weight_prefix[right] - weight_prefix[left]
+        weighted_mean = (price_weight_prefix[right] - price_weight_prefix[left]) / (
             total_weight or 1.0
         )
-        spread = cluster[-1][0] - cluster[0][0]
+        spread = prices[right - 1] - prices[left]
         key = (
             total_weight,
-            len(cluster),
+            right - left,
             -spread,
             -abs(weighted_mean - overall_median),
             weighted_mean,
         )
         if best_key is None or key > best_key:
             best_key = key
-            best_cluster = cluster
-    return best_cluster
+            best_bounds = (left, right)
+    return ordered[best_bounds[0] : best_bounds[1]]
+
+
+def recency_weight_for_age_days(age_days: float | None) -> float:
+    """Return deterministic six-band listing freshness weight."""
+    if age_days is None:
+        return 0.75
+    if age_days <= 7:
+        return 1.50
+    if age_days <= 30:
+        return 1.25
+    if age_days <= 90:
+        return 1.00
+    if age_days <= 180:
+        return 0.65
+    if age_days <= 365:
+        return 0.35
+    return 0.10
+
+
+def _listing_relevance_weight(
+    listing: MarketListing,
+    *,
+    style_code: str = "",
+    features: Sequence[str] = (),
+) -> float:
+    """Weight exact model-code and multiple core-feature matches."""
+    title = _compact_text(listing.title)
+    weight = 1.0
+    code = _compact_text(style_code)
+    if code and _contains_title_term(title, code):
+        weight *= 1.8
+    feature_hits = {
+        _compact_text(feature).casefold()
+        for feature in features
+        if _compact_text(feature)
+        and _contains_title_term(title, _compact_text(feature))
+    }
+    if len(feature_hits) >= 2:
+        weight *= 1.25
+    return weight
 
 
 def _calculate_statistics(
@@ -966,25 +1034,26 @@ def _calculate_statistics(
     query: str,
     source: PriceSource,
     platforms_used: tuple[str, ...],
+    style_code: str = "",
+    features: Sequence[str] = (),
 ) -> BunjangPriceEstimate:
     now = time.time()
 
     def listing_weight(item: MarketListing) -> float:
         state_weight = 1.5 if item.status == ListingStatus.SOLD else 1.0
-        if item.updated_at_ts is None:
-            recency_weight = 1.0
-        else:
-            age_days = max(0.0, now - item.updated_at_ts) / 86_400
-            recency_weight = (
-                1.2
-                if age_days <= 30
-                else 1.0
-                if age_days <= 90
-                else 0.75
-                if age_days <= 180
-                else 0.5
-            )
-        return state_weight * recency_weight
+        age_days = (
+            max(0.0, now - item.updated_at_ts) / 86_400
+            if item.updated_at_ts is not None
+            else None
+        )
+        recency_weight = recency_weight_for_age_days(age_days)
+        if item.status == ListingStatus.AVAILABLE and _listing_age_days(item, now) >= 60:
+            state_weight *= 0.50
+        return (
+            state_weight
+            * recency_weight
+            * _listing_relevance_weight(item, style_code=style_code, features=features)
+        )
 
     raw_samples = [
         (
@@ -1008,6 +1077,10 @@ def _calculate_statistics(
                 and item.updated_at_ts is not None
                 and max(0.0, now - item.updated_at_ts) <= 90 * 86_400
                 for item in listings
+            ),
+            warehouse_sample_count=sum(item.is_warehouse for item in listings),
+            warehouse_sold_count=sum(
+                item.is_warehouse and item.status == ListingStatus.SOLD for item in listings
             ),
         )
 
@@ -1040,13 +1113,35 @@ def _calculate_statistics(
             sum(price * weight for price, weight, _sold in cluster) / (total_weight or 1.0)
         )
 
-    effective_counter = {price: effective_prices.count(price) for price in set(effective_prices)}
+    effective_counter = Counter(effective_prices)
     sold_count = 0
     for price, is_sold, _weight in valid_samples:
         if effective_counter.get(price, 0) > 0:
             sold_count += bool(is_sold)
             effective_counter[price] -= 1
-    recommended = int(round((clean_average * RECOMMENDATION_RATIO) / 1_000) * 1_000)
+    valid_sold_prices = [
+        price for item, price, is_sold, _weight in valid_listing_samples
+        if is_sold
+    ]
+    valid_available_prices = [
+        price for item, price, is_sold, _weight in valid_listing_samples
+        if not is_sold
+    ]
+    ask_to_sold_ratio: float | None = None
+    recommendation_average = float(clean_average)
+    if len(valid_sold_prices) >= 3 and len(valid_available_prices) >= 3:
+        raw_ratio = statistics.median(valid_sold_prices) / statistics.median(
+            valid_available_prices
+        )
+        ask_to_sold_ratio = min(1.0, max(0.65, raw_ratio))
+        sold_share = len(valid_sold_prices) / (
+            len(valid_sold_prices) + len(valid_available_prices)
+        )
+        if sold_share < 0.5:
+            recommendation_average *= ask_to_sold_ratio
+    recommended = int(
+        round((recommendation_average * RECOMMENDATION_RATIO) / 1_000) * 1_000
+    )
     selected_listings = [item for item, _price, _is_sold, _weight in valid_listing_samples]
     valid_median = statistics.median(valid_prices)
     selected_listings.sort(
@@ -1075,6 +1170,7 @@ def _calculate_statistics(
                 "title": item.title,
                 "url": item.url,
                 "updated_at_ts": item.updated_at_ts,
+                "is_warehouse": item.is_warehouse,
             }
         )
     sample_listings = tuple(sample_listing_records)
@@ -1101,7 +1197,29 @@ def _calculate_statistics(
             if item.price in valid_prices
         ),
         sample_listings=sample_listings,
+        ask_to_sold_ratio=ask_to_sold_ratio,
+        warehouse_sample_count=sum(
+            item.is_warehouse for item, _price, _sold, _weight in valid_listing_samples
+        ),
+        warehouse_sold_count=sum(
+            item.is_warehouse and sold
+            for item, _price, sold, _weight in valid_listing_samples
+        ),
     )
+
+
+def _listing_age_days(item: MarketListing, now_ts: float) -> float:
+    """Age using the source post timestamp or, for warehouse rows, first sighting."""
+    timestamp = item.updated_at_ts
+    if timestamp is None and item.first_seen_at:
+        try:
+            parsed = datetime.fromisoformat(item.first_seen_at.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        timestamp = parsed.timestamp()
+    return max(0.0, now_ts - timestamp) / 86_400 if timestamp is not None else 0.0
 
 
 def _parse_listing_timestamp(value: object) -> float | None:
@@ -1533,6 +1651,8 @@ class BunjangMarketPriceClient:
         user_agent: str = DEFAULT_USER_AGENT,
         page_size: int = 60,
         min_samples: int = MIN_MARKET_SAMPLE_COUNT,
+        warehouse_repository: MarketWarehouseRepository | None = None,
+        request_interval_seconds: float = 0.0,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds}")
@@ -1542,6 +1662,12 @@ class BunjangMarketPriceClient:
         self._timeout_seconds = float(timeout_seconds)
         self._page_size = int(page_size)
         self._min_samples = max(1, int(min_samples))
+        if request_interval_seconds < 0:
+            raise ValueError("request_interval_seconds must be non-negative")
+        self._request_interval_seconds = float(request_interval_seconds)
+        self._request_lock = threading.Lock()
+        self._last_request_at = 0.0
+        self.warehouse_repository = warehouse_repository
         self._headers: dict[str, str] = {
             "User-Agent": user_agent,
             "Accept": "application/json",
@@ -1556,6 +1682,8 @@ class BunjangMarketPriceClient:
             "fruitsfamily": 0.0,
         }
         self._platform_circuit_lock = threading.Lock()
+        self._bunjang_error_count = 0
+        self._bunjang_cooldown_until = 0.0
 
     @property
     def timeout_seconds(self) -> float:
@@ -1579,22 +1707,122 @@ class BunjangMarketPriceClient:
         high_end_request = (
             str(market_tier or "").strip().upper() == "HIGH_END" or is_luxury_brand(brand)
         )
-        narrow_query = build_search_query(
-            search_keywords,
-            brand=brand,
-            category=category,
+        deterministic_queries = DeterministicQueryBuilder.build(
+            canonical_brand=brand,
+            core_category=_core_category(category),
+            gender_target=target,
             style_code=style_code,
-            features=features,
-            gender_target=target,
         )
-        wide_query = build_wide_search_query(
-            brand=brand,
-            category=category,
-            features=features,
-            gender_target=target,
+        narrow_query = (
+            deterministic_queries.style_query
+            or deterministic_queries.primary_korean_query
+            or build_search_query(
+                None,
+                brand=brand,
+                category=category,
+                gender_target=target,
+            )
+        )
+        wide_query = (
+            deterministic_queries.primary_english_query
+            or build_wide_search_query(
+                brand=brand,
+                category=category,
+                gender_target=target,
+            )
         )
         listings: list[MarketListing] = []
         effective_query = narrow_query
+
+        def calculate(
+            selected: Sequence[MarketListing],
+            *,
+            query: str,
+            source: PriceSource,
+            platforms: tuple[str, ...],
+        ) -> BunjangPriceEstimate:
+            return _calculate_statistics(
+                selected,
+                query=query,
+                source=source,
+                platforms_used=platforms,
+                style_code=style_code,
+                features=features or (),
+            )
+
+        def finalize(
+            selected: Sequence[MarketListing],
+            *,
+            query: str,
+            source: PriceSource,
+            used_wide: bool = False,
+        ) -> BunjangPriceEstimate:
+            merged = list(selected)
+            repository = self.warehouse_repository
+            if repository is not None:
+                repository.upsert_listings(
+                    [
+                        {
+                            "platform": item.platform,
+                            "title": item.title,
+                            "price_krw": item.price,
+                            "status": item.status.value,
+                            "listing_url": item.url,
+                            "posted_at_ts": item.updated_at_ts,
+                        }
+                        for item in selected
+                    ],
+                    brand_key=brand,
+                    category_key=_core_category(category),
+                    gender_target=target.value,
+                    is_kids=target == GenderTarget.KIDS,
+                )
+                local_rows = repository.list_bucket(
+                    brand_key=brand,
+                    category_key=_core_category(category),
+                    is_kids=target == GenderTarget.KIDS,
+                    since=datetime.now(UTC) - timedelta(days=180),
+                )
+                for row in local_rows:
+                    title = str(row.get("title") or "")
+                    posted = row.get("posted_at_ts")
+                    posted_ts = float(posted) if isinstance(posted, int | float) else None
+                    status = (
+                        ListingStatus.SOLD
+                        if str(row.get("status") or "").upper() == "SOLD"
+                        else ListingStatus.AVAILABLE
+                    )
+                    warehouse_listing = MarketListing(
+                        title=title,
+                        price=int(row.get("price_krw") or 0),
+                        status=status,
+                        url=str(row.get("listing_url") or ""),
+                        query=query,
+                        platform=str(row.get("platform") or "bunjang"),
+                        updated_at_ts=posted_ts,
+                        first_seen_at=str(row.get("first_seen_at") or ""),
+                        is_warehouse=True,
+                    )
+                    if _listing_rejection_reason(
+                        warehouse_listing,
+                        brand=brand,
+                        category=category,
+                        gender_target=target,
+                        gender_scope="strict",
+                    ):
+                        continue
+                    merged.append(warehouse_listing)
+            merged_listings = _deduplicate_listings(merged)
+            actual_source = _market_source(merged_listings) if merged_listings else source
+            result = calculate(
+                merged_listings,
+                query=query,
+                source=actual_source,
+                platforms=_platforms_in_order(merged_listings),
+            )
+            if result.sample_count < self._min_samples:
+                result = replace(result, source=source)
+            return replace(result, used_wide_query=used_wide)
         if narrow_query:
             listings.extend(
                 self._fetch_bunjang(
@@ -1605,11 +1833,11 @@ class BunjangMarketPriceClient:
                 )
             )
         bunjang_listings = _deduplicate_listings(listings)
-        bunjang_estimate = _calculate_statistics(
+        bunjang_estimate = calculate(
             bunjang_listings,
             query=narrow_query,
             source="bunjang_live",
-            platforms_used=("bunjang",) if bunjang_listings else (),
+            platforms=("bunjang",) if bunjang_listings else (),
         )
         high_end_request = high_end_request or (
             bunjang_estimate.sample_count >= self._min_samples
@@ -1617,7 +1845,7 @@ class BunjangMarketPriceClient:
         )
         if bunjang_estimate.sample_count >= self._min_samples:
             if not high_end_request:
-                return bunjang_estimate
+                return finalize(bunjang_listings, query=narrow_query, source="bunjang_live")
 
         allow_adult_fallback = target != GenderTarget.KIDS
         used_wide_query = False
@@ -1638,15 +1866,20 @@ class BunjangMarketPriceClient:
                 effective_query = wide_query
 
         listings = _deduplicate_listings(listings)
-        bunjang_estimate = _calculate_statistics(
+        bunjang_estimate = calculate(
             listings,
             query=effective_query,
             source="bunjang_live",
-            platforms_used=("bunjang",) if listings else (),
+            platforms=("bunjang",) if listings else (),
         )
         if bunjang_estimate.sample_count >= self._min_samples:
             if not high_end_request:
-                return replace(bunjang_estimate, used_wide_query=used_wide_query)
+                return finalize(
+                    listings,
+                    query=effective_query,
+                    source="bunjang_live",
+                    used_wide=used_wide_query,
+                )
 
         if target == GenderTarget.KIDS and bunjang_estimate.sample_count < self._min_samples:
             adult_fallback_query = build_clean_query(
@@ -1670,15 +1903,20 @@ class BunjangMarketPriceClient:
                     effective_query = adult_fallback_query
                     allow_adult_fallback = True
                     listings = _deduplicate_listings(listings)
-                    bunjang_estimate = _calculate_statistics(
+                    bunjang_estimate = calculate(
                         listings,
                         query=effective_query,
                         source="bunjang_live",
-                        platforms_used=("bunjang",),
+                        platforms=("bunjang",),
                     )
                     if bunjang_estimate.sample_count >= self._min_samples:
                         if not high_end_request:
-                            return replace(bunjang_estimate, used_wide_query=used_wide_query)
+                            return finalize(
+                                listings,
+                                query=effective_query,
+                                source="bunjang_live",
+                                used_wide=used_wide_query,
+                            )
 
         korean_alias = _korean_brand_query_alias(brand)
         if korean_alias is not None and narrow_query and allow_adult_fallback:
@@ -1705,16 +1943,21 @@ class BunjangMarketPriceClient:
                 if alias_listings:
                     effective_query = alias_query
                     listings = _deduplicate_listings(listings)
-                    alias_estimate = _calculate_statistics(
+                    alias_estimate = calculate(
                         listings,
                         query=effective_query,
                         source="bunjang_live",
-                        platforms_used=("bunjang",) if listings else (),
+                        platforms=("bunjang",) if listings else (),
                     )
                     bunjang_estimate = alias_estimate
                     if alias_estimate.sample_count >= self._min_samples:
                         if not high_end_request:
-                            return replace(alias_estimate, used_wide_query=used_wide_query)
+                            return finalize(
+                                listings,
+                                query=effective_query,
+                                source="bunjang_live",
+                                used_wide=used_wide_query,
+                            )
 
         fallback_query = wide_query or narrow_query
         if bunjang_estimate.sample_count >= self._min_samples and high_end_request:
@@ -1731,14 +1974,11 @@ class BunjangMarketPriceClient:
                 else []
             )
             combined = _deduplicate_listings([*listings, *fruits_listings])
-            return replace(
-                _calculate_statistics(
-                    combined,
-                    query=effective_query,
-                    source=_market_source(combined),
-                    platforms_used=_platforms_in_order(combined),
-                ),
-                used_wide_query=used_wide_query,
+            return finalize(
+                combined,
+                query=effective_query,
+                source=_market_source(combined),
+                used_wide=used_wide_query,
             )
 
         if fallback_query:
@@ -1753,26 +1993,28 @@ class BunjangMarketPriceClient:
                 )
             )
         listings = _deduplicate_listings(listings)
-        estimate = _calculate_statistics(
+        estimate = calculate(
             listings,
             query=fallback_query,
             source=_market_source(listings),
-            platforms_used=_platforms_in_order(listings),
+            platforms=_platforms_in_order(listings),
         )
         if estimate.sample_count >= self._min_samples:
-            return replace(estimate, used_wide_query=used_wide_query)
+            return finalize(
+                listings,
+                query=fallback_query,
+                source=estimate.source,
+                used_wide=used_wide_query,
+            )
 
         # Fewer than three domestic comparables are not a live-market quote.
         # The writing-stage LLM suggestion is treated as the global resale
         # fallback (KREAM/eBay/Grailed-style comparables), then vintage-guarded.
-        return replace(
-            _calculate_statistics(
-                listings,
-                query=fallback_query,
-                source="global_ai_fallback",
-                platforms_used=_platforms_in_order(listings),
-            ),
-            used_wide_query=used_wide_query,
+        return finalize(
+            listings,
+            query=fallback_query,
+            source="global_ai_fallback",
+            used_wide=used_wide_query,
         )
 
     def _build_bunjang_url(self, query: str) -> str:
@@ -1785,6 +2027,16 @@ class BunjangMarketPriceClient:
         )
         return f"{BUNJANG_SEARCH_URL}?{params}"
 
+    def _pace_request(self) -> None:
+        """Apply optional serialized request spacing for background harvesting."""
+        if self._request_interval_seconds <= 0:
+            return
+        with self._request_lock:
+            elapsed = time.monotonic() - self._last_request_at
+            if elapsed < self._request_interval_seconds:
+                time.sleep(self._request_interval_seconds - elapsed)
+            self._last_request_at = time.monotonic()
+
     def _fetch_bunjang(
         self,
         query: str,
@@ -1794,7 +2046,11 @@ class BunjangMarketPriceClient:
         gender_target: GenderTarget,
         gender_scope: Literal["strict", "broad"] = "strict",
     ) -> list[MarketListing]:
+        with self._platform_circuit_lock:
+            if self._bunjang_cooldown_until > time.monotonic():
+                return []
         try:
+            self._pace_request()
             payload = self._transport.get_json(
                 self._build_bunjang_url(query),
                 headers=self._headers,
@@ -1803,7 +2059,7 @@ class BunjangMarketPriceClient:
             rows = _bunjang_search_rows(payload)
             if rows is not None:
                 payload = {"list": rows}
-            return _parse_json_market_listings(
+            listings = _parse_json_market_listings(
                 payload,
                 query=query,
                 platform="bunjang",
@@ -1812,7 +2068,17 @@ class BunjangMarketPriceClient:
                 gender_target=gender_target,
                 gender_scope=gender_scope,
             )
+            with self._platform_circuit_lock:
+                self._bunjang_error_count = 0
+                self._bunjang_cooldown_until = 0.0
+            return listings
         except Exception as exc:
+            with self._platform_circuit_lock:
+                self._bunjang_error_count += 1
+                if self._bunjang_error_count >= PLATFORM_CIRCUIT_BREAKER_FAILURES:
+                    self._bunjang_cooldown_until = (
+                        time.monotonic() + PLATFORM_CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    )
             logger.warning("Bunjang market search failed (query=%r): %s", query, exc)
             return []
 
@@ -1849,6 +2115,7 @@ class BunjangMarketPriceClient:
             "Referer": f"{origin}/",
         }
         try:
+            self._pace_request()
             get_text = getattr(self._transport, "get_text", None)
             if not callable(get_text):
                 raise TypeError("HTTP transport does not support public HTML GET")
@@ -1913,7 +2180,44 @@ class BunjangMarketPriceClient:
 
         with ThreadPoolExecutor(max_workers=3) as executor:
             results = executor.map(fetch, platforms)
-            return [listing for platform_listings in results for listing in platform_listings]
+        return [listing for platform_listings in results for listing in platform_listings]
+
+    def harvest_bucket(
+        self,
+        *,
+        brand: str,
+        category: str,
+        gender_target: GenderTarget | str = GenderTarget.UNISEX,
+    ) -> list[MarketListing]:
+        """Collect one target bucket sequentially from all supported local markets."""
+        target = _normalize_gender_target(gender_target)
+        query_set = DeterministicQueryBuilder.build(
+            canonical_brand=brand,
+            core_category=_core_category(category),
+            gender_target=target,
+        )
+        query = query_set.primary_korean_query or build_wide_search_query(
+            brand=brand, category=category, gender_target=target
+        )
+        if not query:
+            return []
+        results = self._fetch_bunjang(
+            query,
+            brand=brand,
+            category=category,
+            gender_target=target,
+        )
+        for platform in ("joongna", "fruitsfamily"):
+            results.extend(
+                self._fetch_html_platform(
+                    platform,
+                    query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+            )
+        return _deduplicate_listings(results)
 
 
 def resolve_market_recommended_price(
@@ -1958,6 +2262,7 @@ __all__ = [
     "MIN_APPAREL_PRICE_KRW",
     "MIN_MARKET_SAMPLE_COUNT",
     "MIN_VALID_PRICE_KRW",
+    "NEW_RETAIL_TITLE_TERMS",
     "MAX_VALID_PRICE_KRW",
     "PriceDecision",
     "PriceSource",
@@ -1971,5 +2276,6 @@ __all__ = [
     "market_brand_aliases",
     "parse_price",
     "remove_iqr_outliers",
+    "recency_weight_for_age_days",
     "resolve_market_recommended_price",
 ]

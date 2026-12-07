@@ -268,6 +268,7 @@ class MissionControlWindow(QMainWindow):
         self.optimization.pending_count_changed.connect(self._set_optimization_pending_count)
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
+        self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         self.settings.status_message.connect(self._show_error)
         self.settings.studio_settings_saved.connect(
             lambda preferences: runtime.configure_studio_preferences(preferences)
@@ -423,6 +424,16 @@ class MissionControlWindow(QMainWindow):
             return
         snapshot = payload
         self.dashboard.bind(snapshot)
+        repository = (
+            getattr(self._runtime, "market_warehouse_repository", None)
+            if self._runtime is not None
+            else None
+        )
+        if repository is not None:
+            summary = repository.summary()
+            self.dashboard.set_market_warehouse_summary(
+                summary["total"], summary["sold"]
+            )
         self.exceptions.bind(snapshot.exceptions)
         self._exception_items = {item.item_id: item for item in snapshot.exceptions}
         for bucket in ("intake", "ops"):
@@ -815,6 +826,49 @@ class MissionControlWindow(QMainWindow):
             progress_operation=lambda report: runtime.push_all_dirty_bunjang_updates(
                 progress_callback=report
             ),
+        )
+
+    def _run_market_harvest(self) -> None:
+        runtime = self._runtime
+        harvester = (
+            getattr(runtime, "market_warehouse_harvester", None)
+            if runtime is not None
+            else None
+        )
+        if harvester is None:
+            self._show_error("시세 웨어하우스 수집 서비스가 연결되지 않았습니다.")
+            return
+        if self._bunjang_task is not None:
+            self._show_error("다른 백그라운드 마켓 작업이 끝난 뒤 다시 시도해 주세요.")
+            return
+        self.dashboard.market_harvest_button.setEnabled(False)
+        self.dashboard.show_market_harvest_progress(0, 0, "대상 시세 버킷 확인 중")
+
+        def operation(report: ProgressReporter) -> object:
+            return harvester.harvest(progress_callback=report)
+
+        task = _RuntimeTask(operation, self, "우리 상점 브랜드 시세 DB 보강 중...")
+        self._bunjang_task = task
+        task.progress.connect(self.dashboard.show_market_harvest_progress)
+        task.completed.connect(self._finish_market_harvest)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_market_harvest(self, succeeded: bool, result: object) -> None:
+        self._bunjang_task = None
+        self.dashboard.market_harvest_button.setEnabled(True)
+        self.dashboard.clear_market_harvest_progress()
+        if not succeeded:
+            self._show_error(f"시세 DB 보강 실패: {result}")
+            return
+        payload = result if isinstance(result, dict) else {}
+        self.dashboard.set_market_warehouse_summary(
+            int(payload.get("warehouse_count", 0)),
+            int(payload.get("sold_count", 0)),
+        )
+        self._show_error(
+            f"우리 상점 브랜드 시세 DB 보강 완료 · "
+            f"{int(payload.get('observed_count', 0)):,}건 수집"
         )
 
     def _open_sku_in_studio(self, sku_id: str) -> None:

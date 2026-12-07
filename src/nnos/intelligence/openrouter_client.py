@@ -45,6 +45,7 @@ MIN_OPENROUTER_TIMEOUT_SEC = 90.0
 DEFAULT_OPENROUTER_TIMEOUT_SEC = 90.0
 TRANSIENT_TIMEOUT_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.0)
 VISION_MAX_IMAGE_COUNT = 5
+WRITING_TEMPERATURE = 0.0
 # Full-body / general shots only need enough detail for shape, color, and category.
 VISION_STANDARD_MAX_EDGE_PX = 1_024
 VISION_STANDARD_JPEG_QUALITY = 80
@@ -1487,6 +1488,7 @@ class OpenRouterClient:
                 if format_retry_count > 0
                 else base_content
             )
+            temperature = WRITING_TEMPERATURE if validated_role == "writing" else 0.0
             payload: dict[str, Any] = {
                 "model": selected_model,
                 "messages": [
@@ -1497,7 +1499,7 @@ class OpenRouterClient:
                     ),
                     {"role": "user", "content": messages_content},
                 ],
-                "temperature": 0.0,
+                "temperature": temperature,
                 "max_tokens": lease.max_tokens,
                 "response_format": {
                     "type": "json_schema",

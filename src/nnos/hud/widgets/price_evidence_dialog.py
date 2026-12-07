@@ -154,6 +154,15 @@ class PriceEvidenceDialog(QDialog):
         sample_count = _number(evidence.get("sample_count"))
         sold_count = _number(evidence.get("sold_count"))
         recent_count = _number(evidence.get("recent_sold_count"))
+        warehouse_count = _number(evidence.get("warehouse_sample_count"))
+        warehouse_sold_count = _number(evidence.get("warehouse_sold_count"))
+        raw_ask_ratio = evidence.get("ask_to_sold_ratio")
+        ask_ratio_text = (
+            f"{float(raw_ask_ratio) * 100:.1f}%"
+            if isinstance(raw_ask_ratio, int | float)
+            and not isinstance(raw_ask_ratio, bool)
+            else "표본 부족"
+        )
         distribution = " · ".join(
             _money(evidence.get(key))
             for key in ("min_krw", "p25_krw", "p50_krw", "p75_krw", "max_krw")
@@ -168,6 +177,8 @@ class PriceEvidenceDialog(QDialog):
                 f"검색 쿼리: {query}",
                 f"사용 플랫폼: {source_label}  ·  표본 {sample_count}건 / "
                 f"판매완료 {sold_count}건 / 최근 90일 {recent_count}건",
+                f"로컬 웨어하우스 축적 표본 {warehouse_count}건 · 판매완료 "
+                f"{warehouse_sold_count}건 · 호가대비 실거래율 {ask_ratio_text}",
                 f"시세 분포 (최저 · P25 · P50 · P75 · 최고): {distribution}",
                 f"등급: {tier}  ·  상태: {condition}  ·  시각 상태: {visual_grade} "
                 f"({signal_text})  ·  시즌: {season}",

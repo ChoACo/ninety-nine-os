@@ -132,6 +132,7 @@ from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 from nnos.ledger.optimization_repo import (
     OptimizationProposal,
     OptimizationProposalRepository,
@@ -157,6 +158,7 @@ from nnos.orchestrator.catchup_scheduler import (
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock, OutboxDispatcher
 from nnos.orchestrator.intake_pipeline import IntakePipeline, _catalog_title
 from nnos.services import *  # noqa: F403
+from nnos.services.market_harvester import MarketWarehouseHarvester
 from nnos.transports.sleep_guard import PowerEvent, SleepGuard
 from nnos.transports.web_cdp import (
     DEFAULT_BAND_URL,
@@ -195,6 +197,8 @@ class NnosRuntime(
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
     retail_price_provider: RetailPriceProvider | None = None
+    market_warehouse_repository: MarketWarehouseRepository | None = None
+    market_warehouse_harvester: MarketWarehouseHarvester | None = None
 
     def open_channel_login(self, channel: str, account: str) -> str:
         """Open or inspect the dedicated Chrome profile for a marketplace account."""
@@ -475,6 +479,18 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             unit_of_work=uow,
             outbox_repository=outbox,
         )
+        market_warehouse = MarketWarehouseRepository(db)
+        market_price_client = BunjangMarketPriceClient(
+            warehouse_repository=market_warehouse
+        )
+        market_harvester = MarketWarehouseHarvester(
+            db,
+            BunjangMarketPriceClient(
+                warehouse_repository=market_warehouse,
+                request_interval_seconds=1.5,
+            ),
+            market_warehouse,
+        )
         return NnosRuntime(
             storage=storage,
             db=db,
@@ -494,6 +510,9 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             studio_watermark=secure_store.get("studio_watermark") != "false",
             fal_vton_backend=fal_backend,
             use_local_siglip=use_local_siglip,
+            bunjang_price_client=market_price_client,
+            market_warehouse_repository=market_warehouse,
+            market_warehouse_harvester=market_harvester,
         )
     except BaseException:
         if gpu is not None:

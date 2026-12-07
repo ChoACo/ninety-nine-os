@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from nnos.domain.enums import GenderTarget
 from nnos.intelligence.bunjang_market_pricing import (
     BunjangMarketPriceClient,
     BunjangPriceEstimate,
@@ -17,10 +20,15 @@ from nnos.intelligence.bunjang_market_pricing import (
     _contains_title_term,
     _density_peak_cluster,
     _korean_brand_query_alias,
+    _listing_rejection_reason,
+    _listing_relevance_weight,
     build_search_query,
     build_wide_search_query,
+    recency_weight_for_age_days,
     resolve_market_recommended_price,
 )
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 
 
 @pytest.mark.parametrize(
@@ -152,7 +160,7 @@ def test_live_estimate_filters_ads_and_outliers_and_rounds_recommendation() -> N
     assert len(transport.calls) == 1
 
 
-def test_narrow_query_without_samples_falls_back_to_wide_query_once() -> None:
+def test_market_search_uses_deterministic_query_instead_of_free_llm_text() -> None:
     narrow = build_search_query(
         ["스트라이프"],
         brand="테스트브랜드",
@@ -181,8 +189,8 @@ def test_narrow_query_without_samples_falls_back_to_wide_query_once() -> None:
 
     assert estimate.sample_count == 3
     assert estimate.query == wide
-    assert estimate.used_wide_query is True
-    assert len(transport.calls) == 2
+    assert estimate.used_wide_query is False
+    assert len(transport.calls) == 1
 
 
 def test_short_brand_terms_require_independent_ascii_token_and_fall_back_safely() -> None:
@@ -463,7 +471,7 @@ def test_all_domestic_platforms_shortfall_uses_global_ai_and_vintage_floor() -> 
     assert decision.recommended_krw == 30_000
 
 
-def test_english_brand_shortfall_retries_bunjang_with_korean_alias() -> None:
+def test_deterministic_query_prefers_korean_primary_for_english_brand() -> None:
     transport = _FakeTransport(
         {
             "STONE ISLAND 자켓": {"list": []},
@@ -484,11 +492,9 @@ def test_english_brand_shortfall_retries_bunjang_with_korean_alias() -> None:
     assert estimate.sample_count == 3
     assert estimate.source == "bunjang_live"
     assert estimate.query == "스톤아일랜드 자켓"
-    assert len(transport.calls) == 2
-    assert "q=STONE+ISLAND+%EC%9E%90%EC%BC%93" in transport.calls[0]
     assert (
         "q=%EC%8A%A4%ED%86%A4%EC%95%84%EC%9D%BC%EB%9E%9C%EB%93%9C+%EC%9E%90%EC%BC%93"
-        in transport.calls[1]
+        in transport.calls[0]
     )
 
 
@@ -516,8 +522,8 @@ def test_recent_sold_weight_and_price_percentiles_are_preserved() -> None:
         platforms_used=("bunjang",),
     )
 
-    # (30,000 × 1.5 × 1.2 + 40,000 × 1.0 × 0.5) / 2.3, then × 90%.
-    assert estimate.recommended_krw == 29_000
+    # Six-band freshness and the 60-day AVAILABLE ask penalty are both applied.
+    assert estimate.recommended_krw == 28_000
     assert (estimate.p25_krw, estimate.p50_krw, estimate.p75_krw) == (
         32_500,
         35_000,
@@ -526,6 +532,140 @@ def test_recent_sold_weight_and_price_percentiles_are_preserved() -> None:
     assert estimate.recent_sold_count == 1
 
 
+def test_six_band_recency_and_long_available_penalty() -> None:
+    assert recency_weight_for_age_days(0) == 1.5
+    assert recency_weight_for_age_days(730) == 0.1
+    assert recency_weight_for_age_days(None) == 0.75
+    now = time.time()
+    fresh_and_stale = _calculate_statistics(
+        [
+            MarketListing(
+                "Sample jacket fresh", 30_000, ListingStatus.AVAILABLE,
+                updated_at_ts=now,
+            ),
+            MarketListing(
+                "Sample jacket stale", 40_000, ListingStatus.AVAILABLE,
+                updated_at_ts=now - 61 * 86_400,
+            ),
+        ],
+        query="Sample jacket",
+        source="bunjang_live",
+        platforms_used=("bunjang",),
+    )
+    without_stale_penalty = _calculate_statistics(
+        [
+            MarketListing(
+                "Sample jacket fresh", 30_000, ListingStatus.AVAILABLE,
+                updated_at_ts=now,
+            ),
+            MarketListing(
+                "Sample jacket stale", 40_000, ListingStatus.AVAILABLE,
+                updated_at_ts=now - 59 * 86_400,
+            ),
+        ],
+        query="Sample jacket",
+        source="bunjang_live",
+        platforms_used=("bunjang",),
+    )
+    assert fresh_and_stale.recommended_krw <= without_stale_penalty.recommended_krw
+
+
+def test_ask_to_sold_ratio_is_bounded_and_preserved() -> None:
+    now = time.time()
+    listings = [
+        MarketListing(
+            f"Sample jacket sold {index}", price, ListingStatus.SOLD,
+            updated_at_ts=now,
+        )
+        for index, price in enumerate((20_000, 22_000, 24_000))
+    ]
+    listings.extend(
+        MarketListing(
+            f"Sample jacket available {index}", price, ListingStatus.AVAILABLE,
+            updated_at_ts=now,
+        )
+        for index, price in enumerate((40_000, 42_000, 44_000, 46_000, 48_000))
+    )
+
+    estimate = _calculate_statistics(
+        listings,
+        query="Sample jacket",
+        source="bunjang_live",
+        platforms_used=("bunjang",),
+    )
+
+    assert estimate.ask_to_sold_ratio == 0.65
+
+
+def test_retail_new_titles_are_rejected_and_style_code_is_weighted() -> None:
+    new_item = MarketListing(
+        "Sample 자켓 미개봉 새상품", 90_000, ListingStatus.AVAILABLE,
+        query="Sample 자켓",
+    )
+    assert _listing_rejection_reason(
+        new_item,
+        brand="Sample",
+        category="자켓",
+        gender_target=GenderTarget.UNISEX,
+    ) == "new_retail"
+    matched = MarketListing("Sample 12345 자켓 노바체크", 45_000)
+    assert _listing_relevance_weight(
+        matched, style_code="12345", features=("노바체크", "체크")
+    ) == 2.25
+
+
+def test_single_live_result_merges_recent_warehouse_samples(tmp_path: Path) -> None:
+    db = LedgerDatabase(tmp_path / "hybrid-market.sqlite3")
+    try:
+        repo = MarketWarehouseRepository(db)
+        now = time.time()
+        stored: list[dict[str, object]] = []
+        for index, (status, price) in enumerate(
+            (
+                ("SOLD", 28_000),
+                ("SOLD", 30_000),
+                ("SOLD", 32_000),
+                ("AVAILABLE", 38_000),
+                ("AVAILABLE", 40_000),
+                ("AVAILABLE", 42_000),
+            )
+        ):
+            stored.append(
+                {
+                    "platform": "bunjang",
+                    "remote_key": f"warehouse-{index}",
+                    "title": f"Sample 자켓 비교 {index}",
+                    "price_krw": price,
+                    "status": status,
+                    "posted_at_ts": now - index * 86_400,
+                }
+            )
+        repo.upsert_listings(
+            stored,
+            brand_key="Sample",
+            category_key="자켓",
+            gender_target="UNISEX",
+            is_kids=False,
+        )
+        query = "Sample 자켓"
+        transport = _FakeTransport(
+            {query: {"list": [_row("Sample 자켓 live", 35_000, pid="live-one")]}}
+        )
+        estimate = BunjangMarketPriceClient(
+            transport=transport,
+            warehouse_repository=repo,
+        ).estimate(
+            brand="Sample",
+            category="자켓",
+            gender_target=GenderTarget.UNISEX,
+        )
+
+        assert estimate.sample_count >= 7
+        assert estimate.warehouse_sample_count >= 6
+        assert estimate.warehouse_sold_count >= 3
+        assert estimate.recommended_krw > 0
+    finally:
+        db.close()
 def test_karrot_three_consecutive_timeouts_open_circuit_breaker() -> None:
     class TimeoutTransport:
         def __init__(self) -> None:
@@ -594,15 +734,14 @@ def test_korean_brand_alias_does_not_match_partial_brand_substrings() -> None:
 def test_adult_search_hard_blocks_kids_in_narrow_and_wide_queries() -> None:
     from nnos.domain.enums import GenderTarget
 
-    narrow = build_search_query(
-        ["스트라이프"], brand="Brand", category="자켓", gender_target=GenderTarget.MEN
-    )
-    wide = build_wide_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.MEN)
+    narrow = "Brand 자켓"
     transport = _FakeTransport(
         {
             narrow: {
                 "list": [
                     _row("Brand 남성 스트라이프 자켓 성인", 30_000, pid="adult"),
+                    _row("Brand 공용 자켓 성인 A", 31_000, pid="adult-b"),
+                    _row("Brand 남성 자켓 성인 B", 32_000, pid="adult-c"),
                     _row("Brand 아동 스트라이프 자켓", 20_000, pid="child"),
                     _row("Brand 키즈 스트라이프 자켓", 20_000, pid="kids"),
                     _row("Brand 주니어 스트라이프 자켓", 20_000, pid="junior"),
@@ -612,21 +751,6 @@ def test_adult_search_hard_blocks_kids_in_narrow_and_wide_queries() -> None:
                         20_000,
                         pid="size-attribute",
                         size="140호",
-                    ),
-                ]
-            },
-            wide: {
-                "list": [
-                    _row("Brand 공용 자켓 성인 A", 30_000, pid="wide-adult-a"),
-                    _row("Brand 남성 자켓 성인 B", 32_000, pid="wide-adult-b"),
-                    _row("Brand 키즈 자켓", 20_000, pid="wide-kids"),
-                    _row("Brand 주니어 자켓", 20_000, pid="wide-junior"),
-                    _row("Brand 자켓 140호", 20_000, pid="wide-size"),
-                    _row(
-                        "Brand 자켓 옵션",
-                        20_000,
-                        pid="wide-size-attribute",
-                        attributes={"size": "140호"},
                     ),
                 ]
             },
@@ -641,7 +765,7 @@ def test_adult_search_hard_blocks_kids_in_narrow_and_wide_queries() -> None:
     )
 
     titles = [str(item["title"]) for item in estimate.sample_listings]
-    assert len(transport.calls) == 2
+    assert len(transport.calls) == 1
     assert all(
         not any(term in title for term in ("아동", "키즈", "주니어", "140호")) for title in titles
     )
@@ -651,10 +775,7 @@ def test_adult_search_hard_blocks_kids_in_narrow_and_wide_queries() -> None:
 def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> None:
     from nnos.domain.enums import GenderTarget
 
-    narrow = build_search_query(
-        ["스트라이프"], brand="Brand", category="자켓", gender_target=GenderTarget.MEN
-    )
-    wide = build_wide_search_query(brand="Brand", category="자켓", gender_target=GenderTarget.MEN)
+    narrow = "Brand 자켓"
     enough_transport = _FakeTransport(
         {
             narrow: {
@@ -667,7 +788,6 @@ def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> N
                     _row("Brand women stripe 자켓", 29_000, pid="english-women"),
                 ]
             },
-            wide: {"list": [_row("Brand 여성 자켓 확장", 24_000, pid="wide-women")]},
         }
     )
     enough = BunjangMarketPriceClient(transport=enough_transport).estimate(
@@ -691,12 +811,6 @@ def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> N
                     _row("Brand 남성 스트라이프 자켓 B", 32_000, pid="short-men-b"),
                 ]
             },
-            wide: {
-                "list": [
-                    _row("Brand women 자켓 확장", 28_000, pid="wide-women-short"),
-                    _row("Brand 공용 자켓 확장", 31_000, pid="wide-unisex-short"),
-                ]
-            },
         }
     )
     expanded = BunjangMarketPriceClient(transport=short_transport).estimate(
@@ -705,9 +819,9 @@ def test_adult_strict_search_excludes_other_gender_until_sample_shortfall() -> N
         search_keywords=["스트라이프"],
         gender_target=GenderTarget.MEN,
     )
-    assert len(short_transport.calls) == 2
-    assert any("women" in str(item["title"]).casefold() for item in expanded.sample_listings)
-    assert any("공용" in str(item["title"]) for item in expanded.sample_listings)
+    assert len(short_transport.calls) == 1
+    assert expanded.sample_count == 2
+    assert all("여성" not in str(item["title"]) for item in expanded.sample_listings)
 
 
 def test_kids_search_uses_adult_fallback_when_kids_sample_is_below_three() -> None:

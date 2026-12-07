@@ -105,6 +105,33 @@ def test_extreme_p75_is_clamped_for_top_visual_grades_and_steps_are_recorded() -
     assert result.pricing_steps[-1]["amount_krw"] == result.recommended_krw
 
 
+def test_ask_to_sold_ratio_corrects_low_sold_share_market_anchor() -> None:
+    result = calculate_price_v2(
+        estimate=BunjangPriceEstimate(
+            median_krw=40_000,
+            p25_krw=35_000,
+            p50_krw=40_000,
+            p75_krw=45_000,
+            sample_count=8,
+            sold_count=3,
+            ask_to_sold_ratio=0.65,
+            source="bunjang_live",
+        ),
+        brand="Unknown Label",
+        size="M",
+        gender_target=GenderTarget.MEN,
+        visual_condition_grade="A",
+        market_tier="MAINSTREAM",
+        garment_season="ALL_SEASON",
+        now=datetime(2026, 6, 15, tzinfo=KST),
+    )
+
+    assert result.market_price_krw == 26_000
+    assert result.ask_to_sold_ratio == 0.65
+    assert result.percentile_used == "P50·ASK_TO_SOLD"
+    assert "보정 적용" in str(result.pricing_steps[0]["basis"])
+
+
 def test_december_off_season_branches_by_market_tier() -> None:
     common = {
         "estimate": BunjangPriceEstimate(),
