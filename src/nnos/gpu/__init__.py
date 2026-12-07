@@ -95,6 +95,13 @@ from nnos.gpu.studio import (
     validate_template_path,
     verify_sha256,
 )
+from nnos.gpu.telemetry import (
+    SystemGpuMetrics,
+    current_process_gpu_allocated_mb,
+    is_external_gpu_busy,
+    parse_nvidia_smi_csv,
+    read_system_gpu_metrics,
+)
 from nnos.gpu.visual_embedder import (
     DEFAULT_VISUAL_MODEL,
     FALLBACK_VISUAL_MODEL,
@@ -222,6 +229,7 @@ __all__ = [
     "StudioRenderResult",
     "StudioRenderSpec",
     "StudioShadowCompositor",
+    "SystemGpuMetrics",
     "TIER_C_MIN_FREE_VRAM_MB",
     "TIER_NOMINAL_VRAM_MB",
     "TransformersSiglipBackend",
@@ -252,11 +260,15 @@ __all__ = [
     "extract_label_facts",
     "infer_garment_part",
     "is_cuda_oom_error",
+    "is_external_gpu_busy",
     "is_studio_eligible_shot",
     "l2_normalize",
     "map_fashn_category",
     "normalize_garment_part",
     "parse_cuda_version",
+    "parse_nvidia_smi_csv",
+    "read_system_gpu_metrics",
+    "current_process_gpu_allocated_mb",
     "resolve_fal_api_key",
     "validate_template_path",
     "verify_sha256",

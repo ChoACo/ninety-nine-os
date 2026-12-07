@@ -64,6 +64,16 @@ IntakeCommand = Callable[[dict[str, Any]], object]
 ProgressReporter = Callable[[int, int, str], None]
 
 
+def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
+    """Format the live system GPU values shown in the master bar."""
+    gpu_name = snapshot.gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
+    label = (
+        f"{gpu_name} · GPU {snapshot.gpu_util_pct}% · "
+        f"{snapshot.gpu_allocated_mb:,}/{snapshot.gpu_total_mb:,} MB"
+    )
+    return label + (" · GPU 자동 양보" if snapshot.gpu_external_busy else "")
+
+
 class _SessionPrewarmTask(QThread):
     """Open the default Bunjang session without blocking the HUD startup."""
 
@@ -336,7 +346,7 @@ class MissionControlWindow(QMainWindow):
             layout.addWidget(label)
             layout.addWidget(gauge)
         layout.addSpacing(14)
-        self.gpu_label = QLabel("RTX 5060 Ti · NONE · 0/16384 MB")
+        self.gpu_label = QLabel("RTX 5060 Ti · GPU 0% · 0/16,384 MB")
         layout.addWidget(self.gpu_label)
         layout.addSpacing(10)
         layout.addWidget(QLabel("CH"))
@@ -453,9 +463,9 @@ class MissionControlWindow(QMainWindow):
             self.budget_bars[bucket].setStyleSheet(
                 f"QProgressBar::chunk {{ background-color: {tint}; border-radius: 4px; }}"
             )
-        self.gpu_label.setText(
-            f"RTX 5060 Ti · {snapshot.gpu_tier} · "
-            f"{snapshot.gpu_allocated_mb}/{snapshot.gpu_total_mb} MB"
+        self.gpu_label.setText(format_gpu_label(snapshot))
+        self.gpu_label.setStyleSheet(
+            f"color: {WARNING};" if snapshot.gpu_external_busy else ""
         )
         health_colors = {
             "success": SUCCESS,

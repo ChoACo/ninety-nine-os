@@ -319,9 +319,10 @@ class LocalGPUWorker:
                     item = self._queue.get(timeout=self._idle_poll_interval_sec)
             except queue.Empty:
                 try:
+                    self._orchestrator.yield_to_external_gpu_if_needed()
                     self._orchestrator.evict_idle()
                 except Exception:
-                    logger.exception("Unhandled error during GPU worker idle eviction")
+                    logger.exception("Unhandled error during GPU worker idle monitoring")
                 continue
 
             if isinstance(item, _ShutdownSentinel):

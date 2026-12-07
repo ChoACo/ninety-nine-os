@@ -24,7 +24,7 @@ from nnos.gpu.studio.segmenter_birefnet import (
     SegmentationBackend,
     compute_sha256,
 )
-from nnos.gpu.vram_orchestrator import GPUTier
+from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +260,11 @@ class StudioShadowCompositor:
         return self._loaded
 
     @property
+    def using_cpu_fallback(self) -> bool:
+        """Expose the segmenter's CPU yield state to the VRAM monitor."""
+        return bool(getattr(self._segmenter, "using_cpu_fallback", False))
+
+    @property
     def output_dir(self) -> Path | None:
         return self._output_dir
 
@@ -276,6 +281,16 @@ class StudioShadowCompositor:
             return
         if isinstance(self._segmenter, LoadableSegmentationBackend):
             self._segmenter.load()
+        self._loaded = True
+
+    def load_cpu_fallback(self) -> None:
+        """Yield Tier-B BiRefNet to a low-priority CPU backend during external GPU use."""
+        cpu_loader = getattr(self._segmenter, "load_cpu_fallback", None)
+        if not callable(cpu_loader):
+            raise GpuError(
+                "Studio segmenter has no CPU-safe fallback for external GPU activity"
+            )
+        cpu_loader()
         self._loaded = True
 
     def unload(self) -> None:

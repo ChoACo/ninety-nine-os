@@ -27,6 +27,11 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from PIL import Image, ImageOps
 
+from nnos.gpu.telemetry import (
+    current_process_gpu_allocated_mb,
+    is_external_gpu_busy,
+    read_system_gpu_metrics,
+)
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 
 logger = logging.getLogger(__name__)
@@ -438,6 +443,7 @@ class BiRefNetSegmenter:
         self._active: SegmentationBackend | None = None
         self._loaded = False
         self._using_cpu_fallback = False
+        self._external_cpu_mode = False
 
     @property
     def model_id(self) -> str:
@@ -470,6 +476,18 @@ class BiRefNetSegmenter:
     def load(self) -> None:
         """Load the CUDA backend, falling back to local U2Net when unsupported/failing."""
 
+        external_busy = False
+        if isinstance(self._primary, RmbgBiRefNetBackend):
+            metrics = read_system_gpu_metrics()
+            external_busy = is_external_gpu_busy(
+                metrics,
+                os_allocated_mb=current_process_gpu_allocated_mb(),
+            )
+        if external_busy:
+            self.load_cpu_fallback()
+            return
+        if self._external_cpu_mode:
+            self.unload()
         if self._loaded:
             return
         try:
@@ -494,10 +512,37 @@ class BiRefNetSegmenter:
                 ) from fallback_exc
             self._active = fallback
             self._using_cpu_fallback = True
+            self._external_cpu_mode = False
         else:
             self._active = self._primary
             self._using_cpu_fallback = False
+            self._external_cpu_mode = False
         self._loaded = True
+
+    def load_cpu_fallback(self) -> None:
+        """Immediately release BiRefNet CUDA state and activate its CPU-safe backend."""
+        fallback = self._fallback
+        if fallback is None:
+            raise GpuError("BiRefNet CPU fallback is disabled while external GPU load is active")
+        if self._loaded and self._active is fallback:
+            self._using_cpu_fallback = True
+            self._external_cpu_mode = True
+            return
+        _unload_backend(self._primary)
+        if self._active is not None and self._active is not self._primary:
+            _unload_backend(self._active)
+        try:
+            _load_backend(fallback)
+        except Exception as exc:
+            self._active = None
+            self._loaded = False
+            self._using_cpu_fallback = False
+            self._external_cpu_mode = False
+            raise GpuError(f"Unable to activate BiRefNet CPU-safe fallback: {exc}") from exc
+        self._active = fallback
+        self._loaded = True
+        self._using_cpu_fallback = True
+        self._external_cpu_mode = True
 
     def _switch_to_fallback(self, cause: BaseException) -> None:
         fallback = self._fallback
@@ -517,13 +562,15 @@ class BiRefNetSegmenter:
         logger.warning("Switched BiRefNet segmentation to u2net.onnx CPU fallback: %s", cause)
         self._active = fallback
         self._using_cpu_fallback = True
+        self._external_cpu_mode = False
 
     def segment_rgba(self, image: Image.Image) -> Image.Image:
         """Segment ``image`` and return an RGBA cutout at the original resolution."""
 
         image = ImageOps.exif_transpose(image).convert("RGB")
-        if not self._loaded or self._active is None:
-            self.load()
+        # Recheck before every image so an already-resident CUDA session yields
+        # immediately when a game begins and can resume after it exits.
+        self.load()
         active = self._active
         if active is None:
             raise GpuError("BiRefNetSegmenter is not loaded")
@@ -551,6 +598,7 @@ class BiRefNetSegmenter:
         self._active = None
         self._loaded = False
         self._using_cpu_fallback = False
+        self._external_cpu_mode = False
         gc.collect()
 
 

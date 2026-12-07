@@ -13,6 +13,11 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from nnos.domain.entities import KST, kst_now, kst_week_key
 from nnos.domain.enums import BudgetBucket, BudgetMode, SkuState
+from nnos.gpu.telemetry import (
+    current_process_gpu_allocated_mb,
+    is_external_gpu_busy,
+    read_system_gpu_metrics,
+)
 from nnos.ledger.connection import LedgerDatabase
 
 CHECKPOINT_KEYS: tuple[str, ...] = (
@@ -147,6 +152,11 @@ class MissionControlSnapshot:
     next_day_10am_reserved: bool
     exceptions: tuple[ExceptionItem, ...]
     channel_health: tuple[ChannelHealthSnapshot, ...]
+    gpu_util_pct: int = 0
+    gpu_name: str = "NVIDIA GeForce RTX 5060 Ti"
+    gpu_free_mb: int = 0
+    gpu_external_busy: bool = False
+    gpu_os_allocated_mb: int = 0
     business: BusinessKpiSnapshot = BusinessKpiSnapshot()
     portfolio: tuple[PortfolioTierSnapshot, ...] = ()
     stale_inventory: tuple[ActionSkuSnapshot, ...] = ()
@@ -284,22 +294,46 @@ class MissionControlViewModel(QObject):
             portfolio = self._read_portfolio(conn)
             stale_inventory, high_view_inventory = self._read_action_inventory(conn, captured_at)
 
-        gpu_tier, allocated_mb, total_mb = (
+        gpu_tier, os_allocated_mb, fallback_total_mb = (
             self._gpu_snapshot_provider()
             if self._gpu_snapshot_provider is not None
             else ("NONE", 0, 16_384)
         )
+        os_allocated_mb = max(os_allocated_mb, current_process_gpu_allocated_mb())
+        system_gpu = read_system_gpu_metrics()
+        if system_gpu.source == "unavailable":
+            gpu_name = "NVIDIA GeForce RTX 5060 Ti"
+            gpu_used_mb = max(0, os_allocated_mb)
+            gpu_total_mb = max(0, fallback_total_mb)
+            gpu_free_mb = max(0, gpu_total_mb - gpu_used_mb)
+            gpu_util_pct = 0
+            external_busy = False
+        else:
+            gpu_name = system_gpu.gpu_name
+            gpu_used_mb = system_gpu.vram_used_mb
+            gpu_total_mb = system_gpu.vram_total_mb
+            gpu_free_mb = system_gpu.vram_free_mb
+            gpu_util_pct = system_gpu.util_pct
+            external_busy = is_external_gpu_busy(
+                system_gpu,
+                os_allocated_mb=os_allocated_mb,
+            )
         return MissionControlSnapshot(
             captured_at=captured_at,
             inventory=inventory,
             budgets=budgets,
             gpu_tier=gpu_tier,
-            gpu_allocated_mb=allocated_mb,
-            gpu_total_mb=total_mb,
+            gpu_allocated_mb=gpu_used_mb,
+            gpu_total_mb=gpu_total_mb,
             checkpoints=checkpoints,
             next_day_10am_reserved=next_day_reserved,
             exceptions=exceptions,
             channel_health=channel_health,
+            gpu_util_pct=gpu_util_pct,
+            gpu_name=gpu_name,
+            gpu_free_mb=gpu_free_mb,
+            gpu_external_busy=external_busy,
+            gpu_os_allocated_mb=max(0, os_allocated_mb),
             business=business,
             portfolio=portfolio,
             stale_inventory=stale_inventory,

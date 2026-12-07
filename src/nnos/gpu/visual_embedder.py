@@ -11,6 +11,12 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from PIL import Image, ImageOps
 
+from nnos.gpu.telemetry import (
+    current_process_gpu_allocated_mb,
+    is_external_gpu_busy,
+    read_system_gpu_metrics,
+)
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_VISUAL_MODEL = "google/siglip-base-patch16-384"
@@ -113,6 +119,7 @@ class LocalSiglipVisualEmbedder:
         self._torch: Any = None
         self._device = "cpu"
         self._load_attempted = False
+        self._yielding_to_external_gpu = False
         self._lock = threading.RLock()
 
     @property
@@ -158,6 +165,23 @@ class LocalSiglipVisualEmbedder:
         if not images:
             return np.empty((0, 0), dtype=np.float32)
         with self._lock:
+            metrics = read_system_gpu_metrics()
+            external_busy = is_external_gpu_busy(
+                metrics,
+                os_allocated_mb=current_process_gpu_allocated_mb(),
+            )
+            if external_busy:
+                if self._model is not None:
+                    self.unload()
+                self._yielding_to_external_gpu = True
+                self._load_attempted = False
+                self._active_model_id = FALLBACK_VISUAL_MODEL
+                return self._fallback.embed_images(images)
+            if self._yielding_to_external_gpu:
+                # A new task after the external load clears may initialize CUDA again.
+                self._yielding_to_external_gpu = False
+                self._load_attempted = False
+                self._active_model_id = self._configured_model_id
             if not self._load_model():
                 return self._fallback.embed_images(images)
             try:

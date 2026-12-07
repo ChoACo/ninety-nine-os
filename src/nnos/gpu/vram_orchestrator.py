@@ -24,6 +24,12 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from nnos.config.paths import StorageConfig, apply_model_cache_environment
+from nnos.gpu.telemetry import (
+    SystemGpuMetrics,
+    current_process_gpu_allocated_mb,
+    is_external_gpu_busy,
+    read_system_gpu_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -561,6 +567,30 @@ class VRAMOrchestrator:
         with self._lock:
             return self._backend.vram_snapshot_mb()
 
+    def yield_to_external_gpu_if_needed(self) -> tuple[str, ...]:
+        """Release resident CUDA models when a system-level workload takes priority."""
+        if not isinstance(self._backend, PyTorchCudaBackend):
+            return ()
+        metrics = read_system_gpu_metrics()
+        process_allocated_mb = current_process_gpu_allocated_mb()
+        if not is_external_gpu_busy(metrics, os_allocated_mb=process_allocated_mb):
+            return ()
+        with self._lock:
+            gpu_model_ids = tuple(
+                model_id
+                for model_id in self._loaded_model_ids
+                if not bool(getattr(self._models[model_id], "using_cpu_fallback", False))
+            )
+            if not gpu_model_ids:
+                return ()
+            gpu_model_id_set = frozenset(gpu_model_ids)
+            unloaded = self._unload_matching_models(
+                lambda handle: handle.model_id in gpu_model_id_set
+            )
+            self._flush_cuda_memory()
+            self._reconcile_current_tier()
+            return unloaded
+
     def is_model_loaded(self, model_id: str) -> bool:
         """Return ``True`` if ``model_id`` is currently loaded on the device."""
         with self._lock:
@@ -714,6 +744,36 @@ class VRAMOrchestrator:
             else:
                 self.register_model(model)
                 handle = model
+
+            metrics: SystemGpuMetrics | None = None
+            external_busy = False
+            if isinstance(self._backend, PyTorchCudaBackend):
+                metrics = read_system_gpu_metrics()
+                external_busy = is_external_gpu_busy(
+                    metrics,
+                    os_allocated_mb=current_process_gpu_allocated_mb(),
+                )
+            if external_busy:
+                assert metrics is not None
+                # An external game/rendering workload has priority. Release every NNOS
+                # CUDA handle before choosing a safe CPU implementation for this task.
+                self._unload_matching_models(lambda _loaded: True)
+                self._flush_cuda_memory()
+                cpu_loader = getattr(handle, "load_cpu_fallback", None)
+                if not callable(cpu_loader):
+                    self._reconcile_current_tier()
+                    raise VramInsufficientError(
+                        target_tier=handle.tier,
+                        required_mb=handle.estimated_vram_mb,
+                        free_mb=metrics.vram_free_mb,
+                        detail="external GPU workload detected; CUDA model load deferred",
+                    )
+                cpu_loader()
+                if handle.model_id not in self._loaded_model_ids:
+                    self._loaded_model_ids.append(handle.model_id)
+                self._last_used_monotonic[handle.model_id] = self._clock()
+                self._current_tier = handle.tier
+                return handle
 
             self.switch_tier(handle.tier)
             if handle.model_id not in self._loaded_model_ids:
