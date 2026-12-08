@@ -221,6 +221,7 @@ class ProshopStateMixin(ProshopCommonMixin):
             Mapping[str, MutationOutcome] | None,
         ]
         | None,
+        reload_manage_page: bool = False,
     ) -> dict[str, MutationOutcome]:
         by_pid: dict[str, ChannelListing] = {}
         outcomes: dict[str, MutationOutcome] = {}
@@ -265,7 +266,9 @@ class ProshopStateMixin(ProshopCommonMixin):
             with self.transport.acquire_session("bunjang_manage_batch_mutation"):
                 self.transport.ensure_single_tab()
                 page = self._acquire_page()
-                if not self._is_manage_url(page.url):
+                if reload_manage_page or not self._is_manage_url(str(page.url)):
+                    # Drop any stale edit-mode/filter/page state from the
+                    # previous batch before reading the live rows.
                     page.goto(BUNJANG_MANAGE_URL)
                 self._wait_for_hidden_status_filter(page)
                 if title_search_active:
@@ -752,7 +755,11 @@ class ProshopStateMixin(ProshopCommonMixin):
     ) -> dict[str, MutationOutcome]:
         """Change hidden state for exact PIDs, issuing one selected action per page."""
         return self._change_listing_state_batch(
-            listings, hidden=hidden, delete=False, page_callback=page_callback
+            listings,
+            hidden=hidden,
+            delete=False,
+            page_callback=page_callback,
+            reload_manage_page=True,
         )
 
     @staticmethod

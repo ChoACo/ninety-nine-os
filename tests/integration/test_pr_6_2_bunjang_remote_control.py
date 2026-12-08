@@ -127,6 +127,7 @@ class _ProshopPage:
         auxiliary_table: bool = True,
         supports_product_table_has: bool = True,
         search_delay_ms: int = 0,
+        filter_search_delay_polls: int = 0,
         exit_edit_mode_after_search: bool = False,
         saved_tag_texts_transform: bool = False,
         tag_cells_require_scroll: bool = False,
@@ -219,6 +220,11 @@ class _ProshopPage:
         self.auxiliary_table = auxiliary_table
         self.supports_product_table_has = supports_product_table_has
         self.search_delay_ms = search_delay_ms
+        self.filter_search_delay_polls = filter_search_delay_polls
+        self.filter_search_pending_polls = 0
+        self.stale_filter_rows: list[_ProshopRow] | None = None
+        self.stale_filter_count = 0
+        self.stale_filter_page_index = 0
         self.exit_edit_mode_after_search = exit_edit_mode_after_search
         self.search_delay_remaining = 0
         self.waited_ms = 0
@@ -292,6 +298,9 @@ class _ProshopPage:
 
     @property
     def rows(self) -> list[_ProshopRow]:
+        if self.stale_filter_rows is not None:
+            start = self.stale_filter_page_index * self.page_size
+            return list(self.stale_filter_rows[start : start + self.page_size])
         if self.search_delay_remaining:
             return []
         if self.hidden_filter == "숨김":
@@ -309,6 +318,8 @@ class _ProshopPage:
 
     @property
     def filtered_row_count(self) -> int:
+        if self.stale_filter_rows is not None:
+            return self.stale_filter_count
         if self.search_delay_remaining:
             return 0
         rows = self.all_rows
@@ -400,6 +411,10 @@ class _ProshopPage:
         self.search_delay_remaining = max(
             0, self.search_delay_remaining - milliseconds
         )
+        if self.filter_search_pending_polls > 0:
+            self.filter_search_pending_polls -= 1
+            if self.filter_search_pending_polls == 0:
+                self.stale_filter_rows = None
         if self.image_initial_render_remaining_ms > 0:
             self.image_initial_render_remaining_ms -= milliseconds
             if self.image_initial_render_remaining_ms <= 0:
@@ -510,6 +525,10 @@ class _ProshopPage:
             self.title_query = ""
             self.search_result_pids = None
             self.date_range_all_selected = False
+            self.filter_search_pending_polls = 0
+            self.stale_filter_rows = None
+            self.stale_filter_count = 0
+            self.stale_filter_page_index = 0
             self.events.append("navigate-manage")
 
     def evaluate(self, expression: str, *_args: object) -> object:
@@ -847,6 +866,15 @@ class _ProshopLocator:
 
     def click(self) -> None:
         if self.kind == "option":
+            if (
+                self.page.filter_search_delay_polls > 0
+                and self.page.stale_filter_rows is None
+            ):
+                # Selecting a radio does not re-render the table; the previous
+                # filter's rows stay attached until the new search completes.
+                self.page.stale_filter_rows = list(self.page.rows)
+                self.page.stale_filter_count = self.page.filtered_row_count
+                self.page.stale_filter_page_index = self.page.page_index
             self.page.hidden_filter = str(self.target)
             self.page.events.append(f"filter:{self.target}")
             return
@@ -984,6 +1012,13 @@ class _ProshopLocator:
                 ]
             self.page.search_result_pids = {row.pid for row in filtered}
             self.page.search_delay_remaining = self.page.search_delay_ms
+            if (
+                self.page.filter_search_delay_polls > 0
+                and self.page.stale_filter_rows is not None
+            ):
+                self.page.filter_search_pending_polls = (
+                    self.page.filter_search_delay_polls
+                )
             if self.page.exit_edit_mode_after_search:
                 self.page.edit_mode = False
             self.page.events.append("search")
@@ -2820,6 +2855,72 @@ def test_large_unhide_batch_reloads_rows_and_commits_each_verified_pid(
     assert page.unhide_clicks == len(listings)
     assert not any(event == "filter:숨김해제" for event in page.events)
     assert all(not row.hidden for row in page.all_rows)
+
+
+def test_unhide_batch_waits_for_all_filter_and_traverses_every_page() -> None:
+    page = _ProshopPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=20,
+        auxiliary_table=False,
+        filter_search_delay_polls=12,
+    )
+    template = deepcopy(page.all_rows[0])
+    target_indexes = {1, 4, 19, 20, 27, 38, 44}
+    rows: list[_ProshopRow] = []
+    for index in range(50):
+        row = deepcopy(template)
+        row.pid = f"95{index:07d}"
+        row.title = f"숨김 일괄 해제 대상 {index:02d}"
+        row.hidden = index in target_indexes
+        row.selected = False
+        row.dirty = False
+        rows.append(row)
+    listings = [
+        ChannelListing(
+            listing_id=f"listing-unhide-pages-{index}",
+            sku_id=f"sku-unhide-pages-{index}",
+            channel_code=ChannelCode.BUNJANG,
+            account_id="default",
+            listed_price_krw=31_000,
+            listing_status=ListingStatus.DELISTED,
+            remote_listing_id=rows[index].pid,
+        )
+        for index in sorted(target_indexes)
+    ]
+    page.all_rows = rows
+    page.server_rows = deepcopy(rows)
+    adapter = _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page)))
+    commits: list[str] = []
+    committed_pages: list[int] = []
+
+    def commit_each(
+        changed: Sequence[ChannelListing],
+        outcomes: Mapping[str, MutationOutcome],
+    ) -> None:
+        assert len(changed) == 1
+        outcome = outcomes[changed[0].listing_id]
+        assert outcome.succeeded and outcome.verified
+        commits.append(changed[0].remote_listing_id or "")
+        committed_pages.append(page.page_index)
+
+    outcomes = adapter.set_listings_hidden_batch(
+        listings,
+        hidden=False,
+        page_callback=commit_each,
+    )
+
+    assert len(outcomes) == len(listings)
+    assert all(outcome.succeeded and outcome.verified for outcome in outcomes.values())
+    assert set(commits) == {listing.remote_listing_id for listing in listings}
+    assert page.unhide_clicks == len(listings)
+    assert page.events.count("next-page") == 2
+    assert set(committed_pages) == {0, 1, 2}
+    target_pids = {listing.remote_listing_id for listing in listings}
+    assert all(row.hidden is False for row in page.all_rows if row.pid in target_pids)
+    assert page.events.index("filter:전체") < page.events.index("search")
+    assert page.events.index("search") < page.events.index("row-unhide:950000001")
+    assert page.goto_urls == [BUNJANG_MANAGE_URL]
+
 
 def test_delete_batch_clears_zero_result_title_search_and_falls_back(
     ledger_db: Any,

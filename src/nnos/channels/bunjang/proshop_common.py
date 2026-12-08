@@ -307,78 +307,99 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
             template_path=template_path,
         )
     @staticmethod
-    def _wait_for_manage_search_results(page: Any) -> bool:
-        """Return False immediately for a stable empty filter; otherwise await rows."""
-        page.wait_for_timeout(400)
-        headers = page.locator(MANAGE_HEADERS_SELECTOR)
-        first_header = getattr(headers, "first", headers)
-        deadline = time.monotonic() + 15.0
-        header_visible = False
-        while time.monotonic() < deadline:
-            body = str(page.locator("body").inner_text())
-            if ProshopCommonMixin._is_empty_manage_result(body):
-                return False
-            is_visible = getattr(first_header, "is_visible", None)
-            try:
-                header_visible = (
-                    bool(is_visible())
-                    if callable(is_visible)
-                    else first_header.count() > 0
-                )
-            except Exception:
-                header_visible = False
-            if header_visible:
-                break
-            page.wait_for_timeout(200)
-        if not header_visible:
-            try:
-                table_count = page.locator(MANAGE_TABLE_SELECTOR).count()
-            except Exception:
-                table_count = -1
-            raise RuntimeError(
-                "검색 후 상품 테이블 헤더 또는 빈 결과 문구를 15초 안에 확인하지 못했습니다 "
-                f"(table_count={table_count})."
+    def _is_hidden_status_option_selected(page: Any, label: str) -> bool:
+        try:
+            option = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR).filter(
+                has=page.get_by_text(label, exact=True)
             )
-
-        previous: tuple[str, ...] | None = None
-        stable_observations = 0
-        while time.monotonic() < deadline:
-            body = str(page.locator("body").inner_text())
-            if ProshopCommonMixin._is_empty_manage_result(body):
+            if option.count() != 1:
                 return False
-            rows = page.locator(MANAGE_ROWS_SELECTOR)
-            first_row = getattr(rows, "first", rows)
-            is_visible = getattr(first_row, "is_visible", None)
-            try:
-                rows_visible = rows.count() > 0 and (
-                    bool(is_visible()) if callable(is_visible) else True
-                )
-            except Exception:
-                rows_visible = False
-            if rows_visible:
-                header_visible = True
-                marker = (
-                    "rows",
-                    *(
-                        str(rows.nth(index).inner_text()).strip()
-                        for index in range(rows.count())
-                    ),
-                )
-            else:
-                marker = None
-            if marker is not None and marker == previous:
-                stable_observations += 1
-                if stable_observations >= 2:
-                    return True
-            elif marker is not None:
-                previous = marker
+            selected = option.get_attribute("data-selected")
+            return str(selected) == "true"
+        except Exception:
+            return False
+
+    @classmethod
+    def _wait_for_manage_filter_results(
+        cls,
+        page: Any,
+        label: str,
+        *,
+        before_counter: tuple[int, int, int, str] | None,
+        before_first_pid: str | None,
+    ) -> bool:
+        """Wait until the requested hidden-status filter re-renders its own list."""
+        started_at = time.monotonic()
+        deadline = started_at + 20.0
+        stable_after = started_at + 1.2
+        empty_after = started_at + 1.5
+        previous_snapshot: tuple[object, ...] | None = None
+        stable_observations = 0
+        empty_observations = 0
+        # A click can leave the previous filter's table attached while the
+        # server request is in flight. Do not inspect that stale table at once.
+        page.wait_for_timeout(200)
+        while time.monotonic() < deadline:
+            if not cls._is_hidden_status_option_selected(page, label):
+                previous_snapshot = None
                 stable_observations = 0
+                page.wait_for_timeout(200)
+                continue
+            try:
+                body = str(page.locator("body").inner_text())
+            except Exception:
+                body = ""
+            try:
+                after_counter = cls._manage_page_counter(page)
+                after_first_pid = cls._manage_first_pid(page)
+                row_count = page.locator(MANAGE_ROWS_SELECTOR).count()
+            except Exception:
+                after_counter = None
+                after_first_pid = None
+                row_count = 0
+            if cls._is_empty_manage_result(body):
+                previous_snapshot = None
+                stable_observations = 0
+                empty_observations += 1
+                if (
+                    time.monotonic() >= empty_after
+                    and empty_observations >= 3
+                    and (after_counter is None or after_counter[0] == 0)
+                ):
+                    return False
+                page.wait_for_timeout(300)
+                continue
+            empty_observations = 0
+            changed = after_counter is not None and (
+                after_counter != before_counter or after_first_pid != before_first_pid
+            )
+            if changed and row_count > 0:
+                return True
+            if row_count > 0 and after_counter is not None:
+                snapshot: tuple[object, ...] = (
+                    after_counter,
+                    after_first_pid,
+                    row_count,
+                )
+                if time.monotonic() >= stable_after:
+                    if snapshot == previous_snapshot:
+                        stable_observations += 1
+                    else:
+                        previous_snapshot = snapshot
+                        stable_observations = 1
+                    # Identical filter results do not change either marker;
+                    # accept only after the rendered list has stayed stable.
+                    if stable_observations >= 2:
+                        return True
+                else:
+                    previous_snapshot = snapshot
+                    stable_observations = 0
             else:
-                previous = None
+                previous_snapshot = None
                 stable_observations = 0
             page.wait_for_timeout(200)
         raise RuntimeError(
-            "검색 후 상품 행 또는 빈 결과 문구가 안정적으로 렌더링되지 않았습니다."
+            f"숨김상태 '{label}' 검색 결과가 20초 안에 선택 상태로 렌더링되지 않았습니다."
         )
 
     @staticmethod
@@ -533,8 +554,15 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         search_button = page.get_by_role("button", name="검색하기", exact=True)
         if search_button.count() != 1:
             raise RuntimeError("실제 상품 관리 화면의 검색하기 버튼을 찾지 못했습니다.")
+        before_counter = cls._manage_page_counter(page)
+        before_first_pid = cls._manage_first_pid(page)
         search_button.click()
-        return cls._wait_for_manage_search_results(page)
+        return cls._wait_for_manage_filter_results(
+            page,
+            label,
+            before_counter=before_counter,
+            before_first_pid=before_first_pid,
+        )
 
     @classmethod
     def _wait_for_manage_title_search_results(

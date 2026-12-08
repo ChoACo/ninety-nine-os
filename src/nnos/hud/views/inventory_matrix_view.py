@@ -1058,6 +1058,17 @@ class InventoryMatrixView(QWidget):
                 )
                 if reasons:
                     summary += "\n" + "\n".join(reasons)
+            failures = result.get("failed", ())
+            if isinstance(failures, (tuple, list)) and failures:
+                errors = list(
+                    dict.fromkeys(
+                        str(item.get("error")).strip()
+                        for item in failures
+                        if isinstance(item, dict) and item.get("error")
+                    )
+                )
+                if errors:
+                    summary += "\n실패 사유:\n" + "\n".join(f"- {error}" for error in errors[:5])
             return summary
         if isinstance(result, (list, tuple, set)):
             return f"완료 · 결과 {len(result)}건"
