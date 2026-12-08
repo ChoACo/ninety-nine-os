@@ -8,7 +8,7 @@ from conftest import create_sku
 from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QInputDialog, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QDialog, QInputDialog, QMessageBox, QPushButton
 
 from nnos.bootstrap import NnosRuntime
 from nnos.domain.enums import ChannelCode, ListingStatus, MediaRole, ShotType, SkuState
@@ -228,6 +228,10 @@ def test_integrated_dialog_uses_effective_media_and_promotes_selected_image(
     dialog.thumbnail_strip.setCurrentRow(1)
     dialog.set_primary_button.click()
 
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.thumbnail_strip.item(0).data(Qt.ItemDataRole.UserRole) == detail.media_id
+    assert dialog.thumbnail_strip.currentRow() == 0
+    assert "수정 미반영" in dialog.status_badge.text()
     reordered = sorted(repository.list_media(sku_id), key=lambda item: item.sort_order)
     assert reordered[0].media_id == detail.media_id
     assert reordered[0].is_primary is True
@@ -253,6 +257,99 @@ def test_integrated_dialog_uses_effective_media_and_promotes_selected_image(
     assert explicitly_marked.attributes["bunjang_sync_dirty"] is True
     assert "images" in explicitly_marked.attributes["bunjang_dirty_fields"]
     already_primary_dialog.close()
+    _ = qapp
+
+
+def test_integrated_dialog_can_force_photos_and_reports_success(
+    qapp: object,
+    ledger_db: object,
+    monkeypatch: object,
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DIALOG-FORCE-PHOTOS")
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    observed_dirty: list[bool] = []
+
+    def push(ids: list[str]) -> dict[str, object]:
+        current = repository.get_sku(ids[0])
+        observed_dirty.append(
+            current is not None
+            and current.attributes.get("bunjang_sync_dirty") is True
+            and "images" in current.attributes.get("bunjang_dirty_fields", [])
+        )
+        return {"applied_count": 1, "failed_count": 0, "failed": []}
+
+    messages: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, _title, message: messages.append(message),
+    )
+    dialog = IntegratedProductDialog(
+        ledger_db,
+        sku_id,
+        SimpleNamespace(push_bunjang_updates=push),
+    )  # type: ignore[arg-type]
+
+    assert not dialog.include_photos_checkbox.isChecked()
+    dialog.include_photos_checkbox.setChecked(True)
+    dialog.push_button.click()
+
+    assert observed_dirty == [True]
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    assert messages and "성공 1건" in messages[0]
+    dialog.close()
+    _ = qapp
+
+
+def test_integrated_dialog_shows_push_failure_reason_and_stays_open(
+    qapp: object,
+    ledger_db: object,
+    monkeypatch: object,
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DIALOG-PUSH-FAILURE")
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    observed_dirty: list[bool] = []
+
+    def push(ids: list[str]) -> dict[str, object]:
+        current = repository.get_sku(ids[0])
+        observed_dirty.append(
+            current is not None
+            and "images" in current.attributes.get("bunjang_dirty_fields", [])
+        )
+        return {
+            "applied_count": 0,
+            "failed_count": 1,
+            "failed": [{"sku_id": ids[0], "error": "원격 이미지 업로드가 거부되었습니다."}],
+        }
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, _title, message: warnings.append(message),
+    )
+    dialog = IntegratedProductDialog(
+        ledger_db,
+        sku_id,
+        SimpleNamespace(push_bunjang_updates=push),
+    )  # type: ignore[arg-type]
+    dialog.include_photos_checkbox.setChecked(True)
+    dialog.push_button.click()
+
+    assert observed_dirty == [True]
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert warnings and "원격 이미지 업로드가 거부되었습니다." in warnings[0]
+    dialog.close()
     _ = qapp
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -94,14 +95,7 @@ class IntegratedProductDialog(QDialog):
         self.thumbnail_strip.setIconSize(QSize(68, 68))
         self.thumbnail_strip.setFixedHeight(98)
         self.thumbnail_strip.currentRowChanged.connect(self._show_media)
-        for media in self._media:
-            path = media.studio_path or media.original_path
-            thumbnail = load_image_pixmap(path)
-            item = QListWidgetItem()
-            item.setIcon(QIcon(thumbnail.scaled(68, 68, Qt.AspectRatioMode.KeepAspectRatio)))
-            item.setToolTip(Path(path).name)
-            item.setData(Qt.ItemDataRole.UserRole, media.media_id)
-            self.thumbnail_strip.addItem(item)
+        self._refresh_thumbnail_strip()
         photo_panel.addWidget(self.thumbnail_strip)
         photo_actions = QHBoxLayout()
         self.set_primary_button = QPushButton("대표 이미지 변경")
@@ -179,6 +173,7 @@ class IntegratedProductDialog(QDialog):
         self.push_button = QPushButton("🔄 번개 수정 반영")
         self.push_button.setProperty("variant", "primary")
         self.push_button.clicked.connect(self._push_updates)
+        self.include_photos_checkbox = QCheckBox("사진도 함께 번개에 반영")
         self.hide_button = QPushButton("👁 번개 상품숨김")
         self.hide_button.clicked.connect(lambda: self._set_hidden(True))
         self.unhide_button = QPushButton("👁‍🗨 번개 숨김 해제")
@@ -197,7 +192,13 @@ class IntegratedProductDialog(QDialog):
             self.delete_button,
         )
         for index, button in enumerate(self.action_buttons):
-            actions.addWidget(button, index // 3, index % 3)
+            if button is self.push_button:
+                push_controls = QVBoxLayout()
+                push_controls.addWidget(button)
+                push_controls.addWidget(self.include_photos_checkbox)
+                actions.addLayout(push_controls, index // 3, index % 3)
+            else:
+                actions.addWidget(button, index // 3, index % 3)
         root.addLayout(actions)
         self._bind_status()
         if self._media:
@@ -205,6 +206,7 @@ class IntegratedProductDialog(QDialog):
         else:
             self.set_primary_button.setEnabled(False)
         self.push_button.setEnabled(bool(listing and listing.remote_listing_id))
+        self.include_photos_checkbox.setEnabled(bool(listing and listing.remote_listing_id))
         self.hide_button.setEnabled(bool(listing and listing.remote_listing_id))
         self.unhide_button.setEnabled(bool(listing and listing.remote_listing_id))
         self.delete_button.setEnabled(bool(listing and listing.remote_listing_id))
@@ -243,6 +245,33 @@ class IntegratedProductDialog(QDialog):
             )
         )
 
+    def _refresh_thumbnail_strip(self, selected_media_id: str | None = None) -> None:
+        self.thumbnail_strip.blockSignals(True)
+        self.thumbnail_strip.clear()
+        for media in self._media:
+            path = media.studio_path or media.original_path
+            thumbnail = load_image_pixmap(path)
+            item = QListWidgetItem()
+            item.setIcon(QIcon(thumbnail.scaled(68, 68, Qt.AspectRatioMode.KeepAspectRatio)))
+            item.setToolTip(Path(path).name)
+            item.setData(Qt.ItemDataRole.UserRole, media.media_id)
+            self.thumbnail_strip.addItem(item)
+        selected_index = next(
+            (
+                index
+                for index, media in enumerate(self._media)
+                if media.media_id == selected_media_id
+            ),
+            0,
+        )
+        self.thumbnail_strip.setCurrentRow(selected_index if self._media else -1)
+        self.thumbnail_strip.blockSignals(False)
+        if self._media:
+            self._show_media(selected_index)
+        else:
+            self._selected_media_index = 0
+            self.photo_preview.setText("대표 사진 없음")
+
     def _set_primary_image(self) -> None:
         if not self._media:
             return
@@ -260,7 +289,9 @@ class IntegratedProductDialog(QDialog):
         # synchronize the representative image to Bunjang (e.g. old lookbooks).
         self._repository.mark_bunjang_sync_dirty(self._sku_id, ("images",))
         self._media = effective_media(self._repository.list_media(self._sku_id))
-        self.accept()
+        self._sku = self._repository.get_sku(self._sku_id) or self._sku
+        self._refresh_thumbnail_strip(media.media_id)
+        self._bind_status()
 
     def _show_price_evidence(self) -> None:
         evidence = self._sku.attributes.get("bunjang_price_evidence")
@@ -320,15 +351,58 @@ class IntegratedProductDialog(QDialog):
             )
             return False
         try:
-            command(*args, **kwargs)
+            result = command(*args, **kwargs)
         except Exception as exc:
             QMessageBox.warning(self, "번개 운영 작업 실패", f"{type(exc).__name__}: {exc}")
             return False
+        if isinstance(result, Mapping) and (
+            "applied_count" in result or "failed_count" in result or "failed" in result
+        ):
+            failures = result.get("failed", [])
+            failure_items = failures if isinstance(failures, (list, tuple)) else []
+            failed_count = result.get("failed_count", len(failure_items))
+            failed_count = failed_count if isinstance(failed_count, int) else len(failure_items)
+            if failed_count > 0 or failure_items:
+                details: list[str] = []
+                for failure in failure_items:
+                    if isinstance(failure, Mapping):
+                        sku_label = str(failure.get("sku_id") or "상품")
+                        reason = str(
+                            failure.get("error")
+                            or failure.get("detail")
+                            or "실패 사유가 제공되지 않았습니다."
+                        )
+                        details.append(f"• {sku_label}: {reason}")
+                    else:
+                        details.append(f"• {failure}")
+                message = f"번개 수정 반영 실패: {failed_count}건"
+                if details:
+                    message = f"{message}\n" + "\n".join(details)
+                QMessageBox.warning(self, "번개 수정 반영 실패", message)
+                return False
+            applied_count = result.get("applied_count", 0)
+            QMessageBox.information(
+                self,
+                "번개 수정 반영 완료",
+                f"번개 수정 반영이 완료되었습니다. (성공 {applied_count}건)",
+            )
         self.accept()
         return True
 
     def _push_updates(self) -> None:
         if self._confirmed("번개 수정 반영", "저장된 수정 내용을 번개 상품에 반영할까요?"):
+            if self.include_photos_checkbox.isChecked():
+                try:
+                    self._repository.mark_bunjang_sync_dirty(self._sku_id, ("images",))
+                    self._sku = self._repository.get_sku(self._sku_id) or self._sku
+                    self._bind_status()
+                except Exception as exc:
+                    QMessageBox.warning(
+                        self,
+                        "사진 반영 준비 실패",
+                        f"사진 반영 상태를 기록하지 못했습니다: {type(exc).__name__}: {exc}",
+                    )
+                    return
             self._run_action("push_bunjang_updates", [self._sku_id])
 
     def _set_hidden(self, hidden: bool) -> None:
