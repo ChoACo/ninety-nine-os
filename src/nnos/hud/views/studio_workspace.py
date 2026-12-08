@@ -286,6 +286,7 @@ class _ReviewCanvas(AspectImageCanvas):
 
 _STATE_FILTERS = (
     ("작업 대기 (미등록)", "UNLISTED"),
+    ("동기화 · 활성 상품 (전체)", "SYNCED_ACTIVE"),
     ("폐기됨", SkuState.LIQUIDATED.value),
 )
 _DRAFT_STATES = (
@@ -1224,6 +1225,21 @@ class StudioWorkspace(QWidget):
                     """,
                     draft_states,
                 ).fetchall()
+            elif state == "SYNCED_ACTIVE":
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT s.* FROM skus AS s
+                    WHERE s.state NOT IN (?, ?)
+                      AND EXISTS (
+                        SELECT 1 FROM channel_listings AS l
+                        WHERE l.sku_id = s.sku_id
+                          AND l.remote_listing_id IS NOT NULL
+                          AND l.remote_listing_id != ''
+                          AND l.listing_status != 'SOLD_HERE'
+                      );
+                    """,
+                    (SkuState.SOLD.value, SkuState.LIQUIDATED.value),
+                ).fetchall()
             elif state == "BUNJANG_DIRTY":
                 rows = conn.execute(
                     """
@@ -1420,6 +1436,7 @@ class StudioWorkspace(QWidget):
         else:
             self._current_sku = None
             self._media = []
+            self._clear_review_panel()
             self._render_media()
         for sku_id in selected_ids:
             selected_to_restore = self._inventory_items.get(sku_id)
@@ -3098,6 +3115,7 @@ class StudioWorkspace(QWidget):
         self._render_media()
 
     def _bind_sku(self, sku: Sku) -> None:
+        self.save_button.setEnabled(True)
         bunjang_pid = sku.attributes.get("bunjang_pid")
         with self._repository.db.read_connection() as conn:
             listing = conn.execute(
@@ -3179,6 +3197,45 @@ class StudioWorkspace(QWidget):
         self.tags_label.setText(" · ".join(tags) if tags else "태그 없음")
         self._update_readiness_badges(sku)
         self._refresh_reconcile_controls(sku.sku_id)
+
+    def _clear_review_panel(self) -> None:
+        """Clear all review data when the active filter has no matching SKU."""
+        self.bunjang_sync_label.setText("번개 연결 정보 없음")
+        self.bunjang_sync_label.setVisible(False)
+        self.bunjang_readiness_label.setText("번개장터 · 상품 선택 필요")
+        self.bunjang_readiness_label.setToolTip("")
+        self.bunjang_readiness_label.setStyleSheet(
+            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
+        )
+        self.fruits_readiness_label.setText("후루츠패밀리 · 상품 선택 필요")
+        self.fruits_readiness_label.setToolTip("")
+        self.fruits_readiness_label.setStyleSheet(
+            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
+        )
+        self.price_input.setValue(0)
+        self._ai_recommended_price = None
+        self.ai_price_button.setText("AI 추천가 적용")
+        self.ai_price_button.setEnabled(False)
+        self.price_evidence_button.setEnabled(False)
+        self.price_evidence_label.setText("AI 추정가: - (번개 시세 표본 없음)")
+        self.price_evidence_label.setToolTip("")
+        self.title_input.clear()
+        self.brand_input.clear()
+        self.model_line_input.clear()
+        self.style_code_input.clear()
+        self.category_input.clear()
+        self.gender_input.clear_selection()
+        self.size_input.clear_selection()
+        self.size_custom_input.clear()
+        self.condition_input.clear_selection()
+        self.color_input.clear()
+        self.description_input.clear()
+        self.tags_label.setText("태그 없음")
+        self.save_button.setEnabled(False)
+        self.reconcile_channel_input.clear()
+        self.reconcile_channel_input.setEnabled(False)
+        self.release_reconcile_button.setEnabled(False)
+        self.release_reconcile_button.setVisible(False)
 
     def _price_evidence_text(self, evidence: object) -> str:
         recommended = self._ai_recommended_price

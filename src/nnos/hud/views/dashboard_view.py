@@ -324,6 +324,10 @@ class DashboardView(QWidget):
                     str(target.property("sku_id") or "")
                 )
             )
+            button.setMinimumHeight(56)
+            button.setStyleSheet(
+                "text-align: left; font-size: 11px; padding: 7px 8px;"
+            )
             layout.addWidget(button)
             buttons.append(button)
         return frame, layout, buttons
@@ -438,8 +442,8 @@ class DashboardView(QWidget):
                 f"{brand_title}\n₩{item.price_krw:,} · {activity} · "
                 f"경과 {item.age_days}일"
             )
-            button.setStyleSheet("text-align: left; font-size: 11px; padding: 5px 8px;")
-            button.setMinimumHeight(42)
+            button.setStyleSheet("text-align: left; font-size: 11px; padding: 7px 8px;")
+            button.setMinimumHeight(56)
             button.setToolTip(f"{brand_title} · PID {item.pid or '—'}")
             button.setProperty("sku_id", item.sku_id)
             button.setEnabled(True)

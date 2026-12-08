@@ -94,6 +94,9 @@ def test_business_dashboard_aggregates_sales_inventory_and_action_links(
         assert snapshot.portfolio[0].market_tier == "MAINSTREAM"
         assert snapshot.stale_inventory[0].sku_id in {first_id, second_id}
         assert snapshot.high_view_inventory[0].sku_id == first_id
+        assert all(button.minimumHeight() == 56 for button in dashboard.stale_buttons)
+        assert all(button.minimumHeight() == 56 for button in dashboard.views_buttons)
+        assert all(button.minimumHeight() == 56 for button in dashboard.dirty_buttons)
         assert "₩42,000" in dashboard.kpi_values["sales"].text()
         dashboard.kpi_values["optimization"].clicked.emit()  # type: ignore[attr-defined]
         dashboard.stale_buttons[0].click()

@@ -540,7 +540,7 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
     )
 
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    assert workspace.state_filter.count() == 2
+    assert workspace.state_filter.count() == 3
     assert workspace.state_filter.currentData() == "UNLISTED"
     assert {
         workspace.inventory_list.item(row).data(256)
@@ -568,6 +568,64 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
         workspace.inventory_list.item(row).data(256)
         for row in range(workspace.inventory_list.count())
     ] == [disposed_id]
+    workspace.close()
+    _ = qapp
+
+
+def test_studio_sync_active_filter_lists_linked_products_and_clears_empty_review(
+    qapp: object, ledger_db: object
+) -> None:
+    sku_id = _create_linked_bunjang_sku(ledger_db, "SYNCED-ACTIVE")
+    dirty_id = _create_linked_bunjang_sku(ledger_db, "SYNCED-DIRTY", dirty=True)
+    hidden_id = _create_linked_bunjang_sku(ledger_db, "SYNCED-HIDDEN", hidden=True)
+    sold_id = _create_linked_bunjang_sku(ledger_db, "SYNCED-SOLD")
+    liquidated_id = _create_linked_bunjang_sku(ledger_db, "SYNCED-LIQUIDATED")
+    with ledger_db.write_transaction() as conn:  # type: ignore[attr-defined]
+        conn.execute(
+            "UPDATE channel_listings SET listing_status = 'SOLD_HERE' "
+            "WHERE sku_id = ?;",
+            (sold_id,),
+        )
+    LedgerUnitOfWork(ledger_db).liquidate_sku_and_delist_all(
+        LiquidateTransitionCommand(
+            sku_id=liquidated_id,
+            actor="studio_test",
+            reason="active-filter-exclusion-test",
+        )
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        title="메종 키츠네 가디건",
+        brand="메종 키츠네",
+    )
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    assert workspace.state_filter.currentData() == "UNLISTED"
+    assert workspace.state_filter.itemText(1) == "동기화 · 활성 상품 (전체)"
+
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("SYNCED_ACTIVE"))
+    visible_ids = {
+        workspace.inventory_list.item(row).data(256)
+        for row in range(workspace.inventory_list.count())
+    }
+    assert visible_ids == {sku_id, dirty_id, hidden_id}
+    workspace.inventory_list.setCurrentRow(_workspace_row_for_sku(workspace, sku_id))
+    assert workspace._current_sku is not None
+    assert workspace.title_input.text() == "메종 키츠네 가디건"
+    assert "remote-SYNCED-ACTIVE" in workspace.bunjang_sync_label.text()
+
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
+    assert workspace.inventory_list.count() == 0
+    assert workspace._current_sku is None
+    assert workspace.title_input.text() == ""
+    assert workspace.brand_input.text() == ""
+    assert workspace.price_input.value() == 0
+    assert workspace.bunjang_sync_label.isHidden()
+    assert workspace.tags_label.text() == "태그 없음"
+    assert not workspace.save_button.isEnabled()
     workspace.close()
     _ = qapp
 

@@ -62,6 +62,7 @@ from nnos.ledger.inventory_matrix_repo import (
     InventoryMatrixFilters,
     InventoryMatrixRepository,
     InventoryMatrixRow,
+    SortDirection,
 )
 
 _HEADERS = (
@@ -82,6 +83,22 @@ _HEADERS = (
     "등록일/경과",
     "조회/일평균 · 찜",
 )
+_SORT_BY_COLUMN = {
+    2: "PID",
+    3: "상품명",
+    4: "브랜드",
+    5: "카테고리",
+    6: "성별/사이즈",
+    7: "3-Tier · 등급",
+    8: "상품 상태",
+    9: "시즌",
+    10: "현재가",
+    11: "AI추천가",
+    12: "노출",
+    13: "동기화",
+    14: "등록일/경과",
+    15: "조회/일평균 · 찜",
+}
 _INVALID_INDEX = QModelIndex()
 _TIER_LABELS = {"NON_MAINSTREAM": "비주류", "MAINSTREAM": "주류", "HIGH_END": "고가"}
 
@@ -422,6 +439,8 @@ class InventoryMatrixView(QWidget):
         self._reload_pending = False
         self._page = 1
         self._total_rows = 0
+        self._sort_by = "listed_at"
+        self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
@@ -480,7 +499,7 @@ class InventoryMatrixView(QWidget):
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.table = QTableView()
         self.table.setModel(self.proxy)
-        self.table.setSortingEnabled(True)
+        self.table.setSortingEnabled(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
@@ -492,6 +511,9 @@ class InventoryMatrixView(QWidget):
         vertical_header.setDefaultSectionSize(44)
         horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         horizontal_header.setStretchLastSection(True)
+        horizontal_header.setSectionsClickable(True)
+        horizontal_header.setSortIndicatorShown(True)
+        horizontal_header.setSortIndicator(14, Qt.SortOrder.DescendingOrder)
         self.table.setColumnWidth(0, 42)
         self.table.setColumnWidth(1, 54)
         self.table.setColumnWidth(3, 270)
@@ -499,7 +521,6 @@ class InventoryMatrixView(QWidget):
         self.table.setColumnWidth(15, 180)
         self.table.doubleClicked.connect(self._open_integrated_dialog)
         horizontal_header.sectionClicked.connect(self._header_section_clicked)
-        horizontal_header.sortIndicatorChanged.connect(self._sorting_changed)
         self._select_all_shortcut = QShortcut(
             QKeySequence(QKeySequence.StandardKey.SelectAll), self
         )
@@ -618,7 +639,11 @@ class InventoryMatrixView(QWidget):
         filters = self._filters()
         task = _MatrixTask(
             lambda _report: InventoryMatrixRepository(self._db).list_page(
-                filters, page=self._page, page_size=PAGE_SIZE
+                filters,
+                page=self._page,
+                page_size=PAGE_SIZE,
+                sort_by=self._sort_by,
+                sort_dir=self._sort_dir,
             ),
             self,
         )
@@ -699,10 +724,6 @@ class InventoryMatrixView(QWidget):
         self._page = 1
         self.reload()
 
-    def _sorting_changed(self, *_args: object) -> None:
-        self._page = 1
-        self.reload()
-
     def _page_count(self) -> int:
         return max(1, (self._total_rows + PAGE_SIZE - 1) // PAGE_SIZE)
 
@@ -745,6 +766,25 @@ class InventoryMatrixView(QWidget):
     def _header_section_clicked(self, section: int) -> None:
         if section == 0:
             self._toggle_select_all_visible()
+            return
+        sort_by = _SORT_BY_COLUMN.get(section)
+        if sort_by is None:
+            return
+        if sort_by == self._sort_by:
+            self._sort_dir = "ASC" if self._sort_dir == "DESC" else "DESC"
+        else:
+            self._sort_by = sort_by
+            self._sort_dir = "ASC"
+        self._page = 1
+        header = self.table.horizontalHeader()
+        if header is not None:
+            header.setSortIndicator(
+                section,
+                Qt.SortOrder.AscendingOrder
+                if self._sort_dir == "ASC"
+                else Qt.SortOrder.DescendingOrder,
+            )
+        self.reload()
 
     def _toggle_select_all_visible(self, *_args: object) -> None:
         sku_ids = self._visible_sku_ids()

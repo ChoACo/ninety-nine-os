@@ -116,6 +116,44 @@ def test_inventory_matrix_dirty_and_hidden_filters(tmp_path: Path) -> None:
         assert repository.list_rows(InventoryMatrixFilters(visibility="VISIBLE")) == []
 
 
+def test_inventory_matrix_price_sort_is_continuous_across_database_pages(
+    tmp_path: Path,
+) -> None:
+    with LedgerDatabase(tmp_path / "inventory-matrix-pagination.sqlite3") as db:
+        unit_of_work = LedgerUnitOfWork(db)
+        listings = ListingRepository(db)
+        for index in range(120):
+            sku = unit_of_work.register_sku(
+                sku_code=f"NN-SORT-{index:03d}",
+                content_uid=f"sort-content-{index:03d}",
+                title=f"Sorted item {index:03d}",
+                base_list_price_krw=1_000 + index,
+            )
+            listings.create_listing(
+                sku_id=sku.sku_id,
+                channel_code=ChannelCode.BUNJANG,
+                remote_listing_id=f"PID-SORT-{index:03d}",
+                listed_price_krw=1_000 + index,
+                listing_status=ListingStatus.ACTIVE,
+            )
+
+        repository = InventoryMatrixRepository(db)
+        first_page, total = repository.list_page(
+            page=1, page_size=50, sort_by="현재가", sort_dir="DESC"
+        )
+        second_page, second_total = repository.list_page(
+            page=2, page_size=50, sort_by="현재가", sort_dir="DESC"
+        )
+
+        assert total == second_total == 120
+        assert len(first_page) == len(second_page) == 50
+        assert first_page[0].price_krw == 1_119
+        assert first_page[-1].price_krw >= second_page[0].price_krw
+        assert [row.price_krw for row in first_page + second_page] == sorted(
+            (row.price_krw for row in first_page + second_page), reverse=True
+        )
+
+
 def test_inventory_matrix_uses_primary_media_without_extra_queries(tmp_path: Path) -> None:
     with LedgerDatabase(tmp_path / "inventory-matrix-media.sqlite3") as db:
         sku = LedgerUnitOfWork(db).register_sku(

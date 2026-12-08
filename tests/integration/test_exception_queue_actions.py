@@ -8,11 +8,24 @@ from PyQt6.QtWidgets import QAbstractItemView, QListWidgetItem, QMessageBox
 from nnos.domain.enums import ChannelCode, OutboxJobType, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel
+from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+def test_exception_queue_shows_empty_state_when_no_entries(qapp: object) -> None:
+    view = ExceptionQueueView()
+    view.show()
+    view.bind(())
+    qapp.processEvents()  # type: ignore[attr-defined]
+
+    assert view.pages.currentWidget() is view.empty_state
+    assert view.empty_state.isVisible()
+    assert "현재 처리할 예외 항목이 없습니다" in view.empty_state.text()
+    view.close()
 
 
 def test_intake_screen_is_not_in_default_sidebar(qapp: object, ledger_db: object) -> None:

@@ -59,6 +59,38 @@ def test_inventory_matrix_select_all_toggles_filtered_rows_and_actions(
     _ = qapp
 
 
+def test_inventory_matrix_header_sort_reloads_in_database_order(
+    qapp: object, ledger_db: object
+) -> None:
+    prices = (15_000, 45_000, 25_000)
+    for index, price in enumerate(prices):
+        sku_id = create_sku(ledger_db, f"HEADER-SORT-{index}")  # type: ignore[arg-type]
+        ListingRepository(ledger_db).create_listing(
+            sku_id=sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            remote_listing_id=f"header-sort-{index}",
+            listed_price_krw=price,
+            listing_status=ListingStatus.ACTIVE,
+        )
+    view = InventoryMatrixView(ledger_db)  # type: ignore[arg-type]
+    _wait_for_matrix(view)
+    view._page = 2
+
+    view.table.horizontalHeader().sectionClicked.emit(10)  # type: ignore[union-attr]
+    _wait_for_matrix(view)
+    assert view._page == 1
+    assert view._sort_by == "현재가"
+    assert view._sort_dir == "ASC"
+    assert [row.price_krw for row in view.model.rows] == sorted(prices)
+
+    view.table.horizontalHeader().sectionClicked.emit(10)  # type: ignore[union-attr]
+    _wait_for_matrix(view)
+    assert view._sort_dir == "DESC"
+    assert [row.price_krw for row in view.model.rows] == sorted(prices, reverse=True)
+    view.close()
+    _ = qapp
+
+
 def test_inventory_bulk_price_change_uses_optimistic_lock_and_floor(
     ledger_db: object,
 ) -> None:

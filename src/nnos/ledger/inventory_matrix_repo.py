@@ -6,7 +6,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from nnos.domain.entities import KST, kst_now
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
@@ -65,6 +65,98 @@ class InventoryMatrixFilters:
 
 
 PAGE_SIZE = 50
+SortDirection = Literal["ASC", "DESC"]
+
+
+_SORT_COLUMNS = {
+    "listed_at": "COALESCE(l.published_at, s.first_listed_at, s.sourced_at)",
+    "PID": "COALESCE(l.remote_listing_id, '')",
+    "상품명": "s.title COLLATE NOCASE",
+    "브랜드": "s.brand COLLATE NOCASE",
+    "카테고리": "s.category COLLATE NOCASE",
+    "성별/사이즈": "(COALESCE(s.gender_target, '') || ' ' || COALESCE(s.size, '')) COLLATE NOCASE",
+    "3-Tier · 등급": (
+        "upper(COALESCE(json_extract(s.attributes_json, '$.market_tier'), 'MAINSTREAM'))",
+        "upper(COALESCE(json_extract(s.attributes_json, '$.visual_condition_grade'), 'A'))",
+    ),
+    "상품 상태": "s.state",
+    "시즌": "season_status",
+    "현재가": "COALESCE(NULLIF(l.listed_price_krw, 0), s.base_list_price_krw, 0)",
+    "AI추천가": (
+        "COALESCE(CAST(json_extract(s.attributes_json, '$.ai_recommended_price_krw') AS INTEGER), "
+        "CAST(json_extract(s.attributes_json, '$.ai_suggested_price_krw') AS INTEGER), "
+        "CAST(json_extract(s.attributes_json, "
+        "'$.bunjang_price_evidence.recommended_krw') AS INTEGER), -1)"
+    ),
+    "노출": (
+        "COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), "
+        "json_extract(l.channel_payload_json, '$.bunjang_hidden'), "
+        "CASE WHEN l.listing_status = 'DELISTED' THEN 1 ELSE 0 END)"
+    ),
+    "동기화": (
+        "CASE WHEN COALESCE(l.error_detail, '') != '' "
+        "OR l.listing_status = 'RECONCILE_REQUIRED' THEN 'ERROR' "
+        "WHEN COALESCE(json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0) = 1 "
+        "OR COALESCE(json_array_length(json_extract(s.attributes_json, "
+        "'$.bunjang_dirty_fields')), 0) > 0 OR l.last_synced_at IS NULL THEN 'DIRTY' "
+        "ELSE 'SYNCED' END"
+    ),
+    "등록일/경과": (
+        "COALESCE(json_extract(l.channel_payload_json, '$.bunjang_registered_at'), "
+        "json_extract(s.attributes_json, '$.bunjang_registered_at'), "
+        "l.published_at, s.first_listed_at, s.sourced_at)"
+    ),
+    "조회/일평균 · 찜": (
+        "CAST(COALESCE(json_extract(s.attributes_json, '$.bunjang_views'), "
+        "json_extract(l.channel_payload_json, '$.bunjang_views'), -1) AS INTEGER)",
+        "CAST(COALESCE(json_extract(s.attributes_json, '$.bunjang_likes'), "
+        "json_extract(l.channel_payload_json, '$.bunjang_likes'), -1) AS INTEGER)",
+    ),
+}
+
+
+def _sort_expressions(sort_by: str, today: date) -> tuple[str, ...]:
+    month = today.month
+    if sort_by == "시즌":
+        season = (
+            "upper(COALESCE(json_extract(s.attributes_json, "
+            "'$.garment_season'), 'ALL_SEASON'))"
+        )
+        return (
+            "CASE "
+            f"WHEN ({season} = 'WINTER' AND {month} IN (12, 1, 2)) "
+            f"OR ({season} = 'SUMMER' AND {month} IN (6, 7, 8)) "
+            f"OR ({season} = 'SPRING_FALL' AND {month} IN (3, 4, 9, 10)) THEN 'PEAK' "
+            f"WHEN ({season} = 'WINTER' AND {month} IN (3, 11)) "
+            f"OR ({season} = 'SUMMER' AND {month} IN (5, 9)) "
+            f"OR ({season} = 'SPRING_FALL' AND {month} IN (2, 5, 8, 11)) THEN 'SHOULDER' "
+            f"WHEN {season} IN ('WINTER', 'SUMMER', 'SPRING_FALL') THEN 'OFF_SEASON' "
+            "ELSE 'SHOULDER' END",
+        )
+    if sort_by == "등록일/경과":
+        return (f"julianday({_SORT_COLUMNS[sort_by]})",)
+    if sort_by == "조회/일평균 · 찜":
+        views = (
+            "CAST(COALESCE(json_extract(s.attributes_json, '$.bunjang_views'), "
+            "json_extract(l.channel_payload_json, '$.bunjang_views'), -1) AS REAL)"
+        )
+        likes = (
+            "CAST(COALESCE(json_extract(s.attributes_json, '$.bunjang_likes'), "
+            "json_extract(l.channel_payload_json, '$.bunjang_likes'), -1) AS INTEGER)"
+        )
+        registered_at = _SORT_COLUMNS["등록일/경과"]
+        daily_views = (
+            f"CASE WHEN {views} < 0 THEN -1 ELSE {views} / "
+            f"MAX(1.0, julianday('{today.isoformat()}') - "
+            f"julianday({registered_at})) END"
+        )
+        return (views, daily_views, likes)
+    expressions = _SORT_COLUMNS.get(sort_by)
+    if expressions is None:
+        raise ValueError(f"지원하지 않는 정렬 컬럼: {sort_by}")
+    if isinstance(expressions, str):
+        return (expressions,)
+    return tuple(expressions)
 
 
 def _as_object(value: object) -> dict[str, Any]:
@@ -118,6 +210,8 @@ class InventoryMatrixRepository:
         sku_ids: Sequence[str] | None = None,
         page: int | None = None,
         page_size: int = PAGE_SIZE,
+        sort_by: str = "listed_at",
+        sort_dir: SortDirection = "DESC",
     ) -> list[InventoryMatrixRow]:
         rows, _total = self.list_page(
             filters,
@@ -126,6 +220,8 @@ class InventoryMatrixRepository:
             sku_ids=sku_ids,
             page=page,
             page_size=page_size,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
         )
         return rows
 
@@ -138,6 +234,8 @@ class InventoryMatrixRepository:
         sku_ids: Sequence[str] | None = None,
         page: int | None = 1,
         page_size: int = PAGE_SIZE,
+        sort_by: str = "listed_at",
+        sort_dir: SortDirection = "DESC",
     ) -> tuple[list[InventoryMatrixRow], int]:
         """Return one database-paginated page and the matching total row count."""
         options = filters or InventoryMatrixFilters()
@@ -145,6 +243,8 @@ class InventoryMatrixRepository:
             raise ValueError("page must be >= 1")
         if page_size < 1:
             raise ValueError("page_size must be >= 1")
+        if sort_dir not in {"ASC", "DESC"}:
+            raise ValueError(f"지원하지 않는 정렬 방향: {sort_dir}")
         captured = now or kst_now()
         if captured.tzinfo is None:
             captured = captured.replace(tzinfo=KST)
@@ -287,6 +387,12 @@ class InventoryMatrixRepository:
             clauses.append(f"julianday(?) - julianday({registered_expr}) >= ?")
             params.extend((today.isoformat(), minimum_days))
 
+        sort_expressions = _sort_expressions(sort_by, today)
+        ordering = ", ".join(
+            f"{expression} {sort_dir}" for expression in sort_expressions
+        )
+        ordering += ", s.sku_code ASC, s.sku_id ASC"
+
         sql = f"""
             WITH ranked_listing AS (
                 SELECT l.*,
@@ -314,12 +420,11 @@ class InventoryMatrixRepository:
                    l.last_synced_at, l.error_detail, l.channel_payload_json, l.published_at,
                    m.thumbnail_path
             FROM skus AS s
-            LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
-            LEFT JOIN ranked_media AS m ON m.sku_id = s.sku_id AND m.row_number = 1
-            WHERE {" AND ".join(clauses)}
-             ORDER BY COALESCE(l.published_at, s.first_listed_at, s.sourced_at) DESC,
-                      s.sku_code ASC
-             {"LIMIT ? OFFSET ?" if page is not None else ""};
+             LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+             LEFT JOIN ranked_media AS m ON m.sku_id = s.sku_id AND m.row_number = 1
+             WHERE {" AND ".join(clauses)}
+              ORDER BY {ordering}
+              {"LIMIT ? OFFSET ?" if page is not None else ""};
         """
         with self._db.read_connection() as conn:
             owns_snapshot = not conn.in_transaction
@@ -435,4 +540,10 @@ class InventoryMatrixRepository:
         return result, total
 
 
-__all__ = ["PAGE_SIZE", "InventoryMatrixFilters", "InventoryMatrixRepository", "InventoryMatrixRow"]
+__all__ = [
+    "PAGE_SIZE",
+    "SortDirection",
+    "InventoryMatrixFilters",
+    "InventoryMatrixRepository",
+    "InventoryMatrixRow",
+]

@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -51,7 +52,6 @@ class ExceptionQueueView(QWidget):
         list_actions_widget = QWidget()
         list_actions_widget.setLayout(list_actions)
         list_panel_layout.addWidget(list_actions_widget)
-        root.addWidget(self.list_panel, 1)
         self.detail_panel = QWidget()
         detail = QVBoxLayout(self.detail_panel)
         self.detail_title = QLabel("예외 항목 선택")
@@ -77,7 +77,6 @@ class ExceptionQueueView(QWidget):
         actions.addWidget(self.retry_button)
         actions.addWidget(self.release_unlisted_button)
         detail.addLayout(actions)
-        root.addWidget(self.detail_panel, 2)
         self.empty_state = QLabel(
             "✓ 현재 처리할 예외 항목이 없습니다\n모든 채널 동기화가 정상입니다"
         )
@@ -88,8 +87,15 @@ class ExceptionQueueView(QWidget):
             "border-radius: 14px; padding: 36px; color: #10B981; "
             "font-size: 18px; font-weight: 650; }"
         )
-        root.addWidget(self.empty_state, 1)
-        self.empty_state.setVisible(False)
+        self.content_panel = QWidget()
+        content_layout = QHBoxLayout(self.content_panel)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.addWidget(self.list_panel, 1)
+        content_layout.addWidget(self.detail_panel, 2)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.content_panel)
+        self.pages.addWidget(self.empty_state)
+        root.addWidget(self.pages, 1)
 
         self._entries: dict[str, ExceptionItem] = {}
         self.list_widget.currentItemChanged.connect(self._selection_changed)
@@ -114,9 +120,7 @@ class ExceptionQueueView(QWidget):
         self.release_unlisted_button.setVisible(False)
         self.list_widget.clear()
         has_entries = bool(entries)
-        self.list_panel.setVisible(has_entries)
-        self.detail_panel.setVisible(has_entries)
-        self.empty_state.setVisible(not has_entries)
+        self.pages.setCurrentWidget(self.content_panel if has_entries else self.empty_state)
         for entry in entries:
             item = QListWidgetItem(entry.title)
             item.setData(256, entry.item_id)
