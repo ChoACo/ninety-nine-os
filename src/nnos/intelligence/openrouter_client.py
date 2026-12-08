@@ -296,9 +296,14 @@ INTAKE_CATALOG_PROMPT = (
     "후드/집업, 맨투맨, 니트/스웨터, 셔츠/남방, 티셔츠, 데님/청바지, "
     "슬랙스/팬츠, 트레이닝/조거, 반바지, 원피스, 스커트, 가방·모자·신발·"
     "패션잡화 등). 브랜드/품목이 불확실하면 추측하지 마세요.\n"
-    "목택/케어택에서 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
-    "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 XL/L 등 성인 문자 표기가 함께 있어도 "
-    "gender_target은 반드시 KIDS입니다. 목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
+    "목택/케어택에서 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140호, 150호, 160호, BOYS, GIRLS, "
+    "YOUTH, JUNIOR, KIDS 등 명확한 아동/주니어 표기가 확인되면 "
+    "XL/L 등 성인 문자 표기가 함께 있어도 "
+    "gender_target은 반드시 KIDS입니다. "
+    "단, 155/80A, 160/84A, 165/88A, 170/92A, 175/96A, 180/100A처럼 슬래시(/)가 포함된 "
+    "GB/T 신장/둘레 표기는 중국 성인 의류 사이즈입니다(예: 160/84A는 여성 S(55)); "
+    "이 표기의 155~180 숫자만 보고 절대 KIDS로 분류하지 마세요. "
+    "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
     "JILL STUART 등 유명 브랜드를 외관으로 추측·단정하지 말고 brand를 노브랜드(또는 빈티지)로 "
     "반환하세요.\n"
     "상품명은 의류의 경우 '[사이즈] 브랜드 핵심 디테일/패턴 아이템'으로 작성하고 "
@@ -1139,7 +1144,8 @@ def _parse_strict_completion(
         ).upper()
         youth_marker = re.search(
             r"(?<![A-Z0-9])(?:YRS?|\d{1,2}\s*-\s*\d{1,2}\s*Y|"
-            r"\d{3}\s*-\s*\d{3}\s*CM|140|150|160|BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
+            r"\d{3}\s*-\s*\d{3}\s*CM|(?:100|110|120|130|140|150|160)\s*호|"
+            r"BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
             r"(?![A-Z0-9])",
             size_evidence,
         )
@@ -1748,6 +1754,7 @@ class OpenRouterClient:
         style_code: str = "",
         category: str = "",
         gender_target: str = "",
+        size: str = "",
         cache: object | None = None,
         sku_id: str | None = None,
         force_refresh: bool = False,
@@ -1767,6 +1774,7 @@ class OpenRouterClient:
             style_code=style_code,
             category=category,
             gender_target=gender_target,
+            size=size,
         )
         try:
             cached = (
@@ -1796,6 +1804,7 @@ class OpenRouterClient:
                         "style_code": style_code,
                         "category": category,
                         "gender_target": gender_target,
+                        "size": size,
                     },
                     ensure_ascii=False,
                     sort_keys=True,

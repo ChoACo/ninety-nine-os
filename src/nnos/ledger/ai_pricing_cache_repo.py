@@ -42,6 +42,7 @@ class AiPricingCacheRepository:
         candidates: Sequence[Mapping[str, object]],
         title: str = "",
         ocr_summary: str = "",
+        size: str = "",
     ) -> str:
         normalized_candidates = sorted(
             (
@@ -58,6 +59,7 @@ class AiPricingCacheRepository:
                 "style_code": _normalize(style_code),
                 "category": _normalize(category),
                 "gender_target": _normalize(gender_target),
+                "size": _normalize(size),
                 "title": _normalize(title),
                 "ocr_summary": _normalize(ocr_summary),
                 "candidates": normalized_candidates,
@@ -72,6 +74,7 @@ class AiPricingCacheRepository:
         style_code: str,
         category: str,
         gender_target: str,
+        size: str = "",
     ) -> str:
         return _hash_json(
             {
@@ -80,6 +83,7 @@ class AiPricingCacheRepository:
                 "style_code": _normalize(style_code),
                 "category": _normalize(category),
                 "gender_target": _normalize(gender_target),
+                "size": _normalize(size),
             }
         )
 

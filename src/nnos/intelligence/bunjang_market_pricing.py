@@ -451,6 +451,7 @@ class BunjangPriceProvider(Protocol):
         model_line: str = "",
         bunjang_pid: str | None = None,
         ocr_summary: str = "",
+        size: str = "",
     ) -> BunjangPriceEstimate:
         """Return live price evidence, or an empty estimate on any failure."""
         ...
@@ -1960,6 +1961,7 @@ class BunjangMarketPriceClient:
         model_line: str = "",
         bunjang_pid: str | None = None,
         ocr_summary: str = "",
+        size: str = "",
     ) -> BunjangPriceEstimate:
         """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
@@ -1973,6 +1975,7 @@ class BunjangMarketPriceClient:
             gender_target=target,
             style_code=style_code,
             model_line=model_line,
+            size=size,
         )
         ordered_queries = deterministic_queries.queries
         narrow_query = (ordered_queries[0] if ordered_queries else "") or build_search_query(
@@ -2172,6 +2175,7 @@ class BunjangMarketPriceClient:
                     brand,
                     model_line,
                     style_code,
+                    size,
                     _core_category(category),
                     str(search_keywords or ""),
                     ocr_summary,

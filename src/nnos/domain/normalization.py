@@ -145,6 +145,15 @@ _ADULT_MEASUREMENT_RANGE_RE = re.compile(
     r"\b(?:CHEST|BUST|WAIST|SHOULDER|가슴|허리|어깨)\s*[:：]?\s*"
     r"(?:9[0-9]|1[0-2][0-9])\s*[-~]\s*(?:9[0-9]|1[0-2][0-9])\b"
 )
+_GBT_ADULT_SIZE_RE = re.compile(r"(?<!\d)(1[5-9]\d)\s*/\s*(\d{2,3})([ABCY]?)\b", re.I)
+_EXPLICIT_KIDS_RE = re.compile(
+    r"\b(?:KIDS?|JUNIOR|BABY|TODDLER|INFANT|BOYS?|GIRLS?|YOUTH)\b|"
+    r"남아|여아|유아|베이비|주니어|아동|키즈|신생아|"
+    r"\b\d{1,2}\s*(?:개월|세|MONTHS?|MOS?|YEARS?|YRS?)\b|"
+    r"\b(?:12M|18M|24M|[2-6]T|\d{1,2}-\d{1,2}Y)\b|"
+    r"(?<!\d)(?:100|110|120|130|140|150|160)\s*호\b",
+    re.I,
+)
 _NUMBERED_SIZE_LABEL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*사이즈(?![가-힣])", re.I)
 _CATEGORY_PATH_ROOT_RE = re.compile(r"(?:^|\s)(?:아동복|아동의류|유아동|키즈|여성의류|남성의류)$")
 
@@ -340,6 +349,46 @@ def remove_title_color_words(title: object, brand: object = "") -> str:
     return text.strip(" \t\r\n-/|·")
 
 
+def normalize_gbt_adult_size(
+    value: object,
+    gender_target: object = "UNISEX",
+    *,
+    evidence: Iterable[object] = (),
+) -> str | None:
+    """Map an adult GB/T height/circumference label to a Korean apparel size.
+
+    Explicit kids labeling takes precedence, but an isolated ``160`` inside a
+    GB/T token is never treated as a child size.
+    """
+    raw = str(value or "")
+    context = " ".join((raw, *(str(item or "") for item in evidence)))
+    match = _GBT_ADULT_SIZE_RE.search(context)
+    if match is None:
+        return None
+    if _EXPLICIT_KIDS_RE.search(context):
+        return None
+    height, circumference = int(match.group(1)), int(match.group(2))
+    target = str(getattr(gender_target, "value", gender_target) or "").upper()
+    if target == "MEN":
+        male_sizes = {
+            (165, 88): "S(90)",
+            (170, 92): "M(95)",
+            (175, 96): "L(100)",
+            (180, 100): "XL(105)",
+        }
+        return male_sizes.get((height, circumference))
+    ranges = {
+        155: ((72, 80, "XS(44)"),),
+        160: ((76, 84, "S(55)"),),
+        165: ((80, 88, "M(66)"),),
+        170: ((84, 92, "L(77)"),),
+    }
+    for minimum, maximum, label in ranges.get(height, ()):
+        if minimum <= circumference <= maximum:
+            return label
+    return None
+
+
 def is_luxury_brand(brand: object, custom_brands: Iterable[str] | None = None) -> bool:
     """Match luxury brands on token boundaries, not arbitrary substrings."""
 
@@ -381,25 +430,41 @@ def enforce_audience_guardrail(
     if "gender_target" in set(manual_locked_fields):
         return target, category_text
     evidence_text = " ".join(str(item or "") for item in evidence)
-    combined = _KIDS_MASK_RE.sub(" ", f"{brand} {size} {evidence_text}").upper()
-    explicit_kids = bool(
+    combined = _KIDS_MASK_RE.sub(
+        " ", f"{brand} {category_text} {size} {evidence_text}"
+    ).upper()
+    gbt_adult = _GBT_ADULT_SIZE_RE.search(combined)
+    explicit_kids = bool(_EXPLICIT_KIDS_RE.search(combined))
+    explicit_kids |= bool(
         re.search(
-            r"\b(?:KIDS?|JUNIOR|BABY|TODDLER|INFANT|BOYS?|GIRLS?|YOUTH)\b|"
-            r"남아|여아|유아|베이비|주니어|아동|키즈|신생아|"
-            r"\b\d{1,2}\s*(?:개월|세|MONTHS?|MOS?|YEARS?|YRS?)\b|"
-            r"\b(?:12M|18M|24M|[2-6]T|\d{1,2}-\d{1,2}Y)\b|"
             r"\b(?:S|M|L|XL)\s*\(\s*(?:7|8|10|12|14|16|18|20)"
             r"(?:\s*[-~]\s*\d{1,2})?\s*\)|"
             r"(?<!\d)(?:100|110|120|130|140|150|155)\s*CM\b|"
             r"(?<!\d)(?:158\s*[-–~]\s*170|100\s*[-–~]\s*160)\s*CM\b|"
             r"(?<!\d)100\s*호\s*[-~～]\s*160\s*호|"
-            r"\b\d{1,2}\s*[-–~]\s*\d{1,2}\s*Y(?:RS?)?\b|"
-            r"(?<!\d)(?:120|130|140|150)(?!\d)",
+            r"\b\d{1,2}\s*[-–~]\s*\d{1,2}\s*Y(?:RS?)?\b",
             combined,
             re.I,
         )
     )
-    if explicit_kids:
+    explicit_kids_in_evidence = bool(
+        _EXPLICIT_KIDS_RE.search(
+            _KIDS_MASK_RE.sub(" ", f"{brand} {size} {evidence_text}").upper()
+        )
+    )
+    explicit_kids_in_evidence |= bool(
+        re.search(
+            r"\b(?:S|M|L|XL)\s*\(\s*(?:7|8|10|12|14|16|18|20)"
+            r"(?:\s*[-~]\s*\d{1,2})?\s*\)|"
+            r"(?<!\d)(?:100|110|120|130|140|150|155)\s*CM\b|"
+            r"(?<!\d)(?:158\s*[-–~]\s*170|100\s*[-–~]\s*160)\s*CM\b|"
+            r"(?<!\d)100\s*호\s*[-~～]\s*160\s*호|"
+            r"\b\d{1,2}\s*[-–~]\s*\d{1,2}\s*Y(?:RS?)?\b",
+            _KIDS_MASK_RE.sub(" ", f"{brand} {size} {evidence_text}").upper(),
+            re.I,
+        )
+    )
+    if explicit_kids_in_evidence:
         return "KIDS", category_text
 
     adult_brand = any(
@@ -410,6 +475,7 @@ def enforce_audience_guardrail(
     adult_size = bool(
         re.fullmatch(r"(?:EU|IT|FR)?\s*(?:44|46|48|50|52|54|56)", size_text)
     )
+    adult_size |= gbt_adult is not None and not explicit_kids
     adult_size |= bool(_ADULT_SIZE_RANGE_RE.fullmatch(size_text))
     adult_size |= bool(_ADULT_BODY_SIZE_RANGE_RE.fullmatch(size_text))
     # OCR evidence may carry the only explicit size string.
@@ -480,11 +546,13 @@ def enforce_audience_guardrail(
         or women_explicit
         or men_explicit
         or unisex_explicit
-        or women_item
+        or (women_item and not explicit_kids)
     ):
         if women_explicit or women_numeric_size or (women_item and not men_explicit):
             target = "WOMEN"
         elif unisex_explicit:
+            target = "UNISEX"
+        elif gbt_adult is not None and not men_explicit:
             target = "UNISEX"
         else:
             target = "MEN"
@@ -771,6 +839,7 @@ __all__ = [
     "fold_latin_diacritics",
     "is_luxury_brand",
     "normalize_size",
+    "normalize_gbt_adult_size",
     "normalize_exact_match_title",
     "normalize_product_title",
     "preserve_printed_size",

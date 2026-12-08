@@ -147,7 +147,11 @@ class IntegratedProductDialog(QDialog):
         gender_index = self.gender_input.findData(sku.gender_target.value)
         self.gender_input.setCurrentIndex(max(0, gender_index))
         self.size_input = QLineEdit(sku.size)
-        self.condition_input = QLineEdit(str(sku.attributes.get("condition") or ""))
+        self.condition_input = QLineEdit(
+            str(sku.attributes.get("condition") or sku.condition_grade)
+        )
+        self.color_input = QLineEdit(sku.color)
+        self.material_input = QLineEdit(sku.material)
         self.description_input = QTextEdit()
         self.description_input.setMaximumHeight(100)
         self.description_input.setPlainText(sku.description)
@@ -160,6 +164,8 @@ class IntegratedProductDialog(QDialog):
             ("성별", self.gender_input),
             ("사이즈", self.size_input),
             ("상태", self.condition_input),
+            ("색상", self.color_input),
+            ("소재", self.material_input),
             ("상세 설명", self.description_input),
         ):
             form.addRow(label, widget)
@@ -313,10 +319,48 @@ class IntegratedProductDialog(QDialog):
             "gender_target": GenderTarget(str(self.gender_input.currentData())),
             "size": self.size_input.text().strip(),
             "description": self.description_input.toPlainText().strip(),
+            "condition_grade": self.condition_input.text().strip(),
+            "color": self.color_input.text().strip(),
+            "material": self.material_input.text().strip(),
             "base_list_price_krw": self.price_input.value(),
             "band_list_price_krw": self.price_input.value(),
             "attributes": attributes,
         }
+        lock_values = {
+            "title": fields["title"],
+            "brand": fields["brand"],
+            "category": fields["category"],
+            "gender_target": fields["gender_target"],
+            "size": fields["size"],
+            "base_list_price_krw": fields["base_list_price_krw"],
+            "color": fields["color"],
+            "material": fields["material"],
+        }
+        locked = {
+            str(item)
+            for item in attributes.get("manual_locked_fields", [])
+            if isinstance(attributes.get("manual_locked_fields"), list)
+        }
+        for name, value in lock_values.items():
+            previous = (
+                self._sku.gender_target
+                if name == "gender_target"
+                else getattr(self._sku, name)
+            )
+            if value != previous:
+                locked.add(name)
+        for name in ("model_line", "style_code"):
+            if attributes.get(name) != self._sku.attributes.get(name):
+                locked.add(name)
+        if fields["condition_grade"] != self._sku.condition_grade:
+            locked.add("condition")
+        if fields["color"] != self._sku.color:
+            locked.add("color")
+        if fields["material"] != self._sku.material:
+            locked.add("material")
+        if locked:
+            attributes["manual_locked_fields"] = sorted(locked)
+            fields["attributes"] = attributes
         saver = getattr(self._runtime, "save_studio_sku", None)
         try:
             if callable(saver):

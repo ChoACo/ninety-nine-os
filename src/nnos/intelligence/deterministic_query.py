@@ -110,6 +110,7 @@ class DeterministicQueryBuilder:
         style_code: str = "",
         model_line: str = "",
         title: str = "",
+        size: str = "",
     ) -> DeterministicQuerySet:
         """Return style, Korean, and English variants in a fixed order.
 
@@ -125,8 +126,13 @@ class DeterministicQueryBuilder:
             GenderTarget.KIDS.value: "키즈",
             GenderTarget.WOMEN.value: "여성",
         }.get(target_value, "")
-        korean_query = " ".join(part for part in (korean_brand, gender_prefix, category) if part)
-        english_query = " ".join(part for part in (english_brand, gender_prefix, category) if part)
+        size_value = cls._clean(size)
+        korean_query = " ".join(
+            part for part in (korean_brand, gender_prefix, category, size_value) if part
+        )
+        english_query = " ".join(
+            part for part in (english_brand, gender_prefix, category, size_value) if part
+        )
         code = cls._clean(style_code)
         style_query = " ".join(part for part in (korean_brand or english_brand, code) if part)
         if not re.search(r"[A-Za-z0-9]", code):
@@ -136,13 +142,14 @@ class DeterministicQueryBuilder:
         model = cls._clean(model_line) or extract_model_line(
             title, brand=canonical_brand, category=core_category
         )
+        model_query = " ".join(part for part in (model, size_value) if part)
         model_korean_query = (
-            " ".join(part for part in (korean_brand, gender_prefix, model, category) if part)
+            " ".join(part for part in (korean_brand, gender_prefix, model_query, category) if part)
             if model
             else ""
         )
         model_english_query = (
-            " ".join(part for part in (english_brand, gender_prefix, model, category) if part)
+            " ".join(part for part in (english_brand, gender_prefix, model_query, category) if part)
             if model and english_brand
             else ""
         )

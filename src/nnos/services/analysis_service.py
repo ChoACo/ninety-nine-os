@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
 from nnos.domain.enums import ChannelCode
-from nnos.domain.normalization import enforce_audience_guardrail
+from nnos.domain.normalization import enforce_audience_guardrail, normalize_gbt_adult_size
 from nnos.gpu.tag_ocr import LocalTagOcrEngine
 from nnos.intelligence.comparable_judge import (
     ComparableJudge,
@@ -30,6 +30,7 @@ from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
+from nnos.ledger.user_correction_repo import UserCorrectionRepository
 
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
@@ -156,6 +157,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         features: list[str] | None,
         gender_target: str,
         model_line: str = "",
+        size: str = "",
         bunjang_pid: str | None = None,
         market_tier: str = "",
         reference_image_path: str | None = None,
@@ -173,6 +175,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     search_keywords=search_keywords,
                     style_code=style_code,
                     model_line=model_line,
+                    size=size,
                     bunjang_pid=bunjang_pid,
                     features=features,
                     gender_target=gender_target,
@@ -180,17 +183,32 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     reference_image_path=reference_image_path,
                     ocr_summary=ocr_summary,
                 )
-            return provider.estimate(
-                brand=brand,
-                category=category,
-                search_keywords=search_keywords,
-                style_code=style_code,
-                model_line=model_line,
-                bunjang_pid=bunjang_pid,
-                features=features,
-                gender_target=gender_target,
-                market_tier=market_tier,
-            )
+            try:
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    model_line=model_line,
+                    size=size,
+                    bunjang_pid=bunjang_pid,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                )
+            except TypeError:
+                # Preserve compatibility with older injected pricing providers.
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    model_line=model_line,
+                    bunjang_pid=bunjang_pid,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                )
         except Exception as exc:
             logger.warning("Bunjang market pricing unavailable: %s", exc)
             return BunjangPriceEstimate()
@@ -670,11 +688,31 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         if current is None:
             raise ValueError(f"SKU not found: {sku_id}")
         fields = dict(fields)
-        lockable_fields = ("brand", "gender_target", "size", "category")
+        if "condition_grade" in fields:
+            fields["condition"] = fields["condition_grade"]
+        lockable_fields = (
+            "title",
+            "brand",
+            "category",
+            "gender_target",
+            "size",
+            "base_list_price_krw",
+            "model_line",
+            "style_code",
+            "condition",
+            "color",
+            "material",
+        )
         manually_changed = {
             name
             for name in lockable_fields
-            if name in fields and fields[name] != getattr(current, name)
+            if name in fields
+            and fields[name]
+            != (
+                current.condition_grade
+                if name == "condition"
+                else getattr(current, name, None)
+            )
         }
         attributes_value = fields.get("attributes")
         attributes = (
@@ -682,7 +720,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if isinstance(attributes_value, dict)
             else dict(current.attributes)
         )
-        for name in ("model_line", "style_code"):
+        if "condition" in fields:
+            attributes["condition"] = fields["condition"]
+            fields["attributes"] = attributes
+        pending_user_corrections: list[tuple[str, object, object, object, object]] = []
+        for name in ("model_line", "style_code", "condition"):
             if name in attributes and attributes.get(name) != current.attributes.get(name):
                 manually_changed.add(name)
         if manually_changed:
@@ -691,10 +733,28 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             locked = {
                 str(item)
                 for item in existing_locked_names
-                if str(item) in (*lockable_fields, "model_line", "style_code")
+                if str(item) in lockable_fields
             }
             attributes["manual_locked_fields"] = sorted(locked | manually_changed)
             fields["attributes"] = attributes
+        raw_ai_values = current.attributes.get("analysis_field_values", {})
+        if isinstance(raw_ai_values, dict):
+            user_corrections = UserCorrectionRepository(self.db)
+            correction_fields = {"brand", "size", "gender_target", "category"}
+            raw_brand = raw_ai_values.get("brand", current.brand)
+            raw_size = raw_ai_values.get("size", current.size)
+            submitted_values = dict(fields)
+            if "condition" in submitted_values:
+                submitted_values["condition"] = submitted_values.get(
+                    "condition_grade", submitted_values["condition"]
+                )
+            for field_name in correction_fields & manually_changed:
+                ai_value = raw_ai_values.get(field_name)
+                user_value = submitted_values.get(field_name, getattr(current, field_name))
+                pending_user_corrections.append(
+                    (field_name, ai_value, user_value, raw_brand, raw_size)
+                )
+        fields.pop("condition", None)
         if "measurements" in fields:
             attributes_value = fields.get("attributes")
             attributes = (
@@ -748,6 +808,18 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
 
         repository = SkuRepository(self.db)
         with self.db.write_transaction():
+            if pending_user_corrections:
+                user_corrections = UserCorrectionRepository(self.db)
+                for field_name, ai_value, user_value, context_brand, context_size_raw in (
+                    pending_user_corrections
+                ):
+                    user_corrections.record_correction(
+                        field_name=field_name,
+                        ai_value=ai_value,
+                        user_value=user_value,
+                        context_brand=context_brand,
+                        context_size_raw=context_size_raw,
+                    )
             if "brand" in manually_changed:
                 VisionCacheRepository(self.db).learn_brand_alias(
                     current.brand, fields.get("brand", "")
@@ -787,15 +859,24 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 str(item)
                 for item in locked_field_names
                 if str(item)
-                in {"brand", "gender_target", "size", "category", "model_line", "style_code"}
+                in {
+                    "title", "brand", "gender_target", "size", "category",
+                    "base_list_price_krw", "model_line", "style_code", "condition",
+                    "color", "material",
+                }
             }
             locked_values: dict[str, str] = {
+                "title": sku.title,
                 "brand": sku.brand,
                 "gender_target": sku.gender_target.value,
                 "size": sku.size,
                 "category": sku.category,
+                "base_list_price_krw": str(sku.base_list_price_krw),
                 "model_line": str(sku.attributes.get("model_line") or ""),
                 "style_code": str(sku.attributes.get("style_code") or ""),
+                "condition": sku.condition_grade,
+                "color": sku.color,
+                "material": sku.material,
             }
             lock_prompt = ""
             if locked_fields:
@@ -806,20 +887,31 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "category": "카테고리",
                     "model_line": "모델명/라인",
                     "style_code": "품번",
+                    "title": "상품명",
+                    "base_list_price_krw": "판매가",
+                    "condition": "상태",
+                    "color": "색상",
+                    "material": "소재",
                 }
                 confirmed = ", ".join(
                     f"{lock_labels[name]}={locked_values[name]}"
                     for name in (
+                        "title",
                         "brand",
                         "gender_target",
                         "size",
                         "category",
                         "model_line",
                         "style_code",
+                        "condition",
+                        "color",
+                        "material",
+                        "base_list_price_krw",
                     )
                     if name in locked_fields
                 )
                 lock_prompt = (
+                    f"[사용자 확정 정보 - 절대 변경·무시 금지] {confirmed}. "
                     f"[사용자 확정 값 — 절대 변경 금지] {confirmed}. "
                     "이 값들은 사용자가 사진을 직접 검토해 확정했으므로 "
                     "응답에서도 그대로 유지하세요.\n"
@@ -1014,10 +1106,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
                         "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
                         "체크 패턴 등 외관보다 절대 우선하세요. "
-                        "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
-                        "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 "
+                        "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140호, 150호, "
+                        "160호, BOYS, GIRLS, "
+                        "YOUTH, JUNIOR, KIDS 등 명확한 아동/주니어 표기가 확인되면 "
                         "XL/L 같은 성인 문자 표기가 "
                         "함께 있어도 반드시 gender_target을 KIDS로 판정하세요. "
+                        "155/80A, 160/84A, 165/88A, 170/92A, 175/96A, 180/100A처럼 "
+                        "슬래시가 있는 GB/T 신장/둘레 표기는 성인 사이즈이므로 "
+                        "절대 KIDS로 분류하지 마세요. "
                         "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
                         "유명 브랜드를 추측하지 말고 brand를 노브랜드(또는 빈티지)로 반환하세요. "
                         "작은 목택 보조 사이즈를 확인하세요. "
@@ -1112,7 +1208,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 str(item)
                 for item in locked_field_names
                 if str(item)
-                in {"brand", "gender_target", "size", "category", "model_line", "style_code"}
+                in {
+                    "title", "brand", "gender_target", "size", "category",
+                    "base_list_price_krw", "model_line", "style_code", "condition",
+                    "color", "material",
+                }
             }
             if "brand" in locked_fields:
                 data["brand"] = current.brand
@@ -1126,12 +1226,53 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data["model_line"] = str(current.attributes.get("model_line") or "")
             if "style_code" in locked_fields:
                 data["style_code"] = str(current.attributes.get("style_code") or "")
+            if "title" in locked_fields:
+                data["title"] = current.title
+            if "condition" in locked_fields:
+                data["condition"] = current.condition_grade
+            if "color" in locked_fields:
+                data["color"] = current.color
+            if "material" in locked_fields:
+                data["material"] = current.material
+
+            raw_field_values = {
+                field_name: response_data.get(field_name, data.get(field_name, ""))
+                for field_name in ("brand", "size", "gender_target", "category")
+            }
+            raw_brand = str(raw_field_values.get("brand") or "")
+            raw_size = str(raw_field_values.get("size") or "")
+            learned_user_fields: set[str] = set()
+            applied_user_corrections: list[dict[str, str]] = []
+            corrections = UserCorrectionRepository(self.db)
+            for field_name in ("brand", "size", "gender_target", "category"):
+                if field_name in locked_fields:
+                    continue
+                correction = corrections.find_correction(
+                    field_name=field_name,
+                    ai_value=raw_field_values.get(field_name),
+                    brand=raw_brand,
+                    size_raw=raw_size,
+                    evidence=ocr_summary,
+                )
+                if correction is None:
+                    continue
+                corrected_value = str(correction["user_value"])
+                data[field_name] = corrected_value
+                learned_user_fields.add(field_name)
+                applied_user_corrections.append(
+                    {
+                        "field_name": field_name,
+                        "ai_value": str(raw_field_values.get(field_name) or ""),
+                        "user_value": corrected_value,
+                    }
+                )
             locked_category = str(data.get("category") or current.category)
             evidence = [
                 *facts,
                 *[
                     str(value)
                     for value in (
+                        ocr_summary,
                         label_ocr_text,
                         current.title,
                         data.get("size"),
@@ -1149,6 +1290,20 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             )
             data["gender_target"] = guarded_gender
             data["category"] = current.category if "category" in locked_fields else guarded_category
+            if "size" not in locked_fields and "size" not in learned_user_fields:
+                gbt_size = normalize_gbt_adult_size(
+                    data.get("size"),
+                    data.get("gender_target") or current.gender_target,
+                    evidence=(
+                        ocr_summary,
+                        label_ocr_text,
+                        str(data.get("category") or ""),
+                        str(data.get("title") or ""),
+                    ),
+                )
+                if gbt_size:
+                    data["size"] = gbt_size
+                    data["size_source"] = "care_tag"
             price = data.get("ai_suggested_price")
             learned_brand = vision_cache.match_learned_brand(data.get("brand"), label_ocr_text)
             brand = (
@@ -1164,7 +1319,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             size = (
                 current.size
                 if "size" in locked_fields
-                else preserve_printed_size(data.get("size"), data.get("size_source"))
+                else (
+                    str(data.get("size") or "")
+                    if "size" in learned_user_fields
+                    else preserve_printed_size(data.get("size"), data.get("size_source"))
+                )
             )
             if "brand" in locked_fields:
                 # Do not let the model's conflicting brand survive in the title.
@@ -1180,6 +1339,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 size=size,
                 color="",
             )
+            if "title" in locked_fields:
+                title = current.title
+                seo_title = current.seo_title or current.title
             vintage_tier = str(
                 data.get("vintage_tier") or current.attributes.get("vintage_tier") or "standard"
             )
@@ -1192,7 +1354,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ),
                 vintage_signals=vintage_signals,
             )
-            condition = str(data.get("condition") or current.condition_grade)
+            condition = (
+                current.condition_grade
+                if "condition" in locked_fields
+                else str(data.get("condition") or current.condition_grade)
+            )
             visual_grade = str(
                 data.get("visual_condition_grade")
                 or current.attributes.get("visual_condition_grade")
@@ -1214,7 +1380,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             ai_market_tier = str(
                 data.get("market_tier") or current.attributes.get("market_tier") or "MAINSTREAM"
             )
-            material = str(data.get("material") or "")
+            material = (
+                current.material
+                if "material" in locked_fields
+                else str(data.get("material") or "")
+            )
             llm_price = (
                 price
                 if isinstance(price, int) and not isinstance(price, bool) and price >= 0
@@ -1230,8 +1400,6 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 search_keywords = raw_keywords
             else:
                 search_keywords = title
-            if "brand" in locked_fields:
-                search_keywords = [brand, category]
             raw_features = data.get("features")
             features = (
                 [str(item) for item in raw_features] if isinstance(raw_features, list) else None
@@ -1277,6 +1445,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             model_line = str(
                 data.get("model_line") or current.attributes.get("model_line") or ""
             ) or extract_model_line(title, brand=brand, category=category)
+            if locked_fields.intersection(
+                {"brand", "category", "gender_target", "size", "model_line", "style_code"}
+            ):
+                search_keywords = [
+                    value
+                    for value in (brand, category, model_line, style_code, size)
+                    if value
+                ]
             market_estimate = self._bunjang_market_estimate(
                 brand=brand,
                 category=category,
@@ -1293,6 +1469,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ),
                 features=features,
                 gender_target=str(data.get("gender_target") or current.gender_target.value),
+                size=size,
                 market_tier=resolve_market_tier(
                     brand=brand,
                     ai_market_tier=ai_market_tier,
@@ -1330,6 +1507,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     style_code=style_code,
                     category=category,
                     gender_target=str(data.get("gender_target") or current.gender_target.value),
+                    size=size,
                 )
                 ai_pricing_cache.invalidate_web_anchor_key(web_anchor_key)
             judge_result = ComparableJudge(
@@ -1341,6 +1519,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 style_code=style_code,
                 category=category,
                 gender_target=str(data.get("gender_target") or current.gender_target.value),
+                size=size,
                 title=title,
                 ocr_summary=ocr_summary,
                 sku_id=sku_id,
@@ -1365,6 +1544,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 brand=brand,
                 category=category,
                 gender_target=str(data.get("gender_target") or current.gender_target.value),
+                size=size,
                 cache=ai_pricing_cache,
                 sku_id=sku_id,
                 force_refresh=force_refresh,
@@ -1582,7 +1762,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "size": size,
                 "gender_target": str(data.get("gender_target") or current.gender_target.value),
                 "condition_grade": condition,
-                "color": str(data.get("color") or current.color),
+                "color": (
+                    current.color
+                    if "color" in locked_fields
+                    else str(data.get("color") or current.color)
+                ),
                 "material": material,
                 "measurements": measurements or {},
                 "description": description,
@@ -1603,6 +1787,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "retail_price_krw": pricing_result.retail_price_krw,
                     "model_line": model_line,
                     "style_code": style_code,
+                    "analysis_field_values": raw_field_values,
+                    "applied_user_corrections": applied_user_corrections,
                     "ocr_summary": ocr_summary,
                     "ocr_style_codes": list(tag_facts.ocr_style_codes),
                     "ocr_origin_signals": list(tag_facts.ocr_origin_signals),
@@ -1619,8 +1805,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 },
             }
             if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
-                fields["base_list_price_krw"] = suggested_price
-                fields["band_list_price_krw"] = suggested_price
+                if "base_list_price_krw" not in locked_fields:
+                    fields["base_list_price_krw"] = suggested_price
+                    fields["band_list_price_krw"] = suggested_price
             with self.db.write_transaction():
                 repository.update_sku(sku_id, expected_lock_version=current.lock_version, **fields)
                 repository.mark_bunjang_sync_dirty(
