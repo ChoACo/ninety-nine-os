@@ -2083,6 +2083,122 @@ def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
     assert page_commit_states == [(first_id, True), (second_id, True)]
 
 
+def test_first_run_commits_when_saved_row_moves_to_page_one_by_modified_sort(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="SORT-MOVE",
+        dirty_fields=["title", "description"],
+        remote_id="900000002",
+    )
+    listings = ListingRepository(ledger_db)
+    listings.update_listing(
+        listing.listing_id,
+        last_synced_at=None,
+        error_detail="이전 번개장터 수정 실패 이력",
+    )
+
+    class ModifiedSortAfterSavePage(_ProshopPage):
+        reordered = False
+
+        def wait_for_timeout(self, milliseconds: int) -> None:
+            super().wait_for_timeout(milliseconds)
+            if self.reordered or "save-complete" not in self.events:
+                return
+            edited = next(row for row in self.all_rows if row.pid == "900000002")
+            others = [row for row in self.all_rows if row is not edited]
+            self.all_rows = [edited, *others]
+            self.server_rows = deepcopy(self.all_rows)
+            self.reordered = True
+            self.events.append("modified-sort-reorder")
+
+    page = ModifiedSortAfterSavePage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=1,
+    )
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(
+            transport=cast(Any, _ProshopTransport(page)),
+            verify_timeout_ms=2_000,
+            poll_interval_ms=50,
+        ),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    updated_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    synced_listing = listings.get_listing(listing.listing_id)
+    assert result["applied_sku_ids"] == [sku_id]
+    assert result["failed_count"] == 0
+    assert page.reordered is True
+    assert page.page_index == 1
+    assert page.rows[0].pid != "900000002"
+    assert updated_sku is not None
+    assert updated_sku.attributes["bunjang_sync_dirty"] is False
+    assert updated_sku.attributes["bunjang_dirty_fields"] == []
+    assert synced_listing is not None
+    assert synced_listing.last_synced_at
+    assert synced_listing.error_detail == ""
+
+
+def test_success_commit_backfills_last_synced_at_and_clears_previous_error(
+    ledger_db: Any,
+) -> None:
+    sku_id, listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="COMMIT-META",
+        dirty_fields=["title"],
+        remote_id="900000078",
+    )
+    listings = ListingRepository(ledger_db)
+    listings.update_listing(
+        listing.listing_id,
+        last_synced_at=None,
+        error_detail="이전 실패 이력",
+    )
+
+    class EmptyMutationTimestampAdapter(BunjangAdapter):
+        def update_listings_in_proshop_edit_mode(
+            self,
+            items: Sequence[BunjangEditItem],
+            *,
+            page_saved_callback: Any = None,
+        ) -> dict[str, MutationOutcome]:
+            results = {
+                item.sku.sku_id: MutationOutcome(
+                    succeeded=True,
+                    verified=True,
+                    remote_listing_id=item.listing.remote_listing_id,
+                    mutated_at="",
+                    detail="번개장터 서버 저장 확인",
+                )
+                for item in items
+            }
+            if page_saved_callback is not None:
+                override = page_saved_callback(items, results)
+                if override is not None:
+                    results.update(override)
+            return results
+
+    runtime = _runtime(
+        ledger_db,
+        EmptyMutationTimestampAdapter(transport=cast(Any, object())),
+    )
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    updated_sku = SkuRepository(ledger_db).get_sku(sku_id)
+    synced_listing = listings.get_listing(listing.listing_id)
+    assert result["applied_sku_ids"] == [sku_id]
+    assert updated_sku is not None
+    assert updated_sku.attributes["bunjang_sync_dirty"] is False
+    assert synced_listing is not None
+    assert synced_listing.last_synced_at
+    assert synced_listing.error_detail == ""
+
+
 def test_title_search_uses_exact_pid_when_duplicate_title_rows_are_returned(
     ledger_db: Any,
 ) -> None:

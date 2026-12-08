@@ -59,6 +59,11 @@ from .proshop_common import (
     urlsplit,
 )
 
+# A successful bulk PATCH can re-sort the manage table by 상품 수정일 while the
+# DOM re-renders. Give that short transition a bounded moment before deciding a
+# saved row disappeared from the current pagination.
+_SAVE_RERENDER_SETTLE_MS = 1_000
+
 
 class ProshopEditMixin(ProshopCommonMixin):
     @staticmethod
@@ -308,9 +313,12 @@ class ProshopEditMixin(ProshopCommonMixin):
             )
 
         verified_items: list[_PreparedBunjangEdit] = []
+        if patch_verified:
+            page.wait_for_timeout(_SAVE_RERENDER_SETTLE_MS)
         for prepared in page_items:
             deadline = time.monotonic() + self._verify_timeout_ms / 1000
             last_error: Exception | None = None
+            row_relocated = False
             while time.monotonic() < deadline:
                 try:
                     self._verify_proshop_inline_rows(
@@ -334,8 +342,23 @@ class ProshopEditMixin(ProshopCommonMixin):
                 except Exception as exc:
                     last_error = exc
                     self._recover_after_proshop_row_failure(page)
+                    try:
+                        row_relocated = (
+                            self._find_manage_row(page, prepared.remote_id, columns)
+                            is None
+                        )
+                    except Exception:
+                        row_relocated = False
+                    if patch_verified and row_relocated:
+                        # The PATCH 200 response and payload were already
+                        # verified. A modified-date resort that moves the row to
+                        # another page is not a save failure; keep this SKU out
+                        # of the first-run dirty/quarantine path.
+                        break
                     page.wait_for_timeout(self._poll_interval_ms)
             if last_error is None:
+                verified_items.append(prepared)
+            elif patch_verified and row_relocated:
                 verified_items.append(prepared)
             else:
                 failed_by_pid[prepared.remote_id] = (

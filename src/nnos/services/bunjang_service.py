@@ -1761,6 +1761,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                                 attributes["price_review_required"] = False
                                 attributes["price_review_reason"] = ""
                                 channel_payload = dict(item.listing.channel_payload)
+                                synced_at = (
+                                    outcome.mutated_at or kst_now().isoformat()
+                                )
                                 if outcome.mutated_at:
                                     attributes["bunjang_modified_at"] = outcome.mutated_at
                                     channel_payload["bunjang_modified_at"] = outcome.mutated_at
@@ -1775,7 +1778,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                                 listings.update_listing(
                                     item.listing.listing_id,
                                     listed_price_krw=item.sku.base_list_price_krw,
-                                    last_synced_at=outcome.mutated_at,
+                                    last_synced_at=synced_at,
+                                    error_detail="",
                                     channel_payload=channel_payload,
                                 )
                     except Exception as exc:
