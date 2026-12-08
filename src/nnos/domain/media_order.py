@@ -58,19 +58,18 @@ def shot_type_priority(shot_type: ShotType | str | None) -> int:
     return SHOT_TYPE_PRIORITY.get(key, 99)
 
 
-def standard_media_sort_key(media: SkuMedia) -> tuple[int, int, int, str]:
-    """Sort key preserving shot order and the existing order inside one shot group."""
-    role_rank = 1 if media.media_role == MediaRole.STUDIO_VTON else 0
+def standard_media_sort_key(media: SkuMedia) -> tuple[bool, int, int, str]:
+    """Prioritize the representative, then persisted order and canonical shot order."""
     return (
-        role_rank,
-        shot_type_priority(media.shot_type),
+        not media.is_primary,
         media.sort_order,
+        shot_type_priority(media.shot_type),
         media.media_id,
     )
 
 
 def sort_media_standard(media: Iterable[SkuMedia]) -> list[SkuMedia]:
-    """Return media in canonical upload order with stable within-group ordering."""
+    """Return representative-first persisted order with canonical shot tie-breaking."""
     return sorted(media, key=standard_media_sort_key)
 
 
@@ -199,9 +198,9 @@ def effective_media(
 ) -> list[SkuMedia]:
     """Return catalog-visible media, replacing FRONT/BACK sources in-place.
 
-    Channel projections use canonical shot order. The workspace opts into
-    ``preserve_order`` so operator-driven manual ordering remains visible.
-    ETC/UNKNOWN-only groups always retain their persisted order.
+    Channel projections prioritize the representative and persisted order. The
+    workspace opts into ``preserve_order`` so operator-driven manual ordering
+    remains visible. ETC/UNKNOWN-only groups always retain persisted order.
     """
     items = list(media)
     classified = _has_classified_originals(items)
@@ -266,15 +265,26 @@ def effective_media(
 def standard_media_sort_orders(media: Sequence[SkuMedia]) -> dict[str, int]:
     """Assign canonical ``sort_order`` values while keeping cutouts in source slots."""
     items = list(media)
-    originals = sort_media_standard(
-        [item for item in items if item.media_role == MediaRole.ORIGINAL]
+    # Persisted intake/studio order remains canonical by shot type; channel
+    # projections use ``sort_media_standard`` to honor operator primary/order.
+    def canonical_key(item: SkuMedia) -> tuple[int, int, str]:
+        return (
+            shot_type_priority(item.shot_type),
+            item.sort_order,
+            item.media_id,
+        )
+
+    originals = sorted(
+        (item for item in items if item.media_role == MediaRole.ORIGINAL),
+        key=canonical_key,
     )
     orders = {item.media_id: index for index, item in enumerate(originals)}
     for shadow_id, source in studio_shadow_original_map(items).items():
         if source.media_id in orders:
             orders[shadow_id] = orders[source.media_id]
-    remaining = sort_media_standard(
-        [item for item in items if item.media_id not in orders]
+    remaining = sorted(
+        (item for item in items if item.media_id not in orders),
+        key=canonical_key,
     )
     next_order = len(originals)
     for item in remaining:

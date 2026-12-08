@@ -24,7 +24,6 @@ from . import (
     ListingRepository,
     ListingStatus,
     Mapping,
-    MediaRole,
     MutationOutcome,
     OutboxJobStatus,
     OutboxJobType,
@@ -279,15 +278,11 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 return f"{channel_code.value} 출고 완료 · {state_label} · {remote}"
             return f"{channel_code.value} 출고 작업 대기 중 ({pending_job.job_id})"
         media_paths = [
-            item.original_path
-            for item in effective_media(
-                [
-                    media
-                    for media in repository.list_media(sku_id)
-                    if media.media_role != MediaRole.STUDIO_VTON
-                ]
-            )
+            item.studio_path or item.original_path
+            for item in effective_media(repository.list_media(sku_id))
         ]
+        if channel_code == ChannelCode.BUNJANG:
+            media_paths = media_paths[:IMAGE_LIMIT_PER_PRODUCT]
         if not media_paths:
             raise ValueError("채널 등록에 사용할 사진이 없습니다.")
         price = (
@@ -667,20 +662,12 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     )
                     continue
                 media_paths = tuple(
-                    Path(item.original_path)
-                    for item in effective_media(
-                        [
-                            media
-                            for media in repository.list_media(sku_id)
-                            if media.media_role != MediaRole.STUDIO_VTON
-                        ]
-                    )
+                    Path(item.studio_path or item.original_path)
+                    for item in effective_media(repository.list_media(sku_id))[
+                        :IMAGE_LIMIT_PER_PRODUCT
+                    ]
                 )
-                if (
-                    not media_paths
-                    or len(media_paths) > IMAGE_LIMIT_PER_PRODUCT
-                    or any(not path.is_file() for path in media_paths)
-                ):
+                if not media_paths or any(not path.is_file() for path in media_paths):
                     failures.append(
                         (
                             sku.sku_code,
@@ -1564,21 +1551,17 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             if not 10 <= len(sku.description.strip()) <= 2_500:
                 skipped.append((sku_label, "상품 설명은 10~2,500자여야 합니다."))
                 continue
-            media = [
-                item
-                for item in repository.list_media(sku_id)
-                if item.media_role != MediaRole.STUDIO_VTON
-            ]
-            photos = effective_media(media, preserve_order=True)
-            if not photos or len(photos) > IMAGE_LIMIT_PER_PRODUCT:
+            media = repository.list_media(sku_id)
+            photos = effective_media(media, preserve_order=True)[:IMAGE_LIMIT_PER_PRODUCT]
+            if not photos:
                 skipped.append(
                     (sku_label, f"업로드 사진은 1~{IMAGE_LIMIT_PER_PRODUCT}장이어야 합니다.")
                 )
                 continue
             missing = [
-                Path(item.original_path)
+                Path(item.studio_path or item.original_path)
                 for item in photos
-                if not Path(item.original_path).is_file()
+                if not Path(item.studio_path or item.original_path).is_file()
             ]
             if missing:
                 skipped.append((sku_label, f"사진 파일을 찾을 수 없습니다: {missing[0]}"))
@@ -1616,7 +1599,10 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                             channel_code=ChannelCode.BUNJANG,
                             account_id="default",
                             price_krw=sku.base_list_price_krw,
-                            media_paths=tuple(Path(item.original_path) for item in photos),
+                            media_paths=tuple(
+                                Path(item.studio_path or item.original_path)
+                                for item in photos
+                            ),
                             idempotency_key=f"manual-export:{sku.sku_id}",
                             title_override=sku.title,
                             body_override=sku.description,
@@ -1708,14 +1694,10 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             )
             media_paths: list[Path] = []
             if "images" in dirty_fields:
-                source_media = [
-                    item
-                    for item in skus.list_media(sku_id)
-                    if item.media_role != MediaRole.STUDIO_VTON
-                ]
+                source_media = skus.list_media(sku_id)
                 media_paths = [
                     Path(item.studio_path or item.original_path)
-                    for item in effective_media(source_media)
+                    for item in effective_media(source_media)[:IMAGE_LIMIT_PER_PRODUCT]
                 ]
             item = BunjangEditItem(
                 listing=listing,

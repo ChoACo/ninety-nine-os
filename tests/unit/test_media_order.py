@@ -55,7 +55,7 @@ def test_standard_priority_places_etc_before_defect_and_unknown_last() -> None:
     ] == [0, 1, 2, 3, 4, 4, 5, 5, 6, 7, 8]
 
 
-def test_sort_media_standard_preserves_existing_order_inside_each_shot_group() -> None:
+def test_sort_media_standard_prioritizes_primary_then_persisted_order() -> None:
     media = [
         _media("defect", ShotType.DEFECT, sort_order=2),
         _media("detail-new", ShotType.DETAIL, sort_order=5),
@@ -66,13 +66,34 @@ def test_sort_media_standard_preserves_existing_order_inside_each_shot_group() -
     ]
 
     assert [item.media_id for item in sort_media_standard(media)] == [
-        "front",
         "back",
-        "detail-old",
-        "detail-new",
         "etc",
         "defect",
+        "detail-old",
+        "front",
+        "detail-new",
     ]
+
+
+def test_standard_sort_keeps_primary_studio_vton_first() -> None:
+    primary_vton = _media(
+        "primary-vton",
+        ShotType.FRONT,
+        sort_order=0,
+        role=MediaRole.STUDIO_VTON,
+        is_primary=True,
+    )
+    ordered_vton = _media(
+        "ordered-vton",
+        ShotType.BACK,
+        sort_order=0,
+        role=MediaRole.STUDIO_VTON,
+    )
+    later_original = _media("later-original", ShotType.FRONT, sort_order=1)
+
+    assert [
+        item.media_id for item in sort_media_standard([later_original, ordered_vton, primary_vton])
+    ] == ["primary-vton", "ordered-vton", "later-original"]
 
 
 def test_effective_media_replaces_front_and_back_with_matching_cutouts() -> None:

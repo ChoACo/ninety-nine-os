@@ -71,7 +71,14 @@ from nnos.channels.bunjang.selectors import (
 from nnos.channels.registry import ChannelRegistry
 from nnos.domain.catalog_copy import build_bunjang_hashtags
 from nnos.domain.entities import ChannelListing, Sku
-from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
+from nnos.domain.enums import (
+    ChannelCode,
+    GenderTarget,
+    ListingStatus,
+    MediaRole,
+    ShotType,
+    SkuState,
+)
 from nnos.domain.normalization import normalize_product_title
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
@@ -2023,6 +2030,80 @@ def test_push_bunjang_uses_all_filter_and_repairs_actual_hidden_flag(
     assert page.save_clicks == 1
     assert page.all_rows[1].hidden is False
     assert page.unhide_clicks == 0
+
+
+def test_push_bunjang_images_includes_primary_studio_vton_first(
+    ledger_db: Any,
+    tmp_path: Path,
+) -> None:
+    sku_id, _listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="PRIMARY-VTON",
+        dirty_fields=["images"],
+        remote_id="900000080",
+    )
+    source_path = tmp_path / "vton-source.jpg"
+    vton_path = tmp_path / "vton-generated.jpg"
+    source_path.write_bytes(b"source image")
+    vton_path.write_bytes(b"generated studio image")
+    repository = SkuRepository(ledger_db)
+    repository.add_media(
+        sku_id=sku_id,
+        original_path=str(source_path),
+        original_sha256="a" * 64,
+        shot_type=ShotType.FRONT,
+        sort_order=1,
+        media_id="vton-source",
+    )
+    repository.add_media(
+        sku_id=sku_id,
+        original_path=str(source_path),
+        original_sha256="b" * 64,
+        studio_path=str(vton_path),
+        shot_type=ShotType.FRONT,
+        media_role=MediaRole.STUDIO_VTON,
+        sort_order=0,
+        is_primary=True,
+        media_id="primary-vton",
+    )
+    for index in range(12):
+        repository.add_media(
+            sku_id=sku_id,
+            original_path=str(source_path),
+            original_sha256=f"{index + 1:064x}",
+            shot_type=ShotType.ETC,
+            sort_order=index + 2,
+            media_id=f"extra-{index}",
+        )
+    captured: list[BunjangEditItem] = []
+
+    class CaptureEditAdapter(BunjangAdapter):
+        def update_listings_in_proshop_edit_mode(
+            self,
+            items: Sequence[BunjangEditItem],
+            *,
+            page_saved_callback: Any = None,
+        ) -> dict[str, MutationOutcome]:
+            captured.extend(items)
+            outcomes = {
+                item.sku.sku_id: MutationOutcome.verified_ok(
+                    remote_listing_id=item.listing.remote_listing_id
+                )
+                for item in items
+            }
+            if page_saved_callback is not None:
+                page_saved_callback(items, outcomes)
+            return outcomes
+
+    runtime = _runtime(ledger_db, CaptureEditAdapter(transport=cast(Any, object())))
+
+    result = runtime.push_bunjang_updates([sku_id])
+
+    assert result["applied_sku_ids"] == [sku_id]
+    assert captured
+    assert len(captured[0].media_paths) == 12
+    assert captured[0].media_paths[0] == vton_path
+    assert captured[0].update_images is True
 
 
 def test_push_bunjang_updates_commits_page_batch_and_reports_progress(
