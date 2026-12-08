@@ -2514,14 +2514,15 @@ def test_unhide_batch_uses_real_row_action_and_waits_for_api(
     ]
 
 
-def test_price_review_lock_skips_bulk_unhide_and_push_until_studio_save(
+def test_price_review_does_not_lock_push_and_push_clears_flag(
     ledger_db: Any,
 ) -> None:
     sku_id, _listing = _add_sku_and_listing(
         ledger_db,
         suffix="PRICE-REVIEW",
-        status=ListingStatus.DELISTED,
-        remote_id="900000777",
+        status=ListingStatus.ACTIVE,
+        dirty_fields=["title"],
+        remote_id="900000002",
     )
     repository = SkuRepository(ledger_db)
     sku = repository.get_sku(sku_id)
@@ -2535,30 +2536,54 @@ def test_price_review_lock_skips_bulk_unhide_and_push_until_studio_save(
         base_list_price_krw=64_000,
         attributes=attributes,
     )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
     runtime = _runtime(
         ledger_db,
-        BunjangAdapter(transport=cast(Any, object())),
+        _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page))),
+    )
+
+    pushed = runtime.push_bunjang_updates([sku_id])
+    saved = repository.get_sku(sku_id)
+    assert pushed["applied_sku_ids"] == [sku_id], pushed
+    assert pushed["failed_count"] == 0
+    assert saved is not None
+    assert saved.attributes["price_review_required"] is False
+    assert saved.attributes["price_review_reason"] == ""
+
+
+def test_price_review_does_not_lock_bunjang_unhide(ledger_db: Any) -> None:
+    sku_id, _listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="PRICE-REVIEW-UNHIDE",
+        status=ListingStatus.DELISTED,
+        remote_id="900000002",
+    )
+    repository = SkuRepository(ledger_db)
+    sku = repository.get_sku(sku_id)
+    assert sku is not None
+    attributes = dict(sku.attributes)
+    attributes["price_review_required"] = True
+    attributes["price_review_reason"] = "가격 검토 안내"
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes=attributes,
+    )
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    page.all_rows[1].hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        _FixtureBatchAdapter(transport=cast(Any, _ProshopTransport(page))),
     )
 
     unhide = runtime.set_bunjang_hidden_batch([sku_id], hidden=False)
-    pushed = runtime.push_bunjang_updates([sku_id])
-    expected_reason = (
-        "고가/가격급락 수동 검수 필요 (스튜디오에서 확인 후 수정 저장 시 해제)"
-    )
-    assert unhide["changed_count"] == 0
-    assert unhide["skipped_count"] == 1
-    assert unhide["skipped_details"] == [{"sku_id": sku_id, "reason": expected_reason}]
-    assert pushed["applied_count"] == 0
-    assert pushed["skipped_count"] == 1
-    assert pushed["skipped_details"] == [{"sku_id": sku_id, "reason": expected_reason}]
 
-    saved = runtime.save_studio_sku(
-        sku_id,
-        sku.lock_version,
-        {"base_list_price_krw": 64_000},
-    )
-    assert saved.attributes["price_review_required"] is False
-    assert "price_review_reason" not in saved.attributes
+    assert unhide["changed_sku_ids"] == [sku_id]
+    assert unhide["skipped_count"] == 0
+    unchanged_review = repository.get_sku(sku_id)
+    assert unchanged_review is not None
+    assert unchanged_review.attributes["price_review_required"] is True
 
 
 def test_hide_request_already_hidden_repairs_local_state_without_clicking(

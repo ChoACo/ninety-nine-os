@@ -778,6 +778,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                             attributes = dict(current.attributes)
                             attributes["bunjang_pid"] = outcome.remote_listing_id
                             attributes["bunjang_remote_title"] = current.title
+                            attributes["price_review_required"] = False
+                            attributes["price_review_reason"] = ""
                             existing_pid_owner = repository.get_by_sku_code(
                                 outcome.remote_listing_id
                             )
@@ -1082,20 +1084,6 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
         for sku_id in selected:
             sku = skus.get_sku(sku_id)
-            if (
-                not hidden
-                and sku is not None
-                and sku.attributes.get("price_review_required") is True
-            ):
-                skipped.append(sku_id)
-                skipped_details.append(
-                    {
-                        "sku_id": sku_id,
-                        "reason": "고가/가격급락 수동 검수 필요 "
-                        "(스튜디오에서 확인 후 수정 저장 시 해제)",
-                    }
-                )
-                continue
             targets = by_sku.get(sku_id, [])
             if sku is None or not targets:
                 skipped.append(sku_id)
@@ -1700,17 +1688,6 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 if listing.channel_code == ChannelCode.BUNJANG
                 and listing.remote_listing_id
             ]
-            if sku is not None and sku.attributes.get("price_review_required") is True:
-                skipped.append(sku_id)
-                skipped_details.append(
-                    {
-                        "sku_id": sku_id,
-                        "reason": "고가/가격급락 수동 검수 필요 "
-                        "(스튜디오에서 확인 후 수정 저장 시 해제)",
-                    }
-                )
-                report_done(sku_id)
-                continue
             if sku is None or not sku_listings:
                 skipped.append(sku_id)
                 report_done(sku_id)
@@ -1781,6 +1758,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                                 attributes["bunjang_sync_dirty"] = False
                                 attributes["bunjang_dirty_fields"] = []
                                 attributes["bunjang_remote_title"] = item.sku.title
+                                attributes["price_review_required"] = False
+                                attributes["price_review_reason"] = ""
                                 channel_payload = dict(item.listing.channel_payload)
                                 if outcome.mutated_at:
                                     attributes["bunjang_modified_at"] = outcome.mutated_at

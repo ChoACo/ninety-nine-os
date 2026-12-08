@@ -808,6 +808,16 @@ def test_publish_bunjang_batch_calls_adapter_once_and_lists_only_verified_items(
                 is_primary=True,
             )
             sku_ids.append(sku.sku_id)
+        first_sku = repository.get_sku(sku_ids[0])
+        assert first_sku is not None
+        first_attributes = dict(first_sku.attributes)
+        first_attributes["price_review_required"] = True
+        first_attributes["price_review_reason"] = "가격 급락 검토 안내"
+        repository.update_sku(
+            first_sku.sku_id,
+            expected_lock_version=first_sku.lock_version,
+            attributes=first_attributes,
+        )
         adapter = _BatchBunjangAdapter()
         registry = ChannelRegistry()
         registry.register(adapter)
@@ -823,6 +833,8 @@ def test_publish_bunjang_batch_calls_adapter_once_and_lists_only_verified_items(
         first = repository.get_sku(sku_ids[0])
         second = repository.get_sku(sku_ids[1])
         assert first is not None and first.state == SkuState.LISTED
+        assert first.attributes["price_review_required"] is False
+        assert first.attributes["price_review_reason"] == ""
         assert first.sku_code == "bulk-remote-1"
         assert first.attributes["bunjang_remote_title"] == first.title
         assert second is not None and second.state == SkuState.ANALYZED
