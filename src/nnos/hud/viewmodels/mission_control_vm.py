@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -161,6 +162,8 @@ class MissionControlSnapshot:
     portfolio: tuple[PortfolioTierSnapshot, ...] = ()
     stale_inventory: tuple[ActionSkuSnapshot, ...] = ()
     high_view_inventory: tuple[ActionSkuSnapshot, ...] = ()
+    market_warehouse_total: int = 0
+    market_warehouse_sold: int = 0
 
     def budget(self, bucket: BudgetBucket | str) -> BudgetBucketSnapshot:
         name = bucket.value if isinstance(bucket, BudgetBucket) else bucket
@@ -189,15 +192,24 @@ class MissionControlViewModel(QObject):
         self._clock = clock
         self._gpu_snapshot_provider = gpu_snapshot_provider
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nnos-hud-reader")
+        self._refresh_lock = Lock()
+        self._in_flight: Future[MissionControlSnapshot] | None = None
         self._closed = False
 
     def refresh(self) -> Future[MissionControlSnapshot]:
-        """Schedule a SQLite snapshot without blocking the calling/UI thread."""
-        if self._closed:
-            raise RuntimeError("MissionControlViewModel is closed")
-        future = self._executor.submit(self.read_snapshot)
+        """Schedule one reader-thread snapshot, dropping ticks while it is busy."""
+        with self._refresh_lock:
+            if self._closed:
+                raise RuntimeError("MissionControlViewModel is closed")
+            if self._in_flight is not None and not self._in_flight.done():
+                return self._in_flight
+            future = self._executor.submit(self.read_snapshot)
+            self._in_flight = future
 
         def publish(done: Future[MissionControlSnapshot]) -> None:
+            with self._refresh_lock:
+                if self._in_flight is done:
+                    self._in_flight = None
             try:
                 self.snapshot_ready.emit(done.result())
             except Exception as exc:
@@ -293,6 +305,10 @@ class MissionControlViewModel(QObject):
             business = self._read_business_kpis(conn, captured_at)
             portfolio = self._read_portfolio(conn)
             stale_inventory, high_view_inventory = self._read_action_inventory(conn, captured_at)
+            warehouse = conn.execute(
+                "SELECT COUNT(*) AS total, SUM(status = 'SOLD') AS sold "
+                "FROM market_warehouse_listings;"
+            ).fetchone()
 
         gpu_tier, os_allocated_mb, fallback_total_mb = (
             self._gpu_snapshot_provider()
@@ -338,6 +354,8 @@ class MissionControlViewModel(QObject):
             portfolio=portfolio,
             stale_inventory=stale_inventory,
             high_view_inventory=high_view_inventory,
+            market_warehouse_total=int(warehouse["total"] or 0),
+            market_warehouse_sold=int(warehouse["sold"] or 0),
         )
 
     @staticmethod
@@ -764,6 +782,8 @@ class MissionControlViewModel(QObject):
 
     def close(self) -> None:
         """Stop the reader executor; safe to call repeatedly."""
-        if not self._closed:
+        with self._refresh_lock:
+            if self._closed:
+                return
             self._closed = True
-            self._executor.shutdown(wait=True, cancel_futures=True)
+        self._executor.shutdown(wait=True, cancel_futures=True)

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import inspect
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import cast
 
 from PyQt6.QtCore import (
@@ -98,6 +101,8 @@ DeleteBunjangRemoteCommand = Callable[..., object]
 BunjangLiveListSyncCommand = Callable[[], object]
 ProgressReporter = Callable[[int, int, str], None]
 BackgroundOperation = Callable[[ProgressReporter], object]
+_PROGRESS_THROTTLE_NS = 120_000_000
+_THUMBNAIL_CACHE_LIMIT = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,10 +141,21 @@ class _BackgroundTask(QThread):
     def __init__(self, operation: BackgroundOperation, parent: QWidget) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._progress_lock = Lock()
+        self._last_progress_ns = 0
+
+    def _report_progress(self, current: int, total: int, label: str) -> None:
+        now = time.monotonic_ns()
+        is_final = current == total
+        with self._progress_lock:
+            if not is_final and now - self._last_progress_ns < _PROGRESS_THROTTLE_NS:
+                return
+            self._last_progress_ns = now
+        self.progress.emit(current, total, label)
 
     def run(self) -> None:
         try:
-            result = self._operation(self.progress.emit)
+            result = self._operation(self._report_progress)
         except Exception as exc:
             self.outcome.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -721,6 +737,9 @@ class StudioWorkspace(QWidget):
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
         self._record_sale_outcome_command = record_sale_outcome_command
         self._show_vton_controls = show_vton_controls
+        self._thumbnail_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
+        self._sku_progress_lock = Lock()
+        self._last_sku_progress_ns: dict[str, int] = {}
         self._active_task: _BackgroundTask | None = None
         self._task_outcome: tuple[bool, object] | None = None
         self._task_success_handler: Callable[[object], None] | None = None
@@ -744,7 +763,7 @@ class StudioWorkspace(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
-        self._job_buttons: list[QPushButton] = []
+        self._job_buttons: list[QWidget] = []
         root.addWidget(self._build_toolbar())
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -834,6 +853,7 @@ class StudioWorkspace(QWidget):
         for label, state in _STATE_FILTERS:
             self.state_filter.addItem(label, state)
         self.state_filter.currentIndexChanged.connect(self.refresh)
+        self._job_buttons.append(self.state_filter)
         toolbar.addWidget(QLabel("상태"))
         toolbar.addWidget(self.state_filter)
         container = QWidget()
@@ -1339,9 +1359,7 @@ class StudioWorkspace(QWidget):
             if primary is None and visible_media:
                 primary = visible_media[0]
             thumbnail = (
-                load_thumbnail_pixmap(
-                    self._media_thumbnail_path(primary), size=72, radius=10
-                )
+                self._load_cached_thumbnail(self._media_thumbnail_path(primary))
                 if primary is not None
                 else QPixmap()
             )
@@ -1609,12 +1627,12 @@ class StudioWorkspace(QWidget):
 
         def operation(progress: ProgressReporter) -> object:
             if ids:
-                self.sku_progress.emit(ids[0], stage_label)
+                self._emit_sku_progress(ids[0], stage_label)
 
             def report(current: int, total: int, sku_id: str) -> None:
-                self.sku_progress.emit(sku_id, "")
+                self._emit_sku_progress(sku_id, "")
                 if current < total:
-                    self.sku_progress.emit(ids[current], stage_label)
+                    self._emit_sku_progress(ids[current], stage_label)
                 progress(current, total, f"[{current}/{total}] {action_label} 중...")
 
             try:
@@ -1623,7 +1641,7 @@ class StudioWorkspace(QWidget):
                 return command(list(ids), hidden=hidden, progress_callback=report)
             finally:
                 for sku_id in ids:
-                    self.sku_progress.emit(sku_id, "")
+                    self._emit_sku_progress(sku_id, "")
 
         def finish(payload: object) -> None:
             result = payload if isinstance(payload, Mapping) else {}
@@ -2211,7 +2229,7 @@ class StudioWorkspace(QWidget):
             failures: list[tuple[str, str]] = []
 
             def analyze_one(sku_id: str) -> tuple[str, str | None]:
-                self.sku_progress.emit(sku_id, "AI 분석 중...")
+                self._emit_sku_progress(sku_id, "AI 분석 중...")
                 try:
                     if force_refresh:
                         command((sku_id,), force_refresh=True)
@@ -2221,7 +2239,7 @@ class StudioWorkspace(QWidget):
                 except Exception as exc:
                     return sku_id, f"{type(exc).__name__}: {exc}"
                 finally:
-                    self.sku_progress.emit(sku_id, "")
+                    self._emit_sku_progress(sku_id, "")
 
             with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nnos-analysis") as pool:
                 futures = [pool.submit(analyze_one, sku_id) for sku_id in sku_ids]
@@ -2251,6 +2269,9 @@ class StudioWorkspace(QWidget):
             self.status_message.emit(summary)
             QMessageBox.information(self, "AI 분석 완료", summary)
             return
+
+        if result.completed_sku_ids:
+            self.skus_changed.emit(result.completed_sku_ids)
 
         failure_counts: dict[str, int] = {}
         for _sku_id, reason in result.failures:
@@ -2524,7 +2545,7 @@ class StudioWorkspace(QWidget):
                 f"스튜디오 누끼 준비 중... ({skipped_count}/{total})",
             )
             for index, sku_id in enumerate(sku_ids, start=skipped_count + 1):
-                self.sku_progress.emit(sku_id, "누끼 처리 중...")
+                self._emit_sku_progress(sku_id, "누끼 처리 중...")
                 progress(index - 1, total, f"누끼 처리 중... ({index}/{total})")
                 succeeded = False
                 try:
@@ -2534,7 +2555,7 @@ class StudioWorkspace(QWidget):
                 except Exception as exc:
                     failures.append((sku_id, f"{type(exc).__name__}: {exc}"))
                 finally:
-                    self.sku_progress.emit(sku_id, "")
+                    self._emit_sku_progress(sku_id, "")
                 if succeeded:
                     self.sku_studio_completed.emit(sku_id)
                 progress(index, total, f"스튜디오 누끼 처리 중... ({index}/{total})")
@@ -2554,6 +2575,8 @@ class StudioWorkspace(QWidget):
             self.refresh()
             return
         self.refresh()
+        if result.completed_sku_ids:
+            self.skus_changed.emit(result.completed_sku_ids)
         current = self._current_sku
         if current is not None and current.sku_id in result.completed_sku_ids:
             shadow = next(
@@ -2721,7 +2744,7 @@ class StudioWorkspace(QWidget):
 
         def operation(progress: ProgressReporter) -> object:
             for sku_id in ids:
-                self.sku_progress.emit(sku_id, stage_label)
+                self._emit_sku_progress(sku_id, stage_label)
 
             def report(current: int, total: int, label: str) -> None:
                 progress(current, total, label)
@@ -2734,7 +2757,7 @@ class StudioWorkspace(QWidget):
                 )
             finally:
                 for sku_id in ids:
-                    self.sku_progress.emit(sku_id, "")
+                    self._emit_sku_progress(sku_id, "")
 
         def finish_batch(result: object) -> None:
             self.status_message.emit(str(result))
@@ -2762,14 +2785,14 @@ class StudioWorkspace(QWidget):
             results: list[str] = []
             failures: list[str] = []
             for index, sku_id in enumerate(ids, start=1):
-                self.sku_progress.emit(sku_id, f"{channel} 등록 중...")
+                self._emit_sku_progress(sku_id, f"{channel} 등록 중...")
                 progress(index, len(ids), f"{channel} 등록 {index}/{len(ids)}")
                 try:
                     results.append(str(command(sku_id, channel)))
                 except Exception as exc:
                     failures.append(f"{sku_id}: {type(exc).__name__}: {exc}")
                 finally:
-                    self.sku_progress.emit(sku_id, "")
+                    self._emit_sku_progress(sku_id, "")
             result = (
                 f"{channel} 순차 등록 처리 · 성공 {len(results)}벌 · "
                 f"실패 {len(failures)}벌"
@@ -2797,11 +2820,11 @@ class StudioWorkspace(QWidget):
         """Wrap a single-SKU operation with start/end progress signals."""
 
         def run(progress: ProgressReporter) -> object:
-            self.sku_progress.emit(sku_id, stage_label)
+            self._emit_sku_progress(sku_id, stage_label)
             try:
                 return operation(progress)
             finally:
-                self.sku_progress.emit(sku_id, "")
+                self._emit_sku_progress(sku_id, "")
 
         return run
 
@@ -2892,12 +2915,13 @@ class StudioWorkspace(QWidget):
 
     def has_running_task(self) -> bool:
         """Return whether a background studio/channel operation is still active."""
-        task = self._active_task
-        return task is not None and task.isRunning()
+        return self._active_task is not None
 
     @pyqtSlot(str, str)
     def _apply_sku_progress(self, sku_id: str, stage_label: str) -> None:
         """Show the inline gauge only on the SKU currently being processed."""
+        if self._active_task is None:
+            return
         if stage_label:
             for other_id in tuple(self._busy_skus):
                 if other_id != sku_id:
@@ -2937,23 +2961,100 @@ class StudioWorkspace(QWidget):
                 visible_media[0] if visible_media else None,
             )
         thumbnail = (
-            load_thumbnail_pixmap(
-                self._media_thumbnail_path(thumbnail_media), size=72, radius=10
-            )
+            self._load_cached_thumbnail(self._media_thumbnail_path(thumbnail_media))
             if thumbnail_media is not None
             else QPixmap()
         )
         card.thumbnail_label.setPixmap(thumbnail)
         card.photo_count_label.setText(f"사진 {len(visible_media)}장")
 
+    def _load_cached_thumbnail(
+        self, path: str, *, size: int = 72, radius: int = 10
+    ) -> QPixmap:
+        """Load a left-list thumbnail once per path/mtime, retaining an LRU of 512."""
+        try:
+            mtime_ns = Path(path).stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        key = (path, mtime_ns)
+        cached = self._thumbnail_cache.get(key)
+        if cached is not None:
+            self._thumbnail_cache.move_to_end(key)
+            return cached
+        pixmap = load_thumbnail_pixmap(path, size=size, radius=radius)
+        self._thumbnail_cache[key] = pixmap
+        self._thumbnail_cache.move_to_end(key)
+        while len(self._thumbnail_cache) > _THUMBNAIL_CACHE_LIMIT:
+            self._thumbnail_cache.popitem(last=False)
+        return pixmap
+
     @pyqtSlot(str)
-    def _refresh_after_analysis_sku(self, _sku_id: str) -> None:
-        """Rebind saved analysis data on the UI thread while a batch is running."""
-        self.refresh()
+    def _refresh_after_analysis_sku(self, sku_id: str) -> None:
+        """Update only the saved SKU card while a batch is running."""
+        self.refresh_sku_card(sku_id)
+
+    def refresh_sku_card(self, sku_id: str) -> None:
+        """Refresh one visible card's price/status text without rebuilding the list."""
+        card = self._inventory_cards.get(sku_id)
+        item = self._inventory_items.get(sku_id)
+        if card is None or item is None:
+            return
+        sku = self._repository.get_sku(sku_id)
+        if sku is None:
+            return
+        self._skus = [sku if existing.sku_id == sku_id else existing for existing in self._skus]
+        card.price_label.setText(f"{sku.base_list_price_krw:,}원")
+        hold = bool(self._reconcile_channels.get(sku_id, ()))
+        with self._repository.db.read_connection() as conn:
+            linked = conn.execute(
+                "SELECT 1 FROM channel_listings WHERE sku_id = ? AND channel_code = 'bunjang' "
+                "AND remote_listing_id IS NOT NULL AND remote_listing_id != '' LIMIT 1;",
+                (sku_id,),
+            ).fetchone() is not None
+        dirty = sku.attributes.get("bunjang_sync_dirty") is True
+        state_text = (
+            "미반영"
+            if dirty
+            else "출고 확인필요"
+            if hold
+            else "동기화됨"
+            if linked
+            else _STATE_LABELS[sku.state]
+        )
+        hidden = sku.attributes.get("bunjang_hidden")
+        if isinstance(hidden, bool):
+            state_text += " · 숨김" if hidden else " · 노출중"
+        registered_at = sku.attributes.get("bunjang_registered_at")
+        if isinstance(registered_at, str):
+            state_text += f" · 등록 {registered_at}"
+        views = sku.attributes.get("bunjang_views")
+        if isinstance(views, int) and not isinstance(views, bool):
+            state_text += f" · 조회 {views:,}"
+        card.state_label.setText(state_text)
+        media_count = int(card.photo_count_label.text().removeprefix("사진 ").removesuffix("장"))
+        identity = sku.title.strip() or " · ".join(
+            part for part in (sku.brand.strip(), sku.size.strip()) if part
+        ) or "상품명 미입력"
+        card.title_label.setText(identity)
+        card.title_label.setToolTip(identity)
+        item.setText(
+            f"{identity}\n{sku.base_list_price_krw:,}원 · 사진 {media_count}장 · {state_text}"
+        )
+
+    def _emit_sku_progress(self, sku_id: str, stage_label: str) -> None:
+        """Throttle repeated per-SKU card progress events to protect the GUI queue."""
+        now = time.monotonic_ns()
+        with self._sku_progress_lock:
+            last = self._last_sku_progress_ns.get(sku_id, 0)
+            if now - last < _PROGRESS_THROTTLE_NS:
+                return
+            self._last_sku_progress_ns[sku_id] = now
+        self.sku_progress.emit(sku_id, stage_label)
 
     def _clear_all_sku_progress(self) -> None:
+        visible_busy_skus = tuple(self._busy_skus)
         self._busy_skus.clear()
-        for sku_id in tuple(self._inventory_cards):
+        for sku_id in visible_busy_skus:
             self._set_inventory_progress(sku_id, None)
 
     def _sync_inventory_card_selection(self, *_args: object) -> None:

@@ -638,6 +638,10 @@ class OptimizationCenter(QWidget):
     def optimization_pending_count(self) -> int:
         return self._proposals.pending_count()
 
+    def has_running_task(self) -> bool:
+        """Return whether a pricing diagnosis or apply operation is active."""
+        return self._active_task is not None
+
     @pyqtSlot()
     def run_diagnosis(self) -> None:
         command = self._diagnose_command

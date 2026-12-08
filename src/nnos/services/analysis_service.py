@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from threading import Lock
+from typing import Any
 from uuid import uuid4
 
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
@@ -89,6 +93,20 @@ from . import (
     studio_shadow_original_map,
 )
 
+_LOCAL_AI_LOCK = Lock()
+_RERANKER_WRAP_LOCK = Lock()
+
+
+def _run_local_ai(
+    operation: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Serialize expensive local inference and yield briefly to the UI scheduler."""
+    try:
+        with _LOCAL_AI_LOCK:
+            return operation(*args, **kwargs)
+    finally:
+        time.sleep(0.01)
+
 
 class AnalysisServiceMixin(RuntimeServiceMixin):
     bunjang_price_client: BunjangMarketPriceClient | None
@@ -107,7 +125,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             classifier = getattr(worker, "classify_shots", None)
             if callable(classifier):
                 try:
-                    local_results = classifier(paths)
+                    local_results = _run_local_ai(classifier, paths)
                     return {
                         str(Path(path)): shot_type.value for path, shot_type, _ in local_results
                     }
@@ -448,12 +466,39 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Return an injected live-pricing provider, or a bounded default client."""
         injected = getattr(self, "bunjang_price_client", None)
         if isinstance(injected, BunjangPriceProvider):
+            if isinstance(injected, BunjangMarketPriceClient):
+                self._serialize_market_rerankers(injected)
             return injected
         if _live_market_pricing_disabled():
             return None
         provider = BunjangMarketPriceClient(warehouse_repository=MarketWarehouseRepository(self.db))
+        self._serialize_market_rerankers(provider)
         self.bunjang_price_client = provider
         return provider
+
+    @staticmethod
+    def _serialize_market_rerankers(provider: BunjangMarketPriceClient) -> None:
+        """Guard local visual/BGE reranking without serializing platform network I/O."""
+        with _RERANKER_WRAP_LOCK:
+            if getattr(provider, "_nnos_local_ai_lock_applied", False):
+                return
+            for name, method_name in (
+                ("visual_reranker", "rerank"),
+                ("semantic_reranker", "score"),
+            ):
+                reranker = getattr(provider, name, None)
+                method = getattr(reranker, method_name, None)
+                if not callable(method):
+                    continue
+                callable_method: Callable[..., Any] = method
+
+                def serialized(
+                    *args: Any, _method: Callable[..., Any] = callable_method, **kwargs: Any
+                ) -> Any:
+                    return _run_local_ai(_method, *args, **kwargs)
+
+                setattr(reranker, method_name, serialized)
+            provider._nnos_local_ai_lock_applied = True
 
     @staticmethod
     def _persist_standard_media_order(repository: SkuRepository, sku_id: str) -> None:
@@ -786,7 +831,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             paths = [Path(item.original_path) for item in originals]
             tag_ocr = getattr(self, "local_tag_ocr_engine", None) or LocalTagOcrEngine()
             try:
-                tag_facts = tag_ocr.scan(
+                tag_facts = _run_local_ai(
+                    tag_ocr.scan,
                     [item.original_path for item in originals],
                     shot_types={item.original_path: item.shot_type.value for item in originals},
                 )
@@ -802,7 +848,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if use_local_siglip:
                 gpu_fallback = False
                 try:
-                    local_results = self.gpu_worker.perceive_product(paths)
+                    local_results = _run_local_ai(self.gpu_worker.perceive_product, paths)
                 except GpuError as exc:
                     gpu_fallback = True
                     logger.warning(

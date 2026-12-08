@@ -898,6 +898,10 @@ class InventoryMatrixView(QWidget):
         self.model.close()
         return True
 
+    def has_running_task(self) -> bool:
+        """Return whether a matrix load or bulk action is still executing."""
+        return self._task is not None
+
     def closeEvent(self, event: QCloseEvent | None) -> None:
         if not self.prepare_shutdown():
             if event is not None:

@@ -157,6 +157,8 @@ class MissionControlWindow(QMainWindow):
         self._bunjang_task_handler: Callable[[object], None] | None = None
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
+        self._latest_snapshot: MissionControlSnapshot | None = None
+        self._bound_exceptions: tuple[ExceptionItem, ...] = ()
         self.view_model = view_model or MissionControlViewModel(db, self)
         self.view_model.snapshot_ready.connect(self._bind_snapshot)
         self.view_model.refresh_failed.connect(self._show_error)
@@ -271,7 +273,6 @@ class MissionControlWindow(QMainWindow):
         self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
         self.studio.skus_changed.connect(self._refresh_skus_incrementally)
-        self.studio.sku_analysis_saved.connect(self._refresh_skus_incrementally)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
@@ -300,12 +301,11 @@ class MissionControlWindow(QMainWindow):
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5_000)
-        self._refresh_timer.timeout.connect(self.view_model.refresh)
-        self._refresh_timer.timeout.connect(self.optimization.refresh_pending_count)
+        self._refresh_timer.timeout.connect(self._refresh_telemetry)
         self._refresh_timer.start()
         self._matrix_refresh_timer = QTimer(self)
         self._matrix_refresh_timer.setInterval(15_000)
-        self._matrix_refresh_timer.timeout.connect(self.inventory_matrix.reload)
+        self._matrix_refresh_timer.timeout.connect(self._refresh_matrix_if_idle)
         self._matrix_refresh_timer.start()
         self._auto_sync_timer = QTimer(self)
         self._auto_sync_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
@@ -425,35 +425,55 @@ class MissionControlWindow(QMainWindow):
 
     def _select_view(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
+        snapshot = self._latest_snapshot
+        if snapshot is not None and not self._bulk_work_running():
+            if index == 0:
+                self._bind_dashboard_snapshot(snapshot)
+            elif index == 3:
+                self._bind_exception_snapshot(snapshot.exceptions)
         if index == 6:
             self.optimization.refresh()
         for button_index, button in enumerate(self.nav_buttons):
             button.setStyleSheet("background: #38383f;" if index == button_index else "")
 
+    def _refresh_telemetry(self) -> None:
+        """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
+        self.view_model.refresh()
+
+    def _bulk_work_running(self) -> bool:
+        bunjang_task = self._bunjang_task
+        return bool(
+            self.studio.has_running_task()
+            or self.optimization.has_running_task()
+            or bunjang_task is not None
+        )
+
+    def _refresh_matrix_if_idle(self) -> None:
+        """Avoid reloading the large matrix while hidden or while work is active."""
+        if self.stack.currentWidget() is not self.inventory_matrix:
+            return
+        if self._bulk_work_running() or self.inventory_matrix.has_running_task():
+            return
+        self.inventory_matrix.reload()
+
     def _bind_snapshot(self, payload: object) -> None:
         if not isinstance(payload, MissionControlSnapshot):
             return
         snapshot = payload
-        self.dashboard.bind(snapshot)
-        repository = (
-            getattr(self._runtime, "market_warehouse_repository", None)
-            if self._runtime is not None
-            else None
-        )
-        if repository is not None:
-            summary = repository.summary()
-            self.dashboard.set_market_warehouse_summary(
-                summary["total"], summary["sold"]
-            )
-        self.exceptions.bind(snapshot.exceptions)
-        self._exception_items = {item.item_id: item for item in snapshot.exceptions}
+        self._latest_snapshot = snapshot
+        if not self._bulk_work_running():
+            current_view = self.stack.currentIndex()
+            if current_view == 0:
+                self._bind_dashboard_snapshot(snapshot)
+            self._bind_exception_snapshot(snapshot.exceptions)
         for bucket in ("intake", "ops"):
             item = snapshot.budget(bucket)
             self.budget_labels[bucket].setText(
                 f"{'IN' if bucket == 'intake' else 'OPS'} "
                 f"${item.spent_usd:.2f}/${item.limit_usd:.0f}"
             )
-            self.budget_bars[bucket].setValue(item.utilization_percent)
+            gauge = self.budget_bars[bucket]
+            gauge.setValue(item.utilization_percent)
             tint = (
                 ERROR
                 if item.mode == "BLOCKED_100"
@@ -461,9 +481,11 @@ class MissionControlWindow(QMainWindow):
                 if item.mode == "DEGRADED_80"
                 else "#f4f4f5"
             )
-            self.budget_bars[bucket].setStyleSheet(
-                f"QProgressBar::chunk {{ background-color: {tint}; border-radius: 4px; }}"
-            )
+            if gauge.property("chunk_tint") != tint:
+                gauge.setProperty("chunk_tint", tint)
+                gauge.setStyleSheet(
+                    f"QProgressBar::chunk {{ background-color: {tint}; border-radius: 4px; }}"
+                )
         self.gpu_label.setText(format_gpu_label(snapshot))
         self.gpu_label.setStyleSheet(
             f"color: {WARNING};" if snapshot.gpu_external_busy else ""
@@ -493,6 +515,24 @@ class MissionControlWindow(QMainWindow):
                 f"대기 {state.pending_count}건 / 오류 {state.error_count}건"
             )
         self.nav_buttons[3].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
+        self._set_optimization_pending_count(
+            snapshot.business.optimization_pending_count
+        )
+
+    def _bind_dashboard_snapshot(self, snapshot: MissionControlSnapshot) -> None:
+        """Render nontrivial dashboard widgets only while that tab is visible."""
+        self.dashboard.bind(snapshot)
+        self.dashboard.set_market_warehouse_summary(
+            snapshot.market_warehouse_total, snapshot.market_warehouse_sold
+        )
+
+    def _bind_exception_snapshot(self, entries: tuple[ExceptionItem, ...]) -> None:
+        """Avoid recreating the exception list on unchanged background snapshots."""
+        if entries == self._bound_exceptions:
+            return
+        self.exceptions.bind(entries)
+        self._bound_exceptions = entries
+        self._exception_items = {item.item_id: item for item in entries}
 
     def _handle_exception_action(self, item_id: str, action: str, payload: object) -> None:
         if action == "release_all_unlisted":
@@ -967,7 +1007,7 @@ class MissionControlWindow(QMainWindow):
 
     def _refresh_after_command(self) -> None:
         self.view_model.refresh()
-        self.inventory_matrix.reload()
+        self._refresh_matrix_if_idle()
 
     def _refresh_after_ledger_reset(self, _counts: object) -> None:
         self.studio.refresh()
