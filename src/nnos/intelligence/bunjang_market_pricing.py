@@ -31,19 +31,18 @@ from urllib.request import Request, urlopen
 from nnos.domain.catalog_copy import protect_vintage_price
 from nnos.domain.enums import GenderTarget
 from nnos.domain.normalization import canonical_brand, is_luxury_brand
+from nnos.gpu.semantic_reranker import LocalSemanticReranker
 from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE
 from nnos.intelligence.deterministic_query import DeterministicQueryBuilder
 from nnos.intelligence.visual_reranker import VisualMarketReranker
-from nnos.ledger.market_warehouse_repo import MAX_WAREHOUSE_ROWS, MarketWarehouseRepository
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
 from nnos.ledger.visual_vector_repo import VisualVectorRepository
 
 # Keep the historical constant name as a compatibility alias; find_v2 itself
 # returned 404 during the direct live verification on 2026-12-04.
 BUNJANG_SEARCH_URL = "https://api.bunjang.co.kr/api/search/v8/web/search"
 BUNJANG_FIND_URL = BUNJANG_SEARCH_URL
-BUNJANG_SIMILAR_PRODUCTS_URL = (
-    "https://api.bunjang.co.kr/api/rec/v3/products/product-detail"
-)
+BUNJANG_SIMILAR_PRODUCTS_URL = "https://api.bunjang.co.kr/api/rec/v3/products/product-detail"
 KARROT_SEARCH_URL = "https://www.daangn.com/kr/buy-sell/"
 JOONGNA_SEARCH_URL = "https://web.joongna.com/search/"
 FRUITSFAMILY_SEARCH_URL = "https://fruitsfamily.com/search/"
@@ -71,9 +70,7 @@ NEW_RETAIL_TITLE_TERMS = (
     "미사용 새상품",
 )
 
-_KOREAN_BRAND_ALIASES = {
-    key: korean for key, (korean, _english) in BRAND_ALIAS_TABLE.items()
-}
+_KOREAN_BRAND_ALIASES = {key: korean for key, (korean, _english) in BRAND_ALIAS_TABLE.items()}
 
 SOLD_WORDS = (
     "판매완료",
@@ -308,6 +305,7 @@ class MarketListing:
     is_warehouse: bool = False
     thumbnail_url: str = ""
     visual_similarity: float | None = None
+    semantic_score: float | None = None
     is_similar_product: bool = False
 
 
@@ -344,6 +342,9 @@ class BunjangPriceEstimate:
     visual_reranked: bool = False
     visual_matched_count: int = 0
     avg_visual_similarity: float | None = None
+    avg_semantic_similarity: float | None = None
+    semantic_matched_count: int = 0
+    semantic_reranked: bool = False
     judge_applied: bool = False
     judge_status: str = ""
     judge_candidate_count: int = 0
@@ -449,6 +450,7 @@ class BunjangPriceProvider(Protocol):
         reference_image_path: str | None = None,
         model_line: str = "",
         bunjang_pid: str | None = None,
+        ocr_summary: str = "",
     ) -> BunjangPriceEstimate:
         """Return live price evidence, or an empty estimate on any failure."""
         ...
@@ -745,8 +747,7 @@ def _row_is_advertisement(row: Mapping[Any, Any]) -> bool:
 def _registered_other_brand_conflict(title: str, brand: str) -> bool:
     """Return whether a listing names a registered brand other than the target."""
     target_aliases = {
-        re.sub(r"[^0-9A-Za-z가-힣]", "", alias).upper()
-        for alias in market_brand_aliases(brand)
+        re.sub(r"[^0-9A-Za-z가-힣]", "", alias).upper() for alias in market_brand_aliases(brand)
     }
     target_aliases.discard("")
     target_keys = {
@@ -1130,8 +1131,7 @@ def _listing_relevance_weight(
     feature_hits = {
         _compact_text(feature).casefold()
         for feature in features
-        if _compact_text(feature)
-        and _contains_title_term(title, _compact_text(feature))
+        if _compact_text(feature) and _contains_title_term(title, _compact_text(feature))
     }
     if len(feature_hits) >= 2:
         weight *= 1.25
@@ -1181,9 +1181,7 @@ def _calculate_statistics(
     def listing_weight(item: MarketListing) -> float:
         state_weight = 1.5 if item.status == ListingStatus.SOLD else 1.0
         age_days = (
-            max(0.0, now - item.updated_at_ts) / 86_400
-            if item.updated_at_ts is not None
-            else None
+            max(0.0, now - item.updated_at_ts) / 86_400 if item.updated_at_ts is not None else None
         )
         recency_weight = recency_weight_for_age_days(age_days)
         if item.status == ListingStatus.AVAILABLE and _listing_age_days(item, now) >= 60:
@@ -1198,11 +1196,20 @@ def _calculate_statistics(
                 visual_weight = 1.15
             else:
                 visual_weight = 0.75
+        semantic_weight = 1.0
+        if item.semantic_score is not None:
+            if item.semantic_score >= 0.80:
+                semantic_weight = 2.2
+            elif item.semantic_score >= 0.65:
+                semantic_weight = 1.5
+            elif item.semantic_score < 0.50:
+                semantic_weight = 0.6
         return (
             state_weight
             * recency_weight
             * _listing_relevance_weight(item, style_code=style_code, features=features)
             * visual_weight
+            * semantic_weight
         )
 
     raw_samples = [
@@ -1249,9 +1256,7 @@ def _calculate_statistics(
 
     if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
         effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
-        effective_weighted_samples = [
-            (price, weight) for price, _is_sold, weight in valid_samples
-        ]
+        effective_weighted_samples = [(price, weight) for price, _is_sold, weight in valid_samples]
         total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
         clean_average = round(
             sum(price * weight for price, _is_sold, weight in valid_samples) / (total_weight or 1.0)
@@ -1274,28 +1279,20 @@ def _calculate_statistics(
             sold_count += bool(is_sold)
             effective_counter[price] -= 1
     valid_sold_prices = [
-        price for item, price, is_sold, _weight in valid_listing_samples
-        if is_sold
+        price for item, price, is_sold, _weight in valid_listing_samples if is_sold
     ]
     valid_available_prices = [
-        price for item, price, is_sold, _weight in valid_listing_samples
-        if not is_sold
+        price for item, price, is_sold, _weight in valid_listing_samples if not is_sold
     ]
     ask_to_sold_ratio: float | None = None
     recommendation_average = float(clean_average)
     if len(valid_sold_prices) >= 3 and len(valid_available_prices) >= 3:
-        raw_ratio = statistics.median(valid_sold_prices) / statistics.median(
-            valid_available_prices
-        )
+        raw_ratio = statistics.median(valid_sold_prices) / statistics.median(valid_available_prices)
         ask_to_sold_ratio = min(1.0, max(0.65, raw_ratio))
-        sold_share = len(valid_sold_prices) / (
-            len(valid_sold_prices) + len(valid_available_prices)
-        )
+        sold_share = len(valid_sold_prices) / (len(valid_sold_prices) + len(valid_available_prices))
         if sold_share < 0.5:
             recommendation_average *= ask_to_sold_ratio
-    recommended = int(
-        round((recommendation_average * RECOMMENDATION_RATIO) / 1_000) * 1_000
-    )
+    recommended = int(round((recommendation_average * RECOMMENDATION_RATIO) / 1_000) * 1_000)
     selected_listings = [item for item, _price, _is_sold, _weight in valid_listing_samples]
     valid_median = statistics.median(effective_prices)
     selected_listings.sort(
@@ -1329,6 +1326,7 @@ def _calculate_statistics(
                 "is_warehouse": item.is_warehouse,
                 "thumbnail_url": item.thumbnail_url,
                 "visual_similarity": item.visual_similarity,
+                "semantic_score": item.semantic_score,
             }
         )
     sample_listings = tuple(sample_listing_records)
@@ -1372,8 +1370,13 @@ def _calculate_statistics(
             item.is_warehouse for item, _price, _sold, _weight in valid_listing_samples
         ),
         warehouse_sold_count=sum(
-            item.is_warehouse and sold
-            for item, _price, sold, _weight in valid_listing_samples
+            item.is_warehouse and sold for item, _price, sold, _weight in valid_listing_samples
+        ),
+        avg_semantic_similarity=(
+            sum(item.semantic_score for item in listings if item.semantic_score is not None)
+            / sum(item.semantic_score is not None for item in listings)
+            if any(item.semantic_score is not None for item in listings)
+            else None
         ),
     )
 
@@ -1842,6 +1845,7 @@ class BunjangMarketPriceClient:
         min_samples: int = MIN_MARKET_SAMPLE_COUNT,
         warehouse_repository: MarketWarehouseRepository | None = None,
         visual_reranker: VisualMarketReranker | None = None,
+        semantic_reranker: LocalSemanticReranker | None = None,
         request_interval_seconds: float = 0.0,
     ) -> None:
         if timeout_seconds <= 0:
@@ -1863,6 +1867,7 @@ class BunjangMarketPriceClient:
             if warehouse_repository is not None
             else None
         )
+        self.semantic_reranker = semantic_reranker or LocalSemanticReranker()
         self._headers: dict[str, str] = {
             "User-Agent": user_agent,
             "Accept": "application/json",
@@ -1954,12 +1959,13 @@ class BunjangMarketPriceClient:
         reference_image_path: str | None = None,
         model_line: str = "",
         bunjang_pid: str | None = None,
+        ocr_summary: str = "",
     ) -> BunjangPriceEstimate:
         """Return live evidence using Bunjang → Karrot → Joongna priority."""
 
         target = _normalize_gender_target(gender_target)
-        high_end_request = (
-            str(market_tier or "").strip().upper() == "HIGH_END" or is_luxury_brand(brand)
+        high_end_request = str(market_tier or "").strip().upper() == "HIGH_END" or is_luxury_brand(
+            brand
         )
         deterministic_queries = DeterministicQueryBuilder.build(
             canonical_brand=brand,
@@ -1969,39 +1975,65 @@ class BunjangMarketPriceClient:
             model_line=model_line,
         )
         ordered_queries = deterministic_queries.queries
-        narrow_query = (
-            (ordered_queries[0] if ordered_queries else "")
-            or build_search_query(
-                None,
-                brand=brand,
-                category=category,
-                gender_target=target,
-            )
+        narrow_query = (ordered_queries[0] if ordered_queries else "") or build_search_query(
+            None,
+            brand=brand,
+            category=category,
+            gender_target=target,
         )
-        wide_query = (
-            next(
-                (query for query in ordered_queries if query.casefold() != narrow_query.casefold()),
-                "",
-            )
-            or build_wide_search_query(
-                brand=brand,
-                category=category,
-                gender_target=target,
-            )
+        wide_query = next(
+            (query for query in ordered_queries if query.casefold() != narrow_query.casefold()),
+            "",
+        ) or build_wide_search_query(
+            brand=brand,
+            category=category,
+            gender_target=target,
         )
-        similar_listings = (
-            self.fetch_similar_products(
-                bunjang_pid,
-                brand=brand,
-                category=category,
-                gender_target=target,
-                model_line=model_line,
-            )
-            if bunjang_pid
-            else []
-        )
-        listings: list[MarketListing] = list(similar_listings)
         effective_query = narrow_query
+        # Search all four marketplaces and Bunjang's related-product endpoint as
+        # one bounded fan-out; a healthy Bunjang result never suppresses peers.
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            bunjang_future = (
+                executor.submit(
+                    self._fetch_bunjang,
+                    narrow_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+                if narrow_query
+                else None
+            )
+            similar_future = (
+                executor.submit(
+                    self.fetch_similar_products,
+                    bunjang_pid,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                    model_line=model_line,
+                )
+                if bunjang_pid
+                else None
+            )
+            platforms_future = (
+                executor.submit(
+                    self._fetch_fallback_platforms,
+                    ("karrot", "joongna", "fruitsfamily"),
+                    narrow_query,
+                    brand=brand,
+                    category=category,
+                    gender_target=target,
+                )
+                if narrow_query
+                else None
+            )
+            listings = list(bunjang_future.result()) if bunjang_future is not None else []
+            if similar_future is not None:
+                listings.extend(similar_future.result())
+            if platforms_future is not None:
+                listings.extend(platforms_future.result())
+        listings = _deduplicate_listings(listings)
 
         def calculate(
             selected: Sequence[MarketListing],
@@ -2055,12 +2087,37 @@ class BunjangMarketPriceClient:
                     category_key=_core_category(category),
                     is_kids=target == GenderTarget.KIDS,
                     since=datetime.now(UTC) - timedelta(days=180),
-                    limit=(
-                        80
-                        if reference_image_path and self.visual_reranker is not None
-                        else MAX_WAREHOUSE_ROWS
-                    ),
+                    limit=80,
                 )
+                if local_rows:
+                    from nnos.gpu.text_embedder import LocalDenseTextEmbedder
+
+                    embedder = LocalDenseTextEmbedder()
+                    repository.index_unembedded_texts(
+                        embedder, model_id=embedder.model_id, limit=256
+                    )
+                    semantic_rows = repository.search_semantic_listings(
+                        " ".join(part for part in (brand, model_line, style_code, query) if part),
+                        embedder=embedder,
+                        model_id=embedder.model_id,
+                        threshold=0.72,
+                        limit=80,
+                        brand_key=brand,
+                        category_key=_core_category(category),
+                    )
+                    known = {
+                        (str(row.get("platform") or ""), str(row.get("remote_key") or ""))
+                        for row in local_rows
+                    }
+                    for row in semantic_rows:
+                        identity = (
+                            str(row.get("platform") or ""),
+                            str(row.get("remote_key") or ""),
+                        )
+                        if identity in known:
+                            continue
+                        local_rows.append(row)
+                        known.add(identity)
                 for row in local_rows:
                     title = str(row.get("title") or "")
                     posted = row.get("posted_at_ts")
@@ -2081,6 +2138,11 @@ class BunjangMarketPriceClient:
                         first_seen_at=str(row.get("first_seen_at") or ""),
                         is_warehouse=True,
                         thumbnail_url=str(row.get("thumbnail_url") or ""),
+                        semantic_score=(
+                            float(row["semantic_similarity"])
+                            if isinstance(row.get("semantic_similarity"), int | float)
+                            else None
+                        ),
                     )
                     if _listing_rejection_reason(
                         warehouse_listing,
@@ -2095,6 +2157,7 @@ class BunjangMarketPriceClient:
             visual_reranked = False
             visual_matched_count = 0
             avg_visual_similarity: float | None = None
+            semantic_matched_count = 0
             if reference_image_path and self.visual_reranker is not None:
                 merged_listings = merged_listings[:80]
                 (
@@ -2103,6 +2166,43 @@ class BunjangMarketPriceClient:
                     visual_matched_count,
                     avg_visual_similarity,
                 ) = self.visual_reranker.rerank(reference_image_path, merged_listings)
+            semantic_context = " | ".join(
+                part
+                for part in (
+                    brand,
+                    model_line,
+                    style_code,
+                    _core_category(category),
+                    str(search_keywords or ""),
+                    ocr_summary,
+                )
+                if part
+            )
+            if merged_listings:
+                scores = self.semantic_reranker.score(
+                    semantic_context,
+                    [
+                        f"[{item.platform}] {item.title} ({item.status.value})"
+                        for item in merged_listings
+                    ],
+                )
+                if len(scores) == len(merged_listings):
+                    scored_count = len(scores)
+                    merged_listings = [
+                        replace(item, semantic_score=min(1.0, max(0.0, float(score))))
+                        for item, score in zip(merged_listings, scores, strict=True)
+                    ]
+                    available_scores = [item.semantic_score for item in merged_listings]
+                    matched = [score for score in available_scores if score is not None]
+                    if scored_count >= 5 and sum(score >= 0.55 for score in matched) >= 3:
+                        merged_listings = [
+                            item
+                            for item in merged_listings
+                            if item.semantic_score is None or item.semantic_score >= 0.42
+                        ]
+                    semantic_matched_count = sum(
+                        item.semantic_score is not None for item in merged_listings
+                    )
             actual_source = _market_source(merged_listings) if merged_listings else source
             result = calculate(
                 merged_listings,
@@ -2118,16 +2218,11 @@ class BunjangMarketPriceClient:
                 visual_reranked=visual_reranked,
                 visual_matched_count=visual_matched_count,
                 avg_visual_similarity=avg_visual_similarity,
+                avg_semantic_similarity=result.avg_semantic_similarity,
+                semantic_matched_count=semantic_matched_count,
+                semantic_reranked=semantic_matched_count > 0,
             )
-        if narrow_query:
-            listings.extend(
-                self._fetch_bunjang(
-                    narrow_query,
-                    brand=brand,
-                    category=category,
-                    gender_target=target,
-                )
-            )
+
         queried = {narrow_query.casefold()} if narrow_query else set()
         bunjang_listings = _deduplicate_listings(listings)
         bunjang_estimate = calculate(
@@ -2182,8 +2277,7 @@ class BunjangMarketPriceClient:
             )
 
         if bunjang_estimate.sample_count < self._min_samples and (
-            wide_query
-            and (wide_query.casefold() not in queried or target == GenderTarget.KIDS)
+            wide_query and (wide_query.casefold() not in queried or target == GenderTarget.KIDS)
         ):
             wide_listings = self._fetch_bunjang(
                 wide_query,
@@ -2293,38 +2387,6 @@ class BunjangMarketPriceClient:
                             )
 
         fallback_query = wide_query or narrow_query
-        if bunjang_estimate.sample_count >= self._min_samples and high_end_request:
-            fruits_listings = (
-                self._fetch_fallback_platforms(
-                    ("fruitsfamily",),
-                    fallback_query,
-                    brand=brand,
-                    category=category,
-                    gender_target=target,
-                    gender_scope=("broad" if allow_adult_fallback else "strict"),
-                )
-                if fallback_query
-                else []
-            )
-            combined = _deduplicate_listings([*listings, *fruits_listings])
-            return finalize(
-                combined,
-                query=effective_query,
-                source=_market_source(combined),
-                used_wide=used_wide_query,
-            )
-
-        if fallback_query:
-            listings.extend(
-                self._fetch_fallback_platforms(
-                    ("karrot", "joongna", "fruitsfamily"),
-                    fallback_query,
-                    brand=brand,
-                    category=category,
-                    gender_target=target,
-                    gender_scope=("broad" if allow_adult_fallback else "strict"),
-                )
-            )
         listings = _deduplicate_listings(listings)
         estimate = calculate(
             listings,

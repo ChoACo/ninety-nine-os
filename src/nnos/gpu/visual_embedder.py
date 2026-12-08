@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import threading
@@ -11,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from PIL import Image, ImageOps
 
+from nnos.gpu.model_loading import prepare_model_loading
 from nnos.gpu.telemetry import (
     current_process_gpu_allocated_mb,
     is_external_gpu_busy,
@@ -19,7 +21,7 @@ from nnos.gpu.telemetry import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VISUAL_MODEL = "google/siglip-base-patch16-384"
+DEFAULT_VISUAL_MODEL = "google/siglip-so400m-patch14-384"
 FALLBACK_VISUAL_MODEL = "fallback-color-spatial-v1"
 
 
@@ -81,9 +83,7 @@ class FallbackVisualEmbedder:
                     total = max(1.0, float(histogram.sum()))
                     features.extend((histogram / total).tolist())
         for channel in range(3):
-            histogram, _edges = np.histogram(
-                pixels[:, :, channel], bins=cls._BINS, range=(0, 256)
-            )
+            histogram, _edges = np.histogram(pixels[:, :, channel], bins=cls._BINS, range=(0, 256))
             total = max(1.0, float(histogram.sum()))
             features.extend((histogram / total).tolist())
         vector = np.asarray(features, dtype=np.float32)
@@ -100,8 +100,12 @@ class FallbackVisualEmbedder:
 class LocalSiglipVisualEmbedder:
     """Lazily load a local SigLIP image encoder, falling back without raising."""
 
-    def __init__(self, model_id: str | None = None, *, batch_size: int = 16) -> None:
-        configured = model_id or os.environ.get("NNOS_VISUAL_EMBED_MODEL", DEFAULT_VISUAL_MODEL)
+    def __init__(self, model_id: str | None = None, *, batch_size: int = 8) -> None:
+        configured = (
+            model_id
+            or os.environ.get("NNOS_VISUAL_MODEL")
+            or os.environ.get("NNOS_VISUAL_EMBED_MODEL", DEFAULT_VISUAL_MODEL)
+        )
         if configured not in {
             "google/siglip-base-patch16-384",
             "google/siglip-so400m-patch14-384",
@@ -132,15 +136,20 @@ class LocalSiglipVisualEmbedder:
             return self._model is not None and self._processor is not None
         self._load_attempted = True
         try:
+            load_options = prepare_model_loading()
+            if load_options["local_files_only"]:
+                self._active_model_id = FALLBACK_VISUAL_MODEL
+                return False
             import torch
-            from transformers import AutoModel, AutoProcessor
+
+            transformers = importlib.import_module("transformers")
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            processor = AutoProcessor.from_pretrained(  # type: ignore[no-untyped-call]
-                self._configured_model_id, local_files_only=True
+            processor = transformers.AutoProcessor.from_pretrained(
+                self._configured_model_id, **load_options
             )
-            model = AutoModel.from_pretrained(
-                self._configured_model_id, local_files_only=True
+            model = transformers.AutoModel.from_pretrained(
+                self._configured_model_id, **load_options
             )
             if device == "cuda":
                 model = model.to(device=device, dtype=torch.float16)
@@ -191,9 +200,14 @@ class LocalSiglipVisualEmbedder:
                 if torch is None or processor is None or model is None:
                     return self._fallback.embed_images(images)
                 normalized = [ImageOps.exif_transpose(image).convert("RGB") for image in images]
+                # Two deterministic views improve sensitivity to small marks while
+                # keeping the same model-scoped cache identity and output dimension.
+                multi_scale = [
+                    view for image in normalized for view in (image, _center_crop_70(image))
+                ]
                 batches: list[np.ndarray] = []
-                for offset in range(0, len(normalized), self._batch_size):
-                    batch = normalized[offset : offset + self._batch_size]
+                for offset in range(0, len(multi_scale), self._batch_size):
+                    batch = multi_scale[offset : offset + self._batch_size]
                     encoded = processor(images=batch, return_tensors="pt")
                     inputs: dict[str, object] = {}
                     for key, value in encoded.items():
@@ -211,7 +225,10 @@ class LocalSiglipVisualEmbedder:
                         result = result[0]
                     vectors = torch.nn.functional.normalize(result.float(), p=2, dim=1)
                     batches.append(vectors.detach().cpu().numpy().astype(np.float32, copy=False))
-                return np.concatenate(batches, axis=0)
+                vectors = np.concatenate(batches, axis=0)
+                combined = 0.65 * vectors[0::2] + 0.35 * vectors[1::2]
+                norms = np.linalg.norm(combined, axis=1, keepdims=True)
+                return (combined / np.maximum(norms, 1e-12)).astype(np.float32)
             except Exception as exc:
                 logger.warning(
                     "SigLIP inference failed; using deterministic visual fallback: %s", exc
@@ -248,3 +265,12 @@ __all__ = [
     "LocalSiglipVisualEmbedder",
     "VisualEmbedder",
 ]
+
+
+def _center_crop_70(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    crop_width = max(1, round(width * 0.70))
+    crop_height = max(1, round(height * 0.70))
+    left = (width - crop_width) // 2
+    top = (height - crop_height) // 2
+    return image.crop((left, top, left + crop_width, top + crop_height))

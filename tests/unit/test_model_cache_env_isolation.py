@@ -87,7 +87,9 @@ def test_apply_model_cache_environment_isolates_all_ml_caches(tmp_path: Path) ->
     for key in MODEL_CACHE_ENV_KEYS:
         assigned_path = Path(sandbox_env[key])
         assert assigned_path.is_dir()
-        assert isolated_models_dir.resolve() in assigned_path.resolve().parents
+        assert assigned_path.resolve() == isolated_models_dir.resolve() or (
+            isolated_models_dir.resolve() in assigned_path.resolve().parents
+        )
 
 
 def test_invalid_archive_days_rejected(tmp_path: Path) -> None:

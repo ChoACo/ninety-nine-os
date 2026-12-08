@@ -13,7 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 from nnos.domain.entities import KST, generate_id, kst_now_iso
 from nnos.ledger.connection import LedgerDatabase
 
-MAX_WAREHOUSE_ROWS = 500_000
+MAX_WAREHOUSE_ROWS = 1_500_000
 STALE_AVAILABLE_DAYS = 365
 _PLATFORMS = frozenset({"bunjang", "karrot", "joongna", "fruitsfamily"})
 
@@ -164,9 +164,21 @@ class MarketWarehouseRepository:
                             last_seen_at, observed_sold_at, price_history_json
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
                         (
-                            db_warehouse_id, db_platform, db_remote_key, db_brand, db_category,
-                            db_gender, db_kids, db_title, db_price, db_status, db_thumbnail,
-                            db_listing_url, db_posted_ts, db_observed_at, db_observed_at,
+                            db_warehouse_id,
+                            db_platform,
+                            db_remote_key,
+                            db_brand,
+                            db_category,
+                            db_gender,
+                            db_kids,
+                            db_title,
+                            db_price,
+                            db_status,
+                            db_thumbnail,
+                            db_listing_url,
+                            db_posted_ts,
+                            db_observed_at,
+                            db_observed_at,
                             db_observed_at if db_status == "SOLD" else None,
                             json.dumps(history, ensure_ascii=False, separators=(",", ":")),
                         ),
@@ -182,7 +194,7 @@ class MarketWarehouseRepository:
                 if str(existing["status"]) == "AVAILABLE" and db_status == "SOLD":
                     sold_at = db_observed_at
                 conn.execute(
-                        """UPDATE market_warehouse_listings
+                    """UPDATE market_warehouse_listings
                         SET brand_key = ?, category_key = ?, gender_target = ?, is_kids = ?,
                             title = ?, price_krw = ?, status = ?,
                             thumbnail_url = COALESCE(NULLIF(?, ''), thumbnail_url),
@@ -190,11 +202,21 @@ class MarketWarehouseRepository:
                            last_seen_at = ?, observed_sold_at = ?, price_history_json = ?
                        WHERE platform = ? AND remote_key = ?;""",
                     (
-                        db_brand, db_category, db_gender, db_kids, db_title, db_price,
-                        db_status, db_thumbnail, db_listing_url, db_posted_ts,
-                        db_observed_at, sold_at,
+                        db_brand,
+                        db_category,
+                        db_gender,
+                        db_kids,
+                        db_title,
+                        db_price,
+                        db_status,
+                        db_thumbnail,
+                        db_listing_url,
+                        db_posted_ts,
+                        db_observed_at,
+                        sold_at,
                         json.dumps(history, ensure_ascii=False, separators=(",", ":")),
-                        db_platform, db_remote_key,
+                        db_platform,
+                        db_remote_key,
                     ),
                 )
         if now is None:
@@ -282,6 +304,12 @@ class MarketWarehouseRepository:
                         (sold_excess,),
                     )
                     removed += max(0, sold_cursor.rowcount)
+            conn.execute(
+                """DELETE FROM warehouse_text_vectors
+                   WHERE listing_key NOT IN (
+                       SELECT platform || ':' || remote_key FROM market_warehouse_listings
+                   );"""
+            )
         return removed
 
     def summary(self) -> dict[str, int]:
@@ -293,5 +321,126 @@ class MarketWarehouseRepository:
             ).fetchone()
         return {"total": int(row["total"] or 0), "sold": int(row["sold"] or 0)}
 
+    def upsert_text_vectors(self, vectors: Mapping[str, Sequence[float]], model_id: str) -> int:
+        """Persist finite vectors as compact IEEE float16 blobs."""
+        try:
+            import numpy as np
+        except ImportError:
+            return 0
+        now = kst_now_iso()
+        rows: list[tuple[str, str, bytes, str]] = []
+        for key, raw in vectors.items():
+            vector = np.asarray(raw, dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(vector))
+            if not key or vector.size == 0 or not np.isfinite(vector).all() or norm <= 0:
+                continue
+            rows.append((key, model_id, (vector / norm).astype(np.float16).tobytes(), now))
+        if not rows:
+            return 0
+        with self.db.write_transaction() as conn:
+            conn.executemany(
+                """INSERT INTO warehouse_text_vectors
+                   (listing_key, model_id, vector_f16, updated_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(listing_key) DO UPDATE SET model_id=excluded.model_id,
+                     vector_f16=excluded.vector_f16, updated_at=excluded.updated_at;""",
+                rows,
+            )
+        return len(rows)
 
-__all__ = ["MarketWarehouseRepository", "normalize_bucket_key", "normalize_listing_url"]
+    def index_unembedded_texts(self, embedder: object, *, model_id: str, limit: int = 256) -> int:
+        """Incrementally index a bounded batch so searches gradually cover history."""
+        encode = getattr(embedder, "embed", None)
+        if not callable(encode):
+            return 0
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """SELECT w.platform, w.remote_key, w.title
+                   FROM market_warehouse_listings w
+                   LEFT JOIN warehouse_text_vectors v
+                     ON v.listing_key = w.platform || ':' || w.remote_key
+                   WHERE v.listing_key IS NULL AND w.title <> ''
+                   ORDER BY w.last_seen_at DESC LIMIT ?;""",
+                (max(1, min(2_000, limit)),),
+            ).fetchall()
+        if not rows:
+            return 0
+        vectors = encode([str(row["title"]) for row in rows])
+        active_model_id = str(getattr(embedder, "model_id", model_id))
+        return self.upsert_text_vectors(
+            {
+                f"{row['platform']}:{row['remote_key']}": vector
+                for row, vector in zip(rows, vectors, strict=False)
+            },
+            active_model_id,
+        )
+
+    def search_semantic_listings(
+        self,
+        query: str,
+        *,
+        embedder: object | None = None,
+        model_id: str = "BAAI/bge-m3",
+        threshold: float = 0.72,
+        limit: int = 80,
+        brand_key: str = "",
+        category_key: str = "",
+    ) -> list[dict[str, Any]]:
+        """Recover text variants by cosine similarity from locally indexed rows."""
+        if not query.strip() or not 0.0 <= threshold <= 1.0:
+            return []
+        if embedder is None:
+            from nnos.gpu.text_embedder import LocalDenseTextEmbedder
+
+            embedder = LocalDenseTextEmbedder(model_id)
+        encode = getattr(embedder, "embed", None)
+        if not callable(encode):
+            return []
+        query_vectors = encode([query])
+        model_id = str(getattr(embedder, "model_id", model_id))
+        if getattr(query_vectors, "ndim", 0) != 2 or query_vectors.shape[0] != 1:
+            return []
+        query_vector = query_vectors[0]
+        clauses = ["v.model_id = ?"]
+        params: list[object] = [model_id]
+        if brand_key:
+            clauses.append("w.brand_key = ?")
+            params.append(normalize_bucket_key(brand_key))
+        if category_key:
+            clauses.append("w.category_key = ?")
+            params.append(normalize_bucket_key(category_key))
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """SELECT w.*, v.vector_f16 FROM market_warehouse_listings w
+                   JOIN warehouse_text_vectors v
+                     ON v.listing_key = w.platform || ':' || w.remote_key
+                   WHERE """
+                + " AND ".join(clauses)
+                + " LIMIT ?;",
+                (*params, max(1, min(10_000, limit * 125))),
+            ).fetchall()
+        import numpy as np
+
+        found: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            vector = np.frombuffer(bytes(row["vector_f16"]), dtype=np.float16).astype(np.float32)
+            if vector.size != query_vector.size:
+                continue
+            denominator = float(np.linalg.norm(vector) * np.linalg.norm(query_vector))
+            score = float(np.dot(vector, query_vector) / denominator) if denominator else 0.0
+            if score >= threshold:
+                record = dict(row)
+                record["semantic_similarity"] = score
+                found.append((score, record))
+        found.sort(key=lambda item: (-item[0], str(item[1].get("warehouse_id"))))
+        unload = getattr(embedder, "unload", None)
+        if callable(unload):
+            unload()
+        return [item for _score, item in found[: max(1, limit)]]
+
+
+__all__ = [
+    "MAX_WAREHOUSE_ROWS",
+    "MarketWarehouseRepository",
+    "normalize_bucket_key",
+    "normalize_listing_url",
+]

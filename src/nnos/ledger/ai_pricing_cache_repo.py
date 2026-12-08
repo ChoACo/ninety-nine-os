@@ -40,6 +40,8 @@ class AiPricingCacheRepository:
         category: str,
         gender_target: str,
         candidates: Sequence[Mapping[str, object]],
+        title: str = "",
+        ocr_summary: str = "",
     ) -> str:
         normalized_candidates = sorted(
             (
@@ -56,6 +58,8 @@ class AiPricingCacheRepository:
                 "style_code": _normalize(style_code),
                 "category": _normalize(category),
                 "gender_target": _normalize(gender_target),
+                "title": _normalize(title),
+                "ocr_summary": _normalize(ocr_summary),
                 "candidates": normalized_candidates,
             }
         )
@@ -171,9 +175,7 @@ class AiPricingCacheRepository:
     def invalidate_web_anchor_key(self, cache_key: str) -> int:
         """Delete one product-specific web anchor, including pre-ownership rows."""
         with self.db.write_transaction() as conn:
-            cursor = conn.execute(
-                "DELETE FROM web_anchor_cache WHERE cache_key = ?;", (cache_key,)
-            )
+            cursor = conn.execute("DELETE FROM web_anchor_cache WHERE cache_key = ?;", (cache_key,))
             return max(0, int(cursor.rowcount))
 
     def clear_all(self) -> dict[str, int]:

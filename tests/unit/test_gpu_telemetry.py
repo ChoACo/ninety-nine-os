@@ -112,7 +112,8 @@ def test_siglip_retries_cuda_on_next_task_after_external_load_clears(
             return self
 
         def numpy(self) -> np.ndarray:
-            return np.asarray([[0.6, 0.8]], dtype=np.float32)
+            # SigLIP now embeds the full image and 70% center crop as two views.
+            return np.asarray([[0.6, 0.8], [0.8, 0.6]], dtype=np.float32)
 
     class FakeProcessor:
         def __call__(self, **_kwargs: object) -> dict[str, FakeTensor]:
@@ -156,7 +157,7 @@ def test_siglip_retries_cuda_on_next_task_after_external_load_clears(
     vectors = embedder.embed_images([image])
 
     assert load_attempts == ["cuda"]
-    assert embedder.model_id == "google/siglip-base-patch16-384"
+    assert embedder.model_id == "google/siglip-so400m-patch14-384"
     assert fake_model.inference_count == 1
     assert vectors.shape == (1, 2)
 

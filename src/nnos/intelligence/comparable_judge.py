@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from nnos.intelligence.bunjang_market_pricing import (
     BunjangPriceEstimate,
@@ -62,6 +62,8 @@ def comparable_judge_prompt(
     style_code: str,
     category: str,
     gender_target: str,
+    title: str = "",
+    ocr_summary: str = "",
     candidates: Sequence[MarketListing],
 ) -> str:
     """Build a compact Korean prompt containing no image or listing URL content."""
@@ -93,6 +95,8 @@ def comparable_judge_prompt(
                 "style_code": style_code,
                 "category": category,
                 "gender_target": gender_target,
+                "title": title,
+                "ocr_summary": ocr_summary,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -177,6 +181,8 @@ class ComparableJudge:
         style_code: str = "",
         category: str,
         gender_target: str,
+        title: str = "",
+        ocr_summary: str = "",
         sku_id: str | None = None,
         force_refresh: bool = False,
     ) -> ComparableJudgeResult:
@@ -221,6 +227,8 @@ class ComparableJudge:
             category=category,
             gender_target=gender_target,
             candidates=candidate_payload,
+            title=title,
+            ocr_summary=ocr_summary,
         )
         try:
             response = (
@@ -240,6 +248,8 @@ class ComparableJudge:
                         style_code=style_code,
                         category=category,
                         gender_target=gender_target,
+                        title=title,
+                        ocr_summary=ocr_summary,
                         candidates=ordered,
                     ),
                     images=(),
@@ -319,6 +329,9 @@ class ComparableJudge:
                 visual_reranked=estimate.visual_reranked,
                 visual_matched_count=estimate.visual_matched_count,
                 avg_visual_similarity=estimate.avg_visual_similarity,
+                avg_semantic_similarity=estimate.avg_semantic_similarity,
+                semantic_matched_count=estimate.semantic_matched_count,
+                semantic_reranked=estimate.semantic_reranked,
                 judge_applied=True,
                 judge_status=f"적용 ({confidence})",
                 judge_candidate_count=candidate_count,
@@ -338,6 +351,9 @@ class ComparableJudge:
             visual_reranked=estimate.visual_reranked,
             visual_matched_count=estimate.visual_matched_count,
             avg_visual_similarity=estimate.avg_visual_similarity,
+            avg_semantic_similarity=estimate.avg_semantic_similarity,
+            semantic_matched_count=estimate.semantic_matched_count,
+            semantic_reranked=estimate.semantic_reranked,
             judge_applied=True,
             judge_status=f"적용 ({confidence})",
             judge_candidate_count=candidate_count,
@@ -379,6 +395,12 @@ def _market_listing(row: Mapping[str, object], query: str) -> MarketListing | No
         is_warehouse=row.get("is_warehouse") is True,
         thumbnail_url=str(row.get("thumbnail_url") or ""),
         visual_similarity=similarity,
+        semantic_score=(
+            float(cast(int | float, row.get("semantic_score")))
+            if isinstance(row.get("semantic_score"), int | float)
+            and not isinstance(row.get("semantic_score"), bool)
+            else None
+        ),
     )
 
 

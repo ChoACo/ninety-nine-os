@@ -146,7 +146,7 @@ def test_price_evidence_dialog_shows_similarity_and_visual_summary() -> None:
         assert [
             dialog.comparables_table.horizontalHeaderItem(index).text()
             for index in range(dialog.comparables_table.columnCount())
-        ][-1] == "유사도"
+        ][-1] == "의미%"
         assert dialog.comparables_table.item(0, 4).text() == "85%"
         assert "AI 매물 검수: 후보 10건 → 동급 7건 채택 (오매칭 3건 제거)" in (
             dialog.summary_label.text()
@@ -212,9 +212,7 @@ def test_marketplace_json_and_html_parsers_keep_thumbnail_urls() -> None:
         gender_target=GenderTarget.UNISEX,
     )
 
-    assert [item.thumbnail_url for item in v8_rows] == [
-        "https://cdn.example.com/v8_w292.jpg"
-    ]
+    assert [item.thumbnail_url for item in v8_rows] == ["https://cdn.example.com/v8_w292.jpg"]
     assert [item.thumbnail_url for item in json_rows] == ["https://cdn.example.com/json.jpg"]
     assert [item.thumbnail_url for item in html_rows] == ["https://cdn.example.com/html.jpg"]
 

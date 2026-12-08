@@ -20,6 +20,7 @@ MODEL_CACHE_ENV_KEYS: tuple[str, ...] = (
     "TORCH_HOME",
     "PADDLE_HOME",
     "PADDLE_PDX_CACHE_DIR",
+    "RAPIDOCR_HOME",
     "U2NET_HOME",
     "REMBG_HOME",
     "ORT_TENSORRT_CACHE_PATH",
@@ -59,9 +60,7 @@ class StorageConfig:
 
     def __post_init__(self) -> None:
         if self.archive_after_days < 1:
-            raise ValueError(
-                f"archive_after_days must be >= 1, got {self.archive_after_days}"
-            )
+            raise ValueError(f"archive_after_days must be >= 1, got {self.archive_after_days}")
 
     @classmethod
     def load(
@@ -80,11 +79,7 @@ class StorageConfig:
         """Load storage paths with precedence: kwargs > NNOS_* env > config.toml > defaults."""
         env = os.environ if environ is None else environ
 
-        preliminary_root = (
-            _norm_path(app_root)
-            if app_root is not None
-            else default_app_root(env)
-        )
+        preliminary_root = _norm_path(app_root) if app_root is not None else default_app_root(env)
 
         resolved_cfg_path: Path | None = None
         if config_file is not None:
@@ -109,8 +104,7 @@ class StorageConfig:
         elif env.get("NNOS_APP_ROOT", "").strip():
             final_root = _norm_path(env["NNOS_APP_ROOT"].strip())
         elif (
-            isinstance(toml_storage.get("app_root"), str)
-            and str(toml_storage["app_root"]).strip()
+            isinstance(toml_storage.get("app_root"), str) and str(toml_storage["app_root"]).strip()
         ):
             final_root = _norm_path(str(toml_storage["app_root"]).strip())
         else:
@@ -156,7 +150,7 @@ class StorageConfig:
                 model_cache_root,
                 "NNOS_MODEL_CACHE_ROOT",
                 "model_cache_root",
-                Path("model_cache"),
+                Path("models"),
             ),
             hot_media_root=pick_path(
                 hot_media_root,
@@ -197,15 +191,17 @@ class StorageConfig:
 
     def model_cache_env_map(self) -> dict[str, str]:
         """Compute deterministic environment variables confining all AI weights."""
-        hf_home = self.model_cache_root / "huggingface"
+        hf_home = self.model_cache_root
         rembg_home = self.model_cache_root / "rembg"
         paddle_home = self.model_cache_root / "paddle"
+        rapidocr_home = self.model_cache_root / "rapidocr"
         return {
             "HF_HOME": str(hf_home),
             "HUGGINGFACE_HUB_CACHE": str(hf_home / "hub"),
             "TORCH_HOME": str(self.model_cache_root / "torch"),
             "PADDLE_HOME": str(paddle_home),
             "PADDLE_PDX_CACHE_DIR": str(paddle_home / "pdx"),
+            "RAPIDOCR_HOME": str(rapidocr_home),
             "U2NET_HOME": str(rembg_home / "models" / "u2net"),
             "REMBG_HOME": str(rembg_home),
             "ORT_TENSORRT_CACHE_PATH": str(self.model_cache_root / "onnx_trt"),

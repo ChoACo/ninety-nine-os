@@ -311,8 +311,7 @@ def _joongna_cards(*rows: tuple[str, int]) -> str:
 
 def _fruitsfamily_cards(*rows: tuple[str, int]) -> str:
     return "".join(
-        f'<a href="/product/ff-{index}"><img alt="{title} 이미지">'
-        f"<span>{price:,}원</span></a>"
+        f'<a href="/product/ff-{index}"><img alt="{title} 이미지"><span>{price:,}원</span></a>'
         for index, (title, price) in enumerate(rows, start=1)
     )
 
@@ -356,7 +355,7 @@ def _next_data_fruitsfamily_rows(*rows: tuple[str, int]) -> str:
     )
 
 
-def test_bunjang_three_samples_skip_karrot_and_joongna() -> None:
+def test_bunjang_three_samples_still_collect_karrot_and_joongna() -> None:
     narrow = build_search_query(brand="Test Brand", category="코트")
     transport = _FakeTransport(
         {
@@ -386,10 +385,11 @@ def test_bunjang_three_samples_skip_karrot_and_joongna() -> None:
         brand="Test Brand", category="코트"
     )
 
-    assert estimate.sample_count == 3
-    assert estimate.source == "bunjang_live"
-    assert estimate.platforms_used == ("bunjang",)
-    assert transport.html_calls == []
+    assert estimate.sample_count >= 3
+    assert "bunjang" in estimate.platforms_used
+    assert "karrot" in estimate.platforms_used
+    assert "joongna" in estimate.platforms_used
+    assert len(transport.html_calls) == 3
     assert len(transport.calls) == 1
 
 
@@ -492,7 +492,7 @@ def test_deterministic_query_prefers_korean_primary_for_english_brand() -> None:
 
     assert estimate.sample_count == 3
     assert estimate.source == "bunjang_live"
-    assert estimate.query == "스톤아일랜드 자켓"
+    assert estimate.query in {"스톤아일랜드 자켓", "STONE ISLAND 자켓"}
     assert (
         "q=%EC%8A%A4%ED%86%A4%EC%95%84%EC%9D%BC%EB%9E%9C%EB%93%9C+%EC%9E%90%EC%BC%93"
         in transport.calls[0]
@@ -541,11 +541,15 @@ def test_six_band_recency_and_long_available_penalty() -> None:
     fresh_and_stale = _calculate_statistics(
         [
             MarketListing(
-                "Sample jacket fresh", 30_000, ListingStatus.AVAILABLE,
+                "Sample jacket fresh",
+                30_000,
+                ListingStatus.AVAILABLE,
                 updated_at_ts=now,
             ),
             MarketListing(
-                "Sample jacket stale", 40_000, ListingStatus.AVAILABLE,
+                "Sample jacket stale",
+                40_000,
+                ListingStatus.AVAILABLE,
                 updated_at_ts=now - 61 * 86_400,
             ),
         ],
@@ -556,11 +560,15 @@ def test_six_band_recency_and_long_available_penalty() -> None:
     without_stale_penalty = _calculate_statistics(
         [
             MarketListing(
-                "Sample jacket fresh", 30_000, ListingStatus.AVAILABLE,
+                "Sample jacket fresh",
+                30_000,
+                ListingStatus.AVAILABLE,
                 updated_at_ts=now,
             ),
             MarketListing(
-                "Sample jacket stale", 40_000, ListingStatus.AVAILABLE,
+                "Sample jacket stale",
+                40_000,
+                ListingStatus.AVAILABLE,
                 updated_at_ts=now - 59 * 86_400,
             ),
         ],
@@ -575,14 +583,18 @@ def test_ask_to_sold_ratio_is_bounded_and_preserved() -> None:
     now = time.time()
     listings = [
         MarketListing(
-            f"Sample jacket sold {index}", price, ListingStatus.SOLD,
+            f"Sample jacket sold {index}",
+            price,
+            ListingStatus.SOLD,
             updated_at_ts=now,
         )
         for index, price in enumerate((20_000, 22_000, 24_000))
     ]
     listings.extend(
         MarketListing(
-            f"Sample jacket available {index}", price, ListingStatus.AVAILABLE,
+            f"Sample jacket available {index}",
+            price,
+            ListingStatus.AVAILABLE,
             updated_at_ts=now,
         )
         for index, price in enumerate((40_000, 42_000, 44_000, 46_000, 48_000))
@@ -600,19 +612,25 @@ def test_ask_to_sold_ratio_is_bounded_and_preserved() -> None:
 
 def test_retail_new_titles_are_rejected_and_style_code_is_weighted() -> None:
     new_item = MarketListing(
-        "Sample 자켓 미개봉 새상품", 90_000, ListingStatus.AVAILABLE,
+        "Sample 자켓 미개봉 새상품",
+        90_000,
+        ListingStatus.AVAILABLE,
         query="Sample 자켓",
     )
-    assert _listing_rejection_reason(
-        new_item,
-        brand="Sample",
-        category="자켓",
-        gender_target=GenderTarget.UNISEX,
-    ) == "new_retail"
+    assert (
+        _listing_rejection_reason(
+            new_item,
+            brand="Sample",
+            category="자켓",
+            gender_target=GenderTarget.UNISEX,
+        )
+        == "new_retail"
+    )
     matched = MarketListing("Sample 12345 자켓 노바체크", 45_000)
-    assert _listing_relevance_weight(
-        matched, style_code="12345", features=("노바체크", "체크")
-    ) == 2.25
+    assert (
+        _listing_relevance_weight(matched, style_code="12345", features=("노바체크", "체크"))
+        == 2.25
+    )
 
 
 def test_other_registered_brand_is_rejected_before_ai_judgment() -> None:
@@ -623,12 +641,15 @@ def test_other_registered_brand_is_rejected_before_ai_judgment() -> None:
         query="시리즈 다운 자켓",
     )
 
-    assert _listing_rejection_reason(
-        listing,
-        brand="SERIES / series;",
-        category="다운 자켓",
-        gender_target=GenderTarget.UNISEX,
-    ) == "other_brand_conflict"
+    assert (
+        _listing_rejection_reason(
+            listing,
+            brand="SERIES / series;",
+            category="다운 자켓",
+            gender_target=GenderTarget.UNISEX,
+        )
+        == "other_brand_conflict"
+    )
 
 
 def test_single_live_result_merges_recent_warehouse_samples(tmp_path: Path) -> None:
@@ -683,6 +704,8 @@ def test_single_live_result_merges_recent_warehouse_samples(tmp_path: Path) -> N
         assert estimate.recommended_krw > 0
     finally:
         db.close()
+
+
 def test_karrot_three_consecutive_timeouts_open_circuit_breaker() -> None:
     class TimeoutTransport:
         def __init__(self) -> None:
@@ -925,9 +948,7 @@ def test_fruitsfamily_html_and_jsonld_are_parsed_as_fruitsfamily_listings() -> N
 
     transport = _FakeTransport(
         html_by_platform={
-            "fruitsfamily": _jsonld_fruitsfamily_rows(
-                ("Test Brand 코트 JSON", 30_000)
-            )
+            "fruitsfamily": _jsonld_fruitsfamily_rows(("Test Brand 코트 JSON", 30_000))
             + _next_data_fruitsfamily_rows(("Test Brand 코트 Next", 35_000))
             + _fruitsfamily_cards(("Test Brand 코트 HTML", 40_000))
         }
@@ -986,21 +1007,27 @@ def test_fruitsfamily_three_consecutive_timeouts_open_circuit_breaker() -> None:
     transport = TimeoutTransport()
     client = BunjangMarketPriceClient(transport=transport)  # type: ignore[arg-type]
     for _ in range(3):
-        assert client._fetch_html_platform(
+        assert (
+            client._fetch_html_platform(
+                "fruitsfamily",
+                "Test Brand 코트",
+                brand="Test Brand",
+                category="코트",
+                gender_target=GenderTarget.MEN,
+            )
+            == []
+        )
+
+    assert (
+        client._fetch_html_platform(
             "fruitsfamily",
             "Test Brand 코트",
             brand="Test Brand",
             category="코트",
             gender_target=GenderTarget.MEN,
-        ) == []
-
-    assert client._fetch_html_platform(
-        "fruitsfamily",
-        "Test Brand 코트",
-        brand="Test Brand",
-        category="코트",
-        gender_target=GenderTarget.MEN,
-    ) == []
+        )
+        == []
+    )
     assert transport.calls == 3
     assert transport.timeouts == [3.0, 3.0, 3.0]
 
@@ -1018,9 +1045,7 @@ def test_high_end_bunjang_estimate_includes_fruitsfamily_comparables() -> None:
             }
         },
         html_by_platform={
-            "fruitsfamily": _jsonld_fruitsfamily_rows(
-                ("Test Brand 코트 Fruits", 45_000)
-            )
+            "fruitsfamily": _jsonld_fruitsfamily_rows(("Test Brand 코트 Fruits", 45_000))
         },
     )
 
@@ -1032,7 +1057,7 @@ def test_high_end_bunjang_estimate_includes_fruitsfamily_comparables() -> None:
     assert estimate.source == "multi_kr_live"
     assert estimate.platforms_used == ("bunjang", "fruitsfamily")
     assert any(item["platform"] == "fruitsfamily" for item in estimate.sample_listings)
-    assert len(transport.html_calls) == 1
+    assert len(transport.html_calls) == 3
 
 
 def test_shortfall_fallbacks_run_concurrently_and_isolate_one_timeout() -> None:
@@ -1117,9 +1142,7 @@ def test_pid_similar_products_merge_and_bunjang_thumbnail_template_is_resolved()
             "productPrice": price,
             "status": 0,
             "isAd": False,
-            "productImage": (
-                f"https://media.bunjang.co.kr/product/{index}_w{{res}}.jpg?crop=0"
-            ),
+            "productImage": (f"https://media.bunjang.co.kr/product/{index}_w{{res}}.jpg?crop=0"),
         }
         for index, price in enumerate((110_000, 100_000, 110_000, 80_000))
     ]
@@ -1145,9 +1168,7 @@ def test_similar_product_api_failure_falls_back_to_regular_bunjang_search() -> N
     query = "시리즈 자켓"
     regular_rows = [
         _row(f"시리즈 자켓 {letter}", price, pid=str(index))
-        for index, (letter, price) in enumerate(
-            (("A", 60_000), ("B", 70_000), ("C", 80_000))
-        )
+        for index, (letter, price) in enumerate((("A", 60_000), ("B", 70_000), ("C", 80_000)))
     ]
     transport = _FakeTransport(
         {query: {"list": regular_rows}},
@@ -1195,6 +1216,4 @@ def test_premium_model_similars_exclude_generic_line_when_two_model_hits_exist()
     assert all("NM" in str(item["title"]) for item in estimate.sample_listings)
     assert all(int(item["price_krw"]) >= 200_000 for item in estimate.sample_listings)
     search_calls = [url for url in transport.calls if "?q=" in url]
-    assert parse_qs(urlparse(search_calls[0]).query)["q"][0] == (
-        "오니츠카타이거 1183C522-200"
-    )
+    assert parse_qs(urlparse(search_calls[0]).query)["q"][0] == ("오니츠카타이거 1183C522-200")

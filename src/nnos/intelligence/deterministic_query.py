@@ -9,6 +9,42 @@ from nnos.domain.enums import GenderTarget
 from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE, normalize_brand_key
 
 _BRAND_ALIASES = BRAND_ALIAS_TABLE
+_MODEL_STOPWORDS = frozenset(
+    "남성 여성 키즈 주니어 공용 신발 스니커즈 운동화 자켓 재킷 코트 패딩 다운 "
+    "셔츠 티셔츠 바지 팬츠 가방 모자 브랜드 상품 정품 새상품 상태 사이즈 mm cm "
+    "xs s m l xl xxl free onitsuka tiger 오니츠카타이거 nike adidas new balance".split()
+)
+
+
+def extract_model_line(title: str, *, brand: str = "", category: str = "") -> str:
+    """Extract recognizable model tokens from a listing title deterministically."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text:
+        return ""
+    excluded = set(_MODEL_STOPWORDS)
+    for value in (brand, category):
+        excluded.update(re.findall(r"[0-9A-Za-z가-힣]+", str(value or "").casefold()))
+    excluded.update(re.findall(r"\b\d{2,3}(?:mm|cm)?\b", text.casefold()))
+    # Keep known model spellings even where Korean spacing varies.
+    known = re.findall(
+        r"(?i)(?:MEXICO\s*66(?:\s*NM)?|멕시코\s*66|파브레|세라노|슬립온|"
+        r"코듀로이\s*워크|XT-6|눕시|\b992\b|\b990v?\d\b)",
+        text,
+    )
+    if known:
+        return " ".join(
+            dict.fromkeys(
+                re.sub(r"\s+", "", item) if item.strip().startswith("멕시코") else item.strip()
+                for item in known
+            )
+        )
+    tokens = re.findall(r"[0-9A-Za-z가-힣]+(?:[-'][0-9A-Za-z가-힣]+)*", text)
+    candidates = [
+        token
+        for token in tokens
+        if token.casefold() not in excluded and not re.fullmatch(r"\d+(?:mm|cm)?", token, re.I)
+    ]
+    return " ".join(candidates[:4])
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +109,7 @@ class DeterministicQueryBuilder:
         gender_target: GenderTarget | str,
         style_code: str = "",
         model_line: str = "",
+        title: str = "",
     ) -> DeterministicQuerySet:
         """Return style, Korean, and English variants in a fixed order.
 
@@ -88,25 +125,27 @@ class DeterministicQueryBuilder:
             GenderTarget.KIDS.value: "키즈",
             GenderTarget.WOMEN.value: "여성",
         }.get(target_value, "")
-        korean_query = " ".join(
-            part for part in (korean_brand, gender_prefix, category) if part
-        )
-        english_query = " ".join(
-            part for part in (english_brand, gender_prefix, category) if part
-        )
+        korean_query = " ".join(part for part in (korean_brand, gender_prefix, category) if part)
+        english_query = " ".join(part for part in (english_brand, gender_prefix, category) if part)
         code = cls._clean(style_code)
         style_query = " ".join(part for part in (korean_brand or english_brand, code) if part)
         if not re.search(r"[A-Za-z0-9]", code):
             style_query = ""
         if english_query.casefold() == korean_query.casefold():
             english_query = ""
-        model = cls._clean(model_line)
-        model_korean_query = " ".join(
-            part for part in (korean_brand, gender_prefix, model, category) if part
-        ) if model else ""
-        model_english_query = " ".join(
-            part for part in (english_brand, gender_prefix, model, category) if part
-        ) if model and english_brand else ""
+        model = cls._clean(model_line) or extract_model_line(
+            title, brand=canonical_brand, category=core_category
+        )
+        model_korean_query = (
+            " ".join(part for part in (korean_brand, gender_prefix, model, category) if part)
+            if model
+            else ""
+        )
+        model_english_query = (
+            " ".join(part for part in (english_brand, gender_prefix, model, category) if part)
+            if model and english_brand
+            else ""
+        )
         return DeterministicQuerySet(
             style_query=style_query,
             primary_korean_query=korean_query,
@@ -116,4 +155,4 @@ class DeterministicQueryBuilder:
         )
 
 
-__all__ = ["DeterministicQueryBuilder", "DeterministicQuerySet"]
+__all__ = ["DeterministicQueryBuilder", "DeterministicQuerySet", "extract_model_line"]

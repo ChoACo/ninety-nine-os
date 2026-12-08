@@ -6,10 +6,12 @@ from uuid import uuid4
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
 from nnos.domain.enums import ChannelCode
 from nnos.domain.normalization import enforce_audience_guardrail
+from nnos.gpu.tag_ocr import LocalTagOcrEngine
 from nnos.intelligence.comparable_judge import (
     ComparableJudge,
     lookup_web_market_anchor_if_needed,
 )
+from nnos.intelligence.deterministic_query import extract_model_line
 from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
     IGNORED_FOLDER_NAMES,
@@ -91,9 +93,8 @@ from . import (
 class AnalysisServiceMixin(RuntimeServiceMixin):
     bunjang_price_client: BunjangMarketPriceClient | None
     retail_price_provider: RetailPriceProvider | None
-    def _classify_studio_shots(
-        self, paths: list[Path]
-    ) -> dict[str, str] | None:
+
+    def _classify_studio_shots(self, paths: list[Path]) -> dict[str, str] | None:
         """Classify thumbnails through the governed Flash-Lite vision path.
 
         Local SigLIP is opt-in (``NNOS_USE_LOCAL_SIGLIP=1``) so the default
@@ -108,8 +109,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 try:
                     local_results = classifier(paths)
                     return {
-                        str(Path(path)): shot_type.value
-                        for path, shot_type, _ in local_results
+                        str(Path(path)): shot_type.value for path, shot_type, _ in local_results
                     }
                 except Exception as exc:
                     logger.warning(
@@ -122,8 +122,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             try:
                 remote_results = remote_classifier(paths, bucket=BudgetBucket.INTAKE)
                 return {
-                    str(Path(path)): str(shot_type)
-                    for path, shot_type in remote_results.items()
+                    str(Path(path)): str(shot_type) for path, shot_type in remote_results.items()
                 }
             except Exception as exc:
                 logger.warning("OpenRouter shot classification unavailable: %s", exc)
@@ -142,13 +141,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         bunjang_pid: str | None = None,
         market_tier: str = "",
         reference_image_path: str | None = None,
+        ocr_summary: str = "",
     ) -> BunjangPriceEstimate:
         """Fetch live Bunjang evidence without ever failing catalog analysis."""
         provider = self._market_price_provider()
         if provider is None:
             return BunjangPriceEstimate()
         try:
-            if isinstance(provider, BunjangMarketPriceClient) and reference_image_path:
+            if isinstance(provider, BunjangMarketPriceClient):
                 return provider.estimate(
                     brand=brand,
                     category=category,
@@ -160,6 +160,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     gender_target=gender_target,
                     market_tier=market_tier,
                     reference_image_path=reference_image_path,
+                    ocr_summary=ocr_summary,
                 )
             return provider.estimate(
                 brand=brand,
@@ -223,16 +224,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         if source.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
             raise ValueError("판매/폐기된 상품은 자동 재분할할 수 없습니다.")
         originals = [
-            item for item in repository.list_media(sku_id)
-            if item.media_role == MediaRole.ORIGINAL
+            item for item in repository.list_media(sku_id) if item.media_role == MediaRole.ORIGINAL
         ]
         if len(originals) < 2:
             raise ValueError("자동 재분할에는 원본 사진이 2장 이상 필요합니다.")
         by_path = {str(Path(item.original_path)): item for item in originals}
         paths = [Path(item.original_path) for item in originals]
         existing_shot_types = {
-            str(Path(item.original_path)): item.shot_type.value
-            for item in originals
+            str(Path(item.original_path)): item.shot_type.value for item in originals
         }
         if all(
             value in {ShotType.ETC.value, ShotType.UNKNOWN.value}
@@ -256,9 +255,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             captured_times=captured_times,
         )
         if len(groups) < 2:
-            raise ValueError(
-                "촬영 시각 간격을 찾지 못해 여러 상품으로 나누지 않았습니다."
-            )
+            raise ValueError("촬영 시각 간격을 찾지 못해 여러 상품으로 나누지 않았습니다.")
 
         created_ids: list[str] = []
         with self.db.write_transaction():
@@ -365,9 +362,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             None,
         )
         garment_media = studio_cut if studio_cut is not None else primary
-        garment_source = Path(
-            garment_media.studio_path or garment_media.original_path
-        )
+        garment_source = Path(garment_media.studio_path or garment_media.original_path)
         if not garment_source.is_file():
             raise FileNotFoundError(f"프리미엄 착샷 원본을 찾을 수 없습니다: {garment_source}")
 
@@ -399,10 +394,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             tier=GPUTier.NONE,
         )
         protected_paths = tuple(
-            Path(raw)
-            for item in media
-            for raw in (item.original_path, item.studio_path)
-            if raw
+            Path(raw) for item in media for raw in (item.original_path, item.studio_path) if raw
         )
         outcome = self.gpu_worker.run_virtual_tryon(
             spec,
@@ -459,16 +451,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             return injected
         if _live_market_pricing_disabled():
             return None
-        provider = BunjangMarketPriceClient(
-            warehouse_repository=MarketWarehouseRepository(self.db)
-        )
+        provider = BunjangMarketPriceClient(warehouse_repository=MarketWarehouseRepository(self.db))
         self.bunjang_price_client = provider
         return provider
 
     @staticmethod
-    def _persist_standard_media_order(
-        repository: SkuRepository, sku_id: str
-    ) -> None:
+    def _persist_standard_media_order(repository: SkuRepository, sku_id: str) -> None:
         """Persist canonical shot order after a studio render batch."""
         media = repository.list_media(sku_id)
         orders = standard_media_sort_orders(media)
@@ -479,11 +467,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         refreshed = repository.list_media(sku_id)
         visible = sort_media_standard(effective_media(refreshed))
         primary_id = next(
-            (
-                item.media_id
-                for item in visible
-                if item.media_role != MediaRole.STUDIO_VTON
-            ),
+            (item.media_id for item in visible if item.media_role != MediaRole.STUDIO_VTON),
             None,
         )
         for item in refreshed:
@@ -567,18 +551,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         liquidated_duplicate_count += 1
                     continue
                 sku_code = f"NN-{uid.upper()}"
-                vault_paths = ingest_paths_to_vault_parallel(
-                    photos, self._media_vault_dir()
-                )
+                vault_paths = ingest_paths_to_vault_parallel(photos, self._media_vault_dir())
                 with self.db.write_transaction():
                     sku = self.unit_of_work.register_sku(
                         sku_code=sku_code,
                         content_uid=uid,
-                        title=(
-                            photos[0].parent.name
-                            if photos[0].parent != directory
-                            else ""
-                        ),
+                        title=(photos[0].parent.name if photos[0].parent != directory else ""),
                         actor="studio_folder_import",
                     )
                     for index, source in enumerate(photos):
@@ -592,9 +570,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                                 sha256=digest,
                                 shot_type=source_classification["shot_type"],
                                 confidence=float(source_classification["confidence"]),
-                                rotation_degrees=int(
-                                    source_classification["rotation_degrees"]
-                                ),
+                                rotation_degrees=int(source_classification["rotation_degrees"]),
                                 rotation_confidence=float(
                                     source_classification["rotation_confidence"]
                                 ),
@@ -720,10 +696,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         if "attributes" in fields:
             old_attributes = current.attributes
             new_attributes = fields["attributes"]
-            if (
-                isinstance(new_attributes, dict)
-                and old_attributes.get("hashtags") != new_attributes.get("hashtags")
-            ):
+            if isinstance(new_attributes, dict) and old_attributes.get(
+                "hashtags"
+            ) != new_attributes.get("hashtags"):
                 changed_fields.append("tags")
 
         repository = SkuRepository(self.db)
@@ -741,9 +716,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             refreshed = repository.get_sku(sku_id)
             return refreshed or updated
 
-    def analyze_sku(
-        self, sku_id: str, *, force_refresh: bool = False
-    ) -> tuple[str, ...]:
+    def analyze_sku(self, sku_id: str, *, force_refresh: bool = False) -> tuple[str, ...]:
         """Analyze one SKU through the same learned-pricing path as the studio batch."""
         return self.analyze_studio_skus((sku_id,), force_refresh=force_refresh)
 
@@ -792,7 +765,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 confirmed = ", ".join(
                     f"{lock_labels[name]}={locked_values[name]}"
                     for name in (
-                        "brand", "gender_target", "size", "category", "model_line", "style_code"
+                        "brand",
+                        "gender_target",
+                        "size",
+                        "category",
+                        "model_line",
+                        "style_code",
                     )
                     if name in locked_fields
                 )
@@ -806,6 +784,16 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if not originals:
                 raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
             paths = [Path(item.original_path) for item in originals]
+            tag_ocr = getattr(self, "local_tag_ocr_engine", None) or LocalTagOcrEngine()
+            try:
+                tag_facts = tag_ocr.scan(
+                    [item.original_path for item in originals],
+                    shot_types={item.original_path: item.shot_type.value for item in originals},
+                )
+            except Exception as exc:
+                logger.info("High-resolution local tag OCR skipped safely: %s", exc)
+                tag_facts = LocalTagOcrEngine().scan(())
+            ocr_summary = tag_facts.summary
             local_results: tuple[LocalPerceptionResult, ...] = ()
             result_by_path: dict[str, LocalPerceptionResult] = {}
             facts: list[dict[str, object]] = []
@@ -824,9 +812,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         exc,
                     )
                     local_results = ()
-                result_by_path = {
-                    str(Path(item.image_path)): item for item in local_results
-                }
+                result_by_path = {str(Path(item.image_path)): item for item in local_results}
                 primary_result = next(
                     (result for result in local_results if result.shot_type == ShotType.FRONT),
                     None,
@@ -836,11 +822,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     if primary_result is not None
                     else Path(
                         next(
-                            (
-                                item.original_path
-                                for item in originals
-                                if item.is_primary
-                            ),
+                            (item.original_path for item in originals if item.is_primary),
                             originals[0].original_path,
                         )
                     )
@@ -879,9 +861,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         ImagePayload.from_file(
                             Path(item.original_path),
                             shot_type=(
-                                local.shot_type.value
-                                if local is not None
-                                else item.shot_type.value
+                                local.shot_type.value if local is not None else item.shot_type.value
                             ),
                         )
                     )
@@ -893,35 +873,29 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         "category_hint": result.detected_category_hint,
                         "material_hint": result.detected_material_hint,
                         "ocr": result.ocr_text,
+                        "tag_ocr_summary": ocr_summary,
                     }
                     for result in local_results
                 ]
-                analysis_bucket = (
-                    BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
-                )
+                analysis_bucket = BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
             else:
                 # The import step already persisted Flash-Lite shot types. Only
                 # unclassified rows are retried so a second click never bills
                 # the same folder classification twice.
-                unclassified = [
-                    item for item in originals if item.shot_type == ShotType.UNKNOWN
-                ]
+                unclassified = [item for item in originals if item.shot_type == ShotType.UNKNOWN]
                 if unclassified:
                     classified = self._classify_studio_shots(
                         [Path(item.original_path) for item in unclassified]
                     )
                     if classified:
                         remote_by_path = {
-                            str(Path(path)): str(value)
-                            for path, value in classified.items()
+                            str(Path(path)): str(value) for path, value in classified.items()
                         }
                         refreshed: list[SkuMedia] = []
                         for item in originals:
                             value = remote_by_path.get(str(Path(item.original_path)))
                             if value is None:
-                                value = remote_by_path.get(
-                                    str(Path(item.original_path).resolve())
-                                )
+                                value = remote_by_path.get(str(Path(item.original_path).resolve()))
                             if value is None:
                                 refreshed.append(item)
                                 continue
@@ -974,44 +948,47 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
 
             vision_cache = VisionCacheRepository(self.db)
             model_name = NORMAL_ROLE_MODELS["writing"]
-            locked_cache_values = {
-                name: locked_values[name] for name in sorted(locked_fields)
-            }
+            locked_cache_values = {name: locked_values[name] for name in sorted(locked_fields)}
             image_hashes = [payload.sha256_hex for payload in payloads]
             vision_cache_key = vision_cache.make_cache_key(
                 model_name, image_hashes, locked_cache_values
             )
-            cached_analysis = (
-                None if force_refresh else vision_cache.get_analysis(vision_cache_key)
-            )
+            cached_analysis = None if force_refresh else vision_cache.get_analysis(vision_cache_key)
             if cached_analysis is None:
                 response = self.openrouter_client.call_role(
                     "writing",
                     KOREAN_COPY_REQUIREMENT
                     + lock_prompt
                     + (
-                    " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
-                    "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
-                    "체크 패턴 등 외관보다 절대 우선하세요. "
-                    "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
-                    "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 XL/L 같은 성인 문자 표기가 "
-                    "함께 있어도 반드시 gender_target을 KIDS로 판정하세요. "
-                    "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
-                    "유명 브랜드를 추측하지 말고 brand를 노브랜드(또는 빈티지)로 반환하세요. "
-                    "작은 목택 보조 사이즈를 확인하세요. "
-                    "상품명은 의류 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 순서로 작성하고 "
-                    "색상은 쓰지 마세요. "
-                    "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
-                    "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
-                    "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
-                    "visual_condition_grade와 한국어 condition_signals(최대 3개)를 정하고, "
-                    "상태 등급은 S(미사용 증거), A+(사용감 거의 없음), A(미세 사용감), "
-                    "B(눈에 띄는 사용감), C(뚜렷한 하자) 기준으로 판단하세요. "
-                    "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 함께 반환하세요. "
-                    "고가 디자이너/아카이브는 HIGH_END, 대중 인지도 브랜드는 MAINSTREAM, "
-                    "그 외는 NON_MAINSTREAM으로 분류하고, 확인 근거가 부족하면 과장하지 마세요. "
-                    "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
-                    "한국어 품목으로 작성하세요.\n"
+                        f"[고해상도 로컬 택 OCR — 판독 보조 근거] {ocr_summary}\n"
+                        if ocr_summary
+                        else ""
+                    )
+                    + (
+                        " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
+                        "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
+                        "체크 패턴 등 외관보다 절대 우선하세요. "
+                        "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140, 150, 160, BOYS, GIRLS, "
+                        "YOUTH, JUNIOR, KIDS 등 아동/주니어 표기가 확인되면 "
+                        "XL/L 같은 성인 문자 표기가 "
+                        "함께 있어도 반드시 gender_target을 KIDS로 판정하세요. "
+                        "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
+                        "유명 브랜드를 추측하지 말고 brand를 노브랜드(또는 빈티지)로 반환하세요. "
+                        "작은 목택 보조 사이즈를 확인하세요. "
+                        "상품명은 의류 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 순서로 작성하고 "
+                        "색상은 쓰지 마세요. "
+                        "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
+                        "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
+                        "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
+                        "visual_condition_grade와 한국어 condition_signals(최대 3개)를 정하고, "
+                        "상태 등급은 S(미사용 증거), A+(사용감 거의 없음), A(미세 사용감), "
+                        "B(눈에 띄는 사용감), C(뚜렷한 하자) 기준으로 판단하세요. "
+                        "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 함께 반환하세요. "
+                        "고가 디자이너/아카이브는 HIGH_END, 대중 인지도 브랜드는 MAINSTREAM, "
+                        "그 외는 NON_MAINSTREAM으로 분류하고, "
+                        "확인 근거가 부족하면 과장하지 마세요. "
+                        "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
+                        "한국어 품목으로 작성하세요.\n"
                     )
                     + str(facts),
                     bucket=analysis_bucket,
@@ -1034,9 +1011,40 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             else:
                 response_data = cached_analysis
                 usage_id = "vision_analysis_cache"
-            data = enforce_size_measurement_evidence(
-                ensure_korean_catalog_copy(response_data)
-            )
+            data = enforce_size_measurement_evidence(ensure_korean_catalog_copy(response_data))
+            data["ocr_summary"] = ocr_summary
+            data["ocr_style_codes"] = list(tag_facts.ocr_style_codes)
+            data["ocr_origin_signals"] = list(tag_facts.ocr_origin_signals)
+            data["ocr_materials"] = list(tag_facts.ocr_materials)
+            data["ocr_sizes"] = list(tag_facts.ocr_sizes)
+            if "style_code" not in locked_fields and tag_facts.style_code:
+                data["style_code"] = tag_facts.style_code
+            if "model_line" not in locked_fields and not str(data.get("model_line") or ""):
+                data["model_line"] = extract_model_line(
+                    sku.title,
+                    brand=str(data.get("brand") or sku.brand),
+                    category=str(data.get("category") or sku.category),
+                ) or next(
+                    (
+                        token
+                        for token in ("MEXICO 66 NM", "MEXICO 66")
+                        if token.casefold() in ocr_summary.casefold()
+                    ),
+                    "",
+                )
+            if not str(data.get("material") or "") and tag_facts.material:
+                data["material"] = tag_facts.material
+            if (
+                "size" not in locked_fields
+                and not str(data.get("size") or "")
+                and tag_facts.ocr_sizes
+            ):
+                data["size"] = tag_facts.ocr_sizes[0]
+            origin_signals = list(tag_facts.ocr_origin_signals)
+            if origin_signals:
+                existing_signals = data.get("vintage_signals")
+                signal_values = existing_signals if isinstance(existing_signals, list) else []
+                data["vintage_signals"] = list(dict.fromkeys([*signal_values, *origin_signals]))
             label_ocr_text = " ".join(
                 str(fact.get("ocr") or "") for fact in facts if fact.get("ocr")
             )
@@ -1094,18 +1102,13 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 manual_locked_fields=locked_fields,
             )
             data["gender_target"] = guarded_gender
-            data["category"] = (
-                current.category if "category" in locked_fields else guarded_category
-            )
+            data["category"] = current.category if "category" in locked_fields else guarded_category
             price = data.get("ai_suggested_price")
-            learned_brand = vision_cache.match_learned_brand(
-                data.get("brand"), label_ocr_text
-            )
+            learned_brand = vision_cache.match_learned_brand(data.get("brand"), label_ocr_text)
             brand = (
                 current.brand
                 if "brand" in locked_fields
-                else learned_brand
-                or canonical_brand(str(data.get("brand") or current.brand))
+                else learned_brand or canonical_brand(str(data.get("brand") or current.brand))
             )
             category = (
                 current.category
@@ -1135,17 +1138,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data.get("vintage_tier") or current.attributes.get("vintage_tier") or "standard"
             )
             raw_signals = data.get("vintage_signals", current.attributes.get("vintage_signals", []))
-            vintage_signals = (
-                list(raw_signals)
-                if isinstance(raw_signals, list)
-                else []
-            )
+            vintage_signals = list(raw_signals) if isinstance(raw_signals, list) else []
             rarity_class = resolve_rarity_class(
                 brand=brand,
                 rarity_class=(
-                    data.get("rarity_class")
-                    or current.attributes.get("rarity_class")
-                    or "STANDARD"
+                    data.get("rarity_class") or current.attributes.get("rarity_class") or "STANDARD"
                 ),
                 vintage_signals=vintage_signals,
             )
@@ -1169,9 +1166,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 or "ALL_SEASON"
             )
             ai_market_tier = str(
-                data.get("market_tier")
-                or current.attributes.get("market_tier")
-                or "MAINSTREAM"
+                data.get("market_tier") or current.attributes.get("market_tier") or "MAINSTREAM"
             )
             material = str(data.get("material") or "")
             llm_price = (
@@ -1180,19 +1175,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 else current.attributes.get("ai_suggested_price_krw")
             )
             llm_price_krw = (
-                llm_price
-                if isinstance(llm_price, int) and not isinstance(llm_price, bool)
-                else 0
+                llm_price if isinstance(llm_price, int) and not isinstance(llm_price, bool) else 0
             )
-            raw_keywords = (
-                data.get("clean_search_query")
-                or data.get("search_keywords")
-                or title
-            )
+            raw_keywords = data.get("clean_search_query") or data.get("search_keywords") or title
             if isinstance(raw_keywords, list):
-                search_keywords: str | list[str] | None = [
-                    str(item) for item in raw_keywords
-                ]
+                search_keywords: str | list[str] | None = [str(item) for item in raw_keywords]
             elif isinstance(raw_keywords, str):
                 search_keywords = raw_keywords
             else:
@@ -1201,9 +1188,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 search_keywords = [brand, category]
             raw_features = data.get("features")
             features = (
-                [str(item) for item in raw_features]
-                if isinstance(raw_features, list)
-                else None
+                [str(item) for item in raw_features] if isinstance(raw_features, list) else None
             )
             reference_media = repository.list_media(sku_id)
             front_cutout = next(
@@ -1224,8 +1209,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 (
                     item
                     for item in reference_media
-                    if item.media_role == MediaRole.ORIGINAL
-                    and item.shot_type == ShotType.FRONT
+                    if item.media_role == MediaRole.ORIGINAL and item.shot_type == ShotType.FRONT
                 ),
                 None,
             )
@@ -1244,7 +1228,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if reference_image_path is None and front_media is not None:
                 reference_image_path = front_media.original_path
             style_code = str(data.get("style_code") or current.attributes.get("style_code") or "")
-            model_line = str(data.get("model_line") or current.attributes.get("model_line") or "")
+            model_line = str(
+                data.get("model_line") or current.attributes.get("model_line") or ""
+            ) or extract_model_line(title, brand=brand, category=category)
             market_estimate = self._bunjang_market_estimate(
                 brand=brand,
                 category=category,
@@ -1255,20 +1241,18 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     (
                         listing.remote_listing_id
                         for listing in ListingRepository(self.db).list_for_sku(sku_id)
-                        if listing.channel_code == ChannelCode.BUNJANG
-                        and listing.remote_listing_id
+                        if listing.channel_code == ChannelCode.BUNJANG and listing.remote_listing_id
                     ),
                     None,
                 ),
                 features=features,
-                gender_target=str(
-                    data.get("gender_target") or current.gender_target.value
-                ),
+                gender_target=str(data.get("gender_target") or current.gender_target.value),
                 market_tier=resolve_market_tier(
                     brand=brand,
                     ai_market_tier=ai_market_tier,
                 ),
                 reference_image_path=reference_image_path,
+                ocr_summary=ocr_summary,
             )
             retail_price = None
             retail_provider = self._retail_price_provider()
@@ -1299,9 +1283,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     model_line=model_line,
                     style_code=style_code,
                     category=category,
-                    gender_target=str(
-                        data.get("gender_target") or current.gender_target.value
-                    ),
+                    gender_target=str(data.get("gender_target") or current.gender_target.value),
                 )
                 ai_pricing_cache.invalidate_web_anchor_key(web_anchor_key)
             judge_result = ComparableJudge(
@@ -1312,9 +1294,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 model_line=model_line,
                 style_code=style_code,
                 category=category,
-                gender_target=str(
-                    data.get("gender_target") or current.gender_target.value
-                ),
+                gender_target=str(data.get("gender_target") or current.gender_target.value),
+                title=title,
+                ocr_summary=ocr_summary,
                 sku_id=sku_id,
                 force_refresh=force_refresh,
             )
@@ -1377,18 +1359,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 category=category,
                 market_tier=resolved_tier,
                 market_price_krw=(
-                    market_estimate.p50_krw
-                    or market_estimate.median_krw
-                    or pricing_fallback_krw
+                    market_estimate.p50_krw or market_estimate.median_krw or pricing_fallback_krw
                 ),
             )
             pricing_result = calculate_price_v2(
                 estimate=market_estimate,
                 brand=brand,
                 size=size,
-                gender_target=(
-                    data.get("gender_target") or current.gender_target.value
-                ),
+                gender_target=(data.get("gender_target") or current.gender_target.value),
                 visual_condition_grade=visual_grade,
                 market_tier=ai_market_tier,
                 garment_season=garment_season,
@@ -1409,19 +1387,20 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ai_suggested_price_krw=llm_price_krw,
             )
             suggested_price: int | None = (
-                pricing_result.recommended_krw
-                if pricing_result.recommended_krw > 0
-                else None
+                pricing_result.recommended_krw if pricing_result.recommended_krw > 0 else None
             )
-            market_samples_sufficient = market_estimate.sample_count >= 5 or (
-                market_estimate.sold_count >= 2 and market_estimate.sample_count >= 3
+            market_samples_sufficient = market_estimate.sample_count >= 3 or (
+                market_estimate.sample_count >= 2
+                and (
+                    market_estimate.sold_count >= 1
+                    or (market_estimate.avg_visual_similarity or 0.0) >= 0.72
+                    or (market_estimate.avg_semantic_similarity or 0.0) >= 0.78
+                )
             )
             price_evidence: dict[str, object] = {
                 "recommended_krw": pricing_result.recommended_krw,
                 "market_recommended_krw": (
-                    pricing_result.market_price_krw
-                    if market_samples_sufficient
-                    else 0
+                    pricing_result.market_price_krw if market_samples_sufficient else 0
                 ),
                 "min_krw": market_estimate.min_krw,
                 "median_krw": market_estimate.median_krw,
@@ -1436,9 +1415,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "ai_judge_candidate_count": market_estimate.judge_candidate_count,
                 "ai_judge_kept_count": market_estimate.judge_kept_count,
                 "ai_judge_rejected_count": market_estimate.judge_rejected_count,
-                "ai_judge_rejections": [
-                    dict(item) for item in market_estimate.judge_rejections
-                ],
+                "ai_judge_rejections": [dict(item) for item in market_estimate.judge_rejections],
                 "web_anchor_invoked": web_anchor_invoked,
                 "web_anchor": web_anchor or {},
                 "web_used_market_price_krw": web_used_market_price,
@@ -1449,14 +1426,13 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "visual_reranked": market_estimate.visual_reranked,
                 "visual_matched_count": market_estimate.visual_matched_count,
                 "avg_visual_similarity": market_estimate.avg_visual_similarity,
-                "comparables": [
-                    dict(listing) for listing in market_estimate.sample_listings
-                ],
+                "avg_semantic_similarity": market_estimate.avg_semantic_similarity,
+                "semantic_reranked": market_estimate.semantic_reranked,
+                "semantic_matched_count": market_estimate.semantic_matched_count,
+                "comparables": [dict(listing) for listing in market_estimate.sample_listings],
                 "query": market_estimate.query,
                 "source": (
-                    market_estimate.source
-                    if market_samples_sufficient
-                    else "global_ai_fallback"
+                    market_estimate.source if market_samples_sufficient else "global_ai_fallback"
                 ),
                 "platforms_used": list(market_estimate.platforms_used),
                 "global_ai_estimated_price_krw": llm_price_krw,
@@ -1471,21 +1447,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 "season_status": pricing_result.season_status,
                 "size_liquidity_factor": pricing_result.size_liquidity_factor,
                 "retail_price_krw": pricing_result.retail_price_krw,
-                "defer_markdown_until_season": (
-                    pricing_result.defer_markdown_until_season
-                ),
+                "defer_markdown_until_season": (pricing_result.defer_markdown_until_season),
                 "percentile_used": pricing_result.percentile_used,
                 "retail_anchor_warning": pricing_result.retail_anchor_warning,
                 "learned_multiplier": pricing_result.learned_multiplier,
                 "learned_sample_count": pricing_result.learned_sample_count,
                 "learned_avg_days_to_sell": pricing_result.learned_avg_days_to_sell,
                 "learned_basis": pricing_result.learned_basis,
-                "learned_historical_median_krw": (
-                    pricing_result.learned_historical_median_krw
-                ),
-                "pricing_steps": [
-                    dict(step) for step in pricing_result.pricing_steps
-                ],
+                "learned_historical_median_krw": (pricing_result.learned_historical_median_krw),
+                "pricing_steps": [dict(step) for step in pricing_result.pricing_steps],
             }
             remote_price = current.attributes.get("bunjang_remote_price_krw")
             previous_price = (
@@ -1587,9 +1557,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     "retail_price_krw": pricing_result.retail_price_krw,
                     "model_line": model_line,
                     "style_code": style_code,
-                    "defer_markdown_until_season": (
-                        pricing_result.defer_markdown_until_season
-                    ),
+                    "ocr_summary": ocr_summary,
+                    "ocr_style_codes": list(tag_facts.ocr_style_codes),
+                    "ocr_origin_signals": list(tag_facts.ocr_origin_signals),
+                    "ocr_materials": list(tag_facts.ocr_materials),
+                    "ocr_sizes": list(tag_facts.ocr_sizes),
+                    "defer_markdown_until_season": (pricing_result.defer_markdown_until_season),
                     "percentile_used": pricing_result.percentile_used,
                     "hashtags": hashtags,
                     "measurements_source": current.attributes.get("measurements_source"),
@@ -1603,9 +1576,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 fields["base_list_price_krw"] = suggested_price
                 fields["band_list_price_krw"] = suggested_price
             with self.db.write_transaction():
-                repository.update_sku(
-                    sku_id, expected_lock_version=current.lock_version, **fields
-                )
+                repository.update_sku(sku_id, expected_lock_version=current.lock_version, **fields)
                 repository.mark_bunjang_sync_dirty(
                     sku_id,
                     ("title", "price", "description", "tags", "category", "brand"),
@@ -1646,9 +1617,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         if sku is None:
             raise ValueError(f"SKU not found: {sku_id}")
         media = repository.list_media(sku_id)
-        originals = [
-            item for item in media if item.media_role == MediaRole.ORIGINAL
-        ]
+        originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
         front_back = [
             item
             for shot_type in (ShotType.FRONT, ShotType.BACK)
@@ -1742,7 +1711,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                             (item for item in current_media if item.media_id == shadow_id),
                             None,
                         )
-                    ) is not None
+                    )
+                    is not None
                     and media_item.media_role == result.media_role
                 ),
                 None,
@@ -1768,8 +1738,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     is_primary=is_primary,
                 )
                 current_media = [
-                    updated if item.media_id == updated.media_id else item
-                    for item in current_media
+                    updated if item.media_id == updated.media_id else item for item in current_media
                 ]
                 shadow_sources = studio_shadow_original_map(current_media)
                 created.append(str(output_path))
@@ -1789,13 +1758,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             shadow_sources = studio_shadow_original_map(current_media)
             created.append(str(output_path))
         repository.mark_bunjang_sync_dirty(sku_id, ("images",))
-        if (
-            mode == "vton"
-            and bundle.vton_outcome.error_type == "ModelTemplateNotFoundError"
-        ):
+        if mode == "vton" and bundle.vton_outcome.error_type == "ModelTemplateNotFoundError":
             raise ModelTemplateNotFoundError(
-                bundle.vton_outcome.error_detail
-                or "CatVTON model template image was not found."
+                bundle.vton_outcome.error_detail or "CatVTON model template image was not found."
             )
         self._persist_standard_media_order(repository, sku_id)
         return tuple(created)
@@ -1826,7 +1791,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             raise ValueError("착샷을 생성할 원본 사진이 없습니다.")
         front_shadow = next(
             (
-                item for item in media
+                item
+                for item in media
                 if item.media_role == MediaRole.STUDIO_SHADOW
                 and item.shot_type == ShotType.FRONT
                 and (item.studio_path or item.original_path)

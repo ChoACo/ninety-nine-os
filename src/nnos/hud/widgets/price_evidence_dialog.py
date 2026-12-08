@@ -109,18 +109,16 @@ class PriceEvidenceDialog(QDialog):
         comparables_title = QLabel("실제 참고된 시세 매물")
         comparables_title.setObjectName("evidenceSection")
         root.addWidget(comparables_title)
-        self.comparables_table = QTableWidget(0, 5)
+        self.comparables_table = QTableWidget(0, 6)
         self.comparables_table.setObjectName("priceComparablesTable")
         self.comparables_table.setHorizontalHeaderLabels(
-            ["플랫폼", "상태", "가격", "상품명", "유사도"]
+            ["플랫폼", "상태", "가격", "상품명", "시각%", "의미%"]
         )
         comparables_vertical_header = self.comparables_table.verticalHeader()
         if comparables_vertical_header is not None:
             comparables_vertical_header.setVisible(False)
         self.comparables_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.comparables_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
+        self.comparables_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.comparables_table.setAlternatingRowColors(True)
         comparables_header = self.comparables_table.horizontalHeader()
         if comparables_header is not None:
@@ -129,6 +127,7 @@ class PriceEvidenceDialog(QDialog):
             comparables_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
             comparables_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
             comparables_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            comparables_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self._fill_comparables(evidence)
         self.comparables_table.itemDoubleClicked.connect(self._open_comparable)
         root.addWidget(self.comparables_table, 3)
@@ -203,15 +202,24 @@ class PriceEvidenceDialog(QDialog):
             "시각 유사도 리랭킹 적용 "
             f"(매칭 {visual_matches}건 · 평균 유사도 "
             f"{float(avg_similarity) * 100:.0f}%)"
-            if visual_reranked and isinstance(avg_similarity, int | float)
+            if visual_reranked
+            and isinstance(avg_similarity, int | float)
             and not isinstance(avg_similarity, bool)
             else "시각 유사도 리랭킹 미적용"
+        )
+        semantic_applied = evidence.get("semantic_reranked") is True
+        semantic_count = _number(evidence.get("semantic_matched_count"))
+        semantic_average = _similarity(evidence.get("avg_semantic_similarity"))
+        semantic_summary = (
+            "로컬 AI 의미 리랭킹: 적용 "
+            f"(매칭 {semantic_count}건 · 평균 의미일치도 {semantic_average * 100:.0f}%)"
+            if semantic_applied and semantic_average is not None
+            else "로컬 AI 의미 리랭킹: 미적용"
         )
         raw_ask_ratio = evidence.get("ask_to_sold_ratio")
         ask_ratio_text = (
             f"{float(raw_ask_ratio) * 100:.1f}%"
-            if isinstance(raw_ask_ratio, int | float)
-            and not isinstance(raw_ask_ratio, bool)
+            if isinstance(raw_ask_ratio, int | float) and not isinstance(raw_ask_ratio, bool)
             else "표본 부족"
         )
         distribution = " · ".join(
@@ -224,8 +232,7 @@ class PriceEvidenceDialog(QDialog):
         query = str(evidence.get("query") or "검색어 없음")
         return "\n".join(
             (
-                f"최종 추천가: {_money(evidence.get('recommended_krw'))}  ·  "
-                f"검색 쿼리: {query}",
+                f"최종 추천가: {_money(evidence.get('recommended_krw'))}  ·  검색 쿼리: {query}",
                 f"사용 플랫폼: {source_label}  ·  표본 {sample_count}건 / "
                 f"판매완료 {sold_count}건 / 최근 90일 {recent_count}건",
                 judge_summary,
@@ -233,6 +240,7 @@ class PriceEvidenceDialog(QDialog):
                 f"로컬 웨어하우스 축적 표본 {warehouse_count}건 · 판매완료 "
                 f"{warehouse_sold_count}건 · 호가대비 실거래율 {ask_ratio_text}",
                 visual_summary,
+                semantic_summary,
                 f"시세 분포 (최저 · P25 · P50 · P75 · 최고): {distribution}",
                 f"등급: {tier}  ·  상태: {condition}  ·  시각 상태: {visual_grade} "
                 f"({signal_text})  ·  시즌: {season}",
@@ -286,7 +294,7 @@ class PriceEvidenceDialog(QDialog):
         )
         if not comparables:
             self.comparables_table.setRowCount(1)
-            self.comparables_table.setSpan(0, 0, 1, 5)
+            self.comparables_table.setSpan(0, 0, 1, 6)
             item = QTableWidgetItem("상세 매물 목록은 해당 상품 재분석 후 표시됩니다")
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.comparables_table.setItem(0, 0, item)
@@ -307,12 +315,15 @@ class PriceEvidenceDialog(QDialog):
                 if raw_similarity is not None
                 else "-"
             )
+            raw_semantic = _similarity(comparable.get("semantic_score"))
+            semantic = f"{round(float(raw_semantic) * 100)}%" if raw_semantic is not None else "-"
             values = (
                 _platform(comparable.get("platform")),
                 status,
                 _money(comparable.get("price_krw")),
                 str(comparable.get("title") or "제목 없음"),
                 similarity,
+                semantic,
             )
             url = str(comparable.get("url") or "")
             for column, value in enumerate(values):

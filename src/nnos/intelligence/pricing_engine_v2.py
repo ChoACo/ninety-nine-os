@@ -204,8 +204,13 @@ def resolve_rarity_class(
 
 
 def _market_samples_are_sufficient(estimate: BunjangPriceEstimate) -> bool:
-    return estimate.sample_count >= 5 or (
-        estimate.sold_count >= 2 and estimate.sample_count >= 3
+    return estimate.sample_count >= 3 or (
+        estimate.sample_count >= 2
+        and (
+            estimate.sold_count >= 1
+            or (estimate.avg_visual_similarity or 0.0) >= 0.72
+            or (getattr(estimate, "avg_semantic_similarity", None) or 0.0) >= 0.78
+        )
     )
 
 
