@@ -15,10 +15,11 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 
-def test_intake_navigation_button_is_hidden_by_default(qapp: object, ledger_db: object) -> None:
+def test_intake_screen_is_not_in_default_sidebar(qapp: object, ledger_db: object) -> None:
     window = MissionControlWindow(ledger_db)
     try:
-        assert window.nav_buttons[4].isHidden()
+        assert len(window.nav_buttons) == 6
+        assert not hasattr(window, "intake_nav_button")
         assert window.intake is not None
     finally:
         window.close()

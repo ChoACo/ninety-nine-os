@@ -247,6 +247,4 @@ def test_master_bar_gpu_label_shows_live_metrics_and_automatic_yield() -> None:
         gpu_util_pct=84,
         gpu_external_busy=True,
     )
-    assert format_gpu_label(busy_snapshot) == (
-        "RTX 5060 Ti · GPU 84% · 11,400/16,384 MB · GPU 자동 양보"
-    )
+    assert format_gpu_label(busy_snapshot) == "RTX 5060 Ti · GPU 84% · 11,400/16,384 MB"

@@ -51,6 +51,8 @@ from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
+from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
+from nnos.hud.widgets.mini_hud_overlay import MiniHudOverlay
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.listing_repo import ListingRepository
@@ -71,7 +73,7 @@ def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
         f"{gpu_name} · GPU {snapshot.gpu_util_pct}% · "
         f"{snapshot.gpu_allocated_mb:,}/{snapshot.gpu_total_mb:,} MB"
     )
-    return label + (" · GPU 자동 양보" if snapshot.gpu_external_busy else "")
+    return label
 
 
 class _SessionPrewarmTask(QThread):
@@ -168,6 +170,12 @@ class MissionControlWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         outer.addWidget(self._build_master_bar())
+        workspace = QWidget()
+        workspace_layout = QHBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+        self.sidebar = self._build_sidebar()
+        workspace_layout.addWidget(self.sidebar)
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
         self.inventory_matrix = InventoryMatrixView(db, runtime)
@@ -261,16 +269,25 @@ class MissionControlWindow(QMainWindow):
         self.stack.addWidget(self.intake)
         self.stack.addWidget(self.settings)
         self.stack.addWidget(self.optimization)
-        outer.addWidget(self.stack, 1)
+        workspace_layout.addWidget(self.stack, 1)
+        outer.addWidget(workspace, 1)
         self.setCentralWidget(central)
+        self.mini_hud = MiniHudOverlay(self)
+        self.mini_hud.main_window_requested.connect(self._restore_main_window)
+        self.mini_hud.dismissed.connect(
+            lambda: self.mini_hud_toggle.setText("📌 미니 HUD")
+        )
+        self.mini_hud_toggle.clicked.connect(self._toggle_mini_hud)
         self.dashboard.catchup_requested.connect(self._run_catchup)
         self.dashboard.bunjang_sync_list_requested.connect(self._run_bunjang_sync_list)
         self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
         self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
         self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
         self.dashboard.optimization_requested.connect(lambda: self._select_view(6))
-        self.dashboard.sku_open_requested.connect(self._open_sku_in_studio)
-        self.inventory_matrix.open_in_studio_requested.connect(self._open_sku_in_studio)
+        self.dashboard.sku_open_requested.connect(self._open_registered_product)
+        self.dashboard.studio_requested.connect(lambda: self._select_view(2))
+        self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
+        self.inventory_matrix.optimization_requested.connect(lambda: self._select_view(6))
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
         self.studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.exceptions.action_requested.connect(self._handle_exception_action)
@@ -281,6 +298,9 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
+        for task_view in (self.studio, self.inventory_matrix, self.optimization):
+            task_view.task_progress.connect(self._update_mini_hud_progress)
+            task_view.task_finished.connect(self._clear_mini_hud_task)
         self.settings.status_message.connect(self._show_error)
         self.settings.studio_settings_saved.connect(
             lambda preferences: runtime.configure_studio_preferences(preferences)
@@ -296,7 +316,11 @@ class MissionControlWindow(QMainWindow):
                 lambda api_key: runtime.set_fal_api_key(api_key)
             )
         self._select_view(0)
-        self.nav_buttons[4].setVisible(show_intake_tab)
+        if show_intake_tab:
+            intake_button = QPushButton("📥 신규 사입 출고")
+            intake_button.clicked.connect(lambda: self._select_view(4))
+            self.sidebar_layout.insertWidget(5, intake_button)
+            self.intake_nav_button = intake_button
         self._set_optimization_pending_count(self.optimization.optimization_pending_count)
 
         self._refresh_timer = QTimer(self)
@@ -326,60 +350,104 @@ class MissionControlWindow(QMainWindow):
 
     def _build_master_bar(self) -> QWidget:
         bar = QFrame()
-        bar.setFixedHeight(56)
-        bar.setStyleSheet("background: #1a1a1d; border-bottom: 1px solid #29292d;")
+        bar.setFixedHeight(44)
+        bar.setStyleSheet("background: #15171C; border-bottom: 1px solid #262A34;")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(18, 4, 18, 4)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 2, 12, 2)
+        layout.setSpacing(7)
+
+        brand = QLabel("99 OS")
+        brand.setStyleSheet("font-size: 15px; font-weight: 800; color: #10B981;")
+        layout.addWidget(brand)
+        layout.addSpacing(6)
 
         self.budget_labels: dict[str, QLabel] = {}
         self.budget_bars: dict[str, QProgressBar] = {}
         for bucket, title in (("intake", "IN"), ("ops", "OPS")):
             label = QLabel(f"{title} $0/$5")
-            label.setMinimumWidth(76)
+            label.setMinimumWidth(68)
+            label.setStyleSheet("font-size: 10px; color: #9CA3AF;")
             gauge = QProgressBar()
             gauge.setRange(0, 100)
             gauge.setValue(0)
             gauge.setTextVisible(False)
-            gauge.setFixedWidth(74)
+            gauge.setFixedWidth(58)
+            gauge.setFixedHeight(6)
             self.budget_labels[bucket] = label
             self.budget_bars[bucket] = gauge
             layout.addWidget(label)
             layout.addWidget(gauge)
-        layout.addSpacing(14)
+        layout.addSpacing(8)
         self.gpu_label = QLabel("RTX 5060 Ti · GPU 0% · 0/16,384 MB")
+        self.gpu_label.setStyleSheet("font-size: 11px;")
         layout.addWidget(self.gpu_label)
-        layout.addSpacing(10)
-        layout.addWidget(QLabel("CH"))
+        self.game_yield_label = QLabel("🎮 게임 양보중")
+        self.game_yield_label.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: 700;")
+        self.game_yield_label.setVisible(False)
+        layout.addWidget(self.game_yield_label)
+        layout.addSpacing(5)
+        self.channel_status_label = QLabel("CH")
+        self.channel_status_label.setStyleSheet("font-size: 11px; color: #9CA3AF;")
+        layout.addWidget(self.channel_status_label)
         self.health_signals: list[HealthSignal] = []
         for _ in range(3):
             signal = HealthSignal(MUTED)
             self.health_signals.append(signal)
             layout.addWidget(signal)
         layout.addStretch(1)
-
-        self.nav_buttons: list[QPushButton] = []
-        for index, text in enumerate(
-            (
-                "관제 대시보드",
-                "상품 통합 관리",
-                "상품 작업실",
-                "예외 승인함 (0)",
-                "신규 사입 출고",
-                "⚙ 설정 · 로그인",
-                "가격 · 노출 관리 (0)",
-            )
-        ):
-            button = QPushButton(text)
-            button.setFixedHeight(36)
-            button.clicked.connect(lambda _checked=False, i=index: self._select_view(i))
-            self.nav_buttons.append(button)
-            layout.addWidget(button)
+        self.mini_hud_toggle = QPushButton("📌 미니 HUD")
+        self.mini_hud_toggle.setFixedHeight(30)
+        self.mini_hud_toggle.setProperty("variant", "subtle")
+        layout.addWidget(self.mini_hud_toggle)
         self.session_button = QPushButton("🖥 세션 보기 / 숨기기")
-        self.session_button.setFixedHeight(36)
+        self.session_button.setFixedHeight(30)
         self.session_button.clicked.connect(self._toggle_session_visibility)
         layout.addWidget(self.session_button)
         return bar
+
+    def _build_sidebar(self) -> QWidget:
+        sidebar = QFrame()
+        sidebar.setFixedWidth(196)
+        sidebar.setStyleSheet("background: #111318; border-right: 1px solid #262A34;")
+        self.sidebar_layout = QVBoxLayout(sidebar)
+        self.sidebar_layout.setContentsMargins(8, 14, 8, 12)
+        self.sidebar_layout.setSpacing(5)
+        self.nav_buttons: list[QPushButton] = []
+        self.nav_stack_indices = (0, 2, 1, 6, 3, 5)
+        labels = (
+            "📊 관제 대시보드",
+            "🎨 상품 작업실",
+            "📦 상품 통합 관리",
+            "📈 가격 · 노출 · 밴드",
+            "⚠ 예외 승인함 (0)",
+            "⚙ 설정 · 로그인",
+        )
+        for menu_index, text in enumerate(labels):
+            button = QPushButton(text)
+            button.setFixedHeight(42)
+            button.setProperty("variant", "subtle")
+            button.clicked.connect(
+                lambda _checked=False, i=menu_index: self._select_view(
+                    self.nav_stack_indices[i]
+                )
+            )
+            self.nav_buttons.append(button)
+            self.sidebar_layout.addWidget(button)
+        self.sidebar_layout.addStretch(1)
+        return sidebar
+
+    def _toggle_mini_hud(self) -> None:
+        if self.mini_hud.isVisible():
+            self.mini_hud.hide()
+            self.mini_hud_toggle.setText("📌 미니 HUD")
+        else:
+            self.mini_hud.show()
+            self.mini_hud_toggle.setText("📌 미니 HUD 끄기")
+
+    def _restore_main_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _set_session_visible(self, visible: bool) -> None:
         self._session_visible = visible
@@ -411,8 +479,8 @@ class MissionControlWindow(QMainWindow):
             self._show_error(message)
 
     def _set_optimization_pending_count(self, count: int) -> None:
-        if len(self.nav_buttons) > 6:
-            self.nav_buttons[6].setText(f"가격 · 노출 관리 ({count})")
+        if len(self.nav_buttons) > 3:
+            self.nav_buttons[3].setText(f"📈 가격 · 노출 · 밴드 ({count})")
 
     def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
         if self._runtime is None:
@@ -433,8 +501,19 @@ class MissionControlWindow(QMainWindow):
                 self._bind_exception_snapshot(snapshot.exceptions)
         if index == 6:
             self.optimization.refresh()
+        elif index == 1 and not self.inventory_matrix.has_running_task():
+            self.inventory_matrix.reload()
+        active_menu = next(
+            (menu_index for menu_index, stack_index in enumerate(self.nav_stack_indices)
+             if stack_index == index),
+            -1,
+        )
         for button_index, button in enumerate(self.nav_buttons):
-            button.setStyleSheet("background: #38383f;" if index == button_index else "")
+            button.setProperty("navActive", button_index == active_menu)
+            style = button.style()
+            if style is not None:
+                style.unpolish(button)
+                style.polish(button)
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
@@ -487,6 +566,7 @@ class MissionControlWindow(QMainWindow):
                     f"QProgressBar::chunk {{ background-color: {tint}; border-radius: 4px; }}"
                 )
         self.gpu_label.setText(format_gpu_label(snapshot))
+        self.game_yield_label.setVisible(snapshot.gpu_external_busy)
         self.gpu_label.setStyleSheet(
             f"color: {WARNING};" if snapshot.gpu_external_busy else ""
         )
@@ -514,9 +594,27 @@ class MissionControlWindow(QMainWindow):
                 f"활성 {state.active_count}건 / 동기화 {state.synced_count}건 / "
                 f"대기 {state.pending_count}건 / 오류 {state.error_count}건"
             )
-        self.nav_buttons[3].setText(f"예외 승인함 ({len(snapshot.exceptions)})")
+        channel_status_labels = {
+            "success": "정상 동기화",
+            "warning": "보류",
+            "error": "오류 확인 필요",
+            "idle": "미설정 또는 대기",
+        }
+        channel_status = " · ".join(
+            f"{channel_names.get(state.channel_code, state.channel_code)}: "
+            f"{channel_status_labels.get(state.status, '상태 미확인')}"
+            for state in snapshot.channel_health
+        )
+        self.channel_status_label.setToolTip(channel_status or "연결된 채널 없음")
+        self.nav_buttons[4].setText(f"⚠ 예외 승인함 ({len(snapshot.exceptions)})")
         self._set_optimization_pending_count(
             snapshot.business.optimization_pending_count
+        )
+        self.mini_hud.update_state(
+            gpu_util_pct=snapshot.gpu_util_pct,
+            game_yielding=snapshot.gpu_external_busy,
+            daily_sales_krw=snapshot.business.daily_revenue_krw,
+            pending_proposals=snapshot.business.optimization_pending_count,
         )
 
     def _bind_dashboard_snapshot(self, snapshot: MissionControlSnapshot) -> None:
@@ -693,6 +791,7 @@ class MissionControlWindow(QMainWindow):
         self._bunjang_task = task
         self._bunjang_task_handler = handler
         task.progress.connect(self.dashboard.show_command_progress)
+        task.progress.connect(self._update_mini_hud_progress)
         task.completed.connect(self._finish_bunjang_task)
         task.finished.connect(task.deleteLater)
         task.start()
@@ -700,6 +799,12 @@ class MissionControlWindow(QMainWindow):
     def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
         self.dashboard.clear_command_progress()
+        self.mini_hud.update_state(
+            progress_label="대기 중",
+            task_detail="실행 중인 백그라운드 작업이 없습니다.",
+            progress_value=0,
+            progress_total=0,
+        )
         for button in self.dashboard.operation_buttons:
             button.setEnabled(True)
         self.settings.bunjang_recovery_button.setEnabled(True)
@@ -762,6 +867,7 @@ class MissionControlWindow(QMainWindow):
         task = _RuntimeTask(operation, self, f"{minutes}분 자동 동기화 중...")
         self._bunjang_task = task
         self._bunjang_task_handler = None
+        task.progress.connect(self._update_mini_hud_progress)
         task.completed.connect(self._finish_auto_sync)
         task.finished.connect(task.deleteLater)
         task.start()
@@ -769,6 +875,7 @@ class MissionControlWindow(QMainWindow):
     def _finish_auto_sync(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
         self._bunjang_task_handler = None
+        self._clear_mini_hud_task()
         self.dashboard.clear_command_progress()
         minutes = self._auto_sync_interval_minutes()
         next_run = (
@@ -907,6 +1014,7 @@ class MissionControlWindow(QMainWindow):
 
     def _finish_market_harvest(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
+        self._clear_mini_hud_task()
         self.dashboard.market_harvest_button.setEnabled(True)
         self.dashboard.clear_market_harvest_progress()
         if not succeeded:
@@ -922,9 +1030,21 @@ class MissionControlWindow(QMainWindow):
             f"{int(payload.get('observed_count', 0)):,}건 수집"
         )
 
-    def _open_sku_in_studio(self, sku_id: str) -> None:
-        self._select_view(2)
-        self.studio.select_sku(sku_id)
+    def _open_registered_product(self, sku_id: str) -> None:
+        """Navigate to platform management and open the focused product dialog."""
+        if not sku_id:
+            return
+        self._select_view(1)
+        dialog = IntegratedProductDialog(
+            self._db,
+            sku_id,
+            self._runtime,
+            self,
+        )
+        dialog.exec()
+        self.inventory_matrix.reload()
+        self.studio.refresh()
+        self.view_model.refresh()
 
     def _show_bunjang_sync_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
@@ -1018,6 +1138,22 @@ class MissionControlWindow(QMainWindow):
         if status_bar is not None:
             status_bar.showMessage(message, 8_000)
 
+    def _update_mini_hud_progress(self, completed: int, total: int, label: str) -> None:
+        self.mini_hud.update_state(
+            progress_label=label,
+            task_detail=label,
+            progress_value=completed,
+            progress_total=total,
+        )
+
+    def _clear_mini_hud_task(self) -> None:
+        self.mini_hud.update_state(
+            progress_label="대기 중",
+            task_detail="실행 중인 백그라운드 작업이 없습니다.",
+            progress_value=0,
+            progress_total=0,
+        )
+
     def closeEvent(self, event: object) -> None:
         bunjang_task_running = (
             self._bunjang_task is not None and self._bunjang_task.isRunning()
@@ -1050,6 +1186,7 @@ class MissionControlWindow(QMainWindow):
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
         self._auto_sync_timer.stop()
+        self.mini_hud.close()
         self.view_model.close()
         if self._shutdown_command is not None:
             try:

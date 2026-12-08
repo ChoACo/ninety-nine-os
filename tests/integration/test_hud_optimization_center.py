@@ -21,21 +21,33 @@ from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 
-def test_mission_control_inserts_inventory_matrix_before_studio_and_optimization(
-    qapp: object, ledger_db: object
+def test_mission_control_uses_workflow_navigation_and_inventory_matrix(
+    qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
     window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
+    monkeypatch.setattr(window.inventory_matrix, "reload", lambda *_args: None)  # type: ignore[attr-defined]
+    monkeypatch.setattr(window.optimization, "refresh", lambda *_args: None)  # type: ignore[attr-defined]
 
-    assert window.nav_buttons[0].text() == "관제 대시보드"
-    assert window.nav_buttons[1].text() == "상품 통합 관리"
-    assert window.nav_buttons[2].text() == "상품 작업실"
-    assert window.nav_buttons[3].text().startswith("예외 승인함")
-    assert window.nav_buttons[4].isHidden()
+    assert window.nav_buttons[0].text() == "📊 관제 대시보드"
+    assert window.nav_buttons[1].text() == "🎨 상품 작업실"
+    assert window.nav_buttons[2].text() == "📦 상품 통합 관리"
+    assert window.nav_buttons[3].text().startswith("📈 가격 · 노출 · 밴드")
+    assert window.nav_buttons[4].text().startswith("⚠ 예외 승인함")
     assert window.nav_buttons[5].text() == "⚙ 설정 · 로그인"
-    assert window.nav_buttons[6].text() == "가격 · 노출 관리 (0)"
     assert window.stack.widget(1) is window.inventory_matrix
     assert window.stack.widget(2) is window.studio
     assert window.stack.widget(6) is window.optimization
+    expected_views = (
+        window.dashboard,
+        window.studio,
+        window.inventory_matrix,
+        window.optimization,
+        window.exceptions,
+        window.settings,
+    )
+    for menu_index, expected_view in enumerate(expected_views):
+        window.nav_buttons[menu_index].click()
+        assert window.stack.currentWidget() is expected_view
     assert window.optimization.force_diagnose_button.text() == "⚡ 강제 진단 (수정일 무시)"
     assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
     assert window.optimization.subtabs.tabText(1) == "🏷 밴드 저가 처분 추천 (15~60벌)"

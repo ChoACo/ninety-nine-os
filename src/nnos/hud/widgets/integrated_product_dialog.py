@@ -1,0 +1,355 @@
+"""Focused editor and Bunjang operator controls for one registered product."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+
+from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.domain.enums import ChannelCode, GenderTarget
+from nnos.hud.theme import status_label
+from nnos.hud.widgets.image_canvas import load_image_pixmap
+from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.sku_repo import SkuRepository
+
+
+class IntegratedProductDialog(QDialog):
+    """Edit local catalog data and operate a product already linked to Bunjang."""
+
+    def __init__(
+        self,
+        db: object,
+        sku_id: str,
+        runtime: object | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._db = db
+        self._sku_id = sku_id
+        self._runtime = runtime
+        self._repository = SkuRepository(db)  # type: ignore[arg-type]
+        self._media = self._repository.list_media(sku_id)
+        self._selected_media_index = 0
+        self.setObjectName("integratedProductDialog")
+        self.setWindowTitle("플랫폼 상품 개별 관리")
+        self.resize(1_080, 760)
+
+        sku = self._repository.get_sku(sku_id)
+        if sku is None:
+            raise ValueError(f"상품을 찾을 수 없습니다: {sku_id}")
+        self._sku = sku
+        listing = next(
+            (
+                item
+                for item in ListingRepository(db).list_for_sku(sku_id)  # type: ignore[arg-type]
+                if item.channel_code == ChannelCode.BUNJANG
+                and (
+                    item.remote_listing_id
+                    or item.listing_status.value in {"ACTIVE", "DELISTED", "SOLD_HERE"}
+                )
+            ),
+            None,
+        )
+        self._listing = listing
+
+        root = QVBoxLayout(self)
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        root.addLayout(columns, 1)
+
+        photo_panel = QVBoxLayout()
+        self.photo_preview = QLabel("대표 사진 없음")
+        self.photo_preview.setObjectName("integratedProductPreview")
+        self.photo_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.photo_preview.setMinimumSize(380, 430)
+        self.photo_preview.setStyleSheet("background: #171719; border-radius: 8px;")
+        photo_panel.addWidget(self.photo_preview, 1)
+        self.thumbnail_strip = QListWidget()
+        self.thumbnail_strip.setObjectName("integratedProductThumbnails")
+        self.thumbnail_strip.setViewMode(QListWidget.ViewMode.IconMode)
+        self.thumbnail_strip.setFlow(QListWidget.Flow.LeftToRight)
+        self.thumbnail_strip.setWrapping(False)
+        self.thumbnail_strip.setIconSize(QSize(68, 68))
+        self.thumbnail_strip.setFixedHeight(98)
+        self.thumbnail_strip.currentRowChanged.connect(self._show_media)
+        for media in self._media:
+            path = media.studio_path or media.original_path
+            thumbnail = load_image_pixmap(path)
+            item = QListWidgetItem()
+            item.setIcon(QIcon(thumbnail.scaled(68, 68, Qt.AspectRatioMode.KeepAspectRatio)))
+            item.setToolTip(Path(path).name)
+            item.setData(Qt.ItemDataRole.UserRole, media.media_id)
+            self.thumbnail_strip.addItem(item)
+        photo_panel.addWidget(self.thumbnail_strip)
+        photo_actions = QHBoxLayout()
+        self.set_primary_button = QPushButton("대표 이미지 변경")
+        self.set_primary_button.clicked.connect(self._set_primary_image)
+        self.price_evidence_button = QPushButton("📊 가격 산정 근거")
+        self.price_evidence_button.clicked.connect(self._show_price_evidence)
+        photo_actions.addWidget(self.set_primary_button)
+        photo_actions.addWidget(self.price_evidence_button)
+        photo_panel.addLayout(photo_actions)
+        columns.addLayout(photo_panel, 5)
+
+        editor = QVBoxLayout()
+        self.status_badge = QLabel()
+        self.status_badge.setObjectName("integratedListingStatus")
+        self.status_badge.setWordWrap(True)
+        self.status_badge.setStyleSheet("padding: 8px; background: #25252a; border-radius: 6px;")
+        editor.addWidget(self.status_badge)
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        self.price_input = QSpinBox()
+        self.price_input.setRange(0, 100_000_000)
+        self.price_input.setSingleStep(1_000)
+        self.price_input.setSuffix("원")
+        self.price_input.setValue(sku.base_list_price_krw)
+        form.addRow("가격", self.price_input)
+        adjustments = QHBoxLayout()
+        for delta, text in ((-5_000, "-5천"), (-1_000, "-1천"), (1_000, "+1천"), (5_000, "+5천")):
+            button = QPushButton(text)
+            button.clicked.connect(
+                lambda _checked=False, change=delta: self.price_input.setValue(
+                    max(0, self.price_input.value() + change)
+                )
+            )
+            adjustments.addWidget(button)
+        form.addRow("가격 조정", adjustments)
+        self.title_input = QLineEdit(sku.title)
+        self.brand_input = QLineEdit(sku.brand)
+        self.model_line_input = QLineEdit(str(sku.attributes.get("model_line") or ""))
+        self.style_code_input = QLineEdit(str(sku.attributes.get("style_code") or ""))
+        self.category_input = QLineEdit(sku.category)
+        self.gender_input = QComboBox()
+        for value, label in (
+            ("MEN", "남성"),
+            ("WOMEN", "여성"),
+            ("UNISEX", "공용"),
+            ("KIDS", "아동"),
+        ):
+            self.gender_input.addItem(label, value)
+        gender_index = self.gender_input.findData(sku.gender_target.value)
+        self.gender_input.setCurrentIndex(max(0, gender_index))
+        self.size_input = QLineEdit(sku.size)
+        self.condition_input = QLineEdit(str(sku.attributes.get("condition") or ""))
+        self.description_input = QTextEdit()
+        self.description_input.setMaximumHeight(100)
+        self.description_input.setPlainText(sku.description)
+        for label, widget in (
+            ("상품명", self.title_input),
+            ("브랜드", self.brand_input),
+            ("모델명/라인", self.model_line_input),
+            ("품번", self.style_code_input),
+            ("카테고리", self.category_input),
+            ("성별", self.gender_input),
+            ("사이즈", self.size_input),
+            ("상태", self.condition_input),
+            ("상세 설명", self.description_input),
+        ):
+            form.addRow(label, widget)
+        editor.addWidget(form_widget, 1)
+        columns.addLayout(editor, 6)
+
+        actions = QGridLayout()
+        self.save_button = QPushButton("💾 수정 저장")
+        self.save_button.setProperty("variant", "primary")
+        self.save_button.clicked.connect(self._save)
+        self.push_button = QPushButton("🔄 번개 수정 반영")
+        self.push_button.setProperty("variant", "primary")
+        self.push_button.clicked.connect(self._push_updates)
+        self.hide_button = QPushButton("👁 번개 상품숨김")
+        self.hide_button.clicked.connect(lambda: self._set_hidden(True))
+        self.unhide_button = QPushButton("👁‍🗨 번개 숨김 해제")
+        self.unhide_button.clicked.connect(lambda: self._set_hidden(False))
+        self.sale_button = QPushButton("💰 판매 확정 · 실거래가 기록")
+        self.sale_button.clicked.connect(self._record_sale)
+        self.delete_button = QPushButton("🗑 번개 원격 삭제")
+        self.delete_button.setProperty("variant", "danger")
+        self.delete_button.clicked.connect(self._delete_remote)
+        self.action_buttons = (
+            self.save_button,
+            self.push_button,
+            self.hide_button,
+            self.unhide_button,
+            self.sale_button,
+            self.delete_button,
+        )
+        for index, button in enumerate(self.action_buttons):
+            actions.addWidget(button, index // 3, index % 3)
+        root.addLayout(actions)
+        self._bind_status()
+        if self._media:
+            self.thumbnail_strip.setCurrentRow(0)
+        else:
+            self.set_primary_button.setEnabled(False)
+        self.push_button.setEnabled(bool(listing and listing.remote_listing_id))
+        self.hide_button.setEnabled(bool(listing and listing.remote_listing_id))
+        self.unhide_button.setEnabled(bool(listing and listing.remote_listing_id))
+        self.delete_button.setEnabled(bool(listing and listing.remote_listing_id))
+
+    def _bind_status(self) -> None:
+        listing = self._listing
+        pid = listing.remote_listing_id if listing is not None else ""
+        status = (
+            status_label(listing.listing_status.value)
+            if listing is not None
+            else "연동 이력 없음"
+        )
+        registered = self._sku.attributes.get("bunjang_registered_at") or (
+            listing.published_at if listing is not None else "미확인"
+        )
+        views = self._sku.attributes.get("bunjang_views", "미확인")
+        hidden = self._sku.attributes.get("bunjang_hidden") is True
+        dirty = self._sku.attributes.get("bunjang_sync_dirty") is True
+        self.status_badge.setText(
+            f"번개 PID: {pid or '—'} · 등록일: {registered} · 조회수: {views} · "
+            f"{'숨김' if hidden else '노출'} · "
+            f"{'수정 미반영' if dirty else '동기화됨'} · {status}"
+        )
+
+    def _show_media(self, index: int) -> None:
+        if not 0 <= index < len(self._media):
+            return
+        self._selected_media_index = index
+        media = self._media[index]
+        pixmap = load_image_pixmap(media.studio_path or media.original_path)
+        self.photo_preview.setPixmap(
+            pixmap.scaled(
+                self.photo_preview.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def _set_primary_image(self) -> None:
+        if not self._media:
+            return
+        media = self._media[self._selected_media_index]
+        self._repository.update_media(media.media_id, is_primary=True)
+        self._media = self._repository.list_media(self._sku_id)
+        self.accept()
+
+    def _show_price_evidence(self) -> None:
+        evidence = self._sku.attributes.get("bunjang_price_evidence")
+        PriceEvidenceDialog(evidence if isinstance(evidence, Mapping) else {}, self).exec()
+
+    def _save(self) -> None:
+        attributes = dict(self._sku.attributes)
+        attributes.update(
+            {
+                "model_line": self.model_line_input.text().strip(),
+                "style_code": self.style_code_input.text().strip(),
+                "condition": self.condition_input.text().strip(),
+            }
+        )
+        fields: dict[str, object] = {
+            "title": self.title_input.text().strip(),
+            "brand": self.brand_input.text().strip(),
+            "category": self.category_input.text().strip(),
+            "gender_target": GenderTarget(str(self.gender_input.currentData())),
+            "size": self.size_input.text().strip(),
+            "description": self.description_input.toPlainText().strip(),
+            "base_list_price_krw": self.price_input.value(),
+            "band_list_price_krw": self.price_input.value(),
+            "attributes": attributes,
+        }
+        saver = getattr(self._runtime, "save_studio_sku", None)
+        try:
+            if callable(saver):
+                self._sku = saver(self._sku_id, self._sku.lock_version, fields)
+            else:
+                self._sku = self._repository.update_sku(
+                    self._sku_id,
+                    expected_lock_version=self._sku.lock_version,
+                    **fields,
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "수정 저장 실패", f"{type(exc).__name__}: {exc}")
+            return
+        self.accept()
+
+    def _confirmed(self, title: str, message: str) -> bool:
+        return QMessageBox.question(
+            self,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def _run_action(self, method_name: str, *args: object, **kwargs: object) -> bool:
+        command = getattr(self._runtime, method_name, None)
+        if not callable(command):
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                f"{method_name} 서비스가 연결되지 않았습니다.",
+            )
+            return False
+        try:
+            command(*args, **kwargs)
+        except Exception as exc:
+            QMessageBox.warning(self, "번개 운영 작업 실패", f"{type(exc).__name__}: {exc}")
+            return False
+        self.accept()
+        return True
+
+    def _push_updates(self) -> None:
+        if self._confirmed("번개 수정 반영", "저장된 수정 내용을 번개 상품에 반영할까요?"):
+            self._run_action("push_bunjang_updates", [self._sku_id])
+
+    def _set_hidden(self, hidden: bool) -> None:
+        label = "숨김" if hidden else "숨김 해제"
+        if self._confirmed(f"번개 상품 {label}", f"선택 상품을 {label} 처리할까요?"):
+            self._run_action("set_bunjang_hidden_batch", [self._sku_id], hidden=hidden)
+
+    def _record_sale(self) -> None:
+        price, accepted = QInputDialog.getInt(
+            self,
+            "판매 확정 · 실거래가 기록",
+            "최종 실거래가",
+            max(1, self._sku.base_list_price_krw),
+            1,
+            100_000_000,
+            1_000,
+        )
+        if not accepted:
+            return
+        self._run_action(
+            "record_manual_sale_outcome",
+            self._sku_id,
+            price,
+            "BUNJANG",
+            "",
+        )
+
+    def _delete_remote(self) -> None:
+        if self._confirmed(
+            "번개 원격 삭제",
+            "원격 상품을 삭제하고 확인된 경우 원장 연결도 정리할까요?",
+        ):
+            self._run_action("delete_bunjang_remote_and_ledger", [self._sku_id])
+
+
+__all__ = ["IntegratedProductDialog"]

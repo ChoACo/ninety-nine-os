@@ -194,8 +194,8 @@ class SettingsView(QWidget):
             self.vton_templates_path.textInteractionFlags()
             | Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        storage_paths.addRow("model_cache_root", self.model_cache_path)
-        storage_paths.addRow("cold_archive_root", self.cold_archive_path)
+        storage_paths.addRow("AI 모델 저장 경로", self.model_cache_path)
+        storage_paths.addRow("장기 보관 경로", self.cold_archive_path)
         self.vton_templates_label = QLabel("vton_templates")
         storage_paths.addRow(self.vton_templates_label, self.vton_templates_path)
         storage_layout.addLayout(storage_paths)
@@ -218,13 +218,25 @@ class SettingsView(QWidget):
                 "API 키, Chrome 로그인 세션, 원본 사진 파일은 유지됩니다."
             )
         )
-        self.clear_ai_caches_button = QPushButton("🧹 전체 AI 캐시 초기화")
-        self.clear_ai_caches_button.clicked.connect(self._clear_ai_caches)
-        data_layout.addWidget(self.clear_ai_caches_button)
-        self.reset_inventory_button = QPushButton("🧹 상품 원장 전체 초기화")
-        self.reset_inventory_button.clicked.connect(self._reset_inventory_ledger)
-        data_layout.addWidget(self.reset_inventory_button)
         root.addWidget(data_card)
+
+        danger_card = QFrame()
+        danger_card.setObjectName("dangerZone")
+        danger_card.setStyleSheet(
+            "QFrame#dangerZone { background: #1B1417; border: 1px solid #7F1D1D; "
+            "border-radius: 10px; }"
+        )
+        danger_layout = QVBoxLayout(danger_card)
+        danger_layout.addWidget(QLabel("위험 구역 · 실행 후 복구할 수 없습니다"))
+        self.clear_ai_caches_button = QPushButton("🧹 전체 AI 캐시 초기화")
+        self.clear_ai_caches_button.setProperty("variant", "danger")
+        self.clear_ai_caches_button.clicked.connect(self._clear_ai_caches)
+        danger_layout.addWidget(self.clear_ai_caches_button)
+        self.reset_inventory_button = QPushButton("🧹 상품 원장 전체 초기화")
+        self.reset_inventory_button.setProperty("variant", "danger")
+        self.reset_inventory_button.clicked.connect(self._reset_inventory_ledger)
+        danger_layout.addWidget(self.reset_inventory_button)
+        root.addWidget(danger_card)
         root.addStretch(1)
         if not show_vton_controls:
             # Keep the dormant premium try-on widgets and their signals intact

@@ -111,6 +111,7 @@ class BusinessKpiSnapshot:
     hidden_count: int = 0
     recent_revenue_krw: int = 0
     recent_sale_count: int = 0
+    daily_revenue_krw: int = 0
     average_ticket_krw: int = 0
     learned_sale_count: int = 0
     average_days_to_sell: float | None = None
@@ -121,6 +122,12 @@ class BusinessKpiSnapshot:
     peak_count: int = 0
     shoulder_count: int = 0
     off_season_count: int = 0
+    unlisted_count: int = 0
+    platform_count: int = 0
+    platform_selling_count: int = 0
+    platform_hidden_count: int = 0
+    platform_dirty_count: int = 0
+    platform_sold_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +146,7 @@ class ActionSkuSnapshot:
     age_days: int
     views: int
     price_krw: int
+    brand: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +170,7 @@ class MissionControlSnapshot:
     portfolio: tuple[PortfolioTierSnapshot, ...] = ()
     stale_inventory: tuple[ActionSkuSnapshot, ...] = ()
     high_view_inventory: tuple[ActionSkuSnapshot, ...] = ()
+    dirty_inventory: tuple[ActionSkuSnapshot, ...] = ()
     market_warehouse_total: int = 0
     market_warehouse_sold: int = 0
 
@@ -304,7 +313,9 @@ class MissionControlViewModel(QObject):
             channel_health = self._read_channel_health(conn)
             business = self._read_business_kpis(conn, captured_at)
             portfolio = self._read_portfolio(conn)
-            stale_inventory, high_view_inventory = self._read_action_inventory(conn, captured_at)
+            stale_inventory, high_view_inventory, dirty_inventory = self._read_action_inventory(
+                conn, captured_at
+            )
             warehouse = conn.execute(
                 "SELECT COUNT(*) AS total, SUM(status = 'SOLD') AS sold "
                 "FROM market_warehouse_listings;"
@@ -354,6 +365,7 @@ class MissionControlViewModel(QObject):
             portfolio=portfolio,
             stale_inventory=stale_inventory,
             high_view_inventory=high_view_inventory,
+            dirty_inventory=dirty_inventory,
             market_warehouse_total=int(warehouse["total"] or 0),
             market_warehouse_sold=int(warehouse["sold"] or 0),
         )
@@ -435,6 +447,9 @@ class MissionControlViewModel(QObject):
             ), recent_sales AS (
                 SELECT sold_price FROM sold_records
                 WHERE date(sold_at) >= date(?, '-30 day')
+            ), daily_sales AS (
+                SELECT sold_price FROM sold_records
+                WHERE date(sold_at) = date(?)
             ), learned AS (
                 SELECT days_to_sell FROM sold_records
                 WHERE days_to_sell IS NOT NULL
@@ -446,6 +461,7 @@ class MissionControlViewModel(QObject):
                 (SELECT COALESCE(SUM(hidden), 0) FROM inventory) AS hidden_count,
                 (SELECT COALESCE(SUM(sold_price), 0) FROM recent_sales) AS recent_revenue,
                 (SELECT COUNT(*) FROM recent_sales) AS recent_sale_count,
+                (SELECT COALESCE(SUM(sold_price), 0) FROM daily_sales) AS daily_revenue,
                 (SELECT COALESCE(ROUND(AVG(sold_price)), 0)
                     FROM recent_sales) AS average_ticket,
                 (SELECT COUNT(*) FROM sale_outcomes)
@@ -463,9 +479,75 @@ class MissionControlViewModel(QObject):
                 (SELECT COUNT(*) FROM inventory
                     WHERE season_status = 'OFF_SEASON') AS off_season_count;
             """,
-            (month, month, month, month, month, month, captured_at.isoformat()),
+            (
+                month,
+                month,
+                month,
+                month,
+                month,
+                month,
+                captured_at.isoformat(),
+                captured_at.date().isoformat(),
+            ),
         ).fetchone()
         average_days = row["average_days"]
+        lifecycle = conn.execute(
+            """
+            WITH listing_state AS (
+                SELECT l.sku_id,
+                       MAX(CASE WHEN COALESCE(remote_listing_id, '') != ''
+                                      OR listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE')
+                                THEN 1 ELSE 0 END) AS registered,
+                       MAX(CASE WHEN listing_status = 'ACTIVE'
+                                      AND COALESCE(json_extract(s.attributes_json,
+                                          '$.bunjang_hidden'), json_extract(l.channel_payload_json,
+                                          '$.bunjang_hidden'), 0) = 0
+                                THEN 1 ELSE 0 END) AS selling,
+                       MAX(CASE WHEN listing_status = 'DELISTED'
+                                      OR COALESCE(json_extract(s.attributes_json,
+                                          '$.bunjang_hidden'), json_extract(l.channel_payload_json,
+                                          '$.bunjang_hidden'), 0) = 1
+                                THEN 1 ELSE 0 END) AS hidden,
+                       MAX(CASE WHEN error_detail != '' OR listing_status = 'RECONCILE_REQUIRED'
+                                THEN 1 ELSE 0 END) AS error
+                FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
+                WHERE l.channel_code = 'bunjang' GROUP BY l.sku_id
+            ), lifecycle AS (
+                SELECT s.sku_id, s.state, COALESCE(l.registered, 0) AS registered,
+                       COALESCE(l.selling, 0) AS selling,
+                       COALESCE(l.hidden, 0) AS hidden,
+                       COALESCE(l.error, 0) AS error,
+                       CASE WHEN COALESCE(json_extract(s.attributes_json,
+                                    '$.bunjang_sync_dirty'), 0) = 1
+                                  OR COALESCE(json_array_length(json_extract(s.attributes_json,
+                                    '$.bunjang_dirty_fields')), 0) > 0
+                                  OR EXISTS (
+                                    SELECT 1 FROM channel_listings AS listing
+                                    WHERE listing.sku_id = s.sku_id
+                                      AND listing.channel_code = 'bunjang'
+                                      AND listing.last_synced_at IS NULL
+                                  ) THEN 1 ELSE 0 END AS dirty
+                FROM skus AS s LEFT JOIN listing_state AS l ON l.sku_id = s.sku_id
+            )
+            SELECT
+                SUM(CASE WHEN state IN ('SOURCED', 'PHOTOGRAPHED', 'ANALYZED')
+                              AND registered = 0 THEN 1 ELSE 0 END) AS unlisted_count,
+                SUM(registered) AS platform_count,
+                SUM(CASE WHEN registered = 1 AND state != 'SOLD' AND selling = 1
+                              AND hidden = 0 AND error = 0 THEN 1 ELSE 0 END) AS selling_count,
+                SUM(CASE WHEN registered = 1 AND hidden = 1 AND state != 'SOLD'
+                              THEN 1 ELSE 0 END) AS hidden_count,
+                SUM(CASE WHEN registered = 1 AND dirty = 1 AND error = 0
+                              AND state != 'SOLD' THEN 1 ELSE 0 END) AS dirty_count,
+                SUM(CASE WHEN registered = 1 AND (state = 'SOLD' OR EXISTS (
+                    SELECT 1 FROM channel_listings AS sold_listing
+                    WHERE sold_listing.sku_id = lifecycle.sku_id
+                      AND sold_listing.channel_code = 'bunjang'
+                      AND sold_listing.listing_status = 'SOLD_HERE'
+                )) THEN 1 ELSE 0 END) AS sold_count
+            FROM lifecycle;
+            """
+        ).fetchone()
         return BusinessKpiSnapshot(
             inventory_count=int(row["inventory_count"]),
             inventory_value_krw=int(row["inventory_value"]),
@@ -473,6 +555,7 @@ class MissionControlViewModel(QObject):
             hidden_count=int(row["hidden_count"]),
             recent_revenue_krw=int(row["recent_revenue"]),
             recent_sale_count=int(row["recent_sale_count"]),
+            daily_revenue_krw=int(row["daily_revenue"]),
             average_ticket_krw=int(row["average_ticket"]),
             learned_sale_count=int(row["learned_count"]),
             average_days_to_sell=float(average_days) if average_days is not None else None,
@@ -483,6 +566,12 @@ class MissionControlViewModel(QObject):
             peak_count=int(row["peak_count"]),
             shoulder_count=int(row["shoulder_count"]),
             off_season_count=int(row["off_season_count"]),
+            unlisted_count=int(lifecycle["unlisted_count"] or 0),
+            platform_count=int(lifecycle["platform_count"] or 0),
+            platform_selling_count=int(lifecycle["selling_count"] or 0),
+            platform_hidden_count=int(lifecycle["hidden_count"] or 0),
+            platform_dirty_count=int(lifecycle["dirty_count"] or 0),
+            platform_sold_count=int(lifecycle["sold_count"] or 0),
         )
 
     @staticmethod
@@ -521,7 +610,11 @@ class MissionControlViewModel(QObject):
     @staticmethod
     def _read_action_inventory(
         conn: sqlite3.Connection, captured_at: datetime
-    ) -> tuple[tuple[ActionSkuSnapshot, ...], tuple[ActionSkuSnapshot, ...]]:
+    ) -> tuple[
+        tuple[ActionSkuSnapshot, ...],
+        tuple[ActionSkuSnapshot, ...],
+        tuple[ActionSkuSnapshot, ...],
+    ]:
         rows = conn.execute(
             """
             WITH ranked_listing AS (
@@ -532,7 +625,7 @@ class MissionControlViewModel(QObject):
                 ) AS row_number
                 FROM channel_listings AS l WHERE channel_code = 'bunjang'
             ), base AS (
-                SELECT s.sku_id, s.title, s.base_list_price_krw,
+                SELECT s.sku_id, s.title, s.brand, s.base_list_price_krw,
                        COALESCE(l.remote_listing_id, '') AS pid,
                        COALESCE(
                            CAST(json_extract(s.attributes_json,
@@ -540,28 +633,42 @@ class MissionControlViewModel(QObject):
                            CAST(json_extract(l.channel_payload_json,
                                '$.bunjang_views') AS INTEGER), 0
                        ) AS views,
-                       CAST(MAX(0, julianday(?) - julianday(COALESCE(
+                        CAST(MAX(0, julianday(?) - julianday(COALESCE(
                            json_extract(l.channel_payload_json,
                                '$.bunjang_registered_at'),
                            json_extract(s.attributes_json,
                                '$.bunjang_registered_at'),
-                           l.published_at, s.first_listed_at))) AS INTEGER) AS age_days
-                FROM skus AS s LEFT JOIN ranked_listing AS l
-                    ON l.sku_id = s.sku_id AND l.row_number = 1
-                WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
+                            l.published_at, s.first_listed_at))) AS INTEGER) AS age_days,
+                        CASE WHEN COALESCE(l.error_detail, '') = ''
+                                  AND l.listing_status != 'RECONCILE_REQUIRED'
+                                  AND (COALESCE(json_extract(s.attributes_json,
+                                      '$.bunjang_sync_dirty'), 0) = 1
+                                  OR COALESCE(json_array_length(json_extract(s.attributes_json,
+                                      '$.bunjang_dirty_fields')), 0) > 0
+                                  OR l.last_synced_at IS NULL) THEN 1 ELSE 0 END AS dirty
+                 FROM skus AS s LEFT JOIN ranked_listing AS l
+                     ON l.sku_id = s.sku_id AND l.row_number = 1
+                 WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
+                   AND (COALESCE(l.remote_listing_id, '') != ''
+                        OR l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE'))
             ), stale AS (
                 SELECT 'STALE' AS kind, * FROM base WHERE age_days > 0
                 ORDER BY age_days DESC, sku_id LIMIT 5
             ), high_views AS (
                 SELECT 'VIEWS' AS kind, * FROM base WHERE views > 0
                 ORDER BY views DESC, age_days DESC, sku_id LIMIT 5
+            ), dirty AS (
+                SELECT 'DIRTY' AS kind, * FROM base WHERE dirty = 1
+                ORDER BY age_days DESC, sku_id LIMIT 5
             )
-            SELECT * FROM stale UNION ALL SELECT * FROM high_views;
+            SELECT * FROM stale UNION ALL SELECT * FROM high_views
+            UNION ALL SELECT * FROM dirty;
             """,
             (captured_at.isoformat(),),
         ).fetchall()
         stale: list[ActionSkuSnapshot] = []
         views: list[ActionSkuSnapshot] = []
+        dirty_items: list[ActionSkuSnapshot] = []
         for row in rows:
             item = ActionSkuSnapshot(
                 sku_id=str(row["sku_id"]),
@@ -570,9 +677,17 @@ class MissionControlViewModel(QObject):
                 age_days=int(row["age_days"] or 0),
                 views=int(row["views"] or 0),
                 price_krw=int(row["base_list_price_krw"] or 0),
+                brand=str(row["brand"] or ""),
             )
-            (stale if row["kind"] == "STALE" else views).append(item)
-        return tuple(stale), tuple(views)
+            target = (
+                stale
+                if row["kind"] == "STALE"
+                else views
+                if row["kind"] == "VIEWS"
+                else dirty_items
+            )
+            target.append(item)
+        return tuple(stale), tuple(views), tuple(dirty_items)
 
     @staticmethod
     def _read_channel_health(

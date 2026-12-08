@@ -32,12 +32,14 @@ def test_matrix_timer_guard_skips_hidden_tab_and_busy_work(
         assert reloads == []
 
         window._select_view(1)  # 상품 통합 관리
-        window._refresh_matrix_if_idle()
+        # Opening the screen loads immediately; the timer may then refresh it.
         assert len(reloads) == 1
+        window._refresh_matrix_if_idle()
+        assert len(reloads) == 2
 
         monkeypatch.setattr(window.studio, "has_running_task", lambda: True)
         window._refresh_matrix_if_idle()
-        assert len(reloads) == 1
+        assert len(reloads) == 2
     finally:
         monkeypatch.setattr(window.studio, "has_running_task", lambda: False)
         window.close()

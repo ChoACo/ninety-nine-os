@@ -1,4 +1,4 @@
-"""Single-query read model for the Bunjang inventory matrix."""
+"""Paginated read model for Bunjang inventory management."""
 
 from __future__ import annotations
 
@@ -61,6 +61,10 @@ class InventoryMatrixFilters:
     gender: str = "ALL"
     category: str = "ALL"
     age: str = "ALL"
+    operating_status: str = "ALL"
+
+
+PAGE_SIZE = 50
 
 
 def _as_object(value: object) -> dict[str, Any]:
@@ -100,7 +104,7 @@ def _date_value(value: object) -> date | None:
 
 
 class InventoryMatrixRepository:
-    """Fetch all matrix rows using one joined SQLite read (no per-SKU lookups)."""
+    """Fetch filtered matrix pages and total counts without per-SKU lookups."""
 
     def __init__(self, db: LedgerDatabase) -> None:
         self._db = db
@@ -112,15 +116,47 @@ class InventoryMatrixRepository:
         now: datetime | None = None,
         include_terminal: bool = False,
         sku_ids: Sequence[str] | None = None,
+        page: int | None = None,
+        page_size: int = PAGE_SIZE,
     ) -> list[InventoryMatrixRow]:
+        rows, _total = self.list_page(
+            filters,
+            now=now,
+            include_terminal=include_terminal,
+            sku_ids=sku_ids,
+            page=page,
+            page_size=page_size,
+        )
+        return rows
+
+    def list_page(
+        self,
+        filters: InventoryMatrixFilters | None = None,
+        *,
+        now: datetime | None = None,
+        include_terminal: bool = False,
+        sku_ids: Sequence[str] | None = None,
+        page: int | None = 1,
+        page_size: int = PAGE_SIZE,
+    ) -> tuple[list[InventoryMatrixRow], int]:
+        """Return one database-paginated page and the matching total row count."""
         options = filters or InventoryMatrixFilters()
+        if page is not None and page < 1:
+            raise ValueError("page must be >= 1")
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1")
         captured = now or kst_now()
         if captured.tzinfo is None:
             captured = captured.replace(tzinfo=KST)
         today = captured.astimezone(KST).date()
-        clauses = ["(l.channel_code = 'bunjang' OR l.channel_code IS NULL)"]
+        clauses = [
+            "l.channel_code = 'bunjang'",
+            "(COALESCE(l.remote_listing_id, '') != '' "
+            "OR l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE') "
+            "OR (s.state = 'SOLD' AND l.listing_id IS NOT NULL))",
+        ]
         if not include_terminal:
-            clauses.append("s.state NOT IN ('SOLD', 'LIQUIDATED')")
+            clauses.append("s.state != 'LIQUIDATED'")
         search = options.search.strip()
         params: list[object] = []
         if sku_ids is not None:
@@ -128,7 +164,7 @@ class InventoryMatrixRepository:
                 dict.fromkeys(str(sku_id) for sku_id in sku_ids if str(sku_id))
             )
             if not requested:
-                return []
+                return [], 0
             placeholders = ",".join("?" for _ in requested)
             clauses.append(f"s.sku_id IN ({placeholders})")
             params.extend(requested)
@@ -191,6 +227,66 @@ class InventoryMatrixRepository:
                 "(COALESCE(l.error_detail, '') != '' OR l.listing_status = 'RECONCILE_REQUIRED')"
             )
 
+        if options.operating_status == "VISIBLE":
+            clauses.append(
+                "l.listing_status = 'ACTIVE' AND COALESCE("
+                "json_extract(s.attributes_json, '$.bunjang_hidden'), "
+                "json_extract(l.channel_payload_json, '$.bunjang_hidden'), 0) = 0"
+            )
+        elif options.operating_status == "HIDDEN":
+            clauses.append(
+                "(l.listing_status = 'DELISTED' OR COALESCE("
+                "json_extract(s.attributes_json, '$.bunjang_hidden'), "
+                "json_extract(l.channel_payload_json, '$.bunjang_hidden'), 0) = 1)"
+            )
+        elif options.operating_status == "DIRTY":
+            clauses.append(
+                "(COALESCE(json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0) = 1 "
+                "OR COALESCE(json_array_length(json_extract(s.attributes_json, "
+                "'$.bunjang_dirty_fields')), 0) > 0 OR l.last_synced_at IS NULL) "
+                "AND COALESCE(l.error_detail, '') = '' "
+                "AND l.listing_status != 'RECONCILE_REQUIRED'"
+            )
+        elif options.operating_status == "SOLD":
+            clauses.append("(s.state = 'SOLD' OR l.listing_status = 'SOLD_HERE')")
+
+        if options.season != "ALL":
+            month = today.month
+            season_expr = (
+                "CASE "
+                f"WHEN (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'WINTER' AND {month} IN (12, 1, 2)) "
+                f"OR (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'SUMMER' AND {month} IN (6, 7, 8)) "
+                f"OR (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'SPRING_FALL' AND {month} IN (3, 4, 9, 10)) "
+                "THEN 'PEAK' "
+                f"WHEN (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'WINTER' AND {month} IN (3, 11)) "
+                f"OR (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'SUMMER' AND {month} IN (5, 9)) "
+                f"OR (upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                f"'ALL_SEASON')) = 'SPRING_FALL' AND {month} IN (2, 5, 8, 11)) "
+                "THEN 'SHOULDER' "
+                "WHEN upper(COALESCE(json_extract(s.attributes_json, '$.garment_season'), "
+                "'ALL_SEASON')) IN ('WINTER', 'SUMMER', 'SPRING_FALL') "
+                "THEN 'OFF_SEASON' ELSE 'SHOULDER' END"
+            )
+            clauses.append(f"({season_expr}) = ?")
+            params.append(options.season.upper())
+        if options.age != "ALL":
+            thresholds = {"7+": 7, "14+": 14, "30+": 30}
+            minimum_days = thresholds.get(options.age)
+            if minimum_days is None:
+                raise ValueError(f"지원하지 않는 경과일 필터: {options.age}")
+            registered_expr = (
+                "COALESCE(json_extract(l.channel_payload_json, '$.bunjang_registered_at'), "
+                "json_extract(s.attributes_json, '$.bunjang_registered_at'), "
+                "l.published_at, s.first_listed_at, s.sourced_at)"
+            )
+            clauses.append(f"julianday(?) - julianday({registered_expr}) >= ?")
+            params.extend((today.isoformat(), minimum_days))
+
         sql = f"""
             WITH ranked_listing AS (
                 SELECT l.*,
@@ -221,11 +317,41 @@ class InventoryMatrixRepository:
             LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
             LEFT JOIN ranked_media AS m ON m.sku_id = s.sku_id AND m.row_number = 1
             WHERE {" AND ".join(clauses)}
-            ORDER BY COALESCE(l.published_at, s.first_listed_at, s.sourced_at) DESC,
-                     s.sku_code ASC;
+             ORDER BY COALESCE(l.published_at, s.first_listed_at, s.sourced_at) DESC,
+                      s.sku_code ASC
+             {"LIMIT ? OFFSET ?" if page is not None else ""};
         """
         with self._db.read_connection() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            owns_snapshot = not conn.in_transaction
+            if owns_snapshot:
+                conn.execute("BEGIN;")
+            count_sql = f"""
+                WITH ranked_listing AS (
+                    SELECT l.*, ROW_NUMBER() OVER (
+                        PARTITION BY l.sku_id
+                        ORDER BY CASE l.listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                                 l.updated_at DESC, l.listing_id
+                    ) AS row_number
+                    FROM channel_listings AS l WHERE l.channel_code = 'bunjang'
+                )
+                SELECT COUNT(*) AS total
+                FROM skus AS s
+                JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+                WHERE {" AND ".join(clauses)};
+            """
+            try:
+                total = int(conn.execute(count_sql, params).fetchone()["total"])
+                query_params = list(params)
+                if page is not None:
+                    query_params.extend((page_size, (page - 1) * page_size))
+                rows = conn.execute(sql, query_params).fetchall()
+            except Exception:
+                if owns_snapshot:
+                    conn.execute("ROLLBACK;")
+                raise
+            else:
+                if owns_snapshot:
+                    conn.execute("COMMIT;")
         result: list[InventoryMatrixRow] = []
         for row in rows:
             attributes = _as_object(row["attributes_json"])
@@ -306,17 +432,7 @@ class InventoryMatrixRepository:
                     lock_version=int(row["lock_version"]),
                 )
             )
-        if options.season != "ALL":
-            result = [item for item in result if item.season_status == options.season.upper()]
-        if options.age == "ALL":
-            return result
-        thresholds = {"7+": 7, "14+": 14, "30+": 30}
-        if options.age not in thresholds:
-            raise ValueError(f"지원하지 않는 경과일 필터: {options.age}")
-        minimum_days = thresholds[options.age]
-        return [
-            item for item in result if item.age_days is not None and item.age_days >= minimum_days
-        ]
+        return result, total
 
 
-__all__ = ["InventoryMatrixFilters", "InventoryMatrixRepository", "InventoryMatrixRow"]
+__all__ = ["PAGE_SIZE", "InventoryMatrixFilters", "InventoryMatrixRepository", "InventoryMatrixRow"]

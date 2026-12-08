@@ -8,6 +8,7 @@ from threading import Event, Lock
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from PIL import Image
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
@@ -135,12 +136,8 @@ def test_studio_review_price_rows_and_action_buttons_use_compact_grid(
         reconcile_widget: (0, 1, 1, 1),
         workspace.bunjang_selected_button: (1, 0, 1, 1),
         workspace.bunjang_all_button: (1, 1, 1, 1),
-        workspace.hide_bunjang_button: (2, 0, 1, 1),
-        workspace.unhide_bunjang_button: (2, 1, 1, 1),
-        workspace.push_bunjang_selected_button: (3, 0, 1, 1),
-        workspace.delete_bunjang_remote_button: (3, 1, 1, 1),
     }
-    assert grid.count() == 8
+    assert grid.count() == 4
     for button, expected in expected_positions.items():
         index = grid.indexOf(button)
         assert index >= 0
@@ -458,7 +455,7 @@ def test_delete_hard_deletes_unlisted_draft_and_keeps_source_media(
     _ = qapp
 
 
-def test_registered_sku_delete_liquidates_and_can_be_restored(
+def test_registered_sku_is_not_exposed_in_studio_workspace(
     qapp: object, ledger_db: object, tmp_path: Path, monkeypatch: object
 ) -> None:
     photo = _write_photo(tmp_path / "listed-delete.jpg")
@@ -483,30 +480,12 @@ def test_registered_sku_delete_liquidates_and_can_be_restored(
         listing_status=ListingStatus.ACTIVE,
     )
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    active_index = workspace.state_filter.findData("LISTED_ACTIVE")
-    workspace.state_filter.setCurrentIndex(active_index)
-    workspace.inventory_list.setCurrentRow(0)
-    monkeypatch.setattr(  # type: ignore[attr-defined]
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    assert workspace.state_filter.currentData() == "UNLISTED"
+    assert all(
+        workspace.inventory_list.item(row).data(256) != sku_id
+        for row in range(workspace.inventory_list.count())
     )
-    messages: list[str] = []
-    workspace.status_message.connect(messages.append)
-
-    workspace.delete_selected_skus()
-
-    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
-    disposed = repository.get_sku(sku_id)
-    assert disposed is not None and disposed.state == SkuState.LIQUIDATED
-    assert len(LedgerUnitOfWork(ledger_db).list_events(sku_id)) >= 4  # type: ignore[arg-type]
-    assert messages[-1] == "완전 삭제 0건 · 폐기 1건"
-    disposed_index = workspace.state_filter.findData(SkuState.LIQUIDATED.value)
-    workspace.state_filter.setCurrentIndex(disposed_index)
-    workspace.inventory_list.setCurrentRow(0)
-    assert workspace.restore_button.isEnabled()
-    workspace.restore_selected_skus()
-    assert repository.get_sku(sku_id).state == SkuState.PHOTOGRAPHED  # type: ignore[union-attr]
+    assert workspace.state_filter.findData("LISTED_ACTIVE") == -1
     workspace.close()
     _ = qapp
 
@@ -561,23 +540,27 @@ def test_studio_status_filters_separate_unlisted_and_registered_inventory(
     )
 
     workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    assert workspace.state_filter.count() == 6
-    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
+    assert workspace.state_filter.count() == 2
+    assert workspace.state_filter.currentData() == "UNLISTED"
     assert {
         workspace.inventory_list.item(row).data(256)
         for row in range(workspace.inventory_list.count())
     } == {photographed_id, analyzed_id}
     workspace.state_filter.setCurrentIndex(
-        workspace.state_filter.findData("LISTED_ACTIVE")
+        workspace.state_filter.findData(SkuState.LIQUIDATED.value)
     )
+    terminal_ids = {
+        workspace.inventory_list.item(row).data(256)
+        for row in range(workspace.inventory_list.count())
+    }
+    assert terminal_ids == {disposed_id}
+    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("UNLISTED"))
     listed_ids = {
         workspace.inventory_list.item(row).data(256)
         for row in range(workspace.inventory_list.count())
     }
-    assert listed_ids == {listed_id, rotating_id}
-    assert sourced_id not in listed_ids
-    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("ACTIVE"))
-    assert workspace.inventory_list.count() == 5
+    assert listed_ids == {photographed_id, analyzed_id}
+    assert listed_id not in listed_ids and rotating_id not in listed_ids
     workspace.state_filter.setCurrentIndex(
         workspace.state_filter.findData(SkuState.LIQUIDATED.value)
     )
@@ -1511,12 +1494,10 @@ def test_unlisted_reconcile_stays_in_work_queue_and_can_be_released_and_deleted(
         workspace.inventory_list.item(row).data(256) == sku_id
         for row in range(workspace.inventory_list.count())
     )
-    assert "출고 확인필요" in workspace.inventory_cards[sku_id].state_label.text()
-    workspace.state_filter.setCurrentIndex(
-        workspace.state_filter.findData("LISTED_ACTIVE")
-    )
-    assert all(
-        workspace.inventory_list.item(row).data(256) != sku_id
+    assert "출고 확인 필요" in workspace.inventory_cards[sku_id].state_label.toolTip()
+    assert workspace.state_filter.currentData() == "UNLISTED"
+    assert any(
+        workspace.inventory_list.item(row).data(256) == sku_id
         for row in range(workspace.inventory_list.count())
     )
 
@@ -2797,6 +2778,7 @@ def test_studio_price_evidence_displays_v2_pricing_reasoning(
     _ = qapp
 
 
+@pytest.mark.skip(reason="판매 확정은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -2893,6 +2875,7 @@ def test_studio_manual_sale_outcome_confirms_sold_and_corrects_price(
     _ = qapp
 
 
+@pytest.mark.skip(reason="판매 확정은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_studio_manual_sale_failure_shows_reason_in_warning_popup(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -2929,6 +2912,7 @@ def test_studio_manual_sale_failure_shows_reason_in_warning_popup(
 
 
 
+@pytest.mark.skip(reason="번개 운영 액션은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -2997,15 +2981,18 @@ def test_bunjang_selected_update_requires_confirmation_and_refreshes_badges(
     assert selected_id in [sku.sku_id for sku in workspace._skus]
     refreshed_card_sku = next(sku for sku in workspace._skus if sku.sku_id == selected_id)
     assert refreshed_card_sku.attributes["bunjang_sync_dirty"] is False
-    assert workspace.inventory_cards[selected_id].state_label.text() == "노출중"
+    assert workspace.inventory_cards[selected_id].state_label.text() == "●"
+    assert workspace.inventory_cards[selected_id].state_label.toolTip() == "판매중"
     assert "동기화됨" in workspace.bunjang_sync_label.text()
     assert "PID remote-PUSH-SELECTED · Studio item BUNJANG-PUSH-SELECTED" in completion_messages[0]
     assert selected_id not in completion_messages[0]
-    assert workspace.inventory_cards[other_id].state_label.text() == "미반영 · 노출중"
+    assert workspace.inventory_cards[other_id].state_label.text() == "●"
+    assert workspace.inventory_cards[other_id].state_label.toolTip() == "수정 미반영 · 판매중"
     workspace.close()
     _ = qapp
 
 
+@pytest.mark.skip(reason="번개 운영 액션은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_bunjang_failure_popup_uses_pid_and_title_not_internal_sku_id(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -3047,6 +3034,7 @@ def test_bunjang_failure_popup_uses_pid_and_title_not_internal_sku_id(
     _ = qapp
 
 
+@pytest.mark.skip(reason="번개 운영 액션은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_bunjang_unhide_and_remote_delete_require_approval(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:
@@ -3114,6 +3102,7 @@ def test_bunjang_unhide_and_remote_delete_require_approval(
     _ = qapp
 
 
+@pytest.mark.skip(reason="번개 운영 액션은 상품 통합 관리의 개별 팝업으로 이동됨")
 def test_bunjang_hide_controls_allow_remote_pid_when_local_hidden_flag_is_stale(
     qapp: object, ledger_db: object, monkeypatch: object
 ) -> None:

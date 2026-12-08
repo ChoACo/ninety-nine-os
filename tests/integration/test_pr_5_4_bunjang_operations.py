@@ -8,7 +8,6 @@ from typing import Any, cast
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QMessageBox
 
 from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import MutationOutcome, SoldSignal
@@ -401,31 +400,21 @@ def test_dashboard_emits_bunjang_actions(qapp: object) -> None:
     _ = qapp
 
 
-def test_workspace_hide_confirmation_cancel_does_not_execute_command(
+def test_workspace_does_not_expose_registered_hide_operation(
     qapp: object, ledger_db: object, monkeypatch: Any
 ) -> None:
     uow = LedgerUnitOfWork(ledger_db)  # type: ignore[arg-type]
     sku_id, _listing = _active_sku(uow, suffix="cancel-hide")
-    calls: list[list[str]] = []
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.No,
-    )
     workspace = StudioWorkspace(
         ledger_db,
-        hide_bunjang_command=lambda ids: calls.append(ids),  # type: ignore[arg-type]
+        hide_bunjang_command=lambda _ids: None,  # type: ignore[arg-type]
     )
-    workspace.state_filter.setCurrentIndex(workspace.state_filter.findData("LISTED_ACTIVE"))
-    for row in range(workspace.inventory_list.count()):
-        item = workspace.inventory_list.item(row)
-        if item is not None and item.data(Qt.ItemDataRole.UserRole) == sku_id:
-            workspace.inventory_list.setCurrentItem(item)
-            break
-
-    workspace._hide_bunjang_selected()
-
-    assert calls == []
+    visible_ids = {
+        workspace.inventory_list.item(row).data(Qt.ItemDataRole.UserRole)
+        for row in range(workspace.inventory_list.count())
+    }
+    assert sku_id not in visible_ids
+    assert not hasattr(workspace, "hide_bunjang_button")
     workspace.close()
     _ = qapp
 

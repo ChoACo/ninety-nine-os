@@ -22,6 +22,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QCloseEvent,
+    QColor,
     QImage,
     QImageReader,
     QKeySequence,
@@ -35,6 +36,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QProgressBar,
@@ -47,9 +49,16 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.domain.entities import KST
-from nnos.hud.theme import DARK_MONOCHROME_QSS
+from nnos.hud.theme import (
+    DARK_MONOCHROME_QSS,
+    SUCCESS,
+    WARNING,
+    status_color,
+    status_label,
+)
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import (
+    PAGE_SIZE,
     InventoryMatrixFilters,
     InventoryMatrixRepository,
     InventoryMatrixRow,
@@ -63,8 +72,8 @@ _HEADERS = (
     "브랜드",
     "카테고리",
     "성별/사이즈",
-    "등급",
-    "상태",
+    "3-Tier · 등급",
+    "상품 상태",
     "시즌",
     "현재가",
     "AI추천가",
@@ -184,6 +193,21 @@ class InventoryTableModel(QAbstractTableModel):
         column = index.column()
         if role == Qt.ItemDataRole.UserRole:
             return self._sort_value(row, column)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if column == 6:
+                return QColor(status_color(row.gender_target))
+            if column == 7:
+                return QColor(status_color(row.market_tier))
+            if column == 8:
+                return QColor(status_color(row.sku_state))
+            if column == 9:
+                return QColor(status_color(row.season_status))
+            if column == 11 and row.ai_price_krw is not None and row.price_krw > 0:
+                difference = (row.ai_price_krw - row.price_krw) / row.price_krw
+                if abs(difference) >= 0.20:
+                    return QColor(SUCCESS if difference > 0 else WARNING)
+            if column == 13:
+                return QColor(status_color(row.sync_status))
         if column == 0 and role == Qt.ItemDataRole.CheckStateRole:
             return Qt.CheckState.Checked if row.sku_id in self._checked else Qt.CheckState.Unchecked
         if column == 1 and role == Qt.ItemDataRole.DecorationRole and row.thumbnail_path:
@@ -199,19 +223,31 @@ class InventoryTableModel(QAbstractTableModel):
             row.title,
             row.brand or "—",
             row.category,
-            f"{row.gender_target} / {row.size}",
-            row.visual_grade,
-            row.sku_state,
-            row.season_status,
+            f"{status_label(row.gender_target)} / {row.size}",
+            f"{status_label(row.market_tier)} · {status_label(row.visual_grade)}",
+            status_label(row.sku_state),
+            status_label(row.season_status),
             f"{row.price_krw:,}원",
-            f"{row.ai_price_krw:,}원" if row.ai_price_krw is not None else "—",
-            "숨김" if row.hidden is True else "노출" if row.hidden is False else "미확인",
-            row.sync_status,
+            self._ai_price_text(row),
+            "숨김" if row.hidden is True else "판매중" if row.hidden is False else "미확인",
+            status_label(row.sync_status),
             f"{row.registered_at or '미등록'} "
             f"({row.age_days if row.age_days is not None else '—'}일)",
             self._views_text(row),
         )
         return values[column]
+
+    @staticmethod
+    def _ai_price_text(row: InventoryMatrixRow) -> str:
+        if row.ai_price_krw is None:
+            return "—"
+        if row.price_krw <= 0:
+            return f"{row.ai_price_krw:,}원"
+        difference = (row.ai_price_krw - row.price_krw) / row.price_krw
+        if abs(difference) < 0.20:
+            return f"{row.ai_price_krw:,}원"
+        marker = "▲" if difference > 0 else "▼"
+        return f"{row.ai_price_krw:,}원 {marker} {difference:+.0%}"
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         if not index.isValid():
@@ -369,8 +405,11 @@ class _MatrixTask(QThread):
 class InventoryMatrixView(QWidget):
     """Inventory matrix screen with debounced filters and worker-backed actions."""
 
-    open_in_studio_requested = pyqtSignal(str, arguments=())
+    open_integrated_requested = pyqtSignal(str, arguments=())
+    optimization_requested = pyqtSignal(arguments=())
     skus_changed = pyqtSignal(object, arguments=())
+    task_progress = pyqtSignal(int, int, str, arguments=())
+    task_finished = pyqtSignal(arguments=())
 
     def __init__(
         self, db: LedgerDatabase, runtime: object | None = None, parent: QWidget | None = None
@@ -380,6 +419,9 @@ class InventoryMatrixView(QWidget):
         self._runtime = runtime
         self._task: _MatrixTask | None = None
         self._task_action = ""
+        self._reload_pending = False
+        self._page = 1
+        self._total_rows = 0
         self._filter_widgets: dict[str, QComboBox] = {}
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
@@ -406,34 +448,17 @@ class InventoryMatrixView(QWidget):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(200)
         search_line.textChanged.connect(self._debounce.start)
-        self._debounce.timeout.connect(self.reload)
+        self._debounce.timeout.connect(self._filters_changed)
         first_bar.addWidget(self.search, 3)
-        self._add_filter(first_bar, "visibility", "노출", ("ALL", "VISIBLE", "HIDDEN"))
-        self._add_filter(first_bar, "sync", "동기화", ("ALL", "SYNCED", "DIRTY", "ERROR"))
         self._add_filter(
             first_bar,
-            "market_tier",
-            "3-Tier",
-            ("ALL", "NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"),
-        )
-        self._add_filter(
-            first_bar,
-            "visual_grade",
-            "시각 등급",
-            ("ALL", "S", "A+", "A", "B", "C"),
-        )
-        self._add_filter(
-            first_bar,
-            "season",
-            "시즌",
-            ("ALL", "PEAK", "SHOULDER", "OFF_SEASON"),
+            "operating_status",
+            "플랫폼 상태",
+            ("ALL", "VISIBLE", "HIDDEN", "DIRTY", "SOLD"),
         )
         root.addLayout(first_bar)
 
         second_bar = QHBoxLayout()
-        self._add_filter(second_bar, "gender", "성별", ("ALL", "MEN", "WOMEN", "UNISEX", "KIDS"))
-        self._add_filter(second_bar, "category", "카테고리", ("ALL",))
-        self._add_filter(second_bar, "age", "경과일", ("ALL", "7+", "14+", "30+"))
         clear_button = QPushButton("필터 초기화")
         clear_button.clicked.connect(self.reset_filters)
         second_bar.addWidget(clear_button)
@@ -472,8 +497,9 @@ class InventoryMatrixView(QWidget):
         self.table.setColumnWidth(3, 270)
         self.table.setColumnWidth(14, 170)
         self.table.setColumnWidth(15, 180)
-        self.table.doubleClicked.connect(self._open_studio)
+        self.table.doubleClicked.connect(self._open_integrated_dialog)
         horizontal_header.sectionClicked.connect(self._header_section_clicked)
+        horizontal_header.sortIndicatorChanged.connect(self._sorting_changed)
         self._select_all_shortcut = QShortcut(
             QKeySequence(QKeySequence.StandardKey.SelectAll), self
         )
@@ -486,6 +512,27 @@ class InventoryMatrixView(QWidget):
         self.proxy.rowsRemoved.connect(self._update_count)
         root.addWidget(self.table, 1)
 
+        pagination = QHBoxLayout()
+        self.first_page_button = QPushButton("⏮ 처음")
+        self.first_page_button.clicked.connect(lambda: self._go_to_page(1))
+        self.previous_page_button = QPushButton("◀ 이전")
+        self.previous_page_button.clicked.connect(lambda: self._go_to_page(self._page - 1))
+        self.page_label = QLabel("0 / 0 페이지 (총 0벌 중 0~0)")
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_page_button = QPushButton("다음 ▶")
+        self.next_page_button.clicked.connect(lambda: self._go_to_page(self._page + 1))
+        self.last_page_button = QPushButton("끝 ⏭")
+        self.last_page_button.clicked.connect(lambda: self._go_to_page(self._page_count()))
+        for button in (
+            self.first_page_button,
+            self.previous_page_button,
+            self.page_label,
+            self.next_page_button,
+            self.last_page_button,
+        ):
+            pagination.addWidget(button, 1 if button is self.page_label else 0)
+        root.addLayout(pagination)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -493,12 +540,17 @@ class InventoryMatrixView(QWidget):
         root.addWidget(self.progress)
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
-        self._add_action(actions, "👁 일괄 숨김해제", lambda ids: self._run_hidden(ids, False))
-        self._add_action(actions, "🙈 일괄 상품숨김", lambda ids: self._run_hidden(ids, True))
-        self._add_action(actions, "🚀 일괄 번개 수정반영", self._run_push)
-        self._add_action(actions, "✨ 일괄 AI 재분석", self._run_analysis)
-        self._add_action(actions, "💰 일괄 가격조정", self._run_price_adjustment)
-        self._add_action(actions, "🗑 일괄 원격삭제", self._run_delete)
+        sync_button = QPushButton("🔄 번개 리스트 동기화")
+        sync_button.clicked.connect(self._sync_bunjang_list)
+        actions.addWidget(sync_button)
+        self._add_action(actions, "📤 선택 번개 수정 반영", self._run_push)
+        self._add_action(actions, "👁 선택 숨김", lambda ids: self._run_hidden(ids, True))
+        self._add_action(actions, "👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False))
+        self._add_action(actions, "💰 판매 확정", self._run_sale)
+        self._add_action(actions, "🗑 선택 원격 삭제", self._run_delete)
+        optimization_button = QPushButton("📊 가격·노출 관리")
+        optimization_button.clicked.connect(self.optimization_requested.emit)
+        actions.addWidget(optimization_button)
         root.addLayout(actions)
 
     def _add_filter(
@@ -514,17 +566,18 @@ class InventoryMatrixView(QWidget):
             combo.addItem("ALL", "ALL")
         else:
             labels = {
-                "ALL": "전체",
-                "VISIBLE": "노출중",
+                "ALL": "전체 연동" if key == "operating_status" else "전체",
+                "VISIBLE": "판매중",
                 "HIDDEN": "숨김",
-                "SYNCED": "반영완료",
-                "DIRTY": "미반영",
+                "DIRTY": "수정 미반영",
+                "SOLD": "판매완료",
+                "SYNCED": "동기화됨",
                 "ERROR": "오류",
                 "NON_MAINSTREAM": "비주류",
                 "MAINSTREAM": "주류",
                 "HIGH_END": "고가",
                 "PEAK": "제철",
-                "SHOULDER": "간절기",
+                "SHOULDER": "환절기",
                 "OFF_SEASON": "역시즌",
                 "7+": "7일+",
                 "14+": "14일+",
@@ -532,7 +585,7 @@ class InventoryMatrixView(QWidget):
             }
             for item in options:
                 combo.addItem(labels.get(item, item), item)
-        combo.currentIndexChanged.connect(self.reload)
+        combo.currentIndexChanged.connect(self._filters_changed)
         self._filter_widgets[key] = combo
         layout.addWidget(QLabel(label))
         layout.addWidget(combo)
@@ -541,6 +594,10 @@ class InventoryMatrixView(QWidget):
         self, layout: QHBoxLayout, text: str, callback: Callable[[tuple[str, ...]], None]
     ) -> None:
         button = QPushButton(text)
+        button.setProperty(
+            "variant",
+            "danger" if "삭제" in text else "primary" if "반영" in text else "subtle",
+        )
         button.clicked.connect(
             lambda _checked=False, action=callback: action(self.model.checked_sku_ids)
         )
@@ -556,10 +613,14 @@ class InventoryMatrixView(QWidget):
 
     def reload(self, *_args: object) -> None:
         if self._task is not None:
+            self._reload_pending = True
             return
         filters = self._filters()
         task = _MatrixTask(
-            lambda _report: InventoryMatrixRepository(self._db).list_rows(filters), self
+            lambda _report: InventoryMatrixRepository(self._db).list_page(
+                filters, page=self._page, page_size=PAGE_SIZE
+            ),
+            self,
         )
         self._start_task(task, "load")
 
@@ -580,14 +641,32 @@ class InventoryMatrixView(QWidget):
         action = self._task_action
         self._task = None
         self._task_action = ""
+        if action != "load":
+            self.task_finished.emit()
         if action == "load":
-            if succeeded and isinstance(result, list):
-                self.model.set_rows(result)
-                self._populate_categories(result)
+            if (
+                succeeded
+                and isinstance(result, tuple)
+                and len(result) == 2
+                and isinstance(result[0], list)
+                and isinstance(result[1], int)
+            ):
+                rows, self._total_rows = result
+                available_pages = max(
+                    1, (self._total_rows + PAGE_SIZE - 1) // PAGE_SIZE
+                )
+                if self._page > available_pages:
+                    self._page = available_pages
+                    self._reload_pending = True
+                self.model.set_rows(rows)
                 self._update_count()
+                self._update_pagination()
             elif not succeeded:
                 QMessageBox.warning(self, "재고 목록 조회 실패", str(result))
             self._update_action_buttons()
+            if self._reload_pending:
+                self._reload_pending = False
+                self.reload()
             return
         self._update_action_buttons()
         self.progress.setVisible(False)
@@ -605,22 +684,10 @@ class InventoryMatrixView(QWidget):
             self.reload()
 
     def _show_progress(self, completed: int, total: int, label: str) -> None:
+        self.task_progress.emit(completed, total, label)
         self.progress.setRange(0, max(1, total))
         self.progress.setValue(min(completed, max(1, total)))
         self.progress.setFormat(f"{label} · {completed}/{total}")
-
-    def _populate_categories(self, rows: list[InventoryMatrixRow]) -> None:
-        combo = self._filter_widgets["category"]
-        current = str(combo.currentData() or "ALL")
-        categories = sorted({row.category for row in rows if row.category})
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItem("전체", "ALL")
-        for category in categories:
-            combo.addItem(category, category)
-        index = combo.findData(current)
-        combo.setCurrentIndex(max(0, index))
-        combo.blockSignals(False)
 
     def reset_filters(self) -> None:
         self.search.setCurrentText("")
@@ -628,9 +695,41 @@ class InventoryMatrixView(QWidget):
             combo.setCurrentIndex(0)
         self.reload()
 
+    def _filters_changed(self, *_args: object) -> None:
+        self._page = 1
+        self.reload()
+
+    def _sorting_changed(self, *_args: object) -> None:
+        self._page = 1
+        self.reload()
+
+    def _page_count(self) -> int:
+        return max(1, (self._total_rows + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    def _go_to_page(self, page: int) -> None:
+        target = min(max(1, page), self._page_count())
+        if target == self._page:
+            return
+        self._page = target
+        self.reload()
+
+    def _update_pagination(self) -> None:
+        pages = self._page_count()
+        start = (self._page - 1) * PAGE_SIZE + 1 if self._total_rows else 0
+        end = min(self._page * PAGE_SIZE, self._total_rows)
+        self.page_label.setText(
+            f"{self._page if self._total_rows else 0} / "
+            f"{pages if self._total_rows else 0} 페이지 "
+            f"(총 {self._total_rows:,}벌 중 {start:,}~{end:,})"
+        )
+        self.first_page_button.setEnabled(self._page > 1 and self._total_rows > 0)
+        self.previous_page_button.setEnabled(self._page > 1 and self._total_rows > 0)
+        self.next_page_button.setEnabled(self._page < pages and self._total_rows > 0)
+        self.last_page_button.setEnabled(self._page < pages and self._total_rows > 0)
+
     def _update_count(self, *_args: object) -> None:
         self.count_label.setText(
-            f"총 {self.proxy.rowCount():,}건 / 선택 {len(self.model.checked_sku_ids):,}건"
+            f"총 {self._total_rows:,}벌 / 선택 {len(self.model.checked_sku_ids):,}벌"
         )
         self._sync_select_all_checkbox()
         self._update_action_buttons()
@@ -682,16 +781,62 @@ class InventoryMatrixView(QWidget):
         )
         if not requested or self._task is not None:
             return
-        rows = InventoryMatrixRepository(self._db).list_rows(
-            self._filters(), sku_ids=requested
-        )
-        self.model.update_rows(rows, requested)
-        self._update_count()
+        self.reload()
 
-    def _open_studio(self, proxy_index: QModelIndex) -> None:
+    def _open_integrated_dialog(self, proxy_index: QModelIndex) -> None:
         source_index = self.proxy.mapToSource(proxy_index)
         if source_index.isValid():
-            self.open_in_studio_requested.emit(self.model.rows[source_index.row()].sku_id)
+            self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
+
+    def _sync_bunjang_list(self) -> None:
+        command = self._command("sync_bunjang_live_listings")
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "번개 리스트 동기화 서비스가 연결되지 않았습니다.",
+            )
+            return
+        self._launch("번개 리스트 동기화 중…", lambda _report: command())
+
+    def _run_sale(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        price, accepted = QInputDialog.getInt(
+            self,
+            "판매 확정 · 실거래가 기록",
+            f"선택한 {len(ids)}벌에 적용할 최종 실거래가",
+            1_000,
+            1,
+            100_000_000,
+            1_000,
+        )
+        if not accepted:
+            return
+        command = self._command("record_manual_sale_outcome")
+        if command is None:
+            QMessageBox.warning(self, "서비스 미연결", "판매 확정 서비스가 연결되지 않았습니다.")
+            return
+
+        def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
+            applied: list[str] = []
+            failed: list[dict[str, str]] = []
+            for index, sku_id in enumerate(ids, start=1):
+                try:
+                    command(sku_id, price, "BUNJANG", "")
+                    applied.append(sku_id)
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": str(exc)})
+                report(index, len(ids), sku_id)
+            return {
+                "applied_count": len(applied),
+                "failed_count": len(failed),
+                "skipped_count": 0,
+                "changed_sku_ids": applied,
+                "failed": failed,
+            }
+
+        self._launch("선택 상품 판매 확정 중…", operation)
 
     def _selected(self, ids: tuple[str, ...]) -> bool:
         if not ids:
@@ -712,6 +857,7 @@ class InventoryMatrixView(QWidget):
             QMessageBox.information(self, "작업 진행 중", "현재 작업이 끝난 뒤 다시 시도해 주세요.")
             return
         self.progress.setFormat(title)
+        self.task_progress.emit(0, 0, title)
         self._start_task(_MatrixTask(operation, self), "action")
 
     def _run_hidden(self, ids: tuple[str, ...], hidden: bool) -> None:

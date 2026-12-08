@@ -18,6 +18,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.hud.theme import status_label
+
 _PLATFORM_LABELS = {
     "bunjang": "번개장터",
     "karrot": "당근",
@@ -163,7 +165,8 @@ class PriceEvidenceDialog(QDialog):
         judge_candidates = _number(evidence.get("ai_judge_candidate_count"))
         judge_kept = _number(evidence.get("ai_judge_kept_count"))
         judge_rejected = _number(evidence.get("ai_judge_rejected_count"))
-        judge_status = str(evidence.get("ai_judge_status") or "검수 결과 없음")
+        raw_judge_status = str(evidence.get("ai_judge_status") or "")
+        judge_status = status_label(raw_judge_status) if raw_judge_status else "검수 결과 없음"
         judge_summary = (
             f"AI 매물 검수: 후보 {judge_candidates}건 → 동급 {judge_kept}건 채택 "
             f"(오매칭 {judge_rejected}건 제거)"
@@ -307,7 +310,7 @@ class PriceEvidenceDialog(QDialog):
                 if status_raw.casefold() == "sold"
                 else "판매중"
                 if status_raw.casefold() in {"available", "selling"}
-                else status_raw or "미확인"
+                else status_label(status_raw) if status_raw else "미확인"
             )
             raw_similarity = _similarity(comparable.get("visual_similarity"))
             similarity = (

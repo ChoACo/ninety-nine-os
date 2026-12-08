@@ -74,7 +74,7 @@ def test_inventory_matrix_single_join_applies_filters_and_typed_fields(tmp_path:
             statement for statement in statements if statement.lstrip().upper().startswith("WITH")
         ]
 
-        assert len(selects) == 1
+        assert len(selects) == 2
         assert len(rows) == 1
         assert rows[0].sku_id == sku.sku_id
         assert rows[0].pid == "PID-001"
@@ -141,6 +141,13 @@ def test_inventory_matrix_uses_primary_media_without_extra_queries(tmp_path: Pat
                     "2026-12-01T00:00:00+09:00",
                 ),
             )
+        ListingRepository(db).create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            remote_listing_id="PID-MEDIA",
+            listed_price_krw=20_000,
+            listing_status=ListingStatus.ACTIVE,
+        )
         rows = InventoryMatrixRepository(db).list_rows()
         assert rows[0].thumbnail_path == str(tmp_path / "front.jpg")
 

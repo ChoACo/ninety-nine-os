@@ -8,6 +8,7 @@ from inspect import Parameter, signature
 from typing import cast
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -34,6 +35,7 @@ from PyQt6.QtWidgets import (
 from nnos.channels.band.planner import next_band_reservation_datetime
 from nnos.domain.entities import kst_now
 from nnos.domain.enums import GenderTarget
+from nnos.hud.theme import status_color, status_label
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.intelligence.band_disposal_selector import (
     BandDisposalCandidate,
@@ -108,6 +110,8 @@ class OptimizationCenter(QWidget):
     status_message = pyqtSignal(str, arguments=())
     pending_count_changed = pyqtSignal(int, arguments=())
     proposals_changed = pyqtSignal(object, arguments=())
+    task_progress = pyqtSignal(int, int, str, arguments=())
+    task_finished = pyqtSignal(arguments=())
 
     def __init__(
         self,
@@ -185,6 +189,7 @@ class OptimizationCenter(QWidget):
         self.approve_all_button.clicked.connect(self.approve_all_pending)
         toolbar.addWidget(self.approve_all_button)
         self.apply_approved_button = QPushButton("🚀 승인 건 번개 일괄 반영 (0)")
+        self.apply_approved_button.setProperty("variant", "primary")
         self.apply_approved_button.clicked.connect(self.apply_approved)
         toolbar.addWidget(self.apply_approved_button)
         toolbar.addStretch(1)
@@ -247,9 +252,11 @@ class OptimizationCenter(QWidget):
 
         actions = QHBoxLayout()
         self.approve_button = QPushButton("✅ 원클릭 승인")
+        self.approve_button.setProperty("variant", "primary")
         self.approve_button.clicked.connect(self.approve_selected)
         actions.addWidget(self.approve_button)
         self.apply_now_button = QPushButton("🚀 승인 후 즉시 번개 반영")
+        self.apply_now_button.setProperty("variant", "primary")
         self.apply_now_button.clicked.connect(self.apply_selected_now)
         actions.addWidget(self.apply_now_button)
         self.reject_button = QPushButton("❌ 반려")
@@ -314,6 +321,7 @@ class OptimizationCenter(QWidget):
         self.approve_band_reservations_button = QPushButton(
             "🚀 선택 상품 밴드 예약 승인"
         )
+        self.approve_band_reservations_button.setProperty("variant", "primary")
         self.approve_band_reservations_button.clicked.connect(
             self.approve_selected_band_reservations
         )
@@ -404,8 +412,12 @@ class OptimizationCenter(QWidget):
             selection.setData(Qt.ItemDataRole.UserRole, candidate.sku_id)
             table.setItem(row, 0, selection)
             table.setItem(row, 1, QTableWidgetItem(sku.title or sku.sku_code))
-            table.setItem(row, 2, QTableWidgetItem(_gender_label(sku.gender_target)))
-            table.setItem(row, 3, QTableWidgetItem(candidate.market_tier))
+            gender_item = QTableWidgetItem(_gender_label(sku.gender_target))
+            gender_item.setForeground(QColor(status_color(sku.gender_target)))
+            table.setItem(row, 2, gender_item)
+            tier_item = QTableWidgetItem(status_label(candidate.market_tier))
+            tier_item.setForeground(QColor(status_color(candidate.market_tier)))
+            table.setItem(row, 3, tier_item)
             table.setItem(
                 row,
                 4,
@@ -956,6 +968,7 @@ class OptimizationCenter(QWidget):
 
     @pyqtSlot(bool, object)
     def _finish_task(self, succeeded: bool, result: object) -> None:
+        self.task_finished.emit()
         task = self._active_task
         self._active_task = None
         self._set_task_buttons(True)
@@ -995,6 +1008,7 @@ class OptimizationCenter(QWidget):
 
     @pyqtSlot(int, int, str)
     def _update_progress(self, current: int, total: int, label: str) -> None:
+        self.task_progress.emit(current, total, label)
         for progress_label, progress_bar in self._progress_widgets:
             progress_label.setText(
                 f"{label} ({current}/{total})" if total > 0 else f"{label} (0/0)"

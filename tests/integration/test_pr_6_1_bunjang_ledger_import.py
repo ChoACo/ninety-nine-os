@@ -16,8 +16,11 @@ from nnos.gpu._studio_types import (
     VtonRenderOutcome,
 )
 from nnos.gpu.vram_orchestrator import GPUTier
-from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.inventory_matrix_repo import (
+    InventoryMatrixFilters,
+    InventoryMatrixRepository,
+)
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
@@ -36,7 +39,7 @@ def _write_image(path: Path, color: tuple[int, int, int] = (150, 90, 80)) -> Pat
 
 
 def _create_linked_listed_sku(
-    db: LedgerDatabase, tmp_path: Path, suffix: str
+    db: LedgerDatabase, tmp_path: Path, suffix: str, *, synced: bool = False
 ) -> str:
     photo = _write_image(tmp_path / f"{suffix}.jpg")
     repository = SkuRepository(db)
@@ -68,6 +71,7 @@ def _create_linked_listed_sku(
         remote_url=f"https://m.bunjang.co.kr/products/900{suffix[-1]}",
         listed_price_krw=20_000,
         listing_status=ListingStatus.ACTIVE,
+        last_synced_at="2026-12-01T12:00:00+09:00" if synced else None,
     )
     return sku.sku_id
 
@@ -294,21 +298,16 @@ def test_listed_bunjang_sku_stays_listed_and_tracks_studio_changes(
     }.issubset(set(cast(list[str], updated.attributes["bunjang_dirty_fields"])))
 
 
-def test_bunjang_dirty_filter_shows_only_dirty_linked_skus(
+def test_bunjang_dirty_filter_shows_only_dirty_linked_skus_in_inventory_matrix(
     qapp: object, ledger_db: LedgerDatabase, tmp_path: Path
 ) -> None:
     dirty_id = _create_linked_listed_sku(ledger_db, tmp_path, "DIRTY-2")
-    clean_id = _create_linked_listed_sku(ledger_db, tmp_path, "CLEAN-3")
+    clean_id = _create_linked_listed_sku(ledger_db, tmp_path, "CLEAN-3", synced=True)
     SkuRepository(ledger_db).mark_bunjang_sync_dirty(dirty_id, ("title",))
-    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
-    workspace.state_filter.setCurrentIndex(
-        workspace.state_filter.findData("BUNJANG_DIRTY")
+    rows = InventoryMatrixRepository(ledger_db).list_rows(
+        InventoryMatrixFilters(operating_status="DIRTY")
     )
-    visible_ids = {
-        str(workspace.inventory_list.item(row).data(256))
-        for row in range(workspace.inventory_list.count())
-    }
+    visible_ids = {row.sku_id for row in rows}
     assert visible_ids == {dirty_id}
     assert clean_id not in visible_ids
-    workspace.close()
     _ = qapp

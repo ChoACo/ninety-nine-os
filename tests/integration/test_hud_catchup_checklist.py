@@ -70,7 +70,7 @@ def test_dashboard_checklist_and_budget_gauges_bind_from_snapshot(
         window._bind_snapshot(snapshot)
         assert len(window.dashboard.checkpoint_rows) == 5
         assert all(
-            badge.text() == "SUCCEEDED"
+        badge.text() == "완료"
             for _label, badge in window.dashboard.checkpoint_rows.values()
         )
         assert window.dashboard.checkpoint_rows[

@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from conftest import create_sku
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QInputDialog, QMessageBox, QPushButton
+
+from nnos.bootstrap import NnosRuntime
+from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.hud.app import MissionControlWindow
+from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
+from nnos.hud.views.studio_workspace import StudioWorkspace
+from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
+from nnos.ledger.inventory_matrix_repo import PAGE_SIZE, InventoryMatrixRepository
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
+
+def _wait_matrix(view: InventoryMatrixView) -> None:
+    for _ in range(500):
+        QTest.qWait(10)
+        if not view.has_running_task():
+            return
+    raise AssertionError("Inventory matrix load timed out")
+
+
+def _create_platform_sku(
+    db: object,
+    suffix: str,
+    *,
+    status: ListingStatus = ListingStatus.ACTIVE,
+) -> str:
+    sku_id = create_sku(db, suffix)  # type: ignore[arg-type]
+    ListingRepository(db).create_listing(  # type: ignore[arg-type]
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        remote_listing_id=f"pid-{suffix}",
+        listed_price_krw=30_000,
+        listing_status=status,
+    )
+    return sku_id
+
+
+def test_platform_matrix_database_pages_and_filter_resets_to_first_page(
+    qapp: object, ledger_db: object
+) -> None:
+    for index in range(125):
+        _create_platform_sku(ledger_db, f"PAGE-{index:03}")
+
+    repo = InventoryMatrixRepository(ledger_db)  # type: ignore[arg-type]
+    first, total = repo.list_page(page=1)
+    second, _ = repo.list_page(page=2)
+    third, _ = repo.list_page(page=3)
+    assert (len(first), len(second), len(third), total) == (50, 50, 25, 125)
+
+    view = InventoryMatrixView(ledger_db)  # type: ignore[arg-type]
+    _wait_matrix(view)
+    matrix_labels = {
+        button.text() for button in view.findChildren(QPushButton)
+    }
+    assert {
+        "🔄 번개 리스트 동기화",
+        "📤 선택 번개 수정 반영",
+        "👁 선택 숨김",
+        "👁‍🗨 선택 숨김 해제",
+        "💰 판매 확정",
+        "🗑 선택 원격 삭제",
+        "📊 가격·노출 관리",
+    } <= matrix_labels
+    assert not any("AI" in label or "캐시" in label for label in matrix_labels)
+    assert view.model.rowCount() == PAGE_SIZE
+    assert "1 / 3 페이지 (총 125벌 중 1~50)" == view.page_label.text()
+    view.next_page_button.click()
+    _wait_matrix(view)
+    assert view._page == 2 and view.model.rowCount() == 50
+    assert "2 / 3 페이지 (총 125벌 중 51~100)" == view.page_label.text()
+    view.last_page_button.click()
+    _wait_matrix(view)
+    assert view._page == 3 and view.model.rowCount() == 25
+    view._filter_widgets["operating_status"].setCurrentIndex(
+        view._filter_widgets["operating_status"].findData("HIDDEN")
+    )
+    _wait_matrix(view)
+    assert view._page == 1
+    assert view.model.rowCount() == 0
+    assert view.page_label.text() == "0 / 0 페이지 (총 0벌 중 0~0)"
+    view.close()
+    _ = qapp
+
+
+def test_double_click_opens_integrated_dialog_without_switching_to_studio(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DOUBLE-CLICK")
+    opened: list[str] = []
+    monkeypatch.setattr(
+        IntegratedProductDialog,
+        "exec",
+        lambda dialog: (opened.append(dialog._sku_id), 0)[1],
+    )
+    window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
+    _wait_matrix(window.inventory_matrix)
+    window.inventory_matrix.table.doubleClicked.emit(
+        window.inventory_matrix.proxy.index(0, 3)
+    )
+    assert opened == [sku_id]
+    assert window.stack.currentWidget() is window.inventory_matrix
+    window.view_model.close()
+    window._refresh_timer.stop()
+    window._matrix_refresh_timer.stop()
+    window._auto_sync_timer.stop()
+    window.close()
+    _ = qapp
+
+
+def test_integrated_dialog_saves_and_connects_platform_operations(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DIALOG-ACTIONS")
+    calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+
+    def save(target_id: str, lock_version: int, fields: dict[str, object]) -> object:
+        return repository.update_sku(
+            target_id,
+            expected_lock_version=lock_version,
+            **fields,
+        )
+
+    def action(name: str):
+        def invoke(*args: object, **kwargs: object) -> None:
+            calls.append((name, args, kwargs))
+
+        return invoke
+
+    runtime = SimpleNamespace(
+        save_studio_sku=save,
+        push_bunjang_updates=action("push"),
+        set_bunjang_hidden_batch=action("hidden"),
+        record_manual_sale_outcome=action("sale"),
+        delete_bunjang_remote_and_ledger=action("delete"),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (24_000, True))
+    dialog = IntegratedProductDialog(ledger_db, sku_id, runtime)  # type: ignore[arg-type]
+    dialog.title_input.setText("Updated registered item")
+    dialog.save_button.click()
+    saved = repository.get_sku(sku_id)
+    assert saved is not None and saved.title == "Updated registered item"
+    dialog.push_button.click()
+    dialog.hide_button.click()
+    dialog.unhide_button.click()
+    dialog.sale_button.click()
+    dialog.delete_button.click()
+    assert [entry[0] for entry in calls] == ["push", "hidden", "hidden", "sale", "delete"]
+    assert calls[1][2] == {"hidden": True}
+    assert calls[2][2] == {"hidden": False}
+    assert calls[3][1] == (sku_id, 24_000, "BUNJANG", "")
+    assert all(button.text() for button in dialog.action_buttons)
+    dialog.close()
+    _ = qapp
+
+
+def test_integrated_dialog_sale_action_records_real_sale(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DIALOG-SALE")
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db  # type: ignore[assignment]
+    runtime.unit_of_work = LedgerUnitOfWork(ledger_db)  # type: ignore[assignment]
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (23_000, True))
+    dialog = IntegratedProductDialog(ledger_db, sku_id, runtime)  # type: ignore[arg-type]
+
+    dialog.sale_button.click()
+
+    sold = SkuRepository(ledger_db).get_sku(sku_id)  # type: ignore[arg-type]
+    outcomes = SaleOutcomeRepository(ledger_db).list_sale_outcomes()  # type: ignore[arg-type]
+    assert sold is not None and sold.state == SkuState.SOLD
+    assert sold.final_sold_price == 23_000
+    assert len(outcomes) == 1 and outcomes[0].final_sold_price_krw == 23_000
+    dialog.close()
+    _ = qapp
+
+
+def test_workspace_is_unlisted_only_and_registration_transfers_out(
+    qapp: object, ledger_db: object
+) -> None:
+    waiting_id = LedgerUnitOfWork(ledger_db).register_sku(  # type: ignore[arg-type]
+        sku_code="NN-PR17-WAITING",
+        content_uid="pr17-waiting",
+        title="Waiting product",
+        base_list_price_krw=30_000,
+    ).sku_id
+    registered_id = _create_platform_sku(ledger_db, "WORKSPACE-REGISTERED")
+    workspace = StudioWorkspace(ledger_db)  # type: ignore[arg-type]
+    assert workspace.state_filter.currentData() == "UNLISTED"
+    shown = {
+        workspace.inventory_list.item(row).data(Qt.ItemDataRole.UserRole)
+        for row in range(workspace.inventory_list.count())
+    }
+    assert shown == {waiting_id}
+    labels = {button.text() for button in workspace.findChildren(QPushButton)}
+    assert not labels.intersection(
+        {
+            "🔄 선택 번개 수정 반영",
+            "🙈 번개 상품숨김",
+            "👁 번개 숨김 해제",
+            "🗑 번개 원격 삭제",
+            "💰 판매 확정 · 실거래가 기록",
+        }
+    )
+
+    def publish(ids: list[str], **_kwargs: object) -> str:
+        for target in ids:
+            ListingRepository(ledger_db).create_listing(  # type: ignore[arg-type]
+                sku_id=target,
+                channel_code=ChannelCode.BUNJANG,
+                remote_listing_id=f"pid-registered-{target[-6:]}",
+                listed_price_krw=30_000,
+                listing_status=ListingStatus.ACTIVE,
+            )
+        return "published"
+
+    workspace._bunjang_batch_command = publish
+    messages: list[str] = []
+    workspace.status_message.connect(messages.append)
+    workspace._start_bunjang_batch(publish, [waiting_id])
+    for _ in range(500):
+        QTest.qWait(10)
+        if workspace._active_task is None:
+            break
+    assert workspace.inventory_list.count() == 0
+    assert "1벌 번개 등록 완료 → [상품 통합 관리]로 이동됨" in messages
+    matrix_rows, total = InventoryMatrixRepository(ledger_db).list_page()  # type: ignore[arg-type]
+    assert total == 2
+    assert {row.sku_id for row in matrix_rows} == {registered_id, waiting_id}
+    workspace.close()
+    _ = qapp
+
+
+def test_dashboard_registered_top5_jumps_to_integrated_dialog(
+    qapp: object, ledger_db: object, monkeypatch: object
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DASH-JUMP")
+    LedgerUnitOfWork(ledger_db).register_sku(  # type: ignore[arg-type]
+        sku_code="NN-PR17-DASH-WORKSHOP",
+        content_uid="pr17-dashboard-workshop",
+        title="Unlisted dashboard item",
+    )
+    sku = SkuRepository(ledger_db).get_sku(sku_id)  # type: ignore[arg-type]
+    assert sku is not None
+    SkuRepository(ledger_db).update_sku(  # type: ignore[arg-type]
+        sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={"bunjang_registered_at": "2026-11-01T00:00:00+09:00", "bunjang_views": 88},
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(
+        IntegratedProductDialog,
+        "exec",
+        lambda dialog: (opened.append(dialog._sku_id), 0)[1],
+    )
+    window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
+    snapshot = window.view_model.read_snapshot()
+    assert snapshot.business.platform_count == 1
+    assert snapshot.business.platform_dirty_count == 1
+    assert snapshot.business.unlisted_count == 1
+    assert snapshot.dirty_inventory[0].sku_id == sku_id
+    window.dashboard.bind(snapshot)
+    window.dashboard.kpi_values["workshop"].clicked.emit()  # type: ignore[attr-defined]
+    assert window.stack.currentWidget() is window.studio
+    window.dashboard.stale_buttons[0].click()
+    window.dashboard.dirty_buttons[0].click()
+    assert opened == [sku_id, sku_id]
+    assert window.stack.currentWidget() is window.inventory_matrix
+    window.view_model.close()
+    window._refresh_timer.stop()
+    window._matrix_refresh_timer.stop()
+    window._auto_sync_timer.stop()
+    window.close()
+    _ = qapp

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from nnos.hud.theme import MUTED, StatusBadge
+from nnos.hud.theme import BLUE, GOLD, MUTED, StatusBadge
 from nnos.hud.viewmodels.mission_control_vm import (
     CHECKPOINT_KEYS,
     ActionSkuSnapshot,
@@ -34,6 +34,43 @@ class _ClickableLabel(QLabel):
         if event is not None and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
+
+
+class _PortfolioStackBar(QWidget):
+    """Paint a compact proportional three-tier inventory value bar."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._shares: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self.setFixedHeight(12)
+
+    def set_shares(self, non_mainstream: float, mainstream: float, high_end: float) -> None:
+        self._shares = (
+            max(0.0, non_mainstream),
+            max(0.0, mainstream),
+            max(0.0, high_end),
+        )
+        self.update()
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        x = 0
+        total = sum(self._shares)
+        colors = (MUTED, BLUE, GOLD)
+        if total <= 0:
+            painter.setBrush(Qt.GlobalColor.darkGray)
+            painter.drawRoundedRect(self.rect(), 5, 5)
+        else:
+            for share, color in zip(self._shares, colors, strict=True):
+                width = round(self.width() * share / total)
+                if width > 0:
+                    painter.setBrush(QColor(color))
+                    painter.drawRect(x, 1, width, max(1, self.height() - 2))
+                    x += width
+        painter.end()
 
 
 _CHECKPOINT_LABELS = {
@@ -60,6 +97,7 @@ class DashboardView(QWidget):
     bunjang_apply_dirty_requested = pyqtSignal(arguments=())
     optimization_requested = pyqtSignal(arguments=())
     sku_open_requested = pyqtSignal(str, arguments=())
+    studio_requested = pyqtSignal(arguments=())
     auto_sync_changed = pyqtSignal(bool, int, arguments=())
     market_harvest_requested = pyqtSignal(arguments=())
 
@@ -75,8 +113,10 @@ class DashboardView(QWidget):
         cards = QGridLayout()
         cards.setSpacing(8)
         self.kpi_values: dict[str, QLabel] = {}
+        self.kpi_supporting_values: dict[str, QLabel] = {}
         kpi_names = (
-            ("inventory", "활성 재고 · 평가액"),
+            ("inventory", "플랫폼 통합 운영 중"),
+            ("workshop", "신규 작업실 대기"),
             ("sales", "최근 30일 실매출"),
             ("learning", "누적 판매 학습"),
             ("sync", "번개 동기화"),
@@ -90,19 +130,32 @@ class DashboardView(QWidget):
             layout.setContentsMargins(12, 9, 12, 9)
             label = QLabel(title)
             label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-            value: QLabel = _ClickableLabel("—") if key == "optimization" else QLabel("—")
-            value.setStyleSheet("font-size: 16px; font-weight: 650;")
+            value: QLabel = (
+                _ClickableLabel("—")
+                if key in {"optimization", "workshop"}
+                else QLabel("—")
+            )
+            value.setStyleSheet("font-size: 23px; font-weight: 750; color: #F4F5F7;")
             value.setWordWrap(True)
+            supporting = QLabel("—")
+            supporting.setStyleSheet("font-size: 12px; color: #9CA3AF;")
+            supporting.setWordWrap(True)
             layout.addWidget(label)
             layout.addWidget(value)
+            layout.addWidget(supporting)
             self.kpi_values[key] = value
-            cards.addWidget(card, index // 3, index % 3)
+            self.kpi_supporting_values[key] = supporting
+            cards.addWidget(card, index // 4, index % 4)
         root.addLayout(cards)
         self.kpi_values["optimization"].setToolTip("클릭하면 가격·노출 관리 화면으로 이동")
         optimization_label = self.kpi_values["optimization"]
         if isinstance(optimization_label, _ClickableLabel):
             optimization_label.clicked.connect(self.optimization_requested.emit)
             optimization_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        workshop_label = self.kpi_values["workshop"]
+        if isinstance(workshop_label, _ClickableLabel):
+            workshop_label.clicked.connect(self.studio_requested.emit)
+            workshop_label.setCursor(Qt.CursorShape.PointingHandCursor)
 
         warehouse_card = QFrame()
         warehouse_card.setObjectName("card")
@@ -125,8 +178,10 @@ class DashboardView(QWidget):
         portfolio_layout = QVBoxLayout(self.portfolio_frame)
         portfolio_layout.setContentsMargins(12, 8, 12, 8)
         portfolio_layout.addWidget(QLabel("3-Tier 재고 포트폴리오 · 건수 / 평가액 비율"))
+        self.portfolio_bar = _PortfolioStackBar()
+        portfolio_layout.addWidget(self.portfolio_bar)
         self.portfolio_label = QLabel("비주류 0건 · 주류 0건 · 고가 0건")
-        self.portfolio_label.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.portfolio_label.setStyleSheet("font-size: 12px; color: #9CA3AF;")
         portfolio_layout.addWidget(self.portfolio_label)
         root.addWidget(self.portfolio_frame)
 
@@ -137,8 +192,12 @@ class DashboardView(QWidget):
         self.views_frame, self.views_layout, self.views_buttons = self._action_list(
             "고조회수 미판매 TOP 5"
         )
+        self.dirty_frame, self.dirty_layout, self.dirty_buttons = self._action_list(
+            "수정 미반영 TOP 5"
+        )
         action_lists.addWidget(self.stale_frame, 1)
         action_lists.addWidget(self.views_frame, 1)
+        action_lists.addWidget(self.dirty_frame, 1)
         root.addLayout(action_lists)
 
         self.checkpoint_frame = QFrame()
@@ -146,9 +205,10 @@ class DashboardView(QWidget):
         runbook_layout = QVBoxLayout(self.checkpoint_frame)
         runbook_layout.setContentsMargins(12, 8, 12, 8)
         runbook_header = QHBoxLayout()
-        runbook_header.addWidget(QLabel("Catch-up · 운영 체크포인트"))
+        runbook_header.addWidget(QLabel("일일 자동 운영 체크포인트"))
         runbook_header.addStretch(1)
         self.catchup_button = QPushButton("지금 캐치업 실행")
+        self.catchup_button.setProperty("variant", "primary")
         self.catchup_button.clicked.connect(self.catchup_requested.emit)
         runbook_header.addWidget(self.catchup_button)
         runbook_layout.addLayout(runbook_header)
@@ -174,6 +234,7 @@ class DashboardView(QWidget):
         self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화")
         self.bunjang_diagnose_button = QPushButton("🔍 전체 가격·노출 진단")
         self.bunjang_apply_dirty_button = QPushButton("🚀 미반영 전체 반영")
+        self.bunjang_apply_dirty_button.setProperty("variant", "primary")
         self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
         self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
         self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
@@ -270,12 +331,16 @@ class DashboardView(QWidget):
     def bind(self, snapshot: MissionControlSnapshot) -> None:
         """Render all executive KPIs and actionable inventory links."""
         business = snapshot.business
-        self.kpi_values["inventory"].setText(
-            f"{business.inventory_count:,}벌 · ₩{business.inventory_value_krw:,}\n"
-            f"노출 {business.visible_count:,} / 숨김 {business.hidden_count:,}"
+        self.kpi_values["inventory"].setText(f"₩{business.inventory_value_krw:,}")
+        self.kpi_supporting_values["inventory"].setText(
+            f"운영 {business.platform_count:,}벌 · 판매중 {business.platform_selling_count:,} · "
+            f"숨김 {business.platform_hidden_count:,} · 미반영 {business.platform_dirty_count:,}"
         )
-        self.kpi_values["sales"].setText(
-            f"₩{business.recent_revenue_krw:,} · {business.recent_sale_count:,}건\n"
+        self.kpi_values["workshop"].setText(f"{business.unlisted_count:,}벌")
+        self.kpi_supporting_values["workshop"].setText("상품화 대기 · 클릭하여 작업실 열기")
+        self.kpi_values["sales"].setText(f"₩{business.recent_revenue_krw:,}")
+        self.kpi_supporting_values["sales"].setText(
+            f"최근 30일 {business.recent_sale_count:,}건 · "
             f"평균 객단가 ₩{business.average_ticket_krw:,}"
         )
         average_days = (
@@ -283,14 +348,14 @@ class DashboardView(QWidget):
             if business.average_days_to_sell is not None
             else "판매일 정보 없음"
         )
-        self.kpi_values["learning"].setText(f"{business.learned_sale_count:,}건 · {average_days}")
-        self.kpi_values["sync"].setText(
-            f"완료 {business.synced_count:,} · 미반영 {business.dirty_count:,}\n"
-            f"오류 {business.sync_error_count:,}"
+        self.kpi_values["learning"].setText(f"{business.learned_sale_count:,}건")
+        self.kpi_supporting_values["learning"].setText(average_days)
+        self.kpi_values["sync"].setText(f"{business.synced_count:,}건")
+        self.kpi_supporting_values["sync"].setText(
+            f"미반영 {business.platform_dirty_count:,}건 · 오류 {business.sync_error_count:,}건"
         )
-        self.kpi_values["optimization"].setText(
-            f"{business.optimization_pending_count:,}건 · 클릭하여 관리"
-        )
+        self.kpi_values["optimization"].setText(f"{business.optimization_pending_count:,}건")
+        self.kpi_supporting_values["optimization"].setText("승인 대기 제안 · 클릭하여 관리")
         seasonal_total = business.peak_count + business.shoulder_count + business.off_season_count
         seasonal_percent = (
             100 * (business.peak_count + business.shoulder_count) / seasonal_total
@@ -298,10 +363,19 @@ class DashboardView(QWidget):
             else 0.0
         )
         self.kpi_values["season"].setText(
-            f"제철 {business.peak_count + business.shoulder_count:,}벌 ({seasonal_percent:.0f}%) · "
-            f"역시즌 {business.off_season_count:,}벌"
+            f"{business.peak_count + business.shoulder_count:,}벌"
+        )
+        self.kpi_supporting_values["season"].setText(
+            f"제철 비율 {seasonal_percent:.0f}% · 역시즌 {business.off_season_count:,}벌"
         )
         portfolio = {item.market_tier: item for item in snapshot.portfolio}
+        def share(tier: str) -> float:
+            item = portfolio.get(tier)
+            return item.value_share_percent if item is not None else 0.0
+
+        self.portfolio_bar.set_shares(
+            share("NON_MAINSTREAM"), share("MAINSTREAM"), share("HIGH_END")
+        )
         portfolio_text = []
         for tier in ("NON_MAINSTREAM", "MAINSTREAM", "HIGH_END"):
             item = portfolio.get(tier)
@@ -315,6 +389,7 @@ class DashboardView(QWidget):
         self.portfolio_label.setText("     |     ".join(portfolio_text))
         self._bind_action_list(self.stale_buttons, snapshot.stale_inventory, "age")
         self._bind_action_list(self.views_buttons, snapshot.high_view_inventory, "views")
+        self._bind_action_list(self.dirty_buttons, snapshot.dirty_inventory, "dirty")
 
         checkpoints = {item.task_key: item for item in snapshot.checkpoints}
         for key, (label, badge) in self.checkpoint_rows.items():
@@ -354,10 +429,18 @@ class DashboardView(QWidget):
                 button.setProperty("sku_id", "")
                 continue
             item = items[index]
-            code = f"PID {item.pid} · " if item.pid else ""
-            suffix = f"등록 {item.age_days}일" if metric == "age" else f"조회 {item.views:,}회"
-            button.setText(f"{code}{item.title} · {suffix} · ₩{item.price_krw:,}")
-            button.setToolTip(f"{item.title} · {suffix}")
+            brand_title = f"[{item.brand}] {item.title}" if item.brand else item.title
+            activity = (
+                f"조회 {item.views:,}회" if metric == "views" else "수정 미반영"
+                if metric == "dirty" else f"경과 {item.age_days}일"
+            )
+            button.setText(
+                f"{brand_title}\n₩{item.price_krw:,} · {activity} · "
+                f"경과 {item.age_days}일"
+            )
+            button.setStyleSheet("text-align: left; font-size: 11px; padding: 5px 8px;")
+            button.setMinimumHeight(42)
+            button.setToolTip(f"{brand_title} · PID {item.pid or '—'}")
             button.setProperty("sku_id", item.sku_id)
             button.setEnabled(True)
 

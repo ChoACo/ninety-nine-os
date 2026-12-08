@@ -72,6 +72,7 @@ from nnos.domain.media_order import (
 )
 from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
+from nnos.hud.theme import ERROR, MUTED, SUCCESS, WARNING, status_label
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
@@ -285,11 +286,7 @@ class _ReviewCanvas(AspectImageCanvas):
 
 _STATE_FILTERS = (
     ("작업 대기 (미등록)", "UNLISTED"),
-    ("활성 재고 (등록 완료)", "LISTED_ACTIVE"),
-    ("전체 활성", "ACTIVE"),
-    ("판매완료 · 실거래가 수정", SkuState.SOLD.value),
     ("폐기됨", SkuState.LIQUIDATED.value),
-    ("번개 미반영 (수정됨)", "BUNJANG_DIRTY"),
 )
 _DRAFT_STATES = (
     SkuState.SOURCED,
@@ -472,39 +469,38 @@ class _InventoryCard(QFrame):
         meta = QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(7)
-        self.photo_count_label = QLabel(f"사진 {media_count}장")
-        self.photo_count_label.setObjectName("inventoryPhotoCount")
-        meta.addWidget(self.photo_count_label)
-        separator = QLabel("·")
-        separator.setObjectName("inventoryPrice")
-        meta.addWidget(separator)
         self.price_label = QLabel(f"{sku.base_list_price_krw:,}원")
         self.price_label.setObjectName("inventoryPrice")
         meta.addWidget(self.price_label)
+        separator = QLabel("·")
+        separator.setObjectName("inventoryPrice")
+        meta.addWidget(separator)
+        self.photo_count_label = QLabel(f"사진 {media_count}장")
+        self.photo_count_label.setObjectName("inventoryPhotoCount")
+        meta.addWidget(self.photo_count_label)
         meta.addStretch(1)
         state_text = (
-            "미반영"
+            "수정 미반영"
             if bunjang_dirty
-            else "출고 확인필요"
+            else "출고 확인 필요"
             if shipping_hold
             else "동기화됨"
             if bunjang_synced
-            else _STATE_LABELS[sku.state]
+            else status_label(sku.state.value)
         )
         if bunjang_hidden is not None:
             state_text = (
                 f"{state_text} · " if bunjang_dirty or shipping_hold else ""
-            ) + ("숨김" if bunjang_hidden else "노출중")
-        remote_details = []
-        if bunjang_registered_at:
-            remote_details.append(f"등록 {bunjang_registered_at}")
-        if bunjang_views is not None:
-            remote_details.append(f"조회 {bunjang_views:,}")
-        if remote_details:
-            state_text += " · " + " · ".join(remote_details)
-        self.state_label = QLabel(state_text)
+            ) + ("숨김" if bunjang_hidden else "판매중")
+        self.state_label = QLabel("●")
         self.state_label.setObjectName("inventoryState")
         self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tint = (
+            ERROR if shipping_hold else WARNING if bunjang_dirty
+            else SUCCESS if bunjang_synced else MUTED
+        )
+        self.state_label.setStyleSheet(f"color: {tint}; font-size: 14px; font-weight: 800;")
+        self.state_label.setToolTip(state_text)
         meta.addWidget(self.state_label)
         info.addLayout(meta)
 
@@ -688,6 +684,8 @@ class StudioWorkspace(QWidget):
     sku_studio_completed = pyqtSignal(str, arguments=())
     sku_analysis_saved = pyqtSignal(str, arguments=())
     skus_changed = pyqtSignal(object, arguments=())
+    task_progress = pyqtSignal(int, int, str, arguments=())
+    task_finished = pyqtSignal(arguments=())
 
     def __init__(
         self,
@@ -799,10 +797,12 @@ class StudioWorkspace(QWidget):
         self._job_buttons.append(self.import_button)
         toolbar.addWidget(self.import_button)
         self.analyze_selected_button = QPushButton("✨ 선택 AI 분석")
+        self.analyze_selected_button.setProperty("variant", "ai")
         self.analyze_selected_button.clicked.connect(self._analyze_selected)
         self._job_buttons.append(self.analyze_selected_button)
         toolbar.addWidget(self.analyze_selected_button)
         self.force_refresh_selected_button = QPushButton("🔄 캐시 무시 재분석")
+        self.force_refresh_selected_button.setProperty("variant", "ai")
         self.force_refresh_selected_button.setToolTip(
             "선택 상품의 분석·시세 검수·웹 앵커 캐시를 무시하고 새로 분석합니다."
         )
@@ -810,6 +810,7 @@ class StudioWorkspace(QWidget):
         self._job_buttons.append(self.force_refresh_selected_button)
         toolbar.addWidget(self.force_refresh_selected_button)
         self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
+        self.analyze_all_button.setProperty("variant", "ai")
         self.analyze_all_button.clicked.connect(self._analyze_all)
         self._job_buttons.append(self.analyze_all_button)
         toolbar.addWidget(self.analyze_all_button)
@@ -840,10 +841,12 @@ class StudioWorkspace(QWidget):
         self._job_buttons.append(self.apply_studio_background_button)
         toolbar.addWidget(self.apply_studio_background_button)
         self.lookbook_button = QPushButton("✨ 고가 착샷 생성 (OpenRouter)")
+        self.lookbook_button.setProperty("variant", "ai")
         self.lookbook_button.clicked.connect(self._request_openrouter_lookbook)
         self._job_buttons.append(self.lookbook_button)
         toolbar.addWidget(self.lookbook_button)
         self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
+        self.vton_button.setProperty("variant", "ai")
         self.vton_button.clicked.connect(self._request_premium_tryon)
         self.vton_button.setVisible(self._show_vton_controls)
         self._job_buttons.append(self.vton_button)
@@ -1075,14 +1078,6 @@ class StudioWorkspace(QWidget):
             "QLabel#priceEvidence { color: #9a9aa2; font-size: 11px; padding-left: 2px; }"
         )
         form.addRow(self.price_evidence_label)
-        self.record_sale_outcome_button = QPushButton("💰 판매 확정 · 실거래가 기록")
-        self.record_sale_outcome_button.setToolTip(
-            "번개 동기화와 별도로 외부 판매/채팅 네고 실수령가를 선택 입력합니다."
-        )
-        self.record_sale_outcome_button.clicked.connect(self._record_sale_outcome)
-        self._job_buttons.append(self.record_sale_outcome_button)
-        form.addRow(self.record_sale_outcome_button)
-
         self.title_input = QLineEdit()
         self.brand_input = QLineEdit()
         self.category_input = QLineEdit()
@@ -1144,6 +1139,7 @@ class StudioWorkspace(QWidget):
         root.addWidget(scroll, 1)
 
         self.save_button = QPushButton("💾 수정 저장")
+        self.save_button.setProperty("variant", "primary")
         self.save_button.clicked.connect(self.save_current)
         reconcile_row = QHBoxLayout()
         reconcile_row.setContentsMargins(0, 0, 0, 0)
@@ -1172,34 +1168,15 @@ class StudioWorkspace(QWidget):
         actions.addWidget(reconcile_widget, 0, 1)
 
         self.bunjang_selected_button = QPushButton("⚡ 번개 선택 등록")
+        self.bunjang_selected_button.setProperty("variant", "primary")
         self.bunjang_selected_button.clicked.connect(self._publish_bunjang_selected)
         self._job_buttons.append(self.bunjang_selected_button)
         actions.addWidget(self.bunjang_selected_button, 1, 0)
         self.bunjang_all_button = QPushButton("⚡ 번개 전체 등록")
+        self.bunjang_all_button.setProperty("variant", "primary")
         self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
         self._job_buttons.append(self.bunjang_all_button)
         actions.addWidget(self.bunjang_all_button, 1, 1)
-        self.hide_bunjang_button = QPushButton("🙈 번개 상품숨김")
-        self.hide_bunjang_button.setToolTip(
-            "선택한 활성 번개장터 상품을 상품숨김 처리합니다. 판매완료로 변경하지 않습니다."
-        )
-        self.hide_bunjang_button.clicked.connect(self._hide_bunjang_selected)
-        self._job_buttons.append(self.hide_bunjang_button)
-        actions.addWidget(self.hide_bunjang_button, 2, 0)
-        self.unhide_bunjang_button = QPushButton("👁 번개 숨김 해제")
-        self.unhide_bunjang_button.clicked.connect(self._unhide_bunjang_selected)
-        self._job_buttons.append(self.unhide_bunjang_button)
-        actions.addWidget(self.unhide_bunjang_button, 2, 1)
-        self.push_bunjang_selected_button = QPushButton("🔄 선택 번개 수정 반영")
-        self.push_bunjang_selected_button.clicked.connect(self._push_bunjang_selected)
-        self._job_buttons.append(self.push_bunjang_selected_button)
-        actions.addWidget(self.push_bunjang_selected_button, 3, 0)
-        self.delete_bunjang_remote_button = QPushButton("🗑 번개 원격 삭제")
-        self.delete_bunjang_remote_button.clicked.connect(
-            self._delete_bunjang_remote_selected
-        )
-        self._job_buttons.append(self.delete_bunjang_remote_button)
-        actions.addWidget(self.delete_bunjang_remote_button, 3, 1)
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
@@ -1217,7 +1194,7 @@ class StudioWorkspace(QWidget):
         state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
         with self._repository.db.read_connection() as conn:
             draft_states = tuple(item.value for item in _DRAFT_STATES)
-            if state == "UNLISTED":
+            if state in {"", "UNLISTED"}:
                 rows = conn.execute(
                     """
                     SELECT s.* FROM skus AS s
@@ -2760,8 +2737,30 @@ class StudioWorkspace(QWidget):
                     self._emit_sku_progress(sku_id, "")
 
         def finish_batch(result: object) -> None:
-            self.status_message.emit(str(result))
             self.refresh()
+            if submit:
+                self.skus_changed.emit(ids)
+                with self._repository.db.read_connection() as conn:
+                    placeholders = ",".join("?" for _ in ids)
+                    completed = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(DISTINCT s.sku_id)
+                            FROM skus AS s JOIN channel_listings AS l ON l.sku_id = s.sku_id
+                            WHERE s.sku_id IN ({placeholders})
+                              AND l.channel_code = 'bunjang'
+                              AND l.listing_status = 'ACTIVE'
+                              AND l.remote_listing_id IS NOT NULL
+                              AND l.remote_listing_id != '';
+                            """,
+                            ids,
+                        ).fetchone()[0]
+                    )
+                self.status_message.emit(
+                    f"{completed}벌 번개 등록 완료 → [상품 통합 관리]로 이동됨"
+                )
+            else:
+                self.status_message.emit(str(result))
 
         action_label = "일괄 등록" if submit else "준비 테스트"
         self._start_background_task(
@@ -2853,6 +2852,7 @@ class StudioWorkspace(QWidget):
 
     @pyqtSlot(int, int, str)
     def _update_task_progress(self, current: int, total: int, label: str) -> None:
+        self.task_progress.emit(current, total, label)
         self.progress_label.setText(label)
         if total <= 0:
             self.progress_bar.setRange(0, 0)
@@ -2866,6 +2866,7 @@ class StudioWorkspace(QWidget):
 
     @pyqtSlot()
     def _finish_background_task(self) -> None:
+        self.task_finished.emit()
         outcome = self._task_outcome
         task = self._active_task
         self._active_task = None
@@ -3032,9 +3033,8 @@ class StudioWorkspace(QWidget):
             state_text += f" · 조회 {views:,}"
         card.state_label.setText(state_text)
         media_count = int(card.photo_count_label.text().removeprefix("사진 ").removesuffix("장"))
-        identity = sku.title.strip() or " · ".join(
-            part for part in (sku.brand.strip(), sku.size.strip()) if part
-        ) or "상품명 미입력"
+        product_title = sku.title.strip() or "상품명 미입력"
+        identity = f"[{sku.brand.strip()}] {product_title}" if sku.brand.strip() else product_title
         card.title_label.setText(identity)
         card.title_label.setToolTip(identity)
         item.setText(

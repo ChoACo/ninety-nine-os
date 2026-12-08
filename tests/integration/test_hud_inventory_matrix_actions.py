@@ -25,7 +25,15 @@ def test_inventory_matrix_select_all_toggles_filtered_rows_and_actions(
         create_sku(ledger_db, "SELECT-A"),  # type: ignore[arg-type]
         create_sku(ledger_db, "SELECT-B"),  # type: ignore[arg-type]
     }
-    create_sku(ledger_db, "OTHER-C")  # type: ignore[arg-type]
+    other_id = create_sku(ledger_db, "OTHER-C")  # type: ignore[arg-type]
+    for sku_id in (*selected_ids, other_id):
+        ListingRepository(ledger_db).create_listing(
+            sku_id=sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            remote_listing_id=f"matrix-{sku_id}",
+            listed_price_krw=30_000,
+            listing_status=ListingStatus.ACTIVE,
+        )
     view = InventoryMatrixView(ledger_db)  # type: ignore[arg-type]
     _wait_for_matrix(view)
 
@@ -34,17 +42,17 @@ def test_inventory_matrix_select_all_toggles_filtered_rows_and_actions(
     _wait_for_matrix(view)
 
     assert view.proxy.rowCount() == 2
-    assert view.count_label.text() == "총 2건 / 선택 0건"
+    assert view.count_label.text() == "총 2벌 / 선택 0벌"
     assert not any(button.isEnabled() for button in view._action_buttons)
 
     view.select_all_checkbox.click()
     assert set(view.model.checked_sku_ids) == selected_ids
-    assert view.count_label.text() == "총 2건 / 선택 2건"
+    assert view.count_label.text() == "총 2벌 / 선택 2벌"
     assert all(button.isEnabled() for button in view._action_buttons)
 
     view.table.horizontalHeader().sectionClicked.emit(0)  # type: ignore[union-attr]
     assert view.model.checked_sku_ids == ()
-    assert view.count_label.text() == "총 2건 / 선택 0건"
+    assert view.count_label.text() == "총 2벌 / 선택 0벌"
     assert not any(button.isEnabled() for button in view._action_buttons)
 
     view.close()
