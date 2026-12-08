@@ -5,6 +5,7 @@ from .proshop_common import (
     BUNJANG_MANAGE_URL,
     EDIT_MODE_EXIT_LABEL,
     EDIT_MODE_LABEL,
+    HIDDEN_STATUS_OPTIONS_SELECTOR,
     IMAGE_LIMIT_PER_PRODUCT,
     MANAGE_CELLS_SELECTOR,
     MANAGE_HEADERS_SELECTOR,
@@ -241,8 +242,61 @@ class ProshopEditMixin(ProshopCommonMixin):
         self._wait_for_edit_mode(page)
         return self._manage_edit_columns(page)
 
-    def _ensure_proshop_edit_mode(self, page: Any) -> dict[str, int]:
-        """Re-enter edit mode after a save returns the manage list to read-only view."""
+    @staticmethod
+    def _is_proshop_status_filter_selected(page: Any, status_label: str) -> bool:
+        selected = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR).filter(
+            has=page.get_by_text(status_label, exact=True)
+        )
+        if selected.count() != 1:
+            return False
+        return str(selected.get_attribute("data-selected")) == "true"
+
+    @classmethod
+    def _proshop_status_filter_needs_restore(
+        cls, page: Any, status_label: str
+    ) -> bool:
+        if not cls._is_proshop_status_filter_selected(page, status_label):
+            return True
+        try:
+            return int(page.locator(MANAGE_ROWS_SELECTOR).count()) == 0
+        except Exception:
+            return True
+
+    def _restore_proshop_status_filter(self, page: Any, status_label: str) -> None:
+        """Re-select the requested hidden-status filter after a page save reset it."""
+        if not self._select_manage_hidden_filter(page, status_label):
+            raise RuntimeError(
+                "페이지 저장 후 숨김상태 "
+                f"'{status_label}' 목록을 복원하지 못했습니다."
+            )
+        counter = self._manage_page_counter(page)
+        if counter is None:
+            raise RuntimeError(
+                f"숨김상태 '{status_label}' 필터 복원 후 페이지 범위를 확인하지 못했습니다."
+            )
+        self._wait_for_manage_page_rows(page, counter)
+
+    def _ensure_proshop_edit_mode(
+        self,
+        page: Any,
+        status_label: str = ALL_HIDDEN_STATUS_LABEL,
+    ) -> dict[str, int]:
+        """Re-enter edit mode after a save, restoring the requested status filter."""
+        self._wait_for_hidden_status_filter(page)
+        if self._proshop_status_filter_needs_restore(page, status_label):
+            edit_button = page.get_by_role(
+                "button", name=EDIT_MODE_LABEL, exact=True
+            )
+            if (
+                self._is_proshop_status_filter_selected(page, status_label)
+                and edit_button.count() == 1
+                and not edit_button.is_enabled()
+            ):
+                # An active title search can also empty the list; clear it before
+                # deciding that the status filter itself must be restored.
+                self._clear_manage_product_title_search(page)
+            if self._proshop_status_filter_needs_restore(page, status_label):
+                self._restore_proshop_status_filter(page, status_label)
         exit_button = page.get_by_role(
             "button", name=EDIT_MODE_EXIT_LABEL, exact=True
         )
@@ -762,6 +816,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                         title_search_active = bool(title_searches)
                         pagination_steps = 0
                         page_save_restarts = 0
+                        empty_page_restores = 0
                         if len(pending) > PROSHOP_TITLE_SEARCH_MAX_ITEMS:
                             self._clear_manage_product_title_search(page)
                         max_scan_iterations = (
@@ -816,8 +871,24 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 raise RuntimeError(
                                     "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
                                 )
-                            self._wait_for_manage_page_rows(page, counter)
                             total, _start, end, counter_text = counter
+                            if total == 0:
+                                # A save may reset 숨김상태 to 노출 and empty the
+                                # page; restore the requested filter before any
+                                # pagination step.
+                                if empty_page_restores >= MAX_PAGE_SAVE_RESTARTS:
+                                    raise RuntimeError(
+                                        "숨김상태 필터 복원 후에도 편집모드 상품 목록이 "
+                                        "비어 있습니다."
+                                    )
+                                empty_page_restores += 1
+                                columns = self._ensure_proshop_edit_mode(
+                                    page, status_label
+                                )
+                                previous_signature = None
+                                continue
+                            empty_page_restores = 0
+                            self._wait_for_manage_page_rows(page, counter)
                             rows = page.locator(MANAGE_ROWS_SELECTOR)
                             visible_ids = [
                                 self._manage_row_id(rows.nth(index), columns)
@@ -1052,7 +1123,10 @@ class ProshopEditMixin(ProshopCommonMixin):
                                     page_save_attempted = False
                                     break
                                 if changed_page_items:
-                                    columns = self._ensure_proshop_edit_mode(page)
+                                    columns = self._ensure_proshop_edit_mode(
+                                        page, status_label
+                                    )
+                                    previous_signature = None
                                 page_save_attempted = False
 
                             if not pending:

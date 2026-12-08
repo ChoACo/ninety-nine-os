@@ -2275,9 +2275,13 @@ def test_legacy_latin_diacritics_are_folded_before_proshop_save(
     class NoUnnecessaryReentryAdapter(BunjangAdapter):
         reentry_calls = 0
 
-        def _ensure_proshop_edit_mode(self, active_page: Any) -> dict[str, int]:
+        def _ensure_proshop_edit_mode(
+            self,
+            active_page: Any,
+            status_label: str = ALL_HIDDEN_STATUS_LABEL,
+        ) -> dict[str, int]:
             self.reentry_calls += 1
-            return super()._ensure_proshop_edit_mode(active_page)
+            return super()._ensure_proshop_edit_mode(active_page, status_label)
 
     adapter = NoUnnecessaryReentryAdapter(
         transport=cast(Any, _ProshopTransport(page))
@@ -2919,6 +2923,102 @@ def test_saved_proshop_page_verifies_text_when_save_exits_edit_mode(
     assert page.all_rows[0].title == normalize_product_title(sku.title, max_length=40)
     assert page.all_rows[0].price == f"{sku.base_list_price_krw:,}"
     assert page.all_rows[0].description == sku.description
+
+
+def test_page_save_restores_all_filter_after_visible_filter_reset(
+    ledger_db: Any,
+) -> None:
+    first_sku_id, _first_listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="FILTER-01",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000001",
+    )
+    second_sku_id, _second_listing = _add_sku_and_listing(
+        ledger_db,
+        suffix="FILTER-02",
+        status=ListingStatus.DELISTED,
+        dirty_fields=["title", "description"],
+        remote_id="900000002",
+    )
+
+    class VisibleFilterResetPage(_ProshopPage):
+        """A save resets 숨김상태 to 노출, which is empty for all-hidden stock."""
+
+        reset_save_clicks = 0
+
+        @property
+        def rows(self) -> list[_ProshopRow]:
+            if self.hidden_filter == "노출":
+                return []
+            return super().rows
+
+        @property
+        def filtered_row_count(self) -> int:
+            if self.hidden_filter == "노출":
+                return 0
+            return super().filtered_row_count
+
+        def wait_for_timeout(self, milliseconds: int) -> None:
+            super().wait_for_timeout(milliseconds)
+            if self.save_clicks > self.reset_save_clicks:
+                self.reset_save_clicks = self.save_clicks
+                self.hidden_filter = "노출"
+                self.events.append("filter-reset:노출")
+
+    page = VisibleFilterResetPage(
+        FIXTURE.read_text(encoding="utf-8"),
+        page_size=1,
+    )
+    for row in page.all_rows:
+        row.hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    runtime = _runtime(
+        ledger_db,
+        BunjangAdapter(
+            transport=cast(Any, _ProshopTransport(page)),
+            verify_timeout_ms=2_000,
+            poll_interval_ms=50,
+        ),
+    )
+
+    result = runtime.push_bunjang_updates([first_sku_id, second_sku_id])
+
+    assert result["applied_sku_ids"] == [first_sku_id, second_sku_id]
+    assert result["failed_count"] == 0
+    assert page.save_clicks == 2
+    assert page.events.count("filter:전체") == 2
+    assert page.events.count("filter-reset:노출") == 2
+    first_reset = page.events.index("filter-reset:노출")
+    restored_all = page.events.index("filter:전체", first_reset)
+    assert restored_all > first_reset
+    assert "next-page" in page.events[restored_all:]
+    first_sku = SkuRepository(ledger_db).get_sku(first_sku_id)
+    second_sku = SkuRepository(ledger_db).get_sku(second_sku_id)
+    assert first_sku is not None and second_sku is not None
+    assert first_sku.attributes["bunjang_sync_dirty"] is False
+    assert second_sku.attributes["bunjang_sync_dirty"] is False
+    assert all(row.dirty is False for row in page.all_rows)
+
+
+def test_ensure_proshop_edit_mode_restores_all_filter_from_empty_visible_page() -> None:
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"))
+    for row in page.all_rows:
+        row.hidden = True
+    page.server_rows = deepcopy(page.all_rows)
+    page.hidden_filter = UNHIDDEN_STATUS_LABEL
+    page.edit_mode = False
+    adapter = BunjangAdapter(transport=cast(Any, _ProshopTransport(page)))
+
+    columns = adapter._ensure_proshop_edit_mode(page, ALL_HIDDEN_STATUS_LABEL)
+
+    assert columns
+    assert page.hidden_filter == ALL_HIDDEN_STATUS_LABEL
+    assert page.edit_mode is True
+    assert page.rows
+    assert "filter:전체" in page.events
+    assert page.events.index("filter:전체") < page.events.index("edit-mode")
 
 
 def test_normal_view_mismatch_is_isolated_by_pid_after_bulk_save(
