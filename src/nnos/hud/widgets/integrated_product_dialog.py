@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.domain.enums import ChannelCode, GenderTarget
+from nnos.domain.media_order import effective_media
 from nnos.hud.theme import status_label
 from nnos.hud.widgets.image_canvas import load_image_pixmap
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
@@ -49,7 +50,7 @@ class IntegratedProductDialog(QDialog):
         self._sku_id = sku_id
         self._runtime = runtime
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
-        self._media = self._repository.list_media(sku_id)
+        self._media = effective_media(self._repository.list_media(sku_id))
         self._selected_media_index = 0
         self.setObjectName("integratedProductDialog")
         self.setWindowTitle("플랫폼 상품 개별 관리")
@@ -246,8 +247,19 @@ class IntegratedProductDialog(QDialog):
         if not self._media:
             return
         media = self._media[self._selected_media_index]
-        self._repository.update_media(media.media_id, is_primary=True)
-        self._media = self._repository.list_media(self._sku_id)
+        all_media = sorted(
+            self._repository.list_media(self._sku_id),
+            key=lambda item: (item.sort_order, item.media_id),
+        )
+        reordered_ids = (
+            media.media_id,
+            *(item.media_id for item in all_media if item.media_id != media.media_id),
+        )
+        self._repository.reorder_media(self._sku_id, reordered_ids)
+        # Re-selecting an already-primary photo is still an explicit request to
+        # synchronize the representative image to Bunjang (e.g. old lookbooks).
+        self._repository.mark_bunjang_sync_dirty(self._sku_id, ("images",))
+        self._media = effective_media(self._repository.list_media(self._sku_id))
         self.accept()
 
     def _show_price_evidence(self) -> None:

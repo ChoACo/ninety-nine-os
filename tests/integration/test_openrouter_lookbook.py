@@ -9,12 +9,13 @@ from typing import Any
 from PIL import Image
 
 from nnos.config.paths import StorageConfig
-from nnos.domain.enums import GenderTarget, MediaRole, ShotType
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, MediaRole, ShotType
 from nnos.intelligence.openrouter_lookbook import (
     OpenRouterLookbookClient,
     editorial_prompt,
     normalize_lookbook_jpeg,
 )
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.services.analysis_service import AnalysisServiceMixin
@@ -91,6 +92,13 @@ def test_lookbook_promotes_new_studio_vton_without_changing_original(
         expected_lock_version=sku.lock_version,
         attributes={"garment_season": "WINTER"},
     )
+    ListingRepository(ledger_db).create_listing(  # type: ignore[arg-type]
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        remote_listing_id="lookbook-test-pid",
+        listed_price_krw=150_000,
+        listing_status=ListingStatus.ACTIVE,
+    )
     front_path = tmp_path / "front.jpg"
     Image.new("RGB", (120, 160), "#303840").save(front_path)
     front_digest = hashlib.sha256(front_path.read_bytes()).hexdigest()
@@ -138,6 +146,10 @@ def test_lookbook_promotes_new_studio_vton_without_changing_original(
         "garment_season": "WINTER",
     }
     assert refreshed_front.original_path == str(front_path)
+    updated_sku = repository.get_sku(sku.sku_id)
+    assert updated_sku is not None
+    assert updated_sku.attributes["bunjang_sync_dirty"] is True
+    assert "images" in updated_sku.attributes["bunjang_dirty_fields"]
     refreshed_digest = hashlib.sha256(
         Path(refreshed_front.original_path).read_bytes()
     ).hexdigest()

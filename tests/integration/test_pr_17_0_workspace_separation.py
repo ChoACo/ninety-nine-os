@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 
 from conftest import create_sku
+from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QInputDialog, QMessageBox, QPushButton
 
 from nnos.bootstrap import NnosRuntime
-from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.domain.enums import ChannelCode, ListingStatus, MediaRole, ShotType, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.views.studio_workspace import StudioWorkspace
@@ -166,6 +169,90 @@ def test_integrated_dialog_saves_and_connects_platform_operations(
     assert calls[3][1] == (sku_id, 24_000, "BUNJANG", "")
     assert all(button.text() for button in dialog.action_buttons)
     dialog.close()
+    _ = qapp
+
+
+def test_integrated_dialog_uses_effective_media_and_promotes_selected_image(
+    qapp: object, ledger_db: object, tmp_path: Path
+) -> None:
+    sku_id = _create_platform_sku(ledger_db, "DIALOG-EFFECTIVE-MEDIA")
+    repository = SkuRepository(ledger_db)  # type: ignore[arg-type]
+    original_path = tmp_path / "original" / "front.jpg"
+    shadow_path = tmp_path / "studio" / "front.png"
+    detail_path = tmp_path / "original" / "detail.jpg"
+    for path, color in (
+        (original_path, "navy"),
+        (shadow_path, "#987654"),
+        (detail_path, "#456789"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (80, 100), color).save(path)
+
+    front = repository.add_media(
+        sku_id=sku_id,
+        original_path=str(original_path),
+        original_sha256=hashlib.sha256(original_path.read_bytes()).hexdigest(),
+        shot_type=ShotType.FRONT,
+        sort_order=0,
+        is_primary=True,
+    )
+    repository.add_media(
+        sku_id=sku_id,
+        original_path=str(shadow_path),
+        original_sha256=hashlib.sha256(shadow_path.read_bytes()).hexdigest(),
+        media_role=MediaRole.STUDIO_SHADOW,
+        shot_type=ShotType.FRONT,
+        sort_order=0,
+        studio_path=str(shadow_path),
+    )
+    detail = repository.add_media(
+        sku_id=sku_id,
+        original_path=str(detail_path),
+        original_sha256=hashlib.sha256(detail_path.read_bytes()).hexdigest(),
+        shot_type=ShotType.DETAIL,
+        sort_order=1,
+    )
+
+    dialog = IntegratedProductDialog(ledger_db, sku_id)  # type: ignore[arg-type]
+    assert dialog.thumbnail_strip.count() == 2
+    shadow = next(
+        item
+        for item in repository.list_media(sku_id)
+        if item.media_role == MediaRole.STUDIO_SHADOW
+    )
+    assert [media.media_id for media in dialog._media] == [
+        shadow.media_id,
+        detail.media_id,
+    ]
+
+    dialog.thumbnail_strip.setCurrentRow(1)
+    dialog.set_primary_button.click()
+
+    reordered = sorted(repository.list_media(sku_id), key=lambda item: item.sort_order)
+    assert reordered[0].media_id == detail.media_id
+    assert reordered[0].is_primary is True
+    assert reordered[1].media_id == front.media_id
+    updated = repository.get_sku(sku_id)
+    assert updated is not None
+    assert updated.attributes["bunjang_sync_dirty"] is True
+    assert "images" in updated.attributes["bunjang_dirty_fields"]
+    dialog.close()
+
+    clean_attributes = dict(updated.attributes)
+    clean_attributes["bunjang_sync_dirty"] = False
+    clean_attributes["bunjang_dirty_fields"] = []
+    repository.update_sku(
+        sku_id,
+        expected_lock_version=updated.lock_version,
+        attributes=clean_attributes,
+    )
+    already_primary_dialog = IntegratedProductDialog(ledger_db, sku_id)  # type: ignore[arg-type]
+    already_primary_dialog.set_primary_button.click()
+    explicitly_marked = repository.get_sku(sku_id)
+    assert explicitly_marked is not None
+    assert explicitly_marked.attributes["bunjang_sync_dirty"] is True
+    assert "images" in explicitly_marked.attributes["bunjang_dirty_fields"]
+    already_primary_dialog.close()
     _ = qapp
 
 

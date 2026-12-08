@@ -1894,4 +1894,5 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             for item in sorted(media, key=lambda item: (item.sort_order, item.media_id))
         )
         repository.reorder_media(sku_id, (lookbook_media.media_id, *existing_ids))
+        repository.mark_bunjang_sync_dirty(sku_id, ("images",))
         return (str(destination),)
