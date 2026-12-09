@@ -1,0 +1,1311 @@
+"""Read-only BAND history learning, unsold diagnosis, and learned pricing."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import urllib.request
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import numpy as np
+from bs4 import BeautifulSoup
+from PIL import Image
+
+from nnos.channels.band.shell_band.band_sold_scanner import (
+    BAND_NAME_LINK_SELECTOR,
+    COMMENT_COLLECTION_SELECTOR,
+    COMMENT_COUNT_BTN_SELECTOR,
+    COMMENT_COUNT_VALUE_SELECTOR,
+    MY_POSTS_URL,
+    POST_AUTHOR_LINK_SELECTOR,
+    POST_BODY_TEXT_SELECTOR,
+    POST_BODY_WRAP_SELECTOR,
+    POST_COUNT_VIEW_SELECTOR,
+    canonicalize_post_url,
+)
+from nnos.domain.entities import KST, Sku, kst_now
+from nnos.gpu.visual_embedder import LocalSiglipVisualEmbedder
+from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE, normalize_brand_key
+from nnos.ledger.band_learning_repo import (
+    BandLearningRepository,
+    BandMarketPost,
+)
+from nnos.ledger.connection import LedgerDatabase
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_THUMB_ROOT = Path(r"D:\OS\data\band_learning_thumbs")
+_SOLD_KEYWORDS = (
+    "판매완료",
+    "판매 완료",
+    "낙찰",
+    "거래완료",
+    "거래 완료",
+    "입금완료",
+    "입금 완료",
+    "판매됨",
+    "sold",
+)
+_SOLD_EXCLUSIONS = ("미완료", "미판매", "판매중", "마감임박", "마감전")
+_SUMMER_TOKENS = (
+    "반팔",
+    "반소매",
+    "반바지",
+    "숏팬츠",
+    "쇼츠",
+    "나시",
+    "민소매",
+    "린넨",
+    "샌들",
+    "쿨링",
+)
+_WINTER_TOKENS = (
+    "패딩",
+    "다운",
+    "구스",
+    "코트",
+    "기모",
+    "플리스",
+    "무스탕",
+    "목도리",
+    "부츠",
+    "니트",
+    "스웨터",
+    "가디건",
+)
+_PADDING_TOKENS = (
+    "패딩",
+    "다운",
+    "구스",
+    "덕다운",
+    "웰론",
+    "파카",
+    "푸퍼",
+    "롱패딩",
+    "숏패딩",
+)
+_LIGHT_OUTERWEAR_TOKENS = (
+    "자켓",
+    "재킷",
+    "점퍼",
+    "바람막이",
+    "블레이저",
+    "플리스",
+    "집업",
+    "코트",
+    "무스탕",
+)
+_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("패딩", _PADDING_TOKENS),
+    ("아우터", _LIGHT_OUTERWEAR_TOKENS),
+    ("니트", ("니트", "스웨터", "가디건", "knit")),
+    ("후드", ("후드", "맨투맨", "후디", "hood")),
+    ("원피스", ("원피스", "드레스", "dress")),
+    ("하의", ("바지", "팬츠", "데님", "청바지", "슬랙스", "카고", "조거", "스커트", "반바지")),
+    ("상의", ("티셔츠", "셔츠", "블라우스", "반팔", "긴팔", "나시", "폴로", "카라티", "탑")),
+)
+_SIZE_ALIASES = {
+    "2XL": "XXL",
+    "3XL": "XXXL",
+    "4XL": "XXXXL",
+    "프리": "FREE",
+    "프리사이즈": "FREE",
+    "원사이즈": "FREE",
+}
+_ALIAS_LOOKUP: list[tuple[str, str]] = sorted(
+    (
+        (normalize_brand_key(alias), aliases[0])
+        for aliases in BRAND_ALIAS_TABLE.values()
+        for alias in aliases
+        if normalize_brand_key(alias)
+    ),
+    key=lambda item: (-len(item[0]), item[0]),
+)
+_PRICE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"(?<!\d)(\d{1,3}(?:[.,]\d{3})+)(?!\d)"), 1),
+    (re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*만\s*원?"), 10_000),
+    (re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*천\s*원?"), 1_000),
+    (re.compile(r"(?<!\d)(\d{3,7})\s*(?:원|₩)"), 1),
+)
+
+
+def _normalize(text: object) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _as_kst(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=KST)
+    return value.astimezone(KST)
+
+
+def _iso(value: datetime) -> str:
+    return _as_kst(value).isoformat(timespec="seconds")
+
+
+def _contains_any(text: str, tokens: Iterable[str]) -> bool:
+    return any(token in text for token in tokens)
+
+
+def parse_price_krw(text: str, *, keywords: Sequence[str] | None = None) -> int:
+    """Parse ``8.000``, ``8,000``, ``8천``, ``8,000원`` and ``1.5만`` prices."""
+    source = str(text or "")
+    if keywords:
+        for keyword in keywords:
+            match = re.search(keyword, source)
+            if match is None:
+                continue
+            prices = _all_prices(source[match.start() : match.start() + 48])
+            if prices:
+                return prices[0]
+    prices = _all_prices(source)
+    return prices[0] if prices else 0
+
+
+def _all_prices(text: str) -> list[int]:
+    source = str(text or "")
+    found: list[tuple[int, int, int]] = []
+    for pattern, multiplier in _PRICE_PATTERNS:
+        for match in pattern.finditer(source):
+            if any(
+                match.start() < end and start < match.end()
+                for start, end, _value in found
+            ):
+                continue
+            raw = match.group(1).replace(",", ".")
+            try:
+                if multiplier == 1 and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", raw):
+                    value = int(raw.replace(".", ""))
+                else:
+                    value = int(round(float(raw) * multiplier))
+            except ValueError:
+                continue
+            if value > 0:
+                found.append((match.start(), match.end(), value))
+    return [value for _start, _end, value in sorted(found)]
+
+
+def _has_sold_keyword(text: str) -> bool:
+    cleaned = str(text or "").casefold()
+    for exclusion in _SOLD_EXCLUSIONS:
+        cleaned = cleaned.replace(exclusion.casefold(), "")
+    return _contains_any(cleaned, _SOLD_KEYWORDS)
+
+
+def detect_gender(text: str) -> str:
+    """Return ``MEN``/``WOMEN``/``KIDS``/``UNISEX`` deterministically."""
+    source = str(text or "").casefold()
+    if _contains_any(
+        source,
+        ("아동", "키즈", "유아", "초등", "어린이", "남아", "여아", "kids", "baby"),
+    ):
+        return "KIDS"
+    if _contains_any(source, ("여성", "여자", "우먼", "숙녀", "레이디", "언니", "women", "woman")):
+        return "WOMEN"
+    if _contains_any(source, ("남성", "남자", "맨즈", "men", "man")):
+        return "MEN"
+    return "UNISEX"
+
+
+def detect_category(text: str) -> str:
+    source = str(text or "").casefold()
+    for category, tokens in _CATEGORY_RULES:
+        if _contains_any(source, tokens):
+            return category
+    return "기타"
+
+
+def detect_brand(text: str) -> str:
+    """Resolve the first known brand alias in Korean or English spelling."""
+    compact = normalize_brand_key(text)
+    if not compact:
+        return ""
+    for alias_key, display in _ALIAS_LOOKUP:
+        if alias_key and alias_key in compact:
+            return display
+    return ""
+
+
+def _size_candidates(text: str) -> list[str]:
+    source = str(text or "")
+    found: list[str] = []
+    labeled = re.search(
+        r"(?:사이즈|size)\s*[:：]?\s*"
+        r"(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|프리|FREE|원사이즈)",
+        source,
+        re.IGNORECASE,
+    )
+    if labeled:
+        found.append(labeled.group(1))
+    for match in re.finditer(
+        r"(?<![A-Za-z])(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?![A-Za-z])",
+        source,
+        re.IGNORECASE,
+    ):
+        found.append(match.group(1))
+    for match in re.finditer(
+        r"(?:사이즈|size)?\s*[:：]?\s*(?<!\d)(\d{2,3})(?:\s*(?:호|사이즈|size))?(?!\d)",
+        source,
+        re.IGNORECASE,
+    ):
+        value = match.group(1)
+        if value in {
+            "85",
+            "90",
+            "95",
+            "100",
+            "105",
+            "110",
+            "115",
+            "120",
+            "130",
+            "140",
+            "150",
+            "160",
+            "170",
+            "180",
+            "190",
+            "200",
+            "210",
+            "220",
+            "230",
+            "240",
+            "250",
+            "260",
+            "270",
+            "280",
+            "290",
+            "300",
+        }:
+            found.append(value)
+    return found
+
+
+def detect_size(text: str) -> str:
+    candidates = _size_candidates(text)
+    if not candidates:
+        return ""
+    raw = candidates[0].strip().upper()
+    return _SIZE_ALIASES.get(raw, raw)
+
+
+def normalize_size(value: object) -> str:
+    raw = str(value or "").strip().upper().replace(" ", "")
+    return _SIZE_ALIASES.get(raw, raw)
+
+
+def _brand_keys(value: object) -> set[str]:
+    raw = normalize_brand_key(value)
+    if not raw:
+        return set()
+    keys = {raw}
+    for alias_keys in BRAND_ALIAS_TABLE.values():
+        candidates = {normalize_brand_key(alias) for alias in alias_keys}
+        candidates.add(normalize_brand_key(alias_keys[0]))
+        if raw in candidates:
+            keys |= candidates
+    return {key for key in keys if key}
+
+
+def brands_match(left: object, right: object) -> bool:
+    return bool(_brand_keys(left) & _brand_keys(right))
+
+
+def parse_posted_at(value: object, *, now: datetime | None = None) -> str:
+    """Parse absolute and relative BAND timestamps into KST ISO-8601 seconds."""
+    if isinstance(value, datetime):
+        return _iso(value)
+    text = _normalize(value)
+    if not text:
+        return ""
+    anchor = _as_kst(now or kst_now())
+    relative = re.fullmatch(r"(\d+)\s*(초|분|시간|일)\s*전", text)
+    if relative:
+        amount = int(relative.group(1))
+        unit = relative.group(2)
+        delta = {
+            "초": timedelta(seconds=amount),
+            "분": timedelta(minutes=amount),
+            "시간": timedelta(hours=amount),
+            "일": timedelta(days=amount),
+        }[unit]
+        return _iso(anchor - delta)
+    if text in {"방금", "방금 전", "지금"}:
+        return _iso(anchor)
+    if text == "어제":
+        return _iso(anchor - timedelta(days=1))
+    if text in {"그제", "그저께"}:
+        return _iso(anchor - timedelta(days=2))
+    cleaned = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        return _iso(parsed)
+    absolute = re.search(
+        r"(\d{4})[./-]\s*(\d{1,2})[./-]\s*(\d{1,2})"
+        r"(?:[ T.]+\s*(\d{1,2}):\s*(\d{2}))?",
+        text,
+    )
+    if absolute:
+        try:
+            parsed = datetime(
+                int(absolute.group(1)),
+                int(absolute.group(2)),
+                int(absolute.group(3)),
+                int(absolute.group(4) or 0),
+                int(absolute.group(5) or 0),
+                tzinfo=KST,
+            )
+        except ValueError:
+            return ""
+        return _iso(parsed)
+    yearless = re.search(
+        r"(?:^|\s)(\d{1,2})[./월]\s*(\d{1,2})일?"
+        r"(?:[ T.]+\s*(\d{1,2}):\s*(\d{2}))?",
+        text,
+    )
+    if yearless:
+        try:
+            parsed = datetime(
+                anchor.year,
+                int(yearless.group(1)),
+                int(yearless.group(2)),
+                int(yearless.group(3) or 0),
+                int(yearless.group(4) or 0),
+                tzinfo=KST,
+            )
+        except ValueError:
+            return ""
+        if parsed > anchor + timedelta(days=1):
+            try:
+                parsed = parsed.replace(year=anchor.year - 1)
+            except ValueError:
+                return ""
+        return _iso(parsed)
+    return ""
+
+
+def _extract_band_id(url: str) -> str:
+    match = re.search(r"/band/(\d+)", str(url or ""))
+    return match.group(1) if match else ""
+
+
+def _extract_comment_count(card: Any) -> int:
+    values: list[int] = []
+    for selector in (
+        COMMENT_COUNT_VALUE_SELECTOR,
+        '[data-viewname="DPostCountView"] .comment .count',
+        'button.comment .count',
+        ".commentCount .count",
+    ):
+        node = card.select_one(selector)
+        if node is None:
+            continue
+        match = re.search(r"(\d+)", node.get_text(" ", strip=True))
+        if match:
+            values.append(int(match.group(1)))
+    count_node = card.select_one(COMMENT_COUNT_BTN_SELECTOR) or card.select_one(
+        POST_COUNT_VIEW_SELECTOR
+    )
+    if count_node is not None:
+        match = re.search(r"댓글\s*(\d+)", count_node.get_text(" ", strip=True))
+        if match:
+            values.append(int(match.group(1)))
+    collection = card.select_one(COMMENT_COLLECTION_SELECTOR)
+    if collection is not None:
+        item_count = sum(
+            bool(child.get_text(" ", strip=True))
+            for child in collection.find_all(recursive=False)
+        )
+        if item_count:
+            values.append(item_count)
+    if not values:
+        item_count = len(card.select(".commentItem, .comment_item, li.comment"))
+        if item_count:
+            values.append(item_count)
+    return max(values, default=0)
+
+
+def _extract_comments(card: Any) -> list[str]:
+    comments: list[str] = []
+    seen: set[str] = set()
+    selectors = (
+        f'{COMMENT_COLLECTION_SELECTOR} .comment',
+        f'{COMMENT_COLLECTION_SELECTOR} li',
+        ".commentItem",
+        ".comment_item",
+        "li.comment",
+        '[data-viewname*="Comment"] .txt',
+    )
+    for selector in selectors:
+        for node in card.select(selector):
+            text = _normalize(node.get_text(" ", strip=True))
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            comments.append(text)
+            if len(comments) >= 20:
+                return comments
+    return comments
+
+
+def _extract_thumbnail(card: Any) -> str:
+    image_selectors = (
+        '[data-viewname="DPostPhotoListView"] img',
+        '[data-viewname*="Photo"] img',
+        'figure img',
+        '.postPhoto img',
+        'img',
+    )
+    for selector in image_selectors:
+        for node in card.select(selector):
+            for attribute in ("src", "data-src", "data-original", "data-lazy-src"):
+                value = str(node.get(attribute) or "").strip()
+                lowered = value.casefold()
+                if not value.startswith(("http://", "https://")):
+                    continue
+                if any(
+                    token in lowered
+                    for token in (
+                        "icon", "emoji", "sticker", "emoticon", "profile", "logo", "badge"
+                    )
+                ):
+                    continue
+                return value
+    for node in card.select('[style*="background-image"]'):
+        style = str(node.get("style") or "")
+        match = re.search(r"url\(['\"]?([^'\")]+)", style)
+        if match and match.group(1).startswith(("http://", "https://")):
+            return match.group(1)
+    return ""
+
+
+def _extract_posted_at(card: Any, *, now: datetime) -> str:
+    for selector in ("time", "[datetime]", "[data-time]", "[data-datetime]"):
+        node = card.select_one(selector)
+        if node is None:
+            continue
+        for attribute in ("datetime", "data-time", "data-datetime"):
+            value = node.get(attribute)
+            parsed = parse_posted_at(value, now=now)
+            if parsed:
+                return parsed
+        parsed = parse_posted_at(node.get_text(" ", strip=True), now=now)
+        if parsed:
+            return parsed
+    for selector in (
+        ".time",
+        ".date",
+        ".postTime",
+        ".txtTime",
+        '[data-viewname="DPostTimeView"]',
+    ):
+        node = card.select_one(selector)
+        if node is not None:
+            parsed = parse_posted_at(node.get_text(" ", strip=True), now=now)
+            if parsed:
+                return parsed
+    return ""
+
+
+def _extract_body(card: Any) -> str:
+    node = card.select_one(POST_BODY_TEXT_SELECTOR)
+    if node is None:
+        node = card.select_one(POST_BODY_WRAP_SELECTOR)
+    if node is None:
+        node = card.select_one('[data-viewname="DPostTextView"]')
+    if node is None:
+        return _normalize(card.get_text("\n", strip=True))
+    return _normalize(node.get_text("\n", strip=True))
+
+
+def _card_nodes(soup: BeautifulSoup) -> list[Any]:
+    for selector in (
+        "div.cCard",
+        "article.cContentsCard._postMainWrap",
+        "article.cContentsCard",
+        '[data-viewname="DPostView"]',
+        "[data-post-key]",
+    ):
+        nodes = soup.select(selector)
+        if nodes:
+            return nodes
+    nodes = []
+    for anchor in soup.select('a[href*="/post/"]'):
+        parent = anchor.find_parent("article") or anchor.find_parent("div")
+        if parent is not None:
+            nodes.append(parent)
+    return nodes
+
+
+def parse_band_posts_html(
+    html: str,
+    *,
+    account_id: str = "feed",
+    is_own_post: bool = False,
+    now: datetime | None = None,
+) -> list[BandMarketPost]:
+    """Parse BAND feed or own-post cards without ever mutating the page."""
+    anchor = _as_kst(now or kst_now())
+    soup = BeautifulSoup(str(html or ""), "html.parser")
+    posts: list[BandMarketPost] = []
+    seen: set[str] = set()
+    for card in _card_nodes(soup):
+        link = card.select_one(POST_AUTHOR_LINK_SELECTOR)
+        if link is None:
+            link = card.select_one('a[href*="/post/"]')
+        post_url = canonicalize_post_url(link.get("href", "") if link else "")
+        if not post_url or post_url in seen:
+            continue
+        band_link = card.select_one(BAND_NAME_LINK_SELECTOR)
+        band_id = _extract_band_id(post_url) or (
+            _extract_band_id(band_link.get("href", "")) if band_link else ""
+        )
+        body_text = _extract_body(card)
+        comments = _extract_comments(card)
+        comment_text = "\n".join(comments)
+        comment_count = _extract_comment_count(card)
+        body_sold = _has_sold_keyword(body_text)
+        comment_sold = _has_sold_keyword(comment_text)
+        is_sold = comment_count >= 1 or body_sold or comment_sold
+        list_price = parse_price_krw(
+            body_text,
+            keywords=("시작가", "판매가", "급매가", "가격", "₩", "원"),
+        )
+        comment_prices = [price for comment in comments for price in _all_prices(comment)]
+        sold_price = max(comment_prices) if comment_prices else None
+        if is_sold and sold_price is None and list_price > 0:
+            sold_price = list_price
+        posted_at = _extract_posted_at(card, now=anchor) or _iso(anchor)
+        posts.append(
+            BandMarketPost(
+                post_uid=post_url,
+                post_url=post_url,
+                posted_at=posted_at,
+                band_id=band_id or _extract_band_id(link.get("href", "") if link else ""),
+                account_id=account_id,
+                is_own_post=1 if is_own_post else 0,
+                body_text=body_text,
+                brand=detect_brand(body_text),
+                size=detect_size(body_text),
+                gender_target=detect_gender(body_text),
+                category=detect_category(body_text),
+                list_price_krw=max(0, list_price),
+                comment_count=max(0, comment_count),
+                comments_summary=_normalize(comment_text)[:1_000],
+                is_sold=1 if is_sold else 0,
+                sold_price_krw=sold_price,
+                thumbnail_path=_extract_thumbnail(card),
+                scraped_at=_iso(anchor),
+            )
+        )
+        seen.add(post_url)
+    return posts
+
+
+def _sold_price(post: BandMarketPost) -> int:
+    if post.sold_price_krw is not None and post.sold_price_krw > 0:
+        return int(post.sold_price_krw)
+    return max(0, int(post.list_price_krw))
+
+
+def _median(values: Sequence[int]) -> int:
+    usable = sorted(int(value) for value in values if int(value) > 0)
+    if not usable:
+        return 0
+    middle = len(usable) // 2
+    if len(usable) % 2:
+        return usable[middle]
+    return int(round((usable[middle - 1] + usable[middle]) / 2))
+
+
+def _is_extreme_size(size: str, gender: str) -> bool:
+    normalized = normalize_size(size)
+    if normalized in {"XXS", "XS", "XXXL", "XXXXL"}:
+        return True
+    try:
+        numeric = int(re.sub(r"[^\d]", "", normalized) or "0")
+    except ValueError:
+        return False
+    if numeric <= 0:
+        return False
+    if gender == "KIDS":
+        return numeric <= 90 or numeric >= 160
+    return numeric <= 85 or numeric >= 115
+
+
+def _season_mismatch(post: BandMarketPost, now: datetime) -> bool:
+    text = f"{post.category} {post.body_text}".casefold()
+    if now.month in {12, 1, 2}:
+        return _contains_any(text, _SUMMER_TOKENS)
+    if now.month in {6, 7, 8}:
+        return _contains_any(text, _WINTER_TOKENS)
+    return False
+
+
+def diagnose_unsold_posts(
+    posts: Sequence[BandMarketPost],
+    *,
+    comparables: Sequence[BandMarketPost] | None = None,
+    now: datetime | None = None,
+) -> list[BandMarketPost]:
+    """Attach a deterministic unsold reason to every zero-comment post."""
+    anchor = _as_kst(now or kst_now())
+    pool = list(comparables if comparables is not None else posts)
+    sold = [post for post in pool if post.is_sold]
+    diagnosed: list[BandMarketPost] = []
+    for post in posts:
+        if post.is_sold:
+            diagnosed.append(replace(post, unsold_reason=""))
+            continue
+        same_group = [
+            _sold_price(item)
+            for item in sold
+            if item.gender_target == post.gender_target
+            and item.category == post.category
+        ]
+        same_category = [
+            _sold_price(item)
+            for item in sold
+            if item.category == post.category
+        ]
+        reference = same_group or same_category or [_sold_price(item) for item in sold]
+        median = _median(reference)
+        price = max(0, int(post.list_price_krw))
+        overpriced = bool(
+            median > 0
+            and price > 0
+            and (price >= median * 1.2 or price - median >= 2_000)
+        )
+        women_kids_over = (
+            post.gender_target in {"WOMEN", "KIDS"} and price > 5_000
+        )
+        if overpriced:
+            reason = "가격과다"
+        elif women_kids_over:
+            reason = "여성/아동 단가초과"
+        elif _season_mismatch(post, anchor):
+            reason = "시즌불일치"
+        elif _is_extreme_size(post.size, post.gender_target):
+            reason = "비인기사이즈"
+        else:
+            reason = "브랜드·디자인 약세"
+        diagnosed.append(replace(post, unsold_reason=reason))
+    return diagnosed
+
+
+@dataclass(frozen=True, slots=True)
+class BandPriceRecommendation:
+    """Learned price plus the evidence used to reach it."""
+
+    price_krw: int
+    confidence: float
+    sold_samples: int
+    unsold_samples: int
+    resistance_ceiling_krw: int | None
+    rationale: str
+    learned: bool = True
+
+
+def _round_1000(amount: int) -> int:
+    return int((int(amount) + 500) // 1_000) * 1_000
+
+
+def _percentile_25(values: Sequence[int]) -> int | None:
+    usable = sorted(int(value) for value in values if int(value) > 0)
+    if not usable:
+        return None
+    rank = max(1, (len(usable) + 3) // 4)
+    return usable[min(len(usable) - 1, rank - 1)]
+
+
+def _weighted_median(values: Sequence[tuple[int, float]]) -> int:
+    usable = [(int(value), max(0.0001, float(weight))) for value, weight in values if value > 0]
+    if not usable:
+        return 0
+    usable.sort(key=lambda item: item[0])
+    total = sum(weight for _value, weight in usable)
+    midpoint = total / 2.0
+    running = 0.0
+    for value, weight in usable:
+        running += weight
+        if running >= midpoint:
+            return value
+    return usable[-1][0]
+
+
+def _metadata_score(post: BandMarketPost, sku: Sku) -> float:
+    brand = 1.0 if brands_match(post.brand, sku.brand) else 0.0
+    category = 1.0 if post.category and post.category == sku.category else 0.0
+    gender = (
+        1.0
+        if post.gender_target == getattr(sku.gender_target, "value", sku.gender_target)
+        else 0.0
+    )
+    size = 1.0 if post.size and normalize_size(post.size) == normalize_size(sku.size) else 0.0
+    return 0.40 * brand + 0.25 * category + 0.20 * gender + 0.15 * size
+
+
+def _fallback_price(sku: Sku) -> int:
+    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "").upper()
+    price = {"MEN": 8_000, "WOMEN": 5_000, "KIDS": 5_000, "UNISEX": 7_000}.get(
+        gender, 5_000
+    )
+    text = f"{sku.category} {sku.title}".casefold()
+    if _contains_any(text, _PADDING_TOKENS):
+        price += 5_000
+    elif _contains_any(text, _LIGHT_OUTERWEAR_TOKENS):
+        price += 2_000
+    return _round_1000(price)
+
+
+def _sku_image_path(db: LedgerDatabase, sku: Sku) -> Path | None:
+    for key in (
+        "representative_image_path",
+        "primary_image_path",
+        "thumbnail_path",
+        "image_path",
+        "band_thumbnail_path",
+    ):
+        value = sku.attributes.get(key)
+        if isinstance(value, str) and value.strip():
+            path = Path(value)
+            if path.is_file():
+                return path
+    with db.read_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT original_path, studio_path, is_primary, sort_order
+            FROM sku_media WHERE sku_id = ?
+            ORDER BY is_primary DESC, sort_order ASC, media_id ASC;
+            """,
+            (sku.sku_id,),
+        ).fetchall()
+    for row in rows:
+        for key in ("studio_path", "original_path"):
+            value = str(row[key] or "").strip()
+            if value and Path(value).is_file():
+                return Path(value)
+    return None
+
+
+class BandLearnedPricer:
+    """Price a SKU from similar sold positives and unsold resistance samples."""
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        *,
+        embedder: object | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.db = db
+        self.repo = BandLearningRepository(db)
+        self._embedder = embedder
+        self._clock = clock or kst_now
+        self._cache_at: datetime | None = None
+        self._cache_days = 0
+        self._cache_posts: list[BandMarketPost] = []
+        self._cache_vectors: dict[str, np.ndarray] = {}
+
+    def _now(self) -> datetime:
+        return _as_kst(self._clock())
+
+    def invalidate_cache(self) -> None:
+        self._cache_at = None
+        self._cache_posts = []
+        self._cache_vectors = {}
+
+    def _load_samples(self, days: int) -> tuple[list[BandMarketPost], dict[str, np.ndarray]]:
+        now = self._now()
+        if (
+            self._cache_at is not None
+            and self._cache_days == days
+            and now - self._cache_at < timedelta(minutes=10)
+        ):
+            return self._cache_posts, self._cache_vectors
+        posts = self.repo.list_recent_posts(days, now=now)
+        vectors = {
+            post_uid: vector
+            for post_uid, _metadata, vector in self.repo.load_visual_index(
+                days, now=now
+            )
+        }
+        self._cache_at = now
+        self._cache_days = days
+        self._cache_posts = posts
+        self._cache_vectors = vectors
+        return posts, vectors
+
+    def recommend(
+        self,
+        sku: Sku,
+        *,
+        current_price_krw: int | None = None,
+        min_price_krw: int = 3_000,
+        max_price_krw: int = 20_000,
+        days: int = 60,
+    ) -> BandPriceRecommendation:
+        """Return the learned price, or the shell baseline when history is sparse."""
+        del current_price_krw
+        minimum = max(0, int(min_price_krw))
+        maximum = max(minimum, int(max_price_krw))
+        posts, vectors = self._load_samples(max(1, int(days)))
+        sku_vector: np.ndarray | None = None
+        if vectors:
+            image_path = _sku_image_path(self.db, sku)
+            if image_path is not None:
+                embedder = self._embedder or LocalSiglipVisualEmbedder()
+                try:
+                    with Image.open(image_path) as image:
+                        result = embedder.embed_images([image.convert("RGB")])
+                    if getattr(result, "ndim", 0) == 2 and result.shape[0] == 1:
+                        vector = np.asarray(result[0], dtype=np.float32)
+                        norm = float(np.linalg.norm(vector))
+                        if norm > 0:
+                            sku_vector = vector / norm
+                except Exception as exc:
+                    logger.info("Learned pricer image embedding skipped: %s", exc)
+                finally:
+                    unload = getattr(embedder, "unload", None)
+                    if callable(unload):
+                        try:
+                            unload()
+                        except Exception:
+                            logger.debug("Visual embedder unload failed", exc_info=True)
+
+        scored: list[tuple[float, BandMarketPost]] = []
+        for post in posts:
+            vector = vectors.get(post.post_uid)
+            visual = 0.0
+            if (
+                vector is not None
+                and sku_vector is not None
+                and vector.size == sku_vector.size
+            ):
+                visual = float(np.clip(np.dot(vector, sku_vector), -1.0, 1.0))
+            similarity = 0.60 * visual + 0.40 * _metadata_score(post, sku)
+            if similarity > 0:
+                scored.append((similarity, post))
+        sold_samples = [
+            (similarity, post)
+            for similarity, post in sorted(scored, key=lambda item: -item[0])
+            if post.is_sold
+        ][:10]
+        unsold_samples = [
+            (similarity, post)
+            for similarity, post in sorted(scored, key=lambda item: -item[0])
+            if not post.is_sold
+        ][:10]
+        if len(sold_samples) < 2:
+            fallback = _fallback_price(sku)
+            price = max(minimum, min(maximum, _round_1000(fallback)))
+            return BandPriceRecommendation(
+                price_krw=price,
+                confidence=0.25,
+                sold_samples=len(sold_samples),
+                unsold_samples=len(unsold_samples),
+                resistance_ceiling_krw=None,
+                rationale=(
+                    "밴드학습 폴백: 유사 판매 표본 부족 · "
+                    f"shell 기준 {fallback:,}원 → {price:,}원"
+                ),
+                learned=False,
+            )
+
+        sold_estimate = _weighted_median(
+            [(_sold_price(post), similarity) for similarity, post in sold_samples]
+        )
+        resistance = _percentile_25(
+            [post.list_price_krw for _similarity, post in unsold_samples]
+        )
+        price = sold_estimate
+        adjusted = False
+        if resistance is not None and price >= resistance:
+            gap = price - resistance
+            drop = 2_000 if gap >= 3_000 else 1_000
+            price = max(minimum, resistance - drop)
+            adjusted = True
+        price = max(minimum, min(maximum, _round_1000(price)))
+        confidence = min(
+            0.95,
+            0.60 + 0.05 * min(len(sold_samples), 5) + 0.03 * min(len(unsold_samples), 3),
+        )
+        rationale_parts = [
+            "밴드학습",
+            f"유사판매 {len(sold_samples)}건 중앙 {sold_estimate:,}원",
+        ]
+        if resistance is not None:
+            rationale_parts.append(f"미판매 저항선 {resistance:,}원")
+        if adjusted:
+            rationale_parts.append("저항선 아래로 자동 하향")
+        rationale_parts.append(f"→ {price:,}원")
+        return BandPriceRecommendation(
+            price_krw=price,
+            confidence=round(confidence, 3),
+            sold_samples=len(sold_samples),
+            unsold_samples=len(unsold_samples),
+            resistance_ceiling_krw=resistance,
+            rationale=" · ".join(rationale_parts),
+            learned=True,
+        )
+
+    price_for = recommend
+
+
+class BandHistoryCollector:
+    """Read-only BAND collector for 60-day feeds and two-account own posts."""
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        *,
+        storage: object | None = None,
+        accounts_store: object | None = None,
+        thumb_root: str | Path | None = None,
+        embedder: object | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.db = db
+        self.repo = BandLearningRepository(db)
+        self.storage = storage
+        self.thumb_root = Path(thumb_root) if thumb_root is not None else DEFAULT_THUMB_ROOT
+        self._accounts_store = accounts_store
+        self._embedder = embedder
+        self._clock = clock or kst_now
+
+    def _now(self) -> datetime:
+        return _as_kst(self._clock())
+
+    @staticmethod
+    def _post_is_older_than(post: BandMarketPost, cutoff: datetime) -> bool:
+        parsed = parse_posted_at(post.posted_at)
+        if not parsed:
+            return False
+        try:
+            posted_at = datetime.fromisoformat(parsed)
+        except ValueError:
+            return False
+        return _as_kst(posted_at) < _as_kst(cutoff)
+
+    def _accounts(self) -> Any:
+        if self._accounts_store is not None:
+            return self._accounts_store
+        from nnos.channels.band.shell_band.band_accounts import BandAccounts
+
+        if self.storage is not None and hasattr(self.storage, "app_root"):
+            root = Path(self.storage.app_root) / "band"  # type: ignore[attr-defined]
+        else:
+            root = None
+        self._accounts_store = BandAccounts(root)
+        return self._accounts_store
+
+    def collect_band_feed(
+        self,
+        days: int = 60,
+        max_posts: int = 1_500,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> list[BandMarketPost]:
+        """Scroll the target band feed until five consecutive posts are older than the window."""
+        started_at = _iso(self._now())
+        cutoff = self._now() - timedelta(days=max(1, int(days)))
+        posts: list[BandMarketPost] = []
+        stale_streak = 0
+        seen: dict[str, BandMarketPost] = {}
+        from nnos.channels.band.shell_band.band_session import DEFAULT_BAND_URL
+
+        page = self._open_account_page("default", DEFAULT_BAND_URL)
+        try:
+            for iteration in range(max(1, int(max_posts) // 10 + 5)):
+                parsed = parse_band_posts_html(
+                    page.content(),
+                    account_id="feed",
+                    is_own_post=False,
+                    now=self._now(),
+                )
+                new_posts = [post for post in parsed if post.post_uid not in seen]
+                if not new_posts and iteration > 0:
+                    self._scroll(page)
+                    continue
+                for post in new_posts:
+                    seen[post.post_uid] = post
+                    if self._post_is_older_than(post, cutoff):
+                        stale_streak += 1
+                        if stale_streak >= 5:
+                            posts = [
+                                item
+                                for item in seen.values()
+                                if not self._post_is_older_than(item, cutoff)
+                            ]
+                            return self._finalize(
+                                posts[: max_posts],
+                                scope="FEED_60D",
+                                started_at=started_at,
+                                days=days,
+                                progress_callback=progress_callback,
+                            )
+                    else:
+                        stale_streak = 0
+                if len(seen) >= max_posts:
+                    break
+                self._scroll(page)
+                if progress_callback is not None:
+                    progress_callback(
+                        min(len(seen), max_posts), max_posts, "밴드 60일 피드 수집 중..."
+                    )
+        finally:
+            self._close_session("default")
+        posts = [
+            item
+            for item in seen.values()
+            if not self._post_is_older_than(item, cutoff)
+        ]
+        return self._finalize(
+            posts[:max_posts],
+            scope="FEED_60D",
+            started_at=started_at,
+            days=days,
+            progress_callback=progress_callback,
+        )
+
+    def collect_own_posts(
+        self,
+        accounts: Sequence[str] = ("default", "slot2"),
+        days: int = 30,
+        max_posts: int = 500,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> list[BandMarketPost]:
+        """Scan only ``/my/post`` for each account and keep the recent window."""
+        started_at = _iso(self._now())
+        cutoff = self._now() - timedelta(days=max(1, int(days)))
+        collected: dict[str, BandMarketPost] = {}
+        account_ids = tuple(str(account) for account in accounts if str(account))
+        for index, account_id in enumerate(account_ids, start=1):
+            page = self._open_account_page(account_id, MY_POSTS_URL)
+            try:
+                from nnos.channels.band.shell_band.band_sold_scanner import BandSoldScanner
+
+                if not BandSoldScanner._open_my_posts_page(page):
+                    continue
+                seen: dict[str, BandMarketPost] = {}
+                for _ in range(max(1, int(max_posts) // 10 + 5)):
+                    parsed = parse_band_posts_html(
+                        page.content(),
+                        account_id=account_id,
+                        is_own_post=True,
+                        now=self._now(),
+                    )
+                    for post in parsed:
+                        seen.setdefault(post.post_uid, post)
+                    if len(seen) >= max_posts:
+                        break
+                    self._scroll(page)
+                for post in seen.values():
+                    posted = parse_posted_at(post.posted_at, now=self._now())
+                    if posted and datetime.fromisoformat(posted) < cutoff:
+                        continue
+                    collected[post.post_uid] = post
+            finally:
+                self._close_session(account_id)
+            if progress_callback is not None:
+                progress_callback(index, len(account_ids), f"{account_id} 내 게시글 스캔 중...")
+        return self._finalize(
+            list(collected.values()),
+            scope="MY_POSTS_30D",
+            started_at=started_at,
+            days=days,
+            progress_callback=progress_callback,
+        )
+
+    def _finalize(
+        self,
+        posts: list[BandMarketPost],
+        *,
+        scope: str,
+        started_at: str,
+        days: int,
+        progress_callback: Callable[[int, int, str], None] | None,
+    ) -> list[BandMarketPost]:
+        cached = [self._cache_thumbnail(post) for post in posts]
+        embedded = self._embed_posts(cached)
+        comparables = self.repo.list_recent_posts(
+            max(90, int(days)), now=self._now()
+        )
+        diagnosed = diagnose_unsold_posts(
+            embedded,
+            comparables=[*comparables, *embedded],
+            now=self._now(),
+        )
+        if diagnosed:
+            self.repo.upsert_posts(diagnosed)
+        sold_count = sum(1 for post in diagnosed if post.is_sold)
+        self.repo.record_learning_run(
+            scope=scope,
+            total_scanned=len(diagnosed),
+            sold_count=sold_count,
+            unsold_count=len(diagnosed) - sold_count,
+            started_at=started_at,
+            finished_at=_iso(self._now()),
+        )
+        if progress_callback is not None:
+            progress_callback(len(diagnosed), len(diagnosed), "밴드 학습 저장 완료")
+        return diagnosed
+
+    def _cache_thumbnail(self, post: BandMarketPost) -> BandMarketPost:
+        url = post.thumbnail_path.strip()
+        if not url.startswith(("http://", "https://")):
+            return post
+        try:
+            suffix = Path(urlsplit(url).path).suffix.casefold()
+            if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+                suffix = ".jpg"
+            self.thumb_root.mkdir(parents=True, exist_ok=True)
+            target = self.thumb_root / (
+                hashlib.sha256(url.encode("utf-8")).hexdigest()[:32] + suffix
+            )
+            if not target.is_file():
+                request = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 NinetyNineOS-BandLearning/1.0"},
+                )
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    data = response.read(8 * 1024 * 1024 + 1)
+                if len(data) > 8 * 1024 * 1024:
+                    return post
+                target.write_bytes(data)
+            return replace(post, thumbnail_path=str(target))
+        except Exception as exc:
+            logger.info("BAND thumbnail cache skipped: %s", exc)
+            return post
+
+    def _embed_posts(self, posts: list[BandMarketPost]) -> list[BandMarketPost]:
+        targets = [
+            (index, Path(post.thumbnail_path))
+            for index, post in enumerate(posts)
+            if post.thumbnail_path and Path(post.thumbnail_path).is_file()
+        ]
+        if not targets:
+            return posts
+        embedder = self._embedder or LocalSiglipVisualEmbedder()
+        try:
+            updated = list(posts)
+            for offset in range(0, len(targets), 32):
+                batch = targets[offset : offset + 32]
+                images: list[Image.Image] = []
+                indexes: list[int] = []
+                for index, path in batch:
+                    try:
+                        with Image.open(path) as image:
+                            images.append(image.convert("RGB").copy())
+                        indexes.append(index)
+                    except Exception as exc:
+                        logger.info("BAND learning image skipped: %s", exc)
+                if not images:
+                    continue
+                vectors = embedder.embed_images(images)
+                if getattr(vectors, "ndim", 0) != 2 or vectors.shape[0] != len(indexes):
+                    continue
+                for row, index in enumerate(indexes):
+                    vector = np.asarray(vectors[row], dtype=np.float32).reshape(-1)
+                    norm = float(np.linalg.norm(vector))
+                    if vector.size == 0 or norm <= 0:
+                        continue
+                    normalized = (vector / norm).astype(np.float32)
+                    updated[index] = replace(
+                        updated[index],
+                        visual_embedding=normalized.tobytes(),
+                        embedding_dim=int(normalized.size),
+                    )
+            return updated
+        except Exception as exc:
+            logger.warning("BAND learning embedding skipped: %s", exc)
+            return posts
+        finally:
+            unload = getattr(embedder, "unload", None)
+            if callable(unload):
+                try:
+                    unload()
+                except Exception:
+                    logger.debug("BAND learning embedder unload failed", exc_info=True)
+
+    def _open_account_page(self, account_id: str, url: str) -> Any:
+        from playwright.sync_api import sync_playwright
+
+        accounts = self._accounts().load()
+        account = next(
+            (item for item in accounts if str(getattr(item, "id", "")) == account_id),
+            None,
+        )
+        if account is None:
+            raise RuntimeError(f"밴드 계정을 찾을 수 없습니다: {account_id}")
+        session = self._accounts().session(account)
+        state = session.open(background=True)
+        if not state.get("connected"):
+            raise RuntimeError(f"밴드 계정 연결 실패: {account_id}")
+        self._active_pages = getattr(self, "_active_pages", {})
+        self._active_sessions = getattr(self, "_active_sessions", {})
+        playwright = sync_playwright().start()
+        try:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            from nnos.channels.band.shell_band.band_session import acquire_band_page
+
+            page = acquire_band_page(browser.contexts[0], url)
+            page.set_default_timeout(12_000)
+            page.goto(url)
+            self._active_pages[account_id] = page
+            self._active_sessions[account_id] = (session, playwright)
+            return page
+        except Exception:
+            playwright.stop()
+            session.close()
+            raise
+
+    def _close_session(self, account_id: str) -> None:
+        active = getattr(self, "_active_sessions", {}).pop(account_id, None)
+        getattr(self, "_active_pages", {}).pop(account_id, None)
+        if active is not None:
+            session, playwright = active
+            try:
+                session.close()
+            except Exception as exc:
+                logger.warning("BAND learning session close failed: %s", exc)
+            try:
+                playwright.stop()
+            except Exception as exc:
+                logger.warning("BAND learning Playwright close failed: %s", exc)
+
+    @staticmethod
+    def _scroll(page: Any) -> None:
+        try:
+            page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight))")
+            page.wait_for_timeout(400)
+        except Exception:
+            return
+
+
+__all__ = [
+    "BandHistoryCollector",
+    "BandLearnedPricer",
+    "BandPriceRecommendation",
+    "DEFAULT_THUMB_ROOT",
+    "brands_match",
+    "detect_brand",
+    "detect_category",
+    "detect_gender",
+    "detect_size",
+    "diagnose_unsold_posts",
+    "normalize_size",
+    "parse_band_posts_html",
+    "parse_posted_at",
+    "parse_price_krw",
+]

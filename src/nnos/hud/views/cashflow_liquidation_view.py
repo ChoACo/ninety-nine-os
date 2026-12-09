@@ -134,6 +134,7 @@ class CashflowLiquidationView(QWidget):
         self._updating_table = False
         self._task: _CashflowTask | None = None
         self._task_handler: ResultHandler | None = None
+        self._pending_band_match_candidates: list[object] | None = None
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
 
@@ -162,6 +163,7 @@ class CashflowLiquidationView(QWidget):
         root.addLayout(self._build_kpi_row())
         root.addLayout(self._build_preset_row())
         root.addLayout(self._build_guard_row())
+        root.addWidget(self._build_band_learning_row())
         root.addWidget(self._build_table(), 1)
         root.addWidget(self._build_action_bar())
 
@@ -350,9 +352,13 @@ class CashflowLiquidationView(QWidget):
         self.bundle_notice.setChecked(True)
         row.addWidget(self.bundle_notice)
         self.band_sync_first = QCheckBox(
-            "☑ 실행 전 밴드 판매완료 먼저 동기화 & 번개 삭제"
+            "☑ 밴드 판매 후보는 비교창에서 사용자 확인 후 처리"
         )
         self.band_sync_first.setChecked(True)
+        self.band_sync_first.setEnabled(False)
+        self.band_sync_first.setToolTip(
+            "밴드 판매 확인과 번개 삭제는 이미지·연관어 비교창에서 직접 선택한 경우에만 실행됩니다."
+        )
         row.addWidget(self.band_sync_first)
         row.addStretch(1)
         self.select_all_button = QPushButton("전체 선택")
@@ -364,6 +370,31 @@ class CashflowLiquidationView(QWidget):
         self.select_none_button.clicked.connect(lambda: self._set_all_checked(False))
         row.addWidget(self.select_none_button)
         return row
+
+    def _build_band_learning_row(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("card")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(9, 6, 9, 6)
+        row.setSpacing(8)
+        self.band_match_button = QPushButton(
+            "🔴 1순위: 2계정 30일 밴드 판매 감지 (이미지·연관어 매칭)"
+        )
+        self.band_reconcile_button = self.band_match_button
+        self.band_match_button.setFixedHeight(36)
+        self.band_match_button.setStyleSheet(
+            f"background-color: {ERROR}; color: #FFF7F7; font-weight: 800; padding: 0 10px;"
+        )
+        self.band_match_button.clicked.connect(self._run_band_match_scan)
+        row.addWidget(self.band_match_button)
+        self.band_learning_button = QPushButton(
+            "🧠 밴드 2개월 전체 학습 (판매+미판매 시세 수집)"
+        )
+        self.band_learning_button.setFixedHeight(36)
+        self.band_learning_button.clicked.connect(self._run_band_learning)
+        row.addWidget(self.band_learning_button)
+        row.addStretch(1)
+        return card
 
     def _build_table(self) -> QTableWidget:
         self.table = QTableWidget(0, 16)
@@ -427,17 +458,6 @@ class CashflowLiquidationView(QWidget):
         self.progress.setVisible(False)
         bar.addWidget(self.progress)
         bar.addStretch(1)
-
-        self.band_reconcile_button = QPushButton(
-            "🔴 1순위: 밴드 판매 감지 → OS 완료 → 번개 삭제"
-        )
-        self.band_reconcile_button.setFixedHeight(42)
-        self.band_reconcile_button.setStyleSheet(
-            f"background-color: {ERROR}; border: 1px solid {ERROR}; "
-            "color: #FFF7F7; font-weight: 800; border-radius: 8px; padding: 0 14px;"
-        )
-        self.band_reconcile_button.clicked.connect(self._run_band_reconcile)
-        bar.addWidget(self.band_reconcile_button)
 
         self.bunjang_button = QPushButton("⚡ 번개 급매만")
         self.bunjang_button.setFixedHeight(38)
@@ -1004,20 +1024,75 @@ class CashflowLiquidationView(QWidget):
         )
 
     def _run_band_reconcile(self) -> None:
+        # Compatibility slot for older callers; always routes through human review.
+        self._run_band_match_scan()
+
+    def _run_band_match_scan(self) -> None:
         runtime = self._require_runtime()
-        if runtime is None:
-            return
-        command = getattr(
-            runtime, "reconcile_band_sales_and_delete_bunjang", None
-        )
+        command = getattr(runtime, "find_band_sold_match_candidates", None)
         if not callable(command):
-            self.status_message.emit("밴드 판매 동기화 서비스가 연결되지 않았습니다.")
+            self.status_message.emit("밴드 이미지·연관어 매칭 서비스가 연결되지 않았습니다.")
             return
         self._start_task(
-            "1순위 밴드 판매 동기화 중...",
+            "밴드 2계정 판매 후보 확인 중...",
             lambda report: command(progress_callback=report),
+            self._finish_band_match_scan,
+            progress_label="2계정 30일 밴드 판매 감지 · 후보는 확인 후 처리",
+        )
+
+    def _run_band_learning(self) -> None:
+        runtime = self._require_runtime()
+        command = getattr(runtime, "learn_band_market_history", None)
+        if not callable(command):
+            self.status_message.emit("밴드 시세 학습 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "밴드 60일 판매·미판매 학습 중...",
+            lambda report: command(progress_callback=report),
+            self._finish_band_learning,
+            progress_label="밴드 2개월 전체 학습 · 읽기 전용 수집",
+        )
+
+    def _finish_band_match_scan(self, result: object) -> None:
+        candidates = list(result) if isinstance(result, (list, tuple)) else []
+        if not candidates:
+            self.status_label.setText("밴드 매칭 완료")
+            self.status_message.emit("30일 밴드 게시글에서 매칭 후보를 찾지 못했습니다.")
+            return
+        self._pending_band_match_candidates = candidates
+
+    def _show_band_match_dialog(self, candidates: Sequence[object]) -> None:
+        from nnos.hud.widgets.band_sold_match_dialog import BandSoldMatchDialog
+
+        dialog = BandSoldMatchDialog(
+            candidates,
+            parent=self,
+            confirm_callback=self._confirm_band_sold_candidates,
+        )
+        dialog.exec()
+
+    def _confirm_band_sold_candidates(self, candidates: Sequence[object]) -> None:
+        runtime = self._require_runtime()
+        command = getattr(runtime, "confirm_band_sold_match_candidates", None)
+        if not callable(command):
+            self.status_message.emit("확인된 판매 반영 서비스가 연결되지 않았습니다.")
+            return
+        selected = tuple(candidates)
+        self._start_task(
+            "사용자 확인 밴드 판매 반영 중...",
+            lambda report: command(selected, progress_callback=report),
             self._finish_band_reconcile,
-            progress_label="1순위: 밴드 판매 감지 → OS 완료 → 번개 삭제",
+            progress_label="확인된 행만 OS SOLD → 연결 번개 삭제",
+        )
+
+    def _finish_band_learning(self, result: object) -> None:
+        self._reload_after_task()
+        posts = list(result) if isinstance(result, (list, tuple)) else []
+        sold = sum(bool(getattr(post, "is_sold", False)) for post in posts)
+        self.status_label.setText("밴드 학습 완료")
+        self.status_message.emit(
+            f"밴드 60일 학습 완료 · 수집 {len(posts):,}건 · "
+            f"판매 {sold:,}건 · 미판매 {len(posts) - sold:,}건"
         )
 
     def _run_full_channeling(self) -> None:
@@ -1035,16 +1110,8 @@ class CashflowLiquidationView(QWidget):
         if not callable(command):
             self.status_message.emit("급매 채널링 서비스가 연결되지 않았습니다.")
             return
-        sync_command = getattr(
-            runtime, "reconcile_band_sales_and_delete_bunjang", None
-        )
-        sync_first = self.band_sync_first.isChecked() and callable(sync_command)
-
         def operation(report: ProgressReport) -> object:
-            reconcile: dict[str, object] | None = None
-            if sync_first and callable(sync_command):
-                reconcile = sync_command(progress_callback=report)
-            result = command(
+            return command(
                 items,
                 add_same_day_tag=self.same_day_tag.isChecked(),
                 add_bundle_notice=self.bundle_notice.isChecked(),
@@ -1053,16 +1120,6 @@ class CashflowLiquidationView(QWidget):
                 policy=policy,
                 progress_callback=report,
             )
-            if isinstance(result, dict) and isinstance(reconcile, dict):
-                changed = list(result.get("skus_changed", ()))
-                for key in ("os_marked_sold", "bunjang_deleted"):
-                    changed.extend(reconcile.get(key, ()))
-                result = {
-                    **result,
-                    "band_reconcile": reconcile,
-                    "skus_changed": list(dict.fromkeys(changed)),
-                }
-            return result
 
         self._start_task(
             "원클릭 급매 채널링 중...",
@@ -1118,7 +1175,8 @@ class CashflowLiquidationView(QWidget):
 
     def _set_actions_enabled(self, enabled: bool) -> None:
         for widget in (
-            self.band_reconcile_button,
+            self.band_match_button,
+            self.band_learning_button,
             self.full_button,
             self.bunjang_button,
             self.band_button,
@@ -1158,6 +1216,10 @@ class CashflowLiquidationView(QWidget):
             "밴드"
         ):
             self.status_label.setText("완료")
+        pending_candidates = self._pending_band_match_candidates
+        self._pending_band_match_candidates = None
+        if pending_candidates:
+            self._show_band_match_dialog(pending_candidates)
 
     @staticmethod
     def _changed_ids(result: object) -> list[str]:

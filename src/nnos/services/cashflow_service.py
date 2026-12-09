@@ -206,6 +206,7 @@ def _compute_band_price_krw(
     age_days: int = 0,
     views: int = 0,
     likes: int = 0,
+    learned_pricer: Any | None = None,
 ) -> int:
     """Price a BAND disposal using the proven shell table, hard-capped at 3k-20k.
 
@@ -213,6 +214,23 @@ def _compute_band_price_krw(
     other outerwear +2,000. Mainstream brands with a >=25,000 Bunjang price get a
     turnover bonus while low-end or 45+ day stock rotates down to 3,000-7,000.
     """
+    if learned_pricer is not None:
+        try:
+            recommendation = learned_pricer.recommend(
+                sku,
+                current_price_krw=current_price,
+                min_price_krw=policy.band_min_price_krw,
+                max_price_krw=policy.band_max_price_krw,
+                days=60,
+            )
+            if getattr(recommendation, "learned", False):
+                return max(
+                    int(policy.band_min_price_krw),
+                    min(int(policy.band_max_price_krw), int(recommendation.price_krw)),
+                )
+        except Exception:
+            # Learning is advisory; deterministic shell pricing remains available.
+            pass
     del views, likes
     gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "").upper()
     price = {
@@ -557,12 +575,23 @@ class CashflowService:
     ) -> None:
         self.db = db
         self._clock = clock or kst_now
+        self._band_learned_pricer: Any | None = None
 
     def _now(self) -> datetime:
         now = self._clock()
         if now.tzinfo is None:
             return now.replace(tzinfo=KST)
         return now.astimezone(KST)
+
+    def _get_band_learned_pricer(self) -> Any | None:
+        if self._band_learned_pricer is None:
+            try:
+                from nnos.intelligence.band_market_learner import BandLearnedPricer
+
+                self._band_learned_pricer = BandLearnedPricer(self.db, clock=self._clock)
+            except Exception:
+                return None
+        return self._band_learned_pricer
 
     @staticmethod
     def _resolved_cutoff(policy: CashflowPolicy, now: datetime) -> str | None:
@@ -783,6 +812,7 @@ class CashflowService:
             age_days=age_days,
             views=views,
             likes=likes,
+            learned_pricer=self._get_band_learned_pricer(),
         )
         auction_bp = max(
             0, min(10_000, int(round(float(policy.band_auction_ratio) * 10_000)))
@@ -1958,6 +1988,94 @@ class CashflowServiceMixin(RuntimeServiceMixin):
 
     def update_cashflow_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
+
+    def learn_band_market_history(
+        self, *, progress_callback: Callable[[int, int, str], None] | None = None
+    ) -> list[Any]:
+        """Read-only 60-day BAND feed scan; posts are never edited or deleted."""
+        from nnos.intelligence.band_market_learner import BandHistoryCollector
+
+        collector = BandHistoryCollector(self.db, storage=self.storage)
+        return collector.collect_band_feed(days=60, max_posts=1_500,
+                                           progress_callback=progress_callback)
+
+    def find_band_sold_match_candidates(
+        self, *, progress_callback: Callable[[int, int, str], None] | None = None
+    ) -> list[Any]:
+        """Read and compare recent own posts for both configured BAND accounts."""
+        from nnos.intelligence.band_sold_matcher import BandSoldMatcher
+
+        service = CashflowService(self.db)
+        skus = [sku for sku in service._load_skus() if sku.state not in {SkuState.SOLD,
+                                                                           SkuState.LIQUIDATED}]
+        return BandSoldMatcher(self.db).collect_and_match(
+            skus, progress_callback=progress_callback
+        )
+
+    def confirm_band_sold_match_candidates(
+        self,
+        candidates: Sequence[Any],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Apply only user-confirmed rows, then remove their linked Bunjang listings."""
+        service = CashflowService(self.db)
+        skus = {sku.sku_id: sku for sku in service._load_skus()}
+        now_iso = service._now().isoformat(timespec="seconds")
+        listings = ListingRepository(self.db)
+        repo = SkuRepository(self.db)
+        confirmed: dict[str, Any] = {}
+        for candidate in candidates:
+            sku_id = str(getattr(candidate, "sku_id", "") or "")
+            if sku_id and sku_id not in confirmed:
+                confirmed[sku_id] = candidate
+        marked: list[str] = []
+        for index, (sku_id, candidate) in enumerate(confirmed.items(), start=1):
+            sku = skus.get(sku_id)
+            if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                continue
+            repo.update_sku(
+                sku_id,
+                expected_lock_version=sku.lock_version,
+                state=SkuState.SOLD,
+                sold_channel=ChannelCode.BAND,
+                sold_account_id=str(getattr(candidate, "account_id", "default") or "default"),
+                sold_reference_url=str(getattr(candidate, "post_url", "") or "") or None,
+                final_sold_price=int(sku.band_list_price_krw or sku.base_list_price_krw or 0),
+                sold_at=now_iso,
+            )
+            marked.append(sku_id)
+            post_url = str(getattr(candidate, "post_url", "") or "")
+            for listing in listings.list_for_sku(sku_id):
+                if (listing.channel_code == ChannelCode.BAND
+                        and listing.remote_url == post_url
+                        and listing.listing_status != ListingStatus.SOLD_HERE):
+                    try:
+                        listings.transition_listing(
+                            listing.listing_id,
+                            ListingStatus.SOLD_HERE,
+                            expected_from=listing.listing_status,
+                            now=now_iso,
+                        )
+                    except Exception:
+                        pass
+            service._emit_progress(
+                progress_callback,
+                index,
+                len(confirmed),
+                f"OS SOLD 반영 {sku_id}",
+            )
+        registry = getattr(self, "channel_registry", None)
+        bunjang_adapters = (list(registry.list_by_channel(ChannelCode.BUNJANG))
+                            if registry is not None else [])
+        deleted, failed = service._delete_linked_bunjang_listings(
+            sku_ids=marked, bunjang_adapters=bunjang_adapters, now_iso=now_iso
+        )
+        return {
+            "os_marked_sold": marked,
+            "bunjang_deleted": deleted,
+            "bunjang_delete_failed": failed,
+        }
 
     def reconcile_band_sales_and_delete_bunjang(
         self,
