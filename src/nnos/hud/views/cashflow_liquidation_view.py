@@ -1,4 +1,4 @@
-"""Cashflow liquidation HUD: urgent Bunjang pricing and Band reservation channeling.
+"""Cashflow liquidation HUD: AI Bunjang pricing and Band reservation channeling.
 
 The screen never blocks the UI thread for remote work: Bunjang pushes and Band
 reservation batches run inside :class:`_CashflowTask` workers and report through
@@ -135,7 +135,7 @@ class _CashflowLoadWorker(QThread):
 
 
 class CashflowLiquidationView(QWidget):
-    """Tiered urgent-sale pricing plus one-click multi-channel liquidation."""
+    """AI urgent-sale pricing plus one-click multi-channel liquidation."""
 
     skus_changed = pyqtSignal(object, arguments=())
     status_message = pyqtSignal(str, arguments=())
@@ -224,19 +224,6 @@ class CashflowLiquidationView(QWidget):
         self.cutoff_guard.setChecked(True)
         first.addWidget(self.cutoff_guard)
 
-        first.addSpacing(8)
-        first.addWidget(self._field_label("고가 할인"))
-        self.high_discount_spin = self._pct_spin(12)
-        first.addWidget(self.high_discount_spin)
-        first.addWidget(self._field_label("주류 할인"))
-        self.main_discount_spin = self._pct_spin(18)
-        first.addWidget(self.main_discount_spin)
-        first.addWidget(self._field_label("비주류 할인"))
-        self.low_discount_spin = self._pct_spin(25)
-        first.addWidget(self.low_discount_spin)
-        first.addWidget(self._field_label("밴드 추가"))
-        self.band_extra_spin = self._pct_spin(5)
-        first.addWidget(self.band_extra_spin)
         first.addStretch(1)
         outer.addLayout(first)
 
@@ -281,7 +268,7 @@ class CashflowLiquidationView(QWidget):
         self.band_mainstream_cap_spin.setRange(0, 1_000_000)
         self.band_mainstream_cap_spin.setSingleStep(1_000)
         self.band_mainstream_cap_spin.setValue(45_000)
-        self.band_mainstream_cap_spin.setPrefix("주류 밴드 제외 ≥ ")
+        self.band_mainstream_cap_spin.setPrefix("밴드 제외 현재가 ≥ ")
         self.band_mainstream_cap_spin.setSuffix("원")
         self.band_mainstream_cap_spin.setMinimumWidth(190)
         third.addWidget(self.band_mainstream_cap_spin)
@@ -310,9 +297,6 @@ class CashflowLiquidationView(QWidget):
         self.cost_per_kg_spin.setSuffix("원/kg")
         third.addWidget(self.cost_per_kg_spin)
 
-        self.band_exclude_high_end = QCheckBox("고가 상품 밴드 제외")
-        self.band_exclude_high_end.setChecked(True)
-        third.addWidget(self.band_exclude_high_end)
         third.addStretch(1)
         outer.addLayout(third)
 
@@ -320,10 +304,6 @@ class CashflowLiquidationView(QWidget):
         self.cutoff_edit.dateChanged.connect(lambda _value: self.reload())
         self.cutoff_guard.toggled.connect(lambda _value: self.reload())
         for spin in (
-            self.high_discount_spin,
-            self.main_discount_spin,
-            self.low_discount_spin,
-            self.band_extra_spin,
             self.auction_ratio_spin,
             self.band_mainstream_cap_spin,
             self.band_price_min_spin,
@@ -331,7 +311,6 @@ class CashflowLiquidationView(QWidget):
             self.cost_per_kg_spin,
         ):
             spin.valueChanged.connect(lambda _value: self.reload())
-        self.band_exclude_high_end.toggled.connect(lambda _value: self.reload())
         return card
 
     def _build_kpi_row(self) -> QHBoxLayout:
@@ -568,14 +547,6 @@ class CashflowLiquidationView(QWidget):
         label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
         return label
 
-    def _pct_spin(self, value: int) -> QSpinBox:
-        spin = QSpinBox()
-        spin.setRange(0, 90)
-        spin.setValue(value)
-        spin.setSuffix("%")
-        spin.setFixedWidth(64)
-        return spin
-
     def _kpi_card(self, title: str) -> tuple[QFrame, QLabel]:
         card = QFrame()
         card.setObjectName("card")
@@ -596,10 +567,6 @@ class CashflowLiquidationView(QWidget):
         start = self.band_time_edit.time()
         return CashflowPolicy(
             target_cash_krw=int(self.target_spin.value()),
-            bunjang_discount_high_pct=int(self.high_discount_spin.value()),
-            bunjang_discount_main_pct=int(self.main_discount_spin.value()),
-            bunjang_discount_low_pct=int(self.low_discount_spin.value()),
-            band_extra_discount_pct=int(self.band_extra_spin.value()),
             band_auction_ratio=self.auction_ratio_spin.value() / 100.0,
             cutoff_date_kst=cutoff,
             exclude_new_sourcing=self.cutoff_guard.isChecked(),
@@ -607,7 +574,6 @@ class CashflowLiquidationView(QWidget):
             band_start_hour_kst=int(start.hour()),
             band_start_minute_kst=(int(start.minute()) // 10) * 10,
             allow_below_floor=not self.floor_guard.isChecked(),
-            band_exclude_high_end=self.band_exclude_high_end.isChecked(),
             band_max_bunjang_price_for_mainstream_krw=int(
                 self.band_mainstream_cap_spin.value()
             ),
@@ -775,11 +741,11 @@ class CashflowLiquidationView(QWidget):
                 ),
             ),
             (_COL_CURRENT, _fmt_krw(candidate.current_price_krw)),
-            (_COL_BUNJANG, _fmt_krw(bunjang or 0)),
-            (_COL_BAND, _fmt_krw(band or 0)),
+            (_COL_BUNJANG, _fmt_krw(bunjang) if candidate.bunjang_eligible and bunjang else "-"),
+            (_COL_BAND, _fmt_krw(band) if candidate.band_eligible and band else "-"),
             (_COL_FLOOR, _fmt_krw(candidate.bunjang_floor_krw)),
             (_COL_LIQUIDITY, str(candidate.liquidity_score)),
-            (_COL_CHANNELS, " · ".join(candidate.active_channels) or "-"),
+            (_COL_CHANNELS, self._channel_label(candidate)),
             (_COL_RATIONALE, candidate.ai_price_rationale),
         )
         for column, text in values:
@@ -794,6 +760,16 @@ class CashflowLiquidationView(QWidget):
                 item.setTextAlignment(
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                 )
+            eligible_price = (
+                candidate.bunjang_eligible
+                if column == _COL_BUNJANG
+                else candidate.band_eligible
+                if column == _COL_BAND
+                else True
+            )
+            if column in {_COL_BUNJANG, _COL_BAND} and not eligible_price:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                item.setForeground(Qt.GlobalColor.gray)
             if column == _COL_WEIGHT_COST:
                 item.setToolTip(
                     "실사입가가 없으면 추정무게 × "
@@ -821,19 +797,27 @@ class CashflowLiquidationView(QWidget):
         bunjang: int | None,
         band: int | None,
     ) -> str:
-        if bunjang is None and band is None:
+        choices: list[tuple[int, int]] = []
+        if candidate.bunjang_eligible and bunjang is not None:
+            net = int(round(bunjang * (1 - 0.06)))
+            choices.append((net, net - candidate.effective_cost_krw))
+        if candidate.band_eligible and band is not None:
+            choices.append((band, band - candidate.effective_cost_krw))
+        if not choices:
             return "-"
-        values = [
-            value
-            for value in (
-                candidate.expected_bunjang_profit_krw,
-                candidate.expected_band_profit_krw,
-            )
-            if value is not None
-        ]
-        if not values:
+        if not candidate.cost_known and candidate.effective_cost_krw <= 0:
             return "사입가 미입력"
-        return _fmt_krw(max(values))
+        return _fmt_krw(max(choices, key=lambda item: item[0])[1])
+
+    @staticmethod
+    def _channel_label(candidate: CashflowCandidate) -> str:
+        if candidate.bunjang_eligible and candidate.band_eligible:
+            return "번개 + 밴드"
+        if candidate.bunjang_eligible:
+            return "번개만"
+        if candidate.band_eligible:
+            return "밴드만"
+        return "-"
 
     def _paint_price_guards(
         self,
@@ -849,6 +833,14 @@ class CashflowLiquidationView(QWidget):
             item = self.table.item(row, column)
             if item is None:
                 continue
+            eligible = (
+                candidate.bunjang_eligible
+                if column == _COL_BUNJANG
+                else candidate.band_eligible
+            )
+            if not eligible:
+                item.setForeground(Qt.GlobalColor.gray)
+                continue
             if price is not None and price < floor:
                 item.setForeground(Qt.GlobalColor.red)
                 item.setToolTip(
@@ -860,15 +852,12 @@ class CashflowLiquidationView(QWidget):
 
     def _update_kpis(self) -> None:
         candidates = self._candidates
-        cash = sum(
-            self._effective_price(item, "bunjang") for item in candidates
-        )
-        profits = [
-            value
+        outcomes = [
+            self._best_channel_outcome(item)
             for item in candidates
-            for value in (item.expected_bunjang_profit_krw,)
-            if value is not None
         ]
+        cash = sum(outcome[0] for outcome in outcomes if outcome is not None)
+        profits = [outcome[1] for outcome in outcomes if outcome is not None]
         liquidity = (
             sum(item.liquidity_score for item in candidates) / len(candidates)
             if candidates
@@ -891,7 +880,9 @@ class CashflowLiquidationView(QWidget):
             "font-size: 20px; font-weight: 800;"
         )
 
-    def _effective_price(self, candidate: CashflowCandidate, channel: str) -> int:
+    def _effective_prices(
+        self, candidate: CashflowCandidate
+    ) -> tuple[int | None, int | None]:
         bunjang, band = self._price_overrides.get(
             candidate.sku_id,
             (
@@ -899,9 +890,19 @@ class CashflowLiquidationView(QWidget):
                 candidate.recommended_band_price_krw,
             ),
         )
-        if channel == "bunjang":
-            return int(bunjang or 0)
-        return int(band or 0)
+        return bunjang, band
+
+    def _best_channel_outcome(
+        self, candidate: CashflowCandidate
+    ) -> tuple[int, int] | None:
+        bunjang, band = self._effective_prices(candidate)
+        outcomes: list[tuple[int, int]] = []
+        if candidate.bunjang_eligible and bunjang is not None:
+            proceeds = int(round(bunjang * (1 - 0.06)))
+            outcomes.append((proceeds, proceeds - candidate.effective_cost_krw))
+        if candidate.band_eligible and band is not None:
+            outcomes.append((band, band - candidate.effective_cost_krw))
+        return max(outcomes, key=lambda item: item[0]) if outcomes else None
 
     # ------------------------------------------------------------- selection
     def _set_all_checked(self, checked: bool) -> None:
@@ -947,6 +948,11 @@ class CashflowLiquidationView(QWidget):
             self._edit_cost(row, candidate)
             return
         if column in {_COL_BUNJANG, _COL_BAND}:
+            if (
+                column == _COL_BUNJANG and not candidate.bunjang_eligible
+            ) or (column == _COL_BAND and not candidate.band_eligible):
+                self._render_table()
+                return
             self._edit_price(row, candidate, column)
 
     def _edit_cost(self, row: int, candidate: CashflowCandidate) -> None:
@@ -1031,8 +1037,8 @@ class CashflowLiquidationView(QWidget):
             result.append(
                 replace(
                     candidate,
-                    recommended_bunjang_price_krw=int(bunjang or 0),
-                    recommended_band_price_krw=int(band or 0),
+                    recommended_bunjang_price_krw=bunjang,
+                    recommended_band_price_krw=band,
                 )
             )
         return result
@@ -1064,9 +1070,15 @@ class CashflowLiquidationView(QWidget):
     def _selection_summary(self, items: Sequence[CashflowCandidate]) -> str:
         policy = self.current_policy()
         bunjang_total = sum(
-            item.recommended_bunjang_price_krw for item in items
+            int(item.recommended_bunjang_price_krw or 0)
+            for item in items
+            if item.bunjang_eligible
         )
-        band_total = sum(item.recommended_band_price_krw for item in items)
+        band_total = sum(
+            int(item.recommended_band_price_krw or 0)
+            for item in items
+            if item.band_eligible
+        )
         scheduled = self.band_time_edit.time().toString("HH:mm")
         rounds = (len(items) + max(1, policy.band_daily_limit) - 1) // max(
             1, policy.band_daily_limit
@@ -1084,7 +1096,9 @@ class CashflowLiquidationView(QWidget):
         runtime = self._require_runtime()
         if runtime is None:
             return
-        items = self.selected_candidates()
+        items = [
+            item for item in self.selected_candidates() if item.bunjang_eligible
+        ]
         if not items:
             self.status_message.emit("급매 처리할 상품을 선택해 주세요.")
             return
@@ -1113,7 +1127,7 @@ class CashflowLiquidationView(QWidget):
         runtime = self._require_runtime()
         if runtime is None:
             return
-        items = self.selected_candidates()
+        items = [item for item in self.selected_candidates() if item.band_eligible]
         if not items:
             self.status_message.emit("밴드 예약할 상품을 선택해 주세요.")
             return
@@ -1306,7 +1320,7 @@ class CashflowLiquidationView(QWidget):
         )
 
     def _copy_band_copy(self) -> None:
-        items = self.selected_candidates()
+        items = [item for item in self.selected_candidates() if item.band_eligible]
         if not items:
             self.status_message.emit("문구를 만들 상품을 선택해 주세요.")
             return

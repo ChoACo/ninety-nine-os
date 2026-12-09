@@ -1,4 +1,4 @@
-"""Cashflow liquidation: tiered urgent sale and multi-channel channeling.
+"""Cashflow liquidation: AI-priced urgent sale and multi-channel channeling.
 
 This service is the deterministic policy engine behind the HUD's
 ``🔥 급매 현금화`` tab. It only reads existing inventory, never touches source
@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -185,10 +185,6 @@ def _round_ratio_krw(amount: int, numerator: int, denominator: int) -> int:
     return max(0, (int(amount) * int(numerator) + denominator // 2) // denominator)
 
 
-def _round_1000_ratio(amount: int, numerator: int, denominator: int) -> int:
-    return _round_1000(_round_ratio_krw(amount, numerator, denominator))
-
-
 def _fee_basis_points(rate: float) -> int:
     return max(0, min(10_000, int(round(float(rate) * 10_000))))
 
@@ -200,14 +196,6 @@ def _normalize_tier(value: object) -> str:
     if key in {"MAINSTREAM", "MAIN", "주류", "대중"}:
         return "MAINSTREAM"
     return "NON_MAINSTREAM"
-
-
-def _discount_pct_for_tier(tier: str, policy: CashflowPolicy) -> int:
-    if tier == "HIGH_END":
-        return int(policy.bunjang_discount_high_pct)
-    if tier == "MAINSTREAM":
-        return int(policy.bunjang_discount_main_pct)
-    return int(policy.bunjang_discount_low_pct)
 
 
 def _compute_band_price_krw(
@@ -275,13 +263,11 @@ def _compute_band_price_krw(
 def _band_eligibility(
     tier: str, current_price: int, policy: CashflowPolicy
 ) -> tuple[bool, str]:
-    if policy.band_exclude_high_end and tier == "HIGH_END":
+    if tier == "HIGH_END":
         return False, "고가 상품 밴드 제외"
-    if (
-        tier == "MAINSTREAM"
-        and current_price >= int(policy.band_max_bunjang_price_for_mainstream_krw)
-    ):
-        return False, "고가 주류 밴드 제외"
+    if current_price >= int(policy.band_max_bunjang_price_for_mainstream_krw):
+        reason = "고가 주류 밴드 제외" if tier == "MAINSTREAM" else "현재가 고가 밴드 제외"
+        return False, reason
     return True, ""
 
 
@@ -305,11 +291,13 @@ def _attribute_anchor_int(attributes: Mapping[str, Any], key: str) -> int:
 
 
 def _ai_price_anchor(attributes: Mapping[str, Any]) -> int:
+    # P25 is the primary fast-sale market anchor, followed by the available
+    # recommendation and median when no lower-quartile estimate exists.
     for key in (
+        "market_p25_krw",
         "market_recommended_price_krw",
         "ai_recommended_price_krw",
         "market_median_krw",
-        "market_p25_krw",
     ):
         value = _attribute_anchor_int(attributes, key)
         if value > 0:
@@ -331,60 +319,76 @@ def _compute_ai_optimal_price_krw(
     estimated_weight_kg: float,
     policy: CashflowPolicy,
 ) -> tuple[int, str]:
-    """Blend AI market anchors with turnover pressure while never breaching the floor."""
+    """Compute a product-specific urgent price from market and sell-through signals."""
     anchor = _ai_price_anchor(attributes)
     p25 = _attribute_anchor_int(attributes, "market_p25_krw")
-    base = anchor or max(0, int(current_price))
+    tier_discount_cap = {
+        "HIGH_END": 18,
+        "MAINSTREAM": 32,
+        "NON_MAINSTREAM": 45,
+    }.get(tier, 45)
 
-    if age_days < 14:
-        factor = 0.95
-    elif age_days < 30:
-        factor = 0.88
-    elif age_days < 60:
-        factor = 0.78
+    # Pick a point inside each requested age-pressure band. The age progression
+    # is continuous within a band so similarly-aged items can still differ.
+    days = max(0, int(age_days))
+    if days < 14:
+        discount_pct = 5 + min(5, days * 5 / 13)
+    elif days < 30:
+        discount_pct = 12 + min(6, (days - 14) * 6 / 15)
+    elif days < 60:
+        discount_pct = 20 + min(8, (days - 30) * 8 / 29)
     else:
-        factor = 0.65
+        discount_pct = 28 + min(12, (days - 60) * 12 / 60)
 
-    engagement_high = age_days >= 14 and (
-        views >= 100 or likes >= 10 or (views >= 60 and likes >= 5)
+    price_resistance = views >= 50 or likes >= 3
+    low_exposure = views < 10
+    if price_resistance:
+        discount_pct += 5 + min(3, max(0, likes - 3) / 3)
+    if season_status == "OFF_SEASON":
+        discount_pct += 8 + (4 if days >= 30 else 0)
+    elif season_status == "PEAK":
+        discount_pct -= 4
+    if low_exposure:
+        # Lack of exposure should not trigger a deep markdown. Keep the target
+        # close to market, while still positioning it 12-15% below the anchor.
+        discount_pct = 12 + min(3, max(0, days // 30))
+
+    discount_pct = max(0, min(float(tier_discount_cap), discount_pct))
+    market_base = anchor or max(0, int(current_price))
+    discount_target = int(round(max(0, current_price) * (100 - discount_pct) / 100))
+    # P25 is an initial market target ceiling, not another percentage discount.
+    # Other market anchors are advisory and never raise the current asking price.
+    market_target = min(market_base, current_price) if market_base > 0 else current_price
+    target = min(discount_target, market_target)
+    if p25 > 0:
+        target = min(target, p25)
+    tier_minimum = (
+        max(0, int(current_price)) * (100 - tier_discount_cap) + 99
+    ) // 100
+    tier_floor = _ceil_1000(tier_minimum)
+    target = max(tier_floor, target)
+    recommended = max(
+        int(bunjang_floor),
+        min(int(current_price), _round_1000(target, min_krw=1_000)),
     )
-    if engagement_high:
-        factor = min(factor, 0.85)
-        if p25 > 0:
-            base = min(base, p25)
-    if season_status == "PEAK":
-        factor += 0.03
-    elif season_status == "OFF_SEASON":
-        factor -= 0.03
+    applied_discount = (
+        max(0, int(round((current_price - recommended) * 100 / current_price)))
+        if current_price > 0
+        else 0
+    )
 
-    tier_min_factor = {
-        "HIGH_END": 0.85,
-        "MAINSTREAM": 0.75,
-        "NON_MAINSTREAM": 0.60,
-    }.get(tier, 0.60)
-    factor = max(tier_min_factor, min(1.0, factor))
-    ai_target = _round_1000(int(base * factor), min_krw=1_000)
-    tier_pct = _discount_pct_for_tier(tier, policy)
-    tier_target = _round_1000_ratio(current_price, 100 - tier_pct, 100)
-    optimal = min(ai_target, tier_target)
-    recommended = max(int(bunjang_floor), min(int(current_price), optimal))
-
-    rationale_parts = [
-        "AI 최적가",
-        f"{max(0, int(age_days))}일 정체",
-        (
-            f"{float(estimated_weight_kg):g}kg"
-            f"(원가 {int(effective_cost_krw):,}원) 방어"
-        ),
-    ]
-    if engagement_high:
-        rationale_parts.append("반응높음 핀셋")
+    rationale_parts = [f"AI -{applied_discount}%", f"{days}일 정체"]
+    if price_resistance:
+        rationale_parts.append("찜저항" if likes >= 3 else "조회저항")
+    elif low_exposure:
+        rationale_parts.append("노출부족 시세-12~15%")
     if season_status == "PEAK":
-        rationale_parts.append("성수기 마진방어")
+        rationale_parts.append("성수기 +4%p 방어")
     elif season_status == "OFF_SEASON":
-        rationale_parts.append("비시즌 회전우선")
+        rationale_parts.append("역시즌 급매")
     if anchor:
-        rationale_parts.append(f"AI앵커 {anchor:,}원")
+        rationale_parts.append(f"시세앵커 {anchor:,}원")
+    rationale_parts.append(f"{float(estimated_weight_kg):g}kg방어")
     return recommended, " · ".join(rationale_parts)
 
 
@@ -401,10 +405,15 @@ def _date_prefix(value: object) -> str | None:
 
 
 def _sku_reference_date(sku: Sku) -> str | None:
-    """Use the earlier of sourcing and first listing so old stock stays included."""
+    """Use the earliest valid source, first-listing, or Bunjang registration date."""
+    attributes = sku.attributes
     candidates = [
         item
-        for item in (_date_prefix(sku.sourced_at), _date_prefix(sku.first_listed_at))
+        for item in (
+            _date_prefix(sku.sourced_at),
+            _date_prefix(sku.first_listed_at),
+            _date_prefix(attributes.get("bunjang_registered_at")),
+        )
         if item
     ]
     return min(candidates) if candidates else None
@@ -524,11 +533,6 @@ class CashflowPolicy:
     target_cash_krw: int = 400_000
     min_margin_krw: int = 5_000
     bunjang_fee_rate: float = 0.06
-    tiered_mode: bool = True
-    bunjang_discount_high_pct: int = 12
-    bunjang_discount_main_pct: int = 18
-    bunjang_discount_low_pct: int = 25
-    band_extra_discount_pct: int = 5
     band_auction_ratio: float = 0.85
     cutoff_date_kst: str | None = None
     exclude_new_sourcing: bool = True
@@ -539,7 +543,6 @@ class CashflowPolicy:
     band_start_minute_kst: int = 0
     band_interval_minutes: int = 10
     allow_below_floor: bool = False
-    band_exclude_high_end: bool = True
     band_max_bunjang_price_for_mainstream_krw: int = 45_000
     band_min_price_krw: int = 3_000
     band_max_price_krw: int = 20_000
@@ -573,14 +576,15 @@ class CashflowCandidate:
     applied_band_discount_pct: int
     bunjang_floor_krw: int
     band_floor_krw: int
-    recommended_bunjang_price_krw: int
-    recommended_band_price_krw: int
-    recommended_auction_start_krw: int
+    recommended_bunjang_price_krw: int | None
+    recommended_band_price_krw: int | None
+    recommended_auction_start_krw: int | None
     expected_band_profit_krw: int | None
     expected_bunjang_profit_krw: int | None
     liquidity_score: int
     has_backup_price: bool
     band_eligible: bool = True
+    bunjang_eligible: bool = True
     band_ineligible_reason: str = ""
     ai_price_rationale: str = ""
     active_channels: tuple[str, ...] = ()
@@ -738,6 +742,7 @@ class CashflowService:
         cutoff: str | None,
         *,
         learned_pricer: Any | None = None,
+        active_channels: tuple[str, ...] = (),
     ) -> CashflowCandidate | None:
         attributes = sku.attributes
         if _is_excluded_attribute(attributes.get("cashflow_excluded")):
@@ -762,8 +767,17 @@ class CashflowService:
             and str(registered_at).strip()
             else sku.first_listed_at
         )
-        sourced_at = sku.sourced_at or (registered or "")
-        age_anchor = _date_prefix(sourced_at) or _date_prefix(registered)
+        sourced_at = sku.sourced_at or ""
+        age_dates = [
+            value
+            for value in (
+                _date_prefix(sku.sourced_at),
+                _date_prefix(sku.first_listed_at),
+                _date_prefix(registered_at),
+            )
+            if value
+        ]
+        age_anchor = min(age_dates) if age_dates else None
         if age_anchor:
             try:
                 anchor_date = datetime.strptime(age_anchor, "%Y-%m-%d").date()
@@ -812,43 +826,90 @@ class CashflowService:
         band_eligible, band_ineligible_reason = _band_eligibility(
             tier, current_price, policy
         )
+        bunjang_listing = ChannelCode.BUNJANG.value in active_channels
+        bunjang_pid = str(attributes.get("bunjang_pid") or "").strip()
+        declared_target = str(
+            attributes.get("cashflow_channel")
+            or attributes.get("channel_target")
+            or attributes.get("channel_mode")
+            or ""
+        ).strip().upper().replace("-", "_").replace(" ", "_")
+        band_only = bool(
+            attributes.get("band_only") is True
+            or declared_target in {"BAND", "BAND_ONLY", "밴드", "밴드만"}
+        )
+        explicit_bunjang_eligible = attributes.get("bunjang_eligible")
+        if bunjang_pid or bunjang_listing or not band_eligible:
+            bunjang_eligible = True
+        elif isinstance(explicit_bunjang_eligible, bool):
+            bunjang_eligible = explicit_bunjang_eligible
+        else:
+            bunjang_eligible = not band_only
 
-        bunjang_pct = _discount_pct_for_tier(tier, policy)
-        recommended_bunjang, ai_price_rationale = _compute_ai_optimal_price_krw(
-            attributes=attributes,
-            current_price=current_price,
-            tier=tier,
-            age_days=age_days,
-            views=views,
-            likes=likes,
-            season_status=season_status,
-            bunjang_floor=bunjang_floor,
-            effective_cost_krw=effective_cost,
-            estimated_weight_kg=estimated_weight,
-            policy=policy,
-        )
-        recommended_band = _compute_band_price_krw(
-            sku,
-            tier,
-            current_price,
-            band_floor,
-            policy,
-            age_days=age_days,
-            views=views,
-            likes=likes,
-            learned_pricer=learned_pricer,
-        )
+        if bunjang_eligible:
+            recommended_bunjang, ai_price_rationale = _compute_ai_optimal_price_krw(
+                attributes=attributes,
+                current_price=current_price,
+                tier=tier,
+                age_days=age_days,
+                views=views,
+                likes=likes,
+                season_status=season_status,
+                bunjang_floor=bunjang_floor,
+                effective_cost_krw=effective_cost,
+                estimated_weight_kg=estimated_weight,
+                policy=policy,
+            )
+            bunjang_pct = (
+                max(
+                    0,
+                    min(
+                        100,
+                        int(
+                            round(
+                                (current_price - recommended_bunjang)
+                                * 100
+                                / current_price
+                            )
+                        ),
+                    ),
+                )
+                if current_price > 0
+                else 0
+            )
+        else:
+            recommended_bunjang = None
+            bunjang_pct = 0
+            ai_price_rationale = "밴드 전용 · 번개 대상 아님"
+
+        if band_eligible:
+            recommended_band = _compute_band_price_krw(
+                sku,
+                tier,
+                current_price,
+                band_floor,
+                policy,
+                age_days=age_days,
+                views=views,
+                likes=likes,
+                learned_pricer=learned_pricer,
+            )
+        else:
+            recommended_band = None
         auction_bp = max(
             0, min(10_000, int(round(float(policy.band_auction_ratio) * 10_000)))
         )
-        auction_raw = _round_ratio_krw(recommended_band, auction_bp, 10_000)
-        recommended_auction = max(
-            int(policy.band_min_price_krw),
-            min(
-                int(policy.band_max_price_krw),
-                _round_1000(auction_raw, min_krw=policy.band_min_price_krw),
-            ),
-        )
+        if recommended_band is not None:
+            auction_raw = _round_ratio_krw(recommended_band, auction_bp, 10_000)
+            recommended_auction = max(
+                int(policy.band_min_price_krw),
+                min(
+                    int(policy.band_max_price_krw),
+                    _round_1000(auction_raw, min_krw=policy.band_min_price_krw),
+                ),
+            )
+        else:
+            recommended_auction = None
         band_pct = (
             max(
                 0,
@@ -863,14 +924,20 @@ class CashflowService:
                     ),
                 ),
             )
-            if current_price > 0
+            if current_price > 0 and recommended_band is not None
             else 0
         )
 
-        expected_band_profit = recommended_band - effective_cost
+        expected_band_profit = (
+            recommended_band - effective_cost
+            if recommended_band is not None
+            else None
+        )
         expected_bunjang_profit = (
             _round_ratio_krw(recommended_bunjang, 10_000 - fee_bp, 10_000)
             - effective_cost
+            if recommended_bunjang is not None
+            else None
         )
 
         views_score = min(30, views // 10)
@@ -933,9 +1000,10 @@ class CashflowService:
             liquidity_score=liquidity_score,
             has_backup_price=isinstance(backup, Mapping) and bool(backup),
             band_eligible=band_eligible,
+            bunjang_eligible=bunjang_eligible,
             band_ineligible_reason=band_ineligible_reason,
             ai_price_rationale=ai_price_rationale,
-            active_channels=(),
+            active_channels=active_channels,
         )
 
     def list_candidates(
@@ -958,6 +1026,7 @@ class CashflowService:
                 # BAND learning is advisory; keep liquidation listing available.
                 pass
         candidates: list[CashflowCandidate] = []
+        channels = self._active_channels_for([sku.sku_id for sku in skus])
         for sku in skus:
             candidate = self._build_candidate(
                 sku,
@@ -965,6 +1034,7 @@ class CashflowService:
                 now,
                 cutoff,
                 learned_pricer=learned_pricer,
+                active_channels=channels.get(sku.sku_id, ()),
             )
             if candidate is None:
                 continue
@@ -978,11 +1048,7 @@ class CashflowService:
             candidates = candidates[:20]
         if limit > 0:
             candidates = candidates[:limit]
-        channels = self._active_channels_for([item.sku_id for item in candidates])
-        return [
-            replace(item, active_channels=channels.get(item.sku_id, ()))
-            for item in candidates
-        ]
+        return candidates
 
     def update_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         if isinstance(cost_krw, bool) or not isinstance(cost_krw, int):
@@ -1415,6 +1481,14 @@ class CashflowService:
                         }
                     )
                     continue
+                if not candidate.bunjang_eligible:
+                    excluded.append(
+                        {
+                            "sku_id": sku.sku_id,
+                            "reason": "밴드 전용 상품 · 번개 대상 아님",
+                        }
+                    )
+                    continue
                 price = candidate.recommended_bunjang_price_krw
                 if (
                     isinstance(price, bool)
@@ -1839,11 +1913,15 @@ class CashflowService:
         skus = SkuRepository(self.db)
         bodies = []
         for item in ordered:
+            if not item.band_eligible:
+                continue
             price = (
                 item.recommended_auction_start_krw
                 if key == "SAFE_AUCTION"
                 else item.recommended_band_price_krw
             )
+            if price is None:
+                continue
             sku = skus.get_sku(item.sku_id)
             if sku is not None:
                 bodies.append(band_post_body(sku, price))

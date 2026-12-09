@@ -11,12 +11,12 @@ _LEADING_CASHFLOW_TAGS = re.compile(r"^(?:\s*\[(?:당일발송|급매)\])+\s*", 
 
 
 def clean_band_title(title: str, attributes: Mapping[str, object]) -> str:
-    """Prefer the saved original title, otherwise remove urgent-sale title tags."""
+    """Prefer the saved original title and remove urgent tags/line breaks."""
     backup = attributes.get("cashflow_backup")
     backup_title = backup.get("title") if isinstance(backup, Mapping) else None
-    if isinstance(backup_title, str) and backup_title.strip():
-        return backup_title.strip()
-    return _LEADING_CASHFLOW_TAGS.sub("", title).strip()
+    source = backup_title if isinstance(backup_title, str) and backup_title.strip() else title
+    clean = _LEADING_CASHFLOW_TAGS.sub("", source).strip()
+    return " ".join(clean.split())
 
 
 def band_post_body(sku: Sku, price_krw: int) -> str:

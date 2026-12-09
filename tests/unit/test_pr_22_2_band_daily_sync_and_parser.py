@@ -138,11 +138,14 @@ def test_band_body_has_only_clean_title_and_formatted_price(ledger_db) -> None:
     SkuRepository(ledger_db).update_sku(
         sku.sku_id,
         expected_lock_version=sku.lock_version,
-        attributes={"cashflow_backup": {"title": "원본 상품 제목"}},
+        attributes={
+            "cashflow_backup": {"title": "[당일발송] 원본\n상품 제목"}
+        },
     )
     restored = SkuRepository(ledger_db).get_sku(sku.sku_id)
     assert restored is not None
     assert band_post_body(restored, 5_000) == "원본 상품 제목\n5,000"
+    assert band_post_body(restored, 5_000).splitlines() == ["원본 상품 제목", "5,000"]
 
 
 def test_reconcile_reads_only_two_owned_accounts_and_hides_not_deletes(ledger_db) -> None:
