@@ -1063,21 +1063,18 @@ def test_channel_eligible_prices_render_only_for_the_targeted_channel(
             for row in range(view.table.rowCount())
         }
         band_row = rows[band_only_id]
-        expensive_row = rows[expensive_id]
-        both_row = rows[both_id]
-        high_end_row = rows[high_end_id]
         bunjang_price = view.table.item(band_row, 9)
-        band_price = view.table.item(expensive_row, 10)
-        high_end_band_price = view.table.item(high_end_row, 10)
         assert bunjang_price.text() == "-"
         assert not (bunjang_price.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert band_price.text() == "-"
-        assert not (band_price.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert high_end_band_price.text() == "-"
-        assert not (high_end_band_price.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert view.table.item(band_row, 14).text() == "밴드만"
-        assert view.table.item(expensive_row, 14).text() == "번개만"
-        assert view.table.item(both_row, 14).text() == "번개 + 밴드"
+        assert view.table.columnCount() == 14
+        band_rows = {
+            view.band_table.item(row, 1).text()
+            for row in range(view.band_table.rowCount())
+        }
+        assert band_only_id in band_rows
+        assert both_id in band_rows
+        assert expensive_id not in band_rows
+        assert high_end_id not in band_rows
         assert not hasattr(view, "high_discount_spin")
         assert not hasattr(view, "main_discount_spin")
         assert not hasattr(view, "low_discount_spin")
@@ -1358,26 +1355,90 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert len(window.nav_buttons) == 6
         assert window.cashflow_nav_button.text() == "🔥 급매 현금화"
         assert window.sidebar_layout.indexOf(window.cashflow_nav_button) == 4
-        assert window.cashflow.band_limit_spin.value() == 60
-        assert "계정당 30×2" in window.cashflow.band_limit_spin.suffix()
         assert window.cashflow.band_time_edit.time().toString("HH:mm") == "10:00"
         assert "1순위" in window.cashflow.band_reconcile_button.text()
-        assert window.cashflow.band_sync_first.isChecked() is True
-        assert window.cashflow.band_mainstream_cap_spin.value() == 45_000
-        assert window.cashflow.band_price_min_spin.value() == 3_000
-        assert window.cashflow.band_price_max_spin.value() == 20_000
-        assert window.cashflow.cost_per_kg_spin.value() == 5_000
+        assert window.cashflow.sub_tabs.count() == 2
+        assert window.cashflow.sub_tabs.tabText(0) == "⚡ 번개장터 급매"
+        assert window.cashflow.sub_tabs.tabText(1) == "🟢 네이버밴드 급매"
 
         window.cashflow_nav_button.click()
         qapp.processEvents()  # type: ignore[attr-defined]
         assert window.stack.currentWidget() is window.cashflow
         window.cashflow.reload(sync=True)
         assert window.cashflow.table.rowCount() == 1
-        assert window.cashflow.table.columnCount() == 16
+        assert window.cashflow.table.columnCount() == 14
         assert window.cashflow.table.item(0, 1).text() == sku_id
         assert "kg ·" in window.cashflow.table.item(0, 7).text()
-        assert window.cashflow.table.item(0, 11).text() == "27,000"
-        assert window.cashflow.table.item(0, 15).text().startswith("AI -")
+        assert window.cashflow.table.item(0, 10).text() == "27,000"
+        assert window.cashflow.table.item(0, 13).text().startswith("AI -")
+        assert window.cashflow.band_table.rowCount() == sum(
+            candidate.band_eligible for candidate in window.cashflow._candidates
+        )
         assert window.cashflow_nav_button.property("navActive") is True
     finally:
         window.close()
+
+
+def test_cashflow_subtabs_remove_one_click_shell_and_target_cash(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = CashflowLiquidationView(ledger_db)
+    try:
+        assert view.sub_tabs.count() == 2
+        assert [view.sub_tabs.tabText(index) for index in range(2)] == [
+            "⚡ 번개장터 급매",
+            "🟢 네이버밴드 급매",
+        ]
+        assert not hasattr(view, "target_spin")
+        assert not hasattr(view, "full_button")
+        assert view.table.columnCount() == 14
+        assert view.band_table.columnCount() == 9
+    finally:
+        view.close()
+
+
+def test_bunjang_confirmation_is_channel_specific(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = CashflowLiquidationView(ledger_db)
+    try:
+        items = [
+            SimpleNamespace(
+                bunjang_eligible=True,
+                recommended_bunjang_price_krw=12_000,
+            ),
+            SimpleNamespace(
+                bunjang_eligible=True,
+                recommended_bunjang_price_krw=8_000,
+            ),
+        ]
+        summary = view._bunjang_confirm_summary(items)  # type: ignore[arg-type]
+        assert "선택 2건의 번개장터 급매 가격·제목" in summary
+        assert "번개 예상 합계: ₩20,000" in summary
+        assert "손실 가드(최저 방어가 미만 차단): 사용" in summary
+        assert "밴드" not in summary
+        assert "회차" not in summary
+    finally:
+        view.close()
+
+
+def test_band_confirmation_uses_only_first_60_for_batch_summary(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = CashflowLiquidationView(ledger_db)
+    try:
+        items = [
+            SimpleNamespace(recommended_auction_start_krw=1_000)
+            for _ in range(61)
+        ]
+        summary = view._band_confirm_summary(items)  # type: ignore[arg-type]
+        assert "선택 61건 중 이번 회차 상위 60건" in summary
+        assert "계정1(default) 30건 + 계정2(slot2) 30건" in summary
+        assert "예약 시각: KST 10:00" in summary
+        assert "이번 회차 밴드 시작가 합계: ₩60,000" in summary
+        assert "번개" not in summary
+    finally:
+        view.close()
