@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from nnos.channels.band.post_content import band_post_body
 from nnos.channels.band.shell_band.band_accounts import BandAccounts
 from nnos.channels.band.shell_band.band_batch import BandBatch
 from nnos.channels.band.shell_band.band_inventory import BandInventoryStore
@@ -324,11 +325,7 @@ class ShellBandBridge:
                         "shell 예약 엔진은 10분 단위 예약만 지원합니다. 추천 일정을 확인하세요."
                     )
                 first_schedule = first_schedule or when.isoformat(timespec="seconds")
-                body = (
-                    f"🏷 저가 처분 경매\n{sku.title}\n"
-                    f"경매 시작가 ₩{price:,}\n상태: {sku.condition_grade}\n"
-                    "댓글로 입찰해 주세요."
-                )
+                body = band_post_body(sku, price)
                 catalog_data = {"nnos_sku_id": sku.sku_id}
                 jobs.append(
                     BandJob(

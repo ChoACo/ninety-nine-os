@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from typing import Any
 
+from nnos.channels.band.post_content import band_post_body, clean_band_title
 from nnos.domain.entities import KST, Sku, kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, OutboxJobType, SkuState
 from nnos.domain.normalization import normalize_exact_match_title
@@ -33,6 +34,7 @@ URGENT_SALE_NOTICE = (
     "2벌 이상 합배송 5,000원 추가 할인\n\n"
 )
 SAME_DAY_TAG = "[당일발송]"
+_BUNJANG_TITLE_LIMIT = 40
 _BAND_DAILY_CHECKPOINT = "band_daily_sync_2130"
 
 
@@ -465,15 +467,23 @@ def _is_excluded_attribute(value: object) -> bool:
     }
 
 
-def _shell_listing_text(size: str, brand: str, price: int) -> str:
-    """Mirror ``ninety-nine-shell`` ``listing_text`` exactly."""
-    identity = " ".join(
-        " ".join(str(value).split())
-        for value in (size, brand)
-        if str(value).strip()
+def _bunjang_title_with_same_day_tag(title: str) -> str:
+    """Add the delivery tag while preserving Bunjang's 40-character limit."""
+    tagged = title if title.startswith(SAME_DAY_TAG) else f"{SAME_DAY_TAG} {title}".strip()
+    if len(tagged) <= _BUNJANG_TITLE_LIMIT:
+        return tagged
+
+    prefix = f"{SAME_DAY_TAG} "
+    remainder = (
+        tagged[len(prefix) :]
+        if tagged.startswith(prefix)
+        else tagged[len(SAME_DAY_TAG) :].lstrip()
     )
-    amount = f"{int(price):,}".replace(",", ".")
-    return f"{identity}\n{amount}"
+    available = max(0, _BUNJANG_TITLE_LIMIT - len(prefix))
+    trimmed = remainder[:available].rstrip()
+    if len(remainder) > available and " " in trimmed:
+        trimmed = trimmed.rsplit(" ", 1)[0]
+    return f"{prefix}{trimmed}"[:_BUNJANG_TITLE_LIMIT].rstrip()
 
 
 def _snap_minute_to_ten(value: object, default: int = 0) -> int:
@@ -1439,9 +1449,11 @@ class CashflowService:
                         "description": sku.description,
                         "saved_at": now.isoformat(timespec="seconds"),
                     }
-                title = sku.title
-                if add_same_day_tag and not title.startswith(SAME_DAY_TAG):
-                    title = f"{SAME_DAY_TAG} {title}".strip()
+                title = (
+                    _bunjang_title_with_same_day_tag(sku.title)
+                    if add_same_day_tag
+                    else sku.title
+                )
                 description = sku.description
                 if (
                     add_bundle_notice
@@ -1573,35 +1585,11 @@ class CashflowService:
 
     @staticmethod
     def _band_copy_body(
-        candidate: CashflowCandidate,
-        mode: str,
+        sku: Sku,
         *,
         band_price: int,
     ) -> str:
-        key = str(mode or "SHELL").strip().upper()
-        if key in {"SHELL", "DEFAULT", "SIMPLE"}:
-            return _shell_listing_text(
-                candidate.size, candidate.brand, band_price
-            )
-        if key == "SAFE_AUCTION":
-            return (
-                "🛡 노손해 안심 시작가 경매\n"
-                f"{candidate.brand} {candidate.title} / {candidate.size}\n"
-                f"시작가 ₩{band_price:,} (하한 ₩{candidate.band_floor_krw:,})\n"
-                "댓글로 입찰해 주세요."
-            ).strip()
-        if key == "BUNDLE":
-            return (
-                "📦 비주류 골라담기\n"
-                f"{candidate.brand} {candidate.title} / {candidate.size}\n"
-                f"급매가 ₩{band_price:,} · 2벌 이상 합배송 할인"
-            ).strip()
-        return (
-            "🔥 [신상 입고 전 72시간 창고 급매]\n"
-            f"{candidate.brand} {candidate.title} / {candidate.size}\n"
-            f"정상가 ₩{candidate.current_price_krw:,} → 급매가 ₩{band_price:,}\n"
-            "무배 · 계좌이체 선입금"
-        ).strip()
+        return band_post_body(sku, band_price)
 
     def enqueue_band_channeling_reservations(
         self,
@@ -1740,9 +1728,7 @@ class CashflowService:
                 # starts together at the operator-selected KST slot and overflow
                 # rolls to the same slot on the next day.
                 scheduled = base_start + timedelta(days=day_offset)
-                body = self._band_copy_body(
-                    candidate, mode, band_price=price
-                )
+                body = self._band_copy_body(sku, band_price=price)
                 scheduled_text = scheduled.isoformat(timespec="seconds")
                 try:
                     skus.update_sku(
@@ -1845,57 +1831,26 @@ class CashflowService:
         bundle_2_price: int = 32_000,
         bundle_3_price: int = 45_000,
     ) -> str:
+        del deadline_text, bundle_2_price, bundle_3_price
         key = str(mode or "URGENT_SALE").strip().upper()
         ordered = sorted(
             items, key=lambda item: (-item.liquidity_score, item.sku_id)
         )
-        if key == "SAFE_AUCTION":
-            lines = [
-                "🛡 노손해 안심 시작가 타임 경매",
-                f"{deadline_text} 마감 · 댓글 입찰",
-                "",
-            ]
-            for index, item in enumerate(ordered, start=1):
-                lines.append(
-                    f"{index}. {item.brand} {item.title} / {item.size}"
-                )
-                lines.append(
-                    f"   시작가 ₩{item.recommended_auction_start_krw:,} "
-                    f"(하한 ₩{item.band_floor_krw:,})"
-                )
-            lines.extend(["", "※ 입찰은 댓글로만 진행합니다."])
-            return "\n".join(lines)
-        if key == "BUNDLE":
-            lines = [
-                "📦 비주류 골라담기 세트",
-                f"2벌 ₩{bundle_2_price:,} / 3벌 ₩{bundle_3_price:,} · 무배",
-                "",
-            ]
-            for index, item in enumerate(ordered, start=1):
-                lines.append(
-                    f"{index}. {item.brand} {item.title} / {item.size} "
-                    f"· ₩{item.recommended_band_price_krw:,}"
-                )
-            lines.extend(["", f"※ {deadline_text} 마감 · 계좌이체 선입금"])
-            return "\n".join(lines)
-        lines = [
-            "🔥 신상 입고 전 72시간 창고 급매전",
-            f"{deadline_text} 마감 · 무배 · 계좌이체 선입금",
-            "",
-        ]
-        for index, item in enumerate(ordered, start=1):
-            lines.append(f"{index}. {item.brand} {item.title} / {item.size}")
-            lines.append(
-                f"   정상가 ₩{item.current_price_krw:,} → "
-                f"급매가 ₩{item.recommended_band_price_krw:,}"
+        skus = SkuRepository(self.db)
+        bodies = []
+        for item in ordered:
+            price = (
+                item.recommended_auction_start_krw
+                if key == "SAFE_AUCTION"
+                else item.recommended_band_price_krw
             )
-        lines.extend(
-            [
-                "",
-                "※ 2벌 이상 합배송 5,000원 추가 할인",
-            ]
-        )
-        return "\n".join(lines)
+            sku = skus.get_sku(item.sku_id)
+            if sku is not None:
+                bodies.append(band_post_body(sku, price))
+            else:
+                title = clean_band_title(item.title, {})
+                bodies.append(f"{title}\n{price:,}")
+        return "\n\n".join(bodies)
 
 
 class CashflowServiceMixin(RuntimeServiceMixin):

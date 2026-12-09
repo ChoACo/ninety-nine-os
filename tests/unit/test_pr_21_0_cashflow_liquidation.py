@@ -249,6 +249,64 @@ def test_bunjang_backup_restore_dedupes_same_day_tag(
     assert back.attributes["bunjang_sync_dirty"] is True
 
 
+def test_bunjang_same_day_title_is_word_trimmed_to_40_characters(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "long-title",
+        title="빈티지 울 체크 패턴 오버핏 겨울용 여성 롱 코트 새상품 인기브랜드",
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    service = CashflowService(ledger_db)
+    candidate = service.list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )[0]
+
+    result = service.apply_bunjang_urgent_prices([candidate], add_same_day_tag=True)
+
+    assert result["applied_count"] == 1
+    boosted = SkuRepository(ledger_db).get_sku(sku_id)
+    assert boosted is not None
+    assert boosted.title.startswith(f"{SAME_DAY_TAG} ")
+    assert len(boosted.title) <= 40
+    assert boosted.title.endswith("새상품")
+
+
+@pytest.mark.parametrize("mode", ["SHELL", "SAFE_AUCTION", "BUNDLE", "URGENT_SALE"])
+def test_band_copy_body_uses_backup_title_and_only_two_lines(
+    ledger_db: LedgerDatabase, mode: str
+) -> None:
+    _create_sku(
+        ledger_db,
+        f"copy-{mode.lower()}",
+        title="[당일발송] [급매] 임시 상품명",
+        attributes={
+            "market_tier": "NON_MAINSTREAM",
+            "cashflow_backup": {
+                "title": "[36] BOSS 배색 스트라이프 셔츠 블라우스"
+            },
+        },
+    )
+    service = CashflowService(ledger_db)
+    candidate = service.list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )[0]
+
+    copied = service.build_band_copy_text([candidate], mode=mode)
+    price = (
+        candidate.recommended_auction_start_krw
+        if mode == "SAFE_AUCTION"
+        else candidate.recommended_band_price_krw
+    )
+
+    assert copied == (
+        "[36] BOSS 배색 스트라이프 셔츠 블라우스\n"
+        f"{price:,}"
+    )
+    assert len(copied.splitlines()) == 2
+
+
 def test_band_reservations_use_two_accounts_and_ten_minute_grid(
     ledger_db: LedgerDatabase,
 ) -> None:
@@ -256,6 +314,11 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
         _create_sku(
             ledger_db,
             f"band-{index:02d}",
+            title=(
+                "[당일발송] [급매] [36] BOSS 배색 스트라이프 셔츠 블라우스"
+                if index == 0
+                else None
+            ),
             sourcing_cost_krw=10_000,
             base_list_price_krw=30_000,
             attributes={"market_tier": "NON_MAINSTREAM"},
@@ -292,8 +355,10 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
         assert scheduled.hour == 10
 
     first = result["queued"][0]
-    price_text = f"{first['price_krw']:,}".replace(",", ".")
-    assert first["body"] == f"M 테스트\n{price_text}"
+    assert first["body"] == (
+        "[36] BOSS 배색 스트라이프 셔츠 블라우스\n"
+        f"{first['price_krw']:,}"
+    )
 
     duplicate = service.enqueue_band_channeling_reservations(
         ids,

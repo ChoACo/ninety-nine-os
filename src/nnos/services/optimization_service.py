@@ -3,6 +3,8 @@ from __future__ import annotations
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
+from nnos.channels.band.post_content import band_post_body
+
 from . import (
     PRIORITY_PUBLISH,
     Any,
@@ -326,11 +328,7 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
 
                 scheduled = target + timedelta(minutes=index * 2)
                 account_id = "default" if index % 2 == 0 else "slot2"
-                body = (
-                    f"🏷 저가 처분 경매\n{sku.title}\n"
-                    f"경매 시작가 ₩{price:,}\n"
-                    f"상태: {sku.condition_grade}\n댓글로 입찰해 주세요."
-                )
+                body = band_post_body(sku, price)
                 payload: dict[str, Any] = {
                     "price_krw": price,
                     "scheduled_for_kst": scheduled.isoformat(timespec="seconds"),

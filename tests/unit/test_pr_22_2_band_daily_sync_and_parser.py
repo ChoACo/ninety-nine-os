@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from nnos.channels.band.post_content import band_post_body
 from nnos.channels.band.shell_bridge import ShellBandBridge
 from nnos.channels.base import SoldSignal
 from nnos.domain.entities import KST
@@ -117,6 +118,31 @@ def test_realistic_band_card_parse_bid_notice_reads_and_gender() -> None:
 )
 def test_pending_daily_slot_catchup_and_dedup(now, last, expected) -> None:
     assert pending_band_daily_sync_slot(now, last) == expected
+
+
+def test_band_body_has_only_clean_title_and_formatted_price(ledger_db) -> None:
+    sku = LedgerUnitOfWork(ledger_db).register_sku(
+        sku_code="PR22-2-body",
+        content_uid="pr22-2-body-content",
+        title="[당일발송] [급매] [36] BOSS 배색 스트라이프 셔츠 블라우스",
+        brand="BOSS",
+        size="36",
+        category="블라우스",
+    )
+
+    assert band_post_body(sku, 5_000) == (
+        "[36] BOSS 배색 스트라이프 셔츠 블라우스\n5,000"
+    )
+    assert band_post_body(sku, 5_000).count("\n") == 1
+
+    SkuRepository(ledger_db).update_sku(
+        sku.sku_id,
+        expected_lock_version=sku.lock_version,
+        attributes={"cashflow_backup": {"title": "원본 상품 제목"}},
+    )
+    restored = SkuRepository(ledger_db).get_sku(sku.sku_id)
+    assert restored is not None
+    assert band_post_body(restored, 5_000) == "원본 상품 제목\n5,000"
 
 
 def test_reconcile_reads_only_two_owned_accounts_and_hides_not_deletes(ledger_db) -> None:
