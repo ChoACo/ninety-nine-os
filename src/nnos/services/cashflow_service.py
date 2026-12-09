@@ -89,6 +89,7 @@ _TIER_LABELS = {
 }
 _PADDING_TOKENS = (
     "패딩",
+    "경량패딩",
     "다운",
     "구스",
     "덕다운",
@@ -146,6 +147,17 @@ _LIGHT_TOP_TOKENS = (
     "폴로",
     "카라티",
 )
+BAND_ALLOWED_PRICES = (
+    3_000,
+    5_000,
+    7_000,
+    8_000,
+    10_000,
+    12_000,
+    15_000,
+    18_000,
+    20_000,
+)
 
 
 def _round_1000(amount: int, *, min_krw: int = 3_000) -> int:
@@ -198,6 +210,71 @@ def _normalize_tier(value: object) -> str:
     return "NON_MAINSTREAM"
 
 
+def _snap_band_trade_price(
+    amount: int, *, min_krw: int, max_krw: int
+) -> int:
+    """Snap a Band amount to the nearest supported real-trade price unit."""
+    minimum = int(min_krw)
+    maximum = int(max_krw)
+    in_range = [
+        price
+        for price in BAND_ALLOWED_PRICES
+        if minimum <= price <= maximum
+    ]
+    if in_range:
+        return min(in_range, key=lambda price: (abs(price - int(amount)), price))
+    above_minimum = [price for price in BAND_ALLOWED_PRICES if price >= minimum]
+    return min(above_minimum) if above_minimum else minimum
+
+
+def _resolve_band_gender(sku: Sku) -> str:
+    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "")
+    gender = gender.strip().upper()
+    text = f"{sku.title} {sku.category}".casefold()
+    if gender == "KIDS" or any(
+        token in text for token in ("아동", "키즈", "주니어", "유아", "여아", "남아")
+    ):
+        return "KIDS"
+    if gender == "WOMEN":
+        return "WOMEN"
+    if gender == "MEN":
+        return "MEN"
+    size = str(sku.size or "").strip().upper()
+    if any(token in sku.title for token in ("남성", "남자")) or size in {
+        "95",
+        "100",
+        "105",
+        "110",
+        "115",
+        "L",
+        "XL",
+        "2XL",
+        "XXL",
+        "32",
+        "34",
+        "36",
+    }:
+        return "MEN"
+    return "WOMEN"
+
+
+def _is_band_padding(sku: Sku) -> bool:
+    text = f"{sku.category} {sku.title}".casefold()
+    return any(token in text for token in _PADDING_TOKENS)
+
+
+def _band_price_bounds(gender: str, is_padding: bool) -> tuple[int, int, int]:
+    bounds = {
+        ("KIDS", False): (3_000, 3_000, 7_000),
+        ("KIDS", True): (5_000, 7_000, 10_000),
+        ("WOMEN", False): (5_000, 5_000, 12_000),
+        ("WOMEN", True): (10_000, 12_000, 20_000),
+        ("MEN", False): (8_000, 8_000, 15_000),
+        ("MEN", True): (15_000, 15_000, 20_000),
+    }
+    return bounds.get((str(gender).upper(), bool(is_padding)), bounds[("WOMEN", False)])
+
+
 def _compute_band_price_krw(
     sku: Sku,
     tier: str,
@@ -210,80 +287,64 @@ def _compute_band_price_krw(
     likes: int = 0,
     learned_pricer: Any | None = None,
 ) -> int:
-    """Price a BAND disposal using the proven shell table, hard-capped at 3k-20k.
-
-    Shell defaults: male 8,000 / female 5,000 / kids 3,000, padded +5,000,
-    other outerwear +2,000. Mainstream brands with a >=25,000 Bunjang price get a
-    turnover bonus while low-end or 45+ day stock rotates down to 3,000-7,000.
-    """
-    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "").upper()
+    """Price a Band candidate within its gender/padding bounds and trade units."""
+    del band_floor, views, likes, policy
+    gender = _resolve_band_gender(sku)
+    is_padding = _is_band_padding(sku)
+    floor_min, base_start, ceiling_max = _band_price_bounds(gender, is_padding)
     text = f"{sku.category} {sku.title}".casefold()
-    if gender == "WOMEN":
-        gender_start_min = 5_000
-    elif gender == "KIDS":
-        gender_start_min = 3_000
-    elif gender == "MEN":
-        gender_start_min = 8_000
-    elif any(token in text for token in ("아동", "키즈", "주니어")):
-        gender_start_min = 3_000
-    elif any(token in text for token in ("남성", "남자")):
-        gender_start_min = 8_000
-    else:
-        gender_start_min = 5_000
-    minimum = max(int(policy.band_min_price_krw), gender_start_min)
+    bonus = 0
+    if tier == "MAINSTREAM" and current_price >= 25_000:
+        bonus += (
+            5_000
+            if current_price >= 35_000 or (current_price >= 30_000 and age_days >= 30)
+            else 2_000
+        )
+    if not is_padding and any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
+        bonus += 2_000
+    minimum_with_bonus = min(ceiling_max, floor_min + bonus)
+    price = min(ceiling_max, base_start + bonus)
     if learned_pricer is not None:
         try:
             recommendation = learned_pricer.recommend(
                 sku,
                 current_price_krw=current_price,
-                min_price_krw=minimum,
-                max_price_krw=policy.band_max_price_krw,
+                min_price_krw=floor_min,
+                max_price_krw=ceiling_max,
                 days=60,
             )
             if getattr(recommendation, "learned", False):
-                return max(
-                    gender_start_min,
-                    min(
-                        int(policy.band_max_price_krw),
-                        max(minimum, int(recommendation.price_krw)),
-                    ),
+                price = max(
+                    minimum_with_bonus,
+                    min(ceiling_max, max(floor_min, int(recommendation.price_krw))),
                 )
         except Exception:
             # Learning is advisory; deterministic shell pricing remains available.
             pass
-    del views, likes
-    price = {
-        "MEN": 8_000,
-        "WOMEN": 5_000,
-        "KIDS": 3_000,
-        "UNISEX": 5_000,
-    }.get(gender, 5_000)
-    if any(token in text for token in _PADDING_TOKENS):
-        price += 5_000
-    elif any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
-        price += 2_000
-    if tier == "MAINSTREAM" and current_price >= 25_000:
-        price += 5_000
-    if tier == "NON_MAINSTREAM" or 0 < current_price < 15_000 or age_days >= 45:
-        price = min(price, 7_000)
-    if tier == "NON_MAINSTREAM" and age_days >= 60:
-        price = min(price, 5_000)
-    price = max(int(band_floor), int(price))
-    price = _round_1000(price, min_krw=minimum)
-    return max(
-        gender_start_min,
-        min(int(policy.band_max_price_krw), price),
+    return _snap_band_trade_price(
+        price,
+        min_krw=floor_min,
+        max_krw=ceiling_max,
     )
 
 
 def _band_eligibility(
-    tier: str, current_price: int, policy: CashflowPolicy
+    tier: str,
+    current_price: int,
+    age_days: int,
+    is_padding: bool,
 ) -> tuple[bool, str]:
     if tier == "HIGH_END":
         return False, "고가 상품 밴드 제외"
-    if current_price >= int(policy.band_max_bunjang_price_for_mainstream_krw):
-        reason = "고가 주류 밴드 제외" if tier == "MAINSTREAM" else "현재가 고가 밴드 제외"
-        return False, reason
+    if tier == "MAINSTREAM":
+        if current_price >= 45_000:
+            return False, "고가 주류 밴드 제외"
+        if current_price >= 35_000 and age_days < 30:
+            return False, "주류 브랜드 번개 보호 (3.5만원+ · 30일 미만)"
+    elif tier == "NON_MAINSTREAM" and current_price >= 45_000:
+        return False, "고가 비주류 밴드 제외"
+    if is_padding and current_price >= 60_000:
+        return False, "고가 패딩 밴드 제외"
     return True, ""
 
 
@@ -674,6 +735,7 @@ class CashflowCandidate:
     active_channels: tuple[str, ...] = ()
     urgent_round: int = 0
     unsold_urgent_days: int = 0
+    band_rationale: str = ""
 
 
 class CashflowService:
@@ -944,12 +1006,13 @@ class CashflowService:
             8_000,
             _ceil_1000((floor_gross + fee_denominator - 1) // fee_denominator),
         )
-        band_floor = max(
-            0,
-            min(int(policy.band_max_price_krw), int(policy.band_min_price_krw)),
+        band_gender = _resolve_band_gender(sku)
+        band_padding = _is_band_padding(sku)
+        band_floor, _band_start, band_ceiling = _band_price_bounds(
+            band_gender, band_padding
         )
         band_eligible, band_ineligible_reason = _band_eligibility(
-            tier, current_price, policy
+            tier, current_price, age_days, band_padding
         )
         bunjang_listing = ChannelCode.BUNJANG.value in active_channels
         bunjang_pid = str(attributes.get("bunjang_pid") or "").strip()
@@ -1023,19 +1086,28 @@ class CashflowService:
                 likes=likes,
                 learned_pricer=learned_pricer,
             )
+            band_gender_label = {
+                "MEN": "남성",
+                "WOMEN": "여성",
+                "KIDS": "아동",
+            }[band_gender]
+            band_kind = "패딩" if band_padding else "일반"
+            band_rationale = (
+                f"{band_gender_label} {band_kind} · "
+                f"{recommended_band:,}원 (B안)"
+            )
         else:
             recommended_band = None
+            band_rationale = ""
         auction_bp = max(
             0, min(10_000, int(round(float(policy.band_auction_ratio) * 10_000)))
         )
         if recommended_band is not None:
             auction_raw = _round_ratio_krw(recommended_band, auction_bp, 10_000)
-            recommended_auction = max(
-                int(policy.band_min_price_krw),
-                min(
-                    int(policy.band_max_price_krw),
-                    _round_1000(auction_raw, min_krw=policy.band_min_price_krw),
-                ),
+            recommended_auction = _snap_band_trade_price(
+                auction_raw,
+                min_krw=band_floor,
+                max_krw=band_ceiling,
             )
         else:
             recommended_auction = None
@@ -1135,6 +1207,7 @@ class CashflowService:
             active_channels=active_channels,
             urgent_round=urgent_round,
             unsold_urgent_days=unsold_urgent_days,
+            band_rationale=band_rationale,
         )
 
     def list_candidates(

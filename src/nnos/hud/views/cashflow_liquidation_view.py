@@ -711,7 +711,7 @@ class CashflowLiquidationView(QWidget):
                     candidate.market_tier,
                     _fmt_krw(candidate.current_price_krw),
                     _fmt_krw(candidate.recommended_auction_start_krw or band or 0),
-                    candidate.ai_price_rationale,
+                    candidate.band_rationale or candidate.ai_price_rationale,
                 )
                 for column, value in enumerate(values, start=1):
                     item = QTableWidgetItem(str(value))
