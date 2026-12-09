@@ -1,0 +1,209 @@
+"""Use the app-owned Chrome session and normal BAND editor controls."""
+from __future__ import annotations
+
+import re
+from datetime import datetime
+
+from .band_jobs import BandJob, KST, save_jobs
+from .band_session import DEFAULT_BAND_URL, BandSession, acquire_band_page
+
+
+class BandPublisher:
+    def __init__(self, session: BandSession) -> None:
+        self.session = session
+
+    def run(self, jobs: list[BandJob], *, submit: bool = True,
+            progress_callback=None, cancel_token=None, journal=None, on_completed=None) -> dict:
+        from playwright.sync_api import sync_playwright
+        pending = [job for job in jobs if job.status == "대기"]
+        if not 1 <= len(pending) <= 30:
+            raise ValueError("예약 대기 작업은 1~30벌이어야 합니다.")
+        for job in pending:
+            job.validate()
+        state = self.session.status()
+        if not state["connected"]:
+            raise RuntimeError("밴드 전용 크롬을 먼저 열고 로그인하세요.")
+        journal = journal or self.session.root / "jobs.json"
+
+        def record(job, status, detail=""):
+            job.status, job.detail = status, detail
+            save_jobs(journal, jobs)
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            # Do not close the browser or sole tab: reuse BAND and prune duplicates.
+            context = browser.contexts[0]
+            page = acquire_band_page(context, DEFAULT_BAND_URL)
+            page.set_default_timeout(15000)
+            page.goto(DEFAULT_BAND_URL)
+            page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
+            completed = 0
+            capacity_full = False
+            remaining = None
+            for index, job in enumerate(pending):
+                if cancel_token and cancel_token.is_cancelled:
+                    break
+                saving = False
+                try:
+                    job.validate()
+                    # Count server-side pending posts before composing another.
+                    page.goto(DEFAULT_BAND_URL)
+                    page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
+                    reserved = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
+                    previous_count = 0
+                    previous_rows = []
+                    if reserved.count():
+                        count = re.search(r"(\d+)\s*$", reserved.inner_text())
+                        if not count:
+                            raise RuntimeError("계정의 예약글 개수를 확인하지 못했습니다.")
+                        previous_count = int(count.group(1))
+                        if count and int(count.group(1)) >= 30:
+                            capacity_full = True
+                            remaining = 0
+                            break
+                        reserved.click()
+                        page.get_by_role("main").get_by_role("heading", name=re.compile(r"예약글")).wait_for()
+                        rows = page.get_by_role("main").get_by_role("list").locator("li")
+                        previous_rows = [self._row_key(row) for row in rows.all()]
+                        page.goto(DEFAULT_BAND_URL)
+                    record(job, "작성 중")
+                    remaining = max(0, 30-previous_count)
+                    page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).click()
+                    editor = page.get_by_role("textbox", name="새로운 소식을 남겨보세요.", exact=True)
+                    editor.fill(job.content)
+                    page.get_by_role("button", name="사진", exact=True).set_input_files(job.photos)
+                    photo_dialog = page.get_by_role("dialog").filter(has=page.get_by_role("heading", name="사진 올리기", exact=True))
+                    photo_dialog.get_by_text(re.compile(rf"사진 {len(job.photos)}/100")).wait_for()
+                    photo_dialog.get_by_role("button", name="첨부하기", exact=True).click()
+                    for photo_index in range(len(job.photos)):
+                        editor.get_by_role("img", name="사진", exact=True).nth(photo_index).wait_for(timeout=90000)
+                    if editor.get_by_role("img", name="사진", exact=True).count() != len(job.photos):
+                        raise RuntimeError("첨부 사진 수가 일치하지 않습니다.")
+                    page.get_by_role("button", name="글쓰기 설정", exact=True).click()
+                    settings = page.get_by_role("dialog").filter(has=page.get_by_role("heading", name="글쓰기 설정", exact=True))
+                    settings.get_by_role("checkbox", name="예약시간 설정", exact=True).check()
+                    when = datetime.fromisoformat(job.scheduled_at).astimezone(KST)
+                    settings.get_by_role("textbox", name="날짜 설정", exact=True).click()
+                    # Date picker is selected through its visible calendar controls.
+                    self._pick_date(page, when)
+                    settings.get_by_role("textbox", name="시간 설정", exact=True).click()
+                    ampm = "오전" if when.hour < 12 else "오후"
+                    time_text = f"{ampm} {when.hour % 12 or 12}:{when.minute:02d}"
+                    settings.get_by_role("button", name=time_text, exact=True).click()
+                    settings.get_by_role("button", name="확인", exact=True).click()
+                    date_text = f"{when.year}년 {when.month}월 {when.day}일"
+                    dialog = page.get_by_role("dialog", name="글쓰기", exact=True)
+                    dialog.get_by_text(re.compile(re.escape(date_text) + r".*" + re.escape(time_text))).wait_for()
+                    if not submit:
+                        page.screenshot(path=str(self.session.root / "prepare-preview.png"))
+                        dialog.get_by_role("button", name="취소", exact=True).click()
+                        record(job, "대기", "사진·문구·예약 설정 검증 완료 (저장하지 않음)")
+                        completed += 1
+                        break
+                    if cancel_token and cancel_token.is_cancelled:
+                        dialog.get_by_role("button", name="취소", exact=True).click()
+                        record(job, "대기")
+                        break
+                    job.validate()
+                    record(job, "저장 중")
+                    saving = True
+                    dialog.get_by_role("button", name="예약", exact=True).click()
+                    dialog.wait_for(state="hidden", timeout=90000)
+                    from playwright.sync_api import expect
+                    reserved = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
+                    expect(reserved).to_have_text(re.compile(rf"예약된 게시글\s*{previous_count + 1}\s*$"), timeout=30000)
+                    reserved.click()
+                    page.get_by_role("main").get_by_role("heading", name=re.compile(r"예약글")).wait_for()
+                    row = page.get_by_role("main").get_by_role("list").locator("li").filter(has_text=job.content)
+                    matches = row.filter(has_text=f"{when.month}월 {when.day}일 {time_text} 예약")
+                    all_matches = matches.all()
+                    if not all_matches:
+                        raise RuntimeError("새 예약 결과를 목록에서 찾지 못했습니다. 목록을 직접 확인하세요.")
+                    remaining_previous = list(previous_rows)
+                    candidates = []
+                    for item in all_matches:
+                        key = self._row_key(item)
+                        if key in remaining_previous:
+                            remaining_previous.remove(key)
+                        else:
+                            candidates.append(item)
+                    target_row = candidates[0] if candidates else all_matches[0]
+                    target_row.get_by_role("button", name="자세히 보기", exact=True).click()
+                    saved = page.get_by_role("dialog", name="글쓰기", exact=True)
+                    saved_editor = saved.get_by_role("textbox", name="새로운 소식을 남겨보세요.", exact=True)
+                    saved_editor.get_by_role("img", name="사진", exact=True).nth(len(job.photos)-1).wait_for()
+                    if saved_editor.get_by_role("img", name="사진", exact=True).count() != len(job.photos):
+                        raise RuntimeError("저장된 사진 수를 확인하지 못했습니다.")
+                    saved.get_by_text(re.compile(re.escape(date_text) + r".*" + re.escape(time_text))).wait_for()
+                    page.screenshot(path=str(self.session.root / f"reservation-{job.id}.png"))
+                    saved.get_by_role("button", name="취소", exact=True).click()
+                    job.post_key = self._post_key(target_row, job)
+                    record(job, "완료", "예약 목록·사진 수·시간 확인 완료")
+                    remaining = max(0, 29-previous_count)
+                    if on_completed:
+                        on_completed(job)
+                    completed += 1
+                except Exception as exc:
+                    self.session.root.mkdir(parents=True, exist_ok=True)
+                    try:
+                        (self.session.root / "last-error-ui.txt").write_text(page.locator("body").inner_text(), encoding="utf-8")
+                    except Exception:
+                        pass
+                    record(job, "확인 필요" if saving else "실패", str(exc))
+                    # Stop the batch; never blindly retry an uncertain submit.
+                    break
+                finally:
+                    if progress_callback:
+                        progress_callback(int((index + 1) * 100 / len(pending)))
+            return {"completed": completed, "jobs": jobs, "submit": submit, "capacity_full": capacity_full, "remaining": remaining}
+
+    @staticmethod
+    def _row_key(row):
+        try:
+            images = row.locator("img").evaluate_all("imgs => imgs.map(i => i.getAttribute('src') || i.getAttribute('data-src') || '').filter(Boolean).join('|')")
+        except Exception:
+            images = ""
+        if images:
+            return images
+        try:
+            return row.evaluate(
+                """el => {
+                    const postAttr = el.getAttribute('data-post-key') || el.getAttribute('data-schedule-post-key') || el.id || '';
+                    const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.getAttribute('href')).join('|');
+                    const bgs = Array.from(el.querySelectorAll('[style*="background-image"]')).map(n => n.getAttribute('style')).join('|');
+                    return [postAttr, links, bgs, el.innerHTML].filter(Boolean).join('::');
+                }"""
+            )
+        except Exception:
+            return row.inner_html()
+
+    @staticmethod
+    def _post_key(row, job: BandJob) -> str:
+        """Extract a stable server key when present; otherwise save a reservation key."""
+        try:
+            found = row.evaluate("""el => {
+                const attrs = ['data-schedule-post-key', 'data-post-key', 'data-post-no', 'id'];
+                for (const attr of attrs) {
+                    const value = el.getAttribute(attr);
+                    if (value) return value;
+                }
+                const link = el.querySelector('a[href*="/post/"]');
+                return link ? link.href : '';
+            }""")
+        except Exception:
+            found = ""
+        value = str(found or "").strip()
+        if value and value not in {"#", "javascript:void(0)"}:
+            return value
+        first_line = (job.content.splitlines()[0] if job.content.splitlines() else "상품")[:80]
+        return f"reserved://{job.account_id or 'default'}/{job.scheduled_at}/{first_line}"
+
+    @staticmethod
+    def _pick_date(page, when: datetime) -> None:
+        # Filled only when the native date entry is editable; reject unsupported UI.
+        date_input = page.get_by_role("textbox", name="날짜 설정", exact=True)
+        if date_input.get_attribute("readonly") is None:
+            date_input.fill(f"{when.year}. {when.month:02d}. {when.day:02d}.")
+            date_input.press("Tab")
+            return
+        raise RuntimeError("날짜 선택기 구조 확인이 필요합니다. 게시글은 저장하지 않았습니다.")

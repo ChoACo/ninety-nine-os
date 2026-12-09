@@ -3,6 +3,8 @@ from __future__ import annotations
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
+from typing import cast
+
 from . import (
     _BUNJANG_FOLDER_NAME,
     _BUNJANG_IMAGE_SUFFIXES,
@@ -120,6 +122,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         scanned_pages = 0
         scanned_rows = 0
         newly_sold_titles: list[str] = []
+        newly_sold_sku_ids: list[str] = []
         failures: list[dict[str, str]] = []
         for adapter_index, (adapter, targets) in enumerate(targets_by_adapter, start=1):
             try:
@@ -170,6 +173,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 if outcome.result is not None:
                     title = str(signal.raw_metadata.get("title", "")).strip()
                     newly_sold_titles.append(title or signal.remote_listing_id)
+                    newly_sold_sku_ids.append(listing.sku_id)
                     self._record_bunjang_sale_outcome(
                         signal=signal,
                         listing=listing,
@@ -195,7 +199,57 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         if failures:
             result["failed_count"] = len(failures)
             result["failed"] = failures
+        if newly_sold_sku_ids and getattr(self, "storage", None) is not None:
+            band_scan = self._dispatch_band_sale_cleanup(newly_sold_sku_ids)
+            if band_scan is not None:
+                result["band_scan"] = band_scan
         return result
+
+    def _dispatch_band_sale_cleanup(self, sold_sku_ids: list[str]) -> dict[str, object] | None:
+        """Finish queued BAND delists through the existing fail-closed adapter, then scan."""
+        listings = ListingRepository(self.db)
+        related_band_rows = [
+            listing
+            for sku_id in dict.fromkeys(sold_sku_ids)
+            for listing in listings.list_for_sku(sku_id)
+            if listing.channel_code == ChannelCode.BAND
+            and listing.listing_status
+            in {ListingStatus.ACTIVE, ListingStatus.RESERVED, ListingStatus.DELIST_QUEUED}
+        ]
+        if not related_band_rows:
+            return None
+
+        try:
+            scan = self.scan_and_mark_sold(tuple(dict.fromkeys(sold_sku_ids)))
+        except Exception as exc:
+            scan = {"error": f"{type(exc).__name__}: {exc}"}
+
+        outbox = OutboxRepository(self.db)
+        dispatch_errors: list[str] = []
+        for sku_id in dict.fromkeys(sold_sku_ids):
+            jobs = outbox.list_jobs(sku_id=sku_id)
+            for job in jobs:
+                if (
+                    job.channel_code != ChannelCode.BAND
+                    or job.job_type not in {OutboxJobType.DELIST, OutboxJobType.LIQUIDATE_DELIST}
+                    or job.status != OutboxJobStatus.PENDING
+                ):
+                    continue
+                report = self.outbox_dispatcher.drain(
+                    max_jobs=1,
+                    worker_id="bunjang-sold-band-cleanup",
+                    job_types=(job.job_type,),
+                    job_id=job.job_id,
+                )
+                if report.failed or report.quarantined:
+                    refreshed = outbox.get_job(job.job_id)
+                    dispatch_errors.append(
+                        refreshed.last_error if refreshed is not None else job.job_id
+                    )
+
+        if dispatch_errors:
+            scan["delist_failures"] = tuple(dispatch_errors)
+        return cast(dict[str, object], scan)
 
     def prepare_channel_listing(self, sku_id: str, channel: str) -> str:
         """Queue and dispatch one operator-requested listing via its real adapter."""

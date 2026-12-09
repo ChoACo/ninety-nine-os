@@ -197,7 +197,7 @@ def test_selector_enforces_fourteen_day_rotation_cooldown(
     assert older in selected
 
 
-def test_recommendation_interleaves_brands_and_assigns_two_minute_slots(
+def test_recommendation_interleaves_brands_and_assigns_ten_minute_slots(
     ledger_db: LedgerDatabase,
 ) -> None:
     for brand_index, brand in enumerate(("브랜드A", "브랜드B")):
@@ -220,6 +220,6 @@ def test_recommendation_interleaves_brands_and_assigns_two_minute_slots(
     assert abs(brands.count("브랜드A") - brands.count("브랜드B")) <= 1
     assert slots[:3] == [
         "2026-12-07T10:00:00+09:00",
-        "2026-12-07T10:02:00+09:00",
-        "2026-12-07T10:04:00+09:00",
+        "2026-12-07T10:10:00+09:00",
+        "2026-12-07T10:20:00+09:00",
     ]

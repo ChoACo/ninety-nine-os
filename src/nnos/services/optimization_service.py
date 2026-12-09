@@ -267,14 +267,25 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         now_kst: datetime | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, object]:
-        """Persist approved disposal prices and enqueue BAND reservation jobs.
+        """Publish approved disposal reservations through the shell engine.
 
-        This is intentionally a queue-only operation: the existing outbox
-        dispatcher and BandAdapter retain responsibility for remote submission,
-        comment protection, and reconciliation.
+        Uncomposed legacy service objects retain the former queue-only fallback;
+        production runtimes always include storage and the channel registry and
+        therefore execute through ``ShellBandBridge``.
         """
         if not starting_prices:
             return {"queued_count": 0, "skipped_count": 0, "scheduled_for_kst": None}
+        storage = getattr(self, "storage", None)
+        registry = getattr(self, "channel_registry", None)
+        if storage is not None and registry is not None:
+            from nnos.channels.band.shell_bridge import ShellBandBridge
+
+            result = ShellBandBridge(storage, self.db, registry).publish_disposal_batch(
+                starting_prices,
+                now_kst=now_kst,
+                progress_callback=progress_callback,
+            )
+            return result
         now = now_kst or kst_now()
         target = next_band_reservation_datetime(now)
         recommendation = BandDisposalSelector(self.db, clock=now).recommend()

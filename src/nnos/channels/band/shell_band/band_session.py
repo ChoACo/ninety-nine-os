@@ -1,0 +1,162 @@
+"""Dedicated Chrome profile; never attach to the user's ordinary Chrome."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
+
+from ._profile_bridge import app_data_root
+
+DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
+
+
+def is_band_page_url(url: str) -> bool:
+    host = (urlsplit(str(url or "")).hostname or "").lower()
+    return host in {"band.us", "www.band.us"}
+
+
+def _is_blank_page_url(url: str) -> bool:
+    raw = str(url or "").strip().lower()
+    return not raw or raw.startswith(("about:blank", "chrome://newtab", "chrome://new-tab-page"))
+
+
+def acquire_band_page(context, target_url: str = DEFAULT_BAND_URL):
+    """Reuse an open BAND tab and close duplicate BAND/blank tabs."""
+    normalized_target = target_url.split("#", 1)[0].rstrip("/")
+    pages = [p for p in getattr(context, "pages", []) if not p.is_closed()]
+    primary = (
+        next((p for p in pages if p.url.split("#", 1)[0].rstrip("/") == normalized_target), None)
+        or next((p for p in pages if is_band_page_url(p.url)), None)
+        or next((p for p in pages if _is_blank_page_url(p.url)), None)
+    )
+    if primary is None:
+        primary = context.new_page()
+    for other in pages:
+        if other is primary:
+            continue
+        if is_band_page_url(other.url) or _is_blank_page_url(other.url):
+            try:
+                other.close()
+            except Exception:
+                pass
+    return primary
+
+
+class BandSession:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = root or app_data_root() / "band" / "default"
+        self.profile = self.root / "chrome-profile"
+        self._opener = build_opener(ProxyHandler({}))
+
+    def _read(self, port: int, route: str):
+        with self._opener.open(f"http://127.0.0.1:{port}{route}", timeout=1) as response:
+            return json.load(response)
+
+    def status(self) -> dict:
+        try:
+            lines = (self.profile / "DevToolsActivePort").read_text().splitlines()
+            port = int(lines[0])
+            if not 1 <= port <= 65535 or not lines[1].startswith("/devtools/browser/"):
+                raise ValueError("Invalid Chrome endpoint")
+            version = self._read(port, "/json/version")
+            if version["webSocketDebuggerUrl"].split(str(port), 1)[-1] != lines[1]:
+                raise ValueError("Chrome session identity changed")
+            pages = self._read(port, "/json/list")
+            self._prune_extra_http_tabs(port, pages)
+            target = next((page for page in pages if page.get("type") == "page"
+                           and page.get("url", "").split("#")[0] == DEFAULT_BAND_URL), None)
+            return {"connected": True, "target_ready": target is not None,
+                    "endpoint": f"http://127.0.0.1:{port}",
+                    "profile": str(self.profile), "target_id": target.get("id") if target else None}
+        except (OSError, ValueError, KeyError, IndexError):
+            return {"connected": False, "target_ready": False, "profile": str(self.profile)}
+
+    def _prune_extra_http_tabs(self, port: int, pages: list[dict]) -> None:
+        page_targets = [p for p in pages if p.get("type") == "page"]
+        band_targets = [p for p in page_targets if is_band_page_url(p.get("url", ""))]
+        if len(band_targets) <= 1:
+            return
+        keep = next(
+            (p for p in band_targets if p.get("url", "").split("#", 1)[0].rstrip("/")
+             == DEFAULT_BAND_URL.rstrip("/")),
+            band_targets[0],
+        )
+        for target in page_targets:
+            if target is keep:
+                continue
+            if target in band_targets or _is_blank_page_url(target.get("url", "")):
+                target_id = target.get("id")
+                if target_id:
+                    try:
+                        self._opener.open(
+                            f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=1
+                        ).close()
+                    except Exception:
+                        pass
+
+    @staticmethod
+    def chrome_path() -> Path:
+        for base in (os.getenv("PROGRAMFILES", ""), os.getenv("PROGRAMFILES(X86)", ""),
+                     os.getenv("LOCALAPPDATA", "")):
+            if base:
+                candidate = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                if candidate.is_file():
+                    return candidate
+        raise RuntimeError("Google Chrome을 설치한 뒤 다시 시도해 주세요.")
+
+    def close(self) -> None:
+        current = self.status()
+        if not current["connected"]:
+            return
+        from playwright.sync_api import sync_playwright
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.connect_over_cdp(current["endpoint"])
+                cdp = browser.new_browser_cdp_session()
+                try:
+                    cdp.send("Storage.getCookies")
+                except Exception:
+                    pass
+                try:
+                    cdp.send("Browser.close")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        lock_files = ("SingletonLock", "SingletonCookie", "lockfile")
+        for _ in range(100):
+            if not self.status()["connected"] and not any((self.profile / name).exists() for name in lock_files):
+                time.sleep(0.6)
+                return
+            time.sleep(0.1)
+        raise RuntimeError("전용 크롬 종료를 확인하지 못했습니다.")
+
+    def open(self, *, background: bool = False) -> dict:
+        current = self.status()
+        if background and current["connected"]:
+            self.close()
+            current = self.status()
+        if current["connected"] and (current["target_ready"] or not background):
+            return current
+        chrome = self.chrome_path()
+        self.profile.mkdir(parents=True, exist_ok=True)
+        resolved_profile = str(self.profile.resolve())
+        arguments = [str(chrome), f"--user-data-dir={resolved_profile}",
+                     "--profile-directory=Default",
+                      "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+                      "--no-first-run", "--no-default-browser-check"]
+        if background:
+            arguments.extend(["--headless=new", "--window-size=1440,1000"])
+        arguments.append(DEFAULT_BAND_URL)
+        subprocess.Popen(arguments,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            result = self.status()
+            if result["connected"]:
+                return result
+            time.sleep(0.2)
+        raise RuntimeError("전용 크롬 연결을 확인하지 못했습니다. 밴드 전용 창을 닫고 다시 시도해 주세요.")

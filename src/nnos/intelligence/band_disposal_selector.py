@@ -95,10 +95,11 @@ class BandDisposalSelector:
         )
         selected = _interleave_candidates(eligible)[:recommendation_count]
         first_slot = next_band_reservation_datetime(self._now)
+        # The transferred shell publisher validates 10-minute reservation slots.
         scheduled = tuple(
             replace(
                 candidate,
-                scheduled_for_kst=(first_slot + timedelta(minutes=index * 2)).isoformat(
+                scheduled_for_kst=(first_slot + timedelta(minutes=index * 10)).isoformat(
                     timespec="seconds"
                 ),
             )

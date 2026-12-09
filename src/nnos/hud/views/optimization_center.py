@@ -483,6 +483,8 @@ class OptimizationCenter(QWidget):
             return
         queued = result.get("queued_count", 0)
         skipped = result.get("skipped_count", 0)
+        failed = result.get("failed_count", 0)
+        failure_rows = result.get("failed", [])
         scheduled = str(result.get("scheduled_for_kst") or "예약 일시 미제공")
         self._update_band_schedule_label()
         try:
@@ -492,12 +494,20 @@ class OptimizationCenter(QWidget):
                 f"밴드 처분 추천 갱신 실패: {type(exc).__name__}: {exc}"
             )
         self.status_message.emit(
-            f"밴드 처분 예약 승인 완료 · 큐 등록 {queued}건 · 건너뜀 {skipped}건"
+            f"밴드 처분 예약 승인 완료 · 예약 {queued}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
         )
+        failure_detail = ""
+        if isinstance(failure_rows, list) and failure_rows:
+            first = failure_rows[0]
+            if isinstance(first, Mapping):
+                failure_detail = (
+                    f"\n\n첫 실패: {first.get('sku_id', '')} · {first.get('error', '')}"
+                )
         dialog = QMessageBox(self)
         dialog.setWindowTitle("밴드 처분 예약 승인 결과")
         dialog.setText(
-            f"예약 기준: {scheduled}\n큐 등록: {queued}건\n건너뜀: {skipped}건"
+            f"예약 기준: {scheduled}\n예약 완료: {queued}건\n실패: {failed}건\n"
+            f"건너뜀: {skipped}건{failure_detail}"
         )
         dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)

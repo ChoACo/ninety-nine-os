@@ -23,6 +23,7 @@ from nnos.channels.band.planner import (
     next_band_reservation_datetime,
     next_band_schedule,
 )
+from nnos.channels.band.shell_bridge import ShellBandBridge
 from nnos.channels.base import (
     ChannelAdapter,
     MutationOutcome,
@@ -205,6 +206,12 @@ class NnosRuntime(
         """Open or inspect the dedicated Chrome profile for a marketplace account."""
         status_only = account.startswith("status:")
         account_id = account.removeprefix("status:")
+        if ChannelCode(channel) == ChannelCode.BAND:
+            bridge = ShellBandBridge(self.storage, self.db, self.channel_registry)
+            account_slot = 1 if account_id == "default" else 2 if account_id == "slot2" else 0
+            if status_only:
+                return bridge.account_status(account_slot)
+            return bridge.open_account_login(account_slot)
         adapter = self.channel_registry.get(ChannelCode(channel), account_id)
         transport = adapter.transport
         health = transport.check_transport()
@@ -215,6 +222,20 @@ class NnosRuntime(
         opened = transport.open(background=False)
         transport.bring_to_foreground()
         return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
+
+    def scan_and_mark_sold(
+        self,
+        sold_sku_ids: Sequence[str] | None = None,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        log_callback: Callable[[str], None] | None = None,
+    ) -> dict[str, object]:
+        """Run shell's BAND own-post scanner against the shared account profiles."""
+        return ShellBandBridge(self.storage, self.db, self.channel_registry).scan_and_mark_sold(
+            sold_sku_ids,
+            progress_callback=progress_callback,
+            log_callback=log_callback,
+        )
 
     def set_openrouter_api_key(self, api_key: str) -> None:
         """Replace the optional governed OpenRouter client after secure settings change."""
@@ -391,7 +412,9 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
                     account_id=account_id,
                     target_url=url,
                     profile_root=(
-                        storage.app_root / "profiles" / channel.value / account_id
+                        storage.app_root / "band" / account_id
+                        if channel == ChannelCode.BAND
+                        else storage.app_root / "profiles" / channel.value / account_id
                     ),
                     forensics_root=storage.forensics_root,
                 )
