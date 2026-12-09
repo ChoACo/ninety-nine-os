@@ -1520,10 +1520,17 @@ class CashflowLiquidationView(QWidget):
                     f" · 밴드완료 {len(reconcile.get('os_marked_sold', ()))}건"
                     f" · 번개숨김 {len(reconcile.get('bunjang_hidden', ()))}건"
                 )
+            bunjang_summary = str(
+                result.get("bunjang_summary")
+                or (
+                    f"번개 반영 {result.get('bunjang_applied_count', 0)}건 / "
+                    f"미반영 {result.get('bunjang_failed_count', 0)}건"
+                )
+            )
             self.status_label.setText("원클릭 완료")
             self.status_message.emit(
                 "원클릭 급매 채널링 완료 · "
-                f"번개 {result.get('bunjang_applied_count', 0)}건 · "
+                f"{bunjang_summary} · "
                 f"밴드 예약 {result.get('band_queued_count', 0)}건 · "
                 f"실패 {result.get('bunjang_failed_count', 0)}건"
                 f"{reconcile_text}"

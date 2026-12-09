@@ -1674,6 +1674,7 @@ class CashflowService:
         policy: CashflowPolicy | None = None,
         now_kst: datetime | None = None,
         direct_shell: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         active_policy = policy or CashflowPolicy()
         now = (now_kst or self._now())
@@ -1750,7 +1751,13 @@ class CashflowService:
         failed: list[dict[str, str]] = []
         schedule_index = self._reserved_slots_on(base_start.date().isoformat())
         with self.db.write_transaction():
-            for candidate in candidates:
+            for candidate_index, candidate in enumerate(candidates, start=1):
+                self._emit_progress(
+                    progress_callback,
+                    candidate_index,
+                    len(candidates),
+                    "밴드 예약 가격·일정 계산",
+                )
                 if candidate.sku_id in already_set:
                     continue
                 sku = skus.get_sku(candidate.sku_id)
@@ -2191,8 +2198,37 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         service = CashflowService(self.db)
+        candidates = service.resolve_candidates(items, policy=policy)
+        skus = SkuRepository(self.db)
+        already_synced: list[str] = []
+        for candidate in candidates:
+            if not candidate.bunjang_eligible:
+                continue
+            sku = skus.get_sku(candidate.sku_id)
+            if sku is None:
+                continue
+            backup = sku.attributes.get("cashflow_backup")
+            if (
+                isinstance(backup, Mapping)
+                and sku.attributes.get("bunjang_sync_dirty") is False
+            ):
+                already_synced.append(candidate.sku_id)
+        already_synced = list(dict.fromkeys(already_synced))
+        already_synced_set = set(already_synced)
+        apply_items = [
+            item
+            for item in items
+            if (
+                item.sku_id
+                if isinstance(item, CashflowCandidate)
+                else str(item.get("sku_id") or "")
+                if isinstance(item, Mapping)
+                else str(item or "")
+            )
+            not in already_synced_set
+        ]
         local = service.apply_bunjang_urgent_prices(
-            items,
+            apply_items,
             add_same_day_tag=add_same_day_tag,
             add_bundle_notice=add_bundle_notice,
             allow_below_floor=allow_below_floor,
@@ -2200,10 +2236,24 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         )
         pushed: dict[str, Any] | None = None
         if push_remote and local["applied_sku_ids"]:
-            pushed = self.push_bunjang_updates(
-                list(local["applied_sku_ids"]),
-                progress_callback=progress_callback,
-            )
+            try:
+                pushed = self.push_bunjang_updates(
+                    list(local["applied_sku_ids"]),
+                    progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                pending_ids = list(local["applied_sku_ids"])
+                pushed = {
+                    "applied_sku_ids": [],
+                    "failed_count": len(pending_ids),
+                    "failed": [
+                        {
+                            "sku_id": sku_id,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        for sku_id in pending_ids
+                    ],
+                }
         applied_ids = (
             list(pushed.get("applied_sku_ids", ()))
             if pushed is not None
@@ -2221,6 +2271,8 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             "excluded": local["excluded"],
             "failed_count": int(local["failed_count"]) + push_failed,
             "local_failed": local["failed"],
+            "already_synced_count": len(already_synced),
+            "already_synced_sku_ids": already_synced,
             "pushed": pushed is not None,
             "push": pushed,
         }
@@ -2272,6 +2324,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 mode=mode,
                 allow_below_floor=allow_below_floor,
                 policy=policy,
+                progress_callback=progress_callback,
             )
         result = CashflowService(self.db).enqueue_band_channeling_reservations(
             items,
@@ -2323,6 +2376,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 mode=band_mode,
                 allow_below_floor=allow_below_floor,
                 policy=active_policy,
+                progress_callback=progress_callback,
             )
         band_queued_ids = (
             [str(item.get("sku_id", "")) for item in band_result.get("queued", ())]
@@ -2332,6 +2386,57 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         changed_ids = list(
             dict.fromkeys([*bunjang_result["local_applied_sku_ids"], *band_queued_ids])
         )
+        bunjang_target_count = len(
+            {
+                candidate.sku_id
+                for candidate in resolved
+                if candidate.bunjang_eligible
+            }
+        )
+        bunjang_complete_count = min(
+            bunjang_target_count,
+            int(bunjang_result["applied_count"])
+            + int(bunjang_result.get("already_synced_count", 0)),
+        )
+        bunjang_not_applied_count = max(
+            0, bunjang_target_count - bunjang_complete_count
+        )
+        bunjang_summary = (
+            f"번개 반영 {bunjang_complete_count}건 / "
+            f"미반영 {bunjang_not_applied_count}건"
+        )
+        failure_details: list[Mapping[str, Any]] = [
+            item
+            for item in bunjang_result.get("local_failed", ())
+            if isinstance(item, Mapping)
+        ]
+        pushed = bunjang_result.get("push")
+        if isinstance(pushed, Mapping):
+            failure_details.extend(
+                item
+                for item in pushed.get("failed", ())
+                if isinstance(item, Mapping)
+            )
+        not_applied_reasons = []
+        if bunjang_result.get("failed_count"):
+            not_applied_reasons.append(f"실패 {bunjang_result['failed_count']}건")
+        if bunjang_result.get("blocked_count"):
+            not_applied_reasons.append(f"방어선 차단 {bunjang_result['blocked_count']}건")
+        if bunjang_result.get("excluded_count"):
+            not_applied_reasons.append(f"제외 {bunjang_result['excluded_count']}건")
+        if isinstance(pushed, Mapping) and pushed.get("skipped_count"):
+            not_applied_reasons.append(
+                f"원격 리스팅 미확인 {pushed['skipped_count']}건"
+            )
+        if not_applied_reasons:
+            bunjang_summary += f" ({' · '.join(not_applied_reasons)})"
+        if failure_details:
+            first_error = str(
+                failure_details[0].get("error")
+                or failure_details[0].get("reason")
+                or "상세 원인 미제공"
+            )
+            bunjang_summary += f" · 첫 실패: {first_error[:120]}"
         return {
             "requested_count": len(items),
             "bunjang_applied_count": int(bunjang_result["applied_count"]),
@@ -2340,6 +2445,11 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             ),
             "bunjang_failed_count": int(bunjang_result["failed_count"]),
             "bunjang_blocked_count": int(bunjang_result["blocked_count"]),
+            "bunjang_already_synced_count": int(
+                bunjang_result.get("already_synced_count", 0)
+            ),
+            "bunjang_not_applied_count": bunjang_not_applied_count,
+            "bunjang_summary": bunjang_summary,
             "band_queued_count": (
                 int(band_result["queued_count"]) if band_result is not None else 0
             ),

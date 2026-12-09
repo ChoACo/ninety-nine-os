@@ -3314,7 +3314,52 @@ def test_page_save_reenters_edit_mode_before_saving_following_page(
     assert first_save < reentered < next_page < second_save
 
 
-def test_page_save_restart_limit_exposes_last_original_save_error(
+def test_next_page_timeout_reenters_and_resumes_remaining_pending_items(
+    ledger_db: Any,
+) -> None:
+    entries: list[tuple[Sku, ChannelListing]] = []
+    pids = ("900000043", "900000044", "900000045", "900000046")
+    for index, pid in enumerate(pids, start=1):
+        sku_id, listing = _add_sku_and_listing(
+            ledger_db, suffix=f"NEXT-PAGE-RETRY-{index}", remote_id=pid
+        )
+        sku = SkuRepository(ledger_db).get_sku(sku_id)
+        assert sku is not None
+        entries.append((sku, listing))
+
+    page = _ProshopPage(FIXTURE.read_text(encoding="utf-8"), page_size=2)
+    page.all_rows[0].pid = pids[0]
+    page.all_rows[1].pid = pids[1]
+    for index, pid in enumerate(pids[2:], start=2):
+        row = deepcopy(page.all_rows[index % 2])
+        row.pid = pid
+        row.title = f"Next page fixture {index}"
+        page.all_rows.append(row)
+    page.server_rows = deepcopy(page.all_rows)
+
+    class FirstAdvanceTimesOutAdapter(BunjangAdapter):
+        advance_calls = 0
+
+        def _advance_manage_page(self, active_page: Any, counter_text: str) -> None:
+            self.advance_calls += 1
+            if self.advance_calls == 1:
+                raise TimeoutError("injected next-page timeout")
+            super()._advance_manage_page(active_page, counter_text)
+
+    adapter = FirstAdvanceTimesOutAdapter(
+        transport=cast(Any, _ProshopTransport(page))
+    )
+    outcomes = adapter.update_listings_in_proshop_edit_mode(
+        tuple(BunjangEditItem(listing=listing, sku=sku) for sku, listing in entries)
+    )
+
+    assert all(outcomes[sku.sku_id].succeeded for sku, _listing in entries)
+    assert adapter.advance_calls == 2
+    assert page.save_clicks == 2
+    assert page.goto_urls.count(BUNJANG_MANAGE_URL) >= 2
+
+
+def test_page_save_fails_only_after_two_consecutive_attempts(
     ledger_db: Any,
 ) -> None:
     entries: list[tuple[Sku, ChannelListing]] = []
@@ -3347,12 +3392,9 @@ def test_page_save_restart_limit_exposes_last_original_save_error(
         tuple(BunjangEditItem(listing=listing, sku=sku) for sku, listing in entries)
     )
 
-    assert adapter.save_calls == 4
-    assert any(
-        "프로상점 페이지 저장 복구 재시도 한도 초과 "
-        "(마지막 원인: injected original save cause)" in outcome.error_detail
-        for outcome in outcomes.values()
-    )
+    assert adapter.save_calls == 2
+    assert all(outcome.reconcile_required for outcome in outcomes.values())
+    assert all("연속 2회 저장 실패" in outcome.error_detail for outcome in outcomes.values())
 
 
 def test_normal_view_verification_polls_empty_price_and_accepts_inputs_and_ellipses() -> None:
@@ -4261,12 +4303,12 @@ def test_proshop_page_save_failure_recovers_for_later_pages(ledger_db: Any) -> N
         )
     )
 
-    assert outcomes[entries[0][0].sku_id].reconcile_required is True
-    assert outcomes[entries[1][0].sku_id].reconcile_required is True
+    assert outcomes[entries[0][0].sku_id].succeeded is True
+    assert outcomes[entries[1][0].sku_id].succeeded is True
     assert outcomes[entries[2][0].sku_id].succeeded is True
     assert outcomes[entries[3][0].sku_id].succeeded is True
-    assert adapter.save_calls == 2
-    assert page.save_clicks == 1
+    assert adapter.save_calls == 3
+    assert page.save_clicks == 2
     assert page.last_save_response is not None
     assert {
         str(record["pid"])

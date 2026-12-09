@@ -815,6 +815,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                         title_search_index = 0
                         title_search_active = bool(title_searches)
                         pagination_steps = 0
+                        page_reentry_retry_used = False
                         page_save_restarts = 0
                         empty_page_restores = 0
                         if len(pending) > PROSHOP_TITLE_SEARCH_MAX_ITEMS:
@@ -1021,32 +1022,43 @@ class ProshopEditMixin(ProshopCommonMixin):
                                         f"(PID {failed_pids}): "
                                         f"{save_exc}"
                                     )
-                                    for failed in verified_page_items:
-                                        outcomes[failed.item.sku.sku_id] = (
-                                            MutationOutcome.quarantine_reconcile(
-                                                remote_listing_id=failed.remote_id,
-                                                error_detail=error,
-                                                forensic_bundle=self._mutation_forensics(
-                                                    "bunjang_proshop_page_save_failed"
-                                                ),
-                                                metadata={
-                                                    "save_attempted": page_save_attempted
-                                                },
+                                    if page_save_restarts >= 2:
+                                        for failed in pending.values():
+                                            outcomes[failed.item.sku.sku_id] = (
+                                                MutationOutcome.quarantine_reconcile(
+                                                    remote_listing_id=failed.remote_id,
+                                                    error_detail=(
+                                                        f"{error} · 연속 2회 저장 실패"
+                                                    ),
+                                                    forensic_bundle=self._mutation_forensics(
+                                                        "bunjang_proshop_page_save_failed"
+                                                    ),
+                                                    metadata={
+                                                        "save_attempted": page_save_attempted,
+                                                        "consecutive_failures": 2,
+                                                    },
+                                                )
                                             )
-                                        )
-                                        pending.pop(failed.remote_id, None)
-                                    if page_save_restarts > MAX_PAGE_SAVE_RESTARTS:
-                                        raise RuntimeError(
-                                            "프로상점 페이지 저장 복구 재시도 한도 초과 "
-                                            f"(마지막 원인: {save_exc})"
-                                        ) from save_exc
+                                        pending.clear()
+                                        page_save_restarts = 0
+                                        page_save_attempted = False
+                                        break
                                     if not pending:
                                         page_save_attempted = False
                                         break
-                                    page.goto(BUNJANG_MANAGE_URL)
-                                    columns = self._open_proshop_edit_mode(
-                                        page, status_label
-                                    )
+                                    try:
+                                        columns = self._open_proshop_edit_mode(
+                                            page, status_label
+                                        )
+                                    except Exception as recovery_exc:
+                                        page_save_restarts += 1
+                                        if page_save_restarts >= 2:
+                                            raise RuntimeError(
+                                                "프로상점 페이지 저장 및 재진입이 "
+                                                "연속 2회 실패했습니다 "
+                                                f"(저장: {save_exc}; 재진입: {recovery_exc})"
+                                            ) from recovery_exc
+                                        raise
                                     if columns is None:
                                         raise RuntimeError(
                                             "페이지 저장 실패 후 목록 복구 결과가 비어 있습니다."
@@ -1117,6 +1129,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                                     if callback_result is not None:
                                         page_outcomes = dict(callback_result)
                                 outcomes.update(page_outcomes)
+                                page_save_restarts = 0
                                 for prepared in verified_page_items:
                                     pending.pop(prepared.remote_id, None)
                                 if not pending:
@@ -1135,7 +1148,31 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 continue
                             if end >= total:
                                 break
-                            self._advance_manage_page(page, counter_text)
+                            try:
+                                self._advance_manage_page(page, counter_text)
+                            except Exception as navigation_exc:
+                                if page_reentry_retry_used:
+                                    raise RuntimeError(
+                                        "프로상점 다음 페이지 진입이 재시도 후에도 "
+                                        f"실패했습니다: {navigation_exc}"
+                                    ) from navigation_exc
+                                page_reentry_retry_used = True
+                                columns = self._open_proshop_edit_mode(
+                                    page, status_label
+                                )
+                                if columns is None:
+                                    raise RuntimeError(
+                                        "다음 페이지 진입 실패 후 편집모드 재진입 결과가 "
+                                        "비어 있습니다."
+                                    ) from navigation_exc
+                                previous_signature = None
+                                title_search_pids = {}
+                                title_searches = []
+                                title_search_index = 0
+                                title_search_active = False
+                                pagination_steps = 0
+                                continue
+                            page_reentry_retry_used = False
                             pagination_steps += 1
                             if pagination_steps >= MAX_MANAGE_PAGES:
                                 raise RuntimeError(

@@ -410,13 +410,18 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
     )
     now_kst = datetime(2026, 12, 9, 9, 0, tzinfo=KST)
     service = CashflowService(ledger_db)
+    progress_reports: list[tuple[int, int, str]] = []
 
     result = service.enqueue_band_channeling_reservations(
         [*ids, ids[0]],
         policy=policy,
         now_kst=now_kst,
+        progress_callback=lambda current, total, label: progress_reports.append(
+            (current, total, label)
+        ),
     )
     assert result["queued_count"] == 60
+    assert progress_reports[-1][:2] == (60, 60)
     accounts = Counter(item["account_id"] for item in result["queued"])
     assert accounts == {"default": 30, "slot2": 30}
     assert result["days_span"] == 1
@@ -505,6 +510,109 @@ def test_one_click_channeling_applies_bunjang_and_queues_band(
         sku = SkuRepository(ledger_db).get_sku(sku_id)
         assert sku is not None
         assert sku.base_list_price_krw == 35_000
+
+
+def test_apply_and_push_skips_already_synced_cashflow_skus(
+    ledger_db: LedgerDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clean_id = _create_sku(
+        ledger_db,
+        "already-synced",
+        attributes={
+            "market_tier": "MAINSTREAM",
+            "cashflow_backup": {"title": "이전 제목", "base_list_price_krw": 50_000},
+            "bunjang_sync_dirty": False,
+        },
+    )
+    dirty_id = _create_sku(
+        ledger_db,
+        "still-dirty",
+        attributes={
+            "market_tier": "MAINSTREAM",
+            "cashflow_backup": {"title": "이전 제목", "base_list_price_krw": 50_000},
+            "bunjang_sync_dirty": True,
+        },
+    )
+    new_id = _create_sku(
+        ledger_db,
+        "not-yet-backed-up",
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    push_calls: list[list[str]] = []
+
+    def push(sku_ids: list[str], *, progress_callback=None):
+        push_calls.append(list(sku_ids))
+        return {
+            "applied_sku_ids": [sku_ids[0]],
+            "failed_count": max(0, len(sku_ids) - 1),
+            "failed": ([{"sku_id": sku_ids[-1], "error": "injected timeout"}]
+                       if len(sku_ids) > 1 else []),
+        }
+
+    monkeypatch.setattr(runtime, "push_bunjang_updates", push, raising=False)
+    result = runtime.apply_and_push_bunjang_urgent(
+        [clean_id, dirty_id, new_id],
+        policy=CashflowPolicy(exclude_new_sourcing=False),
+    )
+
+    assert push_calls == [[dirty_id, new_id]]
+    assert result["already_synced_count"] == 1
+    assert result["already_synced_sku_ids"] == [clean_id]
+    assert result["local_applied_count"] == 2
+    assert result["applied_count"] == 1
+    assert result["failed_count"] == 1
+    clean_sku = SkuRepository(ledger_db).get_sku(clean_id)
+    assert clean_sku is not None
+    assert clean_sku.base_list_price_krw == 50_000
+    assert clean_sku.attributes["bunjang_sync_dirty"] is False
+
+
+def test_full_channeling_summary_reports_partial_bunjang_push(
+    ledger_db: LedgerDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sku_ids = [
+        _create_sku(
+            ledger_db,
+            f"partial-push-{index}",
+            attributes={"market_tier": "MAINSTREAM"},
+        )
+        for index in range(3)
+    ]
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+
+    def partial_push(_items, **_kwargs):
+        return {
+            "applied_count": 1,
+            "applied_sku_ids": [sku_ids[0]],
+            "local_applied_count": 2,
+            "local_applied_sku_ids": sku_ids[:2],
+            "failed_count": 1,
+            "blocked_count": 0,
+            "excluded_count": 0,
+            "local_failed": [],
+            "already_synced_count": 1,
+            "already_synced_sku_ids": [sku_ids[1]],
+            "push": {
+                "failed": [{"sku_id": sku_ids[2], "error": "injected timeout"}]
+            },
+        }
+
+    monkeypatch.setattr(runtime, "apply_and_push_bunjang_urgent", partial_push)
+    result = runtime.execute_full_cashflow_channeling(
+        sku_ids,
+        push_bunjang=True,
+        enqueue_band=False,
+        policy=CashflowPolicy(exclude_new_sourcing=False),
+    )
+
+    assert result["bunjang_not_applied_count"] == 1
+    assert result["bunjang_summary"].startswith("번개 반영 2건 / 미반영 1건")
+    assert "injected timeout" in result["bunjang_summary"]
 
 
 def test_reconcile_band_sales_preserves_os_ledger_and_hides_only_bunjang(
