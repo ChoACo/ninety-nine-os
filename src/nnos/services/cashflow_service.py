@@ -11,6 +11,7 @@ from __future__ import annotations
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
@@ -32,6 +33,17 @@ URGENT_SALE_NOTICE = (
     "2벌 이상 합배송 5,000원 추가 할인\n\n"
 )
 SAME_DAY_TAG = "[당일발송]"
+_BAND_DAILY_CHECKPOINT = "band_daily_sync_2130"
+
+
+def pending_band_daily_sync_slot(
+    now_kst: datetime, last_completed_date: str | None
+) -> str | None:
+    """Return today's 21:30 KST slot, or yesterday's one-shot catch-up slot."""
+    now = now_kst.replace(tzinfo=KST) if now_kst.tzinfo is None else now_kst.astimezone(KST)
+    target = now.date() if now.time() >= time(21, 30) else now.date() - timedelta(days=1)
+    slot = target.isoformat()
+    return None if str(last_completed_date or "") == slot else slot
 
 _ACTIVE_CHANNEL_STATUSES: tuple[ListingStatus, ...] = (
     ListingStatus.DRAFT,
@@ -1058,181 +1070,17 @@ class CashflowService:
             )
         return sku, band_listing
 
-    @staticmethod
-    def _outcome_for_listing(
-        outcomes: object, listing_id: str
-    ) -> Any | None:
-        if isinstance(outcomes, Mapping):
-            return outcomes.get(listing_id)
-        if isinstance(outcomes, Sequence) and not isinstance(
-            outcomes, (str, bytes)
-        ):
-            for outcome in outcomes:
-                if getattr(outcome, "listing_id", None) == listing_id:
-                    return outcome
-        return None
-
-    @staticmethod
-    def _mark_listing_reconcile(
-        listings: ListingRepository,
-        listing: Any,
-        *,
-        error_detail: str,
-        now_iso: str,
-    ) -> None:
-        try:
-            listings.transition_listing(
-                listing.listing_id,
-                ListingStatus.RECONCILE_REQUIRED,
-                expected_from=listing.listing_status,
-                error_detail=error_detail,
-                now=now_iso,
-            )
-        except Exception:
-            try:
-                listings.update_listing(
-                    listing.listing_id,
-                    error_detail=error_detail,
-                    now=now_iso,
-                )
-            except Exception:
-                pass
-
-    def _delete_linked_bunjang_listings(
-        self,
-        *,
-        sku_ids: Sequence[str],
-        bunjang_adapters: Sequence[Any],
-        now_iso: str,
-    ) -> tuple[list[str], list[dict[str, Any]]]:
-        listings_repo = ListingRepository(self.db)
-        grouped: dict[str, list[Any]] = {}
-        for sku_id in dict.fromkeys(str(item) for item in sku_ids if str(item)):
-            for listing in listings_repo.list_for_sku(sku_id):
-                if (
-                    listing.channel_code != ChannelCode.BUNJANG
-                    or not listing.remote_listing_id
-                    or listing.listing_status == ListingStatus.DELISTED
-                ):
-                    continue
-                grouped.setdefault(listing.account_id, []).append(listing)
-
-        deleted: list[str] = []
-        failed: list[dict[str, Any]] = []
-        adapters_by_account = {
-            str(getattr(adapter, "account_id", "") or "default"): adapter
-            for adapter in bunjang_adapters
-        }
-        for account_id, batch in grouped.items():
-            adapter = adapters_by_account.get(account_id)
-            if adapter is None:
-                for listing in batch:
-                    error = "번개장터 어댑터를 찾을 수 없습니다."
-                    self._mark_listing_reconcile(
-                        listings_repo,
-                        listing,
-                        error_detail=error,
-                        now_iso=now_iso,
-                    )
-                    failed.append(
-                        {
-                            "sku_id": listing.sku_id,
-                            "listing_id": listing.listing_id,
-                            "remote_listing_id": listing.remote_listing_id,
-                            "error": error,
-                        }
-                    )
-                continue
-            outcomes: object = {}
-            try:
-                batch_delete = getattr(
-                    adapter, "delete_listings_remote_batch", None
-                )
-                if callable(batch_delete):
-                    outcomes = batch_delete(batch)
-                else:
-                    single_delete = getattr(adapter, "delete_listing_remote", None)
-                    if not callable(single_delete):
-                        single_delete = getattr(adapter, "delist", None)
-                    if not callable(single_delete):
-                        raise RuntimeError("원격 삭제 API를 지원하지 않는 어댑터입니다.")
-                    outcomes = {
-                        listing.listing_id: single_delete(listing)
-                        for listing in batch
-                    }
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                for listing in batch:
-                    self._mark_listing_reconcile(
-                        listings_repo,
-                        listing,
-                        error_detail=error,
-                        now_iso=now_iso,
-                    )
-                    failed.append(
-                        {
-                            "sku_id": listing.sku_id,
-                            "listing_id": listing.listing_id,
-                            "remote_listing_id": listing.remote_listing_id,
-                            "error": error,
-                        }
-                    )
-                continue
-
-            for listing in batch:
-                outcome = self._outcome_for_listing(
-                    outcomes, listing.listing_id
-                )
-                succeeded = bool(
-                    outcome is not None
-                    and getattr(outcome, "succeeded", False)
-                    and getattr(outcome, "verified", False)
-                )
-                if succeeded:
-                    listings_repo.transition_listing(
-                        listing.listing_id,
-                        ListingStatus.DELISTED,
-                        expected_from=listing.listing_status,
-                        now=now_iso,
-                    )
-                    deleted.append(listing.sku_id)
-                    continue
-                error = (
-                    str(
-                        getattr(outcome, "error_detail", "")
-                        or getattr(outcome, "detail", "")
-                        or ""
-                    )
-                    if outcome is not None
-                    else "원격 삭제 결과를 확인하지 못했습니다."
-                )
-                error = error or "원격 삭제 검증 실패"
-                self._mark_listing_reconcile(
-                    listings_repo,
-                    listing,
-                    error_detail=error,
-                    now_iso=now_iso,
-                )
-                failed.append(
-                    {
-                        "sku_id": listing.sku_id,
-                        "listing_id": listing.listing_id,
-                        "remote_listing_id": listing.remote_listing_id,
-                        "error": error,
-                    }
-                )
-        return list(dict.fromkeys(deleted)), failed
-
-    def reconcile_band_sales_and_delete_bunjang(
+    def reconcile_band_sales_and_hide_bunjang(
         self,
         *,
         band_adapters: Sequence[Any] | None = None,
-        bunjang_adapters: Sequence[Any] | None = None,
+        hide_callback: Callable[..., dict[str, Any]] | None = None,
+        auto_mode: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Detect BAND sales first, preserve the OS ledger, then delete Bunjang stock."""
+        """Read only the two owned BAND feeds, mark OS sales, and hide linked Bunjang stock."""
         registry = getattr(self, "channel_registry", None)
-        resolved_band_adapters = (
+        discovered_band_adapters = (
             list(band_adapters)
             if band_adapters is not None
             else (
@@ -1241,22 +1089,27 @@ class CashflowService:
                 else []
             )
         )
-        resolved_bunjang_adapters = (
-            list(bunjang_adapters)
-            if bunjang_adapters is not None
-            else (
-                list(registry.list_by_channel(ChannelCode.BUNJANG))
-                if registry is not None
-                else []
-            )
-        )
+        account_adapters: dict[str, Any] = {}
+        for adapter in discovered_band_adapters:
+            account_id = str(getattr(adapter, "account_id", "") or "")
+            if account_id in {"default", "slot2"}:
+                account_adapters.setdefault(account_id, adapter)
+        resolved_band_adapters = [
+            account_adapters[account_id]
+            for account_id in ("default", "slot2")
+            if account_id in account_adapters
+        ]
 
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
         signals: list[Any] = []
-        sync_failures: list[dict[str, str]] = []
+        sync_failures: list[dict[str, str]] = [
+            {"account_id": account_id, "error": "밴드 계정 어댑터를 찾을 수 없습니다."}
+            for account_id in ("default", "slot2")
+            if account_id not in account_adapters
+        ]
         for index, adapter in enumerate(resolved_band_adapters, start=1):
-            account_id = str(getattr(adapter, "account_id", "") or "default")
+            account_id = str(getattr(adapter, "account_id", "") or "")
             targets = listings.list_sync_targets(
                 channel_code=ChannelCode.BAND,
                 account_id=account_id,
@@ -1274,7 +1127,11 @@ class CashflowService:
                     }
                 )
             else:
-                signals.extend(account_signals or ())
+                signals.extend(
+                    signal
+                    for signal in account_signals or ()
+                    if str(getattr(signal, "account_id", "") or "") == account_id
+                )
             self._emit_progress(
                 progress_callback,
                 index,
@@ -1292,6 +1149,7 @@ class CashflowService:
         os_marked_sold: list[str] = []
         matched_sku_ids: list[str] = []
         unmatched: list[dict[str, Any]] = []
+        pending_review: list[dict[str, Any]] = []
         for signal in signals:
             match = self._match_band_sold_signal(
                 signal,
@@ -1311,6 +1169,24 @@ class CashflowService:
                 )
                 continue
             sku, band_listing = match
+            confidence = str(getattr(signal, "confidence", "") or "").upper()
+            post_key = str(getattr(signal, "post_key", "") or "").strip()
+            exact_post_match = bool(
+                band_listing is not None
+                and str(getattr(band_listing, "remote_listing_id", "") or "")
+                == str(getattr(signal, "remote_listing_id", "") or "")
+            ) or bool(
+                post_key
+                and post_key == str(getattr(signal, "remote_listing_id", "") or "")
+            )
+            if auto_mode and confidence != "HIGH" and not exact_post_match:
+                pending_review.append({
+                    "sku_id": sku.sku_id,
+                    "account_id": str(getattr(signal, "account_id", "") or ""),
+                    "remote_listing_id": str(getattr(signal, "remote_listing_id", "") or ""),
+                    "reason": "자동 처리 신뢰도 부족 · 수동 확인 필요",
+                })
+                continue
             matched_sku_ids.append(sku.sku_id)
             final_price = int(
                 getattr(signal, "final_sold_price_krw", 0)
@@ -1351,29 +1227,52 @@ class CashflowService:
                     except Exception:
                         pass
 
-        bunjang_deleted, bunjang_delete_failed = (
-            self._delete_linked_bunjang_listings(
-                sku_ids=matched_sku_ids,
-                bunjang_adapters=resolved_bunjang_adapters,
-                now_iso=now_iso,
+        matched_sku_ids = list(dict.fromkeys(matched_sku_ids))
+        hide = hide_callback or getattr(self, "set_bunjang_hidden_batch", None)
+        if matched_sku_ids and callable(hide):
+            hide_result = hide(matched_sku_ids, hidden=True)
+            bunjang_hidden = list(hide_result.get("changed_sku_ids", ()))
+            bunjang_hide_failed = list(hide_result.get("failed", ()))
+        else:
+            bunjang_hidden = []
+            bunjang_hide_failed = (
+                [{"sku_id": sku_id, "error": "번개장터 숨김 서비스가 연결되지 않았습니다."}
+                 for sku_id in matched_sku_ids]
+                if matched_sku_ids else []
             )
-        )
         self._emit_progress(
             progress_callback,
             len(os_marked_sold),
             len(matched_sku_ids),
-            "밴드 판매완료 반영 · 번개 원격 삭제",
+            "밴드 판매완료 반영 · 번개 숨김",
         )
         result: dict[str, Any] = {
             "band_sold_detected": len(signals),
             "os_marked_sold": list(dict.fromkeys(os_marked_sold)),
-            "bunjang_deleted": bunjang_deleted,
-            "bunjang_delete_failed": bunjang_delete_failed,
+            "bunjang_hidden": bunjang_hidden,
+            "bunjang_hide_failed": bunjang_hide_failed,
             "unmatched_signals": unmatched,
+            "pending_review": pending_review,
         }
         if sync_failures:
             result["band_sync_failed"] = sync_failures
         return result
+
+    def reconcile_band_sales_and_delete_bunjang(
+        self,
+        *,
+        band_adapters: Sequence[Any] | None = None,
+        bunjang_adapters: Sequence[Any] | None = None,
+        hide_callback: Callable[..., dict[str, Any]] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Deprecated compatibility alias; this path only hides, never deletes."""
+        del bunjang_adapters
+        return self.reconcile_band_sales_and_hide_bunjang(
+            band_adapters=band_adapters,
+            hide_callback=hide_callback,
+            progress_callback=progress_callback,
+        )
 
     @staticmethod
     def _coerce_candidates(
@@ -1712,6 +1611,7 @@ class CashflowService:
         allow_below_floor: bool = False,
         policy: CashflowPolicy | None = None,
         now_kst: datetime | None = None,
+        direct_shell: bool = False,
     ) -> dict[str, Any]:
         active_policy = policy or CashflowPolicy()
         now = (now_kst or self._now())
@@ -1761,7 +1661,11 @@ class CashflowService:
             for account in active_policy.band_accounts
             if str(account).strip()
         ) or ("default",)
+        if direct_shell:
+            accounts = ("default", "slot2")
         per_account = max(1, int(active_policy.band_per_account_limit))
+        if direct_shell:
+            per_account = min(30, per_account)
         requested_round_limit = max(1, int(active_policy.band_daily_limit))
         round_capacity = min(
             requested_round_limit, per_account * len(accounts)
@@ -1865,20 +1769,21 @@ class CashflowService:
                         listing_status=ListingStatus.RESERVED,
                         channel_payload=payload,
                     )
-                    outbox.enqueue(
-                        idempotency_key=(
-                            f"cashflow-band:{mode}:{sku.sku_id}:"
-                            f"{scheduled_text[:10]}"
-                        ),
-                        job_type=OutboxJobType.PUBLISH,
-                        sku_id=sku.sku_id,
-                        listing_id=listing.listing_id,
-                        channel_code=ChannelCode.BAND,
-                        account_id=account_id,
-                        payload=payload,
-                        available_at=scheduled_text,
-                        now=now.isoformat(timespec="seconds"),
-                    )
+                    if not direct_shell:
+                        outbox.enqueue(
+                            idempotency_key=(
+                                f"cashflow-band:{mode}:{sku.sku_id}:"
+                                f"{scheduled_text[:10]}"
+                            ),
+                            job_type=OutboxJobType.PUBLISH,
+                            sku_id=sku.sku_id,
+                            listing_id=listing.listing_id,
+                            channel_code=ChannelCode.BAND,
+                            account_id=account_id,
+                            payload=payload,
+                            available_at=scheduled_text,
+                            now=now.isoformat(timespec="seconds"),
+                        )
                 except Exception as exc:
                     failed.append(
                         {
@@ -2007,14 +1912,22 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
 
     def learn_band_market_history(
-        self, *, progress_callback: Callable[[int, int, str], None] | None = None
+        self,
+        *,
+        days: int = 60,
+        skip_existing_closed: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[Any]:
-        """Read-only 60-day BAND feed scan; posts are never edited or deleted."""
+        """Read-only BAND feed scan; posts are never edited or deleted."""
         from nnos.intelligence.band_market_learner import BandHistoryCollector
 
         collector = BandHistoryCollector(self.db, storage=self.storage)
-        return collector.collect_band_feed(days=60, max_posts=1_500,
-                                           progress_callback=progress_callback)
+        return collector.collect_band_feed(
+            days=days,
+            max_posts=1_500,
+            skip_existing_closed=skip_existing_closed,
+            progress_callback=progress_callback,
+        )
 
     def find_band_sold_match_candidates(
         self, *, progress_callback: Callable[[int, int, str], None] | None = None
@@ -2035,7 +1948,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Apply only user-confirmed rows, then remove their linked Bunjang listings."""
+        """Apply only user-confirmed rows, then hide linked Bunjang listings."""
         service = CashflowService(self.db)
         skus = {sku.sku_id: sku for sku in service._load_skus()}
         now_iso = service._now().isoformat(timespec="seconds")
@@ -2082,40 +1995,156 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 len(confirmed),
                 f"OS SOLD 반영 {sku_id}",
             )
-        registry = getattr(self, "channel_registry", None)
-        bunjang_adapters = (list(registry.list_by_channel(ChannelCode.BUNJANG))
-                            if registry is not None else [])
-        deleted, failed = service._delete_linked_bunjang_listings(
-            sku_ids=marked, bunjang_adapters=bunjang_adapters, now_iso=now_iso
-        )
+        hidden_result = self.set_bunjang_hidden_batch(marked, hidden=True) if marked else {
+            "changed_sku_ids": [], "failed": []
+        }
         return {
             "os_marked_sold": marked,
-            "bunjang_deleted": deleted,
-            "bunjang_delete_failed": failed,
+            "bunjang_hidden": list(hidden_result.get("changed_sku_ids", ())),
+            "bunjang_hide_failed": list(hidden_result.get("failed", ())),
         }
+
+    def reconcile_band_sales_and_hide_bunjang(
+        self,
+        *,
+        auto_mode: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Read only default/slot2 own posts, mark OS SOLD, then hide Bunjang."""
+        registry = getattr(self, "channel_registry", None)
+        band_adapters: list[Any] = []
+        if registry is not None:
+            by_account: dict[str, Any] = {}
+            for adapter in registry.list_by_channel(ChannelCode.BAND):
+                account_id = str(getattr(adapter, "account_id", "") or "")
+                if account_id in {"default", "slot2"}:
+                    by_account.setdefault(account_id, adapter)
+            band_adapters = [
+                by_account[account_id]
+                for account_id in ("default", "slot2")
+                if account_id in by_account
+            ]
+        return CashflowService(self.db).reconcile_band_sales_and_hide_bunjang(
+            band_adapters=band_adapters,
+            hide_callback=self.set_bunjang_hidden_batch,
+            auto_mode=auto_mode,
+            progress_callback=progress_callback,
+        )
 
     def reconcile_band_sales_and_delete_bunjang(
         self,
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """PR-21.1 priority #1: BAND sold -> OS SOLD -> delete only Bunjang stock."""
-        registry = getattr(self, "channel_registry", None)
-        band_adapters = (
-            list(registry.list_by_channel(ChannelCode.BAND))
-            if registry is not None
-            else []
+        """Deprecated name retained for callers; it performs hidden-state changes only."""
+        return self.reconcile_band_sales_and_hide_bunjang(
+            progress_callback=progress_callback
         )
-        bunjang_adapters = (
-            list(registry.list_by_channel(ChannelCode.BUNJANG))
-            if registry is not None
-            else []
+
+    def run_band_daily_sync_and_learn(
+        self,
+        *,
+        manual: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run the 21:30 owned-account sync followed immediately by seven-day learning."""
+        now = kst_now()
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT last_planned_for_date FROM scheduler_checkpoints WHERE task_key = ?;",
+                (_BAND_DAILY_CHECKPOINT,),
+            ).fetchone()
+        last_completed = str(row["last_planned_for_date"] or "") if row else ""
+        planned_slot = (
+            now.date().isoformat()
+            if manual and now.time() >= time(21, 30)
+            else pending_band_daily_sync_slot(now, last_completed)
         )
-        return CashflowService(self.db).reconcile_band_sales_and_delete_bunjang(
-            band_adapters=band_adapters,
-            bunjang_adapters=bunjang_adapters,
-            progress_callback=progress_callback,
-        )
+        if not manual and planned_slot is None:
+            return {"skipped": True, "reason": "오늘 회차가 이미 완료되었습니다."}
+
+        if planned_slot:
+            with self.db.write_transaction() as conn:
+                current = conn.execute(
+                    """SELECT last_planned_for_date, status, detail_json
+                       FROM scheduler_checkpoints WHERE task_key = ?;""",
+                    (_BAND_DAILY_CHECKPOINT,),
+                ).fetchone()
+                if (
+                    not manual
+                    and current
+                    and str(current["last_planned_for_date"] or "") == planned_slot
+                ):
+                    return {"skipped": True, "reason": "해당 회차가 이미 완료되었습니다."}
+                if current and current["status"] == "RUNNING":
+                    try:
+                        details = json.loads(str(current["detail_json"] or "{}"))
+                        running_pid = int(details.get("pid", 0))
+                        running_slot = str(details.get("running_slot", ""))
+                        if running_slot == planned_slot and running_pid > 0:
+                            os.kill(running_pid, 0)
+                            return {"skipped": True, "reason": "같은 회차가 이미 실행 중입니다."}
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        pass
+                conn.execute(
+                    """INSERT INTO scheduler_checkpoints (
+                           task_key, last_started_at, status, detail_json, updated_at
+                       ) VALUES (?, ?, 'RUNNING', ?, ?)
+                       ON CONFLICT(task_key) DO UPDATE SET
+                           last_started_at = excluded.last_started_at,
+                           status = 'RUNNING', detail_json = excluded.detail_json,
+                           updated_at = excluded.updated_at;""",
+                    (
+                        _BAND_DAILY_CHECKPOINT,
+                        now.isoformat(timespec="seconds"),
+                        json.dumps({"running_slot": planned_slot, "pid": os.getpid()}),
+                        now.isoformat(timespec="seconds"),
+                    ),
+                )
+
+        try:
+            sync_result = self.reconcile_band_sales_and_hide_bunjang(
+                auto_mode=not manual, progress_callback=progress_callback
+            )
+            if sync_result.get("band_sync_failed"):
+                raise RuntimeError(
+                    "밴드 계정 스캔 실패: "
+                    + json.dumps(sync_result["band_sync_failed"], ensure_ascii=False)
+                )
+            posts = self.learn_band_market_history(
+                days=7,
+                skip_existing_closed=True,
+                progress_callback=progress_callback,
+            )
+        except Exception as exc:
+            if planned_slot:
+                with self.db.write_transaction() as conn:
+                    conn.execute(
+                        """UPDATE scheduler_checkpoints
+                           SET status='FAILED', detail_json=?, updated_at=?
+                           WHERE task_key=?;""",
+                        (json.dumps({"error": f"{type(exc).__name__}: {exc}"}),
+                         kst_now().isoformat(timespec="seconds"), _BAND_DAILY_CHECKPOINT),
+                    )
+            raise
+        if planned_slot:
+            finished = kst_now().isoformat(timespec="seconds")
+            with self.db.write_transaction() as conn:
+                conn.execute(
+                    """UPDATE scheduler_checkpoints
+                       SET last_planned_for_date=?, last_succeeded_at=?, status='SUCCEEDED',
+                           detail_json=?, updated_at=? WHERE task_key=?;""",
+                    (
+                        planned_slot,
+                        finished,
+                        json.dumps({"sold": sync_result.get("os_marked_sold", []),
+                                    "hidden": sync_result.get("bunjang_hidden", []),
+                                    "learned_posts": len(posts)}, ensure_ascii=False),
+                        finished,
+                        _BAND_DAILY_CHECKPOINT,
+                    ),
+                )
+        return {"skipped": False, "slot": planned_slot, "sync": sync_result, "posts": posts}
 
     def apply_and_push_bunjang_urgent(
         self,
@@ -2190,13 +2219,44 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         mode: str = "SHELL",
         allow_below_floor: bool = False,
         policy: CashflowPolicy | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        return CashflowService(self.db).enqueue_band_channeling_reservations(
+        try:
+            from nnos.channels.band.shell_bridge import ShellBandBridge
+
+            bridge = ShellBandBridge(self.storage, self.db, self.channel_registry)
+            account_ids = {
+                account.id
+                for account in bridge.accounts_store.load()
+                if account.enabled and account.id in {"default", "slot2"}
+            }
+        except (ImportError, AttributeError, TypeError, OSError):
+            account_ids = set()
+            bridge = None
+        if bridge is None or account_ids != {"default", "slot2"}:
+            return CashflowService(self.db).enqueue_band_channeling_reservations(
+                items,
+                mode=mode,
+                allow_below_floor=allow_below_floor,
+                policy=policy,
+            )
+        result = CashflowService(self.db).enqueue_band_channeling_reservations(
             items,
             mode=mode,
             allow_below_floor=allow_below_floor,
             policy=policy,
+            direct_shell=True,
+            progress_callback=progress_callback,
         )
+        shell_result = bridge.publish_cashflow_reservations(
+            result.get("queued", ()),
+            progress_callback=progress_callback,
+        )
+        result["shell_band"] = shell_result
+        result["shell_band_direct"] = True
+        result["failed_count"] += int(shell_result.get("failed_count", 0))
+        result["failed"].extend(shell_result.get("failed", ()))
+        return result
 
     def execute_full_cashflow_channeling(
         self,

@@ -386,7 +386,7 @@ class CashflowLiquidationView(QWidget):
         self.band_sync_first.setChecked(True)
         self.band_sync_first.setEnabled(False)
         self.band_sync_first.setToolTip(
-            "밴드 판매 확인과 번개 삭제는 이미지·연관어 비교창에서 직접 선택한 경우에만 실행됩니다."
+            "밴드 판매 확인과 번개 숨김은 이미지·연관어 비교창에서 직접 선택한 경우에만 실행됩니다."
         )
         row.addWidget(self.band_sync_first)
         row.addStretch(1)
@@ -422,8 +422,33 @@ class CashflowLiquidationView(QWidget):
         self.band_learning_button.setFixedHeight(36)
         self.band_learning_button.clicked.connect(self._run_band_learning)
         row.addWidget(self.band_learning_button)
+        self.band_daily_button = QPushButton(
+            "🌙 밴드 판매완료 동기화(내 2계정→번개숨김) + 7일 학습"
+        )
+        self.band_daily_button.setFixedHeight(36)
+        self.band_daily_button.setToolTip(
+            "default·slot2 내 게시글만 읽고, OS 판매완료 후 번개장터는 숨김 처리합니다."
+        )
+        self.band_daily_button.clicked.connect(
+            lambda: self.run_band_daily_sync_and_learn(manual=True)
+        )
+        row.addWidget(self.band_daily_button)
+        self.band_daily_badge = QLabel("최근 완료: 기록 없음")
+        self.band_daily_badge.setStyleSheet(f"color: {MUTED}; font-size: 10px;")
+        row.addWidget(self.band_daily_badge)
         row.addStretch(1)
+        self._refresh_band_daily_badge()
         return card
+
+    def _refresh_band_daily_badge(self) -> None:
+        with self._db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT last_succeeded_at FROM scheduler_checkpoints WHERE task_key = ?;",
+                ("band_daily_sync_2130",),
+            ).fetchone()
+        value = str(row["last_succeeded_at"] or "") if row else ""
+        badge = f"최근 완료: {value[:16].replace('T', ' ')}" if value else "최근 완료: 기록 없음"
+        self.band_daily_badge.setText(badge)
 
     def _build_table(self) -> QTableWidget:
         self.table = QTableWidget(0, 16)
@@ -1169,6 +1194,42 @@ class CashflowLiquidationView(QWidget):
             progress_label="밴드 2개월 전체 학습 · 읽기 전용 수집",
         )
 
+    def run_band_daily_sync_and_learn(self, *, manual: bool) -> None:
+        runtime = self._require_runtime()
+        command = getattr(runtime, "run_band_daily_sync_and_learn", None)
+        if not callable(command):
+            self.status_message.emit("밴드 일일 동기화 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "밴드 판매완료 동기화·7일 학습 중...",
+            lambda report: command(manual=manual, progress_callback=report),
+            self._finish_band_daily_sync,
+            progress_label="내 2계정 판매완료 → 번개 숨김 → 최근 7일 학습",
+        )
+
+    def _finish_band_daily_sync(self, result: object) -> None:
+        self._reload_after_task()
+        self._refresh_band_daily_badge()
+        if isinstance(result, dict) and result.get("skipped"):
+            self.status_label.setText("밴드 회차 완료")
+            self.status_message.emit(str(result.get("reason") or "해당 회차를 건너뛰었습니다."))
+            return
+        sync = result.get("sync", {}) if isinstance(result, dict) else {}
+        posts = result.get("posts", []) if isinstance(result, dict) else []
+        detected = int(sync.get("band_sold_detected", 0)) if isinstance(sync, dict) else 0
+        marked = len(sync.get("os_marked_sold", ())) if isinstance(sync, dict) else 0
+        hidden = len(sync.get("bunjang_hidden", ())) if isinstance(sync, dict) else 0
+        pending = len(sync.get("pending_review", ())) if isinstance(sync, dict) else 0
+        hide_failed = len(sync.get("bunjang_hide_failed", ())) if isinstance(sync, dict) else 0
+        sold = sum(bool(getattr(post, "is_sold", False)) for post in posts)
+        self.status_label.setText("밴드 일일 동기화 완료")
+        self.status_message.emit(
+            f"밴드 판매 감지 {detected}건 · OS SOLD {marked}건 · 번개 숨김 {hidden}건 · "
+            f"7일 학습 {len(posts)}건(판매 {sold}/미판매 {len(posts) - sold})"
+            + (f" · 수동 확인 {pending}건" if pending else "")
+            + (f" · 숨김 실패 {hide_failed}건" if hide_failed else "")
+        )
+
     def _finish_band_match_scan(self, result: object) -> None:
         candidates = list(result) if isinstance(result, (list, tuple)) else []
         if not candidates:
@@ -1198,7 +1259,7 @@ class CashflowLiquidationView(QWidget):
             "사용자 확인 밴드 판매 반영 중...",
             lambda report: command(selected, progress_callback=report),
             self._finish_band_reconcile,
-            progress_label="확인된 행만 OS SOLD → 연결 번개 삭제",
+            progress_label="확인된 행만 OS 판매완료 → 연결 번개 숨김",
         )
 
     def _finish_band_learning(self, result: object) -> None:
@@ -1293,6 +1354,7 @@ class CashflowLiquidationView(QWidget):
         for widget in (
             self.band_match_button,
             self.band_learning_button,
+            self.band_daily_button,
             self.full_button,
             self.bunjang_button,
             self.band_button,
@@ -1413,7 +1475,7 @@ class CashflowLiquidationView(QWidget):
         if isinstance(result, dict):
             changed = [
                 *[str(item) for item in result.get("os_marked_sold", ())],
-                *[str(item) for item in result.get("bunjang_deleted", ())],
+                *[str(item) for item in result.get("bunjang_hidden", ())],
             ]
             if changed:
                 self.skus_changed.emit(list(dict.fromkeys(changed)))
@@ -1422,8 +1484,8 @@ class CashflowLiquidationView(QWidget):
                 "1순위 완료 · 밴드 판매 감지 "
                 f"{result.get('band_sold_detected', 0)}건 · "
                 f"OS 완료 {len(result.get('os_marked_sold', ()))}건 · "
-                f"번개 삭제 {len(result.get('bunjang_deleted', ()))}건 · "
-                f"삭제 실패 {len(result.get('bunjang_delete_failed', ()))}건 · "
+                f"번개 숨김 {len(result.get('bunjang_hidden', ()))}건 · "
+                f"숨김 실패 {len(result.get('bunjang_hide_failed', ()))}건 · "
                 f"미매칭 {len(result.get('unmatched_signals', ()))}건"
             )
 
@@ -1442,7 +1504,7 @@ class CashflowLiquidationView(QWidget):
             if isinstance(reconcile, dict):
                 reconcile_text = (
                     f" · 밴드완료 {len(reconcile.get('os_marked_sold', ()))}건"
-                    f" · 번개삭제 {len(reconcile.get('bunjang_deleted', ()))}건"
+                    f" · 번개숨김 {len(reconcile.get('bunjang_hidden', ()))}건"
                 )
             self.status_label.setText("원클릭 완료")
             self.status_message.emit(

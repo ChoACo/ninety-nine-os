@@ -69,10 +69,178 @@ class ShellBandBridge:
         if account is None:
             raise RuntimeError(f"밴드 계정 프로필을 찾을 수 없습니다: {account_id}")
         session = self.accounts_store.session(account)
+        if session.status().get("connected"):
+            session.close()
         state = session.open(background=False)
         if not state.get("connected"):
             raise RuntimeError("밴드 전용 Chrome 연결을 확인하지 못했습니다.")
         return f"네이버밴드 계정 {account_slot} 전용 로그인 창 열림"
+
+    def publish_cashflow_reservations(
+        self,
+        reservations: Sequence[Mapping[str, Any]],
+        *,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        """Publish already-ledgered cashflow reservations through the shell batch engine."""
+        from nnos.channels.band.shell_band.band_jobs import BandJob
+
+        selected = [dict(item) for item in reservations[:60]]
+        if not selected:
+            return {"queued_count": 0, "failed_count": 0, "succeeded_sku_ids": ()}
+        bunjang_transport = None
+        if self.channel_registry is not None:
+            try:
+                bunjang_transport = self.channel_registry.get(
+                    ChannelCode.BUNJANG, "default"
+                ).transport
+            except Exception:
+                bunjang_transport = None
+        staging = (
+            self._staging_factory(self.storage, bunjang_transport)
+            if bunjang_transport is not None
+            else None
+        )
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        jobs: list[BandJob] = []
+        staged_paths: list[Path] = []
+        failed: list[dict[str, str]] = []
+        for item in selected:
+            sku_id = str(item.get("sku_id") or "")
+            try:
+                sku = skus.get_sku(sku_id)
+                listing_id = str(item.get("listing_id") or "")
+                if sku is None or not listing_id:
+                    raise ValueError("예약된 SKU 또는 밴드 원장 행을 찾을 수 없습니다.")
+                photos, folder = self._photos_for_sku(
+                    sku_id, sku.attributes, listings, staging
+                )
+                staged_paths.extend(photos)
+                job = BandJob(
+                    photos=[str(path) for path in photos],
+                    content=str(item.get("body") or ""),
+                    scheduled_at=str(item.get("scheduled_for_kst") or ""),
+                    brand=sku.brand,
+                    size=sku.size,
+                    category=sku.category,
+                    audience=_audience_label(sku.gender_target.value),
+                    price=int(item.get("price_krw") or 0),
+                    catalog_data={
+                        "nnos_sku_id": sku_id,
+                        "cashflow_listing_id": listing_id,
+                    },
+                )
+                if folder is not None:
+                    self._assert_staged_paths(photos)
+                jobs.append(job)
+            except Exception as exc:
+                failed.append({"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"})
+        if not jobs:
+            self._cleanup_staging(staging, staged_paths)
+            return {"queued_count": 0, "failed_count": len(failed), "failed": failed}
+
+        accounts = [
+            account for account in self.accounts_store.load()
+            if account.enabled and account.id in {"default", "slot2"}
+        ]
+        accounts.sort(key=lambda account: 0 if account.id == "default" else 1)
+        if {account.id for account in accounts} != {"default", "slot2"}:
+            self._cleanup_staging(staging, staged_paths)
+            message = "ShellBandBridge에는 default·slot2 활성 계정이 모두 필요합니다."
+            failed.extend(
+                {"sku_id": str(job.catalog_data.get("nnos_sku_id") or ""), "error": message}
+                for job in jobs
+            )
+            return {"queued_count": 0, "failed_count": len(failed), "failed": failed}
+
+        band_root = self.storage.app_root / "band"
+        journal = band_root / "jobs.json"
+        inventory = BandInventoryStore(band_root / "band_inventory.json")
+        inventory.sync_from_jobs(jobs)
+        succeeded: list[str] = []
+        messages: list[str] = []
+        bridge = self
+
+        class LedgerPublisher:
+            def __init__(self, session: Any) -> None:
+                self.publisher = bridge._publisher_factory(session)
+
+            def run(self, queued_jobs: list[BandJob], **kwargs: Any) -> dict[str, Any]:
+                shell_callback = kwargs.get("on_completed")
+
+                def on_completed(job: BandJob) -> None:
+                    if callable(shell_callback):
+                        shell_callback(job)
+                    if job.status != "완료":
+                        return
+                    sku_id = str(job.catalog_data.get("nnos_sku_id") or "")
+                    listing_id = str(job.catalog_data.get("cashflow_listing_id") or "")
+                    if not sku_id or not listing_id:
+                        raise RuntimeError("밴드 예약 원장 연결 키를 찾을 수 없습니다.")
+                    remote_key = str(job.post_key or "").strip()
+                    parts = urlsplit(remote_key)
+                    remote_url = (
+                        remote_key
+                        if parts.scheme in {"http", "https"}
+                        and (parts.hostname or "").casefold() in {"band.us", "www.band.us"}
+                        else None
+                    )
+                    current = listings.get_listing(listing_id)
+                    if current is not None:
+                        listings.update_listing(
+                            listing_id,
+                            account_id=job.account_id or current.account_id,
+                            remote_listing_id=remote_key or None,
+                            remote_url=remote_url,
+                            channel_payload={
+                                **current.channel_payload,
+                                "shell_band": True,
+                                "cashflow_sale": True,
+                            },
+                        )
+                    succeeded.append(sku_id)
+
+                kwargs["on_completed"] = on_completed
+                result = self.publisher.run(queued_jobs, **kwargs)
+                if not isinstance(result, dict):
+                    raise TypeError("shell BandPublisher returned a non-dictionary result")
+                return cast(dict[str, Any], result)
+
+        try:
+            batch = self._batch_factory(
+                self.accounts_store, accounts, journal,
+                publisher=LedgerPublisher, inventory_store=inventory,
+            )
+
+            def batch_progress(percent: int) -> None:
+                if progress_callback is not None:
+                    current = min(len(jobs), percent * len(jobs) // 100)
+                    progress_callback(current, len(jobs), "밴드 Shell 예약 발행 중...")
+
+            batch_result = batch.run(
+                jobs,
+                submit=True,
+                progress_callback=batch_progress if progress_callback is not None else None,
+            )
+            messages.extend(str(item) for item in batch_result.get("messages", ()))
+            result_jobs = batch_result.get("jobs", jobs)
+            for job in result_jobs if isinstance(result_jobs, list) else jobs:
+                if job.status in {"실패", "확인 필요"}:
+                    failed.append({
+                        "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
+                        "error": job.detail or job.status,
+                    })
+        finally:
+            self._cleanup_staging(staging, staged_paths)
+        return {
+            "queued_count": len(succeeded),
+            "failed_count": len(failed),
+            "succeeded_sku_ids": tuple(succeeded),
+            "failed": failed,
+            "messages": messages,
+            "account_order": ("default", "slot2"),
+        }
 
     def account_status(self, account_slot: int) -> str:
         """Report whether the shared shell profile currently has a CDP session."""

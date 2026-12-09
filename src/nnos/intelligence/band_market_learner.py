@@ -133,6 +133,27 @@ _PRICE_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*천\s*원?"), 1_000),
     (re.compile(r"(?<!\d)(\d{3,7})\s*(?:원|₩)"), 1),
 )
+_BAND_FEATURE_TOKENS = (
+    "새옷", "새상급", "상태굿", "24년", "25년", "26년", "정품", "거위털",
+    "오리털", "덕다운", "캐시미어", "프라다원단", "방풍", "미세오염",
+)
+_BAND_FEATURE_WEIGHTS = {
+    "새옷": 1.1,
+    "새상급": 1.0,
+    "상태굿": 0.9,
+    "24년": 0.55,
+    "25년": 0.6,
+    "26년": 0.65,
+    "정품": 1.25,
+    "거위털": 1.2,
+    "오리털": 1.0,
+    "덕다운": 1.1,
+    "캐시미어": 1.25,
+    "프라다원단": 1.2,
+    "방풍": 0.85,
+    "미세오염": 1.0,
+}
+_BAND_NOTICE_TOKENS = ("업뎃", "마감은", "좋은아침", "고맙습니다")
 
 
 def _normalize(text: object) -> str:
@@ -151,6 +172,10 @@ def _iso(value: datetime) -> str:
 
 def _contains_any(text: str, tokens: Iterable[str]) -> bool:
     return any(token in text for token in tokens)
+
+
+def _band_feature_tags(text: str) -> tuple[str, ...]:
+    return tuple(token for token in _BAND_FEATURE_TOKENS if token in str(text or ""))
 
 
 def parse_price_krw(text: str, *, keywords: Sequence[str] | None = None) -> int:
@@ -206,10 +231,20 @@ def detect_gender(text: str) -> str:
         ("아동", "키즈", "유아", "초등", "어린이", "남아", "여아", "kids", "baby"),
     ):
         return "KIDS"
+    if re.search(r"(?:^|\s)아이(?:\s|$)|아이(?:옷|용품|사이즈)", source):
+        return "KIDS"
+    if re.search(r"(?<!\d)\d{1,2}\s*살\b", source):
+        return "KIDS"
+    if re.search(r"(?<!\d)12[0-9]\s*(?:~|-|∼|～)\s*15[0-9](?!\d)", source):
+        return "KIDS"
     if _contains_any(source, ("여성", "여자", "우먼", "숙녀", "레이디", "언니", "women", "woman")):
         return "WOMEN"
-    if _contains_any(source, ("남성", "남자", "맨즈", "men", "man")):
+    if _contains_any(source, ("남성", "남자", "맨즈", "men", "man")) or re.search(
+        r"(?:^|\s)남(?:\s|$)", source
+    ):
         return "MEN"
+    if re.search(r"(?<!\d)(?:55|66|77)(?!\d)", source):
+        return "WOMEN"
     return "UNISEX"
 
 
@@ -419,6 +454,9 @@ def _extract_comment_count(card: Any) -> int:
         match = re.search(r"댓글\s*(\d+)", count_node.get_text(" ", strip=True))
         if match:
             values.append(int(match.group(1)))
+    match = re.search(r"댓글\s*([\d,]+)", card.get_text(" ", strip=True))
+    if match:
+        values.append(int(match.group(1).replace(",", "")))
     collection = card.select_one(COMMENT_COLLECTION_SELECTOR)
     if collection is not None:
         item_count = sum(
@@ -432,6 +470,31 @@ def _extract_comment_count(card: Any) -> int:
         if item_count:
             values.append(item_count)
     return max(values, default=0)
+
+
+def _extract_read_count(card: Any) -> int:
+    values = []
+    for node in card.select('[class*="read"], [data-viewname*="Read"], .postCount, .count'):
+        match = re.search(r"읽음\s*([\d,]+)", node.get_text(" ", strip=True))
+        if match:
+            values.append(int(match.group(1).replace(",", "")))
+    match = re.search(r"읽음\s*([\d,]+)", card.get_text(" ", strip=True))
+    if match:
+        values.append(int(match.group(1).replace(",", "")))
+    return max(values, default=0)
+
+
+def _extract_author(card: Any) -> str:
+    for selector in (
+        'a[class*="author"]', '[class*="authorName"]', '[data-viewname*="Profile"] .name',
+        '.profileName', '.name',
+    ):
+        node = card.select_one(selector)
+        if node is not None:
+            value = _normalize(node.get_text(" ", strip=True)).lstrip("@")
+            if value:
+                return value
+    return ""
 
 
 def _extract_comments(card: Any) -> list[str]:
@@ -488,6 +551,24 @@ def _extract_thumbnail(card: Any) -> str:
     return ""
 
 
+def _extract_photo_urls(card: Any) -> tuple[str, ...]:
+    photos: list[str] = []
+    for node in card.select(
+        '[data-viewname="DPostPhotoListView"] img, [data-viewname*="Photo"] img, '
+        'figure img, .postPhoto img, img'
+    ):
+        for attribute in ("src", "data-src", "data-original", "data-lazy-src"):
+            value = str(node.get(attribute) or "").strip()
+            lowered = value.casefold()
+            if value.startswith(("http://", "https://")) and not any(
+                word in lowered for word in ("icon", "emoji", "sticker", "profile", "logo", "badge")
+            ):
+                if value not in photos:
+                    photos.append(value)
+                break
+    return tuple(photos)
+
+
 def _extract_posted_at(card: Any, *, now: datetime) -> str:
     for selector in ("time", "[datetime]", "[data-time]", "[data-datetime]"):
         node = card.select_one(selector)
@@ -528,22 +609,29 @@ def _extract_body(card: Any) -> str:
 
 
 def _card_nodes(soup: BeautifulSoup) -> list[Any]:
-    for selector in (
-        "div.cCard",
-        "article.cContentsCard._postMainWrap",
-        "article.cContentsCard",
-        '[data-viewname="DPostView"]',
-        "[data-post-key]",
-    ):
-        nodes = soup.select(selector)
-        if nodes:
-            return nodes
+    selectors = (
+        "section.postLayoutView", "article", "div.cContentsCard",
+        "div.cCard", '[data-viewname="DPostView"]', "[data-post-key]",
+    )
+    candidates: list[Any] = []
+    for selector in selectors:
+        candidates.extend(soup.select(selector))
+    qualifying = [
+        node for node in candidates
+        if node.select_one('a[href*="/post/"]') is not None
+    ]
+    top_level = [
+        node for node in qualifying
+        if not any(parent in qualifying for parent in node.parents if getattr(parent, "name", None))
+    ]
+    if top_level:
+        return top_level
     nodes = []
     for anchor in soup.select('a[href*="/post/"]'):
         parent = anchor.find_parent("article") or anchor.find_parent("div")
         if parent is not None:
             nodes.append(parent)
-    return nodes
+    return list(dict.fromkeys(nodes))
 
 
 def parse_band_posts_html(
@@ -570,20 +658,39 @@ def parse_band_posts_html(
             _extract_band_id(band_link.get("href", "")) if band_link else ""
         )
         body_text = _extract_body(card)
+        list_price = parse_price_krw(
+            body_text,
+            keywords=("시작가", "판매가", "급매가", "가격", "₩", "원"),
+        )
+        if list_price <= 0 and _contains_any(body_text, _BAND_NOTICE_TOKENS):
+            residual = body_text
+            for token in _BAND_NOTICE_TOKENS:
+                residual = residual.replace(token, "")
+            residual = re.sub(r"[\s\W_]+", "", residual)
+            if len(residual) <= 6:
+                continue
         comments = _extract_comments(card)
         comment_text = "\n".join(comments)
         comment_count = _extract_comment_count(card)
         body_sold = _has_sold_keyword(body_text)
         comment_sold = _has_sold_keyword(comment_text)
-        is_sold = comment_count >= 1 or body_sold or comment_sold
-        list_price = parse_price_krw(
-            body_text,
-            keywords=("시작가", "판매가", "급매가", "가격", "₩", "원"),
-        )
-        comment_prices = [price for comment in comments for price in _all_prices(comment)]
-        sold_price = max(comment_prices) if comment_prices else None
+        leader_prices: list[int] = []
+        member_prices: list[int] = []
+        for comment in comments:
+            leader = re.search(r"@[^\s@]+\s+(\d{1,3})(?!\d)", comment)
+            if leader and 1 <= int(leader.group(1)) <= 100:
+                leader_prices.append(int(leader.group(1)) * 1_000)
+                continue
+            standalone = re.fullmatch(r"\s*(\d{1,3})\s*", comment)
+            if standalone and 1 <= int(standalone.group(1)) <= 100:
+                member_prices.append(int(standalone.group(1)) * 1_000)
+        sold_price = max(leader_prices) if leader_prices else max(member_prices, default=0) or None
+        is_sold = bool(sold_price or body_sold or comment_sold)
         if is_sold and sold_price is None and list_price > 0:
             sold_price = list_price
+        author_name = _extract_author(card)
+        photo_urls = _extract_photo_urls(card)
+        feature_tags = _band_feature_tags(body_text)
         posted_at = _extract_posted_at(card, now=anchor) or _iso(anchor)
         posts.append(
             BandMarketPost(
@@ -596,14 +703,18 @@ def parse_band_posts_html(
                 body_text=body_text,
                 brand=detect_brand(body_text),
                 size=detect_size(body_text),
-                gender_target=detect_gender(body_text),
+                gender_target=detect_gender(f"{body_text} {author_name}"),
                 category=detect_category(body_text),
                 list_price_krw=max(0, list_price),
                 comment_count=max(0, comment_count),
+                read_count=_extract_read_count(card),
+                author_name=author_name,
+                photo_urls=photo_urls,
+                feature_tags=feature_tags,
                 comments_summary=_normalize(comment_text)[:1_000],
                 is_sold=1 if is_sold else 0,
                 sold_price_krw=sold_price,
-                thumbnail_path=_extract_thumbnail(card),
+                thumbnail_path=_extract_thumbnail(card) or (photo_urls[0] if photo_urls else ""),
                 scraped_at=_iso(anchor),
             )
         )
@@ -688,7 +799,9 @@ def diagnose_unsold_posts(
         women_kids_over = (
             post.gender_target in {"WOMEN", "KIDS"} and price > 5_000
         )
-        if overpriced:
+        if post.read_count < 5:
+            reason = "노출부족"
+        elif overpriced:
             reason = "가격과다"
         elif women_kids_over:
             reason = "여성/아동 단가초과"
@@ -751,7 +864,26 @@ def _metadata_score(post: BandMarketPost, sku: Sku) -> float:
         else 0.0
     )
     size = 1.0 if post.size and normalize_size(post.size) == normalize_size(sku.size) else 0.0
-    return 0.40 * brand + 0.25 * category + 0.20 * gender + 0.15 * size
+    base = 0.40 * brand + 0.25 * category + 0.20 * gender + 0.15 * size
+    sku_text = " ".join(
+        (
+            sku.title,
+            sku.description,
+            sku.condition_grade,
+            str(sku.attributes.get("condition") or ""),
+            str(sku.attributes.get("material") or ""),
+        )
+    )
+    sku_features = set(_band_feature_tags(sku_text))
+    if not sku_features:
+        return base
+    total_weight = sum(_BAND_FEATURE_WEIGHTS[tag] for tag in sku_features)
+    matched_weight = sum(
+        _BAND_FEATURE_WEIGHTS[tag]
+        for tag in sku_features.intersection(post.feature_tags)
+    )
+    feature_score = matched_weight / total_weight if total_weight else 0.0
+    return 0.85 * base + 0.15 * feature_score
 
 
 def _fallback_price(sku: Sku) -> int:
@@ -1052,6 +1184,7 @@ class BandHistoryCollector:
         days: int = 60,
         max_posts: int = 1_500,
         *,
+        skip_existing_closed: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[BandMarketPost]:
         """Scroll the target band feed until five consecutive posts are older than the window."""
@@ -1060,6 +1193,8 @@ class BandHistoryCollector:
         posts: list[BandMarketPost] = []
         stale_streak = 0
         seen: dict[str, BandMarketPost] = {}
+        known: dict[str, BandMarketPost] = {}
+        closed_uids: set[str] = set()
         from nnos.channels.band.shell_band.band_session import DEFAULT_BAND_URL
 
         page = self._open_account_page("default", DEFAULT_BAND_URL)
@@ -1071,7 +1206,22 @@ class BandHistoryCollector:
                     is_own_post=False,
                     now=self._now(),
                 )
-                new_posts = [post for post in parsed if post.post_uid not in seen]
+                if skip_existing_closed:
+                    known.update(
+                        self.repo.get_posts_by_uids([post.post_uid for post in parsed])
+                    )
+                new_posts = []
+                for post in parsed:
+                    if post.post_uid in seen:
+                        continue
+                    previous = known.get(post.post_uid)
+                    if previous is not None and self._post_is_older_than(
+                        previous, self._now() - timedelta(hours=24)
+                    ) and (previous.is_sold or previous.comment_count == post.comment_count):
+                        seen[post.post_uid] = previous
+                        closed_uids.add(post.post_uid)
+                        continue
+                    new_posts.append(post)
                 if not new_posts and iteration > 0:
                     self._scroll(page)
                     continue
@@ -1085,8 +1235,12 @@ class BandHistoryCollector:
                                 for item in seen.values()
                                 if not self._post_is_older_than(item, cutoff)
                             ]
+                            active_posts = [
+                                item for item in posts[:max_posts]
+                                if item.post_uid not in closed_uids
+                            ]
                             return self._finalize(
-                                posts[: max_posts],
+                                active_posts,
                                 scope="FEED_60D",
                                 started_at=started_at,
                                 days=days,
@@ -1109,7 +1263,7 @@ class BandHistoryCollector:
             if not self._post_is_older_than(item, cutoff)
         ]
         return self._finalize(
-            posts[:max_posts],
+            [item for item in posts[:max_posts] if item.post_uid not in closed_uids],
             scope="FEED_60D",
             started_at=started_at,
             days=days,

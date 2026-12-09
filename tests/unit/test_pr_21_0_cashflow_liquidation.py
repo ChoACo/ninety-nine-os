@@ -11,7 +11,7 @@ import pytest
 from PyQt6.QtWidgets import QApplication
 
 from nnos.bootstrap import NnosRuntime
-from nnos.channels.base import MutationOutcome, SoldSignal
+from nnos.channels.base import SoldSignal
 from nnos.domain.entities import KST
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.hud.app import MissionControlWindow
@@ -368,7 +368,7 @@ def test_one_click_channeling_applies_bunjang_and_queues_band(
         assert sku.base_list_price_krw == 33_000
 
 
-def test_reconcile_band_sales_preserves_os_ledger_and_deletes_only_bunjang(
+def test_reconcile_band_sales_preserves_os_ledger_and_hides_only_bunjang(
     ledger_db: LedgerDatabase,
 ) -> None:
     sku_id = _create_sku(
@@ -474,52 +474,36 @@ def test_reconcile_band_sales_preserves_os_ledger_and_deletes_only_bunjang(
             self.scanned += 1
             return self.signals
 
-    class FakeBunjangAdapter:
-        account_id = "default"
-
-        def __init__(self) -> None:
-            self.deleted: list[str] = []
-
-        def delete_listings_remote_batch(self, batch):
-            outcomes = {}
-            for item in batch:
-                remote_id = str(item.remote_listing_id)
-                if remote_id == "999999":
-                    outcomes[item.listing_id] = (
-                        MutationOutcome.quarantine_reconcile(
-                            remote_listing_id=item.remote_listing_id,
-                            error_detail="원격 삭제 확인 실패",
-                        )
-                    )
-                    continue
-                self.deleted.append(remote_id)
-                outcomes[item.listing_id] = MutationOutcome.verified_ok(
-                    remote_listing_id=item.remote_listing_id
-                )
-            return outcomes
-
     band_default = FakeBandAdapter("default", signals_default)
     band_slot2 = FakeBandAdapter("slot2", signals_slot2)
-    bunjang = FakeBunjangAdapter()
+    hidden_calls: list[tuple[list[str], bool]] = []
+
+    def hide_batch(sku_ids: list[str], *, hidden: bool):
+        hidden_calls.append((list(sku_ids), hidden))
+        return {
+            "changed_sku_ids": [sku_id for sku_id in sku_ids if sku_id != fail_sku_id],
+            "failed": ([{"sku_id": fail_sku_id, "error": "숨김 확인 실패"}]
+                       if fail_sku_id in sku_ids else []),
+        }
+
     service = CashflowService(ledger_db)
 
-    result = service.reconcile_band_sales_and_delete_bunjang(
+    result = service.reconcile_band_sales_and_hide_bunjang(
         band_adapters=[band_default, band_slot2],
-        bunjang_adapters=[bunjang],
+        hide_callback=hide_batch,
     )
 
     assert result["band_sold_detected"] == 3
     assert set(result["os_marked_sold"]) == {sku_id, title_only_id, fail_sku_id}
-    assert result["bunjang_deleted"] == [sku_id]
-    assert len(result["bunjang_delete_failed"]) == 1
-    failed_entry = result["bunjang_delete_failed"][0]
+    assert result["bunjang_hidden"] == [sku_id, title_only_id]
+    assert len(result["bunjang_hide_failed"]) == 1
+    failed_entry = result["bunjang_hide_failed"][0]
     assert failed_entry["sku_id"] == fail_sku_id
-    assert failed_entry["remote_listing_id"] == "999999"
-    assert failed_entry["error"] == "원격 삭제 확인 실패"
+    assert failed_entry["error"] == "숨김 확인 실패"
     assert result["unmatched_signals"] == []
     assert band_default.scanned == 1
     assert band_slot2.scanned == 1
-    assert bunjang.deleted == ["123456"]
+    assert hidden_calls == [([sku_id, fail_sku_id, title_only_id], True)]
 
     skus = SkuRepository(ledger_db)
     sold = skus.get_sku(sku_id)
@@ -543,8 +527,8 @@ def test_reconcile_band_sales_preserves_os_ledger_and_deletes_only_bunjang(
     assert refreshed_title_band.listing_status is ListingStatus.SOLD_HERE
     refreshed_bunjang = listings.get_listing(bunjang_listing.listing_id)
     assert refreshed_bunjang is not None
-    assert refreshed_bunjang.listing_status is ListingStatus.DELISTED
-    assert refreshed_bunjang.delisted_at is not None
+    assert refreshed_bunjang.listing_status is ListingStatus.ACTIVE
+    assert refreshed_bunjang.delisted_at is None
 
     fail_band = skus.get_sku(fail_sku_id)
     assert fail_band is not None
@@ -556,8 +540,7 @@ def test_reconcile_band_sales_preserves_os_ledger_and_deletes_only_bunjang(
         fail_bunjang_listing.listing_id
     )
     assert refreshed_fail_bunjang is not None
-    assert refreshed_fail_bunjang.listing_status is ListingStatus.RECONCILE_REQUIRED
-    assert refreshed_fail_bunjang.error_detail == "원격 삭제 확인 실패"
+    assert refreshed_fail_bunjang.listing_status is ListingStatus.ACTIVE
 
 
 def test_high_end_and_expensive_mainstream_are_excluded_from_band(

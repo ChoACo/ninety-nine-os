@@ -60,6 +60,7 @@ from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.services.cashflow_service import pending_band_daily_sync_slot
 from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
@@ -158,6 +159,7 @@ class MissionControlWindow(QMainWindow):
         self._session_visible = False
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
+        self._band_daily_running = False
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self._latest_snapshot: MissionControlSnapshot | None = None
@@ -301,6 +303,7 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
+        self.cashflow.task_finished.connect(self._clear_band_daily_running)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
@@ -340,6 +343,11 @@ class MissionControlWindow(QMainWindow):
         self._auto_sync_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._auto_sync_timer.timeout.connect(self._run_auto_sync)
         self._configure_auto_sync(*self.dashboard.auto_sync_settings)
+        self._band_daily_check_timer = QTimer(self)
+        self._band_daily_check_timer.setInterval(60_000)
+        self._band_daily_check_timer.timeout.connect(self._check_band_daily_sync)
+        self._band_daily_check_timer.start()
+        QTimer.singleShot(10_000, self._check_band_daily_sync)
         self.view_model.refresh()
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
@@ -890,6 +898,30 @@ class MissionControlWindow(QMainWindow):
         task.completed.connect(self._finish_auto_sync)
         task.finished.connect(task.deleteLater)
         task.start()
+
+    def _check_band_daily_sync(self) -> None:
+        """Start the one-shot 21:30 KST slot or its single catch-up run."""
+        if self._runtime is None or self._band_daily_running or self._bunjang_task is not None:
+            return
+        if self.cashflow.has_running_task():
+            return
+        try:
+            with self._db.read_connection() as conn:
+                row = conn.execute(
+                    "SELECT last_planned_for_date FROM scheduler_checkpoints WHERE task_key = ?;",
+                    ("band_daily_sync_2130",),
+                ).fetchone()
+            last_completed = str(row["last_planned_for_date"] or "") if row else ""
+            if pending_band_daily_sync_slot(kst_now(), last_completed) is None:
+                return
+            self._band_daily_running = True
+            self.cashflow.run_band_daily_sync_and_learn(manual=False)
+        except Exception as exc:
+            self._band_daily_running = False
+            self._show_error(f"밴드 일일 동기화 시작 실패: {exc}")
+
+    def _clear_band_daily_running(self) -> None:
+        self._band_daily_running = False
 
     def _finish_auto_sync(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None

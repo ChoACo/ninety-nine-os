@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from nnos.channels.base import MutationOutcome
 from nnos.domain.entities import KST, Sku
 from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.hud.widgets.band_sold_match_dialog import BandSoldMatchDialog
@@ -63,6 +62,7 @@ def _post(
         is_sold=int(is_sold),
         sold_price_krw=price if is_sold else None,
         visual_embedding=embedding,
+        read_count=12,
     )
 
 
@@ -163,7 +163,7 @@ def test_comparison_dialog_high_checked_medium_unchecked(qapp: QApplication) -> 
     assert dialog.selected_candidates() == []
 
 
-def test_only_confirmed_candidates_mark_sold_and_delete_bunjang(
+def test_only_confirmed_candidates_mark_sold_and_hide_bunjang(
     ledger_db: LedgerDatabase,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
@@ -211,30 +211,20 @@ def test_only_confirmed_candidates_mark_sold_and_delete_bunjang(
         listing_status=ListingStatus.ACTIVE,
     )
 
-    class Adapter:
-        account_id = "default"
-        deleted: list[str] = []
-
-        def delete_listings_remote_batch(self, listings):
-            self.deleted.extend(item.sku_id for item in listings)
-            return {
-                item.listing_id: MutationOutcome(
-                    succeeded=True,
-                    verified=True,
-                    remote_listing_id=item.remote_listing_id,
-                )
-                for item in listings
-            }
-
-    adapter = Adapter()
-
     class Registry:
         def list_by_channel(self, channel):
-            return [adapter] if channel == ChannelCode.BUNJANG else []
+            return []
 
     runtime = object.__new__(CashflowServiceMixin)
     runtime.db = ledger_db
     runtime.channel_registry = Registry()
+    hidden_calls = []
+
+    def set_hidden(sku_ids, *, hidden):
+        hidden_calls.append((list(sku_ids), hidden))
+        return {"changed_sku_ids": list(sku_ids), "failed": []}
+
+    runtime.set_bunjang_hidden_batch = set_hidden
     candidate = BandSoldMatchCandidate(
         sku_id=first.sku_id,
         sku_title="확인 상품",
@@ -266,8 +256,8 @@ def test_only_confirmed_candidates_mark_sold_and_delete_bunjang(
     result = selected_results[0]
 
     assert result["os_marked_sold"] == [first.sku_id]
-    assert result["bunjang_deleted"] == [first.sku_id]
-    assert adapter.deleted == [first.sku_id]
+    assert result["bunjang_hidden"] == [first.sku_id]
+    assert hidden_calls == [([first.sku_id], True)]
     sold_sku = SkuRepository(ledger_db).get_sku(first.sku_id)
     unchecked_sku = SkuRepository(ledger_db).get_sku(second.sku_id)
     assert sold_sku is not None
@@ -277,7 +267,7 @@ def test_only_confirmed_candidates_mark_sold_and_delete_bunjang(
     assert sold_sku.sold_account_id == "slot2"
     assert (
         listing_repo.get_listing(first_listing.listing_id).listing_status
-        == ListingStatus.DELISTED
+        == ListingStatus.ACTIVE
     )
     assert (
         listing_repo.get_listing(second_listing.listing_id).listing_status

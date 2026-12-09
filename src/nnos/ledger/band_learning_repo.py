@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -42,6 +43,10 @@ class BandMarketPost:
     visual_embedding: bytes | np.ndarray | None = None
     embedding_dim: int = 0
     scraped_at: str = ""
+    read_count: int = 0
+    author_name: str = ""
+    photo_urls: tuple[str, ...] = ()
+    feature_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +173,10 @@ def _coerce_post(item: BandMarketPost | Mapping[str, object]) -> BandMarketPost:
         visual_embedding=item.get("visual_embedding"),  # type: ignore[arg-type]
         embedding_dim=max(0, _as_int(item.get("embedding_dim"))),
         scraped_at=_as_iso(item.get("scraped_at")),
+        read_count=max(0, _as_int(item.get("read_count"))),
+        author_name=_as_text(item.get("author_name")),
+        photo_urls=tuple(str(value) for value in item.get("photo_urls", ()) if value),
+        feature_tags=tuple(str(value) for value in item.get("feature_tags", ()) if value),
     )
 
 
@@ -202,6 +211,10 @@ def _post_from_row(row: Any) -> BandMarketPost:
         ),
         embedding_dim=int(row["embedding_dim"]),
         scraped_at=str(row["scraped_at"]),
+        read_count=int(row["read_count"]),
+        author_name=str(row["author_name"]),
+        photo_urls=tuple(json.loads(str(row["photo_urls_json"] or "[]"))),
+        feature_tags=tuple(json.loads(str(row["feature_tags_json"] or "[]"))),
     )
 
 
@@ -279,6 +292,10 @@ class BandLearningRepository:
                     blob,
                     dim if blob is not None else max(0, int(post.embedding_dim)),
                     post.scraped_at or kst_now_iso(),
+                    max(0, int(post.read_count)),
+                    post.author_name,
+                    json.dumps(list(post.photo_urls), ensure_ascii=False),
+                    json.dumps(list(post.feature_tags), ensure_ascii=False),
                 )
             )
         if not rows:
@@ -291,8 +308,9 @@ class BandLearningRepository:
                     posted_at, body_text, brand, size, gender_target, category,
                     list_price_krw, comment_count, comments_summary, is_sold,
                     sold_price_krw, unsold_reason, thumbnail_path,
-                    visual_embedding, embedding_dim, scraped_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    visual_embedding, embedding_dim, scraped_at, read_count,
+                    author_name, photo_urls_json, feature_tags_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(post_uid) DO UPDATE SET
                     band_id = excluded.band_id,
                     account_id = excluded.account_id,
@@ -305,7 +323,7 @@ class BandLearningRepository:
                     gender_target = excluded.gender_target,
                     category = excluded.category,
                     list_price_krw = excluded.list_price_krw,
-                    comment_count = MAX(band_market_posts.comment_count, excluded.comment_count),
+                    comment_count = excluded.comment_count,
                     comments_summary = COALESCE(
                         NULLIF(excluded.comments_summary, ''),
                         comments_summary
@@ -336,7 +354,15 @@ class BandLearningRepository:
                         THEN excluded.embedding_dim
                         ELSE band_market_posts.embedding_dim
                     END,
-                    scraped_at = excluded.scraped_at;
+                    scraped_at = excluded.scraped_at,
+                    read_count = excluded.read_count,
+                    author_name = COALESCE(NULLIF(excluded.author_name, ''), author_name),
+                    photo_urls_json = COALESCE(
+                        NULLIF(excluded.photo_urls_json, '[]'), photo_urls_json
+                    ),
+                    feature_tags_json = COALESCE(
+                        NULLIF(excluded.feature_tags_json, '[]'), feature_tags_json
+                    );
                 """,
                 rows,
             )
@@ -371,6 +397,19 @@ class BandLearningRepository:
             ).fetchall()
         return [_post_from_row(row) for row in rows]
 
+    def get_posts_by_uids(self, post_uids: Sequence[str]) -> dict[str, BandMarketPost]:
+        """Load a bounded set of known posts for incremental de-duplication."""
+        keys = list(dict.fromkeys(str(value) for value in post_uids if value))
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM band_market_posts WHERE post_uid IN ({placeholders});",
+                tuple(keys),
+            ).fetchall()
+        return {str(row["post_uid"]): _post_from_row(row) for row in rows}
+
     def load_visual_index(
         self,
         days: int = 60,
@@ -387,9 +426,10 @@ class BandLearningRepository:
                 """
                 SELECT post_uid, post_url, posted_at, account_id, is_own_post,
                        body_text, brand, size, gender_target, category,
-                       list_price_krw, comment_count, comments_summary, is_sold,
-                       sold_price_krw, unsold_reason, thumbnail_path,
-                       visual_embedding, embedding_dim
+                        list_price_krw, comment_count, comments_summary, is_sold,
+                        sold_price_krw, unsold_reason, thumbnail_path,
+                        visual_embedding, embedding_dim, read_count,
+                        author_name, photo_urls_json, feature_tags_json
                 FROM band_market_posts
                 WHERE posted_at >= ? AND visual_embedding IS NOT NULL
                 ORDER BY posted_at DESC, post_uid ASC;

@@ -65,12 +65,12 @@ class BandSoldMatchDialog(QDialog):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        title = QLabel("밴드 판매 감지 후보 — 직접 확인한 항목만 OS SOLD 및 번개 삭제")
+        title = QLabel("밴드 판매 감지 후보 — 확인한 항목만 OS 판매완료 및 번개 숨김")
         title.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {ERROR};")
         root.addWidget(title)
         note = QLabel(
-            "HIGH는 기본 선택, MEDIUM은 기본 해제입니다. 체크된 행만 실행되며 "
-            "밴드 게시물은 수정·삭제하지 않습니다."
+            "HIGH는 기본 선택, MEDIUM은 기본 해제입니다. 체크된 행만 처리하며 "
+            "밴드 게시물은 읽기 전용이고 번개 상품은 삭제하지 않고 숨깁니다."
         )
         note.setStyleSheet(f"color: {MUTED};")
         root.addWidget(note)
@@ -95,7 +95,7 @@ class BandSoldMatchDialog(QDialog):
         select_none.clicked.connect(lambda: self._set_all(False))
         footer.addWidget(select_none)
         footer.addStretch(1)
-        self.execute_button = QPushButton("확인한 판매 처리")
+        self.execute_button = QPushButton("선택 항목 OS 판매완료 + 번개장터 숨김 처리")
         self.execute_button.setStyleSheet(
             f"background-color: {ERROR}; color: white; font-weight: 800; padding: 8px 14px;"
         )
@@ -168,7 +168,7 @@ class BandSoldMatchDialog(QDialog):
         answer = QMessageBox.question(
             self,
             "판매 완료 처리 확인",
-            f"선택한 {len(selected)}건을 OS SOLD 처리하고 연결된 번개 상품을 원격 삭제합니다.\n"
+            f"선택한 {len(selected)}건을 OS 판매완료 처리하고 연결된 번개 상품을 숨김 처리합니다.\n"
             "밴드 게시물은 변경하지 않습니다. 진행할까요?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
