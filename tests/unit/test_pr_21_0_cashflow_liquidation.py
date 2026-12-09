@@ -839,6 +839,7 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         window.cashflow_nav_button.click()
         qapp.processEvents()  # type: ignore[attr-defined]
         assert window.stack.currentWidget() is window.cashflow
+        window.cashflow.reload(sync=True)
         assert window.cashflow.table.rowCount() == 1
         assert window.cashflow.table.columnCount() == 16
         assert window.cashflow.table.item(0, 1).text() == sku_id

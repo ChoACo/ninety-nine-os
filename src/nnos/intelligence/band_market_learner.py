@@ -815,6 +815,8 @@ class BandLearnedPricer:
         self._cache_days = 0
         self._cache_posts: list[BandMarketPost] = []
         self._cache_vectors: dict[str, np.ndarray] = {}
+        self._sku_vectors: dict[str, np.ndarray] = {}
+        self._loaded_sku_ids: set[str] = set()
 
     def _now(self) -> datetime:
         return _as_kst(self._clock())
@@ -823,6 +825,8 @@ class BandLearnedPricer:
         self._cache_at = None
         self._cache_posts = []
         self._cache_vectors = {}
+        self._sku_vectors = {}
+        self._loaded_sku_ids = set()
 
     def _load_samples(self, days: int) -> tuple[list[BandMarketPost], dict[str, np.ndarray]]:
         now = self._now()
@@ -845,6 +849,59 @@ class BandLearnedPricer:
         self._cache_vectors = vectors
         return posts, vectors
 
+    def _load_sku_vectors(self, sku_ids: Iterable[str]) -> None:
+        requested = {
+            str(sku_id).strip()
+            for sku_id in sku_ids
+            if str(sku_id).strip() and str(sku_id).strip() not in self._loaded_sku_ids
+        }
+        if not requested:
+            return
+        ordered_ids = sorted(requested)
+        loaded: dict[str, np.ndarray] = {}
+        try:
+            with self.db.read_connection() as conn:
+                for offset in range(0, len(ordered_ids), 400):
+                    batch = ordered_ids[offset : offset + 400]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"""
+                        SELECT sku_id, vector_dim, front_embedding_f16
+                        FROM sku_embeddings
+                        WHERE sku_id IN ({placeholders});
+                        """,
+                        tuple(batch),
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            dimension = int(row["vector_dim"])
+                            blob = bytes(row["front_embedding_f16"])
+                            if dimension <= 0 or len(blob) != dimension * 2:
+                                continue
+                            vector = np.frombuffer(blob, dtype=np.float16).astype(
+                                np.float32
+                            )
+                            if vector.size != dimension or not np.isfinite(vector).all():
+                                continue
+                            norm = float(np.linalg.norm(vector))
+                            if norm > 0:
+                                vector /= norm
+                                loaded[str(row["sku_id"])] = vector
+                        except (TypeError, ValueError, OverflowError):
+                            logger.info(
+                                "Skipping malformed cached SKU embedding for %s",
+                                row["sku_id"],
+                            )
+        except Exception:
+            logger.info("Cached SKU embeddings unavailable", exc_info=True)
+        self._sku_vectors.update(loaded)
+        self._loaded_sku_ids.update(requested)
+
+    def prepare(self, skus: Iterable[Sku], *, days: int = 60) -> None:
+        """Warm history and saved visual vectors before pricing a SKU batch."""
+        self._load_samples(max(1, int(days)))
+        self._load_sku_vectors(sku.sku_id for sku in skus)
+
     def recommend(
         self,
         sku: Sku,
@@ -853,34 +910,16 @@ class BandLearnedPricer:
         min_price_krw: int = 3_000,
         max_price_krw: int = 20_000,
         days: int = 60,
+        allow_live_embedding: bool = False,
     ) -> BandPriceRecommendation:
         """Return the learned price, or the shell baseline when history is sparse."""
-        del current_price_krw
+        del current_price_krw, allow_live_embedding
         minimum = max(0, int(min_price_krw))
         maximum = max(minimum, int(max_price_krw))
         posts, vectors = self._load_samples(max(1, int(days)))
-        sku_vector: np.ndarray | None = None
-        if vectors:
-            image_path = _sku_image_path(self.db, sku)
-            if image_path is not None:
-                embedder = self._embedder or LocalSiglipVisualEmbedder()
-                try:
-                    with Image.open(image_path) as image:
-                        result = embedder.embed_images([image.convert("RGB")])
-                    if getattr(result, "ndim", 0) == 2 and result.shape[0] == 1:
-                        vector = np.asarray(result[0], dtype=np.float32)
-                        norm = float(np.linalg.norm(vector))
-                        if norm > 0:
-                            sku_vector = vector / norm
-                except Exception as exc:
-                    logger.info("Learned pricer image embedding skipped: %s", exc)
-                finally:
-                    unload = getattr(embedder, "unload", None)
-                    if callable(unload):
-                        try:
-                            unload()
-                        except Exception:
-                            logger.debug("Visual embedder unload failed", exc_info=True)
+        if sku.sku_id not in self._loaded_sku_ids:
+            self._load_sku_vectors((sku.sku_id,))
+        sku_vector = self._sku_vectors.get(sku.sku_id)
 
         scored: list[tuple[float, BandMarketPost]] = []
         for post in posts:

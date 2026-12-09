@@ -714,6 +714,8 @@ class CashflowService:
         policy: CashflowPolicy,
         now: datetime,
         cutoff: str | None,
+        *,
+        learned_pricer: Any | None = None,
     ) -> CashflowCandidate | None:
         attributes = sku.attributes
         if _is_excluded_attribute(attributes.get("cashflow_excluded")):
@@ -812,7 +814,7 @@ class CashflowService:
             age_days=age_days,
             views=views,
             likes=likes,
-            learned_pricer=self._get_band_learned_pricer(),
+            learned_pricer=learned_pricer,
         )
         auction_bp = max(
             0, min(10_000, int(round(float(policy.band_auction_ratio) * 10_000)))
@@ -924,9 +926,24 @@ class CashflowService:
         active_policy = policy or CashflowPolicy()
         now = self._now()
         cutoff = self._resolved_cutoff(active_policy, now)
+        learned_pricer = self._get_band_learned_pricer()
+        skus = self._load_skus()
+        prepare = getattr(learned_pricer, "prepare", None)
+        if callable(prepare):
+            try:
+                prepare(skus, days=60)
+            except Exception:
+                # BAND learning is advisory; keep liquidation listing available.
+                pass
         candidates: list[CashflowCandidate] = []
-        for sku in self._load_skus():
-            candidate = self._build_candidate(sku, active_policy, now, cutoff)
+        for sku in skus:
+            candidate = self._build_candidate(
+                sku,
+                active_policy,
+                now,
+                cutoff,
+                learned_pricer=learned_pricer,
+            )
             if candidate is None:
                 continue
             if not self._preset_matches(candidate, preset):

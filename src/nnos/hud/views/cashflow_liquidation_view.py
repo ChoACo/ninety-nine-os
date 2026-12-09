@@ -108,6 +108,32 @@ class _CashflowTask(QThread):
             self.completed.emit(True, result)
 
 
+class _CashflowLoadWorker(QThread):
+    """Load liquidation candidates without blocking the HUD thread."""
+
+    completed = pyqtSignal(int, bool, object, arguments=())
+
+    def __init__(
+        self,
+        generation: int,
+        operation: Callable[[], object],
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._generation = generation
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation()
+        except Exception as exc:
+            self.completed.emit(
+                self._generation, False, f"{type(exc).__name__}: {exc}"
+            )
+        else:
+            self.completed.emit(self._generation, True, result)
+
+
 class CashflowLiquidationView(QWidget):
     """Tiered urgent-sale pricing plus one-click multi-channel liquidation."""
 
@@ -133,6 +159,9 @@ class CashflowLiquidationView(QWidget):
         self._preset = "ALL_EXISTING"
         self._updating_table = False
         self._task: _CashflowTask | None = None
+        self._load_worker: _CashflowLoadWorker | None = None
+        self._load_generation = 0
+        self._pending_load: tuple[str, CashflowPolicy] | None = None
         self._task_handler: ResultHandler | None = None
         self._pending_band_match_candidates: list[object] | None = None
         self.setStyleSheet(DARK_MONOCHROME_QSS)
@@ -433,9 +462,27 @@ class CashflowLiquidationView(QWidget):
         self.table.setWordWrap(False)
         self.table.setShowGrid(False)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(_COL_TITLE, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
+        for column, width in {
+            _COL_CHECK: 34,
+            _COL_SKU: 95,
+            _COL_BRAND: 95,
+            _COL_SIZE: 60,
+            _COL_TIER: 64,
+            _COL_COST: 76,
+            _COL_WEIGHT_COST: 96,
+            _COL_CURRENT: 80,
+            _COL_BUNJANG: 82,
+            _COL_BAND: 82,
+            _COL_FLOOR: 76,
+            _COL_LIQUIDITY: 52,
+            _COL_CHANNELS: 78,
+            _COL_PROFIT: 86,
+            _COL_RATIONALE: 180,
+        }.items():
+            self.table.setColumnWidth(column, width)
         self.table.cellChanged.connect(self._on_cell_changed)
         return self.table
 
@@ -558,24 +605,81 @@ class CashflowLiquidationView(QWidget):
         self.reload()
 
     # -------------------------------------------------------------- loading
-    def reload(self) -> None:
+    def reload(self, *, sync: bool = False) -> None:
         if self.has_running_task():
             return
-        self._load_candidates()
+        request = (self._preset, self.current_policy())
+        if sync:
+            self._load_generation += 1
+            self._pending_load = None
+            if self._load_worker is not None and self._load_worker.isRunning():
+                self._load_worker.wait()
+            self._load_worker = None
+            self._load_candidates(*request)
+            return
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self._pending_load = request
+            return
+        self._start_candidate_load(*request)
 
     def _reload_after_task(self) -> None:
-        self._load_candidates()
+        self.reload()
 
-    def _load_candidates(self) -> None:
-        policy = self.current_policy()
+    def _fetch_candidates(
+        self, preset: str, policy: CashflowPolicy
+    ) -> Sequence[CashflowCandidate]:
         lister = getattr(self._runtime, "list_cashflow_candidates", None)
+        if callable(lister):
+            return lister(preset, policy)
+        return self._service.list_candidates(preset, policy)
+
+    def _start_candidate_load(self, preset: str, policy: CashflowPolicy) -> None:
+        self._load_generation += 1
+        generation = self._load_generation
+        worker = _CashflowLoadWorker(
+            generation,
+            lambda: self._fetch_candidates(preset, policy),
+            self,
+        )
+        worker.completed.connect(self._on_candidates_loaded)
+        worker.finished.connect(worker.deleteLater)
+        self._load_worker = worker
+        worker.start()
+
+    def _on_candidates_loaded(
+        self, generation: int, succeeded: bool, result: object
+    ) -> None:
+        if generation != self._load_generation:
+            return
+        self._load_worker = None
+        pending = self._pending_load
+        self._pending_load = None
+        if pending is not None:
+            self._start_candidate_load(*pending)
+            return
+        if succeeded:
+            candidates = result
+        else:
+            self.status_message.emit(f"급매 후보 조회 실패: {result}")
+            candidates = []
+        self._set_candidates(candidates)
+
+    def _load_candidates(
+        self,
+        preset: str | None = None,
+        policy: CashflowPolicy | None = None,
+    ) -> None:
+        selected_preset = preset or self._preset
+        selected_policy = policy or self.current_policy()
         try:
-            if callable(lister):
-                candidates = lister(self._preset, policy)
-            else:
-                candidates = self._service.list_candidates(self._preset, policy)
+            candidates = self._fetch_candidates(selected_preset, selected_policy)
         except Exception as exc:
             self.status_message.emit(f"급매 후보 조회 실패: {exc}")
+            candidates = []
+        self._set_candidates(candidates)
+
+    def _set_candidates(self, candidates: object) -> None:
+        if not isinstance(candidates, Sequence):
             candidates = []
         self._candidates = candidates
         self._candidate_by_id = {item.sku_id: item for item in candidates}
@@ -591,16 +695,28 @@ class CashflowLiquidationView(QWidget):
         self._update_kpis()
 
     def _render_table(self) -> None:
+        policy = self.current_policy()
         self._updating_table = True
+        updates_enabled = self.table.updatesEnabled()
+        signals_blocked = self.table.signalsBlocked()
+        sorting_enabled = self.table.isSortingEnabled()
         try:
+            self.table.setUpdatesEnabled(False)
+            self.table.blockSignals(True)
+            self.table.setSortingEnabled(False)
             self.table.setRowCount(0)
             self.table.setRowCount(len(self._candidates))
             for row, candidate in enumerate(self._candidates):
-                self._render_row(row, candidate)
+                self._render_row(row, candidate, policy=policy)
         finally:
+            self.table.setSortingEnabled(sorting_enabled)
+            self.table.blockSignals(signals_blocked)
+            self.table.setUpdatesEnabled(updates_enabled)
             self._updating_table = False
 
-    def _render_row(self, row: int, candidate: CashflowCandidate) -> None:
+    def _render_row(
+        self, row: int, candidate: CashflowCandidate, *, policy: CashflowPolicy
+    ) -> None:
         check = QTableWidgetItem()
         check.setFlags(
             Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
@@ -656,7 +772,7 @@ class CashflowLiquidationView(QWidget):
             if column == _COL_WEIGHT_COST:
                 item.setToolTip(
                     "실사입가가 없으면 추정무게 × "
-                    f"{self.current_policy().cost_per_kg_krw:,}원/kg으로 자동 산출합니다."
+                    f"{policy.cost_per_kg_krw:,}원/kg으로 자동 산출합니다."
                 )
             if column == _COL_FLOOR:
                 item.setToolTip(
