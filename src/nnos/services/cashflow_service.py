@@ -751,11 +751,24 @@ class CashflowService:
         if cutoff and reference_date and reference_date > cutoff:
             return None
 
-        current_price = (
-            sku.base_list_price_krw
-            if sku.base_list_price_krw > 0
-            else max(0, sku.band_list_price_krw)
+        cashflow_backup = attributes.get("cashflow_backup")
+        backup_price = (
+            cashflow_backup.get("base_list_price_krw")
+            if isinstance(cashflow_backup, Mapping)
+            else None
         )
+        if (
+            isinstance(backup_price, int)
+            and not isinstance(backup_price, bool)
+            and backup_price > 0
+        ):
+            current_price = backup_price
+        else:
+            current_price = (
+                sku.base_list_price_krw
+                if sku.base_list_price_krw > 0
+                else max(0, sku.band_list_price_krw)
+            )
         cost = max(0, int(sku.sourcing_cost_krw))
         cost_known = cost > 0
         min_margin = int(policy.min_margin_krw)
@@ -1516,19 +1529,27 @@ class CashflowService:
                     continue
 
                 attributes = dict(sku.attributes)
-                if not isinstance(attributes.get("cashflow_backup"), Mapping):
+                backup = attributes.get("cashflow_backup")
+                if not isinstance(backup, Mapping):
                     attributes["cashflow_backup"] = {
                         "base_list_price_krw": sku.base_list_price_krw,
                         "title": sku.title,
                         "description": sku.description,
                         "saved_at": now.isoformat(timespec="seconds"),
                     }
+                    backup = attributes["cashflow_backup"]
+                base_title = backup.get("title")
+                if not isinstance(base_title, str):
+                    base_title = sku.title
+                base_description = backup.get("description")
+                if not isinstance(base_description, str):
+                    base_description = sku.description
                 title = (
-                    _bunjang_title_with_same_day_tag(sku.title)
+                    _bunjang_title_with_same_day_tag(base_title)
                     if add_same_day_tag
-                    else sku.title
+                    else base_title
                 )
-                description = sku.description
+                description = base_description
                 if (
                     add_bundle_notice
                     and URGENT_SALE_NOTICE not in description

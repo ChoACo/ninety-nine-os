@@ -785,6 +785,33 @@ class ProshopEditMixin(ProshopCommonMixin):
                     if not pending:
                         continue
                     page_save_attempted = False
+
+                    def recover_manage_edit_mode(
+                        cause: Exception, edit_status_label: str = status_label
+                    ) -> Any:
+                        last_error = cause
+                        for _retry in range(2):
+                            try:
+                                page.goto(BUNJANG_MANAGE_URL)
+                                recovered_columns = self._open_proshop_edit_mode(
+                                    page, edit_status_label
+                                )
+                                if recovered_columns is None:
+                                    recovered_columns = self._ensure_proshop_edit_mode(
+                                        page, edit_status_label
+                                    )
+                                if recovered_columns is None:
+                                    raise RuntimeError(
+                                        "프로상점 편집모드 재진입 결과가 비어 있습니다."
+                                    )
+                                return recovered_columns
+                            except Exception as recovery_exc:
+                                last_error = recovery_exc
+                        raise RuntimeError(
+                            "프로상점 페이지 전환 오류 후 2회 재진입에 실패했습니다. "
+                            f"(원인: {cause}; 마지막 오류: {last_error})"
+                        ) from last_error
+
                     try:
                         # Select the actual all-status option exactly once. It
                         # exposes hidden and visible products in one PID scan.
@@ -815,7 +842,6 @@ class ProshopEditMixin(ProshopCommonMixin):
                         title_search_index = 0
                         title_search_active = bool(title_searches)
                         pagination_steps = 0
-                        page_reentry_retry_used = False
                         page_save_restarts = 0
                         empty_page_restores = 0
                         if len(pending) > PROSHOP_TITLE_SEARCH_MAX_ITEMS:
@@ -883,9 +909,12 @@ class ProshopEditMixin(ProshopCommonMixin):
                                         "비어 있습니다."
                                     )
                                 empty_page_restores += 1
-                                columns = self._ensure_proshop_edit_mode(
-                                    page, status_label
-                                )
+                                try:
+                                    columns = self._ensure_proshop_edit_mode(
+                                        page, status_label
+                                    )
+                                except Exception as transition_exc:
+                                    columns = recover_manage_edit_mode(transition_exc)
                                 previous_signature = None
                                 continue
                             empty_page_restores = 0
@@ -1136,9 +1165,22 @@ class ProshopEditMixin(ProshopCommonMixin):
                                     page_save_attempted = False
                                     break
                                 if changed_page_items:
-                                    columns = self._ensure_proshop_edit_mode(
-                                        page, status_label
-                                    )
+                                    page_save_attempted = False
+                                    try:
+                                        columns = self._ensure_proshop_edit_mode(
+                                            page, status_label
+                                        )
+                                    except Exception as transition_exc:
+                                        columns = recover_manage_edit_mode(
+                                            transition_exc
+                                        )
+                                        previous_signature = None
+                                        title_search_pids = {}
+                                        title_searches = []
+                                        title_search_index = 0
+                                        title_search_active = False
+                                        pagination_steps = 0
+                                        continue
                                     previous_signature = None
                                 page_save_attempted = False
 
@@ -1151,20 +1193,7 @@ class ProshopEditMixin(ProshopCommonMixin):
                             try:
                                 self._advance_manage_page(page, counter_text)
                             except Exception as navigation_exc:
-                                if page_reentry_retry_used:
-                                    raise RuntimeError(
-                                        "프로상점 다음 페이지 진입이 재시도 후에도 "
-                                        f"실패했습니다: {navigation_exc}"
-                                    ) from navigation_exc
-                                page_reentry_retry_used = True
-                                columns = self._open_proshop_edit_mode(
-                                    page, status_label
-                                )
-                                if columns is None:
-                                    raise RuntimeError(
-                                        "다음 페이지 진입 실패 후 편집모드 재진입 결과가 "
-                                        "비어 있습니다."
-                                    ) from navigation_exc
+                                columns = recover_manage_edit_mode(navigation_exc)
                                 previous_signature = None
                                 title_search_pids = {}
                                 title_searches = []
@@ -1172,7 +1201,6 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 title_search_active = False
                                 pagination_steps = 0
                                 continue
-                            page_reentry_retry_used = False
                             pagination_steps += 1
                             if pagination_steps >= MAX_MANAGE_PAGES:
                                 raise RuntimeError(

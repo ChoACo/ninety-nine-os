@@ -322,6 +322,42 @@ def test_bunjang_backup_restore_dedupes_same_day_tag(
     assert back.attributes["bunjang_sync_dirty"] is True
 
 
+def test_bunjang_urgent_price_reuses_original_backup_cost_on_reapply(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "urgent-idempotent",
+        title="오리지널 상품명",
+        description="오리지널 설명",
+        base_list_price_krw=100_000,
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    service = CashflowService(ledger_db)
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+
+    original = service.list_candidates("ALL_EXISTING", policy)[0]
+    first = service.apply_bunjang_urgent_prices([original])
+    first_backup = dict(
+        SkuRepository(ledger_db).get_sku(sku_id).attributes["cashflow_backup"]
+    )
+    after_first = service.list_candidates("ALL_EXISTING", policy)[0]
+    second = service.apply_bunjang_urgent_prices([after_first])
+    after_second = service.list_candidates("ALL_EXISTING", policy)[0]
+
+    assert first["applied_count"] == second["applied_count"] == 1
+    assert after_first.current_price_krw == 100_000
+    assert after_second.current_price_krw == 100_000
+    assert after_second.recommended_bunjang_price_krw == (
+        after_first.recommended_bunjang_price_krw
+    )
+    boosted = SkuRepository(ledger_db).get_sku(sku_id)
+    assert boosted is not None
+    assert boosted.base_list_price_krw == after_first.recommended_bunjang_price_krw
+    assert boosted.attributes["cashflow_backup"] == first_backup
+    assert first_backup["base_list_price_krw"] == 100_000
+
+
 def test_bunjang_same_day_title_is_word_trimmed_to_40_characters(
     ledger_db: LedgerDatabase,
 ) -> None:
@@ -465,6 +501,32 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
     assert scheduled.date().isoformat() == "2026-12-10"
     assert scheduled.hour == 10
     assert scheduled.minute % 10 == 0
+
+
+def test_band_reservations_accept_progress_callback(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "band-progress-callback",
+        sourcing_cost_krw=10_000,
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    progress_reports: list[tuple[int, int, str]] = []
+
+    result = CashflowService(ledger_db).enqueue_band_channeling_reservations(
+        [sku_id],
+        policy=CashflowPolicy(exclude_new_sourcing=False),
+        now_kst=datetime(2026, 12, 9, 9, 0, tzinfo=KST),
+        progress_callback=lambda current, total, label: progress_reports.append(
+            (current, total, label)
+        ),
+    )
+
+    assert result["queued_count"] == 1
+    assert progress_reports
+    assert progress_reports[-1][:2] == (1, 1)
 
 
 def test_one_click_channeling_applies_bunjang_and_queues_band(
