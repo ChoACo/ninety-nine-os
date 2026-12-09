@@ -321,6 +321,7 @@ def test_bunjang_backup_restore_dedupes_same_day_tag(
     assert back.description == "오리지널 설명"
     assert back.base_list_price_krw == 50_000
     assert back.attributes["bunjang_sync_dirty"] is True
+    assert "cashflow_bunjang_state" not in back.attributes
 
 
 def test_bunjang_urgent_price_reuses_original_backup_cost_on_reapply(
@@ -357,6 +358,132 @@ def test_bunjang_urgent_price_reuses_original_backup_cost_on_reapply(
     assert boosted.base_list_price_krw == after_first.recommended_bunjang_price_krw
     assert boosted.attributes["cashflow_backup"] == first_backup
     assert first_backup["base_list_price_krw"] == 100_000
+
+
+def test_bunjang_same_day_reapply_does_not_mark_down_twice(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "same-day-rotation",
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "NON_MAINSTREAM",
+            "season_status": "OFF_SEASON",
+            "bunjang_views": 0,
+            "bunjang_likes": 0,
+        },
+    )
+    now = [datetime(2026, 12, 10, 10, 0, tzinfo=KST)]
+    service = CashflowService(ledger_db, clock=lambda: now[0])
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+    first_candidate = service.list_candidates("ALL_EXISTING", policy)[0]
+    first_price = first_candidate.recommended_bunjang_price_krw
+    assert first_price is not None
+
+    first = service.apply_bunjang_urgent_prices([first_candidate], policy=policy)
+    same_day_candidate = service.list_candidates("ALL_EXISTING", policy)[0]
+    same_day = service.apply_bunjang_urgent_prices(
+        [same_day_candidate], policy=policy
+    )
+    refreshed = service.list_candidates("ALL_EXISTING", policy)[0]
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+
+    assert first["applied_count"] == same_day["applied_count"] == 1
+    assert refreshed.recommended_bunjang_price_krw == first_price
+    assert "오늘 반영됨" in refreshed.ai_price_rationale
+    assert refreshed.unsold_urgent_days == 0
+    assert refreshed.urgent_round == 1
+    assert sku is not None
+    assert sku.base_list_price_krw == first_price
+    state = sku.attributes["cashflow_bunjang_state"]
+    assert state["first_applied_date"] == "2026-12-10"
+    assert state["last_applied_date"] == "2026-12-10"
+    assert state["last_applied_price_krw"] == first_price
+    assert state["rounds"] == 1
+
+
+def test_bunjang_unsold_repricing_increases_daily_markdown(
+    ledger_db: LedgerDatabase,
+) -> None:
+    _create_sku(
+        ledger_db,
+        "daily-rotation",
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "NON_MAINSTREAM",
+            "season_status": "OFF_SEASON",
+            "bunjang_views": 0,
+            "bunjang_likes": 0,
+        },
+    )
+    now = [datetime(2026, 12, 10, 10, 0, tzinfo=KST)]
+    service = CashflowService(ledger_db, clock=lambda: now[0])
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+    first = service.list_candidates("ALL_EXISTING", policy)[0]
+    service.apply_bunjang_urgent_prices([first], policy=policy)
+
+    now[0] += timedelta(days=1)
+    day_one = service.list_candidates("ALL_EXISTING", policy)[0]
+    assert day_one.unsold_urgent_days == 1
+    assert day_one.recommended_bunjang_price_krw < first.recommended_bunjang_price_krw
+    assert "재급매 1일차(추가 -4%p)" in day_one.ai_price_rationale
+    service.apply_bunjang_urgent_prices([day_one], policy=policy)
+
+    now[0] += timedelta(days=1)
+    day_two = service.list_candidates("ALL_EXISTING", policy)[0]
+    assert day_two.unsold_urgent_days == 2
+    assert day_two.recommended_bunjang_price_krw < day_one.recommended_bunjang_price_krw
+    assert "재급매 2일차(추가 -8%p)" in day_two.ai_price_rationale
+    applied = service.apply_bunjang_urgent_prices([day_two], policy=policy)
+    sku = SkuRepository(ledger_db).get_sku(day_two.sku_id)
+    assert applied["applied_count"] == 1
+    assert sku is not None
+    assert sku.base_list_price_krw == day_two.recommended_bunjang_price_krw
+    assert "price" in sku.attributes["bunjang_dirty_fields"]
+    assert sku.attributes["bunjang_sync_dirty"] is True
+    assert sku.attributes["cashflow_bunjang_state"]["rounds"] == 3
+
+
+def test_bunjang_daily_repricing_never_crosses_loss_floor(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "daily-floor",
+        sourcing_cost_krw=60_000,
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "MAINSTREAM",
+            "season_status": "OFF_SEASON",
+            "bunjang_views": 0,
+            "bunjang_likes": 0,
+        },
+    )
+    now = [datetime(2026, 12, 10, 10, 0, tzinfo=KST)]
+    service = CashflowService(ledger_db, clock=lambda: now[0])
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+    candidate = service.list_candidates("ALL_EXISTING", policy)[0]
+    floor = candidate.bunjang_floor_krw
+    service.apply_bunjang_urgent_prices([candidate], policy=policy)
+
+    for days in (1, 2, 30, 60):
+        now[0] = datetime(2026, 12, 10, 10, 0, tzinfo=KST) + timedelta(
+            days=days
+        )
+        candidate = service.list_candidates("ALL_EXISTING", policy)[0]
+        assert candidate.bunjang_floor_krw == floor
+        assert candidate.recommended_bunjang_price_krw is not None
+        assert candidate.recommended_bunjang_price_krw >= floor
+        service.apply_bunjang_urgent_prices([candidate], policy=policy)
+
+    now[0] += timedelta(days=1)
+    final = service.list_candidates("ALL_EXISTING", policy)[0]
+    sku = SkuRepository(ledger_db).get_sku(sku_id)
+    assert final.recommended_bunjang_price_krw == floor
+    assert "최저방어 도달" in final.ai_price_rationale
+    assert sku is not None
+    assert sku.base_list_price_krw >= floor
 
 
 def test_bunjang_same_day_title_is_word_trimmed_to_40_characters(

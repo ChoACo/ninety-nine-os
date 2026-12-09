@@ -334,6 +334,10 @@ def _compute_ai_optimal_price_krw(
     effective_cost_krw: int,
     estimated_weight_kg: float,
     policy: CashflowPolicy,
+    unsold_urgent_days: int = 0,
+    today_kst: str | None = None,
+    last_applied_date: str | None = None,
+    last_applied_price_krw: int | None = None,
 ) -> tuple[int, str]:
     """Compute a product-specific urgent price from market and sell-through signals."""
     anchor = _ai_price_anchor(attributes)
@@ -392,7 +396,6 @@ def _compute_ai_optimal_price_krw(
         if current_price > 0
         else 0
     )
-
     rationale_parts = [f"AI -{applied_discount}%", f"{days}일 정체"]
     if price_resistance:
         rationale_parts.append("찜저항" if likes >= 3 else "조회저항")
@@ -405,6 +408,71 @@ def _compute_ai_optimal_price_krw(
     if anchor:
         rationale_parts.append(f"시세앵커 {anchor:,}원")
     rationale_parts.append(f"{float(estimated_weight_kg):g}kg방어")
+
+    if today_kst and last_applied_date == today_kst:
+        if last_applied_price_krw and last_applied_price_krw > 0:
+            recommended = max(int(bunjang_floor), last_applied_price_krw)
+        rationale_parts.append("오늘 반영됨")
+    elif (
+        today_kst
+        and last_applied_date
+        and last_applied_date < today_kst
+        and unsold_urgent_days >= 1
+    ):
+        maximum_discount = {
+            "HIGH_END": 22.0,
+            "MAINSTREAM": 40.0,
+            "NON_MAINSTREAM": 55.0,
+        }.get(tier, 55.0)
+        daily_rate = {
+            "HIGH_END": 1.5,
+            "MAINSTREAM": 3.0,
+            "NON_MAINSTREAM": 4.0,
+        }.get(tier, 4.0)
+        planned_markdown = daily_rate * int(unsold_urgent_days)
+        if price_resistance:
+            planned_markdown += 2.0
+        if season_status == "PEAK" and views < 10:
+            planned_markdown *= 0.5
+        initial_discount = (
+            max(0.0, (current_price - recommended) * 100 / current_price)
+            if current_price > 0
+            else 0.0
+        )
+        re_markdown_pct = min(
+            max(0.0, maximum_discount - initial_discount), planned_markdown
+        )
+        total_discount = min(maximum_discount, initial_discount + re_markdown_pct)
+        remarkdown_target = int(
+            round(max(0, current_price) * (100 - total_discount) / 100)
+        )
+        previous_price = (
+            int(last_applied_price_krw)
+            if isinstance(last_applied_price_krw, int)
+            and not isinstance(last_applied_price_krw, bool)
+            and last_applied_price_krw > 0
+            else recommended
+        )
+        recommended = max(
+            int(bunjang_floor),
+            min(
+                previous_price,
+                recommended,
+                _round_1000(remarkdown_target, min_krw=1_000),
+            ),
+        )
+        rationale_parts.append(
+            f"재급매 {int(unsold_urgent_days)}일차(추가 -{re_markdown_pct:.0f}%p)"
+        )
+        if previous_price <= bunjang_floor or recommended <= bunjang_floor:
+            rationale_parts.append("최저방어 도달")
+
+    applied_discount = (
+        max(0, int(round((current_price - recommended) * 100 / current_price)))
+        if current_price > 0
+        else 0
+    )
+    rationale_parts[0] = f"AI -{applied_discount}%"
     return recommended, " · ".join(rationale_parts)
 
 
@@ -604,6 +672,8 @@ class CashflowCandidate:
     band_ineligible_reason: str = ""
     ai_price_rationale: str = ""
     active_channels: tuple[str, ...] = ()
+    urgent_round: int = 0
+    unsold_urgent_days: int = 0
 
 
 class CashflowService:
@@ -771,6 +841,22 @@ class CashflowService:
         active_channels: tuple[str, ...] = (),
     ) -> CashflowCandidate | None:
         attributes = sku.attributes
+        state_value = attributes.get("cashflow_bunjang_state")
+        urgent_state = state_value if isinstance(state_value, Mapping) else {}
+        today_kst = now.date().isoformat()
+        first_applied_date = _date_prefix(urgent_state.get("first_applied_date"))
+        last_applied_date = _date_prefix(urgent_state.get("last_applied_date"))
+        unsold_urgent_days = 0
+        if first_applied_date:
+            try:
+                first_date = datetime.strptime(first_applied_date, "%Y-%m-%d").date()
+                unsold_urgent_days = max(0, (now.date() - first_date).days)
+            except ValueError:
+                unsold_urgent_days = 0
+        urgent_round = _attribute_int(urgent_state, "rounds")
+        last_applied_price = _attribute_int(
+            urgent_state, "last_applied_price_krw"
+        ) or None
         if _is_excluded_attribute(attributes.get("cashflow_excluded")):
             return None
         reference_date = _sku_reference_date(sku)
@@ -898,6 +984,10 @@ class CashflowService:
                 effective_cost_krw=effective_cost,
                 estimated_weight_kg=estimated_weight,
                 policy=policy,
+                unsold_urgent_days=unsold_urgent_days,
+                today_kst=today_kst,
+                last_applied_date=last_applied_date,
+                last_applied_price_krw=last_applied_price,
             )
             bunjang_pct = (
                 max(
@@ -1043,6 +1133,8 @@ class CashflowService:
             band_ineligible_reason=band_ineligible_reason,
             ai_price_rationale=ai_price_rationale,
             active_channels=active_channels,
+            urgent_round=urgent_round,
+            unsold_urgent_days=unsold_urgent_days,
         )
 
     def list_candidates(
@@ -1528,6 +1620,17 @@ class CashflowService:
                         }
                     )
                     continue
+                current_state = sku.attributes.get("cashflow_bunjang_state")
+                if isinstance(current_state, Mapping):
+                    refreshed = self._build_candidate(
+                        sku,
+                        active_policy,
+                        now,
+                        cutoff,
+                        active_channels=candidate.active_channels,
+                    )
+                    if refreshed is not None and refreshed.bunjang_eligible:
+                        candidate = refreshed
                 price = candidate.recommended_bunjang_price_krw
                 if (
                     isinstance(price, bool)
@@ -1581,25 +1684,70 @@ class CashflowService:
                     and URGENT_SALE_NOTICE not in description
                 ):
                     description = f"{URGENT_SALE_NOTICE}{description}"
-                attributes["bunjang_sync_dirty"] = True
+
+                today_kst = now.date().isoformat()
+                prior_state_value = attributes.get("cashflow_bunjang_state")
+                prior_state = (
+                    prior_state_value
+                    if isinstance(prior_state_value, Mapping)
+                    else {}
+                )
+                first_applied_date = (
+                    _date_prefix(prior_state.get("first_applied_date"))
+                    or today_kst
+                )
+                last_applied_date = _date_prefix(
+                    prior_state.get("last_applied_date")
+                )
+                prior_rounds = _attribute_int(prior_state, "rounds")
+                if last_applied_date == today_kst:
+                    rounds = max(1, prior_rounds)
+                elif last_applied_date and today_kst > last_applied_date:
+                    rounds = max(1, prior_rounds) + 1
+                else:
+                    rounds = max(1, prior_rounds)
+                attributes["cashflow_bunjang_state"] = {
+                    "first_applied_date": first_applied_date,
+                    "last_applied_date": today_kst,
+                    "last_applied_price_krw": int(price),
+                    "rounds": rounds,
+                }
+
+                price_changed = sku.base_list_price_krw != price
+                title_changed = sku.title != title
+                description_changed = sku.description != description
                 dirty_raw = attributes.get("bunjang_dirty_fields", [])
                 dirty_fields = (
                     [str(field) for field in dirty_raw]
                     if isinstance(dirty_raw, list)
                     else []
                 )
-                for field in ("price", "title", "description"):
-                    if field not in dirty_fields:
+                for field, changed in (
+                    ("price", price_changed),
+                    ("title", title_changed),
+                    ("description", description_changed),
+                ):
+                    if changed and field not in dirty_fields:
                         dirty_fields.append(field)
                 attributes["bunjang_dirty_fields"] = dirty_fields
+                already_dirty = attributes.get("bunjang_sync_dirty") is True
+                if price_changed or title_changed or description_changed or dirty_fields:
+                    attributes["bunjang_sync_dirty"] = True
+                elif already_dirty:
+                    attributes["bunjang_sync_dirty"] = True
+
+                updates: dict[str, object] = {"attributes": attributes}
+                if price_changed:
+                    updates["base_list_price_krw"] = price
+                if title_changed:
+                    updates["title"] = title
+                if description_changed:
+                    updates["description"] = description
                 try:
                     skus.update_sku(
                         sku.sku_id,
                         expected_lock_version=sku.lock_version,
-                        base_list_price_krw=price,
-                        title=title,
-                        description=description,
-                        attributes=attributes,
+                        **updates,
                     )
                 except Exception as exc:
                     failed.append(
@@ -1665,6 +1813,7 @@ class CashflowService:
                     )
                     continue
                 attributes = dict(sku.attributes)
+                attributes.pop("cashflow_bunjang_state", None)
                 attributes["bunjang_sync_dirty"] = True
                 existing_raw = attributes.get("bunjang_dirty_fields", [])
                 existing = (
