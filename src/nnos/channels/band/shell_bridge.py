@@ -189,17 +189,31 @@ class ShellBandBridge:
                     )
                     current = listings.get_listing(listing_id)
                     if current is not None:
-                        listings.update_listing(
-                            listing_id,
-                            account_id=job.account_id or current.account_id,
-                            remote_listing_id=remote_key or None,
-                            remote_url=remote_url,
-                            channel_payload={
+                        listing_fields = {
+                            "account_id": job.account_id or current.account_id,
+                            "remote_listing_id": remote_key or None,
+                            "remote_url": remote_url,
+                            "channel_payload": {
                                 **current.channel_payload,
                                 "shell_band": True,
                                 "cashflow_sale": True,
                             },
-                        )
+                        }
+                        if current.listing_status is ListingStatus.DRAFT:
+                            listings.transition_listing(
+                                listing_id,
+                                ListingStatus.RESERVED,
+                                expected_from=ListingStatus.DRAFT,
+                                remote_listing_id=remote_key or None,
+                                remote_url=remote_url,
+                            )
+                            listings.update_listing(
+                                listing_id,
+                                account_id=listing_fields["account_id"],
+                                channel_payload=listing_fields["channel_payload"],
+                            )
+                        else:
+                            listings.update_listing(listing_id, **listing_fields)
                     succeeded.append(sku_id)
 
                 kwargs["on_completed"] = on_completed
@@ -597,8 +611,9 @@ class ShellBandBridge:
             else None
         )
         body = job.content
+        lines = body.splitlines()
         payload: dict[str, Any] = {
-            "title": body.splitlines()[1] if len(body.splitlines()) > 1 else body,
+            "title": lines[0] if lines else body,
             "body": body,
             "price_krw": job.price,
             "scheduled_for_kst": when.isoformat(timespec="seconds"),

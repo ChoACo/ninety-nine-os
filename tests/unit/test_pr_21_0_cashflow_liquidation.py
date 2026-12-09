@@ -480,8 +480,8 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
         policy=policy,
         now_kst=now_kst,
     )
-    assert duplicate["queued_count"] == 0
-    assert len(duplicate["already_channeled"]) == 60
+    assert duplicate["queued_count"] == 60
+    assert duplicate["already_channeled"] == []
 
     overflow_id = _create_sku(
         ledger_db,
@@ -501,6 +501,82 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
     assert scheduled.date().isoformat() == "2026-12-10"
     assert scheduled.hour == 10
     assert scheduled.minute % 10 == 0
+
+
+def test_band_unpublished_reservations_can_be_retried_but_published_ones_dedupe(
+    ledger_db: LedgerDatabase,
+) -> None:
+    retry_reserved_id = _create_sku(
+        ledger_db,
+        "band-retry-reserved",
+        sourcing_cost_krw=10_000,
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    retry_draft_id = _create_sku(
+        ledger_db,
+        "band-retry-draft",
+        sourcing_cost_krw=10_000,
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    published_id = _create_sku(
+        ledger_db,
+        "band-already-published",
+        sourcing_cost_krw=10_000,
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    listings = ListingRepository(ledger_db)
+    reserved = listings.create_listing(
+        sku_id=retry_reserved_id,
+        channel_code=ChannelCode.BAND,
+        listed_price_krw=8_000,
+        listing_status=ListingStatus.RESERVED,
+    )
+    draft = listings.create_listing(
+        sku_id=retry_draft_id,
+        channel_code=ChannelCode.BAND,
+        listed_price_krw=8_000,
+        listing_status=ListingStatus.DRAFT,
+        remote_listing_id="  ",
+    )
+    published = listings.create_listing(
+        sku_id=published_id,
+        channel_code=ChannelCode.BAND,
+        listed_price_krw=8_000,
+        listing_status=ListingStatus.RESERVED,
+        remote_listing_id="band-post-complete",
+    )
+    service = CashflowService(ledger_db)
+
+    assert service._band_channeled_sku_ids(
+        [retry_reserved_id, retry_draft_id, published_id]
+    ) == {published_id}
+
+    result = service.enqueue_band_channeling_reservations(
+        [retry_reserved_id, retry_draft_id, published_id],
+        policy=CashflowPolicy(exclude_new_sourcing=False),
+        now_kst=datetime(2026, 12, 9, 9, 0, tzinfo=KST),
+        direct_shell=True,
+    )
+
+    assert result["queued_count"] == 2
+    assert result["already_channeled"] == [published_id]
+    assert {item["sku_id"] for item in result["queued"]} == {
+        retry_reserved_id,
+        retry_draft_id,
+    }
+    for listing in (reserved, draft):
+        refreshed = listings.get_listing(listing.listing_id)
+        assert refreshed is not None
+        assert refreshed.listing_status is listing.listing_status
+        assert not refreshed.remote_listing_id
+        assert sum(
+            item.channel_code is ChannelCode.BAND
+            for item in listings.list_for_sku(listing.sku_id)
+        ) == 1
+    assert published is not None
 
 
 def test_band_reservations_accept_progress_callback(

@@ -64,6 +64,8 @@ class BandPublisher:
                         reserved.click()
                         page.get_by_role("main").get_by_role("heading", name=re.compile(r"예약글")).wait_for()
                         rows = page.get_by_role("main").get_by_role("list").locator("li")
+                        if previous_count > 0:
+                            rows.first.wait_for(timeout=15000)
                         previous_rows = [self._row_key(row) for row in rows.all()]
                         page.goto(DEFAULT_BAND_URL)
                     record(job, "작성 중")
@@ -114,8 +116,18 @@ class BandPublisher:
                     expect(reserved).to_have_text(re.compile(rf"예약된 게시글\s*{previous_count + 1}\s*$"), timeout=30000)
                     reserved.click()
                     page.get_by_role("main").get_by_role("heading", name=re.compile(r"예약글")).wait_for()
-                    row = page.get_by_role("main").get_by_role("list").locator("li").filter(has_text=job.content)
+                    rows = page.get_by_role("main").get_by_role("list").locator("li")
+                    rows.first.wait_for(timeout=15000)
+                    row = rows.filter(has_text=job.content)
                     matches = row.filter(has_text=f"{when.month}월 {when.day}일 {time_text} 예약")
+                    try:
+                        matches.first.wait_for(timeout=15000)
+                    except Exception:
+                        first_line = job.content.splitlines()[0].strip()
+                        matches = rows.filter(has_text=first_line).filter(
+                            has_text=f"{when.month}월 {when.day}일 {time_text} 예약"
+                        )
+                        matches.first.wait_for(timeout=10000)
                     all_matches = matches.all()
                     if not all_matches:
                         raise RuntimeError("새 예약 결과를 목록에서 찾지 못했습니다. 목록을 직접 확인하세요.")

@@ -670,18 +670,28 @@ class CashflowService:
     def _band_channeled_sku_ids(self, sku_ids: Sequence[str]) -> set[str]:
         if not sku_ids:
             return set()
-        statuses = tuple(status.value for status in _BAND_CHANNELED_STATUSES)
         placeholders = ", ".join("?" for _ in sku_ids)
-        status_placeholders = ", ".join("?" for _ in statuses)
         with self.db.read_connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT sku_id FROM channel_listings
                 WHERE sku_id IN ({placeholders})
                   AND channel_code = ?
-                  AND listing_status IN ({status_placeholders});
+                  AND (
+                      listing_status = ?
+                      OR (
+                          listing_status = ?
+                          AND remote_listing_id IS NOT NULL
+                          AND TRIM(remote_listing_id) != ''
+                      )
+                  );
                 """,
-                (*sku_ids, ChannelCode.BAND.value, *statuses),
+                (
+                    *sku_ids,
+                    ChannelCode.BAND.value,
+                    ListingStatus.ACTIVE.value,
+                    ListingStatus.RESERVED.value,
+                ),
             ).fetchall()
         return {str(row["sku_id"]) for row in rows}
 
@@ -1849,14 +1859,41 @@ class CashflowService:
                             "band_interval_minutes": interval,
                         },
                     }
-                    listing = listings.create_listing(
-                        sku_id=sku.sku_id,
-                        channel_code=ChannelCode.BAND,
-                        account_id=account_id,
-                        listed_price_krw=price,
-                        listing_status=ListingStatus.RESERVED,
-                        channel_payload=payload,
-                    )
+                    unpublished_listing = None
+                    if direct_shell:
+                        unpublished_listing = next(
+                            (
+                                item
+                                for item in listings.list_for_sku(sku.sku_id)
+                                if item.channel_code is ChannelCode.BAND
+                                and item.listing_status
+                                in {ListingStatus.DRAFT, ListingStatus.RESERVED}
+                                and not str(item.remote_listing_id or "").strip()
+                            ),
+                            None,
+                        )
+                    if unpublished_listing is not None:
+                        listing = listings.update_listing(
+                            unpublished_listing.listing_id,
+                            account_id=account_id,
+                            listed_price_krw=price,
+                            remote_listing_id=None,
+                            remote_url=None,
+                            channel_payload=payload,
+                        )
+                    else:
+                        listing = listings.create_listing(
+                            sku_id=sku.sku_id,
+                            channel_code=ChannelCode.BAND,
+                            account_id=account_id,
+                            listed_price_krw=price,
+                            listing_status=(
+                                ListingStatus.DRAFT
+                                if direct_shell
+                                else ListingStatus.RESERVED
+                            ),
+                            channel_payload=payload,
+                        )
                     if not direct_shell:
                         outbox.enqueue(
                             idempotency_key=(

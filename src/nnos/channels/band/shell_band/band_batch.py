@@ -58,6 +58,7 @@ def inspect_account_reservations(session) -> dict:
                         "heading", name=re.compile(r"예약글")
                     ).wait_for()
                     rows = page.get_by_role("main").get_by_role("list").locator("li")
+                    rows.first.wait_for(timeout=15000)
                     for row in rows.all()[:30]:
                         try:
                             scheduled_at = row.locator(".title").inner_text().strip()
