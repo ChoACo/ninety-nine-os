@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from PyQt6.QtWidgets import QApplication
 
 from nnos.bootstrap import NnosRuntime
+from nnos.channels.base import MutationOutcome, SoldSignal
 from nnos.domain.entities import KST
-from nnos.domain.enums import ChannelCode, ListingStatus
+from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
@@ -23,6 +24,9 @@ from nnos.services.cashflow_service import (
     URGENT_SALE_NOTICE,
     CashflowPolicy,
     CashflowService,
+    _compute_band_price_krw,
+    _estimate_garment_weight_kg,
+    _round_1000,
 )
 
 
@@ -154,7 +158,13 @@ def test_tier_discounts_are_applied_per_market_tier(
     assert low.recommended_bunjang_price_krw == 38_000
     assert high.recommended_bunjang_price_krw > main.recommended_bunjang_price_krw
     assert main.recommended_bunjang_price_krw > low.recommended_bunjang_price_krw
-    assert high.recommended_band_price_krw == 42_000
+    assert high.recommended_band_price_krw == 10_000
+    assert main.recommended_band_price_krw == 15_000
+    assert low.recommended_band_price_krw == 7_000
+    assert all(
+        3_000 <= item.recommended_band_price_krw <= 20_000
+        for item in candidates.values()
+    )
     assert all(
         item.recommended_bunjang_price_krw % 1_000 == 0
         for item in candidates.values()
@@ -175,7 +185,7 @@ def test_loss_guard_blocks_prices_below_floor(
     candidate = service.list_candidates(
         "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
     )[0]
-    assert candidate.bunjang_floor_krw == 69_000
+    assert candidate.bunjang_floor_krw == 70_000
 
     below_floor = replace(
         candidate,
@@ -358,6 +368,448 @@ def test_one_click_channeling_applies_bunjang_and_queues_band(
         assert sku.base_list_price_krw == 33_000
 
 
+def test_reconcile_band_sales_preserves_os_ledger_and_deletes_only_bunjang(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "band-sold",
+        title="밴드 판매완료 자켓",
+        brand="테스트브랜드",
+        size="L",
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    title_only_id = _create_sku(
+        ledger_db,
+        "band-title-match",
+        title="정규화 제목 매칭 니트",
+        brand="나이키",
+        size="M",
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    fail_sku_id = _create_sku(
+        ledger_db,
+        "band-delete-fail",
+        title="번개 삭제 실패 자켓",
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    listings = ListingRepository(ledger_db)
+    band_listing = listings.create_listing(
+        sku_id=sku_id,
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=8_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="band-post-1",
+    )
+    bunjang_listing = listings.create_listing(
+        sku_id=sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=30_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="123456",
+    )
+    title_band_listing = listings.create_listing(
+        sku_id=title_only_id,
+        channel_code=ChannelCode.BAND,
+        account_id="slot2",
+        listed_price_krw=7_000,
+        listing_status=ListingStatus.ACTIVE,
+    )
+    fail_band_listing = listings.create_listing(
+        sku_id=fail_sku_id,
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=8_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="band-post-3",
+    )
+    fail_bunjang_listing = listings.create_listing(
+        sku_id=fail_sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=30_000,
+        listing_status=ListingStatus.ACTIVE,
+        remote_listing_id="999999",
+    )
+    signals_default = (
+        SoldSignal(
+            channel_code=ChannelCode.BAND,
+            account_id="default",
+            remote_listing_id="band-post-1",
+            final_sold_price_krw=9_000,
+            sku_id=sku_id,
+            remote_url="https://www.band.us/band/1/post/1",
+        ),
+        SoldSignal(
+            channel_code=ChannelCode.BAND,
+            account_id="default",
+            remote_listing_id="band-post-3",
+            final_sold_price_krw=7_500,
+            sku_id=fail_sku_id,
+        ),
+    )
+    signals_slot2 = (
+        SoldSignal(
+            channel_code=ChannelCode.BAND,
+            account_id="slot2",
+            remote_listing_id="band-post-2",
+            final_sold_price_krw=6_500,
+            raw_metadata={
+                "title": "정규화 제목 매칭 니트",
+                "brand": "나이키",
+                "size": "M",
+            },
+        ),
+    )
+
+    class FakeBandAdapter:
+        def __init__(self, account_id: str, signals: tuple[SoldSignal, ...]) -> None:
+            self.account_id = account_id
+            self.signals = signals
+            self.scanned = 0
+
+        def sync_sold(self, active_listings=()):
+            self.scanned += 1
+            return self.signals
+
+    class FakeBunjangAdapter:
+        account_id = "default"
+
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def delete_listings_remote_batch(self, batch):
+            outcomes = {}
+            for item in batch:
+                remote_id = str(item.remote_listing_id)
+                if remote_id == "999999":
+                    outcomes[item.listing_id] = (
+                        MutationOutcome.quarantine_reconcile(
+                            remote_listing_id=item.remote_listing_id,
+                            error_detail="원격 삭제 확인 실패",
+                        )
+                    )
+                    continue
+                self.deleted.append(remote_id)
+                outcomes[item.listing_id] = MutationOutcome.verified_ok(
+                    remote_listing_id=item.remote_listing_id
+                )
+            return outcomes
+
+    band_default = FakeBandAdapter("default", signals_default)
+    band_slot2 = FakeBandAdapter("slot2", signals_slot2)
+    bunjang = FakeBunjangAdapter()
+    service = CashflowService(ledger_db)
+
+    result = service.reconcile_band_sales_and_delete_bunjang(
+        band_adapters=[band_default, band_slot2],
+        bunjang_adapters=[bunjang],
+    )
+
+    assert result["band_sold_detected"] == 3
+    assert set(result["os_marked_sold"]) == {sku_id, title_only_id, fail_sku_id}
+    assert result["bunjang_deleted"] == [sku_id]
+    assert len(result["bunjang_delete_failed"]) == 1
+    failed_entry = result["bunjang_delete_failed"][0]
+    assert failed_entry["sku_id"] == fail_sku_id
+    assert failed_entry["remote_listing_id"] == "999999"
+    assert failed_entry["error"] == "원격 삭제 확인 실패"
+    assert result["unmatched_signals"] == []
+    assert band_default.scanned == 1
+    assert band_slot2.scanned == 1
+    assert bunjang.deleted == ["123456"]
+
+    skus = SkuRepository(ledger_db)
+    sold = skus.get_sku(sku_id)
+    assert sold is not None
+    assert sold.state is SkuState.SOLD
+    assert sold.sold_channel is ChannelCode.BAND
+    assert sold.final_sold_price == 9_000
+    assert sold.sold_account_id == "default"
+    assert sold.sold_at is not None
+
+    title_only = skus.get_sku(title_only_id)
+    assert title_only is not None
+    assert title_only.state is SkuState.SOLD
+    assert title_only.sold_account_id == "slot2"
+
+    refreshed_band = listings.get_listing(band_listing.listing_id)
+    assert refreshed_band is not None
+    assert refreshed_band.listing_status is ListingStatus.SOLD_HERE
+    refreshed_title_band = listings.get_listing(title_band_listing.listing_id)
+    assert refreshed_title_band is not None
+    assert refreshed_title_band.listing_status is ListingStatus.SOLD_HERE
+    refreshed_bunjang = listings.get_listing(bunjang_listing.listing_id)
+    assert refreshed_bunjang is not None
+    assert refreshed_bunjang.listing_status is ListingStatus.DELISTED
+    assert refreshed_bunjang.delisted_at is not None
+
+    fail_band = skus.get_sku(fail_sku_id)
+    assert fail_band is not None
+    assert fail_band.state is SkuState.SOLD
+    refreshed_fail_band = listings.get_listing(fail_band_listing.listing_id)
+    assert refreshed_fail_band is not None
+    assert refreshed_fail_band.listing_status is ListingStatus.SOLD_HERE
+    refreshed_fail_bunjang = listings.get_listing(
+        fail_bunjang_listing.listing_id
+    )
+    assert refreshed_fail_bunjang is not None
+    assert refreshed_fail_bunjang.listing_status is ListingStatus.RECONCILE_REQUIRED
+    assert refreshed_fail_bunjang.error_detail == "원격 삭제 확인 실패"
+
+
+def test_high_end_and_expensive_mainstream_are_excluded_from_band(
+    ledger_db: LedgerDatabase,
+) -> None:
+    high_id = _create_sku(
+        ledger_db,
+        "elig-high",
+        base_list_price_krw=120_000,
+        attributes={"market_tier": "HIGH_END"},
+    )
+    expensive_main_id = _create_sku(
+        ledger_db,
+        "elig-main-high",
+        base_list_price_krw=45_000,
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    normal_main_id = _create_sku(
+        ledger_db,
+        "elig-main",
+        base_list_price_krw=44_000,
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+    service = CashflowService(ledger_db)
+    candidates = {
+        item.sku_id: item for item in service.list_candidates("ALL_EXISTING", policy)
+    }
+
+    high = candidates[high_id]
+    expensive_main = candidates[expensive_main_id]
+    normal_main = candidates[normal_main_id]
+    assert high.band_eligible is False
+    assert high.band_ineligible_reason == "고가 상품 밴드 제외"
+    assert expensive_main.band_eligible is False
+    assert expensive_main.band_ineligible_reason == "고가 주류 밴드 제외"
+    assert normal_main.band_eligible is True
+
+    runtime = NnosRuntime.__new__(NnosRuntime)
+    runtime.db = ledger_db
+    full = runtime.execute_full_cashflow_channeling(
+        [high_id, expensive_main_id, normal_main_id],
+        push_bunjang=False,
+        enqueue_band=True,
+        policy=policy,
+    )
+    assert full["bunjang_local_applied_count"] == 3
+    assert full["band_queued_count"] == 1
+    assert full["band_skipped_ineligible_count"] == 2
+    assert {
+        item["sku_id"] for item in full["band_skipped_ineligible"]
+    } == {high_id, expensive_main_id}
+
+    fresh_high_id = _create_sku(
+        ledger_db,
+        "elig-fresh-high",
+        base_list_price_krw=60_000,
+        attributes={"market_tier": "HIGH_END"},
+    )
+    fresh_expensive_id = _create_sku(
+        ledger_db,
+        "elig-fresh-main-high",
+        base_list_price_krw=45_000,
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    queued = service.enqueue_band_channeling_reservations(
+        [fresh_high_id, fresh_expensive_id], policy=policy
+    )
+    assert queued["queued_count"] == 0
+    assert queued["skipped_ineligible_count"] == 2
+
+
+def test_band_prices_are_always_clamped_between_3000_and_20000(
+    ledger_db: LedgerDatabase,
+) -> None:
+    ids = [
+        _create_sku(
+            ledger_db,
+            "band-range-padding",
+            category="패딩",
+            title="남성 롱패딩",
+            sourcing_cost_krw=0,
+            base_list_price_krw=300_000,
+            attributes={"market_tier": "NON_MAINSTREAM"},
+        ),
+        _create_sku(
+            ledger_db,
+            "band-range-cheap",
+            category="티셔츠",
+            title="반팔 티셔츠",
+            sourcing_cost_krw=0,
+            base_list_price_krw=1_000,
+            attributes={"market_tier": "MAINSTREAM"},
+        ),
+        _create_sku(
+            ledger_db,
+            "band-range-high",
+            category="코트",
+            title="명품 울 코트",
+            sourcing_cost_krw=200_000,
+            base_list_price_krw=900_000,
+            attributes={"market_tier": "HIGH_END"},
+        ),
+    ]
+    service = CashflowService(ledger_db)
+    candidates = service.list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )
+    by_id = {item.sku_id: item for item in candidates}
+    for sku_id in ids:
+        candidate = by_id[sku_id]
+        assert 3_000 <= candidate.recommended_band_price_krw <= 20_000
+        assert candidate.recommended_band_price_krw % 1_000 == 0
+        assert 3_000 <= candidate.recommended_auction_start_krw <= 20_000
+        assert candidate.recommended_auction_start_krw % 1_000 == 0
+
+    assert _round_1000(2_400) == 3_000
+    assert _round_1000(12_600) == 13_000
+    assert _round_1000(25_000, min_krw=5_000) == 25_000
+    policy = CashflowPolicy(
+        band_min_price_krw=6_000,
+        band_max_price_krw=9_000,
+    )
+    sku = SkuRepository(ledger_db).get_sku(ids[2])
+    assert sku is not None
+    assert _compute_band_price_krw(sku, "HIGH_END", 900_000, 9_000, policy) == 9_000
+
+
+def test_bunjang_floor_uses_weight_cost_and_fee(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "weight-floor",
+        category="청바지",
+        title="리바이스 데님 청바지",
+        sourcing_cost_krw=0,
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "MAINSTREAM"},
+    )
+    service = CashflowService(ledger_db)
+    candidate = service.list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )[0]
+
+    assert candidate.estimated_weight_kg == 0.6
+    assert candidate.effective_cost_krw == 3_000
+    # ceil((3,000 + 5,000) / 0.94 / 1,000) * 1,000 = 9,000
+    assert candidate.bunjang_floor_krw == 9_000
+    assert candidate.recommended_bunjang_price_krw >= 9_000
+
+    service.update_sourcing_cost(sku_id, 10_000)
+    updated = service.list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )[0]
+    assert updated.cost_known is True
+    assert updated.effective_cost_krw == 10_000
+    # ceil((10,000 + 5,000) / 0.94 / 1,000) * 1,000 = 16,000
+    assert updated.bunjang_floor_krw == 16_000
+
+    assert _estimate_garment_weight_kg("패딩", "롱패딩") == 1.2
+    assert _estimate_garment_weight_kg("자켓", "바람막이") == 0.7
+    assert _estimate_garment_weight_kg("청바지", "데님") == 0.6
+    assert _estimate_garment_weight_kg("니트", "가디건") == 0.55
+    assert _estimate_garment_weight_kg("티셔츠", "반팔") == 0.3
+    assert _estimate_garment_weight_kg("기타", "미분류") == 0.5
+
+
+def test_ai_optimal_price_uses_age_views_tier_and_never_undercuts_floor(
+    ledger_db: LedgerDatabase,
+) -> None:
+    today = datetime.now(KST).date()
+    high_id = _create_sku(
+        ledger_db,
+        "ai-high",
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "HIGH_END",
+            "season_status": "PEAK",
+            "ai_recommended_price_krw": 95_000,
+        },
+        sourced_at=datetime.combine(today, datetime.min.time(), KST).isoformat(),
+    )
+    stale_id = _create_sku(
+        ledger_db,
+        "ai-stale",
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "NON_MAINSTREAM",
+            "season_status": "OFF_SEASON",
+            "market_p25_krw": 60_000,
+            "market_median_krw": 70_000,
+            "bunjang_views": 500,
+            "bunjang_likes": 30,
+        },
+        sourced_at=datetime.combine(
+            today - timedelta(days=70), datetime.min.time(), KST
+        ).isoformat(),
+    )
+    mid_id = _create_sku(
+        ledger_db,
+        "ai-mid",
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "MAINSTREAM",
+            "season_status": "OFF_SEASON",
+        },
+        sourced_at=datetime.combine(
+            today - timedelta(days=34), datetime.min.time(), KST
+        ).isoformat(),
+    )
+    floor_guard_id = _create_sku(
+        ledger_db,
+        "ai-floor",
+        sourcing_cost_krw=90_000,
+        base_list_price_krw=100_000,
+        attributes={
+            "market_tier": "NON_MAINSTREAM",
+            "ai_recommended_price_krw": 10_000,
+        },
+        sourced_at=datetime.combine(
+            today - timedelta(days=90), datetime.min.time(), KST
+        ).isoformat(),
+    )
+
+    service = CashflowService(ledger_db)
+    candidates = {
+        item.sku_id: item
+        for item in service.list_candidates(
+            "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+        )
+    }
+    high = candidates[high_id]
+    stale = candidates[stale_id]
+    mid = candidates[mid_id]
+    floor_guard = candidates[floor_guard_id]
+
+    for candidate in (high, stale, mid, floor_guard):
+        assert candidate.ai_price_rationale.startswith("AI 최적가 ·")
+        assert "일 정체" in candidate.ai_price_rationale
+        assert "kg(원가" in candidate.ai_price_rationale
+        assert candidate.recommended_bunjang_price_krw >= candidate.bunjang_floor_krw
+
+    assert stale.age_days >= 69
+    assert "반응높음 핀셋" in stale.ai_price_rationale
+    assert "비시즌 회전우선" in stale.ai_price_rationale
+    assert high.recommended_bunjang_price_krw > mid.recommended_bunjang_price_krw
+    assert mid.recommended_bunjang_price_krw > stale.recommended_bunjang_price_krw
+    assert floor_guard.recommended_bunjang_price_krw >= floor_guard.bunjang_floor_krw
+    assert floor_guard.recommended_bunjang_price_krw >= 100_000
+
+
 def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
     qapp: QApplication,
     ledger_db: LedgerDatabase,
@@ -377,12 +829,22 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert window.cashflow.band_limit_spin.value() == 60
         assert "계정당 30×2" in window.cashflow.band_limit_spin.suffix()
         assert window.cashflow.band_time_edit.time().toString("HH:mm") == "10:00"
+        assert "1순위" in window.cashflow.band_reconcile_button.text()
+        assert window.cashflow.band_sync_first.isChecked() is True
+        assert window.cashflow.band_mainstream_cap_spin.value() == 45_000
+        assert window.cashflow.band_price_min_spin.value() == 3_000
+        assert window.cashflow.band_price_max_spin.value() == 20_000
+        assert window.cashflow.cost_per_kg_spin.value() == 5_000
 
         window.cashflow_nav_button.click()
         qapp.processEvents()  # type: ignore[attr-defined]
         assert window.stack.currentWidget() is window.cashflow
         assert window.cashflow.table.rowCount() == 1
+        assert window.cashflow.table.columnCount() == 16
         assert window.cashflow.table.item(0, 1).text() == sku_id
+        assert "kg ·" in window.cashflow.table.item(0, 7).text()
+        assert window.cashflow.table.item(0, 11).text() == "27,000"
+        assert window.cashflow.table.item(0, 15).text().startswith("AI 최적가")
         assert window.cashflow_nav_button.property("navActive") is True
     finally:
         window.close()

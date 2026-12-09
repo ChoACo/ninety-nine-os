@@ -64,13 +64,15 @@ _COL_BRAND = 3
 _COL_SIZE = 4
 _COL_TIER = 5
 _COL_COST = 6
-_COL_CURRENT = 7
-_COL_BUNJANG = 8
-_COL_BAND = 9
-_COL_FLOOR = 10
-_COL_PROFIT = 11
-_COL_LIQUIDITY = 12
-_COL_CHANNELS = 13
+_COL_WEIGHT_COST = 7
+_COL_CURRENT = 8
+_COL_BUNJANG = 9
+_COL_BAND = 10
+_COL_FLOOR = 11
+_COL_PROFIT = 12
+_COL_LIQUIDITY = 13
+_COL_CHANNELS = 14
+_COL_RATIONALE = 15
 
 
 def _parse_krw(text: str) -> int | None:
@@ -242,6 +244,47 @@ class CashflowLiquidationView(QWidget):
         second.addStretch(1)
         outer.addLayout(second)
 
+        third = QHBoxLayout()
+        third.setSpacing(8)
+        self.band_mainstream_cap_spin = QSpinBox()
+        self.band_mainstream_cap_spin.setRange(0, 1_000_000)
+        self.band_mainstream_cap_spin.setSingleStep(1_000)
+        self.band_mainstream_cap_spin.setValue(45_000)
+        self.band_mainstream_cap_spin.setPrefix("주류 밴드 제외 ≥ ")
+        self.band_mainstream_cap_spin.setSuffix("원")
+        self.band_mainstream_cap_spin.setMinimumWidth(190)
+        third.addWidget(self.band_mainstream_cap_spin)
+
+        self.band_price_min_spin = QSpinBox()
+        self.band_price_min_spin.setRange(0, 1_000_000)
+        self.band_price_min_spin.setSingleStep(1_000)
+        self.band_price_min_spin.setValue(3_000)
+        self.band_price_min_spin.setPrefix("밴드 최저 ")
+        self.band_price_min_spin.setSuffix("원")
+        third.addWidget(self.band_price_min_spin)
+
+        self.band_price_max_spin = QSpinBox()
+        self.band_price_max_spin.setRange(0, 1_000_000)
+        self.band_price_max_spin.setSingleStep(1_000)
+        self.band_price_max_spin.setValue(20_000)
+        self.band_price_max_spin.setPrefix("밴드 최고 ")
+        self.band_price_max_spin.setSuffix("원")
+        third.addWidget(self.band_price_max_spin)
+
+        self.cost_per_kg_spin = QSpinBox()
+        self.cost_per_kg_spin.setRange(0, 100_000)
+        self.cost_per_kg_spin.setSingleStep(500)
+        self.cost_per_kg_spin.setValue(5_000)
+        self.cost_per_kg_spin.setPrefix("의류 원가 ")
+        self.cost_per_kg_spin.setSuffix("원/kg")
+        third.addWidget(self.cost_per_kg_spin)
+
+        self.band_exclude_high_end = QCheckBox("고가 상품 밴드 제외")
+        self.band_exclude_high_end.setChecked(True)
+        third.addWidget(self.band_exclude_high_end)
+        third.addStretch(1)
+        outer.addLayout(third)
+
         self.target_spin.valueChanged.connect(lambda _value: self._update_kpis())
         self.cutoff_edit.dateChanged.connect(lambda _value: self.reload())
         self.cutoff_guard.toggled.connect(lambda _value: self.reload())
@@ -251,8 +294,13 @@ class CashflowLiquidationView(QWidget):
             self.low_discount_spin,
             self.band_extra_spin,
             self.auction_ratio_spin,
+            self.band_mainstream_cap_spin,
+            self.band_price_min_spin,
+            self.band_price_max_spin,
+            self.cost_per_kg_spin,
         ):
             spin.valueChanged.connect(lambda _value: self.reload())
+        self.band_exclude_high_end.toggled.connect(lambda _value: self.reload())
         return card
 
     def _build_kpi_row(self) -> QHBoxLayout:
@@ -301,6 +349,11 @@ class CashflowLiquidationView(QWidget):
         self.bundle_notice = QCheckBox("합배송 5,000원 문구")
         self.bundle_notice.setChecked(True)
         row.addWidget(self.bundle_notice)
+        self.band_sync_first = QCheckBox(
+            "☑ 실행 전 밴드 판매완료 먼저 동기화 & 번개 삭제"
+        )
+        self.band_sync_first.setChecked(True)
+        row.addWidget(self.band_sync_first)
         row.addStretch(1)
         self.select_all_button = QPushButton("전체 선택")
         self.select_all_button.setFixedHeight(30)
@@ -313,7 +366,7 @@ class CashflowLiquidationView(QWidget):
         return row
 
     def _build_table(self) -> QTableWidget:
-        self.table = QTableWidget(0, 14)
+        self.table = QTableWidget(0, 16)
         self.table.setHorizontalHeaderLabels(
             (
                 "선택",
@@ -323,13 +376,15 @@ class CashflowLiquidationView(QWidget):
                 "사이즈",
                 "등급",
                 "사입가",
+                "추정무게·유효원가",
                 "현재가",
                 "번개 급매가",
                 "밴드 급매가",
-                "최저 방어",
+                "번개 최저 방어선",
                 "예상 수익",
                 "유동성",
                 "채널",
+                "AI 급매 근거",
             )
         )
         self.table.verticalHeader().setVisible(False)
@@ -372,6 +427,17 @@ class CashflowLiquidationView(QWidget):
         self.progress.setVisible(False)
         bar.addWidget(self.progress)
         bar.addStretch(1)
+
+        self.band_reconcile_button = QPushButton(
+            "🔴 1순위: 밴드 판매 감지 → OS 완료 → 번개 삭제"
+        )
+        self.band_reconcile_button.setFixedHeight(42)
+        self.band_reconcile_button.setStyleSheet(
+            f"background-color: {ERROR}; border: 1px solid {ERROR}; "
+            "color: #FFF7F7; font-weight: 800; border-radius: 8px; padding: 0 14px;"
+        )
+        self.band_reconcile_button.clicked.connect(self._run_band_reconcile)
+        bar.addWidget(self.band_reconcile_button)
 
         self.bunjang_button = QPushButton("⚡ 번개 급매만")
         self.bunjang_button.setFixedHeight(38)
@@ -449,6 +515,13 @@ class CashflowLiquidationView(QWidget):
             band_start_hour_kst=int(start.hour()),
             band_start_minute_kst=(int(start.minute()) // 10) * 10,
             allow_below_floor=not self.floor_guard.isChecked(),
+            band_exclude_high_end=self.band_exclude_high_end.isChecked(),
+            band_max_bunjang_price_for_mainstream_krw=int(
+                self.band_mainstream_cap_spin.value()
+            ),
+            band_min_price_krw=int(self.band_price_min_spin.value()),
+            band_max_price_krw=int(self.band_price_max_spin.value()),
+            cost_per_kg_krw=int(self.cost_per_kg_spin.value()),
         )
 
     def _snap_band_time(self, value: QTime) -> None:
@@ -533,12 +606,20 @@ class CashflowLiquidationView(QWidget):
             (_COL_SIZE, candidate.size),
             (_COL_TIER, candidate.market_tier),
             (_COL_COST, _fmt_krw(candidate.sourcing_cost_krw)),
+            (
+                _COL_WEIGHT_COST,
+                (
+                    f"{candidate.estimated_weight_kg:g}kg · "
+                    f"{_fmt_krw(candidate.effective_cost_krw)}원"
+                ),
+            ),
             (_COL_CURRENT, _fmt_krw(candidate.current_price_krw)),
             (_COL_BUNJANG, _fmt_krw(bunjang or 0)),
             (_COL_BAND, _fmt_krw(band or 0)),
-            (_COL_FLOOR, _fmt_krw(candidate.band_floor_krw)),
+            (_COL_FLOOR, _fmt_krw(candidate.bunjang_floor_krw)),
             (_COL_LIQUIDITY, str(candidate.liquidity_score)),
             (_COL_CHANNELS, " · ".join(candidate.active_channels) or "-"),
+            (_COL_RATIONALE, candidate.ai_price_rationale),
         )
         for column, text in values:
             item = QTableWidgetItem(text)
@@ -552,6 +633,17 @@ class CashflowLiquidationView(QWidget):
                 item.setTextAlignment(
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                 )
+            if column == _COL_WEIGHT_COST:
+                item.setToolTip(
+                    "실사입가가 없으면 추정무게 × "
+                    f"{self.current_policy().cost_per_kg_krw:,}원/kg으로 자동 산출합니다."
+                )
+            if column == _COL_FLOOR:
+                item.setToolTip(
+                    "번개페이 수수료 6% + 최소마진 + kg 원가를 전액 방어하는 하한입니다."
+                )
+            if column in {_COL_BUNJANG, _COL_BAND, _COL_RATIONALE}:
+                item.setToolTip(candidate.ai_price_rationale)
             self.table.setItem(row, column, item)
 
         profit_item = QTableWidgetItem(self._profit_text(candidate, bunjang, band))
@@ -730,6 +822,17 @@ class CashflowLiquidationView(QWidget):
             self.status_message.emit("급매가는 양의 정수 KRW여야 합니다.")
             self._render_table()
             return
+        floor = (
+            candidate.bunjang_floor_krw
+            if column == _COL_BUNJANG
+            else candidate.band_floor_krw
+        )
+        if self.floor_guard.isChecked() and value < floor:
+            self.status_message.emit(
+                f"손해 방지 가드: {floor:,}원 미만 급매가는 적용할 수 없습니다."
+            )
+            self._render_table()
+            return
         current_bunjang, current_band = self._price_overrides.get(
             candidate.sku_id,
             (
@@ -900,6 +1003,23 @@ class CashflowLiquidationView(QWidget):
             progress_label="번개 백업 복원 중...",
         )
 
+    def _run_band_reconcile(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        command = getattr(
+            runtime, "reconcile_band_sales_and_delete_bunjang", None
+        )
+        if not callable(command):
+            self.status_message.emit("밴드 판매 동기화 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "1순위 밴드 판매 동기화 중...",
+            lambda report: command(progress_callback=report),
+            self._finish_band_reconcile,
+            progress_label="1순위: 밴드 판매 감지 → OS 완료 → 번개 삭제",
+        )
+
     def _run_full_channeling(self) -> None:
         runtime = self._require_runtime()
         if runtime is None:
@@ -915,9 +1035,16 @@ class CashflowLiquidationView(QWidget):
         if not callable(command):
             self.status_message.emit("급매 채널링 서비스가 연결되지 않았습니다.")
             return
-        self._start_task(
-            "원클릭 급매 채널링 중...",
-            lambda report: command(
+        sync_command = getattr(
+            runtime, "reconcile_band_sales_and_delete_bunjang", None
+        )
+        sync_first = self.band_sync_first.isChecked() and callable(sync_command)
+
+        def operation(report: ProgressReport) -> object:
+            reconcile: dict[str, object] | None = None
+            if sync_first and callable(sync_command):
+                reconcile = sync_command(progress_callback=report)
+            result = command(
                 items,
                 add_same_day_tag=self.same_day_tag.isChecked(),
                 add_bundle_notice=self.bundle_notice.isChecked(),
@@ -925,7 +1052,21 @@ class CashflowLiquidationView(QWidget):
                 allow_below_floor=policy.allow_below_floor,
                 policy=policy,
                 progress_callback=report,
-            ),
+            )
+            if isinstance(result, dict) and isinstance(reconcile, dict):
+                changed = list(result.get("skus_changed", ()))
+                for key in ("os_marked_sold", "bunjang_deleted"):
+                    changed.extend(reconcile.get(key, ()))
+                result = {
+                    **result,
+                    "band_reconcile": reconcile,
+                    "skus_changed": list(dict.fromkeys(changed)),
+                }
+            return result
+
+        self._start_task(
+            "원클릭 급매 채널링 중...",
+            operation,
             self._finish_full,
             progress_label="원클릭 급매 채널링 중...",
         )
@@ -977,6 +1118,7 @@ class CashflowLiquidationView(QWidget):
 
     def _set_actions_enabled(self, enabled: bool) -> None:
         for widget in (
+            self.band_reconcile_button,
             self.full_button,
             self.bunjang_button,
             self.band_button,
@@ -1088,6 +1230,25 @@ class CashflowLiquidationView(QWidget):
                 f"실패 {result.get('failed_count', 0)}건"
             )
 
+    def _finish_band_reconcile(self, result: object) -> None:
+        self._reload_after_task()
+        if isinstance(result, dict):
+            changed = [
+                *[str(item) for item in result.get("os_marked_sold", ())],
+                *[str(item) for item in result.get("bunjang_deleted", ())],
+            ]
+            if changed:
+                self.skus_changed.emit(list(dict.fromkeys(changed)))
+            self.status_label.setText("1순위 완료")
+            self.status_message.emit(
+                "1순위 완료 · 밴드 판매 감지 "
+                f"{result.get('band_sold_detected', 0)}건 · "
+                f"OS 완료 {len(result.get('os_marked_sold', ()))}건 · "
+                f"번개 삭제 {len(result.get('bunjang_deleted', ()))}건 · "
+                f"삭제 실패 {len(result.get('bunjang_delete_failed', ()))}건 · "
+                f"미매칭 {len(result.get('unmatched_signals', ()))}건"
+            )
+
     def _finish_full(self, result: object) -> None:
         self._reload_after_task()
         if isinstance(result, dict):
@@ -1098,12 +1259,20 @@ class CashflowLiquidationView(QWidget):
             if result.get("band_first_scheduled_kst"):
                 first = str(result["band_first_scheduled_kst"]).replace("T", " ")
                 schedule = f" · 첫 예약 {first[:16]}"
+            reconcile = result.get("band_reconcile")
+            reconcile_text = ""
+            if isinstance(reconcile, dict):
+                reconcile_text = (
+                    f" · 밴드완료 {len(reconcile.get('os_marked_sold', ()))}건"
+                    f" · 번개삭제 {len(reconcile.get('bunjang_deleted', ()))}건"
+                )
             self.status_label.setText("원클릭 완료")
             self.status_message.emit(
                 "원클릭 급매 채널링 완료 · "
                 f"번개 {result.get('bunjang_applied_count', 0)}건 · "
                 f"밴드 예약 {result.get('band_queued_count', 0)}건 · "
                 f"실패 {result.get('bunjang_failed_count', 0)}건"
+                f"{reconcile_text}"
                 f"{schedule}"
             )
 
