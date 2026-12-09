@@ -44,6 +44,7 @@ from nnos.hud.viewmodels.mission_control_vm import (
     MissionControlSnapshot,
     MissionControlViewModel,
 )
+from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.hud.views.intake_review import IntakeReviewView
@@ -262,6 +263,7 @@ class MissionControlWindow(QMainWindow):
                 runtime.approve_band_disposal_reservations if runtime is not None else None
             ),
         )
+        self.cashflow = CashflowLiquidationView(db, runtime)
         self.stack.addWidget(self.dashboard)
         self.stack.addWidget(self.inventory_matrix)
         self.stack.addWidget(self.studio)
@@ -269,6 +271,7 @@ class MissionControlWindow(QMainWindow):
         self.stack.addWidget(self.intake)
         self.stack.addWidget(self.settings)
         self.stack.addWidget(self.optimization)
+        self.stack.addWidget(self.cashflow)
         workspace_layout.addWidget(self.stack, 1)
         outer.addWidget(workspace, 1)
         self.setCentralWidget(central)
@@ -296,9 +299,11 @@ class MissionControlWindow(QMainWindow):
         self.optimization.status_message.connect(self._show_error)
         self.optimization.pending_count_changed.connect(self._set_optimization_pending_count)
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
+        self.cashflow.status_message.connect(self._show_error)
+        self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
-        for task_view in (self.studio, self.inventory_matrix, self.optimization):
+        for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
             task_view.task_progress.connect(self._update_mini_hud_progress)
             task_view.task_finished.connect(self._clear_mini_hud_task)
         self.settings.status_message.connect(self._show_error)
@@ -433,6 +438,11 @@ class MissionControlWindow(QMainWindow):
             )
             self.nav_buttons.append(button)
             self.sidebar_layout.addWidget(button)
+        self.cashflow_nav_button = QPushButton("🔥 급매 현금화")
+        self.cashflow_nav_button.setFixedHeight(42)
+        self.cashflow_nav_button.setProperty("variant", "subtle")
+        self.cashflow_nav_button.clicked.connect(lambda: self._select_view(7))
+        self.sidebar_layout.insertWidget(4, self.cashflow_nav_button)
         self.sidebar_layout.addStretch(1)
         return sidebar
 
@@ -503,6 +513,8 @@ class MissionControlWindow(QMainWindow):
             self.optimization.refresh()
         elif index == 1 and not self.inventory_matrix.has_running_task():
             self.inventory_matrix.reload()
+        elif index == 7:
+            self.cashflow.reload()
         active_menu = next(
             (menu_index for menu_index, stack_index in enumerate(self.nav_stack_indices)
              if stack_index == index),
@@ -514,6 +526,11 @@ class MissionControlWindow(QMainWindow):
             if style is not None:
                 style.unpolish(button)
                 style.polish(button)
+        self.cashflow_nav_button.setProperty("navActive", index == 7)
+        cashflow_style = self.cashflow_nav_button.style()
+        if cashflow_style is not None:
+            cashflow_style.unpolish(self.cashflow_nav_button)
+            cashflow_style.polish(self.cashflow_nav_button)
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
@@ -521,9 +538,11 @@ class MissionControlWindow(QMainWindow):
 
     def _bulk_work_running(self) -> bool:
         bunjang_task = self._bunjang_task
+        cashflow = getattr(self, "cashflow", None)
         return bool(
             self.studio.has_running_task()
             or self.optimization.has_running_task()
+            or (cashflow is not None and cashflow.has_running_task())
             or bunjang_task is not None
         )
 

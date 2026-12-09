@@ -1,0 +1,1111 @@
+"""Cashflow liquidation HUD: urgent Bunjang pricing and Band reservation channeling.
+
+The screen never blocks the UI thread for remote work: Bunjang pushes and Band
+reservation batches run inside :class:`_CashflowTask` workers and report through
+``task_progress`` / ``task_finished``, matching the other mission-control views.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+
+from PyQt6.QtCore import QDate, Qt, QThread, QTime, pyqtSignal
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, GOLD, MUTED, SUCCESS
+from nnos.ledger.connection import LedgerDatabase
+from nnos.services.cashflow_service import (
+    CashflowCandidate,
+    CashflowPolicy,
+    CashflowService,
+)
+
+ProgressReport = Callable[[int, int, str], None]
+ProgressOperation = Callable[[ProgressReport], object]
+ResultHandler = Callable[[object], None]
+
+_PRESETS: tuple[tuple[str, str], ...] = (
+    ("ALL_EXISTING", "전체 기존재고"),
+    ("TOP20", "상위 20"),
+    ("WINTER", "겨울 · 패딩"),
+    ("HIGH_MAIN", "고가 · 주류"),
+    ("LOW_BUNDLE", "저가 묶음"),
+)
+_BAND_MODES: tuple[tuple[str, str], ...] = (
+    ("SHELL", "기본 2줄"),
+    ("URGENT_SALE", "급매 문구"),
+    ("SAFE_AUCTION", "안전 경매"),
+    ("BUNDLE", "묶음 판매"),
+)
+_COL_CHECK = 0
+_COL_SKU = 1
+_COL_TITLE = 2
+_COL_BRAND = 3
+_COL_SIZE = 4
+_COL_TIER = 5
+_COL_COST = 6
+_COL_CURRENT = 7
+_COL_BUNJANG = 8
+_COL_BAND = 9
+_COL_FLOOR = 10
+_COL_PROFIT = 11
+_COL_LIQUIDITY = 12
+_COL_CHANNELS = 13
+
+
+def _parse_krw(text: str) -> int | None:
+    cleaned = text.replace(",", "").replace("원", "").replace("₩", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def _fmt_krw(value: int) -> str:
+    return f"{int(value):,}"
+
+
+class _CashflowTask(QThread):
+    """Run one remote/ledger batch without blocking the HUD thread."""
+
+    progress = pyqtSignal(int, int, str, arguments=())
+    completed = pyqtSignal(bool, object, arguments=())
+
+    def __init__(self, operation: ProgressOperation, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation(self.progress.emit)
+        except Exception as exc:
+            self.completed.emit(False, f"{type(exc).__name__}: {exc}")
+        else:
+            self.completed.emit(True, result)
+
+
+class CashflowLiquidationView(QWidget):
+    """Tiered urgent-sale pricing plus one-click multi-channel liquidation."""
+
+    skus_changed = pyqtSignal(object, arguments=())
+    status_message = pyqtSignal(str, arguments=())
+    task_progress = pyqtSignal(int, int, str, arguments=())
+    task_finished = pyqtSignal(arguments=())
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        runtime: object | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._db = db
+        self._runtime = runtime
+        self._service = CashflowService(db)
+        self._candidates: list[CashflowCandidate] = []
+        self._candidate_by_id: dict[str, CashflowCandidate] = {}
+        self._price_overrides: dict[str, tuple[int | None, int | None]] = {}
+        self._selected_ids: set[str] = set()
+        self._preset = "ALL_EXISTING"
+        self._updating_table = False
+        self._task: _CashflowTask | None = None
+        self._task_handler: ResultHandler | None = None
+        self.setStyleSheet(DARK_MONOCHROME_QSS)
+        self._build_ui()
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(9)
+
+        header = QHBoxLayout()
+        title = QLabel("🔥 급매 현금화")
+        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #F4F5F7;")
+        header.addWidget(title)
+        subtitle = QLabel(
+            "기존 재고만 · 신규 사입 컷오프 제외 · 최저 방어가 손실 가드 · "
+            "밴드 2계정 예약 (계정당 30건)"
+        )
+        subtitle.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        header.addWidget(subtitle, 1)
+        self.status_label = QLabel("대기")
+        self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        header.addWidget(self.status_label)
+        root.addLayout(header)
+
+        root.addWidget(self._build_policy_bar())
+        root.addLayout(self._build_kpi_row())
+        root.addLayout(self._build_preset_row())
+        root.addLayout(self._build_guard_row())
+        root.addWidget(self._build_table(), 1)
+        root.addWidget(self._build_action_bar())
+
+    def _build_policy_bar(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("card")
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(6)
+
+        first = QHBoxLayout()
+        first.setSpacing(8)
+        first.addWidget(self._field_label("목표 현금"))
+        self.target_spin = QSpinBox()
+        self.target_spin.setRange(0, 50_000_000)
+        self.target_spin.setSingleStep(50_000)
+        self.target_spin.setValue(400_000)
+        self.target_spin.setSuffix("원")
+        self.target_spin.setMinimumWidth(130)
+        first.addWidget(self.target_spin)
+
+        first.addWidget(self._field_label("컷오프"))
+        self.cutoff_edit = QDateEdit()
+        self.cutoff_edit.setCalendarPopup(True)
+        self.cutoff_edit.setDisplayFormat("yyyy-MM-dd")
+        self.cutoff_edit.setDate(QDate.currentDate())
+        first.addWidget(self.cutoff_edit)
+        self.cutoff_guard = QCheckBox("신규 사입 제외")
+        self.cutoff_guard.setChecked(True)
+        first.addWidget(self.cutoff_guard)
+
+        first.addSpacing(8)
+        first.addWidget(self._field_label("고가 할인"))
+        self.high_discount_spin = self._pct_spin(12)
+        first.addWidget(self.high_discount_spin)
+        first.addWidget(self._field_label("주류 할인"))
+        self.main_discount_spin = self._pct_spin(18)
+        first.addWidget(self.main_discount_spin)
+        first.addWidget(self._field_label("비주류 할인"))
+        self.low_discount_spin = self._pct_spin(25)
+        first.addWidget(self.low_discount_spin)
+        first.addWidget(self._field_label("밴드 추가"))
+        self.band_extra_spin = self._pct_spin(5)
+        first.addWidget(self.band_extra_spin)
+        first.addStretch(1)
+        outer.addLayout(first)
+
+        second = QHBoxLayout()
+        second.setSpacing(8)
+        self.band_limit_spin = QSpinBox()
+        self.band_limit_spin.setRange(1, 600)
+        self.band_limit_spin.setValue(60)
+        self.band_limit_spin.setPrefix("밴드 회차 한도 ")
+        self.band_limit_spin.setSuffix("건 (계정당 30×2)")
+        self.band_limit_spin.setMinimumWidth(260)
+        second.addWidget(self.band_limit_spin)
+
+        band_time_label = QLabel("예약 시각 (기본 10:00, 10분 단위)")
+        band_time_label.setStyleSheet(f"color: {MUTED};")
+        second.addWidget(band_time_label)
+        self.band_time_edit = QTimeEdit()
+        self.band_time_edit.setDisplayFormat("HH:mm")
+        self.band_time_edit.setTime(QTime(10, 0))
+        self.band_time_edit.timeChanged.connect(self._snap_band_time)
+        second.addWidget(self.band_time_edit)
+
+        second.addWidget(self._field_label("밴드 문구"))
+        self.band_mode_combo = QComboBox()
+        for key, label in _BAND_MODES:
+            self.band_mode_combo.addItem(label, key)
+        self.band_mode_combo.setMinimumWidth(110)
+        second.addWidget(self.band_mode_combo)
+
+        second.addWidget(self._field_label("경매 시작가"))
+        self.auction_ratio_spin = QSpinBox()
+        self.auction_ratio_spin.setRange(50, 100)
+        self.auction_ratio_spin.setValue(85)
+        self.auction_ratio_spin.setSuffix("%")
+        second.addWidget(self.auction_ratio_spin)
+        second.addStretch(1)
+        outer.addLayout(second)
+
+        self.target_spin.valueChanged.connect(lambda _value: self._update_kpis())
+        self.cutoff_edit.dateChanged.connect(lambda _value: self.reload())
+        self.cutoff_guard.toggled.connect(lambda _value: self.reload())
+        for spin in (
+            self.high_discount_spin,
+            self.main_discount_spin,
+            self.low_discount_spin,
+            self.band_extra_spin,
+            self.auction_ratio_spin,
+        ):
+            spin.valueChanged.connect(lambda _value: self.reload())
+        return card
+
+    def _build_kpi_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        self.kpi_target, self.kpi_target_value = self._kpi_card("급매 대상")
+        self.kpi_cash, self.kpi_cash_value = self._kpi_card("예상 확보 현금")
+        self.kpi_profit, self.kpi_profit_value = self._kpi_card("예상 순수익")
+        self.kpi_liquidity, self.kpi_liquidity_value = self._kpi_card("평균 유동성")
+        for card in (self.kpi_target, self.kpi_cash, self.kpi_profit, self.kpi_liquidity):
+            row.addWidget(card, 1)
+        return row
+
+    def _build_preset_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self._field_label("프리셋"))
+        self._preset_buttons: dict[str, QPushButton] = {}
+        for key, label in _PRESETS:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setProperty("variant", "subtle")
+            button.setFixedHeight(32)
+            button.clicked.connect(
+                lambda _checked=False, preset=key: self._set_preset(preset)
+            )
+            self._preset_buttons[key] = button
+            row.addWidget(button)
+        self._preset_buttons["ALL_EXISTING"].setChecked(True)
+        row.addStretch(1)
+        self.refresh_button = QPushButton("🔄 새로고침")
+        self.refresh_button.setFixedHeight(32)
+        self.refresh_button.clicked.connect(self.reload)
+        row.addWidget(self.refresh_button)
+        return row
+
+    def _build_guard_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.floor_guard = QCheckBox("최저 방어가 미만 차단")
+        self.floor_guard.setChecked(True)
+        row.addWidget(self.floor_guard)
+        self.same_day_tag = QCheckBox("[당일발송] 태그")
+        self.same_day_tag.setChecked(True)
+        row.addWidget(self.same_day_tag)
+        self.bundle_notice = QCheckBox("합배송 5,000원 문구")
+        self.bundle_notice.setChecked(True)
+        row.addWidget(self.bundle_notice)
+        row.addStretch(1)
+        self.select_all_button = QPushButton("전체 선택")
+        self.select_all_button.setFixedHeight(30)
+        self.select_all_button.clicked.connect(lambda: self._set_all_checked(True))
+        row.addWidget(self.select_all_button)
+        self.select_none_button = QPushButton("전체 해제")
+        self.select_none_button.setFixedHeight(30)
+        self.select_none_button.clicked.connect(lambda: self._set_all_checked(False))
+        row.addWidget(self.select_none_button)
+        return row
+
+    def _build_table(self) -> QTableWidget:
+        self.table = QTableWidget(0, 14)
+        self.table.setHorizontalHeaderLabels(
+            (
+                "선택",
+                "SKU",
+                "상품",
+                "브랜드",
+                "사이즈",
+                "등급",
+                "사입가",
+                "현재가",
+                "번개 급매가",
+                "밴드 급매가",
+                "최저 방어",
+                "예상 수익",
+                "유동성",
+                "채널",
+            )
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.SelectedClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+        self.table.setWordWrap(False)
+        self.table.setShowGrid(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(_COL_TITLE, QHeaderView.ResizeMode.Stretch)
+        header.setStretchLastSection(False)
+        self.table.cellChanged.connect(self._on_cell_changed)
+        return self.table
+
+    def _build_action_bar(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("card")
+        bar = QHBoxLayout(card)
+        bar.setContentsMargins(10, 8, 10, 8)
+        bar.setSpacing(8)
+
+        self.action_label = QLabel("대기")
+        self.action_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        bar.addWidget(self.action_label)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(8)
+        self.progress.setMinimumWidth(150)
+        self.progress.setVisible(False)
+        bar.addWidget(self.progress)
+        bar.addStretch(1)
+
+        self.bunjang_button = QPushButton("⚡ 번개 급매만")
+        self.bunjang_button.setFixedHeight(38)
+        self.bunjang_button.clicked.connect(self._run_bunjang_only)
+        bar.addWidget(self.bunjang_button)
+
+        self.band_button = QPushButton("🟢 밴드 예약만")
+        self.band_button.setFixedHeight(38)
+        self.band_button.clicked.connect(self._run_band_only)
+        bar.addWidget(self.band_button)
+
+        self.copy_button = QPushButton("📋 밴드 문구 복사")
+        self.copy_button.setFixedHeight(38)
+        self.copy_button.clicked.connect(self._copy_band_copy)
+        bar.addWidget(self.copy_button)
+
+        self.restore_button = QPushButton("↩ 번개 백업 복원")
+        self.restore_button.setFixedHeight(38)
+        self.restore_button.setProperty("variant", "subtle")
+        self.restore_button.clicked.connect(self._run_restore)
+        bar.addWidget(self.restore_button)
+
+        self.full_button = QPushButton("🔥 원클릭 급매 채널링")
+        self.full_button.setFixedHeight(42)
+        self.full_button.setStyleSheet(
+            f"background-color: {SUCCESS}; border: 1px solid {SUCCESS}; "
+            "color: #06251A; font-weight: 800; border-radius: 8px; padding: 0 18px;"
+        )
+        self.full_button.clicked.connect(self._run_full_channeling)
+        bar.addWidget(self.full_button)
+        return card
+
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        return label
+
+    def _pct_spin(self, value: int) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(0, 90)
+        spin.setValue(value)
+        spin.setSuffix("%")
+        spin.setFixedWidth(64)
+        return spin
+
+    def _kpi_card(self, title: str) -> tuple[QFrame, QLabel]:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(2)
+        caption = QLabel(title)
+        caption.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        value = QLabel("-")
+        value.setStyleSheet(f"color: {SUCCESS}; font-size: 20px; font-weight: 800;")
+        layout.addWidget(caption)
+        layout.addWidget(value)
+        return card, value
+
+    # --------------------------------------------------------------- policy
+    def current_policy(self) -> CashflowPolicy:
+        cutoff = self.cutoff_edit.date().toString("yyyy-MM-dd")
+        start = self.band_time_edit.time()
+        return CashflowPolicy(
+            target_cash_krw=int(self.target_spin.value()),
+            bunjang_discount_high_pct=int(self.high_discount_spin.value()),
+            bunjang_discount_main_pct=int(self.main_discount_spin.value()),
+            bunjang_discount_low_pct=int(self.low_discount_spin.value()),
+            band_extra_discount_pct=int(self.band_extra_spin.value()),
+            band_auction_ratio=self.auction_ratio_spin.value() / 100.0,
+            cutoff_date_kst=cutoff,
+            exclude_new_sourcing=self.cutoff_guard.isChecked(),
+            band_daily_limit=int(self.band_limit_spin.value()),
+            band_start_hour_kst=int(start.hour()),
+            band_start_minute_kst=(int(start.minute()) // 10) * 10,
+            allow_below_floor=not self.floor_guard.isChecked(),
+        )
+
+    def _snap_band_time(self, value: QTime) -> None:
+        snapped = QTime(value.hour(), (value.minute() // 10) * 10)
+        if snapped != value:
+            self.band_time_edit.blockSignals(True)
+            self.band_time_edit.setTime(snapped)
+            self.band_time_edit.blockSignals(False)
+
+    def _set_preset(self, preset: str) -> None:
+        self._preset = preset
+        for key, button in self._preset_buttons.items():
+            button.setChecked(key == preset)
+        self.reload()
+
+    # -------------------------------------------------------------- loading
+    def reload(self) -> None:
+        if self.has_running_task():
+            return
+        self._load_candidates()
+
+    def _reload_after_task(self) -> None:
+        self._load_candidates()
+
+    def _load_candidates(self) -> None:
+        policy = self.current_policy()
+        lister = getattr(self._runtime, "list_cashflow_candidates", None)
+        try:
+            if callable(lister):
+                candidates = lister(self._preset, policy)
+            else:
+                candidates = self._service.list_candidates(self._preset, policy)
+        except Exception as exc:
+            self.status_message.emit(f"급매 후보 조회 실패: {exc}")
+            candidates = []
+        self._candidates = candidates
+        self._candidate_by_id = {item.sku_id: item for item in candidates}
+        self._price_overrides = {
+            sku_id: value
+            for sku_id, value in self._price_overrides.items()
+            if sku_id in self._candidate_by_id
+        }
+        self._selected_ids = {
+            item.sku_id for item in candidates
+        }
+        self._render_table()
+        self._update_kpis()
+
+    def _render_table(self) -> None:
+        self._updating_table = True
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self._candidates))
+            for row, candidate in enumerate(self._candidates):
+                self._render_row(row, candidate)
+        finally:
+            self._updating_table = False
+
+    def _render_row(self, row: int, candidate: CashflowCandidate) -> None:
+        check = QTableWidgetItem()
+        check.setFlags(
+            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        check.setCheckState(
+            Qt.CheckState.Checked
+            if candidate.sku_id in self._selected_ids
+            else Qt.CheckState.Unchecked
+        )
+        self.table.setItem(row, _COL_CHECK, check)
+
+        bunjang, band = self._price_overrides.get(
+            candidate.sku_id,
+            (
+                candidate.recommended_bunjang_price_krw,
+                candidate.recommended_band_price_krw,
+            ),
+        )
+        values: tuple[tuple[int, str], ...] = (
+            (_COL_SKU, candidate.sku_id),
+            (_COL_TITLE, candidate.title),
+            (_COL_BRAND, candidate.brand),
+            (_COL_SIZE, candidate.size),
+            (_COL_TIER, candidate.market_tier),
+            (_COL_COST, _fmt_krw(candidate.sourcing_cost_krw)),
+            (_COL_CURRENT, _fmt_krw(candidate.current_price_krw)),
+            (_COL_BUNJANG, _fmt_krw(bunjang or 0)),
+            (_COL_BAND, _fmt_krw(band or 0)),
+            (_COL_FLOOR, _fmt_krw(candidate.band_floor_krw)),
+            (_COL_LIQUIDITY, str(candidate.liquidity_score)),
+            (_COL_CHANNELS, " · ".join(candidate.active_channels) or "-"),
+        )
+        for column, text in values:
+            item = QTableWidgetItem(text)
+            if column not in {
+                _COL_COST,
+                _COL_BUNJANG,
+                _COL_BAND,
+            }:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if column in {_COL_COST, _COL_BUNJANG, _COL_BAND}:
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+            self.table.setItem(row, column, item)
+
+        profit_item = QTableWidgetItem(self._profit_text(candidate, bunjang, band))
+        profit_item.setFlags(
+            profit_item.flags() & ~Qt.ItemFlag.ItemIsEditable
+        )
+        self.table.setItem(row, _COL_PROFIT, profit_item)
+        self._paint_price_guards(row, candidate, bunjang, band)
+        self.table.setRowHeight(row, 32)
+
+    @staticmethod
+    def _profit_text(
+        candidate: CashflowCandidate,
+        bunjang: int | None,
+        band: int | None,
+    ) -> str:
+        if bunjang is None and band is None:
+            return "-"
+        values = [
+            value
+            for value in (
+                candidate.expected_bunjang_profit_krw,
+                candidate.expected_band_profit_krw,
+            )
+            if value is not None
+        ]
+        if not values:
+            return "사입가 미입력"
+        return _fmt_krw(max(values))
+
+    def _paint_price_guards(
+        self,
+        row: int,
+        candidate: CashflowCandidate,
+        bunjang: int | None,
+        band: int | None,
+    ) -> None:
+        for column, price, floor in (
+            (_COL_BUNJANG, bunjang, candidate.bunjang_floor_krw),
+            (_COL_BAND, band, candidate.band_floor_krw),
+        ):
+            item = self.table.item(row, column)
+            if item is None:
+                continue
+            if price is not None and price < floor:
+                item.setForeground(Qt.GlobalColor.red)
+                item.setToolTip(
+                    f"최저 방어가 {floor:,}원 미만입니다. 손실 가드를 해제해야 반영됩니다."
+                )
+            else:
+                item.setForeground(Qt.GlobalColor.white)
+                item.setToolTip(f"최저 방어가 {floor:,}원")
+
+    def _update_kpis(self) -> None:
+        candidates = self._candidates
+        cash = sum(
+            self._effective_price(item, "bunjang") for item in candidates
+        )
+        profits = [
+            value
+            for item in candidates
+            for value in (item.expected_bunjang_profit_krw,)
+            if value is not None
+        ]
+        liquidity = (
+            sum(item.liquidity_score for item in candidates) / len(candidates)
+            if candidates
+            else 0.0
+        )
+        self.kpi_target_value.setText(f"{len(candidates):,}건")
+        self.kpi_cash_value.setText(f"₩{cash:,}")
+        self.kpi_profit_value.setText(
+            f"₩{sum(profits):,}" if profits else "-"
+        )
+        self.kpi_profit_value.setStyleSheet(
+            f"color: {SUCCESS if sum(profits) >= 0 else ERROR}; "
+            "font-size: 20px; font-weight: 800;"
+        )
+        self.kpi_liquidity_value.setText(f"{liquidity:.1f}")
+        target = int(self.target_spin.value())
+        reached = cash >= target > 0
+        self.kpi_cash_value.setStyleSheet(
+            f"color: {SUCCESS if reached else GOLD}; "
+            "font-size: 20px; font-weight: 800;"
+        )
+
+    def _effective_price(self, candidate: CashflowCandidate, channel: str) -> int:
+        bunjang, band = self._price_overrides.get(
+            candidate.sku_id,
+            (
+                candidate.recommended_bunjang_price_krw,
+                candidate.recommended_band_price_krw,
+            ),
+        )
+        if channel == "bunjang":
+            return int(bunjang or 0)
+        return int(band or 0)
+
+    # ------------------------------------------------------------- selection
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._updating_table = True
+        try:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, _COL_CHECK)
+                if item is not None:
+                    item.setCheckState(state)
+        finally:
+            self._updating_table = False
+        self._sync_selection()
+
+    def _sync_selection(self) -> None:
+        selected: set[str] = set()
+        for row in range(self.table.rowCount()):
+            check = self.table.item(row, _COL_CHECK)
+            sku_id_item = self.table.item(row, _COL_SKU)
+            if (
+                check is not None
+                and sku_id_item is not None
+                and check.checkState() == Qt.CheckState.Checked
+            ):
+                selected.add(sku_id_item.text())
+        self._selected_ids = selected
+        self._update_kpis()
+
+    def _on_cell_changed(self, row: int, column: int) -> None:
+        if self._updating_table:
+            return
+        sku_item = self.table.item(row, _COL_SKU)
+        if sku_item is None:
+            return
+        sku_id = sku_item.text()
+        candidate = self._candidate_by_id.get(sku_id)
+        if column == _COL_CHECK:
+            self._sync_selection()
+            return
+        if candidate is None:
+            return
+        if column == _COL_COST:
+            self._edit_cost(row, candidate)
+            return
+        if column in {_COL_BUNJANG, _COL_BAND}:
+            self._edit_price(row, candidate, column)
+
+    def _edit_cost(self, row: int, candidate: CashflowCandidate) -> None:
+        item = self.table.item(row, _COL_COST)
+        value = _parse_krw(item.text()) if item is not None else None
+        if value is None or value < 0:
+            self.status_message.emit("사입가는 0원 이상의 정수 KRW여야 합니다.")
+            self._render_table()
+            return
+        if value == candidate.sourcing_cost_krw:
+            return
+        updater = getattr(
+            self._runtime, "update_cashflow_sourcing_cost", None
+        )
+        try:
+            if callable(updater):
+                updater(candidate.sku_id, value)
+            else:
+                self._service.update_sourcing_cost(candidate.sku_id, value)
+        except Exception as exc:
+            self.status_message.emit(f"사입가 저장 실패: {exc}")
+            self._render_table()
+            return
+        self._price_overrides.pop(candidate.sku_id, None)
+        self.reload()
+        self.status_message.emit(f"사입가 저장 완료 · {candidate.sku_id} · {value:,}원")
+
+    def _edit_price(
+        self, row: int, candidate: CashflowCandidate, column: int
+    ) -> None:
+        item = self.table.item(row, column)
+        value = _parse_krw(item.text()) if item is not None else None
+        if value is None or value <= 0:
+            self.status_message.emit("급매가는 양의 정수 KRW여야 합니다.")
+            self._render_table()
+            return
+        current_bunjang, current_band = self._price_overrides.get(
+            candidate.sku_id,
+            (
+                candidate.recommended_bunjang_price_krw,
+                candidate.recommended_band_price_krw,
+            ),
+        )
+        bunjang = value if column == _COL_BUNJANG else current_bunjang
+        band = value if column == _COL_BAND else current_band
+        self._price_overrides[candidate.sku_id] = (bunjang, band)
+        self._updating_table = True
+        try:
+            self.table.item(row, _COL_BUNJANG).setText(_fmt_krw(bunjang or 0))
+            self.table.item(row, _COL_BAND).setText(_fmt_krw(band or 0))
+            profit = self.table.item(row, _COL_PROFIT)
+            if profit is not None:
+                profit.setText(self._profit_text(candidate, bunjang, band))
+            self._paint_price_guards(row, candidate, bunjang, band)
+        finally:
+            self._updating_table = False
+        self._update_kpis()
+
+    def selected_candidates(self) -> list[CashflowCandidate]:
+        result: list[CashflowCandidate] = []
+        for candidate in self._candidates:
+            if candidate.sku_id not in self._selected_ids:
+                continue
+            bunjang, band = self._price_overrides.get(
+                candidate.sku_id,
+                (
+                    candidate.recommended_bunjang_price_krw,
+                    candidate.recommended_band_price_krw,
+                ),
+            )
+            result.append(
+                replace(
+                    candidate,
+                    recommended_bunjang_price_krw=int(bunjang or 0),
+                    recommended_band_price_krw=int(band or 0),
+                )
+            )
+        return result
+
+    # ---------------------------------------------------------------- actions
+    def has_running_task(self) -> bool:
+        return self._task is not None and self._task.isRunning()
+
+    def _band_mode(self) -> str:
+        value = self.band_mode_combo.currentData()
+        return str(value or "SHELL")
+
+    def _require_runtime(self) -> object | None:
+        if self._runtime is None:
+            self.status_message.emit("런타임 서비스가 연결되지 않았습니다.")
+            return None
+        return self._runtime
+
+    def _confirm(self, title: str, summary: str) -> bool:
+        answer = QMessageBox.question(
+            self,
+            title,
+            summary,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _selection_summary(self, items: Sequence[CashflowCandidate]) -> str:
+        policy = self.current_policy()
+        bunjang_total = sum(
+            item.recommended_bunjang_price_krw for item in items
+        )
+        band_total = sum(item.recommended_band_price_krw for item in items)
+        scheduled = self.band_time_edit.time().toString("HH:mm")
+        rounds = (len(items) + max(1, policy.band_daily_limit) - 1) // max(
+            1, policy.band_daily_limit
+        )
+        return (
+            f"선택 {len(items):,}건을 급매 처리합니다.\n"
+            f"번개 예상 합계 ₩{bunjang_total:,} · 밴드 예상 합계 ₩{band_total:,}\n"
+            f"밴드 예약: 회차당 최대 {policy.band_daily_limit}건 "
+            f"(default 30 → slot2 30), KST {scheduled} 시작, {rounds}일 배분\n"
+            f"손실 가드: {'사용' if not policy.allow_below_floor else '해제'}\n\n"
+            "계속할까요?"
+        )
+
+    def _run_bunjang_only(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        items = self.selected_candidates()
+        if not items:
+            self.status_message.emit("급매 처리할 상품을 선택해 주세요.")
+            return
+        if not self._confirm("번개 급매 반영", self._selection_summary(items)):
+            return
+        policy = self.current_policy()
+        command = getattr(runtime, "apply_and_push_bunjang_urgent", None)
+        if not callable(command):
+            self.status_message.emit("번개 급매 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "번개 급매 반영 중...",
+            lambda report: command(
+                items,
+                add_same_day_tag=self.same_day_tag.isChecked(),
+                add_bundle_notice=self.bundle_notice.isChecked(),
+                allow_below_floor=policy.allow_below_floor,
+                policy=policy,
+                progress_callback=report,
+            ),
+            self._finish_bunjang,
+            progress_label="번개 급매 반영 중...",
+        )
+
+    def _run_band_only(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        items = self.selected_candidates()
+        if not items:
+            self.status_message.emit("밴드 예약할 상품을 선택해 주세요.")
+            return
+        if not self._confirm("밴드 예약 등록", self._selection_summary(items)):
+            return
+        policy = self.current_policy()
+        command = getattr(runtime, "enqueue_band_channeling_reservations", None)
+        if not callable(command):
+            self.status_message.emit("밴드 예약 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "밴드 예약 등록 중...",
+            lambda report: command(
+                items,
+                mode=self._band_mode(),
+                allow_below_floor=policy.allow_below_floor,
+                policy=policy,
+            ),
+            self._finish_band,
+            progress_label="밴드 예약 등록 중...",
+        )
+
+    def _run_restore(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        items = self.selected_candidates()
+        if not items:
+            self.status_message.emit("복원할 상품을 선택해 주세요.")
+            return
+        summary = (
+            f"선택 {len(items):,}건의 번개 가격·제목·설명을 급매 이전 백업으로 "
+            "복원합니다.\n[당일발송] 태그와 급매 문구는 제거됩니다.\n\n계속할까요?"
+        )
+        if not self._confirm("번개 백업 복원", summary):
+            return
+        command = getattr(runtime, "restore_and_push_bunjang_backup", None)
+        if not callable(command):
+            self.status_message.emit("백업 복원 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "번개 백업 복원 중...",
+            lambda report: command(
+                [item.sku_id for item in items],
+                progress_callback=report,
+            ),
+            self._finish_restore,
+            progress_label="번개 백업 복원 중...",
+        )
+
+    def _run_full_channeling(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        items = self.selected_candidates()
+        if not items:
+            self.status_message.emit("급매 처리할 상품을 선택해 주세요.")
+            return
+        if not self._confirm("원클릭 급매 채널링", self._selection_summary(items)):
+            return
+        policy = self.current_policy()
+        command = getattr(runtime, "execute_full_cashflow_channeling", None)
+        if not callable(command):
+            self.status_message.emit("급매 채널링 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "원클릭 급매 채널링 중...",
+            lambda report: command(
+                items,
+                add_same_day_tag=self.same_day_tag.isChecked(),
+                add_bundle_notice=self.bundle_notice.isChecked(),
+                band_mode=self._band_mode(),
+                allow_below_floor=policy.allow_below_floor,
+                policy=policy,
+                progress_callback=report,
+            ),
+            self._finish_full,
+            progress_label="원클릭 급매 채널링 중...",
+        )
+
+    def _copy_band_copy(self) -> None:
+        items = self.selected_candidates()
+        if not items:
+            self.status_message.emit("문구를 만들 상품을 선택해 주세요.")
+            return
+        mode = "URGENT_SALE" if self._band_mode() == "SHELL" else self._band_mode()
+        builder = getattr(self._runtime, "build_band_urgent_copy", None)
+        try:
+            if callable(builder):
+                text = builder(items, mode=mode)
+            else:
+                text = self._service.build_band_copy_text(items, mode=mode)
+            QApplication.clipboard().setText(text)
+        except Exception as exc:
+            self.status_message.emit(f"밴드 문구 생성 실패: {exc}")
+            return
+        self.status_message.emit(
+            f"밴드 문구 {len(items):,}건을 클립보드에 복사했습니다."
+        )
+
+    # ------------------------------------------------------------- task glue
+    def _start_task(
+        self,
+        label: str,
+        operation: ProgressOperation,
+        handler: ResultHandler,
+        *,
+        progress_label: str,
+    ) -> None:
+        if self.has_running_task():
+            self.status_message.emit("이미 급매 작업이 진행 중입니다.")
+            return
+        self.status_label.setText(label)
+        self.action_label.setText(progress_label)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self._set_actions_enabled(False)
+        task = _CashflowTask(operation, self)
+        task.progress.connect(self._on_task_progress)
+        task.completed.connect(self._on_task_completed)
+        task.finished.connect(self._on_task_closed)
+        self._task = task
+        self._task_handler = handler
+        task.start()
+
+    def _set_actions_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.full_button,
+            self.bunjang_button,
+            self.band_button,
+            self.restore_button,
+            self.copy_button,
+            self.refresh_button,
+        ):
+            widget.setEnabled(enabled)
+
+    def _on_task_progress(self, current: int, total: int, label: str) -> None:
+        if total > 0:
+            self.progress.setRange(0, total)
+            self.progress.setValue(current)
+        self.action_label.setText(label or "진행 중...")
+        self.task_progress.emit(current, total, label)
+
+    def _on_task_completed(self, succeeded: bool, result: object) -> None:
+        if succeeded:
+            handler = self._task_handler
+            self._task_handler = None
+            if handler is not None:
+                handler(result)
+        else:
+            self.status_label.setText("실패")
+            self.status_message.emit(f"급매 작업 실패: {result}")
+        self.task_finished.emit()
+
+    def _on_task_closed(self) -> None:
+        self._task = None
+        self._task_handler = None
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.action_label.setText("대기")
+        self._set_actions_enabled(True)
+        if self.status_label.text().startswith("번개") or self.status_label.text().startswith(
+            "밴드"
+        ):
+            self.status_label.setText("완료")
+
+    @staticmethod
+    def _changed_ids(result: object) -> list[str]:
+        if not isinstance(result, dict):
+            return []
+        raw = result.get("skus_changed")
+        if raw is None:
+            raw = result.get("applied_sku_ids")
+        if raw is None:
+            raw = result.get("local_applied_sku_ids", ())
+        if isinstance(raw, (list, tuple)):
+            return [str(item) for item in raw if str(item)]
+        return []
+
+    def _finish_bunjang(self, result: object) -> None:
+        self._reload_after_task()
+        changed = self._changed_ids(result)
+        if changed:
+            self.skus_changed.emit(changed)
+        if isinstance(result, dict):
+            self.status_label.setText("번개 완료")
+            self.status_message.emit(
+                "번개 급매 반영 완료 · "
+                f"적용 {result.get('applied_count', 0)}건 · "
+                f"차단 {result.get('blocked_count', 0)}건 · "
+                f"실패 {result.get('failed_count', 0)}건"
+            )
+
+    def _finish_band(self, result: object) -> None:
+        self._reload_after_task()
+        if isinstance(result, dict):
+            queued = result.get("queued", ())
+            changed = [
+                str(item.get("sku_id", ""))
+                for item in queued
+                if isinstance(item, dict) and item.get("sku_id")
+            ]
+            if changed:
+                self.skus_changed.emit(changed)
+            accounts: dict[str, int] = {}
+            for item in queued:
+                if isinstance(item, dict):
+                    account = str(item.get("account_id") or "default")
+                    accounts[account] = accounts.get(account, 0) + 1
+            account_text = " · ".join(
+                f"{account} {count}건" for account, count in accounts.items()
+            )
+            self.status_label.setText("밴드 완료")
+            self.status_message.emit(
+                "밴드 예약 완료 · "
+                f"등록 {result.get('queued_count', 0)}건 · "
+                f"{account_text or '계정 미배정'} · "
+                f"이미 채널링 {len(result.get('already_channeled', ()))}건 · "
+                f"차단 {result.get('blocked_count', 0)}건 · "
+                f"실패 {result.get('failed_count', 0)}건 · "
+                f"{result.get('days_span', 0)}일 배분"
+            )
+
+    def _finish_restore(self, result: object) -> None:
+        self._reload_after_task()
+        if isinstance(result, dict):
+            changed = [str(item) for item in result.get("restored_sku_ids", ())]
+            if changed:
+                self.skus_changed.emit(changed)
+            self.status_label.setText("복원 완료")
+            self.status_message.emit(
+                "번개 백업 복원 완료 · "
+                f"복원 {result.get('restored_count', 0)}건 · "
+                f"건너뜀 {result.get('skipped_count', 0)}건 · "
+                f"실패 {result.get('failed_count', 0)}건"
+            )
+
+    def _finish_full(self, result: object) -> None:
+        self._reload_after_task()
+        if isinstance(result, dict):
+            changed = self._changed_ids(result)
+            if changed:
+                self.skus_changed.emit(changed)
+            schedule = ""
+            if result.get("band_first_scheduled_kst"):
+                first = str(result["band_first_scheduled_kst"]).replace("T", " ")
+                schedule = f" · 첫 예약 {first[:16]}"
+            self.status_label.setText("원클릭 완료")
+            self.status_message.emit(
+                "원클릭 급매 채널링 완료 · "
+                f"번개 {result.get('bunjang_applied_count', 0)}건 · "
+                f"밴드 예약 {result.get('band_queued_count', 0)}건 · "
+                f"실패 {result.get('bunjang_failed_count', 0)}건"
+                f"{schedule}"
+            )
+
+
+__all__ = ["CashflowLiquidationView"]

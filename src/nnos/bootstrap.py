@@ -174,6 +174,7 @@ class NnosRuntime(
     AnalysisServiceMixin,
     OptimizationServiceMixin,
     SalesServiceMixin,
+    CashflowServiceMixin,
 ):
     """Owned application services and their shared SSOT infrastructure."""
 
