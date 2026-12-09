@@ -144,7 +144,9 @@ class CashflowLiquidationView(QWidget):
         self._runtime = runtime
         self._service = CashflowService(db)
         self._candidates: list[CashflowCandidate] = []
+        self._band_candidates: list[CashflowCandidate] = []
         self._candidate_by_id: dict[str, CashflowCandidate] = {}
+        self._band_candidate_by_id: dict[str, CashflowCandidate] = {}
         self._price_overrides: dict[str, tuple[int | None, int | None]] = {}
         self._selected_ids: set[str] = set()
         self._band_selected_ids: set[str] = set()
@@ -154,6 +156,10 @@ class CashflowLiquidationView(QWidget):
         self._load_worker: _CashflowLoadWorker | None = None
         self._load_generation = 0
         self._pending_load: tuple[str, CashflowPolicy] | None = None
+        self._band_load_worker: _CashflowLoadWorker | None = None
+        self._band_load_generation = 0
+        self._band_pending_refresh = False
+        self._band_refresh_after_task = False
         self._task_handler: ResultHandler | None = None
         self._pending_band_match_candidates: list[object] | None = None
         self.setStyleSheet(DARK_MONOCHROME_QSS)
@@ -178,6 +184,7 @@ class CashflowLiquidationView(QWidget):
         self.sub_tabs = QTabWidget()
         self.sub_tabs.addTab(self._build_bunjang_tab(), "⚡ 번개장터 급매")
         self.sub_tabs.addTab(self._build_band_tab(), "🟢 네이버밴드 급매")
+        self.sub_tabs.currentChanged.connect(self._on_subtab_changed)
         root.addWidget(self.sub_tabs, 1)
 
     def _build_bunjang_tab(self) -> QWidget:
@@ -435,7 +442,7 @@ class CashflowLiquidationView(QWidget):
         return self.table
 
     def _build_band_table(self) -> QTableWidget:
-        self.band_table = QTableWidget(0, 9)
+        self.band_table = QTableWidget(0, 10)
         self.band_table.setHorizontalHeaderLabels(
             (
                 "선택",
@@ -447,6 +454,7 @@ class CashflowLiquidationView(QWidget):
                 "번개 현재가",
                 "밴드 시작가",
                 "선정 근거",
+                "로테이션 상태",
             )
         )
         self.band_table.verticalHeader().setVisible(False)
@@ -469,7 +477,8 @@ class CashflowLiquidationView(QWidget):
             5: 90,
             6: 105,
             7: 105,
-            8: 280,
+            8: 250,
+            9: 125,
         }.items():
             self.band_table.setColumnWidth(column, width)
         self.band_table.cellChanged.connect(self._on_band_cell_changed)
@@ -654,11 +663,7 @@ class CashflowLiquidationView(QWidget):
         self._selected_ids = {
             item.sku_id for item in candidates
         }
-        self._band_selected_ids = {
-            item.sku_id for item in candidates if item.band_eligible
-        }
         self._render_table()
-        self._render_band_table()
         self._update_kpis()
 
     def _render_table(self) -> None:
@@ -682,7 +687,7 @@ class CashflowLiquidationView(QWidget):
             self._updating_table = False
 
     def _render_band_table(self) -> None:
-        eligible = [item for item in self._candidates if item.band_eligible]
+        eligible = self._band_candidates
         updates_enabled = self.band_table.updatesEnabled()
         signals_blocked = self.band_table.signalsBlocked()
         sorting_enabled = self.band_table.isSortingEnabled()
@@ -712,6 +717,7 @@ class CashflowLiquidationView(QWidget):
                     _fmt_krw(candidate.current_price_krw),
                     _fmt_krw(candidate.recommended_auction_start_krw or band or 0),
                     candidate.band_rationale or candidate.ai_price_rationale,
+                    candidate.band_rotation_status,
                 )
                 for column, value in enumerate(values, start=1):
                     item = QTableWidgetItem(str(value))
@@ -870,9 +876,7 @@ class CashflowLiquidationView(QWidget):
             )
             for item in batch
         )
-        self.band_kpi_pool_value.setText(
-            f"{sum(item.band_eligible for item in self._candidates):,}건"
-        )
+        self.band_kpi_pool_value.setText(f"{len(self._band_candidates):,}건")
         self.band_kpi_batch_value.setText(f"{len(batch):,}건")
         self.band_kpi_total_value.setText(f"₩{band_total:,}")
 
@@ -916,28 +920,47 @@ class CashflowLiquidationView(QWidget):
         self._update_kpis()
 
     def _set_band_all_checked(self, checked: bool) -> None:
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self.band_table.blockSignals(True)
         try:
             for row in range(self.band_table.rowCount()):
-                item = self.band_table.item(row, 0)
-                if item is not None:
-                    item.setCheckState(state)
+                check = self.band_table.item(row, 0)
+                sku = self.band_table.item(row, 1)
+                candidate = (
+                    self._band_candidate_by_id.get(sku.text())
+                    if sku is not None
+                    else None
+                )
+                if check is not None:
+                    selected = checked and candidate is not None and (
+                        candidate.band_rotation_status != "예약중"
+                    )
+                    check.setCheckState(
+                        Qt.CheckState.Checked
+                        if selected
+                        else Qt.CheckState.Unchecked
+                    )
         finally:
             self.band_table.blockSignals(False)
         self._sync_band_selection()
 
     def _sync_band_selection(self) -> None:
         selected: set[str] = set()
-        for row in range(self.band_table.rowCount()):
-            check = self.band_table.item(row, 0)
-            sku = self.band_table.item(row, 1)
-            if (
-                check is not None
-                and sku is not None
-                and check.checkState() == Qt.CheckState.Checked
-            ):
-                selected.add(sku.text())
+        self.band_table.blockSignals(True)
+        try:
+            for row in range(self.band_table.rowCount()):
+                check = self.band_table.item(row, 0)
+                sku = self.band_table.item(row, 1)
+                if check is None or sku is None:
+                    continue
+                candidate = self._band_candidate_by_id.get(sku.text())
+                if candidate is None:
+                    continue
+                if candidate.band_rotation_status == "예약중":
+                    check.setCheckState(Qt.CheckState.Unchecked)
+                elif check.checkState() == Qt.CheckState.Checked:
+                    selected.add(sku.text())
+        finally:
+            self.band_table.blockSignals(False)
         self._band_selected_ids = selected
         self._update_kpis()
 
@@ -1053,8 +1076,12 @@ class CashflowLiquidationView(QWidget):
 
     def selected_band_candidates(self) -> list[CashflowCandidate]:
         result: list[CashflowCandidate] = []
-        for candidate in self._candidates:
-            if candidate.sku_id in self._band_selected_ids and candidate.band_eligible:
+        for candidate in self._band_candidates:
+            if (
+                candidate.sku_id in self._band_selected_ids
+                and candidate.band_eligible
+                and candidate.band_rotation_status != "예약중"
+            ):
                 bunjang, band = self._effective_prices(candidate)
                 result.append(
                     replace(
@@ -1067,8 +1094,74 @@ class CashflowLiquidationView(QWidget):
 
     def _refresh_band_candidates(self) -> None:
         if self.has_running_task():
+            self._band_refresh_after_task = True
             return
-        self._set_preset("ALL_EXISTING")
+        if self._band_load_worker is not None and self._band_load_worker.isRunning():
+            self._band_pending_refresh = True
+            return
+        self.band_refresh_button.setEnabled(False)
+        self._band_load_generation += 1
+        generation = self._band_load_generation
+        policy = self.current_policy()
+        worker = _CashflowLoadWorker(
+            generation,
+            lambda: self._fetch_band_rotation_pool(policy),
+            self,
+        )
+        worker.completed.connect(self._on_band_pool_loaded)
+        worker.finished.connect(worker.deleteLater)
+        self._band_load_worker = worker
+        worker.start()
+
+    def _fetch_band_rotation_pool(
+        self, policy: CashflowPolicy
+    ) -> Sequence[CashflowCandidate]:
+        lister = getattr(self._runtime, "list_band_rotation_pool", None)
+        if callable(lister):
+            return lister(policy)
+        return self._service.list_band_rotation_pool(policy)
+
+    def _on_subtab_changed(self, index: int) -> None:
+        if index == 1 and not self._band_candidates:
+            self._refresh_band_candidates()
+
+    def _on_band_pool_loaded(
+        self, generation: int, succeeded: bool, result: object
+    ) -> None:
+        if generation != self._band_load_generation:
+            return
+        self._band_load_worker = None
+        self.band_refresh_button.setEnabled(True)
+        if succeeded:
+            self._set_band_candidates(result)
+        else:
+            self.status_message.emit(f"밴드 대상 갱신 실패: {result}")
+            self._set_band_candidates([])
+        if self._band_pending_refresh:
+            self._band_pending_refresh = False
+            self._refresh_band_candidates()
+
+    def _set_band_candidates(self, candidates: object) -> None:
+        if not isinstance(candidates, Sequence):
+            candidates = []
+        self._band_candidates = [
+            item
+            for item in candidates
+            if isinstance(item, CashflowCandidate) and item.band_eligible
+        ]
+        self._band_candidate_by_id = {
+            item.sku_id: item for item in self._band_candidates
+        }
+        available = [
+            item
+            for item in self._band_candidates
+            if item.band_rotation_status != "예약중"
+        ]
+        self._band_selected_ids = {
+            item.sku_id for item in available[:60]
+        }
+        self._render_band_table()
+        self._update_kpis()
 
     # ---------------------------------------------------------------- actions
     def has_running_task(self) -> bool:
@@ -1439,6 +1532,9 @@ class CashflowLiquidationView(QWidget):
         self._pending_band_match_candidates = None
         if pending_candidates:
             self._show_band_match_dialog(pending_candidates)
+        if self._band_refresh_after_task:
+            self._band_refresh_after_task = False
+            self._refresh_band_candidates()
 
     @staticmethod
     def _changed_ids(result: object) -> list[str]:
@@ -1470,6 +1566,7 @@ class CashflowLiquidationView(QWidget):
     def _finish_band(self, result: object) -> None:
         self._reload_after_task()
         if isinstance(result, dict):
+            self._band_refresh_after_task = True
             queued = result.get("queued", ())
             changed = [
                 str(item.get("sku_id", ""))

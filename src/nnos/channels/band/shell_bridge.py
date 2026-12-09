@@ -104,6 +104,7 @@ class ShellBandBridge:
         )
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
+        rotations = BandRotationRepository(self.db)
         jobs: list[BandJob] = []
         staged_paths: list[Path] = []
         failed: list[dict[str, str]] = []
@@ -214,6 +215,29 @@ class ShellBandBridge:
                             )
                         else:
                             listings.update_listing(listing_id, **listing_fields)
+                    posted_at = str(job.scheduled_at)
+                    account_id = str(job.account_id or "default")
+                    next_slot = "slot2" if account_id == "default" else "default"
+                    rotation = rotations.get_rotation(sku_id)
+                    if rotation is None:
+                        rotations.create_rotation(
+                            sku_id,
+                            rotation_status=BandRotationStatus.SCHEDULED,
+                            next_account_slot=next_slot,
+                            exposure_count=1,
+                            first_posted_at=posted_at,
+                            last_posted_at=posted_at,
+                        )
+                    else:
+                        rotations.update_rotation(
+                            sku_id,
+                            now=posted_at,
+                            rotation_status=BandRotationStatus.SCHEDULED,
+                            next_account_slot=next_slot,
+                            exposure_count=rotation.exposure_count + 1,
+                            first_posted_at=rotation.first_posted_at or posted_at,
+                            last_posted_at=posted_at,
+                        )
                     succeeded.append(sku_id)
 
                 kwargs["on_completed"] = on_completed

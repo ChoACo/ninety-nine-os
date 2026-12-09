@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -22,6 +22,7 @@ from nnos.domain.entities import KST, Sku, kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, OutboxJobType, SkuState
 from nnos.domain.normalization import normalize_exact_match_title
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
+from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.mappers import row_to_sku
 from nnos.ledger.outbox_repo import OutboxRepository
@@ -736,6 +737,8 @@ class CashflowCandidate:
     urgent_round: int = 0
     unsold_urgent_days: int = 0
     band_rationale: str = ""
+    band_exposure_count: int = 0
+    band_rotation_status: str = "신규 대기"
 
 
 class CashflowService:
@@ -1253,6 +1256,89 @@ class CashflowService:
         if limit > 0:
             candidates = candidates[:limit]
         return candidates
+
+    def list_band_rotation_pool(
+        self,
+        policy: CashflowPolicy | None = None,
+        *,
+        now_kst: datetime | None = None,
+    ) -> list[CashflowCandidate]:
+        """List all active Plan-B Band candidates in rotation priority order."""
+        active_policy = replace(
+            policy or CashflowPolicy(),
+            cutoff_date_kst=None,
+            exclude_new_sourcing=False,
+        )
+        now = now_kst or self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=KST)
+        now = now.astimezone(KST)
+        skus = self._load_skus()
+        channels = self._active_channels_for([sku.sku_id for sku in skus])
+        learned_pricer = self._get_band_learned_pricer()
+        prepare = getattr(learned_pricer, "prepare", None)
+        if callable(prepare):
+            try:
+                prepare(skus, days=60)
+            except Exception:
+                pass
+
+        rotations = BandRotationRepository(self.db)
+        listings = ListingRepository(self.db)
+        pool: list[CashflowCandidate] = []
+        posted_at_by_sku: dict[str, str] = {}
+        for sku in skus:
+            candidate = self._build_candidate(
+                sku,
+                active_policy,
+                now,
+                None,
+                learned_pricer=learned_pricer,
+                active_channels=channels.get(sku.sku_id, ()),
+            )
+            if candidate is None or not candidate.band_eligible:
+                continue
+            rotation = rotations.get_rotation(sku.sku_id)
+            exposure_count = rotation.exposure_count if rotation is not None else 0
+            last_posted_at = rotation.last_posted_at if rotation is not None else None
+            posted_at_by_sku[sku.sku_id] = (
+                last_posted_at or "" if exposure_count > 0 else ""
+            )
+            pending_reservation = any(
+                listing.channel_code is ChannelCode.BAND
+                and listing.listing_status
+                in {ListingStatus.RESERVED, ListingStatus.ACTIVE}
+                and bool(str(listing.remote_listing_id or "").strip())
+                for listing in listings.list_for_sku(sku.sku_id)
+            )
+            rotation_status = (
+                "예약중"
+                if pending_reservation
+                else (
+                    "신규 대기"
+                    if exposure_count == 0
+                    else f"{exposure_count}회 노출 · 재순환"
+                )
+            )
+            pool.append(
+                replace(
+                    candidate,
+                    band_exposure_count=exposure_count,
+                    band_rotation_status=rotation_status,
+                )
+            )
+
+        pool.sort(
+            key=lambda item: (
+                item.band_rotation_status == "예약중",
+                item.band_exposure_count > 0,
+                item.band_exposure_count,
+                posted_at_by_sku.get(item.sku_id, ""),
+                -item.liquidity_score,
+                item.sku_id,
+            )
+        )
+        return pool
 
     def update_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         if isinstance(cost_krw, bool) or not isinstance(cost_krw, int):
@@ -1954,10 +2040,11 @@ class CashflowService:
         candidates, excluded = self._resolve_candidates(
             items, active_policy, now, cutoff
         )
-        candidates = sorted(
-            dict.fromkeys(candidates),
-            key=lambda item: (-item.liquidity_score, item.sku_id),
-        )
+        candidates = list(dict.fromkeys(candidates))
+        if direct_shell:
+            candidates = candidates[:60]
+        else:
+            candidates.sort(key=lambda item: (-item.liquidity_score, item.sku_id))
         skipped_ineligible = [
             {
                 "sku_id": item.sku_id,
@@ -1995,13 +2082,15 @@ class CashflowService:
         ) or ("default",)
         if direct_shell:
             accounts = ("default", "slot2")
-        per_account = max(1, int(active_policy.band_per_account_limit))
         if direct_shell:
-            per_account = min(30, per_account)
-        requested_round_limit = max(1, int(active_policy.band_daily_limit))
-        round_capacity = min(
-            requested_round_limit, per_account * len(accounts)
-        )
+            per_account = 30
+            round_capacity = 60
+        else:
+            per_account = max(1, int(active_policy.band_per_account_limit))
+            requested_round_limit = max(1, int(active_policy.band_daily_limit))
+            round_capacity = min(
+                requested_round_limit, per_account * len(accounts)
+            )
         interval = _snap_interval_to_ten(active_policy.band_interval_minutes)
         base_start = _earliest_band_schedule(
             now,
@@ -2018,7 +2107,11 @@ class CashflowService:
         queued: list[dict[str, Any]] = []
         blocked: list[dict[str, Any]] = [dict(item) for item in excluded]
         failed: list[dict[str, str]] = []
-        schedule_index = self._reserved_slots_on(base_start.date().isoformat())
+        schedule_index = (
+            0
+            if direct_shell
+            else self._reserved_slots_on(base_start.date().isoformat())
+        )
         with self.db.write_transaction():
             for candidate_index, candidate in enumerate(candidates, start=1):
                 self._emit_progress(
@@ -2069,15 +2162,18 @@ class CashflowService:
                     )
                     continue
 
-                day_offset = schedule_index // round_capacity
-                slot_in_round = schedule_index % round_capacity
-                account_slot = slot_in_round // per_account
-                account_index = min(account_slot, len(accounts) - 1)
-                account_id = str(accounts[account_index])
-                # Shell accepts reservations on a 10-minute grid; a full round
-                # starts together at the operator-selected KST slot and overflow
-                # rolls to the same slot on the next day.
-                scheduled = base_start + timedelta(days=day_offset)
+                if direct_shell:
+                    account_id = "default" if candidate_index <= 30 else "slot2"
+                    scheduled = base_start
+                else:
+                    day_offset = schedule_index // round_capacity
+                    slot_in_round = schedule_index % round_capacity
+                    account_slot = slot_in_round // per_account
+                    account_index = min(account_slot, len(accounts) - 1)
+                    account_id = str(accounts[account_index])
+                    # Queued reservations keep 10-minute slots and roll over
+                    # after the requested account capacity is exhausted.
+                    scheduled = base_start + timedelta(days=day_offset)
                 body = self._band_copy_body(sku, band_price=price)
                 scheduled_text = scheduled.isoformat(timespec="seconds")
                 try:
@@ -2243,6 +2339,16 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         policy: CashflowPolicy | None = None,
     ) -> list[CashflowCandidate]:
         return CashflowService(self.db).list_candidates(preset, policy)
+
+    def list_band_rotation_pool(
+        self,
+        policy: CashflowPolicy | None = None,
+        *,
+        now_kst: datetime | None = None,
+    ) -> list[CashflowCandidate]:
+        return CashflowService(self.db).list_band_rotation_pool(
+            policy, now_kst=now_kst
+        )
 
     def update_cashflow_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)

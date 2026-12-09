@@ -7,17 +7,20 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 from nnos.bootstrap import NnosRuntime
+from nnos.channels.band.shell_bridge import ShellBandBridge
 from nnos.channels.base import SoldSignal
 from nnos.domain.entities import KST
 from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
+from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
@@ -636,6 +639,220 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
     assert scheduled.minute % 10 == 0
 
 
+def test_band_rotation_pool_ignores_cutoff_and_orders_unexposed_candidates(
+    ledger_db: LedgerDatabase,
+) -> None:
+    now = datetime(2026, 12, 10, 9, 0, tzinfo=KST)
+    fresh_id = _create_sku(
+        ledger_db,
+        "rotation-new",
+        title="신규 밴드 후보",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+        sourced_at=now.isoformat(),
+    )
+    one_exposure_id = _create_sku(
+        ledger_db,
+        "rotation-one",
+        title="1회 노출 후보",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+        sourced_at=(now - timedelta(days=60)).isoformat(),
+    )
+    two_exposures_id = _create_sku(
+        ledger_db,
+        "rotation-two",
+        title="2회 노출 후보",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+        sourced_at=(now - timedelta(days=90)).isoformat(),
+    )
+    reserved_id = _create_sku(
+        ledger_db,
+        "rotation-reserved",
+        title="예약중 후보",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+        sourced_at=(now - timedelta(days=45)).isoformat(),
+    )
+    rotations = BandRotationRepository(ledger_db)
+    rotations.create_rotation(
+        one_exposure_id,
+        exposure_count=1,
+        last_posted_at=(now - timedelta(days=2)).isoformat(),
+    )
+    rotations.create_rotation(
+        two_exposures_id,
+        exposure_count=2,
+        last_posted_at=(now - timedelta(days=20)).isoformat(),
+    )
+    rotations.create_rotation(reserved_id, exposure_count=0)
+    ListingRepository(ledger_db).create_listing(
+        sku_id=reserved_id,
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=10_000,
+        listing_status=ListingStatus.RESERVED,
+        remote_listing_id="remote-reserved-post",
+    )
+    cutoff = (now - timedelta(days=1)).date().isoformat()
+    pool = CashflowService(ledger_db).list_band_rotation_pool(
+        CashflowPolicy(cutoff_date_kst=cutoff, exclude_new_sourcing=True),
+        now_kst=now,
+    )
+    by_id = {item.sku_id: item for item in pool}
+
+    assert fresh_id in by_id
+    assert [item.sku_id for item in pool] == [
+        fresh_id,
+        one_exposure_id,
+        two_exposures_id,
+        reserved_id,
+    ]
+    assert by_id[fresh_id].band_exposure_count == 0
+    assert by_id[fresh_id].band_rotation_status == "신규 대기"
+    assert by_id[one_exposure_id].band_rotation_status == "1회 노출 · 재순환"
+    assert by_id[reserved_id].band_rotation_status == "예약중"
+
+
+def test_direct_shell_band_batch_uses_fixed_account_slots_and_start_time(
+    ledger_db: LedgerDatabase,
+) -> None:
+    ids = [
+        _create_sku(
+            ledger_db,
+            f"direct-slot-{index:02d}",
+            base_list_price_krw=30_000,
+            attributes={"market_tier": "NON_MAINSTREAM"},
+        )
+        for index in range(60)
+    ]
+    policy = CashflowPolicy(
+        exclude_new_sourcing=False,
+        band_daily_limit=60,
+        band_start_hour_kst=10,
+        band_start_minute_kst=0,
+    )
+    result = CashflowService(ledger_db).enqueue_band_channeling_reservations(
+        ids,
+        policy=policy,
+        now_kst=datetime(2026, 12, 10, 9, 0, tzinfo=KST),
+        direct_shell=True,
+    )
+
+    assert result["queued_count"] == 60
+    queued = result["queued"]
+    assert [item["account_id"] for item in queued[:30]] == ["default"] * 30
+    assert [item["account_id"] for item in queued[30:]] == ["slot2"] * 30
+    assert {
+        datetime.fromisoformat(item["scheduled_for_kst"]).strftime("%H:%M")
+        for item in queued
+    } == {"10:00"}
+    assert {
+        datetime.fromisoformat(item["scheduled_for_kst"]).date().isoformat()
+        for item in queued
+    } == {"2026-12-10"}
+
+
+def test_cashflow_shell_publish_updates_rotation_exposure_and_next_account(
+    ledger_db: LedgerDatabase,
+    tmp_path: Path,
+) -> None:
+    sku = LedgerUnitOfWork(ledger_db).register_sku(
+        sku_code="NN-CF-rotation-publish",
+        content_uid="rotation-publish-content",
+        title="예약 완료 밴드 상품",
+        brand="브랜드",
+        size="M",
+        category="상의",
+    )
+    listing = ListingRepository(ledger_db).create_listing(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BAND,
+        account_id="default",
+        listed_price_krw=5_000,
+        listing_status=ListingStatus.DRAFT,
+    )
+    rotations = BandRotationRepository(ledger_db)
+    rotations.create_rotation(
+        sku.sku_id,
+        exposure_count=2,
+        next_account_slot="default",
+    )
+    photo_paths = []
+    for index in range(3):
+        photo = tmp_path / f"rotation-{index}.jpg"
+        photo.write_bytes(b"photo")
+        photo_paths.append(str(photo))
+
+    class MockPublisher:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        def run(self, jobs: list[Any], **kwargs: Any) -> dict[str, Any]:
+            for job in jobs:
+                job.account_id = "default"
+                job.post_key = "https://www.band.us/band/1/post/rotation"
+                job.status = "완료"
+                kwargs["on_completed"](job)
+            return {"jobs": jobs}
+
+    class MockBatch:
+        def __init__(
+            self,
+            _store: object,
+            _accounts: object,
+            _journal: Path,
+            *,
+            publisher: Any,
+            inventory_store: Any,
+        ) -> None:
+            self.publisher = publisher
+            self.inventory_store = inventory_store
+
+        def run(self, jobs: list[Any], **_kwargs: Any) -> dict[str, Any]:
+            ledger_publisher = self.publisher(object())
+            ledger_publisher.run(jobs, on_completed=lambda _job: None)
+            return {"jobs": jobs}
+
+    bridge = ShellBandBridge.__new__(ShellBandBridge)
+    bridge.storage = SimpleNamespace(app_root=tmp_path / "app-data")
+    bridge.db = ledger_db
+    bridge.channel_registry = None
+    bridge.accounts_store = SimpleNamespace(
+        load=lambda: [
+            SimpleNamespace(id="default", enabled=True),
+            SimpleNamespace(id="slot2", enabled=True),
+        ]
+    )
+    bridge._batch_factory = MockBatch
+    bridge._publisher_factory = MockPublisher
+    bridge._photos_for_sku = lambda *_args: (tuple(photo_paths), None)
+    bridge._cleanup_staging = lambda *_args: None
+    scheduled = (datetime.now(KST) + timedelta(days=2)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+
+    report = bridge.publish_cashflow_reservations(
+        [
+            {
+                "sku_id": sku.sku_id,
+                "listing_id": listing.listing_id,
+                "body": "예약 완료 밴드 상품\n5,000",
+                "price_krw": 5_000,
+                "scheduled_for_kst": scheduled.isoformat(timespec="seconds"),
+            }
+        ]
+    )
+    rotation = rotations.get_rotation(sku.sku_id)
+
+    assert report["queued_count"] == 1
+    assert rotation is not None
+    assert rotation.exposure_count == 3
+    assert rotation.last_posted_at == scheduled.isoformat(timespec="seconds")
+    assert rotation.next_account_slot == "slot2"
+
+
 def test_band_unpublished_reservations_can_be_retried_but_published_ones_dedupe(
     ledger_db: LedgerDatabase,
 ) -> None:
@@ -1191,6 +1408,11 @@ def test_channel_eligible_prices_render_only_for_the_targeted_channel(
     view = CashflowLiquidationView(ledger_db)
     try:
         view._set_candidates(candidates)
+        view._set_band_candidates(
+            CashflowService(ledger_db).list_band_rotation_pool(
+                CashflowPolicy(exclude_new_sourcing=False)
+            )
+        )
         rows = {
             view.table.item(row, 1).text(): row
             for row in range(view.table.rowCount())
@@ -1214,6 +1436,8 @@ def test_channel_eligible_prices_render_only_for_the_targeted_channel(
             if view.band_table.item(row, 1).text() == both_id
         )
         assert view.band_table.item(both_band_row, 8).text() == by_id[both_id].band_rationale
+        assert view.band_table.item(both_band_row, 9).text() == "신규 대기"
+        assert both_id in view._band_selected_ids
         assert not hasattr(view, "high_discount_spin")
         assert not hasattr(view, "main_discount_spin")
         assert not hasattr(view, "low_discount_spin")
@@ -1681,7 +1905,7 @@ def test_cashflow_subtabs_remove_one_click_shell_and_target_cash(
         assert not hasattr(view, "target_spin")
         assert not hasattr(view, "full_button")
         assert view.table.columnCount() == 14
-        assert view.band_table.columnCount() == 9
+        assert view.band_table.columnCount() == 10
     finally:
         view.close()
 
