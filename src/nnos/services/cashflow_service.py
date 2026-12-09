@@ -212,36 +212,52 @@ def _compute_band_price_krw(
 ) -> int:
     """Price a BAND disposal using the proven shell table, hard-capped at 3k-20k.
 
-    Shell defaults: male 8,000 / female·kids 5,000 / unisex 7,000, padded +5,000,
+    Shell defaults: male 8,000 / female 5,000 / kids 3,000, padded +5,000,
     other outerwear +2,000. Mainstream brands with a >=25,000 Bunjang price get a
     turnover bonus while low-end or 45+ day stock rotates down to 3,000-7,000.
     """
+    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "").upper()
+    text = f"{sku.category} {sku.title}".casefold()
+    if gender == "WOMEN":
+        gender_start_min = 5_000
+    elif gender == "KIDS":
+        gender_start_min = 3_000
+    elif gender == "MEN":
+        gender_start_min = 8_000
+    elif any(token in text for token in ("아동", "키즈", "주니어")):
+        gender_start_min = 3_000
+    elif any(token in text for token in ("남성", "남자")):
+        gender_start_min = 8_000
+    else:
+        gender_start_min = 5_000
+    minimum = max(int(policy.band_min_price_krw), gender_start_min)
     if learned_pricer is not None:
         try:
             recommendation = learned_pricer.recommend(
                 sku,
                 current_price_krw=current_price,
-                min_price_krw=policy.band_min_price_krw,
+                min_price_krw=minimum,
                 max_price_krw=policy.band_max_price_krw,
                 days=60,
             )
             if getattr(recommendation, "learned", False):
                 return max(
-                    int(policy.band_min_price_krw),
-                    min(int(policy.band_max_price_krw), int(recommendation.price_krw)),
+                    gender_start_min,
+                    min(
+                        int(policy.band_max_price_krw),
+                        max(minimum, int(recommendation.price_krw)),
+                    ),
                 )
         except Exception:
             # Learning is advisory; deterministic shell pricing remains available.
             pass
     del views, likes
-    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "").upper()
     price = {
         "MEN": 8_000,
         "WOMEN": 5_000,
-        "KIDS": 5_000,
-        "UNISEX": 7_000,
+        "KIDS": 3_000,
+        "UNISEX": 5_000,
     }.get(gender, 5_000)
-    text = f"{sku.category} {sku.title}".casefold()
     if any(token in text for token in _PADDING_TOKENS):
         price += 5_000
     elif any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
@@ -253,9 +269,9 @@ def _compute_band_price_krw(
     if tier == "NON_MAINSTREAM" and age_days >= 60:
         price = min(price, 5_000)
     price = max(int(band_floor), int(price))
-    price = _round_1000(price, min_krw=policy.band_min_price_krw)
+    price = _round_1000(price, min_krw=minimum)
     return max(
-        int(policy.band_min_price_krw),
+        gender_start_min,
         min(int(policy.band_max_price_krw), price),
     )
 

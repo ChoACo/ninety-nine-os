@@ -155,7 +155,7 @@ class BandBatch:
                 account.detail = "예약 한도 도달" if result.get("capacity_full") else "작업 종료 · 여유 재확인 가능"
                 if not submit:
                     completed += result["completed"]
-                if any(job.status in ("실패", "확인 필요") for job in pending):
+                if any(job.status == "확인 필요" for job in pending):
                     break
                 if result.get("capacity_full"):
                     messages.append(f"{account.name}: 예약 한도 도달, 다음 계정으로 이동")

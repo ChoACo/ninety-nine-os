@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtCore import Qt
@@ -14,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 from nnos.bootstrap import NnosRuntime
 from nnos.channels.base import SoldSignal
 from nnos.domain.entities import KST
-from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
 from nnos.ledger.connection import LedgerDatabase
@@ -1145,6 +1146,76 @@ def test_band_prices_are_always_clamped_between_3000_and_20000(
     sku = SkuRepository(ledger_db).get_sku(ids[2])
     assert sku is not None
     assert _compute_band_price_krw(sku, "HIGH_END", 900_000, 9_000, policy) == 9_000
+
+
+def test_band_start_price_respects_gender_floors_with_learned_and_fallback_prices(
+    ledger_db: LedgerDatabase,
+) -> None:
+    policy = CashflowPolicy(
+        exclude_new_sourcing=False,
+        band_min_price_krw=3_000,
+        band_max_price_krw=20_000,
+    )
+    genders = (
+        ("WOMEN", GenderTarget.WOMEN, 5_000),
+        ("KIDS", GenderTarget.KIDS, 3_000),
+        ("MEN", GenderTarget.MEN, 8_000),
+    )
+    for suffix, gender, minimum in genders:
+        sku_id = _create_sku(
+            ledger_db,
+            f"gender-floor-{suffix.lower()}",
+            category="상의",
+            title=f"테스트 {suffix}",
+            sourcing_cost_krw=10_000,
+            base_list_price_krw=30_000,
+        )
+        stored = SkuRepository(ledger_db).get_sku(sku_id)
+        assert stored is not None
+        sku = replace(stored, gender_target=gender)
+
+        class LowLearnedPricer:
+            min_price_krw: int | None = None
+
+            def recommend(self, _sku, **kwargs):
+                self.min_price_krw = kwargs["min_price_krw"]
+                return SimpleNamespace(learned=True, price_krw=3_000)
+
+        learned = LowLearnedPricer()
+        learned_price = _compute_band_price_krw(
+            sku,
+            "NON_MAINSTREAM",
+            10_000,
+            3_000,
+            policy,
+            learned_pricer=learned,
+        )
+        fallback_price = _compute_band_price_krw(
+            sku, "NON_MAINSTREAM", 10_000, 3_000, policy
+        )
+
+        assert learned.min_price_krw == minimum
+        assert learned_price >= minimum
+        assert fallback_price >= minimum
+
+    for title, minimum in (("키즈 주니어 상의", 3_000), ("남성 남자 상의", 8_000)):
+        sku_id = _create_sku(
+            ledger_db,
+            f"unisex-gender-floor-{minimum}",
+            category="상의",
+            title=title,
+            sourcing_cost_krw=10_000,
+            base_list_price_krw=30_000,
+        )
+        stored = SkuRepository(ledger_db).get_sku(sku_id)
+        assert stored is not None
+        sku = replace(stored, gender_target=GenderTarget.UNISEX)
+        assert (
+            _compute_band_price_krw(
+                sku, "NON_MAINSTREAM", 10_000, 3_000, policy, age_days=90
+            )
+            >= minimum
+        )
 
 
 def test_bunjang_floor_uses_weight_cost_and_fee(
