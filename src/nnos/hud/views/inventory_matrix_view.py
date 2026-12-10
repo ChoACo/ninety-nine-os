@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from PyQt6.QtCore import (
@@ -44,13 +45,18 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QSpinBox,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from nnos.domain.entities import KST
+from nnos.domain.normalization import normalize_exact_match_title
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
+    MUTED,
     SUCCESS,
     WARNING,
     status_color,
@@ -101,6 +107,17 @@ _SORT_BY_COLUMN = {
 }
 _INVALID_INDEX = QModelIndex()
 _TIER_LABELS = {"NON_MAINSTREAM": "비주류", "MAINSTREAM": "주류", "HIGH_END": "고가"}
+_BAND_SOLD_HEADERS = (
+    "선택",
+    "계정",
+    "판정 상태",
+    "낙찰가",
+    "게시물 제목",
+    "댓글 수",
+    "낙찰·최근 댓글",
+    "매칭 OS 상품",
+    "매칭 근거",
+)
 
 
 class InventoryTableModel(QAbstractTableModel):
@@ -454,6 +471,24 @@ class InventoryMatrixView(QWidget):
         title.setStyleSheet("font-size: 20px; font-weight: 700; color: #f4f4f5;")
         root.addWidget(title)
 
+        self.session_tabs = QTabWidget()
+        self.session_tabs.addTab(self._build_all_session_tab(), "📦 전체 통합 관리")
+        self.session_tabs.addTab(
+            self._build_bunjang_session_tab(), "⚡ 번개장터 전용 관리"
+        )
+        self.session_tabs.addTab(
+            self._build_band_session_tab(), "🟢 네이버밴드 전용 관리"
+        )
+        self.session_tabs.currentChanged.connect(self._on_session_tab_changed)
+        self.task_finished.connect(self._refresh_band_session_after_task)
+        root.addWidget(self.session_tabs, 1)
+
+    def _build_all_session_tab(self) -> QWidget:
+        tab = QWidget()
+        root = QVBoxLayout(tab)
+        root.setContentsMargins(0, 8, 0, 0)
+        root.setSpacing(8)
+
         first_bar = QHBoxLayout()
         self.search = QComboBox()
         self.search.setEditable(True)
@@ -573,6 +608,375 @@ class InventoryMatrixView(QWidget):
         optimization_button.clicked.connect(self.optimization_requested.emit)
         actions.addWidget(optimization_button)
         root.addLayout(actions)
+        return tab
+
+    def _build_bunjang_session_tab(self) -> QWidget:
+        """Bunjang-only session that reuses the shared matrix read model."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 8, 4, 4)
+        layout.setSpacing(8)
+
+        header_bar = QHBoxLayout()
+        self.bunjang_session_search = QComboBox()
+        self.bunjang_session_search.setEditable(True)
+        self.bunjang_session_search.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.bunjang_session_search.setPlaceholderText(
+            "번개장터 상품명 · 브랜드 · PID 검색"
+        )
+        search_line = self.bunjang_session_search.lineEdit()
+        if search_line is not None:
+            search_line.setPlaceholderText("번개장터 상품명 · 브랜드 · PID 검색")
+        self._bunjang_session_debounce = QTimer(self)
+        self._bunjang_session_debounce.setSingleShot(True)
+        self._bunjang_session_debounce.setInterval(200)
+        self._bunjang_session_debounce.timeout.connect(self._reload_bunjang_session)
+        if search_line is not None:
+            search_line.textChanged.connect(self._bunjang_session_debounce.start)
+        header_bar.addWidget(self.bunjang_session_search, 1)
+        self.bunjang_session_count_label = QLabel("번개장터 연동 0벌")
+        header_bar.addWidget(self.bunjang_session_count_label)
+        layout.addLayout(header_bar)
+
+        self.bunjang_session_model = InventoryTableModel(self)
+        self.bunjang_session_proxy = InventorySortProxyModel(self)
+        self.bunjang_session_proxy.setSourceModel(self.bunjang_session_model)
+        self.bunjang_session_proxy.setSortRole(Qt.ItemDataRole.UserRole)
+        self.bunjang_session_table = QTableView()
+        self.bunjang_session_table.setModel(self.bunjang_session_proxy)
+        self.bunjang_session_table.setSortingEnabled(False)
+        self.bunjang_session_table.setAlternatingRowColors(True)
+        self.bunjang_session_table.setSelectionBehavior(
+            QTableView.SelectionBehavior.SelectRows
+        )
+        self.bunjang_session_table.setSelectionMode(
+            QTableView.SelectionMode.ExtendedSelection
+        )
+        self.bunjang_session_table.doubleClicked.connect(
+            self._open_bunjang_session_dialog
+        )
+        vertical_header = self.bunjang_session_table.verticalHeader()
+        horizontal_header = self.bunjang_session_table.horizontalHeader()
+        if vertical_header is None or horizontal_header is None:
+            raise RuntimeError("번개장터 세션 테이블 헤더를 만들지 못했습니다.")
+        vertical_header.setVisible(False)
+        vertical_header.setDefaultSectionSize(40)
+        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        horizontal_header.setStretchLastSection(True)
+        for column, width in {
+            0: 42,
+            1: 54,
+            3: 270,
+            10: 90,
+            14: 170,
+            15: 180,
+        }.items():
+            self.bunjang_session_table.setColumnWidth(column, width)
+        layout.addWidget(self.bunjang_session_table, 1)
+
+        actions = QHBoxLayout()
+        sync_button = QPushButton("🔄 번개 리스트 동기화")
+        sync_button.clicked.connect(self._sync_bunjang_list)
+        actions.addWidget(sync_button)
+        for text, callback in (
+            ("📤 선택 번개 수정 반영", self._run_push),
+            ("👁 선택 숨김", lambda ids: self._run_hidden(ids, True)),
+            ("👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False)),
+            ("🗑 선택 원격 삭제", self._run_delete),
+        ):
+            button = QPushButton(text)
+            button.setProperty(
+                "variant",
+                "danger" if "삭제" in text else "primary" if "반영" in text else "subtle",
+            )
+            button.clicked.connect(
+                lambda _checked=False, action=callback: action(
+                    self.bunjang_session_model.checked_sku_ids
+                )
+            )
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        return tab
+
+    def _build_band_session_tab(self) -> QWidget:
+        """Read-only BAND own-post review session backed by ``band_market_posts``."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 8, 4, 4)
+        layout.setSpacing(8)
+
+        controls = QHBoxLayout()
+        self.band_blind_checkbox = QCheckBox("블라인드(숨김) 실행")
+        self.band_blind_checkbox.setChecked(False)
+        self.band_blind_checkbox.setToolTip(
+            "체크 해제 시 크롬 창이 눈에 보이는 상태로 밴드 스캔을 실행합니다."
+        )
+        controls.addWidget(self.band_blind_checkbox)
+        self.band_scan_button = QPushButton("🔍 밴드 판매완료 스캔 (계정1+2)")
+        self.band_scan_button.clicked.connect(self._scan_band_sales)
+        controls.addWidget(self.band_scan_button)
+        self.band_confirm_sold_button = QPushButton(
+            "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
+        )
+        self.band_confirm_sold_button.clicked.connect(
+            self._confirm_selected_band_sales
+        )
+        controls.addWidget(self.band_confirm_sold_button)
+        self.band_refresh_button = QPushButton("🔄 새로고침")
+        self.band_refresh_button.clicked.connect(self._refresh_band_sold_table)
+        controls.addWidget(self.band_refresh_button)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        self.band_summary_label = QLabel(
+            "낙찰 확정 0건 · 입찰 후보 0건 · 전체 내 게시물 0건"
+        )
+        self.band_summary_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        layout.addWidget(self.band_summary_label)
+
+        self.band_sold_table = QTableWidget(0, len(_BAND_SOLD_HEADERS))
+        self.band_sold_table.setHorizontalHeaderLabels(_BAND_SOLD_HEADERS)
+        self.band_sold_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.band_sold_table.setAlternatingRowColors(True)
+        self.band_sold_table.setWordWrap(False)
+        self.band_sold_table.setShowGrid(False)
+        vertical_header = self.band_sold_table.verticalHeader()
+        horizontal_header = self.band_sold_table.horizontalHeader()
+        if vertical_header is None or horizontal_header is None:
+            raise RuntimeError("밴드 판매완료 테이블 헤더를 만들지 못했습니다.")
+        vertical_header.setVisible(False)
+        vertical_header.setDefaultSectionSize(30)
+        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        horizontal_header.setStretchLastSection(False)
+        for column, width in {
+            0: 46,
+            1: 78,
+            2: 88,
+            3: 86,
+            4: 250,
+            5: 60,
+            6: 280,
+            7: 145,
+            8: 185,
+        }.items():
+            self.band_sold_table.setColumnWidth(column, width)
+        layout.addWidget(self.band_sold_table, 1)
+        self._refresh_band_sold_table()
+        return tab
+
+    def _on_session_tab_changed(self, index: int) -> None:
+        if index == 1:
+            self._reload_bunjang_session()
+        elif index == 2:
+            self._refresh_band_sold_table()
+
+    def _reload_bunjang_session(self) -> None:
+        filters = InventoryMatrixFilters(
+            search=self.bunjang_session_search.currentText().strip()
+        )
+        try:
+            rows, total = InventoryMatrixRepository(self._db).list_page(
+                filters, page=1, page_size=PAGE_SIZE
+            )
+        except Exception as exc:
+            self.bunjang_session_model.set_rows([])
+            self.bunjang_session_count_label.setText(f"번개장터 조회 실패: {exc}")
+            return
+        self.bunjang_session_model.set_rows(rows)
+        self.bunjang_session_count_label.setText(
+            f"번개장터 연동 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
+        )
+
+    def _refresh_band_sold_table(self) -> None:
+        posts: list[Any] = []
+        sku_rows: list[Any] = []
+        try:
+            with self._db.read_connection() as conn:
+                posts = conn.execute(
+                    """
+                    SELECT post_uid, post_url, account_id, body_text, brand, size,
+                           comment_count, comments_summary, is_sold, sold_price_krw,
+                           posted_at
+                    FROM band_market_posts
+                    WHERE is_own_post = 1
+                    ORDER BY posted_at DESC, post_uid ASC
+                    LIMIT 500;
+                    """
+                ).fetchall()
+                sku_rows = conn.execute(
+                    """
+                    SELECT sku_id, title, brand, size
+                    FROM skus
+                    WHERE state NOT IN ('SOLD', 'LIQUIDATED')
+                    ORDER BY updated_at DESC
+                    LIMIT 3000;
+                    """
+                ).fetchall()
+        except Exception:
+            posts = []
+            sku_rows = []
+        sku_index = [
+            (
+                str(row["sku_id"]),
+                normalize_exact_match_title(row["title"]),
+                normalize_exact_match_title(row["brand"]),
+                normalize_exact_match_title(row["size"]),
+            )
+            for row in sku_rows
+        ]
+        confirmed = 0
+        candidates = 0
+        self.band_sold_table.blockSignals(True)
+        try:
+            self.band_sold_table.setRowCount(len(posts))
+            for row, post in enumerate(posts):
+                is_sold = int(post["is_sold"] or 0) == 1
+                comment_count = int(post["comment_count"] or 0)
+                if is_sold:
+                    status = "낙찰 확정"
+                    confirmed += 1
+                elif comment_count > 0:
+                    status = "입찰 후보"
+                    candidates += 1
+                else:
+                    status = "게시 중"
+                body_text = str(post["body_text"] or "").strip()
+                title = next(
+                    (line.strip() for line in body_text.splitlines() if line.strip()),
+                    "",
+                )
+                matched_sku_id, rationale = self._match_band_post(
+                    title,
+                    normalize_exact_match_title(post["brand"]),
+                    normalize_exact_match_title(post["size"]),
+                    sku_index,
+                )
+                sold_price = post["sold_price_krw"]
+                values = (
+                    "",
+                    str(post["account_id"] or "default"),
+                    status,
+                    f"{int(sold_price):,}원" if is_sold and sold_price else "—",
+                    title or "—",
+                    f"{comment_count:,}",
+                    str(post["comments_summary"] or "—"),
+                    matched_sku_id or "—",
+                    rationale,
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if column == 0:
+                        item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled
+                            | Qt.ItemFlag.ItemIsUserCheckable
+                        )
+                        item.setCheckState(Qt.CheckState.Unchecked)
+                        item.setData(Qt.ItemDataRole.UserRole, matched_sku_id)
+                        item.setData(
+                            Qt.ItemDataRole.UserRole + 1, str(post["post_url"] or "")
+                        )
+                        item.setData(
+                            Qt.ItemDataRole.UserRole + 2,
+                            str(post["account_id"] or "default"),
+                        )
+                    if column in {3, 5}:
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight
+                            | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if column in {4, 6}:
+                        item.setToolTip(value)
+                    self.band_sold_table.setItem(row, column, item)
+                self.band_sold_table.setRowHeight(row, 30)
+        finally:
+            self.band_sold_table.blockSignals(False)
+        self.band_summary_label.setText(
+            f"낙찰 확정 {confirmed:,}건 · 입찰 후보 {candidates:,}건 · "
+            f"전체 내 게시물 {len(posts):,}건"
+        )
+
+    @staticmethod
+    def _match_band_post(
+        title: str,
+        brand: str,
+        size: str,
+        skus: Sequence[tuple[str, str, str, str]],
+    ) -> tuple[str, str]:
+        normalized_title = normalize_exact_match_title(title)
+        if not normalized_title and not brand:
+            return "", "미매칭"
+        fallback: tuple[str, str] | None = None
+        for sku_id, sku_title, sku_brand, sku_size in skus:
+            if normalized_title and normalized_title == sku_title:
+                return sku_id, "게시물 제목 완전 일치"
+            if brand and sku_brand and brand == sku_brand:
+                if size and size == sku_size:
+                    fallback = fallback or (sku_id, "브랜드·사이즈 일치")
+                elif normalized_title and sku_title and (
+                    normalized_title in sku_title or sku_title in normalized_title
+                ):
+                    fallback = fallback or (sku_id, "브랜드·제목 포함 일치")
+        return fallback or ("", "미매칭")
+
+    def _scan_band_sales(self) -> None:
+        command = self._command("find_band_sold_match_candidates")
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "밴드 판매완료 스캔 서비스가 연결되지 않았습니다.",
+            )
+            return
+        self._launch(
+            "밴드 판매완료 스캔 중…",
+            lambda report: command(progress_callback=report),
+        )
+
+    def _confirm_selected_band_sales(self) -> None:
+        selected: list[SimpleNamespace] = []
+        for row in range(self.band_sold_table.rowCount()):
+            check = self.band_sold_table.item(row, 0)
+            if check is None or check.checkState() != Qt.CheckState.Checked:
+                continue
+            sku_id = str(check.data(Qt.ItemDataRole.UserRole) or "")
+            if not sku_id:
+                continue
+            selected.append(
+                SimpleNamespace(
+                    sku_id=sku_id,
+                    account_id=str(
+                        check.data(Qt.ItemDataRole.UserRole + 2) or "default"
+                    ),
+                    post_url=str(check.data(Qt.ItemDataRole.UserRole + 1) or ""),
+                )
+            )
+        if not selected:
+            QMessageBox.information(
+                self,
+                "판매 확정",
+                "먼저 매칭된 OS 상품이 있는 밴드 행을 선택해 주세요.",
+            )
+            return
+        command = self._command("confirm_band_sold_match_candidates")
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "밴드 판매 확정 서비스가 연결되지 않았습니다.",
+            )
+            return
+        self._launch(
+            "선택 판매 확정 처리 중…",
+            lambda report: command(selected, progress_callback=report),
+        )
+
+    def _refresh_band_session_after_task(self) -> None:
+        if self.session_tabs.currentIndex() == 2:
+            self._refresh_band_sold_table()
 
     def _add_filter(
         self,
@@ -828,6 +1232,13 @@ class InventoryMatrixView(QWidget):
         if source_index.isValid():
             self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
 
+    def _open_bunjang_session_dialog(self, proxy_index: QModelIndex) -> None:
+        source_index = self.bunjang_session_proxy.mapToSource(proxy_index)
+        if source_index.isValid():
+            self.open_integrated_requested.emit(
+                self.bunjang_session_model.rows[source_index.row()].sku_id
+            )
+
     def _sync_bunjang_list(self) -> None:
         command = self._command("sync_bunjang_live_listings")
         if command is None:
@@ -1079,12 +1490,14 @@ class InventoryMatrixView(QWidget):
         task = self._task
         if task is None:
             self.model.close()
+            self.bunjang_session_model.close()
             return True
         if not task.isRunning():
             task.completed.disconnect(self._finish_task)
             self._task = None
             self._task_action = ""
             self.model.close()
+            self.bunjang_session_model.close()
             return True
         if self._task_action != "load":
             return False
@@ -1093,6 +1506,7 @@ class InventoryMatrixView(QWidget):
         self._task = None
         self._task_action = ""
         self.model.close()
+        self.bunjang_session_model.close()
         return True
 
     def has_running_task(self) -> bool:

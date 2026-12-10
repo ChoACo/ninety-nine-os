@@ -20,6 +20,7 @@ from nnos.domain.entities import KST
 from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
+from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
@@ -1916,3 +1917,60 @@ def test_band_confirmation_uses_only_first_60_for_batch_summary(
         assert "번개" not in summary
     finally:
         view.close()
+
+
+def test_band_rotation_pool_excludes_unanalyzed_zero_price_skus(
+    ledger_db: LedgerDatabase,
+) -> None:
+    valid_id = _create_sku(
+        ledger_db,
+        "band-pool-valid",
+        title="정상 밴드 후보",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    blank_title_id = _create_sku(
+        ledger_db,
+        "band-pool-blank-title",
+        title="   ",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    zero_price_id = _create_sku(
+        ledger_db,
+        "band-pool-zero-price",
+        title="0원 미분석 후보",
+        base_list_price_krw=0,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+
+    pool = CashflowService(ledger_db).list_band_rotation_pool(
+        CashflowPolicy(exclude_new_sourcing=False)
+    )
+    pool_ids = {item.sku_id for item in pool}
+
+    assert valid_id in pool_ids
+    assert blank_title_id not in pool_ids
+    assert zero_price_id not in pool_ids
+
+
+def test_inventory_matrix_has_three_sessions_and_visible_band_scan_default(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = InventoryMatrixView(ledger_db)
+    try:
+        assert view.session_tabs.count() == 3
+        assert [view.session_tabs.tabText(index) for index in range(3)] == [
+            "📦 전체 통합 관리",
+            "⚡ 번개장터 전용 관리",
+            "🟢 네이버밴드 전용 관리",
+        ]
+        assert view.band_blind_checkbox.isChecked() is False
+        assert view.band_sold_table.columnCount() == 9
+        assert view.band_confirm_sold_button.text() == (
+            "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
+        )
+    finally:
+        view.close()
+    _ = qapp

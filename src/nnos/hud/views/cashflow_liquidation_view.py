@@ -707,7 +707,7 @@ class CashflowLiquidationView(QWidget):
                     else Qt.CheckState.Unchecked
                 )
                 self.band_table.setItem(row, 0, check)
-                _bunjang, band = self._effective_prices(candidate)
+                _bunjang, _band = self._effective_prices(candidate)
                 values = (
                     candidate.sku_id,
                     candidate.title,
@@ -715,7 +715,7 @@ class CashflowLiquidationView(QWidget):
                     candidate.size,
                     candidate.market_tier,
                     _fmt_krw(candidate.current_price_krw),
-                    _fmt_krw(candidate.recommended_auction_start_krw or band or 0),
+                    _fmt_krw(candidate.recommended_band_price_krw or 0),
                     candidate.band_rationale or candidate.ai_price_rationale,
                     candidate.band_rotation_status,
                 )

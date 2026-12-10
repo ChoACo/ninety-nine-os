@@ -1253,6 +1253,10 @@ class CashflowService:
         pool: list[CashflowCandidate] = []
         posted_at_by_sku: dict[str, str] = {}
         for sku in skus:
+            if not str(sku.title or "").strip():
+                continue
+            if int(sku.base_list_price_krw or 0) <= 0:
+                continue
             candidate = self._build_candidate(
                 sku,
                 active_policy,
