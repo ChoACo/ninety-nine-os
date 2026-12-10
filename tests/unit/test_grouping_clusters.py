@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,8 +10,10 @@ from PIL import Image, ImageDraw
 from nnos.intelligence.grouping import (
     FORCED_TIME_GAP_SECONDS,
     _balance_small_groups,
+    capture_time_for_path,
     discover_images,
     group_images_by_capture_time,
+    sort_images_chronologically,
 )
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
@@ -198,6 +201,98 @@ def test_filename_timestamp_precedes_exif_and_captured_times_are_used(
     }
     groups = group_images_by_capture_time(no_timestamp, captured_times=captured_times)
     assert [len(group) for group in groups] == [2, 2]
+
+
+def test_filename_order_wins_over_shuffled_mtime_and_millisecond_timestamps(
+    tmp_path: Path,
+) -> None:
+    names = (
+        "20261207_151933500.jpg",
+        "20261207_151717.jpg",
+        "20261207_151933.jpg",
+        "20261207_151907.jpg",
+    )
+    photos = {name: _write_photo(tmp_path / name, (180, 35, 45)) for name in names}
+    shuffled_mtimes = {
+        "20261207_151933500.jpg": 1_700_000_100,
+        "20261207_151717.jpg": 1_700_000_400,
+        "20261207_151933.jpg": 1_700_000_300,
+        "20261207_151907.jpg": 1_700_000_200,
+    }
+    for name, mtime in shuffled_mtimes.items():
+        os.utime(photos[name], (mtime, mtime))
+
+    ordered = sort_images_chronologically(photos.values())
+
+    assert [path.name for path in ordered] == [
+        "20261207_151717.jpg",
+        "20261207_151907.jpg",
+        "20261207_151933.jpg",
+        "20261207_151933500.jpg",
+    ]
+    assert capture_time_for_path(photos["20261207_151933500.jpg"]) == (
+        "2026-12-07T15:19:33.500000+00:00"
+    )
+
+    shot_types = {
+        str(photos["20261207_151717.jpg"]): "FRONT",
+        str(photos["20261207_151907.jpg"]): "BACK",
+        str(photos["20261207_151933.jpg"]): "DETAIL",
+        str(photos["20261207_151933500.jpg"]): "TAG",
+    }
+    groups = group_images_by_capture_time(photos.values(), shot_types=shot_types)
+
+    assert [[path.name for path in group] for group in groups] == [
+        [
+            "20261207_151717.jpg",
+            "20261207_151907.jpg",
+            "20261207_151933.jpg",
+            "20261207_151933500.jpg",
+        ]
+    ]
+
+
+def test_later_tag_only_fragment_merges_after_unmergeable_fragment(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 12, 7, 15, 0, 0)
+    offsets = (0, 2, 4, 300, 302, 304, 600, 602, 604)
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            (180, 35, 45),
+        )
+        for offset in offsets
+    ]
+    shot_types = dict(
+        zip(
+            map(str, photos),
+            (
+                "FRONT",
+                "BACK",
+                "DETAIL",
+                "FRONT",
+                "TAG",
+                "CARE_LABEL",
+                "FRONT",
+                "BACK",
+                "DETAIL",
+            ),
+            strict=True,
+        )
+    )
+
+    groups = group_images_by_capture_time(
+        photos,
+        shot_types=shot_types,
+        learned_decisions={2: True, 3: True},
+    )
+
+    assert [[path.name for path in group] for group in groups] == [
+        [photos[0].name, photos[1].name, photos[2].name],
+        [photos[3].name, photos[4].name, photos[5].name],
+        [photos[6].name, photos[7].name, photos[8].name],
+    ]
 
 
 def test_folder_discovery_skips_derived_and_exception_directories(tmp_path: Path) -> None:

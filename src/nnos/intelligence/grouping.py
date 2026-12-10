@@ -19,7 +19,9 @@ MIN_PRODUCT_IMAGES = 3
 MIN_VISUAL_DISTANCE = 0.09
 DERIVED_IMAGE_SUFFIXES = ("_studio.jpg", "_studio.png", "_clean.jpg", "_clean.png")
 IGNORED_FOLDER_NAMES = frozenset({"원본사진", "확인요망", ".ninety-nine-studio"})
-_FILENAME_TIMESTAMP = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
+_FILENAME_TIMESTAMP = re.compile(
+    r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?P<fraction>_?\d+)?(?!\d)"
+)
 _TAG_TYPES = frozenset({"TAG", "CARE_LABEL"})
 _BODY_TYPES = frozenset({"FRONT", "BACK", "UPPER", "DETAIL"})
 _LOCKED_BOUNDARIES = frozenset({"time_gap_split", "learned_boundary"})
@@ -35,6 +37,11 @@ def _filename_capture_time(path: Path) -> datetime | None:
         )
     except ValueError:
         return None
+    fraction = (match.group("fraction") or "").lstrip("_")
+    if fraction:
+        parsed = parsed.replace(
+            microsecond=int(fraction[:3].ljust(3, "0")) * 1000
+        )
     return parsed.replace(tzinfo=UTC)
 
 
@@ -59,19 +66,14 @@ def _exif_capture_time(path: Path) -> datetime | None:
     return None
 
 
-def _capture_time(path: Path) -> datetime | None:
-    captured = _filename_capture_time(path) or _exif_capture_time(path)
-    if captured is not None:
-        return captured
-    try:
-        return datetime.fromtimestamp(path.stat().st_mtime, UTC)
-    except OSError:
-        return None
-
-
 def _reliable_capture_time(path: Path) -> datetime | None:
     """Return camera capture metadata, excluding filesystem modification time."""
     return _filename_capture_time(path) or _exif_capture_time(path)
+
+
+def _capture_time(path: Path) -> datetime | None:
+    """Return filename capture time, falling back only to EXIF metadata."""
+    return _reliable_capture_time(path)
 
 
 def capture_time_for_path(path: str | Path) -> str | None:
@@ -196,21 +198,15 @@ def sort_images_chronologically(
     paths: Iterable[str | Path],
     captured_times: Mapping[Path, datetime] | None = None,
 ) -> list[Path]:
-    """Sort consistently with grouping: filename timestamp, EXIF, then fallback."""
-    candidates = [Path(path) for path in paths]
-    captured = {
-        path: (captured_times.get(path) if captured_times is not None else None)
-        or _capture_time(path)
-        for path in candidates
-    }
+    """Sort strictly by natural filename order, then by path text.
+
+    ``captured_times`` is retained for API compatibility, but never participates
+    in ordering: camera filenames encode the absolute shooting sequence.
+    """
+    del captured_times
     return sorted(
-        candidates,
-        key=lambda path: (
-            0 if captured[path] is not None else 1,
-            captured[path] or datetime.max.replace(tzinfo=UTC),
-            _natural_key(path),
-            str(path.resolve()).casefold(),
-        ),
+        (Path(path) for path in paths),
+        key=lambda path: (_natural_key(path), str(path).casefold()),
     )
 
 
@@ -263,54 +259,62 @@ def _balance_small_groups(
 
     while True:
         current_groups = groups()
-        fragment_index = next(
-            (
-                i
-                for i, (start, end) in enumerate(current_groups)
-                if end - start + 1 < MIN_PRODUCT_IMAGES
-            ),
-            None,
-        )
-        if fragment_index is None or len(current_groups) < 2:
+        if len(current_groups) < 2:
             break
-        start, end = current_groups[fragment_index]
-        fragment_types = {type_by_path[ordered[index]] for index in range(start, end + 1)}
-        candidates: list[tuple[float, int]] = []
-        if fragment_index > 0:
-            boundary = start - 1
-            if sources.get(boundary) not in _LOCKED_BOUNDARIES:
-                delta = _elapsed_seconds(ordered[boundary], ordered[start], captured_times)
-                score = 60.0 if delta is None else delta
-                if fragment_types <= _TAG_TYPES:
-                    score -= 100.0
-                is_tag_to_front = (
-                    type_by_path[ordered[boundary]] in _TAG_TYPES
-                    and type_by_path[ordered[start]] == "FRONT"
-                )
-                if is_tag_to_front:
-                    score += 100.0
-                if score < 100.0 and not is_tag_to_front:
-                    candidates.append((score, boundary))
-        if fragment_index < len(current_groups) - 1:
-            boundary = end
-            if sources.get(boundary) not in _LOCKED_BOUNDARIES:
-                delta = _elapsed_seconds(ordered[end], ordered[end + 1], captured_times)
-                score = 60.0 if delta is None else delta
-                if type_by_path[ordered[start]] == "FRONT":
-                    score -= 10.0
-                is_tag_to_front = (
-                    type_by_path[ordered[end]] in _TAG_TYPES
-                    and type_by_path[ordered[end + 1]] == "FRONT"
-                )
-                if is_tag_to_front:
-                    score += 100.0
-                if score < 100.0 and not is_tag_to_front:
-                    candidates.append((score, boundary))
-        if not candidates:
+        merged = False
+        for fragment_index, (start, end) in enumerate(current_groups):
+            if end - start + 1 >= MIN_PRODUCT_IMAGES:
+                continue
+            fragment_types = {
+                type_by_path[ordered[index]] for index in range(start, end + 1)
+            }
+            if fragment_index > 0 and fragment_types <= _TAG_TYPES:
+                boundary = start - 1
+                if sources.get(boundary) != "time_gap_split":
+                    cuts.discard(boundary)
+                    sources.pop(boundary, None)
+                    merged = True
+                    break
+            candidates: list[tuple[float, int]] = []
+            if fragment_index > 0:
+                boundary = start - 1
+                if sources.get(boundary) not in _LOCKED_BOUNDARIES:
+                    delta = _elapsed_seconds(ordered[boundary], ordered[start], captured_times)
+                    score = 60.0 if delta is None else delta
+                    if fragment_types <= _TAG_TYPES:
+                        score -= 100.0
+                    is_tag_to_front = (
+                        type_by_path[ordered[boundary]] in _TAG_TYPES
+                        and type_by_path[ordered[start]] == "FRONT"
+                    )
+                    if is_tag_to_front:
+                        score += 100.0
+                    if score < 100.0 and not is_tag_to_front:
+                        candidates.append((score, boundary))
+            if fragment_index < len(current_groups) - 1:
+                boundary = end
+                if sources.get(boundary) not in _LOCKED_BOUNDARIES:
+                    delta = _elapsed_seconds(ordered[end], ordered[end + 1], captured_times)
+                    score = 60.0 if delta is None else delta
+                    if type_by_path[ordered[start]] == "FRONT":
+                        score -= 10.0
+                    is_tag_to_front = (
+                        type_by_path[ordered[end]] in _TAG_TYPES
+                        and type_by_path[ordered[end + 1]] == "FRONT"
+                    )
+                    if is_tag_to_front:
+                        score += 100.0
+                    if score < 100.0 and not is_tag_to_front:
+                        candidates.append((score, boundary))
+            if not candidates:
+                continue
+            _, removed_boundary = min(candidates, key=lambda item: item[0])
+            cuts.discard(removed_boundary)
+            sources.pop(removed_boundary, None)
+            merged = True
             break
-        _, removed_boundary = min(candidates, key=lambda item: item[0])
-        cuts.discard(removed_boundary)
-        sources.pop(removed_boundary, None)
+        if not merged:
+            break
     return cuts, sources
 
 
@@ -321,11 +325,12 @@ def group_images_by_capture_time(
     captured_times: Mapping[Path, datetime] | None = None,
     learned_decisions: Mapping[int, bool] | None = None,
 ) -> list[list[Path]]:
-    """Group images by filename/EXIF chronology, verified shot types, and learned cuts.
+    """Group images by strict filename order, verified shot types, and learned cuts.
 
-    Filename ``YYYYMMDD_HHMMSS`` timestamps take precedence for ordering. Only a
-    reliable 180-second gap creates a forced time boundary; short intervals are
-    interpreted through the shot sequence, not as product boundaries.
+    Sorting is always natural filename/path order; filename timestamps are used
+    only to measure elapsed time. Only a reliable 180-second gap creates a forced
+    time boundary; short intervals are interpreted through the shot sequence, not
+    as product boundaries.
     """
     candidates = [Path(path) for path in paths]
     if not candidates:
