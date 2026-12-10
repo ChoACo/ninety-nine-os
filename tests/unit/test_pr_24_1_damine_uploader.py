@@ -63,6 +63,7 @@ class _FakeTransport:
 class _FakeRuntime:
     def __init__(self, transport: _FakeTransport) -> None:
         self.studio_background_preset = "AUTO"
+        self.studio_watermark = True
         self._transport = transport
         self.login_calls: list[tuple[str, str]] = []
         self.shutdown_calls = 0
@@ -74,6 +75,10 @@ class _FakeRuntime:
         if name in _RUNTIME_COMMANDS:
             return lambda *_args, _name=name, **_kwargs: _name
         raise AttributeError(name)
+
+    def configure_studio_preferences(self, preferences: dict[str, object]) -> None:
+        self.studio_background_preset = str(preferences.get("background_preset", "AUTO"))
+        self.studio_watermark = bool(preferences.get("watermark", True))
 
     def open_channel_login(self, channel: str, account: str) -> str:
         self.login_calls.append((channel, account))
@@ -149,6 +154,7 @@ def test_damine_window_mounts_only_studio_workspace_and_wires_login(
         storage=storage,
     )
     try:
+        assert runtime.studio_watermark is False
         assert window.windowTitle() == "다미네옷가게 · 번개장터 전용 업로더"
         assert window.mode_badge.text() == "[다미네옷가게 전용 · 격리 모드]"
         assert window.mode_badge.isVisibleTo(window)

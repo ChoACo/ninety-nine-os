@@ -87,6 +87,16 @@ def _background_names(storage: StorageConfig) -> tuple[str, ...]:
     )
 
 
+def _force_damine_studio_preferences(runtime: NnosRuntime) -> None:
+    """Disable the 99 / NINETY-NINE watermark regardless of saved secure settings."""
+    runtime.studio_watermark = False
+    studio_preferences: dict[str, object] = {
+        "background_preset": runtime.studio_background_preset or "AUTO",
+        "watermark": False,
+    }
+    runtime.configure_studio_preferences(studio_preferences)
+
+
 class DamineUploaderWindow(QMainWindow):
     """Single-purpose Damine uploader with no master-OS navigation screens."""
 
@@ -123,6 +133,8 @@ class DamineUploaderWindow(QMainWindow):
                 effective_storage = StorageConfig.load(ledger_db_path=db.db_path)
         self._db = db
         self._runtime = runtime
+        if runtime is not None:
+            _force_damine_studio_preferences(runtime)
         self._storage = effective_storage
         if shutdown_command is not None:
             self._shutdown_command: Callable[[], None] | None = shutdown_command
@@ -300,6 +312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     storage = StorageConfig.load()
     seed_studio_backgrounds(storage)
     runtime = build_runtime(storage)
+    _force_damine_studio_preferences(runtime)
     application: QApplication = QApplication.instance() or QApplication(
         list(sys.argv[:1])
     )
