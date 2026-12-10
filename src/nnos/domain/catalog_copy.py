@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -238,22 +239,35 @@ def format_ninety_nine_description(
     styling_comment: object = "",
     vintage_tier: object = "standard",
     vintage_signals: Iterable[object] = (),
+    plain_mode: bool | None = None,
 ) -> str:
-    """Build the shop's listing template, emitting material/measurements only when verified."""
+    """Build the shop's listing template, emitting material/measurements only when verified.
+
+    ``plain_mode`` removes the shop header and shipping notice. When left as
+    ``None``, the ``NNOS_PLAIN_DESCRIPTION=1`` environment selects plain mode.
+    """
+    plain = (
+        plain_mode
+        if plain_mode is not None
+        else os.environ.get("NNOS_PLAIN_DESCRIPTION", "").strip() == "1"
+    )
     existing = str(item_comment or "").strip()
-    if (
-        existing.startswith(_HEADER)
-        and "[ ITEM COMMENT ]" in existing
+    wrapped_description = (
+        "[ ITEM COMMENT ]" in existing
         and "[ STYLING ]" in existing
-        and "[ NOTICE ]" in existing
-    ):
+        and (
+            (existing.startswith(_HEADER) and "[ NOTICE ]" in existing)
+            or existing.startswith("• Brand :")
+        )
+    )
+    if wrapped_description:
         item_match = re.search(
             r"\[ ITEM COMMENT \]\s*\n(.*?)(?=\n\s*\[ STYLING \])",
             existing,
             flags=re.DOTALL,
         )
         styling_match = re.search(
-            r"\[ STYLING \]\s*\n(.*?)(?=\n\s*\[ NOTICE \])",
+            r"\[ STYLING \]\s*\n(.*?)(?=\n\s*\[ NOTICE \]|\Z)",
             existing,
             flags=re.DOTALL,
         )
@@ -277,13 +291,16 @@ def format_ninety_nine_description(
         vintage_tier=tier,
         vintage_signals=signals,
     )
-    lines = [
-        _HEADER,
-        "",
-        f"• Brand : {str(brand or '확인 필요').strip()}",
-        f"• Size : {str(size or '확인 필요').strip()}",
-        f"• Condition : {str(condition or '확인 필요').strip()}",
-    ]
+    lines: list[str] = []
+    if not plain:
+        lines.extend((_HEADER, ""))
+    lines.extend(
+        (
+            f"• Brand : {str(brand or '확인 필요').strip()}",
+            f"• Size : {str(size or '확인 필요').strip()}",
+            f"• Condition : {str(condition or '확인 필요').strip()}",
+        )
+    )
     if material_text:
         lines.append(f"• Material : {material_text}")
     measured_text = _measurement_text(measurements)
@@ -294,7 +311,9 @@ def format_ninety_nine_description(
     if check_text and _DEFECT_WORDS.search(remaining_check):
         lines.append(f"• Check : {check_text}")
     styling = _styling_copy(styling_comment)
-    lines.extend(("", "[ ITEM COMMENT ]", comment, "", "[ STYLING ]", styling, "", _NOTICE))
+    lines.extend(("", "[ ITEM COMMENT ]", comment, "", "[ STYLING ]", styling))
+    if not plain:
+        lines.extend(("", _NOTICE))
     return "\n".join(lines)
 
 
