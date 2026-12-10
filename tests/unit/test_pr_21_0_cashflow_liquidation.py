@@ -31,13 +31,10 @@ from nnos.services.cashflow_service import (
     URGENT_SALE_NOTICE,
     CashflowPolicy,
     CashflowService,
-    _band_price_bounds,
     _compute_band_price_krw,
     _estimate_garment_weight_kg,
-    _is_band_padding,
-    _resolve_band_gender,
+    _is_band_padding_or_coat,
     _round_1000,
-    _snap_band_trade_price,
 )
 
 
@@ -1507,148 +1504,163 @@ def test_band_prices_are_snapped_to_allowed_trade_units(
     assert sku is not None
     assert _compute_band_price_krw(
         sku, "HIGH_END", 900_000, 9_000, policy
-    ) in BAND_ALLOWED_PRICES
+    ) == 10_000
 
 
-def test_band_start_price_respects_gender_floors_with_learned_and_fallback_prices(
+def test_band_padding_and_coats_always_use_ten_thousand_krw(
     ledger_db: LedgerDatabase,
 ) -> None:
-    policy = CashflowPolicy(
-        exclude_new_sourcing=False,
-        band_min_price_krw=3_000,
-        band_max_price_krw=20_000,
+    products = (
+        ("long-padding", "롱패딩", "겨울 롱패딩"),
+        ("light-padding", "경량패딩", "여성 경량패딩"),
+        ("down", "다운", "남성 다운 아우터"),
+        ("trench-coat", "코트", "트렌치코트"),
+        ("single-coat", "아우터", "싱글코트"),
+        ("duffle-coat", "아우터", "더플코트"),
     )
-    genders = (
-        ("WOMEN", GenderTarget.WOMEN, 5_000),
-        ("KIDS", GenderTarget.KIDS, 3_000),
-        ("MEN", GenderTarget.MEN, 8_000),
+    learned_pricer = SimpleNamespace(
+        recommend=lambda *_args, **_kwargs: SimpleNamespace(
+            learned=True, price_krw=99_000
+        )
     )
-    for suffix, gender, minimum in genders:
+    for suffix, category, title in products:
         sku_id = _create_sku(
             ledger_db,
-            f"gender-floor-{suffix.lower()}",
-            category="상의",
-            title=f"테스트 {suffix}",
-            sourcing_cost_krw=10_000,
-            base_list_price_krw=30_000,
-        )
-        stored = SkuRepository(ledger_db).get_sku(sku_id)
-        assert stored is not None
-        sku = replace(stored, gender_target=gender)
-
-        class LowLearnedPricer:
-            min_price_krw: int | None = None
-
-            def recommend(self, _sku, **kwargs):
-                self.min_price_krw = kwargs["min_price_krw"]
-                return SimpleNamespace(learned=True, price_krw=3_000)
-
-        learned = LowLearnedPricer()
-        learned_price = _compute_band_price_krw(
-            sku,
-            "NON_MAINSTREAM",
-            10_000,
-            3_000,
-            policy,
-            learned_pricer=learned,
-        )
-        fallback_price = _compute_band_price_krw(
-            sku, "NON_MAINSTREAM", 10_000, 3_000, policy
-        )
-
-        assert learned.min_price_krw == minimum
-        assert learned_price >= minimum
-        assert fallback_price >= minimum
-
-    for title, minimum in (("키즈 주니어 상의", 3_000), ("남성 남자 상의", 8_000)):
-        sku_id = _create_sku(
-            ledger_db,
-            f"unisex-gender-floor-{minimum}",
-            category="상의",
+            f"fixed-padding-coat-{suffix}",
+            category=category,
             title=title,
             sourcing_cost_krw=10_000,
-            base_list_price_krw=30_000,
-        )
-        stored = SkuRepository(ledger_db).get_sku(sku_id)
-        assert stored is not None
-        sku = replace(stored, gender_target=GenderTarget.UNISEX)
-        assert (
-            _compute_band_price_krw(
-                sku, "NON_MAINSTREAM", 10_000, 3_000, policy, age_days=90
-            )
-            >= minimum
-        )
-
-
-def test_band_unisex_mens_105_padding_uses_mens_padding_bounds(
-    ledger_db: LedgerDatabase,
-) -> None:
-    sku_id = _create_sku(
-        ledger_db,
-        "gender-men-padding",
-        title="아디다스 롱패딩",
-        brand="아디다스",
-        size="105",
-        category="롱패딩",
-        base_list_price_krw=30_000,
-        attributes={"market_tier": "NON_MAINSTREAM"},
-    )
-    stored = SkuRepository(ledger_db).get_sku(sku_id)
-    assert stored is not None
-    sku = replace(stored, gender_target=GenderTarget.UNISEX)
-    price = _compute_band_price_krw(
-        sku,
-        "NON_MAINSTREAM",
-        30_000,
-        3_000,
-        CashflowPolicy(),
-    )
-
-    assert _resolve_band_gender(sku) == "MEN"
-    assert _is_band_padding(sku) is True
-    assert _band_price_bounds("MEN", True) == (15_000, 15_000, 20_000)
-    assert price in BAND_ALLOWED_PRICES
-    assert 15_000 <= price <= 20_000
-    assert price != 5_000
-
-
-def test_band_gender_padding_prices_use_only_allowed_trade_units(
-    ledger_db: LedgerDatabase,
-) -> None:
-    cases = (
-        ("women-general", "여성 상의", "S", GenderTarget.WOMEN, 5_000),
-        ("women-padding", "여성 다운 패딩", "M", GenderTarget.WOMEN, 12_000),
-        ("kids-general", "키즈 주니어 상의", "130", GenderTarget.KIDS, 3_000),
-        ("men-general", "남성 셔츠", "105", GenderTarget.UNISEX, 8_000),
-    )
-    policy = CashflowPolicy()
-    prices: list[int] = []
-    for suffix, title, size, gender, expected in cases:
-        sku_id = _create_sku(
-            ledger_db,
-            f"allowed-{suffix}",
-            title=title,
-            size=size,
-            category="상의",
             base_list_price_krw=30_000,
             attributes={"market_tier": "NON_MAINSTREAM"},
         )
         stored = SkuRepository(ledger_db).get_sku(sku_id)
         assert stored is not None
-        sku = replace(stored, gender_target=gender)
-        price = _compute_band_price_krw(
-            sku,
-            "NON_MAINSTREAM",
-            30_000,
-            3_000,
-            policy,
-        )
-        prices.append(price)
-        assert price == expected
+        assert _is_band_padding_or_coat(stored) is True
+        for gender in GenderTarget:
+            sku = replace(stored, gender_target=gender)
+            for tier in ("HIGH_END", "MAINSTREAM", "NON_MAINSTREAM"):
+                for current_price in (1_000, 100_000):
+                    assert (
+                        _compute_band_price_krw(
+                            sku,
+                            tier,
+                            current_price,
+                            90_000,
+                            CashflowPolicy(),
+                            age_days=365,
+                            learned_pricer=learned_pricer,
+                        )
+                        == 10_000
+                    )
 
-    assert all(price in BAND_ALLOWED_PRICES for price in prices)
-    assert not any(price in {4_000, 6_000, 9_000, 11_000, 13_000, 14_000} for price in prices)
-    assert _snap_band_trade_price(9_000, min_krw=5_000, max_krw=12_000) == 8_000
+
+def test_all_other_band_clothing_always_uses_five_thousand_krw(
+    ledger_db: LedgerDatabase,
+) -> None:
+    products = (
+        ("t-shirt", "상의", "반팔 티셔츠"),
+        ("knit", "상의", "울 니트"),
+        ("pants", "바지", "데님 바지"),
+        ("jacket", "자켓", "여성 자켓"),
+        ("windbreaker", "아우터", "바람막이"),
+        ("kids", "아동복", "아동복 상의"),
+        ("mens", "남성복", "남성 셔츠"),
+        ("womens", "여성복", "여성 블라우스"),
+    )
+    learned_pricer = SimpleNamespace(
+        recommend=lambda *_args, **_kwargs: SimpleNamespace(
+            learned=True, price_krw=99_000
+        )
+    )
+    for suffix, category, title in products:
+        sku_id = _create_sku(
+            ledger_db,
+            f"fixed-general-{suffix}",
+            category=category,
+            title=title,
+            sourcing_cost_krw=10_000,
+            base_list_price_krw=30_000,
+            attributes={"market_tier": "NON_MAINSTREAM"},
+        )
+        stored = SkuRepository(ledger_db).get_sku(sku_id)
+        assert stored is not None
+        assert _is_band_padding_or_coat(stored) is False
+        for gender in GenderTarget:
+            sku = replace(stored, gender_target=gender)
+            for tier in ("HIGH_END", "MAINSTREAM", "NON_MAINSTREAM"):
+                for current_price in (1_000, 100_000):
+                    assert (
+                        _compute_band_price_krw(
+                            sku,
+                            tier,
+                            current_price,
+                            90_000,
+                            CashflowPolicy(),
+                            age_days=365,
+                            learned_pricer=learned_pricer,
+                        )
+                        == 5_000
+                    )
+
+
+def test_band_candidate_rationale_describes_fixed_price(
+    ledger_db: LedgerDatabase,
+) -> None:
+    padding_id = _create_sku(
+        ledger_db,
+        "rationale-padding",
+        category="패딩",
+        title="롱패딩",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    general_id = _create_sku(
+        ledger_db,
+        "rationale-general",
+        category="니트",
+        title="울 니트",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    candidates = CashflowService(ledger_db).list_candidates(
+        "ALL_EXISTING", CashflowPolicy(exclude_new_sourcing=False)
+    )
+    by_id = {candidate.sku_id: candidate for candidate in candidates}
+
+    assert by_id[padding_id].band_rationale == "패딩·코트 고정가 · 10,000원"
+    assert by_id[general_id].band_rationale == "일반 의류 고정가 · 5,000원"
+
+
+def test_band_reservation_floor_does_not_block_fixed_price(
+    ledger_db: LedgerDatabase,
+) -> None:
+    sku_id = _create_sku(
+        ledger_db,
+        "fixed-price-below-gender-floor",
+        title="남성 셔츠",
+        size="105",
+        category="상의",
+        base_list_price_krw=30_000,
+        attributes={"market_tier": "NON_MAINSTREAM"},
+    )
+    policy = CashflowPolicy(exclude_new_sourcing=False)
+    service = CashflowService(ledger_db)
+    candidate = next(
+        item
+        for item in service.list_candidates("ALL_EXISTING", policy)
+        if item.sku_id == sku_id
+    )
+    assert candidate.recommended_band_price_krw == 5_000
+    assert candidate.band_floor_krw > candidate.recommended_band_price_krw
+
+    result = service.enqueue_band_channeling_reservations(
+        [candidate],
+        policy=policy,
+        now_kst=datetime(2026, 12, 10, 9, 0, tzinfo=KST),
+    )
+
+    assert result["queued_count"] == 1
+    assert result["queued"][0]["price_krw"] == 5_000
 
 
 def test_mainstream_39k_recent_item_is_excluded_by_plan_b(
@@ -1675,56 +1687,6 @@ def test_mainstream_39k_recent_item_is_excluded_by_plan_b(
     assert candidate.band_ineligible_reason == (
         "주류 브랜드 번개 보호 (3.5만원+ · 30일 미만)"
     )
-
-
-def test_band_learned_prices_cannot_break_gender_padding_floors(
-    ledger_db: LedgerDatabase,
-) -> None:
-    cases = (
-        ("learn-men-padding", "남성 롱패딩", "105", GenderTarget.UNISEX, 15_000, True),
-        ("learn-women-padding", "여성 패딩", "M", GenderTarget.WOMEN, 10_000, True),
-        ("learn-men-general", "남성 셔츠", "105", GenderTarget.UNISEX, 8_000, False),
-        ("learn-women-general", "여성 셔츠", "S", GenderTarget.WOMEN, 5_000, False),
-    )
-
-    class LowLearnedPricer:
-        def __init__(self) -> None:
-            self.minimum: int | None = None
-            self.maximum: int | None = None
-
-        def recommend(self, _sku, **kwargs):
-            self.minimum = kwargs["min_price_krw"]
-            self.maximum = kwargs["max_price_krw"]
-            return SimpleNamespace(learned=True, price_krw=3_000)
-
-    for suffix, title, size, gender, floor, is_padding in cases:
-        sku_id = _create_sku(
-            ledger_db,
-            suffix,
-            title=title,
-            size=size,
-            category="패딩" if is_padding else "상의",
-            base_list_price_krw=30_000,
-            attributes={"market_tier": "NON_MAINSTREAM"},
-        )
-        stored = SkuRepository(ledger_db).get_sku(sku_id)
-        assert stored is not None
-        sku = replace(stored, gender_target=gender)
-        learned = LowLearnedPricer()
-        price = _compute_band_price_krw(
-            sku,
-            "NON_MAINSTREAM",
-            30_000,
-            3_000,
-            CashflowPolicy(),
-            learned_pricer=learned,
-        )
-        bounds = _band_price_bounds(_resolve_band_gender(sku), is_padding)
-
-        assert learned.minimum == floor
-        assert learned.maximum == bounds[2]
-        assert price == floor
-        assert price in BAND_ALLOWED_PRICES
 
 
 def test_bunjang_floor_uses_weight_cost_and_fee(

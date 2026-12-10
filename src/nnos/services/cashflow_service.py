@@ -100,6 +100,7 @@ _PADDING_TOKENS = (
     "롱패딩",
     "숏패딩",
 )
+_COAT_TOKENS = ("코트", "트렌치", "더플", "coat", "trench", "duffle")
 _LIGHT_OUTERWEAR_TOKENS = (
     "자켓",
     "재킷",
@@ -264,6 +265,11 @@ def _is_band_padding(sku: Sku) -> bool:
     return any(token in text for token in _PADDING_TOKENS)
 
 
+def _is_band_padding_or_coat(sku: Sku) -> bool:
+    text = f"{sku.category} {sku.title}".casefold()
+    return _is_band_padding(sku) or any(token in text for token in _COAT_TOKENS)
+
+
 def _band_price_bounds(gender: str, is_padding: bool) -> tuple[int, int, int]:
     bounds = {
         ("KIDS", False): (3_000, 3_000, 7_000),
@@ -288,45 +294,9 @@ def _compute_band_price_krw(
     likes: int = 0,
     learned_pricer: Any | None = None,
 ) -> int:
-    """Price a Band candidate within its gender/padding bounds and trade units."""
-    del band_floor, views, likes, policy
-    gender = _resolve_band_gender(sku)
-    is_padding = _is_band_padding(sku)
-    floor_min, base_start, ceiling_max = _band_price_bounds(gender, is_padding)
-    text = f"{sku.category} {sku.title}".casefold()
-    bonus = 0
-    if tier == "MAINSTREAM" and current_price >= 25_000:
-        bonus += (
-            5_000
-            if current_price >= 35_000 or (current_price >= 30_000 and age_days >= 30)
-            else 2_000
-        )
-    if not is_padding and any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
-        bonus += 2_000
-    minimum_with_bonus = min(ceiling_max, floor_min + bonus)
-    price = min(ceiling_max, base_start + bonus)
-    if learned_pricer is not None:
-        try:
-            recommendation = learned_pricer.recommend(
-                sku,
-                current_price_krw=current_price,
-                min_price_krw=floor_min,
-                max_price_krw=ceiling_max,
-                days=60,
-            )
-            if getattr(recommendation, "learned", False):
-                price = max(
-                    minimum_with_bonus,
-                    min(ceiling_max, max(floor_min, int(recommendation.price_krw))),
-                )
-        except Exception:
-            # Learning is advisory; deterministic shell pricing remains available.
-            pass
-    return _snap_band_trade_price(
-        price,
-        min_krw=floor_min,
-        max_krw=ceiling_max,
-    )
+    """Return the fixed Band price for padding/coats or all other clothing."""
+    del tier, current_price, band_floor, policy, age_days, views, likes, learned_pricer
+    return 10_000 if _is_band_padding_or_coat(sku) else 5_000
 
 
 def _band_eligibility(
@@ -1089,15 +1059,10 @@ class CashflowService:
                 likes=likes,
                 learned_pricer=learned_pricer,
             )
-            band_gender_label = {
-                "MEN": "남성",
-                "WOMEN": "여성",
-                "KIDS": "아동",
-            }[band_gender]
-            band_kind = "패딩" if band_padding else "일반"
             band_rationale = (
-                f"{band_gender_label} {band_kind} · "
-                f"{recommended_band:,}원 (B안)"
+                "패딩·코트 고정가 · 10,000원"
+                if _is_band_padding_or_coat(sku)
+                else "일반 의류 고정가 · 5,000원"
             )
         else:
             recommended_band = None
@@ -2149,15 +2114,17 @@ class CashflowService:
                         }
                     )
                     continue
-                if not allow_below_floor and price < candidate.band_floor_krw:
+                band_floor = min(
+                    candidate.band_floor_krw,
+                    10_000 if _is_band_padding_or_coat(sku) else 5_000,
+                )
+                if not allow_below_floor and price < band_floor:
                     blocked.append(
                         {
                             "sku_id": sku.sku_id,
-                            "reason": (
-                                f"밴드 최저 방어가 {candidate.band_floor_krw:,}원 미만"
-                            ),
+                            "reason": f"밴드 최저 방어가 {band_floor:,}원 미만",
                             "price_krw": price,
-                            "floor_krw": candidate.band_floor_krw,
+                            "floor_krw": band_floor,
                         }
                     )
                     continue
