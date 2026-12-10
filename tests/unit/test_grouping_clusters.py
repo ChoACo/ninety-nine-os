@@ -295,6 +295,72 @@ def test_later_tag_only_fragment_merges_after_unmergeable_fragment(
     ]
 
 
+def test_unclassified_fifteen_photos_split_into_three_hanger_swap_products(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 12, 8, 10, 0, 0)
+    offsets = (
+        0,
+        10,
+        20,
+        30,
+        40,
+        100,
+        110,
+        120,
+        130,
+        140,
+        200,
+        210,
+        220,
+        230,
+        240,
+    )
+    colors = ((180, 35, 45), (35, 90, 175), (45, 145, 75))
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            colors[index // 5],
+        )
+        for index, offset in enumerate(offsets)
+    ]
+
+    groups = group_images_by_capture_time(photos)
+
+    assert [[path.name for path in group] for group in groups] == [
+        [path.name for path in photos[0:5]],
+        [path.name for path in photos[5:10]],
+        [path.name for path in photos[10:15]],
+    ]
+
+
+def test_care_label_after_hanger_swap_gap_stays_with_previous_product(
+    tmp_path: Path,
+) -> None:
+    start = datetime(2026, 12, 8, 12, 0, 0)
+    offsets = (0, 8, 16, 71)
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            (90, 40, 140),
+        )
+        for offset in offsets
+    ]
+    shot_types = dict(
+        zip(
+            map(str, photos),
+            ("FRONT", "BACK", "DETAIL", "CARE_LABEL"),
+            strict=True,
+        )
+    )
+
+    groups = group_images_by_capture_time(photos, shot_types=shot_types)
+
+    assert [[path.name for path in group] for group in groups] == [
+        [path.name for path in photos]
+    ]
+
+
 def test_folder_discovery_skips_derived_and_exception_directories(tmp_path: Path) -> None:
     _write_photo(tmp_path / "original.jpg", (180, 35, 45))
     _write_photo(tmp_path / "sample_studio.jpg", (35, 90, 175))

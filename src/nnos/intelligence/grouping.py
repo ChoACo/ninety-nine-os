@@ -17,6 +17,11 @@ FRONT_BURST_MAX_SECONDS = 5.0
 FRONT_BURST_SIMILARITY_MAX_SECONDS = 15.0
 MIN_PRODUCT_IMAGES = 3
 MIN_VISUAL_DISTANCE = 0.09
+HANGER_SWAP_GAP_SECONDS = 50.0
+FALLBACK_TIME_GAP_SECONDS = 45.0
+OVERMERGE_CHECK_MIN_PHOTOS = 8
+OVERMERGE_GAP_SECONDS = 30.0
+OVERMERGE_VISUAL_DISTANCE = 0.14
 DERIVED_IMAGE_SUFFIXES = ("_studio.jpg", "_studio.png", "_clean.jpg", "_clean.png")
 IGNORED_FOLDER_NAMES = frozenset({"원본사진", "확인요망", ".ninety-nine-studio"})
 _FILENAME_TIMESTAMP = re.compile(
@@ -24,7 +29,14 @@ _FILENAME_TIMESTAMP = re.compile(
 )
 _TAG_TYPES = frozenset({"TAG", "CARE_LABEL"})
 _BODY_TYPES = frozenset({"FRONT", "BACK", "UPPER", "DETAIL"})
-_LOCKED_BOUNDARIES = frozenset({"time_gap_split", "learned_boundary"})
+_LOCKED_BOUNDARIES = frozenset(
+    {
+        "time_gap_split",
+        "learned_boundary",
+        "hanger_gap_split",
+        "visual_gap_split",
+    }
+)
 
 
 def _filename_capture_time(path: Path) -> datetime | None:
@@ -225,6 +237,30 @@ def _boundary_source(
     if previous_type in _TAG_TYPES and current_type not in _TAG_TYPES:
         if current_type in _BODY_TYPES:
             return "ai_tag_to_front" if current_type == "FRONT" else "ai_tag_to_body"
+    if (
+        len(current_group) >= MIN_PRODUCT_IMAGES
+        and current_type not in _TAG_TYPES
+        and delta is not None
+    ):
+        fallback_gap = previous_type == "ETC" and current_type == "ETC"
+        threshold = (
+            FALLBACK_TIME_GAP_SECONDS if fallback_gap else HANGER_SWAP_GAP_SECONDS
+        )
+        if delta >= threshold:
+            return "hanger_gap_split"
+    if (
+        len(current_group) >= OVERMERGE_CHECK_MIN_PHOTOS
+        and current_type not in _TAG_TYPES
+        and delta is not None
+        and delta >= OVERMERGE_GAP_SECONDS
+    ):
+        if previous_path not in signatures:
+            signatures[previous_path] = _visual_signature(previous_path)
+        if current_path not in signatures:
+            signatures[current_path] = _visual_signature(current_path)
+        distance = _visual_distance(signatures[previous_path], signatures[current_path])
+        if distance is not None and distance >= OVERMERGE_VISUAL_DISTANCE:
+            return "visual_gap_split"
     if current_type != "FRONT" or not any(type_by_path[path] == "FRONT" for path in current_group):
         return None
     if delta is not None and delta <= FRONT_BURST_MAX_SECONDS:
@@ -270,6 +306,8 @@ def _balance_small_groups(
             }
             if fragment_index > 0 and fragment_types <= _TAG_TYPES:
                 boundary = start - 1
+                # Tags/labels belong to the preceding garment even when that
+                # garment was closed by a hanger-swap or overmerge boundary.
                 if sources.get(boundary) != "time_gap_split":
                     cuts.discard(boundary)
                     sources.pop(boundary, None)
@@ -397,11 +435,16 @@ def group_images_by_capture_time(
 
 __all__ = [
     "DERIVED_IMAGE_SUFFIXES",
+    "FALLBACK_TIME_GAP_SECONDS",
     "FORCED_TIME_GAP_SECONDS",
     "FRONT_BURST_MAX_SECONDS",
+    "HANGER_SWAP_GAP_SECONDS",
     "IGNORED_FOLDER_NAMES",
     "MIN_PRODUCT_IMAGES",
     "MIN_VISUAL_DISTANCE",
+    "OVERMERGE_CHECK_MIN_PHOTOS",
+    "OVERMERGE_GAP_SECONDS",
+    "OVERMERGE_VISUAL_DISTANCE",
     "SHOT_TYPE_PRIORITY",
     "capture_time_for_path",
     "discover_images",
