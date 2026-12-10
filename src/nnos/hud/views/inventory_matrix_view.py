@@ -117,6 +117,15 @@ _BAND_SOLD_HEADERS = (
     "낙찰·최근 댓글",
     "매칭 OS 상품",
     "매칭 근거",
+    "날짜(YYYY-MM-DD)",
+)
+_BAND_DAILY_HEADERS = (
+    "날짜",
+    "판매 건수",
+    "낙찰 확정",
+    "입찰 후보",
+    "판매 금액 합계",
+    "판매 상품 내역",
 )
 _BAND_STATUS_ORDER = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
 _BAND_STATUS_BACKGROUNDS = {
@@ -465,6 +474,8 @@ class InventoryMatrixView(QWidget):
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
         self._band_scan_rows: list[dict[str, Any]] = []
+        self._band_all_rows: list[dict[str, Any]] = []
+        self._band_date_filter = ""
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
         self.reload()
@@ -741,6 +752,58 @@ class InventoryMatrixView(QWidget):
         self.band_summary_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
         layout.addWidget(self.band_summary_label)
 
+        daily_header = QHBoxLayout()
+        daily_title = QLabel("📅 날짜별 밴드 판매 정산")
+        daily_title.setStyleSheet("font-weight: 600;")
+        daily_header.addWidget(daily_title)
+        daily_header.addStretch(1)
+        self.band_date_clear_button = QPushButton("전체 날짜 보기")
+        self.band_date_clear_button.clicked.connect(self._clear_band_date_filter)
+        daily_header.addWidget(self.band_date_clear_button)
+        layout.addLayout(daily_header)
+
+        self.band_sales_total_label = QLabel(
+            "누적 판매 0건 (낙찰 확정 0건 · 입찰 후보 0건) "
+            "· 누적 판매금액 ₩0"
+        )
+        self.band_sales_total_label.setStyleSheet(
+            f"color: {MUTED}; font-size: 11px;"
+        )
+        layout.addWidget(self.band_sales_total_label)
+
+        self.band_daily_table = QTableWidget(0, len(_BAND_DAILY_HEADERS))
+        self.band_daily_table.setHorizontalHeaderLabels(_BAND_DAILY_HEADERS)
+        self.band_daily_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.band_daily_table.setAlternatingRowColors(True)
+        self.band_daily_table.setWordWrap(False)
+        self.band_daily_table.setShowGrid(False)
+        self.band_daily_table.setFixedHeight(168)
+        daily_vertical_header = self.band_daily_table.verticalHeader()
+        daily_horizontal_header = self.band_daily_table.horizontalHeader()
+        if daily_vertical_header is None or daily_horizontal_header is None:
+            raise RuntimeError("밴드 날짜별 정산 테이블 헤더를 만들지 못했습니다.")
+        daily_vertical_header.setVisible(False)
+        daily_vertical_header.setDefaultSectionSize(28)
+        daily_horizontal_header.setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        daily_horizontal_header.setStretchLastSection(False)
+        for column, width in {
+            0: 100,
+            1: 90,
+            2: 90,
+            3: 90,
+            4: 140,
+            5: 520,
+        }.items():
+            self.band_daily_table.setColumnWidth(column, width)
+        self.band_daily_table.cellClicked.connect(
+            self._on_band_daily_date_clicked
+        )
+        layout.addWidget(self.band_daily_table)
+
         self.band_sold_table = QTableWidget(0, len(_BAND_SOLD_HEADERS))
         self.band_sold_table.setHorizontalHeaderLabels(_BAND_SOLD_HEADERS)
         self.band_sold_table.setEditTriggers(
@@ -767,6 +830,7 @@ class InventoryMatrixView(QWidget):
             6: 280,
             7: 145,
             8: 185,
+            9: 110,
         }.items():
             self.band_sold_table.setColumnWidth(column, width)
         layout.addWidget(self.band_sold_table, 1)
@@ -867,7 +931,10 @@ class InventoryMatrixView(QWidget):
                     "account_id": str(post["account_id"] or "default"),
                     "status_label": signal.status_label,
                     "sold_price_krw": sold_price,
+                    "list_price_krw": int(post["list_price_krw"] or 0),
+                    "posted_at": str(post["posted_at"] or ""),
                     "title": title,
+                    "size": str(post["size"] or ""),
                     "comment_count": comment_count,
                     "winning_or_last_comment": signal.winning_or_last_comment,
                     "post_url": str(post["post_url"] or ""),
@@ -880,7 +947,16 @@ class InventoryMatrixView(QWidget):
         self._render_band_rows(rows)
 
     def _render_band_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Render scan/DB rows in winner, bid, running order with highlight."""
+        """Store all rows, refresh daily totals, and render the default view."""
+        self._band_all_rows = [dict(row) for row in rows]
+        self._band_date_filter = ""
+        self._render_band_sold_rows(self._band_all_rows)
+        self._refresh_band_daily_table(self._band_all_rows)
+
+    def _render_band_sold_rows(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Render only the sold table (optionally filtered by date)."""
         ordered = sorted(
             rows,
             key=lambda row: (
@@ -919,6 +995,7 @@ class InventoryMatrixView(QWidget):
                     str(row.get("winning_or_last_comment") or "—"),
                     matched_sku_title or matched_sku_id or "—",
                     rationale or "미매칭",
+                    self._band_date_for_row(row),
                 )
                 background = _BAND_STATUS_BACKGROUNDS.get(status)
                 for column, value in enumerate(values):
@@ -951,7 +1028,7 @@ class InventoryMatrixView(QWidget):
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
-                    if column in {4, 6, 8}:
+                    if column in {4, 6, 8, 9}:
                         item.setToolTip(value)
                     self.band_sold_table.setItem(row_index, column, item)
                 self.band_sold_table.setRowHeight(row_index, 30)
@@ -961,6 +1038,76 @@ class InventoryMatrixView(QWidget):
             f"낙찰 확정 {confirmed:,}건 · 입찰 후보 {candidates:,}건 · "
             f"전체 내 게시물 {len(ordered):,}건"
         )
+
+    def _refresh_band_daily_table(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Rebuild the date settlement table and cumulative total label."""
+        from nnos.services.cashflow_service import summarize_band_sales_by_date
+
+        summary = summarize_band_sales_by_date(rows)
+        self.band_sales_total_label.setText(
+            f"누적 판매 {summary['total_sold_count']:,}건 "
+            f"(낙찰 확정 {summary['total_confirmed_count']:,}건 · "
+            f"입찰 후보 {summary['total_bid_candidate_count']:,}건) · "
+            f"누적 판매금액 ₩{summary['total_amount_krw']:,}"
+        )
+        groups = summary["dates"]
+        self.band_daily_table.blockSignals(True)
+        try:
+            self.band_daily_table.setRowCount(len(groups))
+            for row_index, group in enumerate(groups):
+                values = (
+                    str(group["date"]),
+                    f"{int(group['sold_count']):,}",
+                    f"{int(group['confirmed_count']):,}",
+                    f"{int(group['bid_candidate_count']):,}",
+                    f"₩{int(group['total_amount_krw']):,}",
+                    str(group["items_summary"]),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if column == 0:
+                        item.setData(
+                            Qt.ItemDataRole.UserRole, str(group["date"])
+                        )
+                    if column in {1, 2, 3, 4}:
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight
+                            | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if column in {4, 5}:
+                        item.setToolTip(value)
+                    self.band_daily_table.setItem(row_index, column, item)
+                self.band_daily_table.setRowHeight(row_index, 28)
+        finally:
+            self.band_daily_table.blockSignals(False)
+
+    @staticmethod
+    def _band_date_for_row(row: Mapping[str, Any]) -> str:
+        posted_at = str(row.get("posted_at") or "").strip()
+        return posted_at[:10] if posted_at else "날짜 미상"
+
+    def _on_band_daily_date_clicked(self, row: int, _column: int) -> None:
+        date_item = self.band_daily_table.item(row, 0)
+        if date_item is None:
+            return
+        selected_date = str(
+            date_item.data(Qt.ItemDataRole.UserRole) or date_item.text()
+        )
+        self._band_date_filter = selected_date
+        filtered = [
+            row_data
+            for row_data in self._band_all_rows
+            if self._band_date_for_row(row_data) == selected_date
+        ]
+        self._render_band_sold_rows(filtered)
+
+    def _clear_band_date_filter(self) -> None:
+        self._band_date_filter = ""
+        self.band_daily_table.clearSelection()
+        self._render_band_sold_rows(self._band_all_rows)
 
     def _apply_band_scan_result(self, result: object) -> None:
         raw_rows: object = None

@@ -1967,7 +1967,7 @@ def test_inventory_matrix_has_three_sessions_and_visible_band_scan_default(
             "🟢 네이버밴드 전용 관리",
         ]
         assert view.band_blind_checkbox.isChecked() is False
-        assert view.band_sold_table.columnCount() == 9
+        assert view.band_sold_table.columnCount() == 10
         assert view.band_confirm_sold_button.text() == (
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
         )

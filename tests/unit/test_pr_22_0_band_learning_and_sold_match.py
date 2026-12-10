@@ -27,7 +27,10 @@ from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
-from nnos.services.cashflow_service import CashflowServiceMixin
+from nnos.services.cashflow_service import (
+    CashflowServiceMixin,
+    summarize_band_sales_by_date,
+)
 
 
 @pytest.fixture(scope="session")
@@ -429,6 +432,146 @@ def test_inventory_band_scan_renders_winner_bid_running_order(
         assert "낙찰 확정 1건 · 입찰 후보 1건 · 전체 내 게시물 3건" in (
             view.band_summary_label.text()
         )
+    finally:
+        view.close()
+    _ = qapp
+
+
+def test_summarize_band_sales_by_date_groups_sales_and_excludes_running() -> None:
+    summary = summarize_band_sales_by_date(
+        [
+            {
+                "posted_at": "2026-12-10T09:00:00+09:00",
+                "status_label": "낙찰 확정",
+                "sold_price_krw": 10_000,
+                "list_price_krw": 9_000,
+                "title": "나이키 자켓",
+                "size": "M",
+            },
+            {
+                "posted_at": "2026-12-10T18:00:00+09:00",
+                "status_label": "입찰 후보",
+                "sold_price_krw": None,
+                "list_price_krw": 5_000,
+                "title": "리바이스 팬츠",
+                "size": "L",
+            },
+            {
+                "posted_at": "2026-12-09T12:00:00+09:00",
+                "status_label": "낙찰 확정",
+                "sold_price_krw": 30_000,
+                "list_price_krw": 25_000,
+                "title": "아디다스 후드",
+                "size": "",
+            },
+            {
+                "posted_at": "2026-12-09T20:00:00+09:00",
+                "status_label": "진행중",
+                "sold_price_krw": None,
+                "list_price_krw": 99_000,
+                "title": "진행중 게시물",
+                "size": "XL",
+            },
+            {
+                "posted_at": "",
+                "status_label": "입찰 후보",
+                "sold_price_krw": 7_000,
+                "list_price_krw": 0,
+                "title": "날짜 미상 자켓",
+                "size": "S",
+            },
+        ]
+    )
+
+    assert summary["days"] == 3
+    assert summary["total_sold_count"] == 4
+    assert summary["total_confirmed_count"] == 2
+    assert summary["total_bid_candidate_count"] == 2
+    assert summary["total_amount_krw"] == 52_000
+    dates = summary["dates"]
+    assert [group["date"] for group in dates] == [
+        "2026-12-10",
+        "2026-12-09",
+        "날짜 미상",
+    ]
+
+    newest = dates[0]
+    assert newest["sold_count"] == 2
+    assert newest["confirmed_count"] == 1
+    assert newest["bid_candidate_count"] == 1
+    assert newest["total_amount_krw"] == 15_000
+    assert newest["items_summary"] == (
+        "[M] 나이키 자켓 (10,000원), [L] 리바이스 팬츠 (5,000원)"
+    )
+    assert dates[1]["total_amount_krw"] == 30_000
+    assert dates[1]["items_summary"] == "아디다스 후드 (30,000원)"
+    assert dates[2]["total_amount_krw"] == 7_000
+
+
+def test_inventory_band_daily_table_filters_sold_table_by_date(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = InventoryMatrixView(ledger_db)
+    try:
+        view._apply_band_scan_result(
+            {
+                "rows": [
+                    {
+                        "posted_at": "2026-12-10T09:00:00+09:00",
+                        "status_label": "낙찰 확정",
+                        "sold_price_krw": 10_000,
+                        "list_price_krw": 9_000,
+                        "title": "나이키 자켓",
+                        "size": "M",
+                    },
+                    {
+                        "posted_at": "2026-12-10T18:00:00+09:00",
+                        "status_label": "입찰 후보",
+                        "sold_price_krw": 5_000,
+                        "list_price_krw": 5_000,
+                        "title": "리바이스 팬츠",
+                        "size": "L",
+                    },
+                    {
+                        "posted_at": "2026-12-09T12:00:00+09:00",
+                        "status_label": "낙찰 확정",
+                        "sold_price_krw": 30_000,
+                        "list_price_krw": 25_000,
+                        "title": "아디다스 후드",
+                        "size": "",
+                    },
+                    {
+                        "posted_at": "2026-12-09T20:00:00+09:00",
+                        "status_label": "진행중",
+                        "sold_price_krw": None,
+                        "list_price_krw": 99_000,
+                        "title": "진행중 게시물",
+                        "size": "XL",
+                    },
+                ]
+            }
+        )
+
+        assert view.band_daily_table.rowCount() == 2
+        assert view.band_daily_table.item(0, 0).text() == "2026-12-10"
+        assert view.band_daily_table.item(0, 1).text() == "2"
+        assert view.band_daily_table.item(0, 4).text() == "₩15,000"
+        assert "누적 판매 3건 (낙찰 확정 2건 · 입찰 후보 1건)" in (
+            view.band_sales_total_label.text()
+        )
+        assert "누적 판매금액 ₩45,000" in view.band_sales_total_label.text()
+        assert view.band_sold_table.rowCount() == 4
+
+        view.band_daily_table.cellClicked.emit(0, 0)
+        assert view.band_sold_table.rowCount() == 2
+        assert {
+            view.band_sold_table.item(row, 9).text()
+            for row in range(view.band_sold_table.rowCount())
+        } == {"2026-12-10"}
+
+        view.band_date_clear_button.click()
+        assert view.band_sold_table.rowCount() == 4
     finally:
         view.close()
     _ = qapp

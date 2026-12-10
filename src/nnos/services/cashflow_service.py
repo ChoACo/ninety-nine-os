@@ -601,6 +601,107 @@ def _band_post_title(body_text: object) -> str:
     return ""
 
 
+_BAND_SALE_STATUSES = {"낙찰 확정", "입찰 후보"}
+_BAND_UNKNOWN_DATE = "날짜 미상"
+
+
+def _band_row_is_sale(row: Mapping[str, Any]) -> bool:
+    """Return whether a Band row counts as a sale for daily settlement."""
+    if str(row.get("status_label") or "") in _BAND_SALE_STATUSES:
+        return True
+    sold = row.get("is_sold")
+    if isinstance(sold, str):
+        return sold.strip().casefold() in {"1", "true", "yes", "on"}
+    return sold is True or sold == 1
+
+
+def _band_row_date(row: Mapping[str, Any]) -> str:
+    posted_at = str(row.get("posted_at") or "").strip()
+    return posted_at[:10] if posted_at else _BAND_UNKNOWN_DATE
+
+
+def _safe_krw(value: object) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def summarize_band_sales_by_date(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate sold Bid/Band rows by posting date, newest first.
+
+    Only ``낙찰 확정``/``입찰 후보`` (or explicitly sold) rows participate.
+    Running posts stay out of every count and amount.  The daily amount uses
+    the detected sale price first and falls back to the post list price.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or not _band_row_is_sale(row):
+            continue
+        date_key = _band_row_date(row)
+        group = groups.setdefault(
+            date_key,
+            {
+                "date": date_key,
+                "sold_count": 0,
+                "confirmed_count": 0,
+                "bid_candidate_count": 0,
+                "total_amount_krw": 0,
+                "items": [],
+            },
+        )
+        status = str(row.get("status_label") or "")
+        amount = _safe_krw(row.get("sold_price_krw"))
+        if amount <= 0:
+            amount = _safe_krw(row.get("list_price_krw"))
+        group["sold_count"] += 1
+        if status == "낙찰 확정":
+            group["confirmed_count"] += 1
+        elif status == "입찰 후보":
+            group["bid_candidate_count"] += 1
+        group["total_amount_krw"] += amount
+        title = str(row.get("title") or "").strip() or "제목 미상"
+        size = str(row.get("size") or "").strip()
+        label = f"[{size}] {title}" if size else title
+        group["items"].append(f"{label} ({amount:,}원)")
+
+    known_dates = sorted(
+        (key for key in groups if key != _BAND_UNKNOWN_DATE),
+        reverse=True,
+    )
+    ordered_keys = [
+        *known_dates,
+        *([_BAND_UNKNOWN_DATE] if _BAND_UNKNOWN_DATE in groups else []),
+    ]
+    dates: list[dict[str, Any]] = []
+    for date_key in ordered_keys:
+        group = groups[date_key]
+        dates.append(
+            {
+                "date": date_key,
+                "sold_count": int(group["sold_count"]),
+                "confirmed_count": int(group["confirmed_count"]),
+                "bid_candidate_count": int(group["bid_candidate_count"]),
+                "total_amount_krw": int(group["total_amount_krw"]),
+                "items_summary": ", ".join(group["items"]),
+            }
+        )
+    return {
+        "dates": dates,
+        "total_sold_count": sum(item["sold_count"] for item in dates),
+        "total_confirmed_count": sum(
+            item["confirmed_count"] for item in dates
+        ),
+        "total_bid_candidate_count": sum(
+            item["bid_candidate_count"] for item in dates
+        ),
+        "total_amount_krw": sum(item["total_amount_krw"] for item in dates),
+        "days": len(dates),
+    }
+
+
 def _bunjang_title_with_same_day_tag(title: str) -> str:
     """Add the delivery tag while preserving Bunjang's 40-character limit."""
     tagged = title if title.startswith(SAME_DAY_TAG) else f"{SAME_DAY_TAG} {title}".strip()
@@ -2417,7 +2518,10 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                     "account_id": post.account_id or "default",
                     "status_label": signal.status_label,
                     "sold_price_krw": signal.sold_price_krw,
+                    "list_price_krw": int(post.list_price_krw or 0),
+                    "posted_at": str(post.posted_at or ""),
                     "title": _band_post_title(post.body_text),
+                    "size": str(post.size or ""),
                     "comment_count": max(0, int(post.comment_count or 0)),
                     "winning_or_last_comment": signal.winning_or_last_comment,
                     "post_url": post.post_url,
