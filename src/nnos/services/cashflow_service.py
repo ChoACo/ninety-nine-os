@@ -592,6 +592,15 @@ def _is_excluded_attribute(value: object) -> bool:
     }
 
 
+def _band_post_title(body_text: object) -> str:
+    """Return the first non-empty body line without collapsing the whole post."""
+    for line in str(body_text or "").splitlines():
+        title = " ".join(line.split()).strip()
+        if title:
+            return title
+    return ""
+
+
 def _bunjang_title_with_same_day_tag(title: str) -> str:
     """Add the delivery tag while preserving Bunjang's 40-character limit."""
     tagged = title if title.startswith(SAME_DAY_TAG) else f"{SAME_DAY_TAG} {title}".strip()
@@ -2355,6 +2364,92 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             skus, progress_callback=progress_callback
         )
 
+    def scan_band_own_posts_with_matches(
+        self,
+        *,
+        days: int = 30,
+        background: bool = False,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Scan both owned BAND accounts, then return every post with its match.
+
+        The scan is strictly read-only.  Rows are ordered ``낙찰 확정`` first,
+        then ``입찰 후보``, then ``진행중`` so the HUD can present a human
+        confirmation queue without hiding unmatched posts.
+        """
+        from nnos.intelligence.band_market_learner import (
+            BandHistoryCollector,
+            evaluate_band_sale_signal,
+        )
+        from nnos.intelligence.band_sold_matcher import BandSoldMatcher
+
+        collector = BandHistoryCollector(
+            self.db, storage=getattr(self, "storage", None)
+        )
+        posts = collector.collect_own_posts(
+            accounts=("default", "slot2"),
+            days=days,
+            background=background,
+            progress_callback=progress_callback,
+        )
+        service = CashflowService(self.db)
+        skus = [
+            sku
+            for sku in service._load_skus()
+            if sku.state not in {SkuState.SOLD, SkuState.LIQUIDATED}
+        ]
+        matcher = BandSoldMatcher(self.db, collector=collector)
+        candidates = matcher.find_candidates(skus, posts)
+        # ``find_candidates`` is best-first, so keep each post's best SKU.
+        by_post: dict[str, Any] = {}
+        for candidate in candidates:
+            by_post.setdefault(candidate.post_uid, candidate)
+        rows: list[dict[str, Any]] = []
+        for post in posts:
+            signal = evaluate_band_sale_signal(
+                post.comments_summary,
+                comment_count=post.comment_count,
+                list_price_krw=post.list_price_krw,
+            )
+            candidate = by_post.get(post.post_uid)
+            rows.append(
+                {
+                    "account_id": post.account_id or "default",
+                    "status_label": signal.status_label,
+                    "sold_price_krw": signal.sold_price_krw,
+                    "title": _band_post_title(post.body_text),
+                    "comment_count": max(0, int(post.comment_count or 0)),
+                    "winning_or_last_comment": signal.winning_or_last_comment,
+                    "post_url": post.post_url,
+                    "matched_sku_id": candidate.sku_id if candidate else "",
+                    "matched_sku_title": candidate.sku_title if candidate else "",
+                    "match_rationale": (
+                        candidate.rationale if candidate else "미매칭"
+                    ),
+                    "candidate": candidate,
+                }
+            )
+        order = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
+        rows.sort(
+            key=lambda row: (
+                order.get(str(row["status_label"]), 9),
+                str(row["account_id"]),
+                str(row["post_url"]),
+            )
+        )
+        if progress_callback is not None:
+            progress_callback(len(rows), len(rows), "밴드 판매완료 판정 완료")
+        return {
+            "rows": rows,
+            "total": len(rows),
+            "confirmed": sum(
+                1 for row in rows if row["status_label"] == "낙찰 확정"
+            ),
+            "candidates": sum(
+                1 for row in rows if row["status_label"] == "입찰 후보"
+            ),
+        }
+
     def confirm_band_sold_match_candidates(
         self,
         candidates: Sequence[Any],
@@ -2377,6 +2472,11 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             sku = skus.get(sku_id)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue
+            confirmed_price = int(getattr(candidate, "sold_price_krw", 0) or 0)
+            if confirmed_price <= 0:
+                confirmed_price = int(
+                    sku.band_list_price_krw or sku.base_list_price_krw or 0
+                )
             repo.update_sku(
                 sku_id,
                 expected_lock_version=sku.lock_version,
@@ -2384,7 +2484,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 sold_channel=ChannelCode.BAND,
                 sold_account_id=str(getattr(candidate, "account_id", "default") or "default"),
                 sold_reference_url=str(getattr(candidate, "post_url", "") or "") or None,
-                final_sold_price=int(sku.band_list_price_krw or sku.base_list_price_krw or 0),
+                final_sold_price=confirmed_price,
                 sold_at=now_iso,
             )
             marked.append(sku_id)

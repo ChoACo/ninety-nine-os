@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from nnos.domain.entities import Sku
+from nnos.domain.normalization import normalize_exact_match_title
 from nnos.intelligence.band_market_learner import (
     BandHistoryCollector,
     brands_match,
@@ -40,6 +42,45 @@ class BandSoldMatchCandidate:
     @property
     def match_tier(self) -> str:
         return self.tier
+
+
+_SAME_DAY_TAG = re.compile(r"\[\s*당일\s*발송\s*\]", re.IGNORECASE)
+_TITLE_TOKEN_SPLIT = re.compile(r"[\s\[\](){}<>·,.\-_/|:]+")
+
+
+def _post_title(post: BandMarketPost) -> str:
+    for line in str(post.body_text or "").splitlines():
+        normalized = normalize_exact_match_title(line)
+        if normalized:
+            return normalized
+    return ""
+
+
+def _sku_title(sku: Sku) -> str:
+    return normalize_exact_match_title(_SAME_DAY_TAG.sub(" ", str(sku.title or "")))
+
+
+def _title_tokens(value: str) -> set[str]:
+    return {
+        token
+        for token in _TITLE_TOKEN_SPLIT.split(value.casefold())
+        if len(token) >= 2 and not token.isdigit()
+    }
+
+
+def _title_similarity(post_title: str, sku_title: str) -> float:
+    """Exact/contained titles score high; otherwise use SKU-token coverage."""
+    if not post_title or not sku_title:
+        return 0.0
+    if post_title == sku_title:
+        return 1.0
+    if post_title in sku_title or sku_title in post_title:
+        return 0.9
+    post_tokens = _title_tokens(post_title)
+    sku_tokens = _title_tokens(sku_title)
+    if not post_tokens or not sku_tokens:
+        return 0.0
+    return float(min(1.0, len(post_tokens & sku_tokens) / len(sku_tokens)))
 
 
 def _text_similarity(post: BandMarketPost, sku: Sku) -> float:
@@ -95,21 +136,24 @@ class BandSoldMatcher:
         sku_vectors: dict[str, np.ndarray] | None = None,
         minimum_visual: float = 0.70,
     ) -> list[BandSoldMatchCandidate]:
-        """Return ranked candidates using ``0.70 visual + 0.30 text`` evidence."""
+        """Return ranked candidates using visual, text, and title-only evidence."""
         candidates_posts = list(posts) if posts is not None else self.repo.list_recent_posts(
             30, only_own=True
         )
-        vectors = visual_vectors or {
-            uid: vector for uid, _metadata, vector in self.repo.load_visual_index(30)
-        }
-        own_vectors = sku_vectors or self._embed_sku_images(skus)
+        vectors = (
+            visual_vectors if visual_vectors is not None else self._safe_visual_vectors()
+        )
+        own_vectors = (
+            sku_vectors if sku_vectors is not None else self._safe_sku_vectors(skus)
+        )
         results: list[BandSoldMatchCandidate] = []
         for post in candidates_posts:
             # Do not offer a live/unsold own post as a sold match. The collector's
-            # sold signal is intentionally conservative (sold-language/comments).
+            # bid/winner verdict is intentionally conservative (comments only).
             if not post.is_own_post or not post.is_sold:
                 continue
             post_vector = vectors.get(post.post_uid)
+            post_title = _post_title(post)
             for sku in skus:
                 sku_vector = own_vectors.get(sku.sku_id)
                 visual = 0.0
@@ -119,22 +163,40 @@ class BandSoldMatcher:
                     if left is not None and right is not None:
                         visual = float(np.clip(np.dot(left, right), -1.0, 1.0))
                 text = _text_similarity(post, sku)
-                combined = 0.70 * max(0.0, visual) + 0.30 * text
                 brand_ok = bool(post.brand and brands_match(post.brand, sku.brand))
                 size_ok = bool(
                     post.size
                     and normalize_size(post.size) == normalize_size(sku.size)
                 )
-                if visual >= 0.95 and brand_ok and size_ok:
+                title_sim = _title_similarity(post_title, _sku_title(sku))
+                if visual > 0:
+                    combined = 0.70 * max(0.0, visual) + 0.30 * text
+                    if visual >= 0.95 and brand_ok and size_ok:
+                        tier = "HIGH"
+                    elif visual >= minimum_visual and combined >= 0.70:
+                        tier = "MEDIUM"
+                    else:
+                        continue
+                    rationale = (
+                        f"시각 {visual:.1%} · 연관어 {text:.1%} · 종합 {combined:.1%}"
+                        + (" · 브랜드/사이즈 일치" if brand_ok and size_ok else "")
+                    )
+                elif title_sim >= 0.65:
+                    # No usable image vector: title agreement alone is enough.
+                    combined = title_sim
                     tier = "HIGH"
-                elif visual >= minimum_visual and combined >= 0.70:
+                    rationale = (
+                        f"제목 일치 {title_sim:.1%} · 연관어 {text:.1%}"
+                        + (" · 브랜드/사이즈 일치" if brand_ok and size_ok else "")
+                    )
+                elif brand_ok and size_ok and title_sim >= 0.45:
+                    combined = title_sim
                     tier = "MEDIUM"
+                    rationale = (
+                        f"브랜드·사이즈·제목 일치 {title_sim:.1%} · 연관어 {text:.1%}"
+                    )
                 else:
                     continue
-                rationale = (
-                    f"시각 {visual:.1%} · 연관어 {text:.1%} · 종합 {combined:.1%}"
-                    + (" · 브랜드/사이즈 일치" if brand_ok and size_ok else "")
-                )
                 results.append(
                     BandSoldMatchCandidate(
                         sku_id=sku.sku_id,
@@ -176,13 +238,33 @@ class BandSoldMatcher:
         self,
         skus: list[Sku],
         *,
+        background: bool = True,
         progress_callback=None,
     ) -> list[BandSoldMatchCandidate]:
         collector = self.collector or BandHistoryCollector(self.db)
         posts = collector.collect_own_posts(
-            accounts=("default", "slot2"), days=30, progress_callback=progress_callback
+            accounts=("default", "slot2"),
+            days=30,
+            background=background,
+            progress_callback=progress_callback,
         )
         return self.find_candidates(skus, posts)
+
+    def _safe_visual_vectors(self) -> dict[str, np.ndarray]:
+        try:
+            return {
+                uid: vector
+                for uid, _metadata, vector in self.repo.load_visual_index(30)
+            }
+        except Exception:
+            return {}
+
+    def _safe_sku_vectors(self, skus: list[Sku]) -> dict[str, np.ndarray]:
+        """Never let an unavailable image model block text/title matching."""
+        try:
+            return self._embed_sku_images(skus)
+        except Exception:
+            return {}
 
     def _embed_sku_images(self, skus: list[Sku]) -> dict[str, np.ndarray]:
         from PIL import Image

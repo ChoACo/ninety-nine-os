@@ -8,14 +8,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from nnos.domain.entities import KST, Sku
 from nnos.domain.enums import ChannelCode, GenderTarget, ListingStatus, SkuState
+from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.widgets.band_sold_match_dialog import BandSoldMatchDialog
 from nnos.intelligence.band_market_learner import (
     BandLearnedPricer,
     diagnose_unsold_posts,
+    evaluate_band_sale_signal,
+    parse_band_posts_html,
 )
 from nnos.intelligence.band_sold_matcher import BandSoldMatchCandidate, BandSoldMatcher
 from nnos.ledger.band_learning_repo import BandLearningRepository, BandMarketPost
@@ -274,3 +278,157 @@ def test_only_confirmed_candidates_mark_sold_and_hide_bunjang(
         == ListingStatus.ACTIVE
     )
     assert unchecked_sku.state != SkuState.SOLD
+
+
+def _band_card_html(post_id: str, body: str, comments: str = "") -> str:
+    return f"""
+    <article class="postLayoutView">
+      <div class="cContentsCard">
+        <div data-viewname="DPostAuthorView">
+          <a class="text" href="/band/123/post/{post_id}">게시글</a>
+        </div>
+        <div data-viewname="DPostTextView">
+          <div class="postText _postText"><p class="txtBody">{body}</p></div>
+        </div>
+        <div data-viewname="DPostCountView">
+          <button class="comment _commentCountBtn"><span class="count">0</span></button>
+        </div>
+        <div data-viewname="DPostCommentMainView">
+          <div data-viewname="DCommentListCollectionView">{comments}</div>
+        </div>
+      </div>
+    </article>
+    """
+
+
+def test_band_comment_verdict_confirmed_bid_and_running() -> None:
+    confirmed_html = _band_card_html(
+        "confirmed", "나이키 자켓 5.000", '<li class="commentItem">@베가 11</li>'
+    )
+    confirmed = parse_band_posts_html(confirmed_html, is_own_post=True)[0]
+    signal = evaluate_band_sale_signal(
+        confirmed.comments_summary,
+        comment_count=confirmed.comment_count,
+        list_price_krw=confirmed.list_price_krw,
+    )
+    assert signal.status_label == "낙찰 확정"
+    assert signal.is_sold is True
+    assert signal.sold_price_krw == 11_000
+    assert confirmed.sold_price_krw == 11_000
+
+    bid_html = _band_card_html(
+        "bid", "나이키 자켓 5.000", '<li class="commentItem">7</li>'
+    )
+    bid = parse_band_posts_html(bid_html, is_own_post=True)[0]
+    bid_signal = evaluate_band_sale_signal(
+        bid.comments_summary,
+        comment_count=bid.comment_count,
+        list_price_krw=bid.list_price_krw,
+    )
+    assert bid_signal.status_label == "입찰 후보"
+    assert bid_signal.is_sold is True
+    assert bid_signal.sold_price_krw == 7_000
+
+    running_html = _band_card_html("running", "나이키 자켓 5.000")
+    running = parse_band_posts_html(running_html, is_own_post=True)[0]
+    running_signal = evaluate_band_sale_signal(
+        running.comments_summary,
+        comment_count=running.comment_count,
+        list_price_krw=running.list_price_krw,
+    )
+    assert running_signal.status_label == "진행중"
+    assert running_signal.is_sold is False
+    assert running_signal.sold_price_krw is None
+    assert running.is_sold == 0
+
+
+def test_matcher_matches_by_title_without_visual_vectors() -> None:
+    matcher = BandSoldMatcher.__new__(BandSoldMatcher)
+    post = replace(
+        _post("title-only", is_sold=True, price=5_000, own=True),
+        body_text="나이키 여성 자켓 사이즈 M",
+    )
+    sku = replace(_sku(), title="[당일발송] 여성 자켓")
+    results = matcher.find_candidates(
+        [sku],
+        [post],
+        visual_vectors={},
+        sku_vectors={},
+    )
+    assert results
+    assert results[0].sku_id == sku.sku_id
+    assert results[0].tier in {"HIGH", "MEDIUM"}
+    assert "제목 일치" in results[0].rationale
+
+
+def test_inventory_band_scan_renders_winner_bid_running_order(
+    qapp: QApplication,
+    ledger_db: LedgerDatabase,
+) -> None:
+    view = InventoryMatrixView(ledger_db)
+    try:
+        assert view.band_blind_checkbox.isChecked() is False
+        view._apply_band_scan_result(
+            {
+                "rows": [
+                    {
+                        "account_id": "slot2",
+                        "status_label": "진행중",
+                        "sold_price_krw": None,
+                        "title": "진행중 게시물",
+                        "comment_count": 0,
+                        "winning_or_last_comment": "",
+                        "post_url": "https://www.band.us/band/1/post/running",
+                        "matched_sku_id": "",
+                        "matched_sku_title": "",
+                        "match_rationale": "미매칭",
+                        "candidate": None,
+                    },
+                    {
+                        "account_id": "default",
+                        "status_label": "입찰 후보",
+                        "sold_price_krw": 7_000,
+                        "title": "입찰 게시물",
+                        "comment_count": 1,
+                        "winning_or_last_comment": "7",
+                        "post_url": "https://www.band.us/band/1/post/bid",
+                        "matched_sku_id": "",
+                        "matched_sku_title": "",
+                        "match_rationale": "미매칭",
+                        "candidate": None,
+                    },
+                    {
+                        "account_id": "default",
+                        "status_label": "낙찰 확정",
+                        "sold_price_krw": 11_000,
+                        "title": "낙찰 게시물",
+                        "comment_count": 1,
+                        "winning_or_last_comment": "@베가 11",
+                        "post_url": "https://www.band.us/band/1/post/won",
+                        "matched_sku_id": "sku-1",
+                        "matched_sku_title": "여성 자켓",
+                        "match_rationale": "제목 일치",
+                        "candidate": None,
+                    },
+                ]
+            }
+        )
+        statuses = [
+            view.band_sold_table.item(row, 2).text()
+            for row in range(view.band_sold_table.rowCount())
+        ]
+        assert statuses == ["낙찰 확정", "입찰 후보", "진행중"]
+        assert (
+            view.band_sold_table.item(0, 0).checkState()
+            == Qt.CheckState.Checked
+        )
+        assert (
+            view.band_sold_table.item(1, 0).checkState()
+            == Qt.CheckState.Unchecked
+        )
+        assert "낙찰 확정 1건 · 입찰 후보 1건 · 전체 내 게시물 3건" in (
+            view.band_summary_label.text()
+        )
+    finally:
+        view.close()
+    _ = qapp

@@ -118,6 +118,11 @@ _BAND_SOLD_HEADERS = (
     "매칭 OS 상품",
     "매칭 근거",
 )
+_BAND_STATUS_ORDER = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
+_BAND_STATUS_BACKGROUNDS = {
+    "낙찰 확정": QColor(16, 185, 129, 52),
+    "입찰 후보": QColor(245, 158, 11, 52),
+}
 
 
 class InventoryTableModel(QAbstractTableModel):
@@ -459,6 +464,7 @@ class InventoryMatrixView(QWidget):
         self._sort_by = "listed_at"
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
+        self._band_scan_rows: list[dict[str, Any]] = []
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
         self.reload()
@@ -791,6 +797,10 @@ class InventoryMatrixView(QWidget):
         )
 
     def _refresh_band_sold_table(self) -> None:
+        """Reload persisted own posts; refresh always shows database truth."""
+        from nnos.intelligence.band_market_learner import evaluate_band_sale_signal
+
+        self._band_scan_rows = []
         posts: list[Any] = []
         sku_rows: list[Any] = []
         try:
@@ -798,8 +808,8 @@ class InventoryMatrixView(QWidget):
                 posts = conn.execute(
                     """
                     SELECT post_uid, post_url, account_id, body_text, brand, size,
-                           comment_count, comments_summary, is_sold, sold_price_krw,
-                           posted_at
+                           list_price_krw, comment_count, comments_summary,
+                           is_sold, sold_price_krw, posted_at
                     FROM band_market_posts
                     WHERE is_own_post = 1
                     ORDER BY posted_at DESC, post_uid ASC
@@ -827,77 +837,146 @@ class InventoryMatrixView(QWidget):
             )
             for row in sku_rows
         ]
+        sku_titles = {
+            str(row["sku_id"]): str(row["title"] or "") for row in sku_rows
+        }
+        rows: list[dict[str, Any]] = []
+        for post in posts:
+            comment_count = int(post["comment_count"] or 0)
+            signal = evaluate_band_sale_signal(
+                str(post["comments_summary"] or ""),
+                comment_count=comment_count,
+                list_price_krw=int(post["list_price_krw"] or 0),
+            )
+            sold_price = signal.sold_price_krw
+            if sold_price is None and post["sold_price_krw"]:
+                sold_price = int(post["sold_price_krw"])
+            body_text = str(post["body_text"] or "").strip()
+            title = next(
+                (line.strip() for line in body_text.splitlines() if line.strip()),
+                "",
+            )
+            matched_sku_id, rationale = self._match_band_post(
+                title,
+                normalize_exact_match_title(post["brand"]),
+                normalize_exact_match_title(post["size"]),
+                sku_index,
+            )
+            rows.append(
+                {
+                    "account_id": str(post["account_id"] or "default"),
+                    "status_label": signal.status_label,
+                    "sold_price_krw": sold_price,
+                    "title": title,
+                    "comment_count": comment_count,
+                    "winning_or_last_comment": signal.winning_or_last_comment,
+                    "post_url": str(post["post_url"] or ""),
+                    "matched_sku_id": matched_sku_id,
+                    "matched_sku_title": sku_titles.get(matched_sku_id, ""),
+                    "match_rationale": rationale,
+                    "candidate": None,
+                }
+            )
+        self._render_band_rows(rows)
+
+    def _render_band_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """Render scan/DB rows in winner, bid, running order with highlight."""
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                _BAND_STATUS_ORDER.get(
+                    str(row.get("status_label") or "진행중"), 9
+                ),
+                str(row.get("account_id") or ""),
+                str(row.get("post_url") or ""),
+            ),
+        )
         confirmed = 0
         candidates = 0
         self.band_sold_table.blockSignals(True)
         try:
-            self.band_sold_table.setRowCount(len(posts))
-            for row, post in enumerate(posts):
-                is_sold = int(post["is_sold"] or 0) == 1
-                comment_count = int(post["comment_count"] or 0)
-                if is_sold:
-                    status = "낙찰 확정"
+            self.band_sold_table.setRowCount(len(ordered))
+            for row_index, row in enumerate(ordered):
+                status = str(row.get("status_label") or "진행중")
+                if status == "낙찰 확정":
                     confirmed += 1
-                elif comment_count > 0:
-                    status = "입찰 후보"
+                elif status == "입찰 후보":
                     candidates += 1
-                else:
-                    status = "게시 중"
-                body_text = str(post["body_text"] or "").strip()
-                title = next(
-                    (line.strip() for line in body_text.splitlines() if line.strip()),
-                    "",
+                matched_sku_id = str(row.get("matched_sku_id") or "")
+                matched_sku_title = str(row.get("matched_sku_title") or "")
+                rationale = str(
+                    row.get("match_rationale")
+                    or ("미매칭" if not matched_sku_id else "")
                 )
-                matched_sku_id, rationale = self._match_band_post(
-                    title,
-                    normalize_exact_match_title(post["brand"]),
-                    normalize_exact_match_title(post["size"]),
-                    sku_index,
-                )
-                sold_price = post["sold_price_krw"]
+                sold_price = row.get("sold_price_krw")
                 values = (
                     "",
-                    str(post["account_id"] or "default"),
+                    str(row.get("account_id") or "default"),
                     status,
-                    f"{int(sold_price):,}원" if is_sold and sold_price else "—",
-                    title or "—",
-                    f"{comment_count:,}",
-                    str(post["comments_summary"] or "—"),
-                    matched_sku_id or "—",
-                    rationale,
+                    f"{int(sold_price):,}원" if sold_price else "—",
+                    str(row.get("title") or "—"),
+                    f"{int(row.get('comment_count') or 0):,}",
+                    str(row.get("winning_or_last_comment") or "—"),
+                    matched_sku_title or matched_sku_id or "—",
+                    rationale or "미매칭",
                 )
+                background = _BAND_STATUS_BACKGROUNDS.get(status)
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if background is not None:
+                        item.setBackground(background)
                     if column == 0:
                         item.setFlags(
                             Qt.ItemFlag.ItemIsEnabled
                             | Qt.ItemFlag.ItemIsUserCheckable
                         )
-                        item.setCheckState(Qt.CheckState.Unchecked)
+                        item.setCheckState(
+                            Qt.CheckState.Checked
+                            if status == "낙찰 확정" and matched_sku_id
+                            else Qt.CheckState.Unchecked
+                        )
                         item.setData(Qt.ItemDataRole.UserRole, matched_sku_id)
                         item.setData(
-                            Qt.ItemDataRole.UserRole + 1, str(post["post_url"] or "")
+                            Qt.ItemDataRole.UserRole + 1,
+                            str(row.get("post_url") or ""),
                         )
                         item.setData(
                             Qt.ItemDataRole.UserRole + 2,
-                            str(post["account_id"] or "default"),
+                            str(row.get("account_id") or "default"),
                         )
+                        item.setData(Qt.ItemDataRole.UserRole + 3, dict(row))
                     if column in {3, 5}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
-                    if column in {4, 6}:
+                    if column in {4, 6, 8}:
                         item.setToolTip(value)
-                    self.band_sold_table.setItem(row, column, item)
-                self.band_sold_table.setRowHeight(row, 30)
+                    self.band_sold_table.setItem(row_index, column, item)
+                self.band_sold_table.setRowHeight(row_index, 30)
         finally:
             self.band_sold_table.blockSignals(False)
         self.band_summary_label.setText(
             f"낙찰 확정 {confirmed:,}건 · 입찰 후보 {candidates:,}건 · "
-            f"전체 내 게시물 {len(posts):,}건"
+            f"전체 내 게시물 {len(ordered):,}건"
         )
+
+    def _apply_band_scan_result(self, result: object) -> None:
+        raw_rows: object = None
+        if isinstance(result, Mapping):
+            raw_rows = result.get("rows")
+        elif isinstance(result, (list, tuple)):
+            raw_rows = result
+        rows = (
+            [dict(row) for row in raw_rows if isinstance(row, Mapping)]
+            if isinstance(raw_rows, (list, tuple))
+            else []
+        )
+        if self.session_tabs.currentIndex() != 2:
+            self.session_tabs.setCurrentIndex(2)
+        self._band_scan_rows = rows
+        self._render_band_rows(rows)
 
     @staticmethod
     def _match_band_post(
@@ -923,17 +1002,44 @@ class InventoryMatrixView(QWidget):
         return fallback or ("", "미매칭")
 
     def _scan_band_sales(self) -> None:
-        command = self._command("find_band_sold_match_candidates")
-        if command is None:
-            QMessageBox.warning(
+        if self._task is not None:
+            QMessageBox.information(
                 self,
-                "서비스 미연결",
-                "밴드 판매완료 스캔 서비스가 연결되지 않았습니다.",
+                "작업 진행 중",
+                "현재 작업이 끝난 뒤 다시 시도해 주세요.",
             )
             return
-        self._launch(
-            "밴드 판매완료 스캔 중…",
-            lambda report: command(progress_callback=report),
+        command = self._command("scan_band_own_posts_with_matches")
+        if command is None:
+            command = self._command("find_band_sold_match_candidates")
+            if command is None:
+                QMessageBox.warning(
+                    self,
+                    "서비스 미연결",
+                    "밴드 판매완료 스캔 서비스가 연결되지 않았습니다.",
+                )
+                return
+            self._launch(
+                "밴드 판매완료 스캔 중…",
+                lambda report: command(progress_callback=report),
+            )
+            return
+        background = self.band_blind_checkbox.isChecked()
+        title = (
+            "밴드 판매완료 스캔 중… (숨김)"
+            if background
+            else "밴드 판매완료 스캔 중… (크롬 표시)"
+        )
+        self.progress.setFormat(title)
+        self.task_progress.emit(0, 0, title)
+        self._start_task(
+            _MatrixTask(
+                lambda report: command(
+                    days=30, background=background, progress_callback=report
+                ),
+                self,
+            ),
+            "band_scan",
         )
 
     def _confirm_selected_band_sales(self) -> None:
@@ -945,6 +1051,12 @@ class InventoryMatrixView(QWidget):
             sku_id = str(check.data(Qt.ItemDataRole.UserRole) or "")
             if not sku_id:
                 continue
+            row_data = check.data(Qt.ItemDataRole.UserRole + 3)
+            sold_price = (
+                int(row_data.get("sold_price_krw") or 0)
+                if isinstance(row_data, Mapping)
+                else 0
+            )
             selected.append(
                 SimpleNamespace(
                     sku_id=sku_id,
@@ -952,6 +1064,7 @@ class InventoryMatrixView(QWidget):
                         check.data(Qt.ItemDataRole.UserRole + 2) or "default"
                     ),
                     post_url=str(check.data(Qt.ItemDataRole.UserRole + 1) or ""),
+                    sold_price_krw=sold_price,
                 )
             )
         if not selected:
@@ -961,6 +1074,17 @@ class InventoryMatrixView(QWidget):
                 "먼저 매칭된 OS 상품이 있는 밴드 행을 선택해 주세요.",
             )
             return
+        answer = QMessageBox.question(
+            self,
+            "밴드 판매 확정",
+            f"선택한 {len(selected)}건을 OS SOLD(band) 처리하고 "
+            "연결된 번개장터 상품을 숨김 처리합니다.\n"
+            "밴드 게시글은 수정·삭제하지 않습니다.\n\n계속하시겠습니까?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         command = self._command("confirm_band_sold_match_candidates")
         if command is None:
             QMessageBox.warning(
@@ -969,13 +1093,14 @@ class InventoryMatrixView(QWidget):
                 "밴드 판매 확정 서비스가 연결되지 않았습니다.",
             )
             return
+        self._band_scan_rows = []
         self._launch(
             "선택 판매 확정 처리 중…",
             lambda report: command(selected, progress_callback=report),
         )
 
     def _refresh_band_session_after_task(self) -> None:
-        if self.session_tabs.currentIndex() == 2:
+        if self.session_tabs.currentIndex() == 2 and not self._band_scan_rows:
             self._refresh_band_sold_table()
 
     def _add_filter(
@@ -1070,6 +1195,18 @@ class InventoryMatrixView(QWidget):
         action = self._task_action
         self._task = None
         self._task_action = ""
+        if action == "band_scan":
+            self._update_action_buttons()
+            self.progress.setVisible(False)
+            if not succeeded:
+                QMessageBox.warning(
+                    self, "밴드 판매완료 스캔 실패", str(result)
+                )
+                self.task_finished.emit()
+                return
+            self._apply_band_scan_result(result)
+            self.task_finished.emit()
+            return
         if action != "load":
             self.task_finished.emit()
         if action == "load":
@@ -1217,6 +1354,15 @@ class InventoryMatrixView(QWidget):
         enabled = self._task is None and bool(self.model.checked_sku_ids)
         for button in self._action_buttons:
             button.setEnabled(enabled)
+        idle = self._task is None
+        for name in (
+            "band_scan_button",
+            "band_confirm_sold_button",
+            "band_refresh_button",
+        ):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(idle)
 
     def refresh_sku_ids(self, sku_ids: Sequence[str]) -> None:
         """Refresh only the rows touched by one local ledger event."""
@@ -1455,6 +1601,11 @@ class InventoryMatrixView(QWidget):
                 ),
                 0,
             )
+            if not changed:
+                for key in ("os_marked_sold", "bunjang_hidden"):
+                    value = result.get(key)
+                    if isinstance(value, (list, tuple, set, frozenset)):
+                        changed = max(changed, len(value))
             failed = result.get("failed_count", 0)
             skipped = result.get("skipped_count", 0)
             summary = f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
@@ -1535,6 +1686,7 @@ def _changed_sku_ids(result: object) -> tuple[str, ...]:
         "deleted_sku_ids",
         "hidden_sku_ids",
         "analyzed_sku_ids",
+        "os_marked_sold",
     ):
         value = result.get(key)
         if isinstance(value, (list, tuple, set, frozenset)):

@@ -41,6 +41,7 @@ from nnos.ledger.connection import LedgerDatabase
 logger = logging.getLogger(__name__)
 
 DEFAULT_THUMB_ROOT = Path(r"D:\OS\data\band_learning_thumbs")
+_LEADER_BID_PATTERN = re.compile(r"@[^\s@]+\s+(\d{1,3})(?!\d)")
 _SOLD_KEYWORDS = (
     "판매완료",
     "판매 완료",
@@ -221,6 +222,71 @@ def _has_sold_keyword(text: str) -> bool:
     for exclusion in _SOLD_EXCLUSIONS:
         cleaned = cleaned.replace(exclusion.casefold(), "")
     return _contains_any(cleaned, _SOLD_KEYWORDS)
+
+
+@dataclass(frozen=True, slots=True)
+class BandSaleSignal:
+    """Deterministic bid/winner verdict derived only from BAND comments."""
+
+    status_label: str
+    is_sold: bool
+    sold_price_krw: int | None
+    winning_or_last_comment: str
+    rationale: str
+
+
+def evaluate_band_sale_signal(
+    comments: Sequence[str] | str,
+    *,
+    comment_count: int = 0,
+    list_price_krw: int = 0,
+) -> BandSaleSignal:
+    """Apply the owner's rule: ``@nick 11`` wins, any comment is a bid.
+
+    Comment zero always means the post is still running, even when the body
+    contains sold language.  This keeps the two-account own-post scan
+    conservative enough for a human to confirm the final row.
+    """
+    if isinstance(comments, str):
+        items = [comments.strip()] if comments.strip() else []
+    else:
+        items = [str(item).strip() for item in comments if str(item).strip()]
+    joined = " ".join(items)
+    leaders = list(_LEADER_BID_PATTERN.finditer(joined))
+    effective_count = max(0, int(comment_count or 0), len(items))
+    if leaders:
+        last = leaders[-1]
+        amount = int(last.group(1)) * 1_000
+        evidence = last.group(0).strip()
+        return BandSaleSignal(
+            status_label="낙찰 확정",
+            is_sold=True,
+            sold_price_krw=amount,
+            winning_or_last_comment=evidence,
+            rationale=f"마지막 @닉네임 숫자 댓글: {evidence}",
+        )
+    if effective_count >= 1:
+        numbers = re.findall(r"(?:^|\s)(\d{1,3})(?=\s|$)", joined)
+        amount = (
+            int(numbers[-1]) * 1_000
+            if numbers
+            else (int(list_price_krw) if int(list_price_krw or 0) > 0 else None)
+        )
+        last_comment = items[-1] if items else joined[:120]
+        return BandSaleSignal(
+            status_label="입찰 후보",
+            is_sold=True,
+            sold_price_krw=amount,
+            winning_or_last_comment=last_comment,
+            rationale="입찰 댓글 감지 · 대표 확인 필요",
+        )
+    return BandSaleSignal(
+        status_label="진행중",
+        is_sold=False,
+        sold_price_krw=None,
+        winning_or_last_comment="",
+        rationale="댓글 없음",
+    )
 
 
 def detect_gender(text: str) -> str:
@@ -597,6 +663,12 @@ def _extract_posted_at(card: Any, *, now: datetime) -> str:
     return ""
 
 
+def _normalize_multiline(text: object) -> str:
+    """Collapse whitespace per line while preserving the title/price split."""
+    lines = [" ".join(line.split()) for line in str(text or "").splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
 def _extract_body(card: Any) -> str:
     node = card.select_one(POST_BODY_TEXT_SELECTOR)
     if node is None:
@@ -604,8 +676,8 @@ def _extract_body(card: Any) -> str:
     if node is None:
         node = card.select_one('[data-viewname="DPostTextView"]')
     if node is None:
-        return _normalize(card.get_text("\n", strip=True))
-    return _normalize(node.get_text("\n", strip=True))
+        return _normalize_multiline(card.get_text("\n", strip=True))
+    return _normalize_multiline(node.get_text("\n", strip=True))
 
 
 def _card_nodes(soup: BeautifulSoup) -> list[Any]:
@@ -672,22 +744,37 @@ def parse_band_posts_html(
         comments = _extract_comments(card)
         comment_text = "\n".join(comments)
         comment_count = _extract_comment_count(card)
-        body_sold = _has_sold_keyword(body_text)
-        comment_sold = _has_sold_keyword(comment_text)
-        leader_prices: list[int] = []
-        member_prices: list[int] = []
-        for comment in comments:
-            leader = re.search(r"@[^\s@]+\s+(\d{1,3})(?!\d)", comment)
-            if leader and 1 <= int(leader.group(1)) <= 100:
-                leader_prices.append(int(leader.group(1)) * 1_000)
-                continue
-            standalone = re.fullmatch(r"\s*(\d{1,3})\s*", comment)
-            if standalone and 1 <= int(standalone.group(1)) <= 100:
-                member_prices.append(int(standalone.group(1)) * 1_000)
-        sold_price = max(leader_prices) if leader_prices else max(member_prices, default=0) or None
-        is_sold = bool(sold_price or body_sold or comment_sold)
-        if is_sold and sold_price is None and list_price > 0:
-            sold_price = list_price
+        if is_own_post:
+            # Owner's rule for the two-account /my/post confirmation queue.
+            signal = evaluate_band_sale_signal(
+                comments,
+                comment_count=comment_count,
+                list_price_krw=list_price,
+            )
+            sold_price = signal.sold_price_krw
+            is_sold = signal.is_sold
+        else:
+            # Market feeds keep the historical sold-language signal.
+            body_sold = _has_sold_keyword(body_text)
+            comment_sold = _has_sold_keyword(comment_text)
+            leader_prices: list[int] = []
+            member_prices: list[int] = []
+            for comment in comments:
+                leader = _LEADER_BID_PATTERN.search(comment)
+                if leader and 1 <= int(leader.group(1)) <= 100:
+                    leader_prices.append(int(leader.group(1)) * 1_000)
+                    continue
+                standalone = re.fullmatch(r"\s*(\d{1,3})\s*", comment)
+                if standalone and 1 <= int(standalone.group(1)) <= 100:
+                    member_prices.append(int(standalone.group(1)) * 1_000)
+            sold_price = (
+                max(leader_prices)
+                if leader_prices
+                else max(member_prices, default=0) or None
+            )
+            is_sold = bool(sold_price or body_sold or comment_sold)
+            if is_sold and sold_price is None and list_price > 0:
+                sold_price = list_price
         author_name = _extract_author(card)
         photo_urls = _extract_photo_urls(card)
         feature_tags = _band_feature_tags(body_text)
@@ -1276,15 +1363,24 @@ class BandHistoryCollector:
         days: int = 30,
         max_posts: int = 500,
         *,
+        background: bool = True,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[BandMarketPost]:
-        """Scan only ``/my/post`` for each account and keep the recent window."""
+        """Scan only ``/my/post`` for each account and keep the recent window.
+
+        ``background=False`` closes any headless connection first and reopens
+        the dedicated Chrome profile visibly so the owner can watch the scan.
+        Comment toggles are clicked only to read hidden text; posts are never
+        edited or deleted.
+        """
         started_at = _iso(self._now())
         cutoff = self._now() - timedelta(days=max(1, int(days)))
         collected: dict[str, BandMarketPost] = {}
         account_ids = tuple(str(account) for account in accounts if str(account))
         for index, account_id in enumerate(account_ids, start=1):
-            page = self._open_account_page(account_id, MY_POSTS_URL)
+            page = self._open_account_page(
+                account_id, MY_POSTS_URL, background=background
+            )
             try:
                 from nnos.channels.band.shell_band.band_sold_scanner import BandSoldScanner
 
@@ -1292,6 +1388,7 @@ class BandHistoryCollector:
                     continue
                 seen: dict[str, BandMarketPost] = {}
                 for _ in range(max(1, int(max_posts) // 10 + 5)):
+                    self._expand_own_post_comments(page)
                     parsed = parse_band_posts_html(
                         page.content(),
                         account_id=account_id,
@@ -1431,7 +1528,9 @@ class BandHistoryCollector:
                 except Exception:
                     logger.debug("BAND learning embedder unload failed", exc_info=True)
 
-    def _open_account_page(self, account_id: str, url: str) -> Any:
+    def _open_account_page(
+        self, account_id: str, url: str, *, background: bool = True
+    ) -> Any:
         from playwright.sync_api import sync_playwright
 
         accounts = self._accounts().load()
@@ -1442,7 +1541,19 @@ class BandHistoryCollector:
         if account is None:
             raise RuntimeError(f"밴드 계정을 찾을 수 없습니다: {account_id}")
         session = self._accounts().session(account)
-        state = session.open(background=True)
+        if not background:
+            try:
+                connected = bool(session.status().get("connected"))
+            except Exception:
+                connected = False
+            if connected:
+                try:
+                    session.close()
+                except Exception as exc:
+                    logger.warning(
+                        "BAND visible reopen close failed for %s: %s", account_id, exc
+                    )
+        state = session.open(background=background)
         if not state.get("connected"):
             raise RuntimeError(f"밴드 계정 연결 실패: {account_id}")
         self._active_pages = getattr(self, "_active_pages", {})
@@ -1478,6 +1589,52 @@ class BandHistoryCollector:
                 logger.warning("BAND learning Playwright close failed: %s", exc)
 
     @staticmethod
+    def _expand_own_post_comments(page: Any) -> int:
+        """Click read-only comment toggles so collapsed comment text is readable."""
+        script = r"""
+        () => {
+          const cards = Array.from(document.querySelectorAll(
+            'article.cContentsCard._postMainWrap, article, div.cCard'
+          ));
+          const clickedButtons = new Set();
+          let clicked = 0;
+          for (const card of cards) {
+            const countNode = card.querySelector(
+              'button.comment._commentCountBtn span.count, button.comment._commentCountBtn'
+            );
+            const match = countNode ? (countNode.textContent || '').match(/(\d+)/) : null;
+            const count = match ? parseInt(match[1], 10) : 0;
+            const collection = card.querySelector(
+              '[data-viewname="DPostCommentMainView"] [data-viewname="DCommentListCollectionView"]'
+            );
+            const visible = collection
+              ? collection.querySelectorAll('li, .commentItem, .comment_item, li.comment').length
+              : 0;
+            if (count <= 0 || visible > 0) continue;
+            const toggle = card.querySelector(
+              'button.commentToggle._commentToggleBtn, button.comment._commentCountBtn'
+            );
+            if (!toggle || clickedButtons.has(toggle)) continue;
+            clickedButtons.add(toggle);
+            toggle.click();
+            clicked += 1;
+          }
+          return clicked;
+        }
+        """
+        try:
+            clicked = int(page.evaluate(script) or 0)
+        except Exception as exc:
+            logger.debug("BAND comment expansion skipped: %s", exc)
+            return 0
+        if clicked > 0:
+            try:
+                page.wait_for_timeout(350)
+            except Exception:
+                pass
+        return clicked
+
+    @staticmethod
     def _scroll(page: Any) -> None:
         try:
             page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight))")
@@ -1490,6 +1647,7 @@ __all__ = [
     "BandHistoryCollector",
     "BandLearnedPricer",
     "BandPriceRecommendation",
+    "BandSaleSignal",
     "DEFAULT_THUMB_ROOT",
     "brands_match",
     "detect_brand",
@@ -1497,6 +1655,7 @@ __all__ = [
     "detect_gender",
     "detect_size",
     "diagnose_unsold_posts",
+    "evaluate_band_sale_signal",
     "normalize_size",
     "parse_band_posts_html",
     "parse_posted_at",
