@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -368,9 +369,12 @@ def test_inventory_band_scan_renders_winner_bid_running_order(
     qapp: QApplication,
     ledger_db: LedgerDatabase,
 ) -> None:
-    view = InventoryMatrixView(ledger_db)
+    view = InventoryMatrixView(
+        ledger_db, runtime=SimpleNamespace(chrome_background_mode=False)
+    )
     try:
-        assert view.band_blind_checkbox.isChecked() is False
+        assert not hasattr(view, "band_blind_checkbox")
+        assert view._runtime.chrome_background_mode is False
         view._apply_band_scan_result(
             {
                 "rows": [

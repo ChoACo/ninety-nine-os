@@ -38,6 +38,7 @@ from nnos.config.store_profiles import (
 )
 from nnos.domain.entities import KST, SoldTransitionCommand, kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
+from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
     ERROR,
@@ -199,10 +200,9 @@ class MissionControlWindow(QMainWindow):
         self._shutdown_command = shutdown_command
         self._session_shutdown_command = session_shutdown_command
         self._prewarm_thread: _SessionPrewarmTask | None = None
-        self._session_transport: object | None = None
-        self._session_visible = False
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
+        self._bunjang_task_label = ""
         self._band_permission_task: _RuntimeTask | None = None
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
@@ -286,12 +286,16 @@ class MissionControlWindow(QMainWindow):
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
         )
         if runtime is not None:
-            runtime.chrome_background_mode = (
-                secure_store.get("chrome_background_mode") == "true"
-            )
-            self.settings.chrome_background_changed.connect(
-                lambda enabled: setattr(runtime, "chrome_background_mode", enabled)
-            )
+            set_background_mode = getattr(runtime, "set_chrome_background_mode", None)
+            enabled = secure_store.get("chrome_background_mode") == "true"
+            if callable(set_background_mode):
+                set_background_mode(enabled)
+                self.settings.chrome_background_changed.connect(set_background_mode)
+            else:
+                runtime.chrome_background_mode = enabled
+                self.settings.chrome_background_changed.connect(
+                    lambda value: setattr(runtime, "chrome_background_mode", value)
+                )
         if runtime is not None and bool(
             getattr(runtime, "force_disable_watermark", False)
         ):
@@ -421,7 +425,6 @@ class MissionControlWindow(QMainWindow):
             adapter = runtime.channel_registry.get(ChannelCode.BUNJANG, "default")
             transport = adapter.transport
             if hasattr(transport, "bring_to_foreground"):
-                self._session_transport = transport
                 transport.attention_callback = self.session_attention.emit
                 if prewarm_cdp:
                     self._prewarm_thread = _SessionPrewarmTask(transport, self)
@@ -479,10 +482,6 @@ class MissionControlWindow(QMainWindow):
         self.mini_hud_toggle.setFixedHeight(30)
         self.mini_hud_toggle.setProperty("variant", "subtle")
         layout.addWidget(self.mini_hud_toggle)
-        self.session_button = QPushButton("🖥 세션 보기 / 숨기기")
-        self.session_button.setFixedHeight(30)
-        self.session_button.clicked.connect(self._toggle_session_visibility)
-        layout.addWidget(self.session_button)
         return bar
 
     def _build_sidebar(self) -> QWidget:
@@ -534,29 +533,7 @@ class MissionControlWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _set_session_visible(self, visible: bool) -> None:
-        self._session_visible = visible
-        self.session_button.setText(
-            "🖥 세션 숨기기" if visible else "🖥 세션 보기 / 숨기기"
-        )
-
-    def _toggle_session_visibility(self) -> None:
-        transport = self._session_transport
-        if transport is None:
-            self._show_error("번개장터 CDP 세션이 연결되지 않았습니다.")
-            return
-        try:
-            if self._session_visible:
-                transport.send_to_background()  # type: ignore[attr-defined]
-                self._set_session_visible(False)
-            else:
-                transport.bring_to_foreground()  # type: ignore[attr-defined]
-                self._set_session_visible(True)
-        except Exception as exc:
-            self._show_error(f"세션 창 전환 실패: {exc}")
-
     def _on_session_attention(self, message: str) -> None:
-        self._set_session_visible(True)
         self._show_error(message)
 
     def _on_prewarm_completed(self, succeeded: bool, message: str) -> None:
@@ -885,6 +862,7 @@ class MissionControlWindow(QMainWindow):
         task = _RuntimeTask(execute, self, label)
         self._bunjang_task = task
         self._bunjang_task_handler = handler
+        self._bunjang_task_label = label
         task.progress.connect(self.dashboard.show_command_progress)
         task.progress.connect(self._update_mini_hud_progress)
         task.completed.connect(self._finish_bunjang_task)
@@ -905,10 +883,33 @@ class MissionControlWindow(QMainWindow):
         self.settings.bunjang_recovery_button.setEnabled(True)
         if not succeeded:
             self._bunjang_task_handler = None
-            QMessageBox.warning(self, "번개 운영 작업 실패", str(result))
+            self._bunjang_task_label = ""
+            prompt_open_failed_session(
+                self,
+                self._runtime,
+                channel="bunjang",
+                title="번개 운영 작업 실패",
+                error_text=str(result),
+            )
             return
         handler = self._bunjang_task_handler
         self._bunjang_task_handler = None
+        payload = result if isinstance(result, dict) else {}
+        failed_count = int(payload.get("failed_count", 0) or 0)
+        if failed_count > 0:
+            prompt_open_failed_session(
+                self,
+                self._runtime,
+                channel="bunjang",
+                title="번개 운영 작업 일부 실패",
+                error_text=f"실패 {failed_count}건",
+            )
+        elif any(
+            token in self._bunjang_task_label
+            for token in ("동기화", "미반영", "반영")
+        ):
+            self._mark_session_verified("bunjang", "default")
+        self._bunjang_task_label = ""
         if handler is not None:
             try:
                 handler(result)
@@ -962,6 +963,7 @@ class MissionControlWindow(QMainWindow):
         task = _RuntimeTask(operation, self, f"{minutes}분 자동 동기화 중...")
         self._bunjang_task = task
         self._bunjang_task_handler = None
+        self._bunjang_task_label = "자동 동기화"
         task.progress.connect(self._update_mini_hud_progress)
         task.completed.connect(self._finish_auto_sync)
         task.finished.connect(task.deleteLater)
@@ -1000,7 +1002,12 @@ class MissionControlWindow(QMainWindow):
         if not callable(command):
             return
         task = _RuntimeTask(
-            lambda _report: command(target_label, background=True),
+            lambda _report: command(
+                target_label,
+                background=bool(
+                    getattr(self._runtime, "chrome_background_mode", False)
+                ),
+            ),
             self,
             f"밴드 댓글 권한 자동 변경 · {target_label}",
         )
@@ -1049,8 +1056,15 @@ class MissionControlWindow(QMainWindow):
         except Exception as exc:
             self._show_error(f"밴드 댓글 권한 체크포인트 저장 실패: {exc}")
         if not succeeded:
-            self._show_error(f"밴드 댓글 권한 자동 변경 실패: {result}")
+            prompt_open_failed_session(
+                self,
+                self._runtime,
+                channel="band",
+                title="밴드 댓글 권한 자동 변경 실패",
+                error_text=str(result),
+            )
             return
+        self._mark_session_verified("band", "default")
         already_set = isinstance(result, dict) and bool(result.get("already_set"))
         message = (
             f"밴드 댓글 권한 이미 {target_label} · 변경 없음"
@@ -1071,8 +1085,16 @@ class MissionControlWindow(QMainWindow):
         )
         if not succeeded:
             self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
-            self._show_error(f"자동 동기화 실패: {result}")
+            prompt_open_failed_session(
+                self,
+                self._runtime,
+                channel="bunjang",
+                title="자동 동기화 실패",
+                error_text=str(result),
+            )
             return
+        self._mark_session_verified("bunjang", "default")
+        self._bunjang_task_label = ""
         self._auto_sync_last_run = kst_now()
         self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
         self._refresh_after_command()
@@ -1325,6 +1347,14 @@ class MissionControlWindow(QMainWindow):
         status_bar = self.statusBar()
         if status_bar is not None:
             status_bar.showMessage(message, 8_000)
+
+    def _mark_session_verified(self, channel: str, account: str) -> None:
+        marker = getattr(self._runtime, "mark_channel_session_verified", None)
+        if callable(marker):
+            try:
+                marker(channel, account)
+            except Exception as exc:
+                self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
 
     def _update_mini_hud_progress(self, completed: int, total: int, label: str) -> None:
         self.mini_hud.update_state(

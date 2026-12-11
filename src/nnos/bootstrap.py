@@ -224,7 +224,12 @@ class NnosRuntime(
         status_only = account.startswith("status:")
         account_id = account.removeprefix("status:")
         if ChannelCode(channel) == ChannelCode.BAND:
-            bridge = ShellBandBridge(self.storage, self.db, self.channel_registry)
+            bridge = ShellBandBridge(
+                self.storage,
+                self.db,
+                self.channel_registry,
+                background_mode=self.chrome_background_mode,
+            )
             account_slot = 1 if account_id == "default" else 2 if account_id == "slot2" else 0
             if status_only:
                 return bridge.account_status(account_slot)
@@ -269,13 +274,38 @@ class NnosRuntime(
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
         log_callback: Callable[[str], None] | None = None,
+        background: bool | None = None,
     ) -> dict[str, object]:
         """Run shell's BAND own-post scanner against the shared account profiles."""
-        return ShellBandBridge(self.storage, self.db, self.channel_registry).scan_and_mark_sold(
+        bridge = ShellBandBridge(
+            self.storage,
+            self.db,
+            self.channel_registry,
+            background_mode=self.chrome_background_mode,
+        )
+        result = bridge.scan_and_mark_sold(
             sold_sku_ids,
             progress_callback=progress_callback,
             log_callback=log_callback,
+            background=(
+                self.chrome_background_mode if background is None else bool(background)
+            ),
         )
+        unlogged = {str(account) for account in result.get("unlogged_accounts", ())}
+        for account in bridge.accounts_store.load():
+            if account.enabled and account.id not in unlogged:
+                try:
+                    self.mark_channel_session_verified("band", account.id)
+                except Exception:
+                    logger.exception("Failed to persist BAND session verification time")
+        return result
+
+    def set_chrome_background_mode(self, enabled: bool) -> None:
+        """Set the default launch mode on runtime and every registered WebCDP transport."""
+        self.chrome_background_mode = bool(enabled)
+        for transport in self.channel_registry.transports():
+            if isinstance(transport, WebCDPTransport):
+                transport.set_background_mode(self.chrome_background_mode)
 
     def set_openrouter_api_key(self, api_key: str) -> None:
         """Replace the optional governed OpenRouter client after secure settings change."""
@@ -533,6 +563,10 @@ def build_runtime(
             default_secure_store_path(storage),
             fallback_path=shared_secrets_path,
         )
+        stored_background_mode = secure_store.get("chrome_background_mode") == "true"
+        for transport in registry.transports():
+            if isinstance(transport, WebCDPTransport):
+                transport.set_background_mode(stored_background_mode)
         api_key = (
             os.environ.get("OPENROUTER_API_KEY", "").strip()
             or secure_store.get("openrouter_api_key")
@@ -597,7 +631,7 @@ def build_runtime(
             ),
             plain_description=plain_description,
             chrome_background_mode=(
-                secure_store.get("chrome_background_mode") == "true"
+                stored_background_mode
             ),
             force_disable_watermark=force_disable_watermark,
             fal_vton_backend=fal_backend,

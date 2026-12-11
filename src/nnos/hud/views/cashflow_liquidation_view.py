@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, GOLD, MUTED, SUCCESS
 from nnos.ledger.connection import LedgerDatabase
 from nnos.services.cashflow_service import (
@@ -161,6 +162,7 @@ class CashflowLiquidationView(QWidget):
         self._band_pending_refresh = False
         self._band_refresh_after_task = False
         self._task_handler: ResultHandler | None = None
+        self._task_session_context: tuple[str, str] | None = None
         self._pending_band_match_candidates: list[object] | None = None
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
@@ -1255,6 +1257,7 @@ class CashflowLiquidationView(QWidget):
             ),
             self._finish_bunjang,
             progress_label="번개 급매 반영 중...",
+            session_context=("bunjang", "default"),
         )
 
     def _run_band_only(self) -> None:
@@ -1283,6 +1286,7 @@ class CashflowLiquidationView(QWidget):
             ),
             self._finish_band,
             progress_label="밴드 예약 등록 중...",
+            session_context=("band", "default"),
         )
 
     def _run_restore(self) -> None:
@@ -1451,6 +1455,7 @@ class CashflowLiquidationView(QWidget):
         handler: ResultHandler,
         *,
         progress_label: str,
+        session_context: tuple[str, str] | None = None,
     ) -> None:
         if self.has_running_task():
             self.status_message.emit("이미 급매 작업이 진행 중입니다.")
@@ -1470,6 +1475,7 @@ class CashflowLiquidationView(QWidget):
         task.finished.connect(self._on_task_closed)
         self._task = task
         self._task_handler = handler
+        self._task_session_context = session_context
         task.start()
 
     def _set_actions_enabled(self, enabled: bool) -> None:
@@ -1509,12 +1515,27 @@ class CashflowLiquidationView(QWidget):
                 handler(result)
         else:
             self.status_label.setText("실패")
-            self.status_message.emit(f"급매 작업 실패: {result}")
+            error_text = str(result)
+            self.status_message.emit(f"급매 작업 실패: {error_text}")
+            context = self._task_session_context
+            if context is not None and self._runtime is not None:
+                channel, account = context
+                if channel == "band" and "slot2" in error_text.casefold():
+                    account = "slot2"
+                prompt_open_failed_session(
+                    self,
+                    self._runtime,
+                    channel=channel,
+                    account=account,
+                    title="급매 작업 실패",
+                    error_text=error_text,
+                )
         self.task_finished.emit()
 
     def _on_task_closed(self) -> None:
         self._task = None
         self._task_handler = None
+        self._task_session_context = None
         for action_label, progress in (
             (self.action_label, self.progress),
             (self.band_action_label, self.band_progress),
@@ -1555,6 +1576,17 @@ class CashflowLiquidationView(QWidget):
         if changed:
             self.skus_changed.emit(changed)
         if isinstance(result, dict):
+            if int(result.get("failed_count", 0) or 0) > 0:
+                if self._runtime is not None:
+                    prompt_open_failed_session(
+                        self,
+                        self._runtime,
+                        channel="bunjang",
+                        title="번개 급매 일부 실패",
+                        error_text=f"실패 {result.get('failed_count', 0)}건",
+                    )
+            else:
+                self._mark_session_verified("bunjang", "default")
             self.status_label.setText("번개 완료")
             self.status_message.emit(
                 "번개 급매 반영 완료 · "
@@ -1566,6 +1598,29 @@ class CashflowLiquidationView(QWidget):
     def _finish_band(self, result: object) -> None:
         self._reload_after_task()
         if isinstance(result, dict):
+            failed_count = int(result.get("failed_count", 0) or 0)
+            if failed_count > 0:
+                error_text = str(result.get("failed", ()))
+                if self._runtime is not None:
+                    prompt_open_failed_session(
+                        self,
+                        self._runtime,
+                        channel="band",
+                        account=(
+                            "slot2" if "slot2" in error_text.casefold() else "default"
+                        ),
+                        title="밴드 예약 일부 실패",
+                        error_text=error_text or f"실패 {failed_count}건",
+                    )
+            else:
+                queued = result.get("queued", ())
+                accounts = {
+                    str(item.get("account_id") or "default")
+                    for item in queued
+                    if isinstance(item, dict)
+                }
+                for account in accounts or {"default"}:
+                    self._mark_session_verified("band", account)
             self._band_refresh_after_task = True
             queued = result.get("queued", ())
             changed = [
@@ -1593,6 +1648,14 @@ class CashflowLiquidationView(QWidget):
                 f"실패 {result.get('failed_count', 0)}건 · "
                 f"{result.get('days_span', 0)}일 배분"
             )
+
+    def _mark_session_verified(self, channel: str, account: str) -> None:
+        marker = getattr(self._runtime, "mark_channel_session_verified", None)
+        if callable(marker):
+            try:
+                marker(channel, account)
+            except Exception as exc:
+                self.status_message.emit(f"로그인 확인 시각 저장 실패: {exc}")
 
     def _finish_restore(self, result: object) -> None:
         self._reload_after_task()

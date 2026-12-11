@@ -531,6 +531,7 @@ class WebCDPTransport:
         self._account_id = cleaned_account
         self._target_url = cleaned_url
         self._background = bool(background)
+        self._running_background: bool | None = None
 
         app_root = default_app_root()
         resolved_root = (
@@ -589,6 +590,10 @@ class WebCDPTransport:
     def profile_dir(self) -> Path:
         """Dedicated ``--user-data-dir`` directory for this channel/account."""
         return self._profile_dir
+
+    def set_background_mode(self, enabled: bool) -> None:
+        """Set the preferred launch mode for subsequent automation sessions."""
+        self._background = bool(enabled)
 
     @property
     def target_url(self) -> str:
@@ -983,11 +988,17 @@ class WebCDPTransport:
         """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
         use_background = self._background if background is None else bool(background)
         verified = self._probe_verified_endpoint()
-        if use_background and verified is not None and not self._background:
+        running_background = (
+            self._running_background
+            if self._running_background is not None
+            else self._background
+        )
+        if verified is not None and use_background != running_background:
             self.close()
             verified = self._probe_verified_endpoint()
 
         if verified is not None:
+            self._running_background = use_background
             self.ensure_single_tab()
             active = self._active_handle
             if self._connector is not None and (
@@ -1021,8 +1032,8 @@ class WebCDPTransport:
             background=use_background,
         )
         self._last_launch_arguments = tuple(arguments)
-        self._background = use_background
         self._chrome_pid = self._launcher.spawn(arguments)
+        self._running_background = use_background
 
         for _ in range(self._open_poll_attempts):
             verified = self._probe_verified_endpoint()
@@ -1215,6 +1226,7 @@ class WebCDPTransport:
             and not self._has_profile_lock_files()
             and not self._chrome_process_is_running()
         ):
+            self._running_background = None
             return
 
         handle = self._active_handle
@@ -1260,6 +1272,7 @@ class WebCDPTransport:
                 if self._close_settle_sec > 0:
                     self._sleep_fn(self._close_settle_sec)
                 self._chrome_pid = None
+                self._running_background = None
                 return
             self._sleep_fn(self._close_poll_interval_sec)
 
@@ -1279,6 +1292,7 @@ class WebCDPTransport:
                     and not self._chrome_process_is_running()
                 ):
                     self._chrome_pid = None
+                    self._running_background = None
                     return
                 self._sleep_fn(self._close_poll_interval_sec)
         if self._chrome_pid is not None and callable(kill):
@@ -1293,6 +1307,7 @@ class WebCDPTransport:
                     and not self._chrome_process_is_running()
                 ):
                     self._chrome_pid = None
+                    self._running_background = None
                     return
                 self._sleep_fn(0.1)
 

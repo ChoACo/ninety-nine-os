@@ -54,6 +54,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.domain.entities import KST
 from nnos.domain.normalization import normalize_exact_match_title
+from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
     MUTED,
@@ -474,6 +475,7 @@ class InventoryMatrixView(QWidget):
         self.store_profile_id = store_profile_id
         self._task: _MatrixTask | None = None
         self._task_action = ""
+        self._task_session_context: tuple[str, str] | None = None
         self._reload_pending = False
         self._page = 1
         self._total_rows = 0
@@ -755,12 +757,6 @@ class InventoryMatrixView(QWidget):
             button.setVisible(damine_only)
             button.setEnabled(damine_only)
             controls.addWidget(button)
-        self.band_blind_checkbox = QCheckBox("블라인드(숨김) 실행")
-        self.band_blind_checkbox.setChecked(False)
-        self.band_blind_checkbox.setToolTip(
-            "체크 해제 시 크롬 창이 눈에 보이는 상태로 밴드 스캔을 실행합니다."
-        )
-        controls.addWidget(self.band_blind_checkbox)
         self.band_scan_button = QPushButton("🔍 밴드 판매완료 스캔 (계정1+2)")
         self.band_scan_button.clicked.connect(self._scan_band_sales)
         controls.addWidget(self.band_scan_button)
@@ -1205,10 +1201,16 @@ class InventoryMatrixView(QWidget):
                 return
             self._launch(
                 "밴드 판매완료 스캔 중…",
-                lambda report: command(progress_callback=report),
+                lambda report: command(
+                    progress_callback=report,
+                    background=bool(
+                        getattr(self._runtime, "chrome_background_mode", False)
+                    ),
+                ),
+                session_context=("band", "default"),
             )
             return
-        background = self.band_blind_checkbox.isChecked()
+        background = bool(getattr(self._runtime, "chrome_background_mode", False))
         title = (
             "밴드 판매완료 스캔 중… (숨김)"
             if background
@@ -1224,6 +1226,7 @@ class InventoryMatrixView(QWidget):
                 self,
             ),
             "band_scan",
+            session_context=("band", "default"),
         )
 
     def _run_band_comment_permission(self, target_label: str) -> None:
@@ -1241,7 +1244,7 @@ class InventoryMatrixView(QWidget):
                 self, "서비스 미연결", "밴드 댓글 권한 서비스가 연결되지 않았습니다."
             )
             return
-        background = self.band_blind_checkbox.isChecked()
+        background = bool(getattr(self._runtime, "chrome_background_mode", False))
         mode = "블라인드" if background else "크롬 표시"
         title = f"밴드 댓글 권한 변경 중… ({target_label} · {mode})"
         self.band_permission_status_label.setText(title)
@@ -1253,6 +1256,7 @@ class InventoryMatrixView(QWidget):
                 self,
             ),
             "band_permission",
+            session_context=("band", "default"),
         )
 
     def _confirm_selected_band_sales(self) -> None:
@@ -1391,9 +1395,16 @@ class InventoryMatrixView(QWidget):
         )
         self._start_task(task, "load")
 
-    def _start_task(self, task: _MatrixTask, action: str) -> None:
+    def _start_task(
+        self,
+        task: _MatrixTask,
+        action: str,
+        *,
+        session_context: tuple[str, str] | None = None,
+    ) -> None:
         self._task = task
         self._task_action = action
+        self._task_session_context = session_context
         self.progress.setVisible(action != "load")
         if action != "load":
             self.progress.setRange(0, 100)
@@ -1406,18 +1417,39 @@ class InventoryMatrixView(QWidget):
 
     def _finish_task(self, succeeded: bool, result: object) -> None:
         action = self._task_action
+        session_context = self._task_session_context
         self._task = None
         self._task_action = ""
+        self._task_session_context = None
         if action == "band_scan":
             self._update_action_buttons()
             self.progress.setVisible(False)
             if not succeeded:
-                QMessageBox.warning(
-                    self, "밴드 판매완료 스캔 실패", str(result)
+                error_text = str(result)
+                account = (
+                    "slot2"
+                    if "slot2" in error_text.casefold() or "계정 2" in error_text
+                    else "default"
+                )
+                self._prompt_session_error(
+                    "밴드 판매완료 스캔 실패",
+                    error_text,
+                    ("band", account),
                 )
                 self.task_finished.emit()
                 return
             self._apply_band_scan_result(result)
+            if isinstance(result, dict):
+                unlogged = {
+                    str(account) for account in result.get("unlogged_accounts", ())
+                }
+                if unlogged:
+                    account = "slot2" if "slot2" in unlogged else "default"
+                    self._prompt_session_error(
+                        "밴드 판매완료 스캔 실패",
+                        f"로그인 확인이 필요한 계정: {', '.join(sorted(unlogged))}",
+                        ("band", account),
+                    )
             self.task_finished.emit()
             return
         if action == "band_permission":
@@ -1428,8 +1460,11 @@ class InventoryMatrixView(QWidget):
                 message = f"밴드 댓글 권한 변경 실패: {result}"
                 self.band_permission_status_label.setText(message)
                 self.status_message.emit(message)
-                QMessageBox.warning(self, "밴드 댓글 권한 변경 실패", str(result))
+                self._prompt_session_error(
+                    "밴드 댓글 권한 변경 실패", str(result), ("band", "default")
+                )
                 return
+            self._mark_session_verified("band", "default")
             payload = result if isinstance(result, dict) else {}
             permission = str(payload.get("permission") or "")
             if payload.get("already_set"):
@@ -1469,9 +1504,21 @@ class InventoryMatrixView(QWidget):
         self._update_action_buttons()
         self.progress.setVisible(False)
         if not succeeded:
-            QMessageBox.warning(self, "일괄 작업 실패", str(result))
+            if session_context is not None:
+                self._prompt_session_error("일괄 작업 실패", str(result), session_context)
+            else:
+                QMessageBox.warning(self, "일괄 작업 실패", str(result))
             self.reload()
             return
+        if isinstance(result, dict) and int(result.get("failed_count", 0) or 0) > 0:
+            if session_context is not None:
+                self._prompt_session_error(
+                    "번개장터 작업 일부 실패",
+                    self._result_summary(result),
+                    session_context,
+                )
+        elif session_context == ("bunjang", "default"):
+            self._mark_session_verified(*session_context)
         summary = self._result_summary(result)
         QMessageBox.information(self, "일괄 작업 결과", summary)
         changed_sku_ids = _changed_sku_ids(result)
@@ -1480,6 +1527,32 @@ class InventoryMatrixView(QWidget):
             self.skus_changed.emit(changed_sku_ids)
         else:
             self.reload()
+
+    def _prompt_session_error(
+        self,
+        title: str,
+        error_text: str,
+        context: tuple[str, str],
+    ) -> None:
+        if self._runtime is None:
+            QMessageBox.warning(self, title, error_text)
+            return
+        prompt_open_failed_session(
+            self,
+            self._runtime,
+            channel=context[0],
+            account=context[1],
+            title=title,
+            error_text=error_text,
+        )
+
+    def _mark_session_verified(self, channel: str, account: str) -> None:
+        marker = getattr(self._runtime, "mark_channel_session_verified", None)
+        if callable(marker):
+            try:
+                marker(channel, account)
+            except Exception as exc:
+                self.status_message.emit(f"로그인 확인 시각 저장 실패: {exc}")
 
     def _show_progress(self, completed: int, total: int, label: str) -> None:
         self.task_progress.emit(completed, total, label)
@@ -1628,7 +1701,11 @@ class InventoryMatrixView(QWidget):
                 "번개 리스트 동기화 서비스가 연결되지 않았습니다.",
             )
             return
-        self._launch("번개 리스트 동기화 중…", lambda _report: command())
+        self._launch(
+            "번개 리스트 동기화 중…",
+            lambda _report: command(),
+            session_context=("bunjang", "default"),
+        )
 
     def _run_sale(self, ids: tuple[str, ...]) -> None:
         if not self._selected(ids):
@@ -1683,13 +1760,17 @@ class InventoryMatrixView(QWidget):
         self,
         title: str,
         operation: Callable[[Callable[[int, int, str], None]], object],
+        *,
+        session_context: tuple[str, str] | None = None,
     ) -> None:
         if self._task is not None:
             QMessageBox.information(self, "작업 진행 중", "현재 작업이 끝난 뒤 다시 시도해 주세요.")
             return
         self.progress.setFormat(title)
         self.task_progress.emit(0, 0, title)
-        self._start_task(_MatrixTask(operation, self), "action")
+        self._start_task(
+            _MatrixTask(operation, self), "action", session_context=session_context
+        )
 
     def _run_hidden(self, ids: tuple[str, ...], hidden: bool) -> None:
         if not self._selected(ids):
@@ -1703,6 +1784,7 @@ class InventoryMatrixView(QWidget):
         self._launch(
             "숨김 상태 처리 중…",
             lambda report: command(list(ids), hidden=hidden, progress_callback=report),
+            session_context=("bunjang", "default"),
         )
 
     def _run_push(self, ids: tuple[str, ...]) -> None:
@@ -1717,6 +1799,7 @@ class InventoryMatrixView(QWidget):
         self._launch(
             "번개장터 수정 반영 중…",
             lambda report: command(list(ids), progress_callback=report),
+            session_context=("bunjang", "default"),
         )
 
     def _run_analysis(self, ids: tuple[str, ...]) -> None:
@@ -1822,6 +1905,7 @@ class InventoryMatrixView(QWidget):
         self._launch(
             "원격 삭제 확인 및 원장 정리 중…",
             lambda report: command(list(ids), progress_callback=report),
+            session_context=("bunjang", "default"),
         )
 
     @staticmethod

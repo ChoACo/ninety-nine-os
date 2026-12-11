@@ -282,11 +282,24 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         if storage is not None and registry is not None:
             from nnos.channels.band.shell_bridge import ShellBandBridge
 
-            result = ShellBandBridge(storage, self.db, registry).publish_disposal_batch(
+            result = ShellBandBridge(
+                storage,
+                self.db,
+                registry,
+                background_mode=bool(getattr(self, "chrome_background_mode", False)),
+            ).publish_disposal_batch(
                 starting_prices,
                 now_kst=now_kst,
                 progress_callback=progress_callback,
+                background=bool(getattr(self, "chrome_background_mode", False)),
             )
+            marker = getattr(self, "mark_channel_session_verified", None)
+            if callable(marker):
+                for account in result.get("succeeded_accounts", ()):
+                    try:
+                        marker("band", str(account))
+                    except Exception:
+                        pass
             return result
         now = now_kst or kst_now()
         target = next_band_reservation_datetime(now)

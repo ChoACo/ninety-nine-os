@@ -2435,17 +2435,27 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
 
     def set_band_comment_permission(
-        self, target_label: str, *, background: bool = False
+        self, target_label: str, *, background: bool | None = None
     ) -> dict[str, Any]:
         """Change Damine account 1's band-wide comment permission."""
         from nnos.channels.band.shell_bridge import ShellBandBridge
 
         bridge = ShellBandBridge(
-            self.storage, self.db, getattr(self, "channel_registry", None)
+            self.storage,
+            self.db,
+            getattr(self, "channel_registry", None),
+            background_mode=bool(getattr(self, "chrome_background_mode", False)),
         )
-        return bridge.set_comment_permission(
+        result = bridge.set_comment_permission(
             target_label, account_id="default", background=background
         )
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker):
+            try:
+                marker("band", "default")
+            except Exception:
+                pass
+        return result
 
     def learn_band_market_history(
         self,
@@ -2466,7 +2476,10 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         )
 
     def find_band_sold_match_candidates(
-        self, *, progress_callback: Callable[[int, int, str], None] | None = None
+        self,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        background: bool | None = None,
     ) -> list[Any]:
         """Read and compare recent own posts for both configured BAND accounts."""
         from nnos.intelligence.band_sold_matcher import BandSoldMatcher
@@ -2474,15 +2487,29 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         service = CashflowService(self.db)
         skus = [sku for sku in service._load_skus() if sku.state not in {SkuState.SOLD,
                                                                            SkuState.LIQUIDATED}]
-        return BandSoldMatcher(self.db).collect_and_match(
-            skus, progress_callback=progress_callback
+        candidates = BandSoldMatcher(self.db).collect_and_match(
+            skus,
+            background=(
+                bool(getattr(self, "chrome_background_mode", False))
+                if background is None
+                else bool(background)
+            ),
+            progress_callback=progress_callback,
         )
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker):
+            for account in ("default", "slot2"):
+                try:
+                    marker("band", account)
+                except Exception:
+                    pass
+        return candidates
 
     def scan_band_own_posts_with_matches(
         self,
         *,
         days: int = 30,
-        background: bool = False,
+        background: bool | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Scan both owned BAND accounts, then return every post with its match.
@@ -2500,10 +2527,15 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         collector = BandHistoryCollector(
             self.db, storage=getattr(self, "storage", None)
         )
+        active_background = (
+            bool(getattr(self, "chrome_background_mode", False))
+            if background is None
+            else bool(background)
+        )
         posts = collector.collect_own_posts(
             accounts=("default", "slot2"),
             days=days,
-            background=background,
+            background=active_background,
             progress_callback=progress_callback,
         )
         service = CashflowService(self.db)
@@ -2556,6 +2588,15 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         )
         if progress_callback is not None:
             progress_callback(len(rows), len(rows), "밴드 판매완료 판정 완료")
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker):
+            for account in dict.fromkeys(
+                str(post.account_id or "default") for post in posts
+            ):
+                try:
+                    marker("band", account)
+                except Exception:
+                    pass
         return {
             "rows": rows,
             "total": len(rows),
@@ -2654,12 +2695,21 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 for account_id in ("default", "slot2")
                 if account_id in by_account
             ]
-        return CashflowService(self.db).reconcile_band_sales_and_hide_bunjang(
+        result = CashflowService(self.db).reconcile_band_sales_and_hide_bunjang(
             band_adapters=band_adapters,
             hide_callback=self.set_bunjang_hidden_batch,
             auto_mode=auto_mode,
             progress_callback=progress_callback,
         )
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker) and not result.get("band_sync_failed"):
+            for adapter in band_adapters:
+                account_id = str(getattr(adapter, "account_id", "default") or "default")
+                try:
+                    marker("band", account_id)
+                except Exception:
+                    pass
+        return result
 
     def reconcile_band_sales_and_delete_bunjang(
         self,
@@ -2899,7 +2949,12 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         try:
             from nnos.channels.band.shell_bridge import ShellBandBridge
 
-            bridge = ShellBandBridge(self.storage, self.db, self.channel_registry)
+            bridge = ShellBandBridge(
+                self.storage,
+                self.db,
+                self.channel_registry,
+                background_mode=bool(getattr(self, "chrome_background_mode", False)),
+            )
             account_ids = {
                 account.id
                 for account in bridge.accounts_store.load()
@@ -2927,7 +2982,15 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         shell_result = bridge.publish_cashflow_reservations(
             result.get("queued", ()),
             progress_callback=progress_callback,
+            background=bool(getattr(self, "chrome_background_mode", False)),
         )
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker):
+            for account in shell_result.get("succeeded_accounts", ()):
+                try:
+                    marker("band", str(account))
+                except Exception:
+                    pass
         result["shell_band"] = shell_result
         result["shell_band_direct"] = True
         result["failed_count"] += int(shell_result.get("failed_count", 0))

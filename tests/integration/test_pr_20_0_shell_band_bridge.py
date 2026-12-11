@@ -108,8 +108,10 @@ def test_approved_sku_becomes_shell_job_and_verified_publish_updates_ledger(
             *,
             submit: bool,
             progress_callback: Any = None,
+            background: bool = False,
         ) -> dict[str, Any]:
             assert submit is True
+            assert background is False
             for job in jobs:
                 job.account_id = "default"
             self.publisher(object()).run(

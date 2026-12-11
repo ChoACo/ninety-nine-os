@@ -268,7 +268,8 @@ class BandSoldScanner:
         return cards[:max_posts], len(cards) >= max_posts
 
     def scan(self, accounts, *, cancel_token=None, progress_callback=None,
-             log_callback=None, max_feed_posts: int = 120, jobs_path=None) -> dict:
+             log_callback=None, max_feed_posts: int = 120, jobs_path=None,
+             background: bool = False) -> dict:
         from playwright.sync_api import sync_playwright
 
         expired_at_start = self.inventory_store.refresh_expirations()
@@ -290,7 +291,7 @@ class BandSoldScanner:
                 break
             session = self.accounts_store.session(account)
             try:
-                state = session.open(background=True)
+                state = session.open(background=background)
                 if not state.get("connected"):
                     unlogged.append(account.id)
                     log(f"{account.name}: 전용 크롬 연결 실패")

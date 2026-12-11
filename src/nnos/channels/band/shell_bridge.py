@@ -48,6 +48,7 @@ class ShellBandBridge:
         batch_factory: Callable[..., Any] = BandBatch,
         publisher_factory: Callable[[Any], Any] = BandPublisher,
         staging_factory: Callable[[StorageConfig, Any], BandStagingMedia] = BandStagingMedia,
+        background_mode: bool = False,
     ) -> None:
         self.storage = storage
         self.db = db
@@ -56,6 +57,7 @@ class ShellBandBridge:
         self._batch_factory = batch_factory
         self._publisher_factory = publisher_factory
         self._staging_factory = staging_factory
+        self._background_mode = bool(background_mode)
 
     @staticmethod
     def _account_id(account_slot: int) -> str:
@@ -84,6 +86,7 @@ class ShellBandBridge:
         reservations: Sequence[Mapping[str, Any]],
         *,
         progress_callback: ProgressCallback | None = None,
+        background: bool | None = None,
     ) -> dict[str, Any]:
         """Publish already-ledgered cashflow reservations through the shell batch engine."""
         from nnos.channels.band.shell_band.band_jobs import BandJob
@@ -110,6 +113,7 @@ class ShellBandBridge:
         jobs: list[BandJob] = []
         staged_paths: list[Path] = []
         failed: list[dict[str, str]] = []
+        succeeded_accounts: set[str] = set()
         for item in selected:
             sku_id = str(item.get("sku_id") or "")
             try:
@@ -241,6 +245,8 @@ class ShellBandBridge:
                             last_posted_at=posted_at,
                         )
                     succeeded.append(sku_id)
+                    if job.account_id:
+                        succeeded_accounts.add(str(job.account_id))
 
                 kwargs["on_completed"] = on_completed
                 result = self.publisher.run(queued_jobs, **kwargs)
@@ -263,6 +269,11 @@ class ShellBandBridge:
                 jobs,
                 submit=True,
                 progress_callback=batch_progress if progress_callback is not None else None,
+                background=(
+                    bool(getattr(self, "_background_mode", False))
+                    if background is None
+                    else bool(background)
+                ),
             )
             messages.extend(str(item) for item in batch_result.get("messages", ()))
             result_jobs = batch_result.get("jobs", jobs)
@@ -281,6 +292,7 @@ class ShellBandBridge:
             "failed": failed,
             "messages": messages,
             "account_order": ("default", "slot2"),
+            "succeeded_accounts": tuple(sorted(succeeded_accounts)),
         }
 
     def set_comment_permission(
@@ -288,7 +300,7 @@ class ShellBandBridge:
         target_label: str,
         *,
         account_id: str = "default",
-        background: bool = False,
+        background: bool | None = None,
     ) -> dict[str, Any]:
         """Change one account's band-wide comment-writing permission."""
         account = next(
@@ -298,7 +310,13 @@ class ShellBandBridge:
             raise RuntimeError(f"밴드 계정 프로필을 찾을 수 없습니다: {account_id}")
         session = self.accounts_store.session(account)
         return set_band_comment_permission(
-            session, target_label, background=background
+            session,
+            target_label,
+            background=(
+                bool(getattr(self, "_background_mode", False))
+                if background is None
+                else bool(background)
+            ),
         )
 
     def account_status(self, account_slot: int) -> str:
@@ -335,6 +353,7 @@ class ShellBandBridge:
         *,
         now_kst: datetime | None = None,
         progress_callback: ProgressCallback | None = None,
+        background: bool | None = None,
     ) -> dict[str, object]:
         """Stage selected SKU photos, submit verified shell reservations, then commit SSOT."""
         if not starting_prices:
@@ -485,19 +504,31 @@ class ShellBandBridge:
                 jobs,
                 submit=True,
                 progress_callback=batch_progress if progress_callback is not None else None,
+                background=(
+                    bool(getattr(self, "_background_mode", False))
+                    if background is None
+                    else bool(background)
+                ),
             )
             result_jobs = result.get("jobs", jobs)
+            succeeded_accounts: set[str] = set()
             for job in result_jobs if isinstance(result_jobs, list) else jobs:
                 if job.status == "실패":
-                    failed.append({
-                        "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
-                        "error": job.detail or "예약 발행에 실패했습니다.",
-                    })
+                    failed.append(
+                        {
+                            "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
+                            "error": job.detail or "예약 발행에 실패했습니다.",
+                        }
+                    )
                 elif job.status == "확인 필요":
-                    failed.append({
-                        "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
-                        "error": job.detail or "예약 결과 확인이 필요합니다.",
-                    })
+                    failed.append(
+                        {
+                            "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
+                            "error": job.detail or "예약 결과 확인이 필요합니다.",
+                        }
+                    )
+                elif job.status == "완료" and job.account_id:
+                    succeeded_accounts.add(str(job.account_id))
         finally:
             self._cleanup_staging(staging, staged_paths)
 
@@ -509,6 +540,7 @@ class ShellBandBridge:
             "job_ids": tuple(job.id for job in jobs),
             "succeeded_sku_ids": tuple(succeeded_sku_ids),
             "failed": failed,
+            "succeeded_accounts": tuple(sorted(succeeded_accounts)),
         }
 
     def scan_and_mark_sold(
@@ -517,6 +549,7 @@ class ShellBandBridge:
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
         log_callback: Callable[[str], None] | None = None,
+        background: bool | None = None,
     ) -> dict[str, object]:
         """Run the shell own-post/comment scanner and sync recognized OS rotations."""
         root = self.storage.app_root / "band"
@@ -532,6 +565,11 @@ class ShellBandBridge:
             ),
             log_callback=log_callback,
             jobs_path=root / "jobs.json",
+            background=(
+                bool(getattr(self, "_background_mode", False))
+                if background is None
+                else bool(background)
+            ),
         )
 
         allowed = None if sold_sku_ids is None else {str(value) for value in sold_sku_ids}

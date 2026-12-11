@@ -27,12 +27,12 @@ def archive_completed(path: Path, jobs):
     return remaining
 
 
-def inspect_account_reservations(session) -> dict:
+def inspect_account_reservations(session, *, background: bool = False) -> dict:
     """Read a logged-in account's reserved posts without changing them."""
     from playwright.sync_api import sync_playwright
     checked_at = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     try:
-        state = session.open(background=True)
+        state = session.open(background=background)
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
@@ -76,9 +76,9 @@ def inspect_account_reservations(session) -> dict:
         session.close()
 
 
-def check_capacity(session):
+def check_capacity(session, *, background: bool = False):
     """Read account-specific reservation count; always release work Chrome."""
-    info = inspect_account_reservations(session)
+    info = inspect_account_reservations(session, background=background)
     if not info["logged_in"]:
         raise RuntimeError("밴드 로그인이 필요합니다.")
     return info["remaining"]
@@ -94,7 +94,7 @@ class BandBatch:
         )
 
     def run(self, jobs, *, submit=True, selected_id=None, cancel_token=None,
-            progress_callback=None, log_callback=None):
+            progress_callback=None, log_callback=None, background: bool = False):
         jobs[:] = archive_completed(self.journal, jobs)
         completed = 0
         messages = []
@@ -125,7 +125,7 @@ class BandBatch:
                 job.validate()
             session = self.store.session(account)
             try:
-                session.open(background=True)
+                session.open(background=background)
                 # Publisher accepts only <=30 pending jobs, while its journal retains all overflow.
                 active = {job.id for job in pending}
                 for job in jobs:

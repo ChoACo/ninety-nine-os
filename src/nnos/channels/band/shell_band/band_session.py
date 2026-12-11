@@ -12,6 +12,7 @@ from urllib.request import ProxyHandler, build_opener
 from ._profile_bridge import app_data_root
 
 DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
+_LAST_BACKGROUND_BY_PROFILE: dict[str, bool] = {}
 
 
 def is_band_page_url(url: str) -> bool:
@@ -51,6 +52,10 @@ class BandSession:
         self.root = root or app_data_root() / "band" / "default"
         self.profile = self.root / "chrome-profile"
         self._opener = build_opener(ProxyHandler({}))
+        self._profile_key = str(self.profile.resolve(strict=False))
+        self._last_background: bool | None = _LAST_BACKGROUND_BY_PROFILE.get(
+            self._profile_key
+        )
 
     def _read(self, port: int, route: str):
         with self._opener.open(f"http://127.0.0.1:{port}{route}", timeout=1) as response:
@@ -111,6 +116,8 @@ class BandSession:
     def close(self) -> None:
         current = self.status()
         if not current["connected"]:
+            self._last_background = None
+            _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
             return
         from playwright.sync_api import sync_playwright
         try:
@@ -131,13 +138,19 @@ class BandSession:
         for _ in range(100):
             if not self.status()["connected"] and not any((self.profile / name).exists() for name in lock_files):
                 time.sleep(0.6)
+                self._last_background = None
+                _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
                 return
             time.sleep(0.1)
         raise RuntimeError("전용 크롬 종료를 확인하지 못했습니다.")
 
     def open(self, *, background: bool = False) -> dict:
         current = self.status()
-        if background and current["connected"]:
+        if (
+            current["connected"]
+            and self._last_background is not None
+            and self._last_background != background
+        ):
             self.close()
             current = self.status()
         if current["connected"] and (current["target_ready"] or not background):
@@ -157,6 +170,8 @@ class BandSession:
         for _ in range(50):
             result = self.status()
             if result["connected"]:
+                self._last_background = bool(background)
+                _LAST_BACKGROUND_BY_PROFILE[self._profile_key] = bool(background)
                 return result
             time.sleep(0.2)
         raise RuntimeError("전용 크롬 연결을 확인하지 못했습니다. 밴드 전용 창을 닫고 다시 시도해 주세요.")

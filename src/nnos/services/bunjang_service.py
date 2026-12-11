@@ -95,6 +95,14 @@ def _title_similarity_metrics(
 
 
 class BunjangServiceMixin(RuntimeServiceMixin):
+    def _mark_bunjang_session_verified(self) -> None:
+        marker = getattr(self, "mark_channel_session_verified", None)
+        if callable(marker):
+            try:
+                marker("bunjang", "default")
+            except Exception:
+                pass
+
     @staticmethod
     def _minimum_bunjang_markdown_price(sku: Sku) -> int:
         attributes = sku.attributes
@@ -1392,7 +1400,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         if progress_callback is not None:
             for index, sku_id in enumerate(selected, start=1):
                 progress_callback(index, len(selected), sku_id)
-        return {
+        result = {
             "changed_count": len(changed),
             "failed_count": len(failed),
             "skipped_count": len(skipped),
@@ -1402,6 +1410,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "skipped_details": skipped_details,
             "hidden": hidden,
         }
+        if changed and not failed:
+            self._mark_bunjang_session_verified()
+        return result
 
     def sync_bunjang_live_listings(
         self,
@@ -1711,6 +1722,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         if failures:
             result["failed_count"] = len(failures)
             result["failed"] = failures
+        if matched_count and not failures:
+            self._mark_bunjang_session_verified()
         return result
 
     def export_bunjang_manual_batches(
@@ -2012,7 +2025,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 )
             if not any(entry["sku_id"] == sku_id for entry in failed):
                 failed.append({"sku_id": sku_id, "error": reason})
-        return {
+        result = {
             "applied_count": len(applied),
             "failed_count": len(failed),
             "skipped_count": len(skipped),
@@ -2021,6 +2034,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "skipped_sku_ids": skipped,
             "skipped_details": skipped_details,
         }
+        if applied and not failed:
+            self._mark_bunjang_session_verified()
+        return result
 
     def preview_bunjang_markdowns(self) -> list[dict[str, Any]]:
         """Preview D+3/D+6 markdowns for currently active Bunjang listings."""

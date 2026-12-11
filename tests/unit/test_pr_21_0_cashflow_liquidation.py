@@ -1958,7 +1958,9 @@ def test_inventory_matrix_has_three_sessions_and_visible_band_scan_default(
     qapp: QApplication,
     ledger_db: LedgerDatabase,
 ) -> None:
-    view = InventoryMatrixView(ledger_db)
+    view = InventoryMatrixView(
+        ledger_db, runtime=SimpleNamespace(chrome_background_mode=False)
+    )
     try:
         assert view.session_tabs.count() == 3
         assert [view.session_tabs.tabText(index) for index in range(3)] == [
@@ -1966,7 +1968,8 @@ def test_inventory_matrix_has_three_sessions_and_visible_band_scan_default(
             "⚡ 번개장터 전용 관리",
             "🟢 네이버밴드 전용 관리",
         ]
-        assert view.band_blind_checkbox.isChecked() is False
+        assert not hasattr(view, "band_blind_checkbox")
+        assert view._runtime.chrome_background_mode is False
         assert view.band_sold_table.columnCount() == 10
         assert view.band_confirm_sold_button.text() == (
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
