@@ -85,9 +85,9 @@ def _permission_dialog(page: Any) -> Any:
         has=_text_button(page, _CONFIRM_LABEL)
     ).filter(has_text=ALL_MEMBERS_PERMISSION)
     if dialogs.count():
-        dialog = dialogs.last
-        dialog.wait_for(state="visible")
-        return dialog
+        # Band's outer role=dialog wrapper is reported hidden even while its
+        # inner popup is visible; the visible Confirm button is the real anchor.
+        return dialogs.last
     dialog = confirm_btn.locator(
         "xpath=ancestor::*[.//*[normalize-space(.)='리더와 공동리더'] and "
         ".//*[normalize-space(.)='모든 멤버'] and "
@@ -124,18 +124,18 @@ def _is_selected(option: Any) -> bool:
         return str(option.get_attribute("aria-checked") or "").lower() == "true"
 
 
-def _select_option(option: Any) -> None:
-    """Click custom Band radio labels first, then fall back to native checks."""
+def _select_option(dialog: Any, option: Any, target_label: str) -> None:
+    """Click the visible custom label first, then use fast native fallbacks."""
     try:
-        option.click()
+        dialog.get_by_text(target_label, exact=True).last.click(timeout=3_000)
         return
     except Exception:
         pass
     try:
-        option.check(force=True)
+        option.check(force=True, timeout=3_000)
         return
     except Exception:
-        option.click(force=True)
+        option.click(force=True, timeout=3_000)
 
 
 def _wait_for_confirm_enabled(page: Any, confirm: Any) -> bool:
@@ -205,17 +205,17 @@ def set_band_comment_permission(
         cancel = _text_button(dialog, _CANCEL_LABEL)
         option = _permission_option(dialog, target_label)
         if not _is_selected(option):
-            _select_option(option)
+            _select_option(dialog, option, target_label)
         if not _wait_for_confirm_enabled(page, confirm):
             cancel.click()
-            dialog.wait_for(state="hidden")
+            confirm.wait_for(state="hidden", timeout=10_000)
             return {
                 "changed": False,
                 "already_set": True,
                 "permission": target_label,
             }
         confirm.click()
-        dialog.wait_for(state="hidden")
+        confirm.wait_for(state="hidden", timeout=10_000)
         _wait_for_row_permission(page, target_label)
         return {
             "changed": True,
