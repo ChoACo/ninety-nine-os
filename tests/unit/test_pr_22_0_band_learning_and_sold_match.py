@@ -420,6 +420,9 @@ def test_inventory_band_scan_renders_winner_bid_running_order(
                 ]
             }
         )
+        assert view.band_status_filter_buttons["낙찰 확정"].isChecked()
+        assert view.band_sold_table.rowCount() == 1
+        view.band_status_filter_buttons["ALL"].click()
         statuses = [
             view.band_sold_table.item(row, 2).text()
             for row in range(view.band_sold_table.rowCount())
@@ -433,8 +436,9 @@ def test_inventory_band_scan_renders_winner_bid_running_order(
             view.band_sold_table.item(1, 0).checkState()
             == Qt.CheckState.Unchecked
         )
-        assert "낙찰 확정 1건 · 입찰 후보 1건 · 전체 내 게시물 3건" in (
-            view.band_summary_label.text()
+        assert (
+            "낙찰 확정(대기) 1건 · 입찰 후보 1건 · 판매확정 완료 0건 · 전체 3건"
+            in view.band_summary_label.text()
         )
     finally:
         view.close()
@@ -556,6 +560,7 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                 ]
             }
         )
+        view.band_status_filter_buttons["ALL"].click()
 
         assert view.band_daily_table.rowCount() == 2
         assert view.band_daily_table.item(0, 0).text() == "2026-12-10"
@@ -568,6 +573,7 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
         assert view.band_sold_table.rowCount() == 4
 
         view.band_daily_table.cellClicked.emit(0, 0)
+        assert view.band_date_combo.currentData() == "2026-12-10"
         assert view.band_sold_table.rowCount() == 2
         assert {
             view.band_sold_table.item(row, 9).text()
@@ -575,6 +581,7 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
         } == {"2026-12-10"}
 
         view.band_date_clear_button.click()
+        assert view.band_date_combo.currentData() == ""
         assert view.band_sold_table.rowCount() == 4
     finally:
         view.close()

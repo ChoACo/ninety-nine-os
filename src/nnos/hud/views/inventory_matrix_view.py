@@ -31,6 +31,7 @@ from PyQt6.QtGui import (
     QShortcut,
 )
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -118,7 +119,7 @@ _BAND_SOLD_HEADERS = (
     "낙찰·최근 댓글",
     "매칭 OS 상품",
     "매칭 근거",
-    "날짜(YYYY-MM-DD)",
+    "게시일",
 )
 _BAND_DAILY_HEADERS = (
     "날짜",
@@ -128,10 +129,16 @@ _BAND_DAILY_HEADERS = (
     "판매 금액 합계",
     "판매 상품 내역",
 )
-_BAND_STATUS_ORDER = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
+_BAND_STATUS_ORDER = {
+    "낙찰 확정": 0,
+    "입찰 후보": 1,
+    "판매확정 완료": 2,
+    "진행중": 3,
+}
 _BAND_STATUS_BACKGROUNDS = {
     "낙찰 확정": QColor(16, 185, 129, 52),
     "입찰 후보": QColor(245, 158, 11, 52),
+    "판매확정 완료": QColor(71, 85, 105, 64),
 }
 
 
@@ -486,6 +493,7 @@ class InventoryMatrixView(QWidget):
         self._band_scan_rows: list[dict[str, Any]] = []
         self._band_all_rows: list[dict[str, Any]] = []
         self._band_date_filter = ""
+        self._band_status_filter = "낙찰 확정"
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
         self.reload()
@@ -837,6 +845,45 @@ class InventoryMatrixView(QWidget):
         )
         layout.addWidget(self.band_daily_table)
 
+        band_filter_bar = QHBoxLayout()
+        band_filter_bar.addWidget(QLabel("상태"))
+        self.band_status_filter_group = QButtonGroup(self)
+        self.band_status_filter_group.setExclusive(True)
+        self.band_status_filter_buttons: dict[str, QPushButton] = {}
+        self._band_status_filter_values = (
+            "낙찰 확정",
+            "입찰 후보",
+            "판매확정 완료",
+            "ALL",
+        )
+        self._band_status_filter_labels = {
+            "낙찰 확정": "낙찰 확정(대기)",
+            "입찰 후보": "입찰 후보",
+            "판매확정 완료": "판매확정 완료",
+            "ALL": "전체",
+        }
+        for button_id, status in enumerate(self._band_status_filter_values):
+            button = QPushButton(self._band_status_filter_labels[status])
+            button.setCheckable(True)
+            button.setProperty("bandStatus", status)
+            self.band_status_filter_group.addButton(button, button_id)
+            self.band_status_filter_buttons[status] = button
+            band_filter_bar.addWidget(button)
+        self.band_status_filter_group.idClicked.connect(
+            self._on_band_status_filter_clicked
+        )
+        self.band_status_filter_buttons[self._band_status_filter].setChecked(True)
+        band_filter_bar.addSpacing(12)
+        band_filter_bar.addWidget(QLabel("날짜"))
+        self.band_date_combo = QComboBox()
+        self.band_date_combo.addItem("전체 날짜", "")
+        self.band_date_combo.currentIndexChanged.connect(
+            self._on_band_date_combo_changed
+        )
+        band_filter_bar.addWidget(self.band_date_combo)
+        band_filter_bar.addStretch(1)
+        layout.addLayout(band_filter_bar)
+
         self.band_sold_table = QTableWidget(0, len(_BAND_SOLD_HEADERS))
         self.band_sold_table.setHorizontalHeaderLabels(_BAND_SOLD_HEADERS)
         self.band_sold_table.setEditTriggers(
@@ -893,6 +940,84 @@ class InventoryMatrixView(QWidget):
             f"번개장터 연동 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
         )
 
+    @staticmethod
+    def _band_post_url_key(post_url: object) -> str:
+        return str(post_url or "").strip().split("#", 1)[0].rstrip("/")
+
+    def _load_confirmed_band_sales_by_url(self) -> dict[str, dict[str, Any]]:
+        """Load permanent BAND sold-URL-to-SKU mappings from the SSOT ledger."""
+        confirmed: dict[str, dict[str, Any]] = {}
+        try:
+            with self._db.read_connection() as conn:
+                sold_rows = conn.execute(
+                    """
+                    SELECT sku_id, title, final_sold_price,
+                           sold_reference_url, sold_at
+                    FROM skus
+                    WHERE state IN ('SOLD', 'LIQUIDATED')
+                      AND LOWER(COALESCE(sold_channel, '')) = 'band'
+                      AND COALESCE(sold_reference_url, '') != '';
+                    """
+                ).fetchall()
+                listing_rows = conn.execute(
+                    """
+                    SELECT s.sku_id, s.title, s.final_sold_price,
+                           l.remote_url AS sold_reference_url, s.sold_at
+                    FROM channel_listings AS l
+                    JOIN skus AS s ON s.sku_id = l.sku_id
+                    WHERE l.channel_code = 'band'
+                      AND l.listing_status = 'SOLD_HERE'
+                      AND COALESCE(l.remote_url, '') != '';
+                    """
+                ).fetchall()
+        except Exception:
+            return confirmed
+
+        for row in sold_rows:
+            url = self._band_post_url_key(row["sold_reference_url"])
+            if url:
+                confirmed[url] = {
+                    "sku_id": str(row["sku_id"] or ""),
+                    "title": str(row["title"] or ""),
+                    "final_sold_price": row["final_sold_price"],
+                    "sold_reference_url": str(row["sold_reference_url"] or ""),
+                    "sold_at": str(row["sold_at"] or ""),
+                }
+        for row in listing_rows:
+            url = self._band_post_url_key(row["sold_reference_url"])
+            if url:
+                confirmed.setdefault(
+                    url,
+                    {
+                        "sku_id": str(row["sku_id"] or ""),
+                        "title": str(row["title"] or ""),
+                        "final_sold_price": row["final_sold_price"],
+                        "sold_reference_url": str(row["sold_reference_url"] or ""),
+                        "sold_at": str(row["sold_at"] or ""),
+                    },
+                )
+        return confirmed
+
+    def _apply_confirmed_band_sale(
+        self,
+        row: Mapping[str, Any],
+        confirmed_sales: Mapping[str, Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        normalized = dict(row)
+        url_key = self._band_post_url_key(normalized.get("post_url"))
+        confirmed = confirmed_sales.get(url_key)
+        if confirmed is None:
+            return normalized
+        normalized["status_label"] = "판매확정 완료"
+        normalized["matched_sku_id"] = str(confirmed.get("sku_id") or "")
+        normalized["matched_sku_title"] = str(confirmed.get("title") or "")
+        normalized["match_rationale"] = "판매확정 완료 (영구 매칭)"
+        final_price = confirmed.get("final_sold_price")
+        if final_price is not None:
+            normalized["sold_price_krw"] = int(final_price)
+        normalized["is_sold"] = True
+        return normalized
+
     def _refresh_band_sold_table(self) -> None:
         """Reload persisted own posts; refresh always shows database truth."""
         from nnos.intelligence.band_market_learner import evaluate_band_sale_signal
@@ -900,6 +1025,7 @@ class InventoryMatrixView(QWidget):
         self._band_scan_rows = []
         posts: list[Any] = []
         sku_rows: list[Any] = []
+        confirmed_sales = self._load_confirmed_band_sales_by_url()
         try:
             with self._db.read_connection() as conn:
                 posts = conn.execute(
@@ -977,14 +1103,26 @@ class InventoryMatrixView(QWidget):
                     "candidate": None,
                 }
             )
-        self._render_band_rows(rows)
+        self._render_band_rows(rows, confirmed_sales=confirmed_sales)
 
-    def _render_band_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Store all rows, refresh daily totals, and render the default view."""
-        self._band_all_rows = [dict(row) for row in rows]
-        self._band_date_filter = ""
-        self._render_band_sold_rows(self._band_all_rows)
+    def _render_band_rows(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        confirmed_sales: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Apply permanent sold matches, refresh totals, and reapply active filters."""
+        mappings = (
+            confirmed_sales
+            if confirmed_sales is not None
+            else self._load_confirmed_band_sales_by_url()
+        )
+        self._band_all_rows = [
+            self._apply_confirmed_band_sale(row, mappings) for row in rows
+        ]
         self._refresh_band_daily_table(self._band_all_rows)
+        self._refresh_band_date_combo(self._band_all_rows)
+        self._apply_band_filters()
 
     def _render_band_sold_rows(
         self, rows: Sequence[Mapping[str, Any]]
@@ -1000,17 +1138,12 @@ class InventoryMatrixView(QWidget):
                 str(row.get("post_url") or ""),
             ),
         )
-        confirmed = 0
-        candidates = 0
         self.band_sold_table.blockSignals(True)
         try:
             self.band_sold_table.setRowCount(len(ordered))
             for row_index, row in enumerate(ordered):
                 status = str(row.get("status_label") or "진행중")
-                if status == "낙찰 확정":
-                    confirmed += 1
-                elif status == "입찰 후보":
-                    candidates += 1
+                permanently_confirmed = status == "판매확정 완료"
                 matched_sku_id = str(row.get("matched_sku_id") or "")
                 matched_sku_title = str(row.get("matched_sku_title") or "")
                 rationale = str(
@@ -1022,7 +1155,7 @@ class InventoryMatrixView(QWidget):
                     "",
                     str(row.get("account_id") or "default"),
                     status,
-                    f"{int(sold_price):,}원" if sold_price else "—",
+                    f"{int(sold_price):,}원" if sold_price is not None else "—",
                     str(row.get("title") or "—"),
                     f"{int(row.get('comment_count') or 0):,}",
                     str(row.get("winning_or_last_comment") or "—"),
@@ -1038,7 +1171,9 @@ class InventoryMatrixView(QWidget):
                         item.setBackground(background)
                     if column == 0:
                         item.setFlags(
-                            Qt.ItemFlag.ItemIsEnabled
+                            Qt.ItemFlag.ItemIsUserCheckable
+                            if permanently_confirmed
+                            else Qt.ItemFlag.ItemIsEnabled
                             | Qt.ItemFlag.ItemIsUserCheckable
                         )
                         item.setCheckState(
@@ -1067,10 +1202,101 @@ class InventoryMatrixView(QWidget):
                 self.band_sold_table.setRowHeight(row_index, 30)
         finally:
             self.band_sold_table.blockSignals(False)
+
+    def _refresh_band_date_combo(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        date_counts: dict[str, int] = {}
+        for row in rows:
+            date = self._band_date_for_row(row)
+            if (
+                len(date) == 10
+                and date[4] == "-"
+                and date[7] == "-"
+                and date[:4].isdigit()
+                and date[5:7].isdigit()
+                and date[8:].isdigit()
+            ):
+                date_counts[date] = date_counts.get(date, 0) + 1
+        selected_date = self._band_date_filter
+        self.band_date_combo.blockSignals(True)
+        try:
+            self.band_date_combo.clear()
+            self.band_date_combo.addItem("전체 날짜", "")
+            for date in sorted(date_counts, reverse=True):
+                self.band_date_combo.addItem(
+                    f"{date} ({date_counts[date]:,}건)", date
+                )
+            selected_index = self.band_date_combo.findData(selected_date)
+            if selected_date and selected_index < 0:
+                self._band_date_filter = ""
+                selected_index = 0
+            self.band_date_combo.setCurrentIndex(max(0, selected_index))
+        finally:
+            self.band_date_combo.blockSignals(False)
+        self._sync_band_daily_selection()
+
+    def _update_band_status_counts(self) -> None:
+        counts = {
+            status: sum(
+                1 for row in self._band_all_rows
+                if str(row.get("status_label") or "진행중") == status
+            )
+            for status in ("낙찰 확정", "입찰 후보", "판매확정 완료")
+        }
+        counts["ALL"] = len(self._band_all_rows)
+        for status, button in self.band_status_filter_buttons.items():
+            button.setText(
+                f"{self._band_status_filter_labels[status]} ({counts[status]:,})"
+            )
         self.band_summary_label.setText(
-            f"낙찰 확정 {confirmed:,}건 · 입찰 후보 {candidates:,}건 · "
-            f"전체 내 게시물 {len(ordered):,}건"
+            f"낙찰 확정(대기) {counts['낙찰 확정']:,}건 · "
+            f"입찰 후보 {counts['입찰 후보']:,}건 · "
+            f"판매확정 완료 {counts['판매확정 완료']:,}건 · "
+            f"전체 {counts['ALL']:,}건"
         )
+
+    def _on_band_status_filter_clicked(self, button_id: int) -> None:
+        if 0 <= button_id < len(self._band_status_filter_values):
+            self._band_status_filter = self._band_status_filter_values[button_id]
+            self._apply_band_filters()
+
+    def _on_band_date_combo_changed(self, _index: int) -> None:
+        self._band_date_filter = str(self.band_date_combo.currentData() or "")
+        self._sync_band_daily_selection()
+        self._apply_band_filters()
+
+    def _sync_band_daily_selection(self) -> None:
+        self.band_daily_table.clearSelection()
+        if not self._band_date_filter:
+            return
+        for row_index in range(self.band_daily_table.rowCount()):
+            date_item = self.band_daily_table.item(row_index, 0)
+            if date_item is None:
+                continue
+            date = str(date_item.data(Qt.ItemDataRole.UserRole) or date_item.text())
+            if date == self._band_date_filter:
+                self.band_daily_table.selectRow(row_index)
+                self.band_daily_table.setCurrentCell(row_index, 0)
+                return
+
+    def _apply_band_filters(self) -> None:
+        self._update_band_status_counts()
+        filtered = self._band_all_rows
+        if self._band_status_filter != "ALL":
+            filtered = [
+                row
+                for row in filtered
+                if str(row.get("status_label") or "진행중")
+                == self._band_status_filter
+            ]
+        if self._band_date_filter:
+            filtered = [
+                row
+                for row in filtered
+                if self._band_date_for_row(row) == self._band_date_filter
+            ]
+        self._render_band_sold_rows(filtered)
 
     def _refresh_band_daily_table(
         self, rows: Sequence[Mapping[str, Any]]
@@ -1129,18 +1355,19 @@ class InventoryMatrixView(QWidget):
         selected_date = str(
             date_item.data(Qt.ItemDataRole.UserRole) or date_item.text()
         )
-        self._band_date_filter = selected_date
-        filtered = [
-            row_data
-            for row_data in self._band_all_rows
-            if self._band_date_for_row(row_data) == selected_date
-        ]
-        self._render_band_sold_rows(filtered)
+        combo_index = self.band_date_combo.findData(selected_date)
+        if combo_index < 0:
+            return
+        self.band_date_combo.setCurrentIndex(combo_index)
+        self._apply_band_filters()
 
     def _clear_band_date_filter(self) -> None:
-        self._band_date_filter = ""
         self.band_daily_table.clearSelection()
-        self._render_band_sold_rows(self._band_all_rows)
+        if self.band_date_combo.currentIndex() != 0:
+            self.band_date_combo.setCurrentIndex(0)
+        else:
+            self._band_date_filter = ""
+            self._apply_band_filters()
 
     def _apply_band_scan_result(self, result: object) -> None:
         raw_rows: object = None
