@@ -35,14 +35,18 @@ def _permission_scope(page: Any) -> Any:
 
 
 def _comment_permission_row(page: Any) -> Any:
-    """Locate the ``댓글 쓰기`` row that owns the ``변경`` button."""
+    """Locate the ``댓글 쓰기`` row that owns the ``변경`` control."""
+    page.get_by_text(_COMMENT_LABEL, exact=True).first.wait_for(
+        state="visible", timeout=15_000
+    )
     scope = _permission_scope(page)
     labels = scope.get_by_text(_COMMENT_LABEL, exact=True)
     if labels.count() == 0:
         labels = page.get_by_text(_COMMENT_LABEL, exact=True)
     for index in range(labels.count()):
         row = labels.nth(index).locator(
-            f"xpath=ancestor::*[.//button[normalize-space(.)='{_CHANGE_LABEL}']][1]"
+            "xpath=ancestor::*[.//*[(self::button or self::a or @role='button') "
+            f"and normalize-space(.)='{_CHANGE_LABEL}']][1]"
         )
         if row.count():
             return row
@@ -52,16 +56,37 @@ def _comment_permission_row(page: Any) -> Any:
     )
 
 
+def _action_control(container: Any, label: str) -> Any:
+    """Find a button-like control by visible text inside ``container``."""
+    control = container.locator(
+        "xpath=.//*[(self::button or self::a or @role='button') "
+        f"and normalize-space(.)='{label}'][1]"
+    )
+    if control.count() == 0:
+        control = container.get_by_role("button", name=label, exact=True)
+    return control.first
+
+
 def _permission_dialog(page: Any) -> Any:
-    """Wait for the ``댓글 쓰기`` permission modal and return it."""
+    """Wait for the permission modal and return its container."""
+    page.get_by_text(LEADER_ONLY_PERMISSION, exact=True).first.wait_for(
+        state="visible", timeout=10_000
+    )
     dialogs = page.get_by_role("dialog").filter(has_text=_COMMENT_LABEL)
     if dialogs.count() == 0:
         dialogs = page.get_by_role("dialog")
-    if dialogs.count() == 0:
-        raise RuntimeError("댓글 쓰기 권한 설정 모달을 찾지 못했습니다.")
-    dialog = dialogs.last
-    dialog.wait_for(state="visible")
-    return dialog
+    if dialogs.count():
+        dialog = dialogs.last
+        dialog.wait_for(state="visible")
+        return dialog
+    option = page.get_by_text(ALL_MEMBERS_PERMISSION, exact=True).first
+    container = option.locator(
+        "xpath=ancestor::*[.//*[normalize-space(.)='모든 멤버'] and "
+        ".//*[(self::button or self::a) and normalize-space(.)='확인']][1]"
+    )
+    if container.count():
+        return container.first
+    raise RuntimeError("댓글 쓰기 권한 설정 모달을 찾지 못했습니다.")
 
 
 def _permission_option(dialog: Any, target_label: str) -> Any:
@@ -77,7 +102,7 @@ def _permission_option(dialog: Any, target_label: str) -> Any:
             continue
         option = candidate.first
         radio = option.locator(
-            "xpath=ancestor-or-self::*[@role='radio' or @type='radio'][1]"
+            "xpath=ancestor-or-self::*[@role='radio' or @type='radio' or self::label][1]"
         )
         return radio.first if radio.count() else option
     raise RuntimeError(f"댓글 쓰기 권한 옵션을 찾지 못했습니다: {target_label}")
@@ -91,16 +116,15 @@ def _is_selected(option: Any) -> bool:
 
 
 def _select_option(option: Any) -> None:
+    """Click custom Band radio labels first, then fall back to native checks."""
     try:
-        role = str(option.get_attribute("role") or "")
-        kind = str(option.get_attribute("type") or "")
-        if role == "radio" or kind == "radio":
-            option.check()
-            return
+        option.click()
+        return
     except Exception:
         pass
     try:
-        option.click()
+        option.check(force=True)
+        return
     except Exception:
         option.click(force=True)
 
@@ -159,12 +183,17 @@ def set_band_comment_permission(
         context = browser.contexts[0]
         page = acquire_band_page(context, MEMBER_PERMISSION_URL)
         page.set_default_timeout(15_000)
-        page.goto(MEMBER_PERMISSION_URL)
+        page.goto(MEMBER_PERMISSION_URL, wait_until="domcontentloaded")
+        page.get_by_text(_COMMENT_LABEL, exact=True).first.wait_for(
+            state="visible", timeout=15_000
+        )
         row = _comment_permission_row(page)
-        row.get_by_role("button", name=_CHANGE_LABEL, exact=True).click()
+        change = _action_control(row, _CHANGE_LABEL)
+        change.scroll_into_view_if_needed()
+        change.click()
         dialog = _permission_dialog(page)
-        confirm = dialog.get_by_role("button", name=_CONFIRM_LABEL, exact=True)
-        cancel = dialog.get_by_role("button", name=_CANCEL_LABEL, exact=True)
+        confirm = _action_control(dialog, _CONFIRM_LABEL)
+        cancel = _action_control(dialog, _CANCEL_LABEL)
         option = _permission_option(dialog, target_label)
         if not _is_selected(option):
             _select_option(option)
