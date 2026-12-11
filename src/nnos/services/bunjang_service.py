@@ -3,6 +3,8 @@ from __future__ import annotations
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
+import re
+from difflib import SequenceMatcher
 from typing import cast
 
 from . import (
@@ -64,6 +66,31 @@ def kst_now() -> datetime:
     from nnos import bootstrap
 
     return bootstrap.kst_now()
+
+
+_TITLE_SEPARATOR_RE = re.compile(r"[\[\]()/,·_-]+")
+_TITLE_TOKEN_RE = re.compile(r"[0-9a-z가-힣]{2,}")
+
+
+def _normalize_similarity_title(value: object) -> str:
+    """Normalize title separators, case, and whitespace for similarity scoring."""
+    text = _TITLE_SEPARATOR_RE.sub(" ", str(value or "").lower())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _title_similarity_metrics(
+    left: str, right: str
+) -> tuple[float, float, float, int]:
+    """Return ``(sequence_ratio, jaccard, containment, shared_token_count)``."""
+    left_tokens = set(_TITLE_TOKEN_RE.findall(left))
+    right_tokens = set(_TITLE_TOKEN_RE.findall(right))
+    shared = left_tokens & right_tokens
+    union = left_tokens | right_tokens
+    jaccard = len(shared) / len(union) if union else 0.0
+    smaller = min(len(left_tokens), len(right_tokens))
+    containment = len(shared) / smaller if smaller else 0.0
+    ratio = SequenceMatcher(None, left, right).ratio()
+    return ratio, jaccard, containment, len(shared)
 
 
 
@@ -560,57 +587,177 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         local_skus: Sequence[Sku],
         remote_products: Sequence[Mapping[str, Any]],
     ) -> list[tuple[Sku, Mapping[str, Any]]]:
-        """Return only title-exact one-to-one candidates, using price to break ties."""
-        local_by_title: dict[str, list[Sku]] = {}
-        remote_by_title: dict[str, list[Mapping[str, Any]]] = {}
-        for sku in local_skus:
-            title = normalize_exact_match_title(sku.title)
-            if title:
-                local_by_title.setdefault(title, []).append(sku)
+        """Return safe one-to-one exact, upload-title, and similarity matches."""
+        remaining_skus = list(local_skus)
+        remaining_products: list[Mapping[str, Any]] = []
         for product in remote_products:
             remote_id = str(product.get("remote_listing_id") or "").strip()
             title_value = product.get("bunjang_remote_title")
             hidden = product.get("bunjang_hidden")
             price = product.get("bunjang_remote_price_krw")
             if (
-                not remote_id
-                or not isinstance(title_value, str)
-                or not isinstance(hidden, bool)
-                or not isinstance(price, int)
-                or isinstance(price, bool)
+                remote_id
+                and isinstance(title_value, str)
+                and isinstance(hidden, bool)
+                and isinstance(price, int)
+                and not isinstance(price, bool)
             ):
-                continue
-            title = normalize_exact_match_title(title_value)
-            if title:
-                remote_by_title.setdefault(title, []).append(product)
+                remaining_products.append(product)
 
         matches: list[tuple[Sku, Mapping[str, Any]]] = []
-        for title, candidates in local_by_title.items():
-            remote = remote_by_title.get(title, [])
-            if len(candidates) == 1 and len(remote) == 1:
-                matches.append((candidates[0], remote[0]))
-                continue
-            edges: list[tuple[Sku, Mapping[str, Any]]] = []
-            local_degrees: dict[str, int] = {}
-            remote_degrees: dict[str, int] = {}
-            for sku in candidates:
-                for product in remote:
-                    price = product.get("bunjang_remote_price_krw")
+
+        def match_title_groups(
+            local_key: Callable[[Sku], str],
+            remote_key: Callable[[str], str],
+        ) -> None:
+            nonlocal remaining_skus, remaining_products
+            local_by_title: dict[str, list[Sku]] = {}
+            remote_by_title: dict[str, list[Mapping[str, Any]]] = {}
+            for sku in remaining_skus:
+                title = local_key(sku)
+                if title:
+                    local_by_title.setdefault(title, []).append(sku)
+            for product in remaining_products:
+                title = remote_key(str(product.get("bunjang_remote_title") or ""))
+                if title:
+                    remote_by_title.setdefault(title, []).append(product)
+            matched_sku_ids: set[str] = set()
+            matched_remote_ids: set[str] = set()
+            for title, candidates in local_by_title.items():
+                remote = remote_by_title.get(title, [])
+                if len(candidates) == 1 and len(remote) == 1:
+                    sku, product = candidates[0], remote[0]
+                    matches.append((sku, product))
+                    matched_sku_ids.add(sku.sku_id)
+                    matched_remote_ids.add(
+                        str(product.get("remote_listing_id") or "")
+                    )
+                    continue
+                edges: list[tuple[Sku, Mapping[str, Any]]] = []
+                local_degrees: dict[str, int] = {}
+                remote_degrees: dict[str, int] = {}
+                for sku in candidates:
+                    for product in remote:
+                        price = product.get("bunjang_remote_price_krw")
+                        if (
+                            isinstance(price, int)
+                            and not isinstance(price, bool)
+                            and sku.base_list_price_krw == price
+                        ):
+                            remote_id = str(
+                                product.get("remote_listing_id") or ""
+                            )
+                            edges.append((sku, product))
+                            local_degrees[sku.sku_id] = (
+                                local_degrees.get(sku.sku_id, 0) + 1
+                            )
+                            remote_degrees[remote_id] = (
+                                remote_degrees.get(remote_id, 0) + 1
+                            )
+                for sku, product in edges:
+                    remote_id = str(product.get("remote_listing_id") or "")
                     if (
-                        isinstance(price, int)
-                        and not isinstance(price, bool)
-                        and sku.base_list_price_krw == price
+                        local_degrees.get(sku.sku_id) == 1
+                        and remote_degrees.get(remote_id) == 1
                     ):
-                        remote_id = str(product.get("remote_listing_id") or "")
-                        edges.append((sku, product))
-                        local_degrees[sku.sku_id] = local_degrees.get(sku.sku_id, 0) + 1
-                        remote_degrees[remote_id] = remote_degrees.get(remote_id, 0) + 1
-            matches.extend(
-                (sku, product)
-                for sku, product in edges
-                if local_degrees[sku.sku_id] == 1
-                and remote_degrees[str(product.get("remote_listing_id") or "")] == 1
+                        matches.append((sku, product))
+                        matched_sku_ids.add(sku.sku_id)
+                        matched_remote_ids.add(remote_id)
+            remaining_skus = [
+                sku for sku in remaining_skus if sku.sku_id not in matched_sku_ids
+            ]
+            remaining_products = [
+                product
+                for product in remaining_products
+                if str(product.get("remote_listing_id") or "")
+                not in matched_remote_ids
+            ]
+
+        match_title_groups(
+            lambda sku: normalize_exact_match_title(sku.title),
+            normalize_exact_match_title,
+        )
+        match_title_groups(
+            lambda sku: normalize_exact_match_title(
+                normalize_product_title(sku.title, max_length=40)
+            ),
+            normalize_exact_match_title,
+        )
+        matches.extend(
+            BunjangServiceMixin._similar_title_matches(
+                remaining_skus, remaining_products
             )
+        )
+        return matches
+
+    @staticmethod
+    def _similar_title_matches(
+        local_skus: Sequence[Sku],
+        remote_products: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[Sku, Mapping[str, Any]]]:
+        """Match only mutually-unique best same-price similarity candidates."""
+        product_by_id = {
+            str(product.get("remote_listing_id") or ""): product
+            for product in remote_products
+        }
+        sku_by_id = {sku.sku_id: sku for sku in local_skus}
+        edges_by_sku: dict[str, list[tuple[str, float]]] = {}
+        edges_by_remote: dict[str, list[tuple[str, float]]] = {}
+        for sku in local_skus:
+            local_title = _normalize_similarity_title(sku.title)
+            for product in remote_products:
+                remote_price = product.get("bunjang_remote_price_krw")
+                if (
+                    not isinstance(remote_price, int)
+                    or isinstance(remote_price, bool)
+                    or remote_price <= 0
+                    or sku.base_list_price_krw != remote_price
+                ):
+                    continue
+                remote_id = str(product.get("remote_listing_id") or "")
+                ratio, jaccard, containment, shared = _title_similarity_metrics(
+                    local_title,
+                    _normalize_similarity_title(
+                        str(product.get("bunjang_remote_title") or "")
+                    ),
+                )
+                if not (
+                    ratio >= 0.72
+                    or jaccard >= 0.50
+                    or (shared >= 2 and containment >= 0.75)
+                ):
+                    continue
+                score = max(
+                    ratio,
+                    jaccard,
+                    containment if shared >= 2 else 0.0,
+                )
+                edges_by_sku.setdefault(sku.sku_id, []).append((remote_id, score))
+                edges_by_remote.setdefault(remote_id, []).append(
+                    (sku.sku_id, score)
+                )
+
+        matches: list[tuple[Sku, Mapping[str, Any]]] = []
+        for sku_id, edges in edges_by_sku.items():
+            best_score = max(score for _remote_id, score in edges)
+            best_remote_ids = [
+                remote_id for remote_id, score in edges if score == best_score
+            ]
+            if len(best_remote_ids) != 1:
+                continue
+            remote_id = best_remote_ids[0]
+            remote_edges = edges_by_remote.get(remote_id, [])
+            if not remote_edges:
+                continue
+            remote_best_score = max(score for _sku_id, score in remote_edges)
+            remote_best_sku_ids = [
+                candidate_id
+                for candidate_id, score in remote_edges
+                if score == remote_best_score
+            ]
+            if remote_best_sku_ids != [sku_id]:
+                continue
+            matches.append((sku_by_id[sku_id], product_by_id[remote_id]))
         return matches
 
     def publish_bunjang_batch(

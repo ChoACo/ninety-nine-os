@@ -48,3 +48,44 @@ def test_result_summary_without_failures_keeps_compact_header() -> None:
     )
 
     assert summary == "완료 3건 · 실패 0건 · 건너뜀 0건"
+
+
+def test_result_summary_reports_bunjang_live_listing_counts_not_hidden_as_completed() -> None:
+    summary = InventoryMatrixView._result_summary(
+        {
+            "matched_count": 5,
+            "scanned_rows": 10,
+            "visible_count": 3,
+            "hidden_count": 2,
+            "auto_linked_count": 1,
+            "unregistered_count": 2,
+            "unconfirmed_count": 1,
+            "failed_count": 1,
+            "failed": [
+                {"account_id": "default", "error": "TimeoutError: 목록 스캔 실패"}
+            ],
+        }
+    )
+
+    assert summary.startswith(
+        "스캔 10건 · 동기화 5건 (노출 3 · 숨김 2) · 자동연결 1건 "
+        "· 미등록 2건 · 미확인 1건 · 실패 1건"
+    )
+    assert "완료 2건" not in summary
+    assert "TimeoutError: 목록 스캔 실패" in summary
+
+
+def test_result_summary_bunjang_live_listing_omits_zero_optional_sections() -> None:
+    summary = InventoryMatrixView._result_summary(
+        {
+            "matched_count": 4,
+            "scanned_rows": 8,
+            "visible_count": 4,
+            "hidden_count": 0,
+            "auto_linked_count": 0,
+            "unregistered_count": 0,
+            "unconfirmed_count": 0,
+        }
+    )
+
+    assert summary == "스캔 8건 · 동기화 4건 (노출 4 · 숨김 0)"

@@ -1827,22 +1827,47 @@ class InventoryMatrixView(QWidget):
     @staticmethod
     def _result_summary(result: object) -> str:
         if isinstance(result, dict):
-            changed = next(
-                (
-                    result[key]
-                    for key in ("applied_count", "changed_count", "hidden_count", "deleted_count")
-                    if isinstance(result.get(key), int)
-                ),
-                0,
-            )
-            if not changed:
-                for key in ("os_marked_sold", "bunjang_hidden"):
-                    value = result.get(key)
-                    if isinstance(value, (list, tuple, set, frozenset)):
-                        changed = max(changed, len(value))
-            failed = result.get("failed_count", 0)
-            skipped = result.get("skipped_count", 0)
-            summary = f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
+            matched_count = result.get("matched_count")
+            scanned_rows = result.get("scanned_rows")
+            if isinstance(matched_count, int) and isinstance(scanned_rows, int):
+                visible_count = result.get("visible_count")
+                hidden_count = result.get("hidden_count")
+                summary = (
+                    f"스캔 {scanned_rows}건 · 동기화 {matched_count}건 "
+                    f"(노출 {visible_count if isinstance(visible_count, int) else 0} · "
+                    f"숨김 {hidden_count if isinstance(hidden_count, int) else 0})"
+                )
+                for key, label in (
+                    ("auto_linked_count", "자동연결"),
+                    ("unregistered_count", "미등록"),
+                    ("unconfirmed_count", "미확인"),
+                    ("failed_count", "실패"),
+                ):
+                    count = result.get(key)
+                    if isinstance(count, int) and count > 0:
+                        summary += f" · {label} {count}건"
+            else:
+                changed = next(
+                    (
+                        result[key]
+                        for key in (
+                            "applied_count",
+                            "changed_count",
+                            "hidden_count",
+                            "deleted_count",
+                        )
+                        if isinstance(result.get(key), int)
+                    ),
+                    0,
+                )
+                if not changed:
+                    for key in ("os_marked_sold", "bunjang_hidden"):
+                        value = result.get(key)
+                        if isinstance(value, (list, tuple, set, frozenset)):
+                            changed = max(changed, len(value))
+                failed = result.get("failed_count", 0)
+                skipped = result.get("skipped_count", 0)
+                summary = f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
             details = result.get("skipped_details", ())
             if isinstance(details, (tuple, list)) and details:
                 reasons = list(

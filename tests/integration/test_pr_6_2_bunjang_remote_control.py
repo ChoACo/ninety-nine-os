@@ -3816,6 +3816,165 @@ def test_auto_pid_match_uses_price_only_to_resolve_duplicate_titles(
         (first.sku_id, "960000011")
     ]
 
+
+def test_live_sync_auto_links_upload_normalized_40_char_title(
+    ledger_db: Any,
+) -> None:
+    local_title = (
+        "아디다스 삼바 OG 블랙 화이트 스웨이드 클래식 스니커즈 남성 270 운동화 정품"
+    )
+    uploaded_title = normalize_product_title(local_title, max_length=40)
+    assert uploaded_title != local_title
+    sku = SkuRepository(ledger_db).create_sku(
+        sku_code="AUTO-LINK-UPLOAD-40",
+        content_uid="AUTO-LINK-UPLOAD-40-CONTENT",
+        state=SkuState.ANALYZED,
+        title=local_title,
+        base_list_price_krw=33_000,
+    )
+    draft = ListingRepository(ledger_db).create_listing(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        listed_price_krw=33_000,
+        listing_status=ListingStatus.DRAFT,
+    )
+
+    class UploadTitleSnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": "960000101",
+                        "bunjang_hidden": False,
+                        "bunjang_remote_title": uploaded_title,
+                        "bunjang_remote_price_krw": 33_000,
+                    }
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 1,
+            }
+
+    result = _runtime(
+        ledger_db, UploadTitleSnapshotAdapter()
+    ).sync_bunjang_live_listings()
+
+    linked = ListingRepository(ledger_db).find_by_remote_listing(
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        remote_listing_id="960000101",
+    )
+    refreshed = SkuRepository(ledger_db).get_sku(sku.sku_id)
+    assert result["auto_linked_count"] == 1, result
+    assert linked is not None and linked.listing_id == draft.listing_id
+    assert linked.listing_status == ListingStatus.ACTIVE
+    assert refreshed is not None
+    assert refreshed.state == SkuState.LISTED
+
+
+def test_live_sync_auto_links_same_price_similar_title(
+    ledger_db: Any,
+) -> None:
+    sku = SkuRepository(ledger_db).create_sku(
+        sku_code="AUTO-LINK-SIMILAR",
+        content_uid="AUTO-LINK-SIMILAR-CONTENT",
+        state=SkuState.ANALYZED,
+        title="나이키 윈드러너 바람막이 자켓 블랙",
+        base_list_price_krw=48_000,
+    )
+
+    class SimilarTitleSnapshotAdapter(BunjangAdapter):
+        def __init__(self) -> None:
+            super().__init__(transport=cast(Any, object()))
+
+        def sync_proshop_listings(self) -> dict[str, Any]:
+            return {
+                "listings": [
+                    {
+                        "remote_listing_id": "960000102",
+                        "bunjang_hidden": False,
+                        "bunjang_remote_title": (
+                            "나이키 윈드러너 바람막이 자켓 블랙 (정품)"
+                        ),
+                        "bunjang_remote_price_krw": 48_000,
+                    }
+                ],
+                "scanned_pages": 1,
+                "scanned_rows": 1,
+            }
+
+    result = _runtime(
+        ledger_db, SimilarTitleSnapshotAdapter()
+    ).sync_bunjang_live_listings()
+
+    linked = ListingRepository(ledger_db).find_by_remote_listing(
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        remote_listing_id="960000102",
+    )
+    refreshed = SkuRepository(ledger_db).get_sku(sku.sku_id)
+    assert result["auto_linked_count"] == 1, result
+    assert linked is not None and linked.sku_id == sku.sku_id
+    assert linked.listing_status == ListingStatus.ACTIVE
+    assert refreshed is not None
+    assert refreshed.state == SkuState.LISTED
+
+
+def test_auto_pid_match_excludes_ambiguous_similarity_ties(ledger_db: Any) -> None:
+    sku = SkuRepository(ledger_db).create_sku(
+        sku_code="AUTO-LINK-SIMILAR-TIE",
+        content_uid="AUTO-LINK-SIMILAR-TIE-CONTENT",
+        state=SkuState.ANALYZED,
+        title="나이키 윈드러너 바람막이 자켓 블랙",
+        base_list_price_krw=48_000,
+    )
+    products = [
+        {
+            "remote_listing_id": "960000111",
+            "bunjang_remote_title": "나이키 윈드러너 바람막이 자켓 블랙 정품",
+            "bunjang_remote_price_krw": 48_000,
+            "bunjang_hidden": False,
+        },
+        {
+            "remote_listing_id": "960000112",
+            "bunjang_remote_title": "나이키 윈드러너 바람막이 자켓 블랙 정품",
+            "bunjang_remote_price_krw": 48_000,
+            "bunjang_hidden": False,
+        },
+    ]
+
+    matches = NnosRuntime._match_bunjang_unlinked_products([sku], products)
+
+    assert matches == []
+
+
+def test_auto_pid_match_requires_equal_positive_price_for_similar_titles(
+    ledger_db: Any,
+) -> None:
+    sku = SkuRepository(ledger_db).create_sku(
+        sku_code="AUTO-LINK-SIMILAR-PRICE",
+        content_uid="AUTO-LINK-SIMILAR-PRICE-CONTENT",
+        state=SkuState.ANALYZED,
+        title="나이키 윈드러너 바람막이 자켓 블랙",
+        base_list_price_krw=48_000,
+    )
+    products = [
+        {
+            "remote_listing_id": "960000121",
+            "bunjang_remote_title": "나이키 윈드러너 바람막이 자켓 블랙 (정품)",
+            "bunjang_remote_price_krw": 47_000,
+            "bunjang_hidden": False,
+        }
+    ]
+
+    matches = NnosRuntime._match_bunjang_unlinked_products([sku], products)
+
+    assert matches == []
+
+
 def test_live_proshop_sync_skips_bunjang_adapter_without_ledger_listings(
     ledger_db: Any,
 ) -> None:
