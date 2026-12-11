@@ -14,6 +14,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,6 +30,11 @@ from PyQt6.QtWidgets import (
 from nnos.bootstrap import NnosRuntime, build_runtime
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore, default_secure_store_path
+from nnos.config.store_profiles import (
+    StoreProfile,
+    get_store_profiles,
+    initialize_store_profile,
+)
 from nnos.domain.entities import SoldTransitionCommand, kst_now
 from nnos.domain.enums import ChannelCode
 from nnos.hud.theme import (
@@ -141,6 +147,7 @@ class MissionControlWindow(QMainWindow):
         storage: StorageConfig | None = None,
         show_intake_tab: bool = False,
         prewarm_cdp: bool = False,
+        shared_secrets_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -183,7 +190,10 @@ class MissionControlWindow(QMainWindow):
         self.dashboard = DashboardView()
         self.inventory_matrix = InventoryMatrixView(db, runtime)
         effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
-        secure_store = SecureStore(default_secure_store_path(effective_storage))
+        secure_store = SecureStore(
+            default_secure_store_path(effective_storage),
+            fallback_path=shared_secrets_path,
+        )
         studio_preferences = {
             "background_preset": secure_store.get("studio_background_preset") or "AUTO",
             "watermark": secure_store.get("studio_watermark") != "false",
@@ -236,6 +246,14 @@ class MissionControlWindow(QMainWindow):
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
         )
+        if runtime is not None and bool(
+            getattr(runtime, "force_disable_watermark", False)
+        ):
+            self.settings.studio_watermark_checkbox.setChecked(False)
+            self.settings.studio_watermark_checkbox.setEnabled(False)
+            self.settings.studio_watermark_checkbox.setToolTip(
+                "이 스토어는 워터마크 없는 설명문만 사용합니다."
+            )
         self.settings.bunjang_recovery_requested.connect(
             self._run_bunjang_recovery_import
         )
@@ -1255,6 +1273,237 @@ class MissionControlWindow(QMainWindow):
         super().closeEvent(event)  # type: ignore[arg-type]
 
 
+_STORE_ACCENTS: dict[str, tuple[str, str, str]] = {
+    "ninety_nine": ("#10B981", "#0E1A17", "#123D32"),
+    "damine": ("#F59E0B", "#1C1710", "#3A2A12"),
+}
+
+_STORE_TITLES: dict[str, str] = {
+    "ninety_nine": "Ninety-Nine OS · 나인티나인",
+    "damine": "Ninety-Nine OS · 다미네옷가게 (격리 세션)",
+}
+
+
+class MultiStoreShellWindow(QMainWindow):
+    """Single OS window hosting two isolated, 1:1 mirrored store sessions."""
+
+    def __init__(
+        self,
+        master_storage: StorageConfig | None = None,
+        parent: QWidget | None = None,
+        *,
+        runtime_factory: Callable[..., NnosRuntime] | None = None,
+        master_runtime: NnosRuntime | None = None,
+        prewarm_cdp: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.master_storage = master_storage or StorageConfig.load()
+        self.store_profiles: dict[str, StoreProfile] = {
+            profile.profile_id: profile
+            for profile in get_store_profiles(self.master_storage)
+        }
+        self.profiles = self.store_profiles
+        self.store_windows: dict[str, MissionControlWindow] = {}
+        self.store_storages: dict[str, StorageConfig] = {}
+        self.store_buttons: dict[str, QPushButton] = {}
+        self.ninety_nine_window: MissionControlWindow | None = None
+        self.damine_window: MissionControlWindow | None = None
+        self._runtime_factory = runtime_factory or build_runtime
+        self._prewarm_cdp = prewarm_cdp
+        self._active_profile_id = "ninety_nine"
+
+        self.setMinimumSize(1100, 700)
+        self.resize(1500, 900)
+
+        central = QWidget()
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.store_bar = self._build_store_bar()
+        outer.addWidget(self.store_bar)
+        self.store_stack = QStackedWidget()
+        outer.addWidget(self.store_stack, 1)
+        self.setCentralWidget(central)
+
+        ninety_nine_runtime = master_runtime or self._build_store_runtime(
+            "ninety_nine", self.master_storage
+        )
+        self._mount_store("ninety_nine", ninety_nine_runtime, self.master_storage)
+        self.switch_store("ninety_nine")
+
+    def _build_store_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("storeSwitchBar")
+        bar.setFixedHeight(42)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 4, 12, 4)
+        layout.setSpacing(8)
+
+        self.store_button_group = QButtonGroup(self)
+        self.store_button_group.setExclusive(True)
+        for profile_id in ("ninety_nine", "damine"):
+            profile = self.store_profiles[profile_id]
+            button = QPushButton(f"🏪 {profile.display_name}")
+            button.setCheckable(True)
+            button.setFixedHeight(30)
+            button.setMinimumWidth(132)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setProperty("storeTab", True)
+            button.clicked.connect(
+                lambda checked=False, pid=profile_id: self._on_store_tab_clicked(pid, checked)
+            )
+            self.store_button_group.addButton(button)
+            self.store_buttons[profile_id] = button
+            layout.addWidget(button)
+
+        layout.addStretch(1)
+        self.store_badge = QLabel()
+        self.store_badge.setObjectName("storeBadge")
+        self.store_badge.setFixedHeight(28)
+        layout.addWidget(self.store_badge)
+        return bar
+
+    def _on_store_tab_clicked(self, profile_id: str, checked: bool) -> None:
+        if not checked:
+            return
+        try:
+            self.switch_store(profile_id)
+        except Exception as exc:
+            self.store_buttons[self._active_profile_id].setChecked(True)
+            status_bar = self.statusBar()
+            if status_bar is not None:
+                status_bar.showMessage(
+                    f"{profile_id} 스토어를 열지 못했습니다 · {type(exc).__name__}: {exc}",
+                    10_000,
+                )
+
+    def _build_store_runtime(
+        self,
+        profile_id: str,
+        storage: StorageConfig,
+    ) -> NnosRuntime:
+        profile = self.store_profiles[profile_id]
+        return self._runtime_factory(
+            storage,
+            plain_description=profile.plain_description,
+            force_disable_watermark=profile.force_disable_watermark,
+            shared_secrets_path=profile.shared_secrets_path,
+        )
+
+    def _mount_store(
+        self,
+        profile_id: str,
+        runtime: NnosRuntime,
+        storage: StorageConfig,
+    ) -> None:
+        profile = self.store_profiles[profile_id]
+        window = MissionControlWindow(
+            runtime.db,
+            parent=self.store_stack,
+            catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
+            intake_command=runtime.run_intake,
+            shutdown_command=runtime.shutdown,
+            session_shutdown_command=runtime.close_transports,
+            runtime=runtime,
+            storage=storage,
+            shared_secrets_path=profile.shared_secrets_path,
+            prewarm_cdp=self._prewarm_cdp,
+        )
+        window.setWindowFlags(Qt.WindowType.Widget)
+        window.setWindowTitle(_STORE_TITLES[profile_id])
+        self.store_stack.addWidget(window)
+        self.store_windows[profile_id] = window
+        self.store_storages[profile_id] = storage
+        if profile_id == "ninety_nine":
+            self.ninety_nine_window = window
+        elif profile_id == "damine":
+            self.damine_window = window
+
+    def _initialize_store(self, profile_id: str) -> None:
+        profile = self.store_profiles[profile_id]
+        if profile_id == "damine":
+            initialize_store_profile(profile, self.master_storage)
+            storage = StorageConfig.load(
+                app_root=profile.app_root,
+                model_cache_root=profile.model_cache_root,
+                environ={},
+            )
+        else:
+            storage = self.master_storage
+        storage.ensure_directories()
+        runtime = self._build_store_runtime(profile_id, storage)
+        try:
+            self._mount_store(profile_id, runtime, storage)
+        except Exception:
+            runtime.shutdown()
+            raise
+
+    def switch_store(self, profile_id: str) -> None:
+        """Switch to an already-mounted store or lazily build Damine once."""
+        if profile_id not in self.store_profiles:
+            raise ValueError(f"알 수 없는 스토어 프로필입니다: {profile_id}")
+        if profile_id not in self.store_windows:
+            self._initialize_store(profile_id)
+        window = self.store_windows[profile_id]
+        self.store_stack.setCurrentWidget(window)
+        window.show()
+        self._active_profile_id = profile_id
+        for pid, button in self.store_buttons.items():
+            button.setChecked(pid == profile_id)
+        self._apply_store_accent(profile_id)
+        self.store_badge.setText(self._store_badge_text(profile_id))
+        self.setWindowTitle(_STORE_TITLES[profile_id])
+
+    def _apply_store_accent(self, profile_id: str) -> None:
+        accent, bar_background, checked_background = _STORE_ACCENTS[profile_id]
+        self.store_bar.setStyleSheet(
+            f"""
+            QFrame#storeSwitchBar {{
+                background: {bar_background};
+                border-bottom: 2px solid {accent};
+            }}
+            QPushButton[storeTab="true"] {{
+                color: #D1D5DB;
+                background: transparent;
+                border: 1px solid #333A45;
+                border-radius: 8px;
+                padding: 4px 14px;
+                font-weight: 700;
+            }}
+            QPushButton[storeTab="true"]:hover {{
+                color: #FFFFFF;
+                border-color: {accent};
+            }}
+            QPushButton[storeTab="true"]:checked {{
+                color: #FFFFFF;
+                background: {checked_background};
+                border: 1px solid {accent};
+            }}
+            """
+        )
+        self.store_badge.setStyleSheet(
+            f"color: {accent}; background: {checked_background}; "
+            f"border: 1px solid {accent}; border-radius: 9px; "
+            "padding: 4px 10px; font-size: 11px; font-weight: 700;"
+        )
+
+    def _store_badge_text(self, profile_id: str) -> str:
+        profile = self.store_profiles[profile_id]
+        if profile_id == "damine":
+            return f"{profile.display_name} · 격리 세션 (무워터마크 · 무헤더 · 공용 API키)"
+        return f"{profile.display_name} · {self.master_storage.app_root}"
+
+    def is_store_initialized(self, profile_id: str) -> bool:
+        return profile_id in self.store_windows
+
+    def closeEvent(self, event: object) -> None:
+        for window in tuple(self.store_windows.values()):
+            if not window.close():
+                event.ignore()  # type: ignore[attr-defined]
+                return
+        super().closeEvent(event)  # type: ignore[arg-type]
+
+
 def _sku_ids_from_payload(payload: object) -> tuple[str, ...]:
     if isinstance(payload, str):
         return (payload,) if payload else ()
@@ -1280,17 +1529,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         storage = StorageConfig.load()
         temporary = None
 
-    runtime: NnosRuntime = build_runtime(storage)
     application: QApplication = QApplication.instance() or QApplication(list(sys.argv[:1]))
     application.setStyleSheet(DARK_MONOCHROME_QSS)
-    window = MissionControlWindow(
-        runtime.db,
-        catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
-        intake_command=runtime.run_intake,
-        shutdown_command=runtime.shutdown,
-        session_shutdown_command=runtime.close_transports,
-        runtime=runtime,
-        storage=storage,
+    window = MultiStoreShellWindow(
+        master_storage=storage,
         prewarm_cdp=False,
     )
     window.show()
