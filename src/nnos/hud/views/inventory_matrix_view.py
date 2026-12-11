@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -40,6 +41,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -494,6 +496,8 @@ class InventoryMatrixView(QWidget):
         self._band_all_rows: list[dict[str, Any]] = []
         self._band_date_filter = ""
         self._band_status_filter = "낙찰 확정"
+        self._sold_reconcile_all_rows: list[dict[str, Any]] = []
+        self._sold_reconcile_status_filter = "SOLD"
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
         self.reload()
@@ -513,6 +517,9 @@ class InventoryMatrixView(QWidget):
         )
         self.session_tabs.addTab(
             self._build_band_session_tab(), "🟢 네이버밴드 전용 관리"
+        )
+        self.session_tabs.addTab(
+            self._build_sold_reconcile_tab(), "💰 판매완료 · 숨김 대조"
         )
         self.session_tabs.currentChanged.connect(self._on_session_tab_changed)
         self.task_finished.connect(self._refresh_band_session_after_task)
@@ -917,11 +924,144 @@ class InventoryMatrixView(QWidget):
         self._refresh_band_sold_table()
         return tab
 
+    def _build_sold_reconcile_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 8, 4, 4)
+        layout.setSpacing(8)
+
+        self.sold_reconcile_summary_label = QLabel("판매완료 0건 · 번장 숨김 0건")
+        self.sold_reconcile_summary_label.setStyleSheet(
+            f"color: {MUTED}; font-size: 11px;"
+        )
+        self.sold_reconcile_summary_label.setWordWrap(True)
+        layout.addWidget(self.sold_reconcile_summary_label)
+
+        filter_bar = QHBoxLayout()
+        self.sold_reconcile_filter_group = QButtonGroup(self)
+        self.sold_reconcile_filter_group.setExclusive(True)
+        self.sold_reconcile_filter_buttons: dict[str, QPushButton] = {}
+        self._sold_reconcile_filter_values = (
+            "SOLD",
+            "BAND_SOLD_BJ_ACTIVE",
+            "BJ_HIDDEN_UNSOLD",
+            "ALL",
+        )
+        filter_labels = {
+            "SOLD": "전체 판매완료",
+            "BAND_SOLD_BJ_ACTIVE": "⚠️ 밴드판매 · 번장 노출중",
+            "BJ_HIDDEN_UNSOLD": "⚠️ 번장숨김 · 판매기록 없음",
+            "ALL": "전체 대조",
+        }
+        for button_id, filter_value in enumerate(self._sold_reconcile_filter_values):
+            button = QPushButton(filter_labels[filter_value])
+            button.setCheckable(True)
+            self.sold_reconcile_filter_group.addButton(button, button_id)
+            self.sold_reconcile_filter_buttons[filter_value] = button
+            filter_bar.addWidget(button)
+        self._sold_reconcile_filter_labels = filter_labels
+        self.sold_reconcile_filter_group.idClicked.connect(
+            self._on_sold_reconcile_filter_clicked
+        )
+        self.sold_reconcile_filter_buttons[self._sold_reconcile_status_filter].setChecked(
+            True
+        )
+
+        self.sold_platform_combo = QComboBox()
+        for label, value in (
+            ("전체 플랫폼", "ALL"),
+            ("네이버밴드", "band"),
+            ("번개장터", "bunjang"),
+            ("기타·미판매", "other"),
+        ):
+            self.sold_platform_combo.addItem(label, value)
+        self.sold_platform_combo.currentIndexChanged.connect(
+            self._apply_sold_reconcile_filters
+        )
+        filter_bar.addWidget(self.sold_platform_combo)
+
+        self.sold_search_input = QLineEdit()
+        self.sold_search_input.setPlaceholderText("상품명 · 브랜드 · 번장 PID 검색")
+        self.sold_search_input.textChanged.connect(self._apply_sold_reconcile_filters)
+        filter_bar.addWidget(self.sold_search_input, 1)
+        self.sold_reconcile_refresh_button = QPushButton("🔄 새로고침")
+        self.sold_reconcile_refresh_button.clicked.connect(
+            self._reload_sold_reconcile_tab
+        )
+        filter_bar.addWidget(self.sold_reconcile_refresh_button)
+        layout.addLayout(filter_bar)
+
+        self.sold_reconcile_table = QTableWidget(0, 9)
+        self.sold_reconcile_table.setHorizontalHeaderLabels(
+            (
+                "선택",
+                "상품명",
+                "브랜드",
+                "판매 플랫폼",
+                "판매가",
+                "판매일",
+                "번장 PID",
+                "번장 상태",
+                "대조 결과",
+            )
+        )
+        self.sold_reconcile_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.sold_reconcile_table.setAlternatingRowColors(True)
+        self.sold_reconcile_table.setWordWrap(False)
+        self.sold_reconcile_table.setShowGrid(False)
+        sold_vertical_header = self.sold_reconcile_table.verticalHeader()
+        sold_horizontal_header = self.sold_reconcile_table.horizontalHeader()
+        if sold_vertical_header is None or sold_horizontal_header is None:
+            raise RuntimeError("판매완료 대조 테이블 헤더를 만들지 못했습니다.")
+        sold_vertical_header.setVisible(False)
+        sold_vertical_header.setDefaultSectionSize(30)
+        sold_horizontal_header.setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        sold_horizontal_header.setStretchLastSection(False)
+        for column, width in {
+            0: 46,
+            1: 250,
+            2: 120,
+            3: 115,
+            4: 100,
+            5: 110,
+            6: 100,
+            7: 105,
+            8: 210,
+        }.items():
+            self.sold_reconcile_table.setColumnWidth(column, width)
+        layout.addWidget(self.sold_reconcile_table, 1)
+
+        action_bar = QHBoxLayout()
+        self.sold_reconcile_hide_button = QPushButton("👁 선택 번장 숨김")
+        self.sold_reconcile_hide_button.clicked.connect(
+            lambda: self._run_hidden(self._selected_sold_reconcile_ids(), True)
+        )
+        action_bar.addWidget(self.sold_reconcile_hide_button)
+        self.sold_reconcile_unhide_button = QPushButton("👁 선택 번장 숨김 해제")
+        self.sold_reconcile_unhide_button.clicked.connect(
+            lambda: self._run_hidden(self._selected_sold_reconcile_ids(), False)
+        )
+        action_bar.addWidget(self.sold_reconcile_unhide_button)
+        self.sold_reconcile_sale_button = QPushButton("💰 선택 판매 확정")
+        self.sold_reconcile_sale_button.clicked.connect(
+            lambda: self._run_sale(self._selected_sold_reconcile_ids())
+        )
+        action_bar.addWidget(self.sold_reconcile_sale_button)
+        action_bar.addStretch(1)
+        layout.addLayout(action_bar)
+        return tab
+
     def _on_session_tab_changed(self, index: int) -> None:
         if index == 1:
             self._reload_bunjang_session()
         elif index == 2:
             self._refresh_band_sold_table()
+        elif index == 3:
+            self._reload_sold_reconcile_tab()
 
     def _reload_bunjang_session(self) -> None:
         filters = InventoryMatrixFilters(
@@ -939,6 +1079,272 @@ class InventoryMatrixView(QWidget):
         self.bunjang_session_count_label.setText(
             f"번개장터 연동 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
         )
+
+    def _query_sold_reconcile_rows(self) -> list[dict[str, Any]]:
+        """Return the deduplicated union of terminal SKUs and Bunjang-hidden SKUs."""
+        with self._db.read_connection() as conn:
+            sku_rows = conn.execute(
+                """
+                SELECT s.sku_id, s.title, s.brand, s.state, s.sold_channel,
+                       s.final_sold_price, s.sold_at, s.attributes_json,
+                       EXISTS (
+                           SELECT 1
+                           FROM channel_listings AS hidden_listing
+                           WHERE hidden_listing.sku_id = s.sku_id
+                             AND hidden_listing.channel_code = 'bunjang'
+                             AND hidden_listing.listing_status = 'DELISTED'
+                       ) AS has_bunjang_hidden
+                FROM skus AS s
+                WHERE s.state IN ('SOLD', 'LIQUIDATED')
+                   OR EXISTS (
+                       SELECT 1
+                       FROM channel_listings AS hidden_listing
+                       WHERE hidden_listing.sku_id = s.sku_id
+                         AND hidden_listing.channel_code = 'bunjang'
+                         AND hidden_listing.listing_status = 'DELISTED'
+                   );
+                """
+            ).fetchall()
+            listing_rows = conn.execute(
+                """
+                SELECT sku_id, remote_listing_id, listing_status,
+                       listed_price_krw, updated_at, listing_id
+                FROM channel_listings
+                WHERE channel_code = 'bunjang'
+                ORDER BY sku_id ASC, updated_at DESC, listing_id DESC;
+                """
+            ).fetchall()
+
+        latest_listing: dict[str, Any] = {}
+        for listing in listing_rows:
+            latest_listing.setdefault(str(listing["sku_id"]), listing)
+
+        result: list[dict[str, Any]] = []
+        for row in sku_rows:
+            sku_id = str(row["sku_id"] or "")
+            state = str(row["state"] or "")
+            sold_channel = str(row["sold_channel"] or "").casefold()
+            is_sold = state in {"SOLD", "LIQUIDATED"}
+            listing = latest_listing.get(sku_id)
+            listing_status = str(listing["listing_status"] or "") if listing else ""
+            remote_listing_id = str(listing["remote_listing_id"] or "") if listing else ""
+            listed_price = listing["listed_price_krw"] if listing else None
+            try:
+                attributes = json.loads(str(row["attributes_json"] or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                attributes = {}
+            if not isinstance(attributes, dict):
+                attributes = {}
+            bunjang_pid = remote_listing_id or str(attributes.get("bunjang_pid") or "")
+
+            if is_sold:
+                if sold_channel == "band" and listing_status == "ACTIVE":
+                    reconcile_code = "BAND_SOLD_BJ_ACTIVE"
+                    reconcile_label = "⚠️ 번장 숨김 필요"
+                elif sold_channel == "band" and listing_status == "DELISTED":
+                    reconcile_code = "OK_BAND_HIDDEN"
+                    reconcile_label = "정상 (밴드판매·번장숨김)"
+                elif sold_channel == "bunjang":
+                    reconcile_code = "OK_BJ_SOLD"
+                    reconcile_label = "정상 (번장 판매)"
+                elif not listing_status:
+                    reconcile_code = "OK_NO_BJ"
+                    reconcile_label = "정상 (번장 미등록)"
+                else:
+                    reconcile_code = "OK_OTHER"
+                    reconcile_label = "정상 (판매완료)"
+            else:
+                reconcile_code = "BJ_HIDDEN_UNSOLD"
+                reconcile_label = "⚠️ 판매기록 없는 숨김"
+
+            if sold_channel == "band":
+                sales_platform_key = "band"
+                sales_platform = "네이버밴드"
+            elif sold_channel == "bunjang":
+                sales_platform_key = "bunjang"
+                sales_platform = "번개장터"
+            else:
+                sales_platform_key = "other"
+                sales_platform = "기타·미판매"
+
+            result.append(
+                {
+                    "sku_id": sku_id,
+                    "title": str(row["title"] or ""),
+                    "brand": str(row["brand"] or ""),
+                    "state": state,
+                    "is_sold": is_sold,
+                    "sold_channel": sold_channel,
+                    "sales_platform_key": sales_platform_key,
+                    "sales_platform": sales_platform,
+                    "final_sold_price": row["final_sold_price"],
+                    "sold_at": str(row["sold_at"] or ""),
+                    "bunjang_pid": bunjang_pid,
+                    "bunjang_status": listing_status,
+                    "bunjang_listed_price_krw": listed_price,
+                    "bunjang_hidden": bool(row["has_bunjang_hidden"]),
+                    "reconcile_code": reconcile_code,
+                    "reconcile_label": reconcile_label,
+                }
+            )
+        return result
+
+    def _reload_sold_reconcile_tab(self) -> None:
+        try:
+            self._sold_reconcile_all_rows = self._query_sold_reconcile_rows()
+            self._update_sold_reconcile_summary()
+            self._update_sold_reconcile_filter_counts()
+            self._apply_sold_reconcile_filters()
+        except Exception as exc:
+            self._sold_reconcile_all_rows = []
+            self._update_sold_reconcile_summary()
+            self._update_sold_reconcile_filter_counts()
+            self._apply_sold_reconcile_filters()
+            self.status_message.emit(f"판매완료·숨김 대조 조회 실패: {exc}")
+
+    def _update_sold_reconcile_summary(self) -> None:
+        rows = self._sold_reconcile_all_rows
+        sold_rows = [row for row in rows if row["is_sold"]]
+        bj_sold = sum(row["sold_channel"] == "bunjang" for row in sold_rows)
+        band_sold = sum(row["sold_channel"] == "band" for row in sold_rows)
+        other_sold = len(sold_rows) - bj_sold - band_sold
+        total_revenue = sum(
+            int(row["final_sold_price"] or 0) for row in sold_rows
+        )
+        bj_hidden_total = sum(bool(row["bunjang_hidden"]) for row in rows)
+        need_hide = sum(
+            row["reconcile_code"] == "BAND_SOLD_BJ_ACTIVE" for row in rows
+        )
+        hidden_unsold = sum(
+            row["reconcile_code"] == "BJ_HIDDEN_UNSOLD" for row in rows
+        )
+        self.sold_reconcile_summary_label.setText(
+            f"판매완료 {len(sold_rows):,}건 "
+            f"(번개장터 {bj_sold:,} · 네이버밴드 {band_sold:,} · 기타 {other_sold:,}) "
+            f"· 총 매출 ₩{total_revenue:,} | 번장 숨김 {bj_hidden_total:,}건 · "
+            f"불일치: 번장숨김필요 {need_hide:,}건 · "
+            f"판매기록없는숨김 {hidden_unsold:,}건"
+        )
+
+    def _update_sold_reconcile_filter_counts(self) -> None:
+        counts = {
+            "SOLD": sum(row["is_sold"] for row in self._sold_reconcile_all_rows),
+            "BAND_SOLD_BJ_ACTIVE": sum(
+                row["reconcile_code"] == "BAND_SOLD_BJ_ACTIVE"
+                for row in self._sold_reconcile_all_rows
+            ),
+            "BJ_HIDDEN_UNSOLD": sum(
+                row["reconcile_code"] == "BJ_HIDDEN_UNSOLD"
+                for row in self._sold_reconcile_all_rows
+            ),
+            "ALL": len(self._sold_reconcile_all_rows),
+        }
+        for filter_value, button in self.sold_reconcile_filter_buttons.items():
+            button.setText(
+                f"{self._sold_reconcile_filter_labels[filter_value]} "
+                f"({counts[filter_value]:,})"
+            )
+
+    def _on_sold_reconcile_filter_clicked(self, button_id: int) -> None:
+        if 0 <= button_id < len(self._sold_reconcile_filter_values):
+            self._sold_reconcile_status_filter = self._sold_reconcile_filter_values[
+                button_id
+            ]
+            self._apply_sold_reconcile_filters()
+
+    def _apply_sold_reconcile_filters(self, *_args: object) -> None:
+        rows = self._sold_reconcile_all_rows
+        if self._sold_reconcile_status_filter == "SOLD":
+            rows = [row for row in rows if row["is_sold"]]
+        elif self._sold_reconcile_status_filter in {
+            "BAND_SOLD_BJ_ACTIVE",
+            "BJ_HIDDEN_UNSOLD",
+        }:
+            rows = [
+                row
+                for row in rows
+                if row["reconcile_code"] == self._sold_reconcile_status_filter
+            ]
+
+        platform = str(self.sold_platform_combo.currentData() or "ALL")
+        if platform != "ALL":
+            rows = [row for row in rows if row["sales_platform_key"] == platform]
+        search = self.sold_search_input.text().strip().casefold()
+        if search:
+            rows = [
+                row
+                for row in rows
+                if search
+                in " ".join(
+                    (
+                        str(row["title"]),
+                        str(row["brand"]),
+                        str(row["bunjang_pid"]),
+                    )
+                ).casefold()
+            ]
+        self._render_sold_reconcile_rows(rows)
+
+    def _render_sold_reconcile_rows(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        priority = {"BAND_SOLD_BJ_ACTIVE": 0, "BJ_HIDDEN_UNSOLD": 1}
+        ordered = sorted(rows, key=lambda row: str(row.get("sold_at") or ""), reverse=True)
+        ordered.sort(
+            key=lambda row: priority.get(str(row.get("reconcile_code") or ""), 2)
+        )
+        self.sold_reconcile_table.blockSignals(True)
+        try:
+            self.sold_reconcile_table.setRowCount(len(ordered))
+            for row_index, row in enumerate(ordered):
+                sold_price = row.get("final_sold_price")
+                values = (
+                    "",
+                    str(row.get("title") or "—"),
+                    str(row.get("brand") or "—"),
+                    str(row.get("sales_platform") or "기타·미판매"),
+                    f"₩{int(sold_price):,}" if sold_price is not None else "—",
+                    str(row.get("sold_at") or "")[:10] or "—",
+                    str(row.get("bunjang_pid") or "—"),
+                    str(row.get("bunjang_status") or "미등록"),
+                    str(row.get("reconcile_label") or ""),
+                )
+                code = str(row.get("reconcile_code") or "")
+                background = {
+                    "BAND_SOLD_BJ_ACTIVE": QColor(127, 29, 29, 48),
+                    "BJ_HIDDEN_UNSOLD": QColor(180, 83, 9, 52),
+                }.get(code)
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if background is not None:
+                        item.setBackground(background)
+                    if column == 0:
+                        item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled
+                            | Qt.ItemFlag.ItemIsUserCheckable
+                        )
+                        item.setCheckState(Qt.CheckState.Unchecked)
+                        item.setData(Qt.ItemDataRole.UserRole, str(row["sku_id"]))
+                    if column == 4:
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight
+                            | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    self.sold_reconcile_table.setItem(row_index, column, item)
+                self.sold_reconcile_table.setRowHeight(row_index, 30)
+        finally:
+            self.sold_reconcile_table.blockSignals(False)
+
+    def _selected_sold_reconcile_ids(self) -> tuple[str, ...]:
+        selected = []
+        for row in range(self.sold_reconcile_table.rowCount()):
+            checkbox = self.sold_reconcile_table.item(row, 0)
+            if checkbox is not None and checkbox.checkState() == Qt.CheckState.Checked:
+                sku_id = str(checkbox.data(Qt.ItemDataRole.UserRole) or "")
+                if sku_id:
+                    selected.append(sku_id)
+        return tuple(dict.fromkeys(selected))
 
     @staticmethod
     def _band_post_url_key(post_url: object) -> str:
@@ -1546,6 +1952,8 @@ class InventoryMatrixView(QWidget):
     def _refresh_band_session_after_task(self) -> None:
         if self.session_tabs.currentIndex() == 2 and not self._band_scan_rows:
             self._refresh_band_sold_table()
+        elif self.session_tabs.currentIndex() == 3:
+            self._reload_sold_reconcile_tab()
 
     def _add_filter(
         self,
@@ -1609,6 +2017,8 @@ class InventoryMatrixView(QWidget):
         if self._task is not None:
             self._reload_pending = True
             return
+        if self.session_tabs.currentIndex() == 3:
+            self._reload_sold_reconcile_tab()
         filters = self._filters()
         task = _MatrixTask(
             lambda _report: InventoryMatrixRepository(self._db).list_page(
@@ -1724,6 +2134,8 @@ class InventoryMatrixView(QWidget):
             elif not succeeded:
                 QMessageBox.warning(self, "재고 목록 조회 실패", str(result))
             self._update_action_buttons()
+            if self.session_tabs.currentIndex() == 3:
+                self._reload_sold_reconcile_tab()
             if self._reload_pending:
                 self._reload_pending = False
                 self.reload()
