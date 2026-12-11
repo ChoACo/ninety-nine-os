@@ -17,6 +17,9 @@ from nnos.config.paths import StorageConfig, default_app_root
 
 _DEFAULT_SERVICE = "NinetyNineOS"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
+# Only shared API credentials may be resolved from the fallback store. Shop
+# preferences such as ``studio_watermark`` must never leak between profiles.
+_SHARED_FALLBACK_SUFFIXES = ("_api_key",)
 
 
 class SecureStoreError(RuntimeError):
@@ -116,13 +119,27 @@ class SecureStore:
         path: str | Path | None = None,
         *,
         service: str = _DEFAULT_SERVICE,
+        fallback_path: str | Path | None = None,
     ) -> None:
         self.path = (
             Path(path).expanduser().resolve(strict=False)
             if path is not None
             else default_secure_store_path()
         )
+        self._service = service
         self._entropy = f"{service}:v1".encode()
+        fallback = (
+            Path(fallback_path).expanduser().resolve(strict=False)
+            if fallback_path is not None
+            else None
+        )
+        # The fallback store is read-only: writes always stay in ``self.path``.
+        # Guard against a profile that points at the master file itself.
+        self._fallback = (
+            SecureStore(fallback, service=service)
+            if fallback is not None and fallback != self.path
+            else None
+        )
         # UI, settings, and channel clients may own separate instances of the
         # same file, so the lock is process-wide rather than per-instance.
         self._lock = self._process_lock
@@ -178,8 +195,13 @@ class SecureStore:
             self._write(values)
 
     def get(self, name: str) -> str:
+        key = str(name).strip()
         with self._lock:
-            encoded = self._read().get(str(name).strip(), "")
+            encoded = self._read().get(key, "")
+        if not encoded and self._fallback is not None and key.casefold().endswith(
+            _SHARED_FALLBACK_SUFFIXES
+        ):
+            return self._fallback.get(key)
         if not encoded:
             return ""
         try:

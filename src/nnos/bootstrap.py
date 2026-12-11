@@ -196,6 +196,8 @@ class NnosRuntime(
     lookbook_client: OpenRouterLookbookClient | None = None
     studio_background_preset: str = "AUTO"
     studio_watermark: bool = True
+    plain_description: bool = False
+    force_disable_watermark: bool = False
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
     retail_price_provider: RetailPriceProvider | None = None
@@ -255,7 +257,10 @@ class NnosRuntime(
         preset = str(preferences.get("background_preset", "AUTO")).upper()
         if preset in {"AUTO", "EDITORIAL_OFFWHITE", "SOFT_COOL_GRAY", "WARM_STONE", "PURE_WHITE"}:
             self.studio_background_preset = preset
-        self.studio_watermark = bool(preferences.get("watermark", True))
+        if self.force_disable_watermark:
+            self.studio_watermark = False
+        else:
+            self.studio_watermark = bool(preferences.get("watermark", True))
 
     def _media_vault_dir(self) -> Path:
         storage = getattr(self, "storage", None)
@@ -371,8 +376,20 @@ class NnosRuntime(
         return self.catchup_scheduler.run_catchup_cycle(wake_reason)
 
 
-def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
-    """Build one coherent runtime graph, with no browser or model loaded eagerly."""
+def build_runtime(
+    storage_config: StorageConfig | None = None,
+    *,
+    plain_description: bool = False,
+    force_disable_watermark: bool = False,
+    shared_secrets_path: Path | None = None,
+) -> NnosRuntime:
+    """Build one coherent runtime graph, with no browser or model loaded eagerly.
+
+    ``plain_description`` and ``force_disable_watermark`` are per-instance store
+    policies so an isolated shop can coexist in the same process without
+    mutating global environment variables. ``shared_secrets_path`` enables
+    read-only API-key fallback to the master secret store.
+    """
     storage = storage_config or StorageConfig.load()
     storage.ensure_directories()
     apply_model_cache_environment(storage)
@@ -474,7 +491,10 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             lambda: scheduler.run_catchup_cycle(PowerEvent.RESUMED_FROM_SLEEP),
             name="wake_catchup_scheduler",
         )
-        secure_store = SecureStore(default_secure_store_path(storage))
+        secure_store = SecureStore(
+            default_secure_store_path(storage),
+            fallback_path=shared_secrets_path,
+        )
         api_key = (
             os.environ.get("OPENROUTER_API_KEY", "").strip()
             or secure_store.get("openrouter_api_key")
@@ -531,7 +551,13 @@ def build_runtime(storage_config: StorageConfig | None = None) -> NnosRuntime:
             openrouter_client=openrouter,
             lookbook_client=OpenRouterLookbookClient(api_key) if api_key else None,
             studio_background_preset=secure_store.get("studio_background_preset") or "AUTO",
-            studio_watermark=secure_store.get("studio_watermark") != "false",
+            studio_watermark=(
+                False
+                if force_disable_watermark
+                else secure_store.get("studio_watermark") != "false"
+            ),
+            plain_description=plain_description,
+            force_disable_watermark=force_disable_watermark,
             fal_vton_backend=fal_backend,
             use_local_siglip=use_local_siglip,
             bunjang_price_client=market_price_client,

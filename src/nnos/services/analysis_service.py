@@ -1753,6 +1753,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 styling_comment=data.get("styling", ""),
                 vintage_tier=vintage_tier,
                 vintage_signals=vintage_signals,
+                plain_mode=getattr(self, "plain_description", False),
             )
             fields: dict[str, object] = {
                 "title": title,
