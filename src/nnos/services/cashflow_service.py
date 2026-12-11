@@ -2434,6 +2434,19 @@ class CashflowServiceMixin(RuntimeServiceMixin):
     def update_cashflow_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
 
+    def set_band_comment_permission(
+        self, target_label: str, *, background: bool = False
+    ) -> dict[str, Any]:
+        """Change Damine account 1's band-wide comment permission."""
+        from nnos.channels.band.shell_bridge import ShellBandBridge
+
+        bridge = ShellBandBridge(
+            self.storage, self.db, getattr(self, "channel_registry", None)
+        )
+        return bridge.set_comment_permission(
+            target_label, account_id="default", background=background
+        )
+
     def learn_band_market_history(
         self,
         *,

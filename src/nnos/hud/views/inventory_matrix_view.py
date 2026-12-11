@@ -456,15 +456,22 @@ class InventoryMatrixView(QWidget):
     open_integrated_requested = pyqtSignal(str, arguments=())
     optimization_requested = pyqtSignal(arguments=())
     skus_changed = pyqtSignal(object, arguments=())
+    status_message = pyqtSignal(str, arguments=())
     task_progress = pyqtSignal(int, int, str, arguments=())
     task_finished = pyqtSignal(arguments=())
 
     def __init__(
-        self, db: LedgerDatabase, runtime: object | None = None, parent: QWidget | None = None
+        self,
+        db: LedgerDatabase,
+        runtime: object | None = None,
+        parent: QWidget | None = None,
+        *,
+        store_profile_id: str = "ninety_nine",
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._db = db
         self._runtime = runtime
+        self.store_profile_id = store_profile_id
         self._task: _MatrixTask | None = None
         self._task_action = ""
         self._reload_pending = False
@@ -473,6 +480,7 @@ class InventoryMatrixView(QWidget):
         self._sort_by = "listed_at"
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
+        self._damine_only_buttons: list[QPushButton] = []
         self._band_scan_rows: list[dict[str, Any]] = []
         self._band_all_rows: list[dict[str, Any]] = []
         self._band_date_filter = ""
@@ -724,6 +732,29 @@ class InventoryMatrixView(QWidget):
         layout.setSpacing(8)
 
         controls = QHBoxLayout()
+        damine_only = self.store_profile_id == "damine"
+        self.band_comment_close_button = QPushButton("🔒 댓글 마감 (리더·공동리더)")
+        self.band_comment_close_button.setToolTip(
+            "다미네 계정 1의 밴드 댓글 쓰기 권한을 리더·공동리더로 전환합니다."
+        )
+        self.band_comment_close_button.clicked.connect(
+            lambda: self._run_band_comment_permission("리더와 공동리더")
+        )
+        self.band_comment_open_button = QPushButton("🔓 댓글 열기 (모든 멤버)")
+        self.band_comment_open_button.setToolTip(
+            "다미네 계정 1의 밴드 댓글 쓰기 권한을 모든 멤버로 전환합니다."
+        )
+        self.band_comment_open_button.clicked.connect(
+            lambda: self._run_band_comment_permission("모든 멤버")
+        )
+        self._damine_only_buttons = [
+            self.band_comment_close_button,
+            self.band_comment_open_button,
+        ]
+        for button in self._damine_only_buttons:
+            button.setVisible(damine_only)
+            button.setEnabled(damine_only)
+            controls.addWidget(button)
         self.band_blind_checkbox = QCheckBox("블라인드(숨김) 실행")
         self.band_blind_checkbox.setChecked(False)
         self.band_blind_checkbox.setToolTip(
@@ -743,6 +774,12 @@ class InventoryMatrixView(QWidget):
         self.band_refresh_button = QPushButton("🔄 새로고침")
         self.band_refresh_button.clicked.connect(self._refresh_band_sold_table)
         controls.addWidget(self.band_refresh_button)
+        self.band_permission_status_label = QLabel("")
+        self.band_permission_status_label.setStyleSheet(
+            f"color: {MUTED}; font-size: 11px;"
+        )
+        self.band_permission_status_label.setVisible(damine_only)
+        controls.addWidget(self.band_permission_status_label)
         controls.addStretch(1)
         layout.addLayout(controls)
 
@@ -1189,6 +1226,35 @@ class InventoryMatrixView(QWidget):
             "band_scan",
         )
 
+    def _run_band_comment_permission(self, target_label: str) -> None:
+        """Immediately switch the Damine Band comment permission."""
+        if self.store_profile_id != "damine":
+            return
+        if self._task is not None:
+            QMessageBox.information(
+                self, "작업 진행 중", "현재 작업이 끝난 뒤 다시 시도해 주세요."
+            )
+            return
+        command = self._command("set_band_comment_permission")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "밴드 댓글 권한 서비스가 연결되지 않았습니다."
+            )
+            return
+        background = self.band_blind_checkbox.isChecked()
+        mode = "블라인드" if background else "크롬 표시"
+        title = f"밴드 댓글 권한 변경 중… ({target_label} · {mode})"
+        self.band_permission_status_label.setText(title)
+        self.progress.setFormat(title)
+        self.task_progress.emit(0, 0, title)
+        self._start_task(
+            _MatrixTask(
+                lambda _report: command(target_label, background=background),
+                self,
+            ),
+            "band_permission",
+        )
+
     def _confirm_selected_band_sales(self) -> None:
         selected: list[SimpleNamespace] = []
         for row in range(self.band_sold_table.rowCount()):
@@ -1354,6 +1420,25 @@ class InventoryMatrixView(QWidget):
             self._apply_band_scan_result(result)
             self.task_finished.emit()
             return
+        if action == "band_permission":
+            self._update_action_buttons()
+            self.progress.setVisible(False)
+            self.task_finished.emit()
+            if not succeeded:
+                message = f"밴드 댓글 권한 변경 실패: {result}"
+                self.band_permission_status_label.setText(message)
+                self.status_message.emit(message)
+                QMessageBox.warning(self, "밴드 댓글 권한 변경 실패", str(result))
+                return
+            payload = result if isinstance(result, dict) else {}
+            permission = str(payload.get("permission") or "")
+            if payload.get("already_set"):
+                message = f"이미 {permission} 상태입니다 · 변경 없음"
+            else:
+                message = f"댓글 권한 변경 완료 · {permission}"
+            self.band_permission_status_label.setText(message)
+            self.status_message.emit(message)
+            return
         if action != "load":
             self.task_finished.emit()
         if action == "load":
@@ -1510,6 +1595,8 @@ class InventoryMatrixView(QWidget):
             button = getattr(self, name, None)
             if button is not None:
                 button.setEnabled(idle)
+        for button in self._damine_only_buttons:
+            button.setEnabled(self.store_profile_id == "damine" and idle)
 
     def refresh_sku_ids(self, sku_ids: Sequence[str]) -> None:
         """Refresh only the rows touched by one local ledger event."""

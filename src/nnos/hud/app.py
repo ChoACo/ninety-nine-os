@@ -6,8 +6,9 @@ import argparse
 import os
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +36,8 @@ from nnos.config.store_profiles import (
     get_store_profiles,
     initialize_store_profile,
 )
-from nnos.domain.entities import SoldTransitionCommand, kst_now
-from nnos.domain.enums import ChannelCode
+from nnos.domain.entities import KST, SoldTransitionCommand, kst_now
+from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
     ERROR,
@@ -60,13 +61,13 @@ from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
 from nnos.hud.widgets.mini_hud_overlay import MiniHudOverlay
+from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
-from nnos.services.cashflow_service import pending_band_daily_sync_slot
 from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
@@ -128,6 +129,40 @@ class _RuntimeTask(QThread):
             self.completed.emit(True, result)
 
 
+DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
+DAMINE_BAND_COMMENT_OPEN_KEY = "damine_band_comment_open_2130"
+BAND_PERMISSION_LEADERS = "리더와 공동리더"
+BAND_PERMISSION_ALL_MEMBERS = "모든 멤버"
+
+
+def damine_band_comment_slot(
+    now_kst: datetime,
+    completed_dates: Mapping[str, str],
+) -> tuple[str, str] | None:
+    """Return the due Damine comment-permission checkpoint for ``now_kst``.
+
+    The 21:00~21:29 KST window closes comments to leaders only; the
+    21:30~23:59 window reopens them to every member.  A checkpoint already
+    holding today's ``YYYY-MM-DD`` suppresses the second run.
+    """
+    now = (
+        now_kst.replace(tzinfo=KST)
+        if now_kst.tzinfo is None
+        else now_kst.astimezone(KST)
+    )
+    today = now.date().isoformat()
+    current = now.time()
+    if time(21, 0) <= current < time(21, 30):
+        if str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") != today:
+            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS
+        return None
+    if current >= time(21, 30):
+        if str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") != today:
+            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS
+        return None
+    return None
+
+
 class MissionControlWindow(QMainWindow):
     """Slim master bar and three focused mission-control screens."""
 
@@ -148,6 +183,7 @@ class MissionControlWindow(QMainWindow):
         show_intake_tab: bool = False,
         prewarm_cdp: bool = False,
         shared_secrets_path: Path | None = None,
+        store_profile_id: str = "ninety_nine",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
@@ -155,6 +191,7 @@ class MissionControlWindow(QMainWindow):
         self.resize(1440, 820)
         self._runtime = runtime
         self._db = db
+        self.store_profile_id = store_profile_id
         self._uow = LedgerUnitOfWork(db)
         self._outbox = OutboxRepository(db)
         self._catchup_command = catchup_command
@@ -166,7 +203,7 @@ class MissionControlWindow(QMainWindow):
         self._session_visible = False
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
-        self._band_daily_running = False
+        self._band_permission_task: _RuntimeTask | None = None
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self._latest_snapshot: MissionControlSnapshot | None = None
@@ -188,7 +225,9 @@ class MissionControlWindow(QMainWindow):
         workspace_layout.addWidget(self.sidebar)
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
-        self.inventory_matrix = InventoryMatrixView(db, runtime)
+        self.inventory_matrix = InventoryMatrixView(
+            db, runtime, store_profile_id=store_profile_id
+        )
         effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
         secure_store = SecureStore(
             default_secure_store_path(effective_storage),
@@ -312,6 +351,7 @@ class MissionControlWindow(QMainWindow):
         self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
         self.inventory_matrix.optimization_requested.connect(lambda: self._select_view(6))
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
+        self.inventory_matrix.status_message.connect(self._show_error)
         self.studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
@@ -321,7 +361,6 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
-        self.cashflow.task_finished.connect(self._clear_band_daily_running)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
@@ -361,11 +400,14 @@ class MissionControlWindow(QMainWindow):
         self._auto_sync_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._auto_sync_timer.timeout.connect(self._run_auto_sync)
         self._configure_auto_sync(*self.dashboard.auto_sync_settings)
-        self._band_daily_check_timer = QTimer(self)
-        self._band_daily_check_timer.setInterval(60_000)
-        self._band_daily_check_timer.timeout.connect(self._check_band_daily_sync)
-        self._band_daily_check_timer.start()
-        QTimer.singleShot(10_000, self._check_band_daily_sync)
+        self._damine_comment_timer: QTimer | None = None
+        if self.store_profile_id == "damine":
+            self._damine_comment_timer = QTimer(self)
+            self._damine_comment_timer.setInterval(30_000)
+            self._damine_comment_timer.timeout.connect(
+                self._run_damine_band_comment_schedule
+            )
+            self._damine_comment_timer.start()
         self.view_model.refresh()
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
@@ -570,6 +612,7 @@ class MissionControlWindow(QMainWindow):
             or self.optimization.has_running_task()
             or (cashflow is not None and cashflow.has_running_task())
             or bunjang_task is not None
+            or self._band_permission_task is not None
         )
 
     def _refresh_matrix_if_idle(self) -> None:
@@ -917,29 +960,98 @@ class MissionControlWindow(QMainWindow):
         task.finished.connect(task.deleteLater)
         task.start()
 
-    def _check_band_daily_sync(self) -> None:
-        """Start the one-shot 21:30 KST slot or its single catch-up run."""
-        if self._runtime is None or self._band_daily_running or self._bunjang_task is not None:
-            return
-        if self.cashflow.has_running_task():
-            return
-        try:
-            with self._db.read_connection() as conn:
-                row = conn.execute(
-                    "SELECT last_planned_for_date FROM scheduler_checkpoints WHERE task_key = ?;",
-                    ("band_daily_sync_2130",),
-                ).fetchone()
-            last_completed = str(row["last_planned_for_date"] or "") if row else ""
-            if pending_band_daily_sync_slot(kst_now(), last_completed) is None:
-                return
-            self._band_daily_running = True
-            self.cashflow.run_band_daily_sync_and_learn(manual=False)
-        except Exception as exc:
-            self._band_daily_running = False
-            self._show_error(f"밴드 일일 동기화 시작 실패: {exc}")
+    def _band_comment_completed_dates(self) -> dict[str, str]:
+        """Read today's checkpoint dates for the Damine comment schedule."""
+        repository = CheckpointRepository(self._db)
+        completed: dict[str, str] = {}
+        for key in (DAMINE_BAND_COMMENT_CLOSE_KEY, DAMINE_BAND_COMMENT_OPEN_KEY):
+            checkpoint = repository.get_checkpoint(key)
+            if checkpoint is not None and checkpoint.last_planned_for_date:
+                completed[key] = str(checkpoint.last_planned_for_date)
+        return completed
 
-    def _clear_band_daily_running(self) -> None:
-        self._band_daily_running = False
+    def _run_damine_band_comment_schedule(self) -> None:
+        """Run the 21:00 close / 21:30 reopen once per KST day."""
+        if self.store_profile_id != "damine" or self._runtime is None:
+            return
+        if self._band_permission_task is not None:
+            return
+        cashflow = getattr(self, "cashflow", None)
+        if (
+            self._bunjang_task is not None
+            or self.inventory_matrix.has_running_task()
+            or (cashflow is not None and cashflow.has_running_task())
+        ):
+            return
+        due = damine_band_comment_slot(
+            kst_now(), self._band_comment_completed_dates()
+        )
+        if due is None:
+            return
+        checkpoint_key, target_label = due
+        command = getattr(self._runtime, "set_band_comment_permission", None)
+        if not callable(command):
+            return
+        task = _RuntimeTask(
+            lambda _report: command(target_label, background=True),
+            self,
+            f"밴드 댓글 권한 자동 변경 · {target_label}",
+        )
+        self._band_permission_task = task
+        task.completed.connect(
+            partial(
+                self._finish_damine_band_comment_task,
+                checkpoint_key,
+                target_label,
+            )
+        )
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_damine_band_comment_task(
+        self,
+        checkpoint_key: str,
+        target_label: str,
+        succeeded: bool,
+        result: object,
+    ) -> None:
+        """Persist today's checkpoint and surface the automatic result."""
+        self._band_permission_task = None
+        now = kst_now()
+        detail: dict[str, Any] = {"permission": target_label}
+        if succeeded and isinstance(result, dict):
+            detail["changed"] = bool(result.get("changed"))
+            detail["already_set"] = bool(result.get("already_set"))
+        elif not succeeded:
+            detail["error"] = str(result)
+        try:
+            CheckpointRepository(self._db).upsert_checkpoint(
+                checkpoint_key,
+                status=(
+                    SchedulerTaskStatus.SUCCEEDED
+                    if succeeded
+                    else SchedulerTaskStatus.FAILED
+                ),
+                last_planned_for_date=now.date().isoformat(),
+                last_started_at=now.isoformat(timespec="seconds"),
+                last_succeeded_at=(
+                    now.isoformat(timespec="seconds") if succeeded else None
+                ),
+                detail=detail,
+            )
+        except Exception as exc:
+            self._show_error(f"밴드 댓글 권한 체크포인트 저장 실패: {exc}")
+        if not succeeded:
+            self._show_error(f"밴드 댓글 권한 자동 변경 실패: {result}")
+            return
+        already_set = isinstance(result, dict) and bool(result.get("already_set"))
+        message = (
+            f"밴드 댓글 권한 이미 {target_label} · 변경 없음"
+            if already_set
+            else f"밴드 댓글 권한 자동 변경 완료 · {target_label}"
+        )
+        self.inventory_matrix.band_permission_status_label.setText(message)
+        self._show_error(message)
 
     def _finish_auto_sync(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
@@ -1255,6 +1367,8 @@ class MissionControlWindow(QMainWindow):
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
         self._auto_sync_timer.stop()
+        if self._damine_comment_timer is not None:
+            self._damine_comment_timer.stop()
         self.mini_hud.close()
         self.view_model.close()
         if self._shutdown_command is not None:
@@ -1408,6 +1522,7 @@ class MultiStoreShellWindow(QMainWindow):
             storage=storage,
             shared_secrets_path=profile.shared_secrets_path,
             prewarm_cdp=self._prewarm_cdp,
+            store_profile_id=profile_id,
         )
         window.setWindowFlags(Qt.WindowType.Widget)
         window.setWindowTitle(_STORE_TITLES[profile_id])

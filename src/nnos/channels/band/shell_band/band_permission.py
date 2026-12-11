@@ -1,0 +1,195 @@
+"""BAND member-permission controls for the band-wide comment board."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .band_session import BandSession, acquire_band_page
+
+MEMBER_PERMISSION_URL = "https://www.band.us/band/72376285/setting/member-permission"
+LEADER_ONLY_PERMISSION = "리더와 공동리더"
+ALL_MEMBERS_PERMISSION = "모든 멤버"
+ALLOWED_COMMENT_PERMISSIONS: tuple[str, ...] = (
+    LEADER_ONLY_PERMISSION,
+    ALL_MEMBERS_PERMISSION,
+)
+
+_COMMENT_LABEL = "댓글 쓰기"
+_SECTION_LABEL = "콘텐츠 생성 권한"
+_CHANGE_LABEL = "변경"
+_CONFIRM_LABEL = "확인"
+_CANCEL_LABEL = "취소"
+
+
+def _permission_scope(page: Any) -> Any:
+    """Return the ``콘텐츠 생성 권한`` section when the page exposes one."""
+    headings = page.get_by_text(_SECTION_LABEL, exact=True)
+    if headings.count() == 0:
+        headings = page.get_by_text(_SECTION_LABEL, exact=False)
+    if headings.count() == 0:
+        return page
+    section = headings.first.locator(
+        f"xpath=ancestor::*[.//*[normalize-space(.)='{_COMMENT_LABEL}']][1]"
+    )
+    return section if section.count() else page
+
+
+def _comment_permission_row(page: Any) -> Any:
+    """Locate the ``댓글 쓰기`` row that owns the ``변경`` button."""
+    scope = _permission_scope(page)
+    labels = scope.get_by_text(_COMMENT_LABEL, exact=True)
+    if labels.count() == 0:
+        labels = page.get_by_text(_COMMENT_LABEL, exact=True)
+    for index in range(labels.count()):
+        row = labels.nth(index).locator(
+            f"xpath=ancestor::*[.//button[normalize-space(.)='{_CHANGE_LABEL}']][1]"
+        )
+        if row.count():
+            return row
+    raise RuntimeError(
+        "밴드 멤버 권한 페이지에서 '댓글 쓰기' 변경 행을 찾지 못했습니다. "
+        "로그인 상태와 밴드 관리자 권한을 확인해 주세요."
+    )
+
+
+def _permission_dialog(page: Any) -> Any:
+    """Wait for the ``댓글 쓰기`` permission modal and return it."""
+    dialogs = page.get_by_role("dialog").filter(has_text=_COMMENT_LABEL)
+    if dialogs.count() == 0:
+        dialogs = page.get_by_role("dialog")
+    if dialogs.count() == 0:
+        raise RuntimeError("댓글 쓰기 권한 설정 모달을 찾지 못했습니다.")
+    dialog = dialogs.last
+    dialog.wait_for(state="visible")
+    return dialog
+
+
+def _permission_option(dialog: Any, target_label: str) -> Any:
+    """Return the radio control for ``target_label`` inside the modal."""
+    candidates = (
+        dialog.get_by_role("radio", name=target_label, exact=True),
+        dialog.get_by_label(target_label, exact=True),
+        dialog.get_by_role("radio", name=target_label),
+        dialog.get_by_text(target_label, exact=True),
+    )
+    for candidate in candidates:
+        if candidate.count() == 0:
+            continue
+        option = candidate.first
+        radio = option.locator(
+            "xpath=ancestor-or-self::*[@role='radio' or @type='radio'][1]"
+        )
+        return radio.first if radio.count() else option
+    raise RuntimeError(f"댓글 쓰기 권한 옵션을 찾지 못했습니다: {target_label}")
+
+
+def _is_selected(option: Any) -> bool:
+    try:
+        return bool(option.is_checked())
+    except Exception:
+        return str(option.get_attribute("aria-checked") or "").lower() == "true"
+
+
+def _select_option(option: Any) -> None:
+    try:
+        role = str(option.get_attribute("role") or "")
+        kind = str(option.get_attribute("type") or "")
+        if role == "radio" or kind == "radio":
+            option.check()
+            return
+    except Exception:
+        pass
+    try:
+        option.click()
+    except Exception:
+        option.click(force=True)
+
+
+def _wait_for_confirm_enabled(page: Any, confirm: Any) -> bool:
+    """Give the modal a moment to enable ``확인`` after selecting an option."""
+    for _ in range(20):
+        try:
+            if confirm.is_enabled():
+                return True
+        except Exception:
+            return False
+        page.wait_for_timeout(100)
+    return False
+
+
+def _wait_for_row_permission(page: Any, target_label: str) -> None:
+    """Confirm the updated permission label is rendered in the row."""
+    for _ in range(20):
+        try:
+            text = _comment_permission_row(page).inner_text()
+        except Exception:
+            text = ""
+        if target_label in text:
+            return
+        page.wait_for_timeout(300)
+    raise RuntimeError(
+        f"밴드 댓글 권한이 '{target_label}'(으)로 반영됐는지 확인하지 못했습니다."
+    )
+
+
+def set_band_comment_permission(
+    session: BandSession,
+    target_label: str,
+    *,
+    background: bool = False,
+) -> dict[str, Any]:
+    """Change account 1's band-wide ``댓글 쓰기`` permission.
+
+    ``target_label`` must be ``리더와 공동리더`` or ``모든 멤버``.  When the
+    requested option is already active the modal's ``확인`` button is disabled;
+    the dialog is cancelled and ``already_set`` is reported instead of forcing
+    a no-op save.
+    """
+    if target_label not in ALLOWED_COMMENT_PERMISSIONS:
+        raise ValueError(
+            "밴드 댓글 권한은 '리더와 공동리더' 또는 '모든 멤버'만 지정할 수 있습니다."
+        )
+    state = session.open(background=background)
+    if not state.get("connected"):
+        raise RuntimeError("밴드 전용 크롬 연결을 확인하지 못했습니다.")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+        context = browser.contexts[0]
+        page = acquire_band_page(context, MEMBER_PERMISSION_URL)
+        page.set_default_timeout(15_000)
+        page.goto(MEMBER_PERMISSION_URL)
+        row = _comment_permission_row(page)
+        row.get_by_role("button", name=_CHANGE_LABEL, exact=True).click()
+        dialog = _permission_dialog(page)
+        confirm = dialog.get_by_role("button", name=_CONFIRM_LABEL, exact=True)
+        cancel = dialog.get_by_role("button", name=_CANCEL_LABEL, exact=True)
+        option = _permission_option(dialog, target_label)
+        if not _is_selected(option):
+            _select_option(option)
+        if not _wait_for_confirm_enabled(page, confirm):
+            cancel.click()
+            dialog.wait_for(state="hidden")
+            return {
+                "changed": False,
+                "already_set": True,
+                "permission": target_label,
+            }
+        confirm.click()
+        dialog.wait_for(state="hidden")
+        _wait_for_row_permission(page, target_label)
+        return {
+            "changed": True,
+            "already_set": False,
+            "permission": target_label,
+        }
+
+
+__all__ = [
+    "ALLOWED_COMMENT_PERMISSIONS",
+    "ALL_MEMBERS_PERMISSION",
+    "LEADER_ONLY_PERMISSION",
+    "MEMBER_PERMISSION_URL",
+    "set_band_comment_permission",
+]

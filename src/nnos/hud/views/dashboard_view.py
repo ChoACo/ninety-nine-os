@@ -254,10 +254,11 @@ class DashboardView(QWidget):
         )
         operations_layout.addLayout(buttons)
         auto_sync_row = QHBoxLayout()
-        self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화 (30분)")
-        self.auto_sync_toggle.setChecked(True)
+        self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화 (꺼짐)")
+        self.auto_sync_toggle.setChecked(False)
         self.auto_sync_toggle.setToolTip(
-            "30분마다 번개 판매·리스트를 백그라운드에서 자동 동기화합니다."
+            "기본은 수동 전용입니다. 체크하면 선택한 주기마다 번개 판매·리스트를 "
+            "백그라운드에서 자동 동기화합니다."
         )
         auto_sync_row.addWidget(self.auto_sync_toggle)
         self.auto_sync_interval = QComboBox()
@@ -269,6 +270,7 @@ class DashboardView(QWidget):
         ):
             self.auto_sync_interval.addItem(interval_label, interval_minutes)
         self.auto_sync_interval.setCurrentIndex(1)
+        self.auto_sync_interval.setEnabled(False)
         auto_sync_row.addWidget(self.auto_sync_interval)
         self.auto_sync_status = QLabel("마지막 자동 동기화 — · 다음 예정 —")
         self.auto_sync_status.setStyleSheet(f"color: {MUTED}; font-size: 11px;")

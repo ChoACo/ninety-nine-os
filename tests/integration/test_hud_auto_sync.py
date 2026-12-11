@@ -25,6 +25,7 @@ def test_auto_sync_skips_silently_while_another_bunjang_task_runs(
     runtime = _FakeRuntime()
     window._runtime = runtime  # type: ignore[assignment]
     window._bunjang_task = object()  # type: ignore[assignment]
+    window.dashboard.auto_sync_toggle.setChecked(True)
 
     window._run_auto_sync()
 
@@ -41,6 +42,7 @@ def test_auto_sync_runs_async_when_idle_and_refreshes_views(
     window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
     runtime = _FakeRuntime()
     window._runtime = runtime  # type: ignore[assignment]
+    window.dashboard.auto_sync_toggle.setChecked(True)
 
     window._run_auto_sync()
     assert window._bunjang_task is not None

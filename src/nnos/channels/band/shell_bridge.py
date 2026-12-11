@@ -14,6 +14,7 @@ from nnos.channels.band.shell_band.band_accounts import BandAccounts
 from nnos.channels.band.shell_band.band_batch import BandBatch
 from nnos.channels.band.shell_band.band_inventory import BandInventoryStore
 from nnos.channels.band.shell_band.band_jobs import BandJob
+from nnos.channels.band.shell_band.band_permission import set_band_comment_permission
 from nnos.channels.band.shell_band.band_publisher import BandPublisher
 from nnos.channels.band.shell_band.band_sold_scanner import BandSoldScanner
 from nnos.channels.band.staging_media import BandStagingMedia, cleanup_staging_for_paths
@@ -280,6 +281,24 @@ class ShellBandBridge:
             "messages": messages,
             "account_order": ("default", "slot2"),
         }
+
+    def set_comment_permission(
+        self,
+        target_label: str,
+        *,
+        account_id: str = "default",
+        background: bool = False,
+    ) -> dict[str, Any]:
+        """Change one account's band-wide comment-writing permission."""
+        account = next(
+            (item for item in self.accounts_store.load() if item.id == account_id), None
+        )
+        if account is None:
+            raise RuntimeError(f"밴드 계정 프로필을 찾을 수 없습니다: {account_id}")
+        session = self.accounts_store.session(account)
+        return set_band_comment_permission(
+            session, target_label, background=background
+        )
 
     def account_status(self, account_slot: int) -> str:
         """Report whether the shared shell profile currently has a CDP session."""
