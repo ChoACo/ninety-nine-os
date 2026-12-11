@@ -169,6 +169,19 @@ from nnos.transports.web_cdp import (
 )
 
 
+def _profile_has_cookies(profile_dir: object) -> bool:
+    if not isinstance(profile_dir, (str, Path)):
+        return False
+    profile = Path(profile_dir)
+    return any(
+        path.is_file()
+        for path in (
+            profile / "Default" / "Network" / "Cookies",
+            profile / "Default" / "Cookies",
+        )
+    )
+
+
 @dataclass(slots=True)
 class NnosRuntime(
     BunjangServiceMixin,
@@ -192,11 +205,13 @@ class NnosRuntime(
     catchup_scheduler: WakeCatchUpScheduler
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
+    secure_store: SecureStore | None = None
     fal_vton_backend: FalFashnVtonBackend | None = None
     lookbook_client: OpenRouterLookbookClient | None = None
     studio_background_preset: str = "AUTO"
     studio_watermark: bool = True
     plain_description: bool = False
+    chrome_background_mode: bool = False
     force_disable_watermark: bool = False
     use_local_siglip: bool = False
     bunjang_price_client: BunjangMarketPriceClient | None = None
@@ -218,12 +233,35 @@ class NnosRuntime(
         transport = adapter.transport
         health = transport.check_transport()
         if status_only:
-            return "로그인됨 · 전용 Chrome 연결" if health.connected else "로그인 필요"
+            if health.connected:
+                return "로그인됨 · 전용 Chrome 실행 중"
+            profile_dir = getattr(transport, "profile_dir", None)
+            has_cookies = _profile_has_cookies(profile_dir)
+            timestamp = self._secure_store().get(
+                f"session_verified:{channel}:{account_id}"
+            )
+            if timestamp and has_cookies:
+                return f"로그인됨 ({timestamp})"
+            if has_cookies:
+                return "세션 저장됨 (작업 시 자동 로그인)"
+            return "로그인 필요"
         if not isinstance(transport, WebCDPTransport):
             raise RuntimeError("이 채널은 전용 WebCDP Chrome 로그인을 지원하지 않습니다.")
         opened = transport.open(background=False)
         transport.bring_to_foreground()
         return "전용 Chrome 로그인 창 열림" if opened.connected else "연결 확인 필요"
+
+    def _secure_store(self) -> SecureStore:
+        if self.secure_store is None:
+            return SecureStore(default_secure_store_path(self.storage))
+        return self.secure_store
+
+    def mark_channel_session_verified(self, channel: str, account: str) -> None:
+        """Record the most recent successful channel-session verification time."""
+        timestamp = datetime.now(KST).strftime("%m-%d %H:%M")
+        self._secure_store().set(
+            f"session_verified:{channel}:{account}", timestamp
+        )
 
     def scan_and_mark_sold(
         self,
@@ -549,6 +587,7 @@ def build_runtime(
             catchup_scheduler=scheduler,
             intake_pipeline=intake,
             openrouter_client=openrouter,
+            secure_store=secure_store,
             lookbook_client=OpenRouterLookbookClient(api_key) if api_key else None,
             studio_background_preset=secure_store.get("studio_background_preset") or "AUTO",
             studio_watermark=(
@@ -557,6 +596,9 @@ def build_runtime(
                 else secure_store.get("studio_watermark") != "false"
             ),
             plain_description=plain_description,
+            chrome_background_mode=(
+                secure_store.get("chrome_background_mode") == "true"
+            ),
             force_disable_watermark=force_disable_watermark,
             fal_vton_backend=fal_backend,
             use_local_siglip=use_local_siglip,

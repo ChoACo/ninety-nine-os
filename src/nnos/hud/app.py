@@ -285,6 +285,13 @@ class MissionControlWindow(QMainWindow):
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
         )
+        if runtime is not None:
+            runtime.chrome_background_mode = (
+                secure_store.get("chrome_background_mode") == "true"
+            )
+            self.settings.chrome_background_changed.connect(
+                lambda enabled: setattr(runtime, "chrome_background_mode", enabled)
+            )
         if runtime is not None and bool(
             getattr(runtime, "force_disable_watermark", False)
         ):

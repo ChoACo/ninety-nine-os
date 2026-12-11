@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -33,7 +34,6 @@ AiCacheClearCommand = Callable[[], dict[str, int]]
 
 _CHANNELS = (
     ("bunjang", "default", "번개장터 로그인"),
-    ("fruits", "default", "후루츠패밀리 로그인"),
     ("band", "default", "네이버밴드 계정 1 로그인"),
     ("band", "slot2", "네이버밴드 계정 2 로그인"),
 )
@@ -48,6 +48,7 @@ class SettingsView(QWidget):
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
     studio_settings_saved = pyqtSignal(object, arguments=())
+    chrome_background_changed = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -66,9 +67,17 @@ class SettingsView(QWidget):
         self._login_command = login_command
         self._reset_ledger_command = reset_ledger_command
         self._clear_ai_cache_command = clear_ai_cache_command
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        root = QVBoxLayout(content)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(14)
+        outer.addWidget(self.scroll_area)
+        self.scroll_area.setWidget(content)
 
         key_card = QFrame()
         key_card.setObjectName("card")
@@ -112,7 +121,12 @@ class SettingsView(QWidget):
         login_card = QFrame()
         login_card.setObjectName("card")
         login_layout = QVBoxLayout(login_card)
-        login_layout.addWidget(QLabel("채널별 전용 Chrome 로그인"))
+        login_header = QHBoxLayout()
+        login_header.addWidget(QLabel("채널별 전용 Chrome 로그인"), 1)
+        self.refresh_login_status_button = QPushButton("🔄 로그인 상태 새로고침")
+        self.refresh_login_status_button.clicked.connect(self._refresh_login_statuses)
+        login_header.addWidget(self.refresh_login_status_button)
+        login_layout.addLayout(login_header)
         self.login_status: dict[tuple[str, str], QLabel] = {}
         for channel, account, label in _CHANNELS:
             row = QHBoxLayout()
@@ -125,6 +139,14 @@ class SettingsView(QWidget):
             self.login_status[(channel, account)] = status
             row.addWidget(status, 1)
             login_layout.addLayout(row)
+        self.chrome_background_checkbox = QCheckBox(
+            "크롬 백그라운드(창 숨김) 실행 · 로그인 버튼 클릭 시에는 창 표시"
+        )
+        self.chrome_background_checkbox.setChecked(
+            self._secure_store.get("chrome_background_mode") == "true"
+        )
+        self.chrome_background_checkbox.toggled.connect(self._save_chrome_background_mode)
+        login_layout.addWidget(self.chrome_background_checkbox)
         root.addWidget(login_card)
 
         config_card = QFrame()
@@ -134,6 +156,7 @@ class SettingsView(QWidget):
         form = QFormLayout()
         self.band_price_table = QPlainTextEdit()
         self.band_price_table.setPlaceholderText("밴드 고정 가격표를 줄마다 입력")
+        self.band_price_table.setMinimumHeight(72)
         self.band_price_table.setMaximumHeight(90)
         form.addRow("고정 가격표", self.band_price_table)
         self.luxury_brands = QLineEdit()
@@ -253,6 +276,8 @@ class SettingsView(QWidget):
                 self.open_vton_templates_button,
             ):
                 widget.setVisible(False)
+        for button in self.findChildren(QPushButton):
+            button.setMinimumHeight(34)
 
     def _choose_bunjang_recovery_folder(self) -> None:
         default_folder = Path.home() / "Desktop" / "bunjang_photo_recovery"
@@ -402,6 +427,19 @@ class SettingsView(QWidget):
             return self._login_command(channel, f"status:{account}")
         except Exception:
             return "연결 안 됨"
+
+    def _refresh_login_statuses(self) -> None:
+        for channel, account, _label in _CHANNELS:
+            self.login_status[(channel, account)].setText(
+                self._initial_login_status(channel, account)
+            )
+
+    def _save_chrome_background_mode(self, enabled: bool) -> None:
+        try:
+            self._secure_store.set("chrome_background_mode", "true" if enabled else "false")
+            self.chrome_background_changed.emit(enabled)
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _login(self, channel: str, account: str) -> None:
         status = self.login_status[(channel, account)]

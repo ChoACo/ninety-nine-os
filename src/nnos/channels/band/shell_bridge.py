@@ -19,6 +19,7 @@ from nnos.channels.band.shell_band.band_publisher import BandPublisher
 from nnos.channels.band.shell_band.band_sold_scanner import BandSoldScanner
 from nnos.channels.band.staging_media import BandStagingMedia, cleanup_staging_for_paths
 from nnos.config.paths import StorageConfig
+from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.entities import KST
 from nnos.domain.enums import BandRotationStatus, ChannelCode, ListingStatus
 from nnos.intelligence.band_disposal_selector import BandDisposalSelector
@@ -301,7 +302,7 @@ class ShellBandBridge:
         )
 
     def account_status(self, account_slot: int) -> str:
-        """Report whether the shared shell profile currently has a CDP session."""
+        """Report the live BAND session or persisted profile-cookie status."""
         account_id = self._account_id(account_slot)
         account = next(
             (item for item in self.accounts_store.load() if item.id == account_id), None
@@ -310,7 +311,22 @@ class ShellBandBridge:
             return "로그인 필요"
         session = self.accounts_store.session(account)
         if session.status().get("connected"):
-            return "전용 Chrome 연결됨 · 네이버밴드 로그인 상태 확인 필요"
+            return "로그인됨 · 전용 Chrome 실행 중"
+        profile = session.profile
+        has_cookies = any(
+            path.is_file()
+            for path in (
+                profile / "Default" / "Network" / "Cookies",
+                profile / "Default" / "Cookies",
+            )
+        )
+        timestamp = SecureStore(default_secure_store_path(self.storage)).get(
+            f"session_verified:band:{account_id}"
+        )
+        if timestamp and has_cookies:
+            return f"로그인됨 ({timestamp})"
+        if has_cookies:
+            return "세션 저장됨 (작업 시 자동 로그인)"
         return "로그인 필요"
 
     def publish_disposal_batch(
