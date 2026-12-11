@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .band_session import BandSession, acquire_band_page
@@ -67,25 +68,33 @@ def _action_control(container: Any, label: str) -> Any:
     return control.first
 
 
-def _permission_dialog(page: Any) -> Any:
-    """Wait for the permission modal and return its container."""
-    page.get_by_text(LEADER_ONLY_PERMISSION, exact=True).first.wait_for(
-        state="visible", timeout=10_000
+def _text_button(container: Any, label: str) -> Any:
+    """Return the last button-like control whose full text is ``label``."""
+    return (
+        container.locator("button, a, [role='button']")
+        .filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$"))
+        .last
     )
-    dialogs = page.get_by_role("dialog").filter(has_text=_COMMENT_LABEL)
-    if dialogs.count() == 0:
-        dialogs = page.get_by_role("dialog")
+
+
+def _permission_dialog(page: Any) -> Any:
+    """Return the permission modal, anchored on its visible Confirm button."""
+    confirm_btn = _text_button(page, _CONFIRM_LABEL)
+    confirm_btn.wait_for(state="visible", timeout=10_000)
+    dialogs = page.get_by_role("dialog").filter(
+        has=_text_button(page, _CONFIRM_LABEL)
+    ).filter(has_text=ALL_MEMBERS_PERMISSION)
     if dialogs.count():
         dialog = dialogs.last
         dialog.wait_for(state="visible")
         return dialog
-    option = page.get_by_text(ALL_MEMBERS_PERMISSION, exact=True).first
-    container = option.locator(
-        "xpath=ancestor::*[.//*[normalize-space(.)='모든 멤버'] and "
-        ".//*[(self::button or self::a) and normalize-space(.)='확인']][1]"
+    dialog = confirm_btn.locator(
+        "xpath=ancestor::*[.//*[normalize-space(.)='리더와 공동리더'] and "
+        ".//*[normalize-space(.)='모든 멤버'] and "
+        ".//*[normalize-space(.)='취소']][1]"
     )
-    if container.count():
-        return container.first
+    if dialog.count():
+        return dialog.first
     raise RuntimeError("댓글 쓰기 권한 설정 모달을 찾지 못했습니다.")
 
 
@@ -192,8 +201,8 @@ def set_band_comment_permission(
         change.scroll_into_view_if_needed()
         change.click()
         dialog = _permission_dialog(page)
-        confirm = _action_control(dialog, _CONFIRM_LABEL)
-        cancel = _action_control(dialog, _CANCEL_LABEL)
+        confirm = _text_button(dialog, _CONFIRM_LABEL)
+        cancel = _text_button(dialog, _CANCEL_LABEL)
         option = _permission_option(dialog, target_label)
         if not _is_selected(option):
             _select_option(option)
