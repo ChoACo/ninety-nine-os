@@ -92,7 +92,54 @@ from .cashflow_reconcile import (
     reconcile_band_sales_and_delete_bunjang,
     reconcile_band_sales_and_hide_bunjang,
     signal_identity,
+    strict_brand_and_size_compatible,
 )
+
+
+def _band_post_url_owners(
+    db: Any, skus: Sequence[Sku]
+) -> dict[str, set[str]]:
+    owners: dict[str, set[str]] = {}
+    for sku in skus:
+        reference = str(sku.sold_reference_url or "").strip()
+        if reference:
+            owners.setdefault(reference, set()).add(sku.sku_id)
+    for listing in ListingRepository(db).list_sync_targets(
+        channel_code=ChannelCode.BAND,
+        statuses=frozenset(ListingStatus),
+    ):
+        reference = str(listing.remote_url or "").strip()
+        if reference:
+            owners.setdefault(reference, set()).add(listing.sku_id)
+    return owners
+
+
+def _band_candidate_is_safe(
+    candidate: Any,
+    sku: Sku,
+    *,
+    direct_url_owners: Mapping[str, set[str]],
+    post: Any | None = None,
+) -> bool:
+    post_url = str(getattr(candidate, "post_url", "") or "").strip()
+    if post_url and direct_url_owners.get(post_url) == {sku.sku_id}:
+        return True
+    post_text = str(
+        getattr(post, "body_text", None)
+        or getattr(candidate, "post_text", "")
+        or ""
+    )
+    post_title = next(
+        (line.strip() for line in post_text.splitlines() if line.strip()), post_text
+    )
+    return strict_brand_and_size_compatible(
+        getattr(post, "brand", ""),
+        post_title,
+        getattr(post, "size", ""),
+        sku.brand,
+        sku.title,
+        sku.size,
+    )
 
 
 class CashflowService:
@@ -1780,6 +1827,17 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             ),
             progress_callback=progress_callback,
         )
+        sku_by_id = {sku.sku_id: sku for sku in skus}
+        direct_url_owners = _band_post_url_owners(self.db, skus)
+        candidates = [
+            candidate
+            for candidate in candidates
+            if (sku := sku_by_id.get(str(getattr(candidate, "sku_id", ""))))
+            is not None
+            and _band_candidate_is_safe(
+                candidate, sku, direct_url_owners=direct_url_owners
+            )
+        ]
         marker = getattr(self, "mark_channel_session_verified", None)
         if callable(marker):
             for account in ("default", "slot2"):
@@ -1830,6 +1888,20 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         ]
         matcher = BandSoldMatcher(self.db, collector=collector)
         candidates = matcher.find_candidates(skus, posts)
+        sku_by_id = {sku.sku_id: sku for sku in skus}
+        post_by_uid = {post.post_uid: post for post in posts}
+        direct_url_owners = _band_post_url_owners(self.db, skus)
+        candidates = [
+            candidate
+            for candidate in candidates
+            if (sku := sku_by_id.get(candidate.sku_id)) is not None
+            and _band_candidate_is_safe(
+                candidate,
+                sku,
+                direct_url_owners=direct_url_owners,
+                post=post_by_uid.get(candidate.post_uid),
+            )
+        ]
         # ``find_candidates`` is best-first, so keep each post's best SKU.
         by_post: dict[str, Any] = {}
         for candidate in candidates:
@@ -1904,10 +1976,19 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         now_iso = service._now().isoformat(timespec="seconds")
         listings = ListingRepository(self.db)
         repo = SkuRepository(self.db)
+        direct_url_owners = _band_post_url_owners(self.db, tuple(skus.values()))
         confirmed: dict[str, Any] = {}
         for candidate in candidates:
             sku_id = str(getattr(candidate, "sku_id", "") or "")
-            if sku_id and sku_id not in confirmed:
+            sku = skus.get(sku_id)
+            if (
+                sku is not None
+                and _band_candidate_is_safe(
+                    candidate, sku, direct_url_owners=direct_url_owners
+                )
+                and sku_id
+                and sku_id not in confirmed
+            ):
                 confirmed[sku_id] = candidate
         marked: list[str] = []
         for index, (sku_id, candidate) in enumerate(confirmed.items(), start=1):

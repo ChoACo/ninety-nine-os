@@ -12,10 +12,12 @@ from .proshop_common import (
     HIDDEN_STATUS_OPTIONS_SELECTOR,
     KST,
     MANAGE_ROWS_SELECTOR,
+    MANAGE_TABLE_SELECTOR,
     MAX_MANAGE_PAGES,
     PROSHOP_ALL_DATE_RANGE_SELECTOR,
     PROSHOP_PRODUCTS_API_PATH,
     PROSHOP_TITLE_SEARCH_INPUT_SELECTOR,
+    SOLD_STATUS_LABEL,
     Any,
     ChannelListing,
     ListingStatus,
@@ -144,6 +146,124 @@ class ProshopSyncMixin(ProshopCommonMixin):
                     getattr(page, "remove_listener", None)
                 ):
                     page.remove_listener("response", api_listener)
+
+    @staticmethod
+    def _selected_state(locator: Any) -> bool | None:
+        for attribute in ("data-selected", "aria-selected", "aria-pressed"):
+            value = locator.get_attribute(attribute)
+            if value is not None:
+                return value.casefold() == "true"
+        checked = getattr(locator, "is_checked", None)
+        if callable(checked):
+            try:
+                return bool(checked())
+            except Exception:
+                pass
+        return None
+
+    @classmethod
+    def _select_recent_sold_filters(cls, page: Any, *, days: int) -> None:
+        date_button = page.get_by_role("button", name=f"{days}일", exact=True)
+        if date_button.count() != 1:
+            raise RuntimeError(f"프로상점 조회기간 {days}일 버튼을 정확히 하나 찾지 못했습니다.")
+        if cls._selected_state(date_button) is not True:
+            date_button.click()
+        if cls._selected_state(date_button) is False:
+            raise RuntimeError(f"프로상점 조회기간 {days}일 선택을 확인하지 못했습니다.")
+
+        status_trigger = page.get_by_role("button", name="판매상태", exact=False)
+        if status_trigger.count() != 1:
+            raise RuntimeError("프로상점 판매상태 필터를 정확히 하나 찾지 못했습니다.")
+        status_trigger.click()
+
+        sold_option = page.get_by_role(
+            "option", name=SOLD_STATUS_LABEL, exact=True
+        )
+        if sold_option.count() != 1:
+            sold_option = page.get_by_role(
+                "checkbox", name=SOLD_STATUS_LABEL, exact=True
+            )
+        if sold_option.count() != 1:
+            raise RuntimeError("프로상점 판매상태 판매완료 옵션을 찾지 못했습니다.")
+
+        # If the filter is a multi-select, remove the common live statuses so
+        # the result is specifically sold rows, not a union with active stock.
+        for label in ("판매중", "예약중"):
+            other = page.get_by_role("option", name=label, exact=True)
+            if other.count() == 1 and cls._selected_state(other) is True:
+                other.click()
+        if cls._selected_state(sold_option) is not True:
+            sold_option.click()
+        if cls._selected_state(sold_option) is False:
+            raise RuntimeError("프로상점 판매상태 판매완료 선택을 확인하지 못했습니다.")
+
+        all_hidden = page.locator(HIDDEN_STATUS_OPTIONS_SELECTOR).filter(
+            has=page.get_by_text(ALL_HIDDEN_STATUS_LABEL, exact=True)
+        )
+        if all_hidden.count() != 1:
+            raise RuntimeError("프로상점 숨김상태 전체 옵션을 찾지 못했습니다.")
+        if all_hidden.get_attribute("data-selected") != "true":
+            all_hidden.click()
+        if all_hidden.get_attribute("data-selected") != "true":
+            raise RuntimeError("프로상점 숨김상태 전체 선택을 확인하지 못했습니다.")
+
+    def fetch_recent_sold_pids(self, *, days: int = 7) -> set[str]:
+        """Read exact PIDs in the Proshop sold-status date window."""
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+            raise ValueError("days는 1 이상의 정수여야 합니다.")
+        with self.transport.acquire_session("bunjang_fetch_recent_sold_pids"):
+            self.transport.ensure_single_tab()
+            page = self._acquire_page()
+            page.goto(BUNJANG_MANAGE_URL)
+            self._wait_for_hidden_status_filter(page)
+            self._select_recent_sold_filters(page, days=days)
+
+            search_button = page.get_by_role("button", name="검색하기", exact=True)
+            if search_button.count() != 1:
+                raise RuntimeError("최근 판매완료 조회의 검색하기 버튼을 찾지 못했습니다.")
+            before_counter = self._manage_page_counter(page)
+            before_first_pid = self._manage_first_pid(page)
+            search_button.click()
+            if not self._wait_for_manage_filter_results(
+                page,
+                ALL_HIDDEN_STATUS_LABEL,
+                before_counter=before_counter,
+                before_first_pid=before_first_pid,
+            ):
+                return set()
+
+            pids: set[str] = set()
+            previous_signature: tuple[str, ...] | None = None
+            for page_number in range(MAX_MANAGE_PAGES):
+                if page.locator(MANAGE_TABLE_SELECTOR).count() == 0:
+                    if self._is_empty_manage_result(str(page.locator("body").inner_text())):
+                        return pids
+                    raise RuntimeError("최근 판매완료 상품 테이블을 확인하지 못했습니다.")
+                counter = self._manage_page_counter(page)
+                if counter is None:
+                    raise RuntimeError("최근 판매완료 목록의 페이지 범위를 읽지 못했습니다.")
+                self._wait_for_manage_page_rows(page, counter)
+                columns = self._manage_columns(page)
+                rows = page.locator(MANAGE_ROWS_SELECTOR)
+                signature: list[str] = []
+                for index in range(rows.count()):
+                    row = rows.nth(index)
+                    snapshot = self._read_proshop_listing_row(row, columns)
+                    pid = str(snapshot.get("remote_listing_id") or "").strip()
+                    if pid:
+                        signature.append(pid)
+                        pids.add(pid)
+                total, _start, end, counter_text = counter
+                if end >= total:
+                    return pids
+                current_signature = tuple(signature)
+                if not current_signature or current_signature == previous_signature:
+                    raise RuntimeError("최근 판매완료 목록 페이지가 반복되었습니다.")
+                previous_signature = current_signature
+                self._advance_manage_page(page, counter_text)
+                if page_number == MAX_MANAGE_PAGES - 1:
+                    raise RuntimeError("최근 판매완료 PID 스캔이 페이지 안전 한도에 도달했습니다.")
+            return pids
 
     def sync_sold(self, active_listings: Sequence[ChannelListing] = ()) -> tuple[SoldSignal, ...]:
         """Detect recent sales from the authenticated Proshop ordering API."""

@@ -30,6 +30,7 @@ BRAND_ALIAS_TABLE: dict[str, tuple[str, str]] = {
     "BEANPOLE": ("빈폴", "BEANPOLE"),
     "FREDPERRY": ("프레드페리", "FRED PERRY"),
     "NIKE": ("나이키", "NIKE"),
+    "LIFEWORK": ("라이프워크", "LIFEWORK"),
     "JORDAN": ("조던", "JORDAN"),
     "POLHAM": ("폴햄", "POLHAM"),
     "POLO": ("폴로", "POLO"),

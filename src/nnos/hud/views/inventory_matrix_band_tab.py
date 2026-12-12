@@ -35,6 +35,10 @@ from nnos.ledger.inventory_matrix_repo import (
     BandScanSku,
     band_post_url_key,
 )
+from nnos.services.cashflow_reconcile import (
+    normalized_brand_evidence,
+    strict_brand_and_size_compatible,
+)
 
 _BAND_SOLD_HEADERS = (
     "선택",
@@ -831,9 +835,18 @@ class BandSessionTabMixin:
             return "", "미매칭"
         fallback: tuple[str, str] | None = None
         for sku_id, sku_title, sku_brand, sku_size in skus:
+            if not strict_brand_and_size_compatible(
+                brand, title, size, sku_brand, sku_title, sku_size
+            ):
+                continue
             if normalized_title and normalized_title == sku_title:
                 return sku_id, "게시물 제목 완전 일치"
-            if brand and sku_brand and brand == sku_brand:
+            post_brands = normalized_brand_evidence(brand, title)
+            sku_brands = normalized_brand_evidence(sku_brand, sku_title)
+            same_brand = bool(post_brands.intersection(sku_brands)) or bool(
+                brand and sku_brand and brand == sku_brand
+            )
+            if same_brand:
                 if size and size == sku_size:
                     fallback = fallback or (sku_id, "브랜드·사이즈 일치")
                 elif normalized_title and sku_title and (

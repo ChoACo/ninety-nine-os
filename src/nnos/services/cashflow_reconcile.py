@@ -9,15 +9,94 @@ as a hide-only compatibility alias.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from re import IGNORECASE, compile
 from typing import Any
 
 from nnos.domain.entities import Sku
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.domain.normalization import normalize_exact_match_title
+from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE, normalize_brand_key
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 
 from .cashflow_models import emit_progress
+
+_SIZE_TOKEN_RE = compile(
+    r"(?<![A-Za-z0-9])(?:4XL|3XL|2XL|XXXXL|XXXL|XXL|XXS|XL|XS|S|M|L|"
+    r"FREE|ONE\s*SIZE|프리(?:사이즈)?|\d{2,3})(?![A-Za-z0-9])",
+    IGNORECASE,
+)
+_BRAND_ALIASES = sorted(
+    (
+        (normalize_brand_key(alias), canonical)
+        for canonical, aliases in BRAND_ALIAS_TABLE.items()
+        for alias in (canonical, *aliases)
+        if normalize_brand_key(alias)
+    ),
+    key=lambda item: (-len(item[0]), item[0]),
+)
+
+
+def normalized_brand_evidence(brand: object, title: object) -> set[str]:
+    raw_brand = normalize_brand_key(brand)
+    raw_title = normalize_brand_key(title)
+    found = {
+        canonical
+        for alias, canonical in _BRAND_ALIASES
+        if alias and (alias in raw_brand or alias in raw_title)
+    }
+    if not found and raw_brand:
+        found.add(f"RAW:{raw_brand}")
+    return found
+
+
+def _size_evidence(size: object, title: object) -> set[str]:
+    values = f"{size or ''} {title or ''}"
+    return {
+        "".join(match.group(0).upper().split())
+        for match in _SIZE_TOKEN_RE.finditer(values)
+    }
+
+
+def _title_without_size(title: object) -> str:
+    text = str(title or "")
+    text = _SIZE_TOKEN_RE.sub(" ", text)
+    return normalize_exact_match_title(text).strip(" [](){}-_/|·")
+
+
+def strict_brand_and_size_compatible(
+    post_brand: object,
+    post_title: object,
+    post_size: object,
+    sku_brand: object,
+    sku_title: object,
+    sku_size: object,
+) -> bool:
+    """Fail closed on conflicting brands/sizes and reject size-only evidence."""
+    post_brands = normalized_brand_evidence(post_brand, post_title)
+    sku_brands = normalized_brand_evidence(sku_brand, sku_title)
+    if post_brands and sku_brands and not post_brands.intersection(sku_brands):
+        return False
+
+    post_sizes = _size_evidence(post_size, post_title)
+    sku_sizes = _size_evidence(sku_size, sku_title)
+    if post_sizes and sku_sizes and post_sizes != sku_sizes:
+        return False
+
+    if not post_brands and not sku_brands:
+        # If brand evidence is absent, require meaningful title evidence beyond
+        # a coincidentally shared size token.
+        post_title_key = _title_without_size(post_title)
+        sku_title_key = _title_without_size(sku_title)
+        if not post_title_key or not sku_title_key:
+            return False
+        if not (
+            post_title_key == sku_title_key
+            or post_title_key in sku_title_key
+            or sku_title_key in post_title_key
+        ):
+            return False
+    return True
 
 
 def signal_identity(signal: Any) -> tuple[str, str, str]:
@@ -44,9 +123,13 @@ def match_band_sold_signal(
         remote_listing_id=str(getattr(signal, "remote_listing_id", "") or ""),
     )
     sku: Sku | None = None
+    direct_link = listing is not None
     signal_sku_id = str(getattr(signal, "sku_id", "") or "").strip()
     if signal_sku_id:
         sku = skus.get_sku(signal_sku_id)
+        if sku is None or (listing is not None and listing.sku_id != sku.sku_id):
+            return None
+        direct_link = True
     if sku is None:
         signal_sku_code = str(getattr(signal, "sku_code", "") or "").strip()
         if signal_sku_code:
@@ -57,17 +140,34 @@ def match_band_sold_signal(
         title, brand, size = signal_identity(signal)
         if title:
             candidates = sku_title_index.get(title, [])
-            if brand or size:
-                candidates = [
-                    item
-                    for item in candidates
-                    if (not brand or normalize_exact_match_title(item.brand) == brand)
-                    and (not size or normalize_exact_match_title(item.size) == size)
-                ]
+            candidates = [
+                item
+                for item in candidates
+                if strict_brand_and_size_compatible(
+                    brand,
+                    getattr(signal, "raw_metadata", {}).get("title", title)
+                    if isinstance(getattr(signal, "raw_metadata", {}), Mapping)
+                    else title,
+                    size,
+                    item.brand,
+                    item.title,
+                    item.size,
+                )
+            ]
             if len(candidates) == 1:
                 sku = candidates[0]
     if sku is None:
         return None
+
+    if not direct_link:
+        metadata = getattr(signal, "raw_metadata", {})
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        title, brand, size = signal_identity(signal)
+        raw_title = str(metadata.get("title") or title)
+        if not strict_brand_and_size_compatible(
+            brand, raw_title, size, sku.brand, sku.title, sku.size
+        ):
+            return None
 
     band_listing = listing
     if band_listing is None:
@@ -298,5 +398,7 @@ __all__ = [
     "match_band_sold_signal",
     "reconcile_band_sales_and_delete_bunjang",
     "reconcile_band_sales_and_hide_bunjang",
+    "normalized_brand_evidence",
     "signal_identity",
+    "strict_brand_and_size_compatible",
 ]

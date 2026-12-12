@@ -73,6 +73,7 @@ _ALLOWED_TRANSITIONS: dict[ListingStatus, frozenset[ListingStatus]] = {
             ListingStatus.DELISTED,
             ListingStatus.DRAFT,
             ListingStatus.ACTIVE,
+            ListingStatus.SOLD_HERE,
             ListingStatus.RECONCILE_REQUIRED,
         }
     ),

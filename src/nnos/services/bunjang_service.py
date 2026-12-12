@@ -1471,6 +1471,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         unregistered_count = 0
         auto_linked_count = 0
         unconfirmed_count = 0
+        sold_detected_count = 0
         scanned_pages = 0
         scanned_rows = 0
         synced_sku_ids: set[str] = set()
@@ -1695,12 +1696,111 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                             attributes=attributes,
                         )
 
-            unconfirmed_count += sum(
-                1
+            missing_active = {
+                remote_id: listing
                 for remote_id, listing in by_pid.items()
                 if remote_id not in remote_pids
-                and listing.listing_status in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
-            )
+                and listing.listing_status
+                in {ListingStatus.ACTIVE, ListingStatus.DELISTED}
+            }
+            recent_sold_pids: set[str] = set()
+            if missing_active:
+                try:
+                    fetch_sold = getattr(adapter, "fetch_recent_sold_pids", None)
+                    if not callable(fetch_sold):
+                        raise RuntimeError("최근 판매완료 PID 조회 기능이 연결되지 않았습니다.")
+                    fetched_pids = fetch_sold(days=7)
+                    if not isinstance(fetched_pids, (set, frozenset, list, tuple)):
+                        raise RuntimeError("최근 판매완료 PID 조회 결과 형식이 올바르지 않습니다.")
+                    recent_sold_pids = {
+                        str(pid).strip() for pid in fetched_pids if str(pid).strip()
+                    }
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "account_id": adapter.account_id,
+                            "error": (
+                                "최근 7일 판매완료 PID 조회 실패: "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                        }
+                    )
+
+            detected_sold_pids: set[str] = set()
+            for remote_id, missing_listing in missing_active.items():
+                if remote_id not in recent_sold_pids:
+                    continue
+                synced_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+                try:
+                    with self.db.write_transaction():
+                        current_listing = listings.get_listing(
+                            missing_listing.listing_id
+                        )
+                        current_sku = skus.get_sku(missing_listing.sku_id)
+                        if current_listing is None or current_sku is None:
+                            raise RuntimeError("판매완료 PID의 원장 상품/리스팅을 찾지 못했습니다.")
+                        if current_listing.listing_status not in {
+                            ListingStatus.ACTIVE,
+                            ListingStatus.DELISTED,
+                            ListingStatus.RECONCILE_REQUIRED,
+                        }:
+                            continue
+                        payload = dict(current_listing.channel_payload)
+                        payload.update(
+                            {
+                                "bunjang_sale_status": "판매완료",
+                                "bunjang_sold_detected_at": synced_at,
+                                "bunjang_sold_price_source": (
+                                    "EXISTING_FINAL_PRICE"
+                                    if current_sku.final_sold_price is not None
+                                    else "LISTED_PRICE_FALLBACK"
+                                ),
+                            }
+                        )
+                        listings.update_listing(
+                            current_listing.listing_id,
+                            channel_payload=payload,
+                            last_synced_at=synced_at,
+                            error_detail="",
+                        )
+                        listings.transition_listing(
+                            current_listing.listing_id,
+                            ListingStatus.SOLD_HERE,
+                            expected_from=current_listing.listing_status,
+                            error_detail="",
+                            now=synced_at,
+                        )
+                        skus.update_sku(
+                            current_sku.sku_id,
+                            expected_lock_version=current_sku.lock_version,
+                            state=SkuState.SOLD,
+                            sold_channel=ChannelCode.BUNJANG,
+                            sold_account_id=adapter.account_id,
+                            sold_reference_url=(
+                                current_listing.remote_url
+                                or f"https://m.bunjang.co.kr/products/{remote_id}"
+                            ),
+                            final_sold_price=(
+                                current_sku.final_sold_price
+                                if current_sku.final_sold_price is not None
+                                else current_listing.listed_price_krw
+                            ),
+                            sold_at=current_sku.sold_at or synced_at,
+                        )
+                    detected_sold_pids.add(remote_id)
+                    synced_sku_ids.add(missing_listing.sku_id)
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "account_id": adapter.account_id,
+                            "error": (
+                                f"판매완료 원장 반영 실패 ({remote_id}): "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                        }
+                    )
+            sold_detected_count += len(detected_sold_pids)
+            unconfirmed_count += len(set(missing_active).difference(detected_sold_pids))
             if progress_callback is not None:
                 progress_callback(
                     adapter_index,
@@ -1715,6 +1815,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "unregistered_count": unregistered_count,
             "auto_linked_count": auto_linked_count,
             "unconfirmed_count": unconfirmed_count,
+            "sold_detected_count": sold_detected_count,
             "scanned_pages": scanned_pages,
             "scanned_rows": scanned_rows,
             "synced_sku_ids": sorted(synced_sku_ids),
