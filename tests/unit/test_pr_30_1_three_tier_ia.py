@@ -89,6 +89,7 @@ def test_channel_workspaces_keep_three_tabs_and_guard_band_permissions(
             "📅 예약 발행 · 로테이션",
             "🕘 9시 마감 · 댓글 권한",
         ]
+        assert window.band_workspace.tabText(3) == "🏷 밴드 저가 처분 추천"
         assert window.bunjang_workspace.widget(0).layout().itemAt(0).widget() is not None
         assert window.band_workspace.widget(0) is window.band_workspace.sales_scan_view
         assert window.band_workspace.widget(1) is window.cashflow.band_reservation_tab

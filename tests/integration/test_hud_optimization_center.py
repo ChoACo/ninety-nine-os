@@ -52,8 +52,8 @@ def test_mission_control_uses_workflow_navigation_and_inventory_matrix(
         assert window.stack.currentWidget() is expected_view
     assert window.optimization.force_diagnose_button.text() == "⚡ 강제 진단 (수정일 무시)"
     window._open_workspace_tab(3, 1)
+    assert window.optimization.subtabs.count() == 1
     assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
-    assert window.optimization.subtabs.tabText(1) == "🏷 밴드 저가 처분 추천 (15~60벌)"
     window.close()
     _ = qapp
 

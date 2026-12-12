@@ -71,9 +71,9 @@ def test_platform_matrix_database_pages_and_filter_resets_to_first_page(
         "👁 선택 숨김",
         "👁‍🗨 선택 숨김 해제",
         "💰 판매 확정",
-        "🗑 선택 원격 삭제",
         "📊 가격·노출 관리",
     } <= matrix_labels
+    assert "🗑 선택 원격 삭제" not in matrix_labels
     assert not any("AI" in label or "캐시" in label for label in matrix_labels)
     assert view.model.rowCount() == PAGE_SIZE
     assert "1 / 3 페이지 (총 125벌 중 1~50)" == view.page_label.text()

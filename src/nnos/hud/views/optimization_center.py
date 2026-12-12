@@ -333,6 +333,17 @@ class OptimizationCenter(QWidget):
 
         self.refresh()
 
+    def take_band_disposal_tab(self) -> QWidget:
+        """Detach Band disposal recommendations for the Band workspace."""
+        index = self.subtabs.indexOf(self.band_tab)
+        if index < 0:
+            raise RuntimeError("밴드 저가 처분 추천 탭이 이미 분리되었습니다.")
+        self.subtabs.removeTab(index)
+        self.band_tab.setParent(None)
+        self.band_tab.setVisible(True)
+        self.subtabs.tabBar().setVisible(self.subtabs.count() > 1)
+        return self.band_tab
+
     @staticmethod
     def _add_progress_row(
         layout: QVBoxLayout, label_name: str, bar_name: str

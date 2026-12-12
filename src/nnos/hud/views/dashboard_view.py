@@ -211,6 +211,7 @@ class DashboardView(QWidget):
         self.catchup_button.setProperty("variant", "primary")
         self.catchup_button.clicked.connect(self.catchup_requested.emit)
         runbook_header.addWidget(self.catchup_button)
+        self.catchup_button.setVisible(False)
         runbook_layout.addLayout(runbook_header)
         self.checkpoint_rows: dict[str, tuple[QLabel, StatusBadge]] = {}
         for key in CHECKPOINT_KEYS:
@@ -222,6 +223,7 @@ class DashboardView(QWidget):
             row.addWidget(badge)
             runbook_layout.addLayout(row)
             self.checkpoint_rows[key] = (label, badge)
+        self.checkpoint_frame.setVisible(False)
         root.addWidget(self.checkpoint_frame)
 
         operations = QFrame()

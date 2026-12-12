@@ -353,6 +353,7 @@ class MissionControlWindow(QMainWindow):
         bunjang_inventory_panel = self.inventory_matrix.take_bunjang_session_tab()
         band_sales_scan = self.inventory_matrix.take_band_session_tab()
         band_reservation_panel = self.cashflow.take_band_reservation_tab()
+        band_disposal_panel = self.optimization.take_band_disposal_tab()
         self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
         self.bunjang_workspace = BunjangWorkspaceView(
             self.dashboard.take_bunjang_operations_panel(),
@@ -373,6 +374,7 @@ class MissionControlWindow(QMainWindow):
                 if runtime is not None
                 else None
             ),
+            disposal_view=band_disposal_panel,
         )
         self.stack.addWidget(self.dashboard_hub)
         self.stack.addWidget(self.studio)

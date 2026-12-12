@@ -1831,9 +1831,9 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert len(window.nav_buttons) == 6
         assert window.cashflow.band_time_edit.time().toString("HH:mm") == "10:00"
         assert "1순위" in window.cashflow.band_reconcile_button.text()
-        assert window.cashflow.sub_tabs.count() == 2
+        assert window.cashflow.sub_tabs.count() == 1
         assert window.cashflow.sub_tabs.tabText(0) == "⚡ 번개장터 급매"
-        assert window.cashflow.sub_tabs.tabText(1) == "🟢 네이버밴드 급매"
+        assert window.cashflow.sub_tabs.tabBar().isHidden()
 
         window.nav_buttons[3].click()
         qapp.processEvents()  # type: ignore[attr-defined]
@@ -1861,11 +1861,10 @@ def test_cashflow_subtabs_remove_one_click_shell_and_target_cash(
 ) -> None:
     view = CashflowLiquidationView(ledger_db)
     try:
-        assert view.sub_tabs.count() == 2
-        assert [view.sub_tabs.tabText(index) for index in range(2)] == [
-            "⚡ 번개장터 급매",
-            "🟢 네이버밴드 급매",
-        ]
+        view.take_band_reservation_tab()
+        assert view.sub_tabs.count() == 1
+        assert view.sub_tabs.tabText(0) == "⚡ 번개장터 급매"
+        assert view.sub_tabs.tabBar().isHidden()
         assert not hasattr(view, "target_spin")
         assert not hasattr(view, "full_button")
         assert view.table.columnCount() == 14

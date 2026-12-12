@@ -258,7 +258,6 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._add_action(actions, "👁 선택 숨김", lambda ids: self._run_hidden(ids, True))
         self._add_action(actions, "👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False))
         self._add_action(actions, "💰 판매 확정", self._run_sale)
-        self._add_action(actions, "🗑 선택 원격 삭제", self._run_delete)
         optimization_button = QPushButton("📊 가격·노출 관리")
         optimization_button.clicked.connect(self.optimization_requested.emit)
         actions.addWidget(optimization_button)
@@ -337,7 +336,6 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             ("📤 선택 번개 수정 반영", self._run_push),
             ("👁 선택 숨김", lambda ids: self._run_hidden(ids, True)),
             ("👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False)),
-            ("🗑 선택 원격 삭제", self._run_delete),
         ):
             button = QPushButton(text)
             button.setProperty(
@@ -988,30 +986,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._launch("가격 변경 원장 반영 중…", operation)
 
     def _run_delete(self, ids: tuple[str, ...]) -> None:
-        if not self._selected(ids):
-            return
-        answer = QMessageBox.warning(
-            self,
-            "번개장터 원격 삭제 확인",
-            f"선택한 {len(ids)}개 상품을 번개장터에서 삭제합니다.\n"
-            "원격 삭제가 확인된 경우 연결된 원장 상품도 정리됩니다.\n\n계속하시겠습니까?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            QMessageBox.information(self, "원격 삭제", "원격 삭제를 취소했습니다.")
-            return
-        command = self._command("delete_bunjang_remote_and_ledger")
-        if command is None:
-            QMessageBox.warning(
-                self, "서비스 미연결", "번개장터 원격 삭제 파이프라인이 연결되지 않았습니다."
-            )
-            return
-        self._launch(
-            "원격 삭제 확인 및 원장 정리 중…",
-            lambda report: command(list(ids), progress_callback=report),
-            session_context=("bunjang", "default"),
-        )
+        del ids
+        self.status_message.emit("번개장터 원격 삭제는 금지되어 있습니다. 선택 숨김을 사용하세요.")
 
     @staticmethod
     def _result_summary(result: object) -> str:

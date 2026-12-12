@@ -140,6 +140,7 @@ class BandWorkspaceView(QTabWidget):
         *,
         winner_rows_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         post_winner_mentions_command: Callable[..., object] | None = None,
+        disposal_view: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.store_profile_id = store_profile_id
@@ -193,6 +194,10 @@ class BandWorkspaceView(QTabWidget):
             self.winner_mention_button.setVisible(False)
         layout.addStretch(1)
         self.addTab(permission_page, "🕘 9시 마감 · 댓글 권한")
+        if disposal_view is not None:
+            disposal_view.setVisible(True)
+            self.addTab(disposal_view, "🏷 밴드 저가 처분 추천")
+            self.setCurrentWidget(disposal_view)
 
     def _preview_winner_mentions(self) -> None:
         if self.store_profile_id != "damine":

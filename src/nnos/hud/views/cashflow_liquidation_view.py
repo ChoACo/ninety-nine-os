@@ -202,14 +202,7 @@ class CashflowLiquidationView(QWidget):
             raise RuntimeError("밴드 예약 탭이 이미 분리되었습니다.")
         self.sub_tabs.removeTab(index)
         self.band_reservation_tab.setParent(None)
-        placeholder = QWidget()
-        layout = QVBoxLayout(placeholder)
-        layout.addWidget(QLabel("밴드 예약·로테이션 관리는 네이버밴드 메뉴로 이동했습니다."))
-        open_button = QPushButton("📅 네이버밴드 예약 · 로테이션 열기")
-        open_button.clicked.connect(self.band_workspace_requested.emit)
-        layout.addWidget(open_button)
-        layout.addStretch(1)
-        self.sub_tabs.insertTab(index, placeholder, "🟢 네이버밴드 급매")
+        self.sub_tabs.tabBar().setVisible(self.sub_tabs.count() > 1)
         return self.band_reservation_tab
 
     def _build_bunjang_tab(self) -> QWidget:
