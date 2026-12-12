@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from PyQt6.QtCore import QModelIndex, Qt, QTimer, pyqtSignal
@@ -27,6 +28,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.domain.entities import Sku
+from nnos.domain.enums import SkuState
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS
 from nnos.hud.views.inventory_matrix_band_tab import BandSessionTabMixin
@@ -38,6 +41,7 @@ from nnos.hud.views.inventory_matrix_models import (
     _MatrixTask,
 )
 from nnos.hud.views.inventory_matrix_reconcile_tab import SoldReconcileTabMixin
+from nnos.intelligence.band_channel_recommender import BandChannelRecommender
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import (
     PAGE_SIZE,
@@ -68,6 +72,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         super().__init__(parent)  # type: ignore[arg-type]
         self._db = db
         self._repo = InventoryMatrixRepository(db)
+        self._channel_recommender = BandChannelRecommender()
         self._runtime = runtime
         self.store_profile_id = store_profile_id
         self._task: _MatrixTask | None = None
@@ -447,16 +452,46 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if self.session_tabs.currentWidget() is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
         filters = self._filters()
-        task = _MatrixTask(
-            lambda _report: self._repo.list_page(
+
+        def load_rows(
+            _report: Callable[[int, int, str], None]
+        ) -> tuple[list[InventoryMatrixRow], int]:
+            rows, total = self._repo.list_page(
                 filters,
                 page=self._page,
                 page_size=PAGE_SIZE,
                 sort_by=self._sort_by,
                 sort_dir=self._sort_dir,
-            ),
-            self,
-        )
+            )
+            brand_stats = self._repo.load_band_sold_brand_counts()
+            recommended: list[InventoryMatrixRow] = []
+            for row in rows:
+                sku = Sku(
+                    sku_id=row.sku_id,
+                    sku_code="",
+                    content_uid="",
+                    state=SkuState.LISTED,
+                    title=row.title,
+                    brand=row.brand,
+                    base_list_price_krw=row.price_krw,
+                    attributes={"band_only": row.band_only},
+                )
+                recommendation = self._channel_recommender.recommend(
+                    sku,
+                    bunjang_listed_days=row.age_days,
+                    bunjang_views=row.views,
+                    band_sold_brand_stats=brand_stats,
+                )
+                recommended.append(
+                    replace(
+                        row,
+                        channel_recommendation=recommendation.badge_text,
+                        channel_recommendation_reason=recommendation.reason,
+                    )
+                )
+            return recommended, total
+
+        task = _MatrixTask(load_rows, self)
         self._start_task(task, "load")
 
     def _start_task(

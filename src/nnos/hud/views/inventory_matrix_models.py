@@ -43,6 +43,7 @@ _HEADERS = (
     "동기화",
     "등록일/경과",
     "조회/일평균 · 찜",
+    "채널 추천",
 )
 
 _SORT_BY_COLUMN = {
@@ -173,6 +174,8 @@ class InventoryTableModel(QAbstractTableModel):
         column = index.column()
         if role == Qt.ItemDataRole.UserRole:
             return self._sort_value(row, column)
+        if role == Qt.ItemDataRole.ToolTipRole and row.channel_recommendation:
+            return row.channel_recommendation_reason or row.channel_recommendation
         if role == Qt.ItemDataRole.ForegroundRole:
             if column == 6:
                 return QColor(status_color(row.gender_target))
@@ -192,7 +195,7 @@ class InventoryTableModel(QAbstractTableModel):
             return Qt.CheckState.Checked if row.sku_id in self._checked else Qt.CheckState.Unchecked
         if column == 1 and role == Qt.ItemDataRole.DecorationRole and row.thumbnail_path:
             return self._thumbnail(row.thumbnail_path)
-        if role == Qt.ItemDataRole.TextAlignmentRole and column in {0, 10, 11, 14, 15}:
+        if role == Qt.ItemDataRole.TextAlignmentRole and column in {0, 10, 11, 14, 15, 16}:
             return int(Qt.AlignmentFlag.AlignCenter)
         if role != Qt.ItemDataRole.DisplayRole:
             return None
@@ -214,6 +217,7 @@ class InventoryTableModel(QAbstractTableModel):
             f"{row.registered_at or '미등록'} "
             f"({row.age_days if row.age_days is not None else '—'}일)",
             self._views_text(row),
+            row.channel_recommendation,
         )
         return values[column]
 
@@ -281,6 +285,7 @@ class InventoryTableModel(QAbstractTableModel):
             row.sync_status,
             registered_timestamp,
             row.views if row.views is not None else -1,
+            row.channel_recommendation,
         )
         return values[column]
 

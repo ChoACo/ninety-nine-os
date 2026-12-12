@@ -32,6 +32,7 @@ from PyQt6.QtGui import (
     QShortcut,
 )
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
@@ -76,6 +77,9 @@ from nnos.hud.theme import ERROR, MUTED, SUCCESS, WARNING, status_label
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
+from nnos.intelligence.band_channel_recommender import BandChannelRecommender
+from nnos.intelligence.platform_copy_adapter import build_platform_copy
+from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.studio_workspace_repo import StudioWorkspaceRepository
@@ -712,6 +716,7 @@ class StudioWorkspace(QWidget):
         record_sale_outcome_command: RecordSaleOutcomeCommand | None = None,
         show_vton_controls: bool = False,
         band_solo_publish_command: Callable[[Sequence[str]], dict[str, Any]] | None = None,
+        store_profile_id: str = "ninety_nine",
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(640)
@@ -737,6 +742,14 @@ class StudioWorkspace(QWidget):
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
         self._record_sale_outcome_command = record_sale_outcome_command
         self._band_solo_publish_command = band_solo_publish_command
+        self._plain_description = store_profile_id == "damine"
+        self._channel_recommender = BandChannelRecommender()
+        try:
+            self._band_sold_brand_stats = InventoryMatrixRepository(
+                db  # type: ignore[arg-type]
+            ).load_band_sold_brand_counts()
+        except Exception:
+            self._band_sold_brand_stats = {}
         self._show_vton_controls = show_vton_controls
         self._thumbnail_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._sku_progress_lock = Lock()
@@ -1023,6 +1036,36 @@ class StudioWorkspace(QWidget):
             )
             readiness_row.addWidget(badge)
         root.addLayout(readiness_row)
+        self.channel_recommendation_badge = QLabel("채널 추천 · 상품 선택 필요")
+        self.channel_recommendation_badge.setObjectName("channelRecommendation")
+        self.channel_recommendation_badge.setWordWrap(True)
+        self.channel_recommendation_badge.setStyleSheet(
+            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
+        )
+        root.addWidget(self.channel_recommendation_badge)
+        copy_row = QHBoxLayout()
+        self.platform_copy_combo = QComboBox()
+        for label, channel in (
+            ("번개장터", "BUNJANG"),
+            ("네이버밴드", "BAND"),
+            ("자사몰", "OWN_STORE"),
+            ("후르츠", "FRUITS"),
+        ):
+            self.platform_copy_combo.addItem(label, channel)
+        self.platform_copy_combo.currentIndexChanged.connect(
+            self._update_platform_copy_preview
+        )
+        copy_row.addWidget(self.platform_copy_combo, 1)
+        self.copy_platform_text_button = QPushButton("문구 복사")
+        self.copy_platform_text_button.clicked.connect(self._copy_platform_text)
+        copy_row.addWidget(self.copy_platform_text_button)
+        root.addLayout(copy_row)
+        self.platform_copy_preview = QTextEdit()
+        self.platform_copy_preview.setObjectName("platformCopyPreview")
+        self.platform_copy_preview.setReadOnly(True)
+        self.platform_copy_preview.setMaximumHeight(115)
+        self.platform_copy_preview.setPlaceholderText("상품을 선택하면 플랫폼 문구가 표시됩니다.")
+        root.addWidget(self.platform_copy_preview)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -2957,12 +3000,70 @@ class StudioWorkspace(QWidget):
         )
         self.tags_label.setText(" · ".join(tags) if tags else "태그 없음")
         self._update_readiness_badges(sku)
+        self._update_channel_recommendation(sku)
+        self._update_platform_copy_preview()
         self._refresh_reconcile_controls(sku.sku_id)
+
+    def _update_channel_recommendation(self, sku: Sku) -> None:
+        registered = (
+            sku.attributes.get("bunjang_registered_at")
+            or sku.first_listed_at
+            or sku.attributes.get("first_listed_at")
+        )
+        days: int | None = None
+        if isinstance(registered, str) and registered.strip():
+            try:
+                parsed = datetime.fromisoformat(registered.replace("Z", "+00:00"))
+                days = max(0, (datetime.now(parsed.tzinfo).date() - parsed.date()).days)
+            except ValueError:
+                days = None
+        views_value = sku.attributes.get("bunjang_views")
+        views = (
+            views_value
+            if isinstance(views_value, int) and not isinstance(views_value, bool)
+            else None
+        )
+        recommendation = self._channel_recommender.recommend(
+            sku,
+            bunjang_listed_days=days,
+            bunjang_views=views,
+            band_sold_brand_stats=self._band_sold_brand_stats,
+        )
+        self.channel_recommendation_badge.setText(recommendation.badge_text)
+        self.channel_recommendation_badge.setToolTip(
+            f"{recommendation.reason}\n신뢰도 {recommendation.confidence:.0%}"
+        )
+
+    def _update_platform_copy_preview(self, *_args: object) -> None:
+        sku = self._current_sku
+        if sku is None:
+            self.platform_copy_preview.clear()
+            self.copy_platform_text_button.setEnabled(False)
+            return
+        bundle = build_platform_copy(
+            sku,
+            channel=str(self.platform_copy_combo.currentData() or "BUNJANG"),
+            plain_description=self._plain_description,
+        )
+        self.platform_copy_preview.setPlainText(
+            f"{bundle.title}\n\n{bundle.body}\n\n가격: {bundle.price_krw:,}원"
+        )
+        self.copy_platform_text_button.setEnabled(True)
+
+    def _copy_platform_text(self) -> None:
+        text = self.platform_copy_preview.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
+            self.status_message.emit("플랫폼별 문구를 클립보드에 복사했습니다.")
 
     def _clear_review_panel(self) -> None:
         """Clear all review data when the active filter has no matching SKU."""
         self.bunjang_sync_label.setText("번개 연결 정보 없음")
         self.bunjang_sync_label.setVisible(False)
+        self.channel_recommendation_badge.setText("채널 추천 · 상품 선택 필요")
+        self.channel_recommendation_badge.setToolTip("")
+        self.platform_copy_preview.clear()
+        self.copy_platform_text_button.setEnabled(False)
         self.bunjang_readiness_label.setText("번개장터 · 상품 선택 필요")
         self.bunjang_readiness_label.setToolTip("")
         self.bunjang_readiness_label.setStyleSheet(

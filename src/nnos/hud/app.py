@@ -249,6 +249,7 @@ class MissionControlWindow(QMainWindow):
             runtime.configure_studio_preferences(studio_preferences)
         self.studio = StudioWorkspace(
             db,
+            store_profile_id=store_profile_id,
             folder_import=runtime.import_studio_folder if runtime is not None else None,
             analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
             studio_command=runtime.render_studio_sku if runtime is not None else None,

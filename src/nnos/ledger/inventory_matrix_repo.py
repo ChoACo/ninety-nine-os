@@ -40,6 +40,9 @@ class InventoryMatrixRow:
     thumbnail_path: str | None
     tags: tuple[str, ...]
     lock_version: int
+    band_only: bool = False
+    channel_recommendation: str = ""
+    channel_recommendation_reason: str = ""
 
     @property
     def daily_views(self) -> float | None:
@@ -578,6 +581,7 @@ class InventoryMatrixRepository:
                     thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
                     tags=tags,
                     lock_version=int(row["lock_version"]),
+                    band_only=attributes.get("band_only") is True,
                 )
             )
         return result, total
@@ -590,6 +594,22 @@ class InventoryMatrixRepository:
                 ("band_daily_sync_2130",),
             ).fetchone()
         return str(row["last_succeeded_at"] or "") if row else ""
+
+    def load_band_sold_brand_counts(self) -> dict[str, int]:
+        """Return brand counts for confirmed, priced BAND sales in the market ledger."""
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT TRIM(brand) AS brand, COUNT(*) AS sold_count
+                FROM band_market_posts
+                WHERE is_sold = 1
+                  AND sold_price_krw IS NOT NULL
+                  AND sold_price_krw > 0
+                  AND TRIM(COALESCE(brand, '')) != ''
+                GROUP BY TRIM(brand) COLLATE NOCASE;
+                """
+            ).fetchall()
+        return {str(row["brand"]): int(row["sold_count"]) for row in rows}
 
     def list_sold_reconcile_rows(self) -> list[dict[str, Any]]:
         """Return terminal/hidden SKUs plus confirmed Band-only sales for reconciliation."""
@@ -824,7 +844,11 @@ class InventoryMatrixRepository:
                     "final_sold_price": row["final_sold_price"],
                     "sold_reference_url": str(row["sold_reference_url"] or ""),
                     "sold_at": str(row["sold_at"] or ""),
-                    "thumbnail_path": str(row["thumbnail_path"] or ""),
+                    **(
+                        {"thumbnail_path": str(row["thumbnail_path"])}
+                        if row["thumbnail_path"]
+                        else {}
+                    ),
                 }
         for row in listing_rows:
             url = band_post_url_key(row["sold_reference_url"])
@@ -837,7 +861,11 @@ class InventoryMatrixRepository:
                         "final_sold_price": row["final_sold_price"],
                         "sold_reference_url": str(row["sold_reference_url"] or ""),
                         "sold_at": str(row["sold_at"] or ""),
-                        "thumbnail_path": str(row["thumbnail_path"] or ""),
+                        **(
+                            {"thumbnail_path": str(row["thumbnail_path"])}
+                            if row["thumbnail_path"]
+                            else {}
+                        ),
                     },
                 )
         return confirmed
