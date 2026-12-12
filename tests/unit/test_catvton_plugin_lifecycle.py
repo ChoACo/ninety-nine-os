@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import gc
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 from PIL import Image, ImageDraw
 
-import nnos.gpu.studio.vton_catvton as catvton_module
 from nnos.domain.enums import GenderTarget, MediaRole
 from nnos.gpu import (
     CATVTON_ESTIMATED_VRAM_MB,
@@ -22,7 +18,6 @@ from nnos.gpu import (
     GarmentPart,
     GpuModelHandle,
     GPUTier,
-    LazyCatVtonBackend,
     LocalGPUWorker,
     ModelTemplateError,
     ModelTemplateNotFoundError,
@@ -611,11 +606,8 @@ def test_catvton_never_overwrites_tier_b_cut_and_supports_release_after_batch_to
     assert orchestrator.vram_snapshot_mb().allocated_mb == 0
 
 
-def test_model_template_registry_and_lazy_catvton_bf16_backend(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Validate ModelTemplateRegistry guardrails and zero-download LazyCatVtonBackend BF16 setup."""
+def test_model_template_registry_and_garment_part_helpers(tmp_path: Path) -> None:
+    """Validate ModelTemplateRegistry guardrails and garment-part helper mapping."""
     templates_dir = tmp_path / "vton_templates"
     registry = ModelTemplateRegistry.seed_minimal_templates(templates_dir)
 
@@ -660,281 +652,3 @@ def test_model_template_registry_and_lazy_catvton_bf16_backend(
     assert infer_garment_part("원피스") == "overall"
     assert infer_garment_part("슬랙스") == "lower"
     assert infer_garment_part("가디건") == "upper"
-
-    # Exercise LazyCatVtonBackend with injected fake torch + pipeline_loader (zero downloads)
-    hf_cache = tmp_path / "hf_cache"
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(hf_cache))
-
-    loader_calls: list[dict[str, Any]] = []
-    pipe_calls: list[dict[str, Any]] = []
-
-    class FakeGenerator:
-        def __init__(self, device: str = "cuda") -> None:
-            self.device = device
-            self.seed: int | None = None
-
-        def manual_seed(self, seed: int) -> FakeGenerator:
-            self.seed = seed
-            return self
-
-    fake_torch = SimpleNamespace(
-        bfloat16="torch.bfloat16",
-        float16="torch.float16",
-        cuda=SimpleNamespace(is_available=lambda: True),
-        Generator=FakeGenerator,
-        inference_mode=nullcontext,
-    )
-
-    def fake_pipeline(**kwargs: Any) -> Any:
-        pipe_calls.append(kwargs)
-        return SimpleNamespace(images=[Image.new("RGB", (768, 1_024), (90, 120, 150))])
-
-    def fake_loader(**kwargs: Any) -> Any:
-        loader_calls.append(kwargs)
-        return fake_pipeline
-
-    lazy_backend = LazyCatVtonBackend(
-        use_bf16=True,
-        seed=777,
-        torch_module=fake_torch,
-        pipeline_loader=fake_loader,
-    )
-    assert isinstance(lazy_backend, VtonBackend)
-    assert lazy_backend.is_loaded is False
-
-    garment_img = Image.new("RGB", (600, 800), (140, 40, 40))
-    synthesized = lazy_backend.generate_tryon(garment_img, mens_path, "upper")
-
-    assert lazy_backend.is_loaded is True
-    assert lazy_backend.active_dtype == "torch.bfloat16"
-    assert len(loader_calls) == 1
-    assert loader_calls[0]["torch_dtype"] == "torch.bfloat16"
-    assert loader_calls[0]["cache_dir"] == str(hf_cache)
-    assert len(pipe_calls) == 1
-    assert pipe_calls[0]["garment_part"] == "upper"
-    assert pipe_calls[0]["prompt"]
-    assert pipe_calls[0]["negative_prompt"]
-    assert pipe_calls[0]["generator"].seed == 777
-    assert synthesized.size == (768, 1_024)
-    assert synthesized.mode == "RGB"
-
-    lazy_backend.unload()
-    assert lazy_backend.is_loaded is False
-    assert lazy_backend.active_dtype is None
-
-
-def test_catvton_nested_attention_checkpoint_and_numeric_state_dict(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Resolve dataset-nested files and map numeric checkpoint keys to UNet self-attention."""
-    snapshot = tmp_path / "snapshot"
-    expected_checkpoint = (
-        snapshot / "vitonhd-16k-512" / "attention" / "model.safetensors"
-    )
-    expected_checkpoint.parent.mkdir(parents=True)
-    expected_checkpoint.touch()
-    (snapshot / "dresscode-16k-512" / "attention").mkdir(parents=True)
-    (snapshot / "dresscode-16k-512" / "attention" / "model.safetensors").touch()
-
-    backend = LazyCatVtonBackend()
-    assert backend._resolve_attention_weights(snapshot) == expected_checkpoint
-    preferred_checkpoint = snapshot / "mix-48k-1024" / "attention" / "model.safetensors"
-    preferred_checkpoint.parent.mkdir(parents=True)
-    preferred_checkpoint.touch()
-    assert backend._resolve_attention_weights(snapshot) == preferred_checkpoint
-
-    class ProcessorUNet:
-        attn_processors = {
-            "down_blocks.0.attentions.0.attn1.processor": object(),
-            "down_blocks.0.attentions.0.attn2.processor": object(),
-            "mid_block.attentions.0.attn2.processor": object(),
-        }
-
-        def set_attn_processor(self, processors: dict[str, Any]) -> None:
-            self.attn_processors = processors
-
-    processor_unet = ProcessorUNet()
-    self_attention_processor = processor_unet.attn_processors[
-        "down_blocks.0.attentions.0.attn1.processor"
-    ]
-    backend._disable_cross_attention(processor_unet)
-    assert (
-        processor_unet.attn_processors["down_blocks.0.attentions.0.attn1.processor"]
-        is self_attention_processor
-    )
-    for name in (
-        "down_blocks.0.attentions.0.attn2.processor",
-        "mid_block.attentions.0.attn2.processor",
-    ):
-        processor = processor_unet.attn_processors[name]
-        assert isinstance(processor, catvton_module.SkipAttnProcessor)
-        sentinel = object()
-        assert processor(None, sentinel, encoder_hidden_states=object()) is sentinel
-
-    expected_shapes = {
-        "to_q.weight": (4, 4),
-        "to_k.weight": (4, 4),
-        "to_v.weight": (4, 4),
-        "to_out.0.weight": (4, 4),
-        "to_out.0.bias": (4,),
-    }
-    state = {
-        f"0.{key}": SimpleNamespace(shape=shape, value=key)
-        for key, shape in expected_shapes.items()
-    }
-    loaded: dict[str, Any] = {}
-
-    class FakeAttention:
-        def state_dict(self) -> dict[str, Any]:
-            return {
-                key: SimpleNamespace(shape=shape)
-                for key, shape in expected_shapes.items()
-            }
-
-        def load_state_dict(self, values: dict[str, Any], *, strict: bool) -> Any:
-            assert strict is False
-            loaded.update(values)
-            return SimpleNamespace(unexpected_keys=[])
-
-    attention = FakeAttention()
-
-    class FakeUNet:
-        attn_processors = {"down_blocks.0.attentions.0.attn1.processor": object()}
-
-        def get_submodule(self, name: str) -> FakeAttention:
-            assert name == "down_blocks.0.attentions.0.attn1"
-            return attention
-
-    original_import_module = catvton_module.importlib.import_module
-
-    def fake_import_module(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "safetensors.torch":
-            return SimpleNamespace(load_file=lambda *_args, **_kwargs: state)
-        return original_import_module(name, *args, **kwargs)
-
-    monkeypatch.setattr(catvton_module.importlib, "import_module", fake_import_module)
-    backend._load_attention_state_dict(FakeUNet(), expected_checkpoint)
-
-    assert set(loaded) == set(expected_shapes)
-    assert all(loaded[key].value == key for key in expected_shapes)
-
-
-def test_upper_template_mask_tracks_white_shirt_pixels_without_shoulder_polygons() -> None:
-    template = Image.new("RGB", (100, 100), (220, 220, 220))
-    draw = ImageDraw.Draw(template)
-    draw.rectangle((40, 24, 60, 62), fill=(250, 250, 250))
-    draw.rectangle((30, 30, 40, 43), fill=(250, 250, 250))
-    draw.rectangle((60, 30, 70, 43), fill=(250, 250, 250))
-
-    mask = catvton_module._build_template_garment_mask(template, "upper")
-
-    assert mask.getpixel((50, 40)) > 240
-    assert mask.getpixel((32, 35)) > 240
-    assert mask.getpixel((20, 35)) == 0
-    assert mask.getpixel((50, 75)) == 0
-
-
-def test_lazy_catvton_backend_runs_mocked_concatenated_cfg_inference(
-    tmp_path: Path,
-) -> None:
-    """Exercise the real backend denoising path without loading/downloads of model weights."""
-    torch = pytest.importorskip("torch")
-    template_path = tmp_path / "mens_minimal_01.jpg"
-    Image.new("RGB", (64, 64), (238, 238, 238)).save(template_path, format="JPEG")
-    captured: dict[str, Any] = {}
-
-    class FakeVae:
-        config = SimpleNamespace(scaling_factor=1.0)
-
-        def encode(self, image: Any) -> Any:
-            captured.setdefault("vae_input_shapes", []).append(tuple(image.shape))
-            reduced = torch.nn.functional.interpolate(
-                image.float(),
-                size=(image.shape[-2] // 8, image.shape[-1] // 8),
-                mode="nearest",
-            )
-            latent = torch.cat((reduced, reduced[:, :1]), dim=1).to(image.dtype)
-            return SimpleNamespace(latent_dist=SimpleNamespace(sample=lambda **_kwargs: latent))
-
-        def decode(self, latent: Any) -> Any:
-            captured["decoded_latent_shape"] = tuple(latent.shape)
-            sample = torch.nn.functional.interpolate(
-                latent[:, :3].float(),
-                scale_factor=8,
-                mode="nearest",
-            )
-            return SimpleNamespace(sample=sample.to(latent.dtype))
-
-    class FakeUNet:
-        def __call__(self, model_input: Any, timestep: Any, *, encoder_hidden_states: Any) -> Any:
-            del timestep
-            captured["unet_input_shape"] = tuple(model_input.shape)
-            captured["encoder_hidden_states"] = encoder_hidden_states
-            captured["unet_input"] = model_input.detach().cpu()
-            return SimpleNamespace(sample=torch.zeros_like(model_input[:, :4]))
-
-    class FakeScheduler:
-        init_noise_sigma = 1.0
-        timesteps: list[int] = []
-
-        def set_timesteps(self, steps: int, *, device: str) -> None:
-            del device
-            self.timesteps = list(range(steps, 0, -1))
-
-        def scale_model_input(self, sample: Any, timestep: Any) -> Any:
-            del timestep
-            return sample
-
-        def step(self, prediction: Any, timestep: Any, sample: Any) -> Any:
-            del prediction, timestep
-            return SimpleNamespace(prev_sample=sample)
-
-    def tokenizer(prompt: str, **_kwargs: Any) -> Any:
-        del prompt
-        return SimpleNamespace(input_ids=torch.zeros((1, 4), dtype=torch.long))
-
-    class FakeTextEncoder:
-        def __call__(self, input_ids: Any) -> tuple[Any]:
-            return (torch.zeros((input_ids.shape[0], 4, 8), dtype=torch.bfloat16),)
-
-    fake_pipeline = SimpleNamespace(
-        unet=FakeUNet(),
-        vae=FakeVae(),
-        scheduler=FakeScheduler(),
-        tokenizer=SimpleNamespace(__call__=tokenizer, model_max_length=4),
-        text_encoder=FakeTextEncoder(),
-    )
-
-    # SimpleNamespace doesn't implement __call__ from an attribute; use a callable tokenizer.
-    class FakeTokenizer:
-        model_max_length = 4
-
-        def __call__(self, prompt: str, **kwargs: Any) -> Any:
-            return tokenizer(prompt, **kwargs)
-
-    fake_pipeline.tokenizer = FakeTokenizer()
-    backend = LazyCatVtonBackend(
-        device="cpu",
-        target_size=(64, 64),
-        num_inference_steps=2,
-        torch_module=torch,
-        pipeline_loader=lambda **_kwargs: fake_pipeline,
-    )
-
-    garment = Image.new("RGB", (64, 64), (250, 250, 250))
-    ImageDraw.Draw(garment).rectangle((18, 10, 46, 54), fill=(30, 80, 160))
-    result = backend.generate_tryon(garment, template_path, "upper")
-
-    assert result.size == (64, 64)
-    assert result.mode == "RGB"
-    assert captured["vae_input_shapes"][0] == (1, 3, 64, 128)
-    assert captured["unet_input_shape"][1] == 9
-    assert captured["unet_input_shape"][0] == 2
-    assert captured["encoder_hidden_states"] is None
-    # The CFG unconditional row has a blank right-hand garment latent; the conditional
-    # row carries the actual garment, while both rows retain the same one-channel mask.
-    unet_input = captured["unet_input"]
-    assert torch.count_nonzero(unet_input[0, 5:, :, 8:]) == 0
-    assert torch.count_nonzero(unet_input[1, 5:, :, 8:]) > 0
-    assert captured["decoded_latent_shape"] == (1, 4, 8, 8)

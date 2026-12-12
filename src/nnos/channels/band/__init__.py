@@ -1,22 +1,7 @@
-"""Naver Band WebCDP adapter, highest-bid parsing, DOM selectors, and 14-day rotation planning."""
+"""Naver BAND channel adapter, highest-bid parsing, and 14-day rotation planning."""
 
 from __future__ import annotations
 
-from nnos.channels.band.adapter import (
-    MAX_BAND_PHOTOS,
-    MAX_RESERVED_POSTS,
-    MIN_BAND_PHOTOS,
-    BandAdapter,
-    BandLocatorProtocol,
-    BandPageProtocol,
-    BandSyncDiagnostics,
-    MyPostCard,
-    format_band_listing_body,
-    has_my_posts_boundaries,
-    normalize_post_lines,
-    parse_my_posts_html,
-    replace_band_price_line,
-)
 from nnos.channels.band.bid_parser import (
     BID_STEP_KRW,
     DEFAULT_MAX_BID_KRW,
@@ -26,6 +11,7 @@ from nnos.channels.band.bid_parser import (
     PriceSource,
     RawBandComment,
 )
+from nnos.channels.band.channel_adapter import BandAdapter
 from nnos.channels.band.planner import (
     ALLOWED_SLOT_INTERVALS_MINUTES,
     DEFAULT_ACCOUNT_SLOTS,
@@ -57,17 +43,10 @@ __all__ = [
     "DEFAULT_ACCOUNT_SLOTS",
     "DEFAULT_MAX_BID_KRW",
     "DEFAULT_MIN_BID_KRW",
-    "MAX_BAND_PHOTOS",
-    "MAX_RESERVED_POSTS",
-    "MIN_BAND_PHOTOS",
     "MY_POSTS_URL",
     "POST_ARTICLE_SELECTOR",
     "BandAdapter",
     "BandBidParser",
-    "BandLocatorProtocol",
-    "BandPageProtocol",
-    "BandSyncDiagnostics",
-    "MyPostCard",
     "ParsedBidResult",
     "PendingBandJob",
     "PlannedSlot",
@@ -75,13 +54,8 @@ __all__ = [
     "RawBandComment",
     "RotationPlan",
     "canonicalize_post_url",
-    "format_band_listing_body",
-    "has_my_posts_boundaries",
     "next_band_reservation_datetime",
     "next_band_schedule",
     "next_weekdays",
-    "normalize_post_lines",
-    "parse_my_posts_html",
-    "replace_band_price_line",
     "select_rotation_batch",
 ]

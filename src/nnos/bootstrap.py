@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from nnos.budget.governor import BudgetGovernor
-from nnos.channels.band.adapter import BandAdapter
+from nnos.channels.band.channel_adapter import BandAdapter
 from nnos.channels.band.planner import (
     next_band_reservation_datetime,
     next_band_schedule,
