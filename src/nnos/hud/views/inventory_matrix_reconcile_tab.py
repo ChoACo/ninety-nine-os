@@ -133,7 +133,9 @@ class SoldReconcileTabMixin:
         sold_horizontal_header.setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive
         )
-        sold_horizontal_header.setStretchLastSection(False)
+        sold_horizontal_header.setStretchLastSection(True)
+        sold_horizontal_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        sold_horizontal_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         for column, width in {
             0: 46,
             1: 250,

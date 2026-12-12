@@ -1029,6 +1029,7 @@ class StudioWorkspace(QWidget):
         self.bunjang_readiness_label.setObjectName("channelReadiness")
         self.fruits_readiness_label = QLabel("후루츠패밀리 · 상품 선택 필요")
         self.fruits_readiness_label.setObjectName("channelReadiness")
+        self.fruits_readiness_label.setVisible(False)
         for badge in (self.bunjang_readiness_label, self.fruits_readiness_label):
             badge.setWordWrap(True)
             badge.setStyleSheet(
@@ -1063,7 +1064,7 @@ class StudioWorkspace(QWidget):
         self.platform_copy_preview = QTextEdit()
         self.platform_copy_preview.setObjectName("platformCopyPreview")
         self.platform_copy_preview.setReadOnly(True)
-        self.platform_copy_preview.setMaximumHeight(115)
+        self.platform_copy_preview.setMaximumHeight(72)
         self.platform_copy_preview.setPlaceholderText("상품을 선택하면 플랫폼 문구가 표시됩니다.")
         root.addWidget(self.platform_copy_preview)
         scroll = QScrollArea()
@@ -1191,6 +1192,7 @@ class StudioWorkspace(QWidget):
         reconcile_row.setContentsMargins(0, 0, 0, 0)
         reconcile_row.setSpacing(4)
         self.reconcile_channel_input = QComboBox()
+        self.reconcile_channel_input.setPlaceholderText("미등록 대상 없음")
         self.reconcile_channel_input.setMinimumWidth(72)
         self.reconcile_channel_input.setMaximumWidth(112)
         reconcile_row.addWidget(self.reconcile_channel_input)
@@ -3227,7 +3229,14 @@ class StudioWorkspace(QWidget):
                 labels.get(channel, channel), channel
             )
         enabled = bool(channels)
+        if not enabled:
+            self.reconcile_channel_input.setCurrentIndex(-1)
         self.reconcile_channel_input.setEnabled(enabled)
+        self.reconcile_channel_input.setToolTip(
+            "미등록 확인이 필요한 채널이 있는 상품을 선택하세요."
+            if not enabled
+            else "출고 보류 해제 대상 채널"
+        )
         self.release_reconcile_button.setEnabled(enabled)
 
     def release_unlisted_reconcile(self, *_args: object) -> None:

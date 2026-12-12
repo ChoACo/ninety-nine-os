@@ -67,6 +67,11 @@ _COL_FLOOR = 10
 _COL_PROFIT = 11
 _COL_LIQUIDITY = 12
 _COL_RATIONALE = 13
+_TIER_LABELS = {
+    "NON_MAINSTREAM": "비주류",
+    "MAINSTREAM": "주류",
+    "HIGH_END": "고가",
+}
 
 
 def _parse_krw(text: str) -> int | None:
@@ -412,10 +417,10 @@ class CashflowLiquidationView(QWidget):
                 "사이즈",
                 "등급",
                 "사입가",
-                "추정무게·유효원가",
+                "예상원가",
                 "현재가",
                 "번개 급매가",
-                "번개 최저 방어선",
+                "최저방어가",
                 "예상 수익",
                 "유동성",
                 "AI 급매 근거",
@@ -439,23 +444,27 @@ class CashflowLiquidationView(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(_COL_TITLE, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(_COL_RATIONALE, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
+        header.setMinimumSectionSize(56)
         for column, width in {
             _COL_CHECK: 34,
             _COL_SKU: 95,
+            _COL_TITLE: 220,
             _COL_BRAND: 95,
             _COL_SIZE: 60,
-            _COL_TIER: 64,
+            _COL_TIER: 68,
             _COL_COST: 76,
-            _COL_WEIGHT_COST: 96,
-            _COL_CURRENT: 80,
-            _COL_BUNJANG: 82,
-            _COL_FLOOR: 76,
-            _COL_LIQUIDITY: 52,
-            _COL_PROFIT: 86,
-            _COL_RATIONALE: 180,
+            _COL_WEIGHT_COST: 88,
+            _COL_CURRENT: 82,
+            _COL_BUNJANG: 86,
+            _COL_FLOOR: 92,
+            _COL_LIQUIDITY: 58,
+            _COL_PROFIT: 88,
+            _COL_RATIONALE: 210,
         }.items():
             self.table.setColumnWidth(column, width)
+        self.table.setColumnHidden(_COL_COST, True)
         self.table.cellChanged.connect(self._on_cell_changed)
         return self.table
 
@@ -736,7 +745,7 @@ class CashflowLiquidationView(QWidget):
                     candidate.title,
                     candidate.brand,
                     candidate.size,
-                    candidate.market_tier,
+                    _TIER_LABELS.get(candidate.market_tier, candidate.market_tier),
                     _fmt_krw(candidate.current_price_krw),
                     _fmt_krw(candidate.recommended_band_price_krw or 0),
                     candidate.band_rationale or candidate.ai_price_rationale,
@@ -789,7 +798,7 @@ class CashflowLiquidationView(QWidget):
             (_COL_TITLE, candidate.title),
             (_COL_BRAND, candidate.brand),
             (_COL_SIZE, candidate.size),
-            (_COL_TIER, candidate.market_tier),
+            (_COL_TIER, _TIER_LABELS.get(candidate.market_tier, candidate.market_tier)),
             (_COL_COST, _fmt_krw(candidate.sourcing_cost_krw)),
             (
                 _COL_WEIGHT_COST,

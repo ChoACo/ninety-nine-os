@@ -321,8 +321,10 @@ class DashboardView(QWidget):
     def _action_list(self, title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
         frame = QFrame()
         frame.setObjectName("card")
+        frame.setMinimumHeight(230)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(2)
         layout.addWidget(QLabel(title))
         buttons: list[QPushButton] = []
         for _ in range(5):
@@ -333,9 +335,9 @@ class DashboardView(QWidget):
                     str(target.property("sku_id") or "")
                 )
             )
-            button.setMinimumHeight(56)
+            button.setMinimumHeight(44)
             button.setStyleSheet(
-                "text-align: left; font-size: 11px; padding: 7px 8px;"
+                "text-align: left; font-size: 11px; padding: 4px 8px;"
             )
             layout.addWidget(button)
             buttons.append(button)
@@ -451,8 +453,8 @@ class DashboardView(QWidget):
                 f"{brand_title}\n₩{item.price_krw:,} · {activity} · "
                 f"경과 {item.age_days}일"
             )
-            button.setStyleSheet("text-align: left; font-size: 11px; padding: 7px 8px;")
-            button.setMinimumHeight(56)
+            button.setStyleSheet("text-align: left; font-size: 11px; padding: 4px 8px;")
+            button.setMinimumHeight(44)
             button.setToolTip(f"{brand_title} · PID {item.pid or '—'}")
             button.setProperty("sku_id", item.sku_id)
             button.setEnabled(True)

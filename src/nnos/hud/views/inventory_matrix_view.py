@@ -204,11 +204,27 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         horizontal_header.setSectionsClickable(True)
         horizontal_header.setSortIndicatorShown(True)
         horizontal_header.setSortIndicator(14, Qt.SortOrder.DescendingOrder)
-        self.table.setColumnWidth(0, 42)
-        self.table.setColumnWidth(1, 54)
-        self.table.setColumnWidth(3, 270)
-        self.table.setColumnWidth(14, 170)
-        self.table.setColumnWidth(15, 180)
+        for column, width in {
+            0: 42,
+            1: 54,
+            2: 90,
+            3: 250,
+            4: 105,
+            5: 115,
+            6: 95,
+            7: 110,
+            8: 100,
+            9: 85,
+            10: 100,
+            11: 110,
+            12: 75,
+            13: 100,
+            14: 125,
+            15: 220,
+            16: 150,
+        }.items():
+            self.table.setColumnWidth(column, width)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.doubleClicked.connect(self._open_integrated_dialog)
         horizontal_header.sectionClicked.connect(self._header_section_clicked)
         self._select_all_shortcut = QShortcut(
