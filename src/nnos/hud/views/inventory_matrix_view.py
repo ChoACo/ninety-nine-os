@@ -88,7 +88,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._band_scan_rows: list[dict[str, Any]] = []
         self._band_all_rows: list[dict[str, Any]] = []
         self._band_date_filter = ""
-        self._band_status_filter = "낙찰 확정"
+        self._band_status_filter = "POSTED"
         self._band_match_scope = "ALL"
         self._sold_reconcile_all_rows: list[dict[str, Any]] = []
         self._sold_reconcile_status_filter = "SOLD"

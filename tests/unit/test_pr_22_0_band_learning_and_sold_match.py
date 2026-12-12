@@ -420,25 +420,20 @@ def test_inventory_band_scan_renders_winner_bid_running_order(
                 ]
             }
         )
-        assert view.band_status_filter_buttons["낙찰 확정"].isChecked()
-        assert view.band_sold_table.rowCount() == 1
-        view.band_status_filter_buttons["ALL"].click()
+        assert view.band_status_filter_buttons["POSTED"].isChecked()
+        assert view.band_sold_table.rowCount() == 3
         statuses = [
             view.band_sold_table.item(row, 2).text()
             for row in range(view.band_sold_table.rowCount())
         ]
-        assert statuses == ["낙찰 확정", "입찰 후보", "진행중"]
-        assert (
-            view.band_sold_table.item(0, 0).checkState()
-            == Qt.CheckState.Checked
-        )
-        assert (
-            view.band_sold_table.item(1, 0).checkState()
+        assert statuses == ["게시중", "게시중", "게시중"]
+        assert all(
+            view.band_sold_table.item(row, 0).checkState()
             == Qt.CheckState.Unchecked
+            for row in range(view.band_sold_table.rowCount())
         )
-        assert (
-            "낙찰 확정(대기) 1건 · 입찰 후보 1건 · 판매확정 완료 0건 · 전체 3건"
-            in view.band_summary_label.text()
+        assert view.band_summary_label.text() == (
+            "게시 상품 (30일) 3건 · 판매확정 완료 0건 · 최근 30일 전체 3건"
         )
     finally:
         view.close()
@@ -527,7 +522,8 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                 "rows": [
                     {
                         "posted_at": "2026-12-10T09:00:00+09:00",
-                        "status_label": "낙찰 확정",
+                        "status_label": "판매확정",
+                        "is_sold": True,
                         "sold_price_krw": 10_000,
                         "list_price_krw": 9_000,
                         "title": "나이키 자켓",
@@ -535,7 +531,8 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                     },
                     {
                         "posted_at": "2026-12-10T18:00:00+09:00",
-                        "status_label": "입찰 후보",
+                        "status_label": "판매확정",
+                        "is_sold": True,
                         "sold_price_krw": 5_000,
                         "list_price_krw": 5_000,
                         "title": "리바이스 팬츠",
@@ -543,7 +540,8 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                     },
                     {
                         "posted_at": "2026-12-09T12:00:00+09:00",
-                        "status_label": "낙찰 확정",
+                        "status_label": "판매확정",
+                        "is_sold": True,
                         "sold_price_krw": 30_000,
                         "list_price_krw": 25_000,
                         "title": "아디다스 후드",
@@ -551,7 +549,8 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                     },
                     {
                         "posted_at": "2026-12-09T20:00:00+09:00",
-                        "status_label": "진행중",
+                        "status_label": "게시중",
+                        "is_sold": False,
                         "sold_price_krw": None,
                         "list_price_krw": 99_000,
                         "title": "진행중 게시물",
@@ -560,17 +559,16 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
                 ]
             }
         )
-        view.band_status_filter_buttons["ALL"].click()
+        view.band_status_filter_buttons["SOLD"].click()
 
         assert view.band_daily_table.rowCount() == 2
         assert view.band_daily_table.item(0, 0).text() == "2026-12-10"
         assert view.band_daily_table.item(0, 1).text() == "2"
-        assert view.band_daily_table.item(0, 4).text() == "₩15,000"
-        assert "누적 판매 3건 (낙찰 확정 2건 · 입찰 후보 1건)" in (
+        assert view.band_daily_table.item(0, 2).text() == "₩15,000"
+        assert "최근 30일 판매확정 3건 · 판매금액 ₩45,000" in (
             view.band_sales_total_label.text()
         )
-        assert "누적 판매금액 ₩45,000" in view.band_sales_total_label.text()
-        assert view.band_sold_table.rowCount() == 4
+        assert view.band_sold_table.rowCount() == 3
 
         view.band_daily_table.cellClicked.emit(0, 0)
         assert view.band_date_combo.currentData() == "2026-12-10"
@@ -582,7 +580,7 @@ def test_inventory_band_daily_table_filters_sold_table_by_date(
 
         view.band_date_clear_button.click()
         assert view.band_date_combo.currentData() == ""
-        assert view.band_sold_table.rowCount() == 4
+        assert view.band_sold_table.rowCount() == 3
     finally:
         view.close()
     _ = qapp

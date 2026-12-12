@@ -78,13 +78,13 @@ def test_confirmed_band_url_keeps_permanent_match_after_reload_and_live_scan(
         _finish_view_task(view)
         view._refresh_band_sold_table()
         persisted = view._band_all_rows[0]
-        assert persisted["status_label"] == "판매확정 완료"
+        assert persisted["status_label"] == "판매확정"
         assert persisted["matched_sku_id"] == sku.sku_id
         assert persisted["matched_sku_title"] == "영구 매칭 나이키 자켓"
-        assert persisted["match_rationale"] == "판매확정 완료 (영구 매칭)"
+        assert persisted["match_rationale"] == "판매확정 (영구 매칭)"
         assert persisted["sold_price_krw"] == 14_500
 
-        view.band_status_filter_buttons["판매확정 완료"].click()
+        view.band_status_filter_buttons["SOLD"].click()
         checkbox = view.band_sold_table.item(0, 0)
         assert checkbox is not None
         assert checkbox.checkState() == Qt.CheckState.Unchecked
@@ -95,7 +95,7 @@ def test_confirmed_band_url_keeps_permanent_match_after_reload_and_live_scan(
                 "rows": [
                     {
                         "account_id": "slot2",
-                        "status_label": "낙찰 확정",
+                        "status_label": "게시중",
                         "sold_price_krw": 14_500,
                         "title": "나이키 자켓",
                         "posted_at": "2026-12-11T12:00:00+09:00",
@@ -108,10 +108,10 @@ def test_confirmed_band_url_keeps_permanent_match_after_reload_and_live_scan(
             }
         )
         live = view._band_all_rows[0]
-        assert live["status_label"] == "판매확정 완료"
+        assert live["status_label"] == "판매확정"
         assert live["matched_sku_id"] == sku.sku_id
         assert live["matched_sku_title"] == "영구 매칭 나이키 자켓"
-        assert live["match_rationale"] == "판매확정 완료 (영구 매칭)"
+        assert live["match_rationale"] == "판매확정 (영구 매칭)"
         assert view.band_sold_table.rowCount() == 1
         assert view.band_sold_table.item(0, 7).text() == "영구 매칭 나이키 자켓"
         assert view.band_sold_table.item(0, 7).text() != "미매칭"
@@ -127,7 +127,7 @@ def _filter_row(
     return {
         "account_id": "default",
         "status_label": status,
-        "sold_price_krw": 12_000 if status != "진행중" else None,
+        "sold_price_krw": 12_000 if is_sold else None,
         "list_price_krw": 12_000,
         "posted_at": f"{date}T10:00:00+09:00",
         "title": title,
@@ -151,44 +151,37 @@ def test_band_status_and_date_filters_cross_filter_and_count_rows(
         view._apply_band_scan_result(
             {
                 "rows": [
-                    _filter_row("낙찰 확정", "2026-12-11", "confirmed"),
-                    _filter_row("입찰 후보", "2026-12-11", "bid"),
-                    _filter_row(
-                        "판매확정 완료", "2026-12-10", "completed", is_sold=True
-                    ),
-                    _filter_row("진행중", "2026-12-10", "running"),
+                    _filter_row("게시중", "2026-12-11", "posted-1"),
+                    _filter_row("게시중", "2026-12-11", "posted-2"),
+                    _filter_row("판매확정", "2026-12-10", "sold", is_sold=True),
+                    _filter_row("게시중", "2026-12-10", "running"),
                 ]
             }
         )
 
-        assert view.band_status_filter_buttons["낙찰 확정"].isChecked()
-        assert view.band_sold_table.rowCount() == 1
-        assert view.band_status_filter_buttons["낙찰 확정"].text() == "낙찰 확정(대기) (1)"
-        assert view.band_status_filter_buttons["입찰 후보"].text() == "입찰 후보 (1)"
-        assert view.band_status_filter_buttons["판매확정 완료"].text() == "판매확정 완료 (1)"
-        assert view.band_status_filter_buttons["ALL"].text() == "전체 (4)"
+        assert set(view.band_status_filter_buttons) == {"POSTED", "SOLD"}
+        assert view.band_status_filter_buttons["POSTED"].isChecked()
+        assert view.band_sold_table.rowCount() == 3
+        assert view.band_status_filter_buttons["POSTED"].text() == "게시 상품 (30일) (3)"
+        assert view.band_status_filter_buttons["SOLD"].text() == "판매확정 완료 (1)"
         assert view.band_summary_label.text() == (
-            "낙찰 확정(대기) 1건 · 입찰 후보 1건 · "
-            "판매확정 완료 1건 · 전체 4건"
+            "게시 상품 (30일) 3건 · 판매확정 완료 1건 · 최근 30일 전체 4건"
         )
         assert view.band_date_combo.itemText(0) == "전체 날짜"
         assert view.band_date_combo.itemText(1) == "2026-12-11 (2건)"
         assert view.band_date_combo.itemText(2) == "2026-12-10 (2건)"
 
-        view.band_status_filter_buttons["입찰 후보"].click()
+        view.band_status_filter_buttons["SOLD"].click()
         assert view.band_sold_table.rowCount() == 1
         view.band_date_combo.setCurrentIndex(2)
         assert view.band_date_combo.currentData() == "2026-12-10"
-        assert view.band_sold_table.rowCount() == 0
-
-        view.band_status_filter_buttons["판매확정 완료"].click()
         assert view.band_sold_table.rowCount() == 1
-        assert view.band_sold_table.item(0, 2).text() == "판매확정 완료"
+        assert view.band_sold_table.item(0, 2).text() == "판매확정"
 
-        view.band_status_filter_buttons["ALL"].click()
-        assert view.band_sold_table.rowCount() == 2
+        view.band_status_filter_buttons["POSTED"].click()
+        assert view.band_sold_table.rowCount() == 1
         view.band_date_combo.setCurrentIndex(0)
-        assert view.band_sold_table.rowCount() == 4
+        assert view.band_sold_table.rowCount() == 3
     finally:
         _finish_view_task(view)
         view.close()
@@ -205,12 +198,12 @@ def test_band_daily_table_and_date_combo_stay_synchronized(
         view._apply_band_scan_result(
             {
                 "rows": [
-                    _filter_row("낙찰 확정", "2026-12-11", "confirmed"),
-                    _filter_row("입찰 후보", "2026-12-10", "bid"),
+                    _filter_row("게시중", "2026-12-11", "posted"),
+                    _filter_row("판매확정", "2026-12-10", "sold", is_sold=True),
                 ]
             }
         )
-        view.band_status_filter_buttons["ALL"].click()
+        view.band_status_filter_buttons["SOLD"].click()
 
         daily_row = next(
             row
@@ -221,10 +214,11 @@ def test_band_daily_table_and_date_combo_stay_synchronized(
         assert view.band_date_combo.currentData() == "2026-12-10"
         assert view.band_sold_table.rowCount() == 1
 
+        view.band_status_filter_buttons["POSTED"].click()
         view.band_date_combo.setCurrentIndex(view.band_date_combo.findData("2026-12-11"))
         assert view.band_daily_table.currentRow() == 0
         assert view.band_sold_table.rowCount() == 1
-        assert view.band_sold_table.item(0, 2).text() == "낙찰 확정"
+        assert view.band_sold_table.item(0, 2).text() == "게시중"
     finally:
         _finish_view_task(view)
         view.close()

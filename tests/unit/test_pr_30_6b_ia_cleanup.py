@@ -33,26 +33,25 @@ def test_bunjang_workspace_has_no_band_liquidation_or_optimization_tabs(
         assert window.bunjang_workspace.tabText(2) == "🔥 번장 급매 · 복구"
 
         optimization_tabs = window.optimization.subtabs
-        assert optimization_tabs.count() == 1
-        assert "밴드 저가 처분" not in optimization_tabs.tabText(0)
-        assert window.optimization.band_tab not in [
-            optimization_tabs.widget(index)
-            for index in range(optimization_tabs.count())
-        ]
+        assert optimization_tabs.count() == 2
+        assert optimization_tabs.indexOf(window.optimization.band_tab) == 1
+        assert "밴드 저가 처분 추천" in optimization_tabs.tabText(1)
     finally:
         window.close()
     _ = qapp
 
 
-def test_band_workspace_includes_visible_disposal_recommendations(
+def test_band_workspace_has_no_duplicate_disposal_recommendation_tab(
     qapp: QApplication, ledger_db: LedgerDatabase
 ) -> None:
     window = MissionControlWindow(ledger_db)
     try:
-        index = window.band_workspace.indexOf(window.optimization.band_tab)
-        assert index >= 0
-        assert window.band_workspace.tabText(index) == "🏷 밴드 저가 처분 추천"
-        assert window.optimization.band_tab.isHidden() is False
+        assert window.band_workspace.count() == 2
+        assert window.band_workspace.indexOf(window.optimization.band_tab) == -1
+        assert all(
+            "저가 처분 추천" not in window.band_workspace.tabText(index)
+            for index in range(window.band_workspace.count())
+        )
     finally:
         window.close()
     _ = qapp

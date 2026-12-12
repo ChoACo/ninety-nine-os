@@ -84,20 +84,20 @@ def test_channel_workspaces_keep_three_tabs_and_guard_band_permissions(
             "📈 가격 · 노출 최적화 (0)",
             "🔥 번장 급매 · 복구",
         ]
-        assert [window.band_workspace.tabText(i) for i in range(3)] == [
-            "🟢 밴드 판매 스캔 · 확정",
-            "📅 예약 발행 · 로테이션",
-            "🕘 9시 마감 · 댓글 권한",
+        assert [window.band_workspace.tabText(i) for i in range(2)] == [
+            "📋 30일 게시 · 판매확정",
+            "📅 예약 · 로테이션",
         ]
-        assert window.band_workspace.tabText(3) == "🏷 밴드 저가 처분 추천"
+        assert window.band_workspace.count() == 2
+        assert all(
+            "저가 처분" not in window.band_workspace.tabText(i)
+            for i in range(window.band_workspace.count())
+        )
         assert window.bunjang_workspace.widget(0).layout().itemAt(0).widget() is not None
         assert window.band_workspace.widget(0) is window.band_workspace.sales_scan_view
         assert window.band_workspace.widget(1) is window.cashflow.band_reservation_tab
-        guard = window.band_workspace.widget(2).findChild(
-            QLabel, "bandPermissionGuard"
-        )
-        assert guard is not None
-        assert "다미네 계정 1 리더 전용" in guard.text()
+        assert window.band_workspace.count() == 2
+        assert window.band_workspace.indexOf(window.optimization.band_tab) == -1
         assert window.inventory_matrix.band_comment_close_button.isHidden()
         assert not window.inventory_matrix.band_comment_close_button.isEnabled()
     finally:
@@ -107,6 +107,11 @@ def test_channel_workspaces_keep_three_tabs_and_guard_band_permissions(
     damine = MissionControlWindow(damine_db, store_profile_id="damine")
     try:
         QTest.qWait(100)
+        assert [damine.band_workspace.tabText(i) for i in range(3)] == [
+            "📋 30일 게시 · 판매확정",
+            "📅 예약 · 로테이션",
+            "🕘 9시 마감 · 권한",
+        ]
         guard = damine.band_workspace.widget(2).findChild(
             QLabel, "bandPermissionGuard"
         )

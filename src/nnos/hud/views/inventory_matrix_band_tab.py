@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.domain.entities import KST
 from nnos.domain.normalization import normalize_exact_match_title
 from nnos.hud.theme import MUTED
 from nnos.hud.thumbnail_cache import thumbnail_icon_cache
@@ -43,11 +44,11 @@ from nnos.services.cashflow_reconcile import (
 _BAND_SOLD_HEADERS = (
     "선택",
     "계정",
-    "판정 상태",
-    "낙찰가",
+    "상태",
+    "판매 금액",
     "게시물 제목",
     "댓글 수",
-    "낙찰·최근 댓글",
+    "최근 댓글",
     "매칭 OS 상품",
     "매칭 근거",
     "게시일",
@@ -57,25 +58,14 @@ _BAND_SOLD_HEADERS = (
 _BAND_DAILY_HEADERS = (
     "날짜",
     "판매 건수",
-    "낙찰 확정",
-    "입찰 후보",
     "판매 금액 합계",
     "판매 상품 내역",
 )
 
 
 _BAND_STATUS_ORDER = {
-    "낙찰 확정": 0,
-    "입찰 후보": 1,
-    "판매확정 완료": 2,
-    "진행중": 3,
-}
-
-
-_BAND_STATUS_BACKGROUNDS = {
-    "낙찰 확정": QColor(16, 185, 129, 52),
-    "입찰 후보": QColor(245, 158, 11, 52),
-    "판매확정 완료": QColor(71, 85, 105, 64),
+    "게시중": 0,
+    "판매확정": 1,
 }
 
 class BandSessionTabMixin:
@@ -138,7 +128,7 @@ class BandSessionTabMixin:
         layout.addLayout(controls)
 
         self.band_summary_label = QLabel(
-            "낙찰 확정 0건 · 입찰 후보 0건 · 전체 내 게시물 0건"
+            "게시 상품 (30일) 0건 · 판매확정 완료 0건 · 최근 30일 전체 0건"
         )
         self.band_summary_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
         layout.addWidget(self.band_summary_label)
@@ -154,8 +144,7 @@ class BandSessionTabMixin:
         layout.addLayout(daily_header)
 
         self.band_sales_total_label = QLabel(
-            "누적 판매 0건 (낙찰 확정 0건 · 입찰 후보 0건) "
-            "· 누적 판매금액 ₩0"
+            "최근 30일 판매확정 0건 · 판매금액 ₩0"
         )
         self.band_sales_total_label.setStyleSheet(
             f"color: {MUTED}; font-size: 11px;"
@@ -184,10 +173,8 @@ class BandSessionTabMixin:
         for column, width in {
             0: 100,
             1: 90,
-            2: 90,
-            3: 90,
-            4: 140,
-            5: 520,
+            2: 150,
+            3: 620,
         }.items():
             self.band_daily_table.setColumnWidth(column, width)
         self.band_daily_table.cellClicked.connect(
@@ -200,17 +187,10 @@ class BandSessionTabMixin:
         self.band_status_filter_group = QButtonGroup(self)
         self.band_status_filter_group.setExclusive(True)
         self.band_status_filter_buttons: dict[str, QPushButton] = {}
-        self._band_status_filter_values = (
-            "낙찰 확정",
-            "입찰 후보",
-            "판매확정 완료",
-            "ALL",
-        )
+        self._band_status_filter_values = ("POSTED", "SOLD")
         self._band_status_filter_labels = {
-            "낙찰 확정": "낙찰 확정(대기)",
-            "입찰 후보": "입찰 후보",
-            "판매확정 완료": "판매확정 완료",
-            "ALL": "전체",
+            "POSTED": "게시 상품 (30일)",
+            "SOLD": "판매확정 완료",
         }
         for button_id, status in enumerate(self._band_status_filter_values):
             button = QPushButton(self._band_status_filter_labels[status])
@@ -299,15 +279,28 @@ class BandSessionTabMixin:
         confirmed: list[dict[str, Any]] = []
         for raw_row in self._band_all_rows:
             row = dict(raw_row)
-            status = str(row.get("status_label") or "")
-            if not (
-                row.get("is_sold")
-                or status in {"낙찰 확정", "판매확정 완료"}
-            ):
+            if not self._is_band_sale_confirmed(row):
                 continue
             row["confirmed"] = True
             confirmed.append(row)
         return tuple(confirmed)
+
+    @staticmethod
+    def _is_band_sale_confirmed(row: Mapping[str, Any]) -> bool:
+        value = row.get("is_sold")
+        if value is True or value == 1:
+            return True
+        if isinstance(value, str) and value.strip().casefold() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return True
+        return str(row.get("status_label") or "") in {
+            "판매확정",
+            "판매확정 완료",
+        }
 
     def _apply_confirmed_band_sale(
         self,
@@ -319,13 +312,13 @@ class BandSessionTabMixin:
         confirmed = confirmed_sales.get(url_key)
         if confirmed is None:
             return normalized
-        normalized["status_label"] = "판매확정 완료"
+        normalized["status_label"] = "판매확정"
         normalized["matched_sku_id"] = str(confirmed.get("sku_id") or "")
         normalized["matched_sku_title"] = str(confirmed.get("title") or "")
         normalized["matched_sku_thumbnail"] = str(
             confirmed.get("thumbnail_path") or normalized.get("matched_sku_thumbnail") or ""
         )
-        normalized["match_rationale"] = "판매확정 완료 (영구 매칭)"
+        normalized["match_rationale"] = "판매확정 (영구 매칭)"
         final_price = confirmed.get("final_sold_price")
         if final_price is not None:
             normalized["sold_price_krw"] = int(final_price)
@@ -366,9 +359,9 @@ class BandSessionTabMixin:
                 comment_count=comment_count,
                 list_price_krw=post.list_price_krw,
             )
-            sold_price = signal.sold_price_krw
-            if sold_price is None and post.sold_price_krw:
-                sold_price = post.sold_price_krw
+            band_only_confirmed = post.unsold_reason == "CONFIRMED_BAND_ONLY"
+            is_sold = band_only_confirmed
+            sold_price = post.sold_price_krw if band_only_confirmed else None
             body_text = post.body_text.strip()
             title = next(
                 (line.strip() for line in body_text.splitlines() if line.strip()),
@@ -380,8 +373,7 @@ class BandSessionTabMixin:
                 normalize_exact_match_title(post.size),
                 sku_index,
             )
-            band_only_confirmed = post.unsold_reason == "CONFIRMED_BAND_ONLY"
-            status_label = "판매확정 완료" if band_only_confirmed else signal.status_label
+            status_label = "판매확정" if is_sold else "게시중"
             if band_only_confirmed:
                 sold_price = int(
                     post.sold_price_krw or post.list_price_krw or 0
@@ -406,7 +398,7 @@ class BandSessionTabMixin:
                     "matched_sku_title": sku_titles.get(matched_sku_id, ""),
                     "matched_sku_thumbnail": sku_thumbnails.get(matched_sku_id, ""),
                     "match_rationale": rationale,
-                    "is_sold": bool(post.is_sold or band_only_confirmed),
+                    "is_sold": is_sold,
                     "candidate": None,
                 }
             )
@@ -424,9 +416,18 @@ class BandSessionTabMixin:
             if confirmed_sales is not None
             else self._load_confirmed_band_sales_by_url()
         )
-        self._band_all_rows = [
-            self._apply_confirmed_band_sale(row, mappings) for row in rows
-        ]
+        cutoff = (datetime.now(KST).date() - timedelta(days=30)).isoformat()
+        recent_rows: list[dict[str, Any]] = []
+        for row in rows:
+            posted_date = self._band_date_for_row(row)
+            if len(posted_date) != 10 or posted_date < cutoff:
+                continue
+            normalized = self._apply_confirmed_band_sale(row, mappings)
+            confirmed = self._is_band_sale_confirmed(normalized)
+            normalized["is_sold"] = confirmed
+            normalized["status_label"] = "판매확정" if confirmed else "게시중"
+            recent_rows.append(normalized)
+        self._band_all_rows = recent_rows
         self._refresh_band_daily_table(self._band_all_rows)
         self._refresh_band_date_combo(self._band_all_rows)
         self._apply_band_filters()
@@ -438,9 +439,7 @@ class BandSessionTabMixin:
         ordered = sorted(
             rows,
             key=lambda row: (
-                _BAND_STATUS_ORDER.get(
-                    str(row.get("status_label") or "진행중"), 9
-                ),
+                _BAND_STATUS_ORDER.get(str(row.get("status_label") or "게시중"), 9),
                 str(row.get("account_id") or ""),
                 str(row.get("post_url") or ""),
             ),
@@ -449,8 +448,8 @@ class BandSessionTabMixin:
         try:
             self.band_sold_table.setRowCount(len(ordered))
             for row_index, row in enumerate(ordered):
-                status = str(row.get("status_label") or "진행중")
-                permanently_confirmed = status == "판매확정 완료"
+                status = "판매확정" if self._is_band_sale_confirmed(row) else "게시중"
+                permanently_confirmed = status == "판매확정"
                 matched_sku_id = str(row.get("matched_sku_id") or "")
                 matched_sku_title = str(row.get("matched_sku_title") or "")
                 rationale = str(
@@ -470,12 +469,9 @@ class BandSessionTabMixin:
                     rationale or "미매칭",
                     self._band_date_for_row(row),
                 )
-                background = _BAND_STATUS_BACKGROUNDS.get(status)
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    if background is not None:
-                        item.setBackground(background)
                     if column == 0:
                         item.setFlags(
                             Qt.ItemFlag.ItemIsUserCheckable
@@ -483,11 +479,7 @@ class BandSessionTabMixin:
                             else Qt.ItemFlag.ItemIsEnabled
                             | Qt.ItemFlag.ItemIsUserCheckable
                         )
-                        item.setCheckState(
-                            Qt.CheckState.Checked
-                            if status == "낙찰 확정" and matched_sku_id
-                            else Qt.CheckState.Unchecked
-                        )
+                        item.setCheckState(Qt.CheckState.Unchecked)
                         item.setData(Qt.ItemDataRole.UserRole, matched_sku_id)
                         item.setData(
                             Qt.ItemDataRole.UserRole + 1,
@@ -552,22 +544,21 @@ class BandSessionTabMixin:
 
     def _update_band_status_counts(self) -> None:
         counts = {
-            status: sum(
-                1 for row in self._band_all_rows
-                if str(row.get("status_label") or "진행중") == status
-            )
-            for status in ("낙찰 확정", "입찰 후보", "판매확정 완료")
+            "POSTED": sum(
+                1 for row in self._band_all_rows if not self._is_band_sale_confirmed(row)
+            ),
+            "SOLD": sum(
+                1 for row in self._band_all_rows if self._is_band_sale_confirmed(row)
+            ),
         }
-        counts["ALL"] = len(self._band_all_rows)
         for status, button in self.band_status_filter_buttons.items():
             button.setText(
                 f"{self._band_status_filter_labels[status]} ({counts[status]:,})"
             )
         self.band_summary_label.setText(
-            f"낙찰 확정(대기) {counts['낙찰 확정']:,}건 · "
-            f"입찰 후보 {counts['입찰 후보']:,}건 · "
-            f"판매확정 완료 {counts['판매확정 완료']:,}건 · "
-            f"전체 {counts['ALL']:,}건"
+            f"게시 상품 (30일) {counts['POSTED']:,}건 · "
+            f"판매확정 완료 {counts['SOLD']:,}건 · "
+            f"최근 30일 전체 {len(self._band_all_rows):,}건"
         )
 
     def _on_band_status_filter_clicked(self, button_id: int) -> None:
@@ -603,13 +594,14 @@ class BandSessionTabMixin:
     def _apply_band_filters(self) -> None:
         self._update_band_status_counts()
         filtered = self._band_all_rows
-        if self._band_status_filter != "ALL":
+        if self._band_status_filter == "POSTED":
             filtered = [
                 row
                 for row in filtered
-                if str(row.get("status_label") or "진행중")
-                == self._band_status_filter
+                if not self._is_band_sale_confirmed(row)
             ]
+        elif self._band_status_filter == "SOLD":
+            filtered = [row for row in filtered if self._is_band_sale_confirmed(row)]
         if self._band_date_filter:
             filtered = [
                 row
@@ -642,10 +634,8 @@ class BandSessionTabMixin:
 
         summary = summarize_band_sales_by_date(rows)
         self.band_sales_total_label.setText(
-            f"누적 판매 {summary['total_sold_count']:,}건 "
-            f"(낙찰 확정 {summary['total_confirmed_count']:,}건 · "
-            f"입찰 후보 {summary['total_bid_candidate_count']:,}건) · "
-            f"누적 판매금액 ₩{summary['total_amount_krw']:,}"
+            f"최근 30일 판매확정 {summary['total_sold_count']:,}건 · "
+            f"판매금액 ₩{summary['total_amount_krw']:,}"
         )
         groups = summary["dates"]
         self.band_daily_table.blockSignals(True)
@@ -655,8 +645,6 @@ class BandSessionTabMixin:
                 values = (
                     str(group["date"]),
                     f"{int(group['sold_count']):,}",
-                    f"{int(group['confirmed_count']):,}",
-                    f"{int(group['bid_candidate_count']):,}",
                     f"₩{int(group['total_amount_krw']):,}",
                     str(group["items_summary"]),
                 )
@@ -667,12 +655,12 @@ class BandSessionTabMixin:
                         item.setData(
                             Qt.ItemDataRole.UserRole, str(group["date"])
                         )
-                    if column in {1, 2, 3, 4}:
+                    if column in {1, 2}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
-                    if column in {4, 5}:
+                    if column == 3:
                         item.setToolTip(value)
                     self.band_daily_table.setItem(row_index, column, item)
                 self.band_daily_table.setRowHeight(row_index, 28)
@@ -721,12 +709,7 @@ class BandSessionTabMixin:
             if not isinstance(row_data, Mapping):
                 continue
             row = dict(row_data)
-            status = str(row.get("status_label") or "")
-            # A displayed auction winner is confirmed for settlement, even when
-            # it has not yet been persisted as is_sold in the ledger.
-            row["confirmed"] = bool(
-                row.get("is_sold") or status in {"낙찰 확정", "판매확정 완료"}
-            )
+            row["confirmed"] = self._is_band_sale_confirmed(row)
             visible_rows.append(row)
 
         profile_name = "다미네옷가게" if self.store_profile_id == "damine" else "나인티나인"
@@ -739,7 +722,7 @@ class BandSessionTabMixin:
             return
 
         dialog = QDialog(self)
-        dialog.setWindowTitle("밴드 낙찰자별 합배송 정산표")
+        dialog.setWindowTitle("밴드 판매확정 합배송 정산표")
         dialog.resize(760, 620)
         layout = QVBoxLayout(dialog)
         scroll = QScrollArea(dialog)

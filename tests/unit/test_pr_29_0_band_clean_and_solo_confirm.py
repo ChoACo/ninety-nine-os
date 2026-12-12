@@ -56,6 +56,7 @@ def _band_row(
         "comment_count": 1,
         "winning_or_last_comment": "8",
         "post_url": post_url or f"https://www.band.us/band/123/post/{title}",
+        "is_sold": status in {"판매확정", "판매확정 완료"},
         "matched_sku_id": matched_sku_id,
         "matched_sku_title": "매칭 상품" if matched_sku_id else "",
         "match_rationale": "테스트 매칭" if matched_sku_id else "미매칭",
@@ -98,27 +99,28 @@ def test_band_scope_and_both_select_all_checkboxes(
             confirmed_sales={},
         )
 
-        view.band_status_filter_buttons["ALL"].click()
-        assert view.band_sold_table.rowCount() == 3
-        for scope, expected in (("ALL", 3), ("MATCHED", 1), ("BAND_ONLY", 2)):
+        view.band_status_filter_buttons["POSTED"].click()
+        assert view.band_sold_table.rowCount() == 2
+        for scope, expected in (("ALL", 2), ("MATCHED", 1), ("BAND_ONLY", 1)):
             view.band_match_scope_combo.setCurrentIndex(
                 view.band_match_scope_combo.findData(scope)
             )
             assert view.band_sold_table.rowCount() == expected
 
+        view.band_status_filter_buttons["SOLD"].click()
+        assert view.band_sold_table.rowCount() == 1
+        completed_checkbox = view.band_sold_table.item(0, 0)
+        assert completed_checkbox is not None
+        assert completed_checkbox.checkState() == Qt.CheckState.Unchecked
+        assert not completed_checkbox.flags() & Qt.ItemFlag.ItemIsEnabled
+
+        view.band_status_filter_buttons["POSTED"].click()
         view.band_match_scope_combo.setCurrentIndex(
             view.band_match_scope_combo.findData("ALL")
         )
         view.band_select_all_checkbox.click()
         assert view.band_sold_table.item(0, 0).checkState() == Qt.CheckState.Checked
         assert view.band_sold_table.item(1, 0).checkState() == Qt.CheckState.Checked
-        completed_checkbox = next(
-            view.band_sold_table.item(row, 0)
-            for row in range(view.band_sold_table.rowCount())
-            if view.band_sold_table.item(row, 4).text() == "completed"
-        )
-        assert completed_checkbox.checkState() == Qt.CheckState.Unchecked
-        assert not completed_checkbox.flags() & Qt.ItemFlag.ItemIsEnabled
         view.band_select_all_checkbox.click()
         assert all(
             view.band_sold_table.item(row, 0).checkState() == Qt.CheckState.Unchecked
@@ -208,7 +210,7 @@ def test_band_only_confirmation_persists_and_appears_in_reconcile(
         _finish_view_task(view)
         view.session_tabs.setCurrentIndex(2)
         view._refresh_band_sold_table()
-        view.band_status_filter_buttons["ALL"].click()
+        view.band_status_filter_buttons["SOLD"].click()
         assert view.band_sold_table.rowCount() == 1
         assert view.band_sold_table.item(0, 6).text() == "5"
         checkbox = view.band_sold_table.item(0, 0)
@@ -272,7 +274,7 @@ def test_band_only_confirmation_persists_and_appears_in_reconcile(
 
         view._refresh_band_sold_table()
         solo_row = next(row for row in view._band_all_rows if row["post_url"] == post_url)
-        assert solo_row["status_label"] == "판매확정 완료"
+        assert solo_row["status_label"] == "판매확정"
         assert solo_row["match_rationale"] == "밴드 단독 판매확정"
         displayed_checkbox = next(
             view.band_sold_table.item(row, 0)

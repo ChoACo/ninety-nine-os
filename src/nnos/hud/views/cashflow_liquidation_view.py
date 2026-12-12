@@ -229,7 +229,7 @@ class CashflowLiquidationView(QWidget):
         layout.setContentsMargins(4, 8, 4, 4)
         layout.setSpacing(8)
         layout.addWidget(self._build_band_toolbar())
-        layout.addWidget(self._build_band_learning_row())
+        self._legacy_band_learning_controls = self._build_band_learning_row()
         layout.addLayout(self._build_band_kpi_row())
         layout.addWidget(self._build_band_table(), 1)
         layout.addWidget(self._build_action_bar("band"))
@@ -399,6 +399,14 @@ class CashflowLiquidationView(QWidget):
         row.addWidget(self.band_daily_badge)
         row.addStretch(1)
         self._refresh_band_daily_badge()
+        for control in (
+            self.band_match_button,
+            self.band_learning_button,
+            self.band_daily_button,
+            self.band_daily_badge,
+        ):
+            control.setHidden(True)
+        card.setHidden(True)
         return card
 
     def _refresh_band_daily_badge(self) -> None:
