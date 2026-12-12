@@ -49,6 +49,7 @@ class SettingsView(QWidget):
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
     studio_settings_saved = pyqtSignal(object, arguments=())
     chrome_background_changed = pyqtSignal(bool)
+    db_backup_requested = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -60,6 +61,7 @@ class SettingsView(QWidget):
         reset_ledger_command: LedgerResetCommand | None = None,
         clear_ai_cache_command: AiCacheClearCommand | None = None,
         show_vton_controls: bool = False,
+        store_id: str = "ninety_nine",
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._storage = storage
@@ -67,6 +69,7 @@ class SettingsView(QWidget):
         self._login_command = login_command
         self._reset_ledger_command = reset_ledger_command
         self._clear_ai_cache_command = clear_ai_cache_command
+        self._store_id = store_id
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.scroll_area = QScrollArea()
@@ -227,6 +230,51 @@ class SettingsView(QWidget):
         storage_layout.addWidget(self.open_vton_templates_button)
         root.addWidget(storage_card)
 
+        backup_card = QFrame()
+        backup_card.setObjectName("card")
+        backup_layout = QVBoxLayout(backup_card)
+        backup_layout.addWidget(QLabel("원장 DB 자동 백업 (Google Drive)"))
+        self.db_backup_enabled_checkbox = QCheckBox("일일 자동 백업 사용")
+        self.db_backup_enabled_checkbox.setChecked(
+            self._secure_store.get("db_backup_enabled") != "false"
+        )
+        self.db_backup_enabled_checkbox.toggled.connect(self._save_db_backup_enabled)
+        backup_layout.addWidget(self.db_backup_enabled_checkbox)
+        backup_folder_row = QHBoxLayout()
+        self.db_backup_dir_input = QLineEdit(self._secure_store.get("db_backup_dir"))
+        self.db_backup_dir_input.setPlaceholderText(
+            "Google Drive 동기화 폴더 · 비우면 로컬 backups/ 사용"
+        )
+        self.db_backup_dir_input.editingFinished.connect(self._save_db_backup_dir)
+        backup_folder_row.addWidget(self.db_backup_dir_input, 1)
+        self.db_backup_browse_button = QPushButton("폴더 선택")
+        self.db_backup_browse_button.clicked.connect(self._choose_db_backup_folder)
+        backup_folder_row.addWidget(self.db_backup_browse_button)
+        backup_layout.addLayout(backup_folder_row)
+        self.db_backup_status_label = QLabel()
+        self.db_backup_status_label.setWordWrap(True)
+        self.db_backup_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        last_backup = self._secure_store.get(f"db_backup_last_run_{self._store_id}")
+        if last_backup:
+            timestamp, separator, backup_path = last_backup.partition("|")
+            normalized_path = backup_path.replace("/", "\\").casefold()
+            destination = (
+                "로컬 폴백" if "\\backups\\" in normalized_path else "Google Drive"
+            )
+            detail = f"\n{destination} · {backup_path}" if separator else ""
+            self.db_backup_status_label.setText(f"마지막 백업: {timestamp}{detail}")
+        else:
+            self.db_backup_status_label.setText("마지막 백업 기록이 없습니다.")
+        backup_layout.addWidget(self.db_backup_status_label)
+        self.db_backup_now_button = QPushButton("지금 즉시 백업")
+        self.db_backup_now_button.clicked.connect(
+            lambda: self.db_backup_requested.emit(True)
+        )
+        backup_layout.addWidget(self.db_backup_now_button)
+        root.addWidget(backup_card)
+
         data_card = QFrame()
         data_card.setObjectName("card")
         data_layout = QVBoxLayout(data_card)
@@ -288,6 +336,40 @@ class SettingsView(QWidget):
         )
         if folder:
             self.bunjang_recovery_requested.emit(folder)
+
+    def _choose_db_backup_folder(self) -> None:
+        current = self.db_backup_dir_input.text().strip()
+        default_folder = current or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Google Drive 백업 폴더 선택",
+            default_folder,
+        )
+        if folder:
+            self.db_backup_dir_input.setText(folder)
+            self._save_db_backup_dir()
+
+    def _save_db_backup_enabled(self, enabled: bool) -> None:
+        try:
+            self._secure_store.set("db_backup_enabled", "true" if enabled else "false")
+        except Exception as exc:
+            self.status_message.emit(f"백업 설정 저장 실패: {type(exc).__name__}: {exc}")
+
+    def _save_db_backup_dir(self) -> None:
+        value = self.db_backup_dir_input.text().strip()
+        try:
+            self._secure_store.set("db_backup_dir", value)
+            self.status_message.emit(
+                "Google Drive 백업 폴더를 저장했습니다."
+                if value
+                else "백업 폴더를 비웠습니다. 로컬 backups/에 저장합니다."
+            )
+        except Exception as exc:
+            self.status_message.emit(f"백업 폴더 저장 실패: {type(exc).__name__}: {exc}")
+
+    def set_db_backup_status(self, message: str) -> None:
+        """Update the visible result of an automatic or manual backup."""
+        self.db_backup_status_label.setText(message)
 
     def _reset_inventory_ledger(self) -> None:
         if self._reset_ledger_command is None:

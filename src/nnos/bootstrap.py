@@ -128,6 +128,7 @@ from nnos.intelligence.pricing_engine_v2 import (
     season_status_for_month,
 )
 from nnos.intelligence.sales_learner import SalesPricingLearner
+from nnos.ledger.backup_service import LedgerBackupResult, LedgerBackupService
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
@@ -206,6 +207,7 @@ class NnosRuntime(
     intake_pipeline: IntakePipeline
     openrouter_client: OpenRouterClient | None
     secure_store: SecureStore | None = None
+    store_id: str = "ninety_nine"
     fal_vton_backend: FalFashnVtonBackend | None = None
     lookbook_client: OpenRouterLookbookClient | None = None
     studio_background_preset: str = "AUTO"
@@ -260,6 +262,39 @@ class NnosRuntime(
         if self.secure_store is None:
             return SecureStore(default_secure_store_path(self.storage))
         return self.secure_store
+
+    def run_db_backup(self, force: bool = False) -> LedgerBackupResult | None:
+        """Run a verified ledger backup and persist its successful KST timestamp."""
+        secure_store = self._secure_store()
+        if not force and secure_store.get("db_backup_enabled") == "false":
+            return None
+        configured_root = secure_store.get("db_backup_dir").strip()
+        target_root = Path(configured_root).expanduser() if configured_root else None
+        store_id = str(getattr(self, "store_id", "ninety_nine"))
+        last_key = f"db_backup_last_run_{store_id}"
+        fallback_root = Path(self.storage.app_root) / "backups"
+        if force:
+            result = LedgerBackupService.create_backup(
+                Path(self.storage.ledger_db_path),
+                store_id=store_id,
+                target_root=target_root,
+                fallback_root=fallback_root,
+            )
+        else:
+            result = LedgerBackupService.run_daily_if_due(
+                Path(self.storage.ledger_db_path),
+                store_id=store_id,
+                target_root=target_root,
+                fallback_root=fallback_root,
+                last_success=secure_store.get(last_key),
+            )
+        if result is not None:
+            secure_store.set(
+                last_key,
+                f"{result.created_at_kst.isoformat(timespec='seconds')}|"
+                f"{result.backup_path}",
+            )
+        return result
 
     def mark_channel_session_verified(self, channel: str, account: str) -> None:
         """Record the most recent successful channel-session verification time."""
@@ -450,6 +485,7 @@ def build_runtime(
     plain_description: bool = False,
     force_disable_watermark: bool = False,
     shared_secrets_path: Path | None = None,
+    store_id: str = "ninety_nine",
 ) -> NnosRuntime:
     """Build one coherent runtime graph, with no browser or model loaded eagerly.
 
@@ -622,6 +658,7 @@ def build_runtime(
             intake_pipeline=intake,
             openrouter_client=openrouter,
             secure_store=secure_store,
+            store_id=store_id,
             lookbook_client=OpenRouterLookbookClient(api_key) if api_key else None,
             studio_background_preset=secure_store.get("studio_background_preset") or "AUTO",
             studio_watermark=(
@@ -690,6 +727,8 @@ __all__ = [
     'KOREAN_COPY_REQUIREMENT',
     'KST',
     'LedgerDatabase',
+    'LedgerBackupResult',
+    'LedgerBackupService',
     'LedgerUnitOfWork',
     'LiquidateTransitionCommand',
     'ListingRepository',

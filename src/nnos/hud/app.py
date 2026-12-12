@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import tempfile
@@ -62,6 +63,7 @@ from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
 from nnos.hud.widgets.mini_hud_overlay import MiniHudOverlay
+from nnos.ledger.backup_service import LedgerBackupResult
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.errors import InventoryAlreadyLockedError
@@ -74,6 +76,7 @@ from nnos.transports.sleep_guard import PowerEvent
 CatchupCommand = Callable[[], object]
 IntakeCommand = Callable[[dict[str, Any]], object]
 ProgressReporter = Callable[[int, int, str], None]
+logger = logging.getLogger(__name__)
 
 
 def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
@@ -204,6 +207,7 @@ class MissionControlWindow(QMainWindow):
         self._bunjang_task_handler: Callable[[object], None] | None = None
         self._bunjang_task_label = ""
         self._band_permission_task: _RuntimeTask | None = None
+        self._db_backup_task: _RuntimeTask | None = None
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self._latest_snapshot: MissionControlSnapshot | None = None
@@ -284,6 +288,7 @@ class MissionControlWindow(QMainWindow):
             login_command=runtime.open_channel_login if runtime is not None else None,
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
+            store_id=store_profile_id,
         )
         if runtime is not None:
             set_background_mode = getattr(runtime, "set_chrome_background_mode", None)
@@ -391,6 +396,7 @@ class MissionControlWindow(QMainWindow):
             self.settings.fal_api_key_saved.connect(
                 lambda api_key: runtime.set_fal_api_key(api_key)
             )
+        self.settings.db_backup_requested.connect(self._run_db_backup_requested)
         self._select_view(0)
         if show_intake_tab:
             intake_button = QPushButton("📥 신규 사입 출고")
@@ -430,6 +436,62 @@ class MissionControlWindow(QMainWindow):
                     self._prewarm_thread = _SessionPrewarmTask(transport, self)
                     self._prewarm_thread.completed.connect(self._on_prewarm_completed)
                     self._prewarm_thread.start()
+            if secure_store.get("db_backup_enabled") != "false":
+                self._start_db_backup(force=False)
+
+    def _run_db_backup_requested(self, force: bool) -> None:
+        self._start_db_backup(force=force)
+
+    def _start_db_backup(self, *, force: bool) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self.settings.set_db_backup_status("백업 서비스가 연결되지 않았습니다.")
+            return
+        if self._db_backup_task is not None:
+            if force:
+                self._show_error("원장 DB 백업이 이미 진행 중입니다.")
+            return
+        self.settings.db_backup_now_button.setEnabled(False)
+        if force:
+            self.settings.set_db_backup_status("원장 DB 백업을 진행 중입니다…")
+        task = _RuntimeTask(
+            lambda _report: runtime.run_db_backup(force=force),
+            self,
+            "원장 DB 백업 중…",
+        )
+        self._db_backup_task = task
+        task.completed.connect(partial(self._finish_db_backup, force))
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_db_backup(
+        self, force: bool, succeeded: bool, result: object
+    ) -> None:
+        self._db_backup_task = None
+        self.settings.db_backup_now_button.setEnabled(True)
+        if not succeeded:
+            message = f"원장 DB 백업 실패: {result}"
+            logger.error(message)
+            self.settings.set_db_backup_status(message)
+            if force:
+                self._show_error(message)
+            return
+        if result is None:
+            self.settings.set_db_backup_status("오늘 백업이 이미 완료되어 건너뛰었습니다.")
+            return
+        if not isinstance(result, LedgerBackupResult):
+            logger.error("Unexpected ledger backup result: %r", result)
+            return
+        size_mb = result.size_bytes / (1024 * 1024)
+        destination = "로컬 폴백" if result.used_fallback else "Google Drive"
+        message = (
+            f"백업 완료 · {result.created_at_kst:%Y-%m-%d %H:%M:%S} KST · "
+            f"{size_mb:.2f} MB · {destination}\n{result.backup_path}"
+        )
+        self.settings.set_db_backup_status(message)
+        logger.info("Ledger DB backup completed: %s", result.backup_path)
+        if force:
+            self._show_error(message.replace("\n", " · "))
 
     def _build_master_bar(self) -> QWidget:
         bar = QFrame()
@@ -1390,6 +1452,8 @@ class MissionControlWindow(QMainWindow):
             return
         if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
             self._prewarm_thread.wait()
+        if self._db_backup_task is not None and self._db_backup_task.isRunning():
+            self._db_backup_task.wait()
         if self._session_shutdown_command is not None:
             try:
                 self._session_shutdown_command()
@@ -1539,6 +1603,7 @@ class MultiStoreShellWindow(QMainWindow):
             plain_description=profile.plain_description,
             force_disable_watermark=profile.force_disable_watermark,
             shared_secrets_path=profile.shared_secrets_path,
+            store_id=profile_id,
         )
 
     def _mount_store(
