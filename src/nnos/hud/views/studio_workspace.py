@@ -64,7 +64,7 @@ from nnos.domain.categories import (
     is_size_exempt_category,
     resolve_category_id,
 )
-from nnos.domain.entities import LiquidateTransitionCommand, Sku, SkuMedia
+from nnos.domain.entities import Sku, SkuMedia
 from nnos.domain.enums import ChannelCode, GenderTarget, MediaRole, ShotType, SkuState
 from nnos.domain.media_order import (
     effective_media,
@@ -76,10 +76,9 @@ from nnos.hud.theme import ERROR, MUTED, SUCCESS, WARNING, status_label
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
-from nnos.intelligence.grouping import sort_images_chronologically
-from nnos.ledger.grouping_cache_repo import GroupingCacheRepository
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.studio_workspace_repo import StudioWorkspaceRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 
 FolderImport = Callable[[Path], object]
@@ -717,6 +716,7 @@ class StudioWorkspace(QWidget):
         self.setMinimumHeight(640)
         self._repository = SkuRepository(db)  # type: ignore[arg-type]
         self._uow = LedgerUnitOfWork(db)  # type: ignore[arg-type]
+        self._studio_repository = StudioWorkspaceRepository(db)  # type: ignore[arg-type]
         self._folder_import = folder_import
         self._analyze_command = analyze_command
         self._studio_command = studio_command
@@ -1193,136 +1193,11 @@ class StudioWorkspace(QWidget):
             for item in self.inventory_list.selectedItems()
         } if hasattr(self, "inventory_list") else set()
         state = str(self.state_filter.currentData() or "") if hasattr(self, "state_filter") else ""
-        with self._repository.db.read_connection() as conn:
-            draft_states = tuple(item.value for item in _DRAFT_STATES)
-            if state in {"", "UNLISTED"}:
-                rows = conn.execute(
-                    """
-                    SELECT s.* FROM skus AS s
-                    WHERE s.state IN (?, ?, ?)
-                      AND NOT EXISTS (
-                        SELECT 1 FROM channel_listings AS active
-                        WHERE active.sku_id = s.sku_id
-                          AND active.listing_status = 'ACTIVE'
-                      )
-                      AND (
-                        NOT EXISTS (
-                          SELECT 1 FROM channel_listings AS l
-                          WHERE l.sku_id = s.sku_id
-                        )
-                        OR EXISTS (
-                          SELECT 1 FROM channel_listings AS l
-                          WHERE l.sku_id = s.sku_id
-                            AND l.listing_status = 'RECONCILE_REQUIRED'
-                        )
-                        OR EXISTS (
-                          SELECT 1 FROM outbox_jobs AS o
-                          WHERE o.sku_id = s.sku_id
-                            AND o.job_type = 'PUBLISH'
-                            AND o.status = 'RECONCILE_REQUIRED'
-                        )
-                      );
-                    """,
-                    draft_states,
-                ).fetchall()
-            elif state == "SYNCED_ACTIVE":
-                rows = conn.execute(
-                    """
-                    SELECT DISTINCT s.* FROM skus AS s
-                    WHERE s.state NOT IN (?, ?)
-                      AND EXISTS (
-                        SELECT 1 FROM channel_listings AS l
-                        WHERE l.sku_id = s.sku_id
-                          AND l.remote_listing_id IS NOT NULL
-                          AND l.remote_listing_id != ''
-                          AND l.listing_status != 'SOLD_HERE'
-                      );
-                    """,
-                    (SkuState.SOLD.value, SkuState.LIQUIDATED.value),
-                ).fetchall()
-            elif state == "BUNJANG_DIRTY":
-                rows = conn.execute(
-                    """
-                    SELECT DISTINCT s.* FROM skus AS s
-                    WHERE json_extract(s.attributes_json, '$.bunjang_sync_dirty') = 1
-                      AND EXISTS (
-                        SELECT 1 FROM channel_listings AS l
-                        WHERE l.sku_id = s.sku_id
-                          AND l.channel_code = 'bunjang'
-                          AND l.remote_listing_id IS NOT NULL
-                          AND l.remote_listing_id != ''
-                      );
-                    """
-                ).fetchall()
-            elif state == "LISTED_ACTIVE":
-                rows = conn.execute(
-                    """
-                    SELECT DISTINCT s.* FROM skus AS s
-                    WHERE s.state IN (?, ?)
-                       OR EXISTS (
-                           SELECT 1 FROM channel_listings AS l
-                           WHERE l.sku_id = s.sku_id AND l.listing_status = 'ACTIVE'
-                       );
-                    """,
-                    (
-                        SkuState.LISTED.value,
-                        SkuState.ROTATING.value,
-                    ),
-                ).fetchall()
-            elif state == "ACTIVE":
-                rows = conn.execute(
-                    """
-                    SELECT DISTINCT s.* FROM skus AS s
-                    LEFT JOIN channel_listings AS l ON l.sku_id = s.sku_id
-                    WHERE s.state IN (?, ?, ?, ?, ?)
-                       OR (l.listing_id IS NOT NULL
-                           AND s.state NOT IN (?, ?));
-                    """,
-                    (
-                        *draft_states,
-                        SkuState.LISTED.value,
-                        SkuState.ROTATING.value,
-                        SkuState.SOLD.value,
-                        SkuState.LIQUIDATED.value,
-                    ),
-                ).fetchall()
-            elif state:
-                rows = conn.execute(
-                    "SELECT * FROM skus WHERE state = ?;", (state,)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM skus;").fetchall()
-            hold_rows = conn.execute(
-                """
-                SELECT sku_id, channel_code FROM channel_listings
-                WHERE listing_status = 'RECONCILE_REQUIRED'
-                UNION
-                SELECT sku_id, channel_code FROM outbox_jobs
-                WHERE status = 'RECONCILE_REQUIRED' AND job_type = 'PUBLISH';
-                """
-            ).fetchall()
-            linked_rows = conn.execute(
-                """
-                SELECT DISTINCT sku_id FROM channel_listings
-                WHERE channel_code = 'bunjang'
-                  AND remote_listing_id IS NOT NULL
-                  AND remote_listing_id != '';
-                """
-            ).fetchall()
+        snapshot = self._studio_repository.load_workspace(state)
+        self._reconcile_channels = dict(snapshot.reconcile_channels)
+        linked_bunjang_skus = set(snapshot.linked_bunjang_sku_ids)
 
-        channels_by_sku: dict[str, set[str]] = {}
-        for row in hold_rows:
-            channels_by_sku.setdefault(str(row["sku_id"]), set()).add(
-                str(row["channel_code"])
-            )
-        self._reconcile_channels = {
-            sku_id: tuple(sorted(channels))
-            for sku_id, channels in channels_by_sku.items()
-        }
-        linked_bunjang_skus = {str(row["sku_id"]) for row in linked_rows}
-        from nnos.ledger.mappers import row_to_sku
-
-        self._skus = [row_to_sku(row) for row in rows]
+        self._skus = list(snapshot.skus)
         media_by_sku = {
             sku.sku_id: self._repository.list_media(sku.sku_id) for sku in self._skus
         }
@@ -1784,13 +1659,9 @@ class StudioWorkspace(QWidget):
             self.status_message.emit("복구할 폐기 상품을 선택하세요.")
             return
         try:
-            restored: list[str] = []
-            with self._uow.db.write_transaction():
-                for sku_id in sku_ids:
-                    sku = self._uow.restore_liquidated_sku(
-                        sku_id, actor="studio_workspace"
-                    )
-                    restored.append(sku.sku_code)
+            restored = self._studio_repository.restore_liquidated_skus(
+                sku_ids, actor="studio_workspace"
+            )
             self.status_message.emit(f"폐기 상품 {len(restored)}개를 촬영 상태로 복구했습니다.")
             self.refresh()
         except Exception as exc:
@@ -1877,38 +1748,26 @@ class StudioWorkspace(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            deleted_count = 0
-            liquidated_count = 0
-            hard_deleted_count = 0
-            with self._uow.db.write_transaction():
-                if liquidated_ids:
-                    hard_deleted_count = self._repository.hard_delete_skus(liquidated_ids)
-                for sku_id in sku_ids:
-                    if sku_id in liquidated_ids:
-                        continue
-                    outcome = self._uow.delete_or_liquidate_sku(
-                        sku_id,
-                        actor="studio_workspace",
-                        reason="studio_delete",
-                    )
-                    if outcome == "deleted":
-                        deleted_count += 1
-                    else:
-                        liquidated_count += 1
-            message = f"완전 삭제 {deleted_count}건 · 폐기 {liquidated_count}건"
+            result = self._studio_repository.delete_or_hard_delete_skus(
+                sku_ids,
+                liquidated_ids=liquidated_ids,
+                actor="studio_workspace",
+                reason="studio_delete",
+            )
+            message = (
+                f"완전 삭제 {result.deleted_count}건 · 폐기 {result.liquidated_count}건"
+            )
             if liquidated_ids:
-                message = f"원장 영구 삭제 {hard_deleted_count}건 · {message}"
+                message = (
+                    f"원장 영구 삭제 {result.hard_deleted_count}건 · {message}"
+                )
             self.status_message.emit(message)
             self.refresh()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 
     def _sku_has_listing(self, sku_id: str) -> bool:
-        with self._repository.db.read_connection() as conn:
-            return conn.execute(
-                "SELECT 1 FROM channel_listings WHERE sku_id = ? LIMIT 1;",
-                (sku_id,),
-            ).fetchone() is not None
+        return self._studio_repository.sku_has_listing(sku_id)
 
     def delete_selected_photo(self, *_args: object) -> None:
         """Remove exactly the selected media row while preserving its file."""
@@ -1977,47 +1836,6 @@ class StudioWorkspace(QWidget):
         self.progress_label.setText(message)
         self.status_message.emit(message)
 
-    def _learn_merged_boundaries(
-        self,
-        target_media: Sequence[SkuMedia],
-        source_media_by_id: Mapping[str, Sequence[SkuMedia]],
-    ) -> None:
-        """Record the exact adjacent photos whose product boundary the user merged."""
-        all_media = [*target_media]
-        media_owner = {item.media_id: "target" for item in target_media}
-        for source_id, media_items in source_media_by_id.items():
-            all_media.extend(media_items)
-            media_owner.update({item.media_id: source_id for item in media_items})
-        by_path = {str(Path(item.original_path)): item for item in all_media}
-        captured_times: dict[Path, datetime] = {}
-        for item in all_media:
-            if item.captured_at is None:
-                continue
-            try:
-                captured_at = datetime.fromisoformat(item.captured_at)
-            except ValueError:
-                continue
-            if captured_at.tzinfo is None:
-                captured_at = captured_at.replace(tzinfo=UTC)
-            captured_times[Path(item.original_path)] = captured_at
-        ordered_paths = sort_images_chronologically(
-            (Path(item.original_path) for item in all_media),
-            captured_times,
-        )
-        cache = GroupingCacheRepository(self._uow.db)
-        for before_path, after_path in zip(ordered_paths, ordered_paths[1:], strict=False):
-            before = by_path[str(before_path)]
-            after = by_path[str(after_path)]
-            if media_owner[before.media_id] == media_owner[after.media_id]:
-                continue
-            cache.record_boundary_decision(
-                after_image_sha256=before.original_sha256,
-                before_image_sha256=after.original_sha256,
-                after_shot_type=before.shot_type.value,
-                before_shot_type=after.shot_type.value,
-                is_cut=False,
-            )
-
     def merge_selected_skus(self, *_args: object) -> None:
         sku_ids = self._selected_ids()
         if len(sku_ids) < 2:
@@ -2025,45 +1843,11 @@ class StudioWorkspace(QWidget):
             return
         target_id, *source_ids = sku_ids
         try:
-            target = self._repository.get_sku(target_id)
-            if target is None or target.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
-                raise ValueError("판매/폐기된 상품은 병합 대상으로 사용할 수 없습니다.")
-            with self._uow.db.write_transaction():
-                moved_ids: list[str] = []
-                source_media_by_id = {
-                    source_id: self._repository.list_media(source_id)
-                    for source_id in source_ids
-                }
-                target_media_before = self._repository.list_media(target_id)
-                for source_id in source_ids:
-                    source = self._repository.get_sku(source_id)
-                    if source is None or source.state in {
-                        SkuState.SOLD,
-                        SkuState.LIQUIDATED,
-                    }:
-                        raise ValueError("판매/폐기된 상품은 병합할 수 없습니다.")
-                    moved = self._repository.transfer_media(source_id, target_id)
-                    moved_ids.extend(item.media_id for item in moved)
-                    self._uow.liquidate_sku_and_delist_all(
-                        LiquidateTransitionCommand(
-                            sku_id=source_id,
-                            actor="studio_workspace",
-                            reason=f"merged_into:{target_id}",
-                        )
-                    )
-                self._learn_merged_boundaries(
-                    target_media_before,
-                    source_media_by_id,
-                )
-                self._uow.record_sku_media_change(
-                    target_id,
-                    event_type="SKU_MEDIA_MERGED",
-                    actor="studio_workspace",
-                    payload={
-                        "source_sku_ids": source_ids,
-                        "media_ids": moved_ids,
-                    },
-                )
+            self._studio_repository.merge_skus(
+                target_id,
+                source_ids,
+                actor="studio_workspace",
+            )
             self.status_message.emit(f"상품 {len(source_ids) + 1}개 그룹을 병합했습니다.")
             self.refresh()
         except Exception as exc:
@@ -2098,50 +1882,14 @@ class StudioWorkspace(QWidget):
             if self._repository.content_uid_exists(content_uid):
                 raise ValueError("같은 사진으로 등록된 상품이 이미 있습니다.")
             sku_code = f"NN-{content_uid.upper()}"
-            with self._uow.db.write_transaction():
-                created = self._uow.register_sku(
-                    sku_code=sku_code,
-                    content_uid=content_uid,
-                    title=source.title,
-                    brand=source.brand,
-                    size=source.size,
-                    category=source.category,
-                    gender_target=source.gender_target,
-                    base_list_price_krw=source.base_list_price_krw,
-                    band_list_price_krw=source.band_list_price_krw,
-                    actor="studio_workspace",
-                )
-                moved = self._repository.transfer_media(
-                    source.sku_id, created.sku_id, media_ids=media_ids
-                )
-                self._uow.transition_sku_state(
-                    created.sku_id,
-                    SkuState.PHOTOGRAPHED,
-                    event_type="SKU_PHOTOGRAPHED",
-                    actor="studio_workspace",
-                    payload={"photo_count": len(moved), "content_uid": content_uid},
-                )
-                self._uow.record_sku_media_change(
-                    source.sku_id,
-                    event_type="SKU_MEDIA_SPLIT",
-                    actor="studio_workspace",
-                    payload={
-                        "new_sku_id": created.sku_id,
-                        "media_ids": list(media_ids),
-                    },
-                )
-                selected_set = set(media_ids)
-                cache = GroupingCacheRepository(self._uow.db)
-                for before, after in zip(current_media, current_media[1:], strict=False):
-                    if (before.media_id in selected_set) == (after.media_id in selected_set):
-                        continue
-                    cache.record_boundary_decision(
-                        after_image_sha256=before.original_sha256,
-                        before_image_sha256=after.original_sha256,
-                        after_shot_type=before.shot_type.value,
-                        before_shot_type=after.shot_type.value,
-                        is_cut=True,
-                    )
+            created = self._studio_repository.split_sku_media(
+                source,
+                media_ids=media_ids,
+                current_media=current_media,
+                content_uid=content_uid,
+                sku_code=sku_code,
+                actor="studio_workspace",
+            )
             self.status_message.emit(f"사진을 새 상품 {created.sku_code}으로 분리했습니다.")
             self.refresh()
         except Exception as exc:
@@ -2657,20 +2405,7 @@ class StudioWorkspace(QWidget):
         return list(dict.fromkeys(selected))
 
     def _unlisted_sku_ids(self) -> list[str]:
-        with self._repository.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT s.sku_id FROM skus AS s
-                WHERE s.state IN (?, ?, ?)
-                  AND NOT EXISTS (
-                    SELECT 1 FROM channel_listings AS l
-                    WHERE l.sku_id = s.sku_id AND l.listing_status = 'ACTIVE'
-                  )
-                ORDER BY s.sku_id;
-                """,
-                tuple(state.value for state in _DRAFT_STATES),
-            ).fetchall()
-        return [str(row["sku_id"]) for row in rows]
+        return self._studio_repository.list_unlisted_sku_ids()
 
     def _ready_bunjang_ids(self, sku_ids: Sequence[str]) -> list[str]:
         ready: list[str] = []
@@ -2757,22 +2492,7 @@ class StudioWorkspace(QWidget):
             self.refresh()
             if submit:
                 self.skus_changed.emit(ids)
-                with self._repository.db.read_connection() as conn:
-                    placeholders = ",".join("?" for _ in ids)
-                    completed = int(
-                        conn.execute(
-                            f"""
-                            SELECT COUNT(DISTINCT s.sku_id)
-                            FROM skus AS s JOIN channel_listings AS l ON l.sku_id = s.sku_id
-                            WHERE s.sku_id IN ({placeholders})
-                              AND l.channel_code = 'bunjang'
-                              AND l.listing_status = 'ACTIVE'
-                              AND l.remote_listing_id IS NOT NULL
-                              AND l.remote_listing_id != '';
-                            """,
-                            ids,
-                        ).fetchone()[0]
-                    )
+                completed = self._studio_repository.count_active_bunjang_listings(ids)
                 self.status_message.emit(
                     f"{completed}벌 번개 등록 완료 → [상품 통합 관리]로 이동됨"
                 )
@@ -3023,12 +2743,7 @@ class StudioWorkspace(QWidget):
         self._skus = [sku if existing.sku_id == sku_id else existing for existing in self._skus]
         card.price_label.setText(f"{sku.base_list_price_krw:,}원")
         hold = bool(self._reconcile_channels.get(sku_id, ()))
-        with self._repository.db.read_connection() as conn:
-            linked = conn.execute(
-                "SELECT 1 FROM channel_listings WHERE sku_id = ? AND channel_code = 'bunjang' "
-                "AND remote_listing_id IS NOT NULL AND remote_listing_id != '' LIMIT 1;",
-                (sku_id,),
-            ).fetchone() is not None
+        linked = self._studio_repository.has_linked_bunjang_listing(sku_id)
         dirty = sku.attributes.get("bunjang_sync_dirty") is True
         state_text = (
             "미반영"
@@ -3117,18 +2832,11 @@ class StudioWorkspace(QWidget):
     def _bind_sku(self, sku: Sku) -> None:
         self.save_button.setEnabled(True)
         bunjang_pid = sku.attributes.get("bunjang_pid")
-        with self._repository.db.read_connection() as conn:
-            listing = conn.execute(
-                """
-                SELECT remote_listing_id FROM channel_listings
-                WHERE sku_id = ? AND channel_code = ?
-                  AND remote_listing_id IS NOT NULL AND remote_listing_id != ''
-                ORDER BY updated_at DESC LIMIT 1;
-                """,
-                (sku.sku_id, ChannelCode.BUNJANG.value),
-            ).fetchone()
-        if (not isinstance(bunjang_pid, str) or not bunjang_pid) and listing is not None:
-            bunjang_pid = str(listing["remote_listing_id"])
+        listing_id = self._studio_repository.latest_bunjang_remote_listing_id(
+            sku.sku_id
+        )
+        if (not isinstance(bunjang_pid, str) or not bunjang_pid) and listing_id:
+            bunjang_pid = listing_id
         if isinstance(bunjang_pid, str) and bunjang_pid:
             exposure = "숨김" if sku.attributes.get("bunjang_hidden") is True else "노출중"
             sync_state = (
