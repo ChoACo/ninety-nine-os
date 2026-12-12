@@ -153,6 +153,12 @@ class GroupingCacheRepository:
         image_hashes: Iterable[str],
         shot_types: Iterable[str],
     ) -> dict[int, bool]:
+        """Return user Cut/Merge decisions for the exact adjacent hash pairs only.
+
+        Shot-type patterns are intentionally not voted on: a merge learned for
+        one garment must never suppress a real time gap or tag boundary for a
+        different garment that happens to share the same FRONT/TAG sequence.
+        """
         hashes = [value.lower() for value in image_hashes]
         types = [value.upper() for value in shot_types]
         if len(hashes) != len(types):
@@ -162,35 +168,15 @@ class GroupingCacheRepository:
                 "SELECT after_image_sha256, before_image_sha256, is_cut "
                 "FROM grouping_boundary_history;"
             ).fetchall()
-            pattern_rows = conn.execute(
-                """
-                SELECT after_shot_type, before_shot_type, is_cut,
-                       SUM(confirmation_count) AS votes
-                FROM grouping_boundary_history
-                GROUP BY after_shot_type, before_shot_type, is_cut;
-                """
-            ).fetchall()
         exact = {
             (str(row["after_image_sha256"]), str(row["before_image_sha256"])): bool(row["is_cut"])
             for row in exact_rows
         }
-        votes: dict[tuple[str, str], dict[bool, int]] = {}
-        for row in pattern_rows:
-            key = (str(row["after_shot_type"]), str(row["before_shot_type"]))
-            votes.setdefault(key, {})[bool(row["is_cut"])] = int(row["votes"])
         decisions: dict[int, bool] = {}
         for index in range(len(hashes) - 1):
             exact_decision = exact.get((hashes[index], hashes[index + 1]))
             if exact_decision is not None:
                 decisions[index] = exact_decision
-                continue
-            pattern_votes = votes.get((types[index], types[index + 1]), {})
-            total = sum(pattern_votes.values())
-            if total == 0:
-                continue
-            preferred, count = max(pattern_votes.items(), key=lambda item: item[1])
-            if count > total / 2:
-                decisions[index] = preferred
         return decisions
 
     def apply_rotation_correction(

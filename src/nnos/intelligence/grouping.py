@@ -210,14 +210,27 @@ def sort_images_chronologically(
     paths: Iterable[str | Path],
     captured_times: Mapping[Path, datetime] | None = None,
 ) -> list[Path]:
-    """Sort strictly by natural filename order, then by path text.
+    """Sort camera filenames naturally, or vault hash names by capture time.
 
-    ``captured_times`` is retained for API compatibility, but never participates
-    in ordering: camera filenames encode the absolute shooting sequence.
+    Camera filenames encode the shooting sequence, so they keep natural order.
+    Vault copies are named ``<sha256>_1200.jpg`` and carry no timestamp; when
+    any such path is present and ``captured_times`` has values, capture time is
+    the primary key and natural path order breaks ties or fills gaps.
     """
-    del captured_times
+    candidates = [Path(path) for path in paths]
+    if captured_times and any(
+        _filename_capture_time(path) is None for path in candidates
+    ):
+        def capture_key(path: Path) -> tuple[object, ...]:
+            captured = captured_times.get(path)
+            natural = (_natural_key(path), str(path).casefold())
+            if captured is None:
+                return (1, 0.0, *natural)
+            return (0, captured.timestamp(), *natural)
+
+        return sorted(candidates, key=capture_key)
     return sorted(
-        (Path(path) for path in paths),
+        candidates,
         key=lambda path: (_natural_key(path), str(path).casefold()),
     )
 
@@ -276,6 +289,22 @@ def _boundary_source(
         distance = _visual_distance(signatures[previous_path], signatures[current_path])
         if distance is not None and distance <= MIN_VISUAL_DISTANCE:
             return None
+    has_tag = any(type_by_path[path] in _TAG_TYPES for path in current_group)
+    if not has_tag and delta is not None and delta < HANGER_SWAP_GAP_SECONDS:
+        first_front = next(
+            (path for path in current_group if type_by_path[path] == "FRONT"),
+            None,
+        )
+        if first_front is not None:
+            if first_front not in signatures:
+                signatures[first_front] = _visual_signature(first_front)
+            if current_path not in signatures:
+                signatures[current_path] = _visual_signature(current_path)
+            distance = _visual_distance(
+                signatures[first_front], signatures[current_path]
+            )
+            if distance is not None and distance <= OVERMERGE_VISUAL_DISTANCE:
+                return None
     return "ai_front_start"
 
 
@@ -427,7 +456,7 @@ def group_images_by_capture_time(
     for start, end in zip(starts, ends, strict=True):
         group = list(ordered[start : end + 1])
         front = next((path for path in group if type_by_path[path] == "FRONT"), None)
-        if front is not None:
+        if front is not None and group.index(front) <= 1:
             group = [front, *(path for path in group if path != front)]
         result.append(group)
     return result

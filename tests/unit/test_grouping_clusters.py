@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -179,6 +180,111 @@ def test_user_cut_merge_feedback_has_priority_and_classification_cache_skips_api
         client.call_role = fake_call_role  # type: ignore[method-assign]
         assert client.classify_shots([photos[0]]) == {str(photos[0]): "FRONT"}
         assert calls == []
+
+
+def test_hash_named_vault_files_sort_by_captured_time(tmp_path: Path) -> None:
+    names = sorted(
+        f"{hashlib.sha256(f'vault-{index}'.encode()).hexdigest()}_1200.jpg"
+        for index in range(4)
+    )
+    photos = [
+        _write_photo(tmp_path / name, (60 + index, 70, 80))
+        for index, name in enumerate(names)
+    ]
+    start = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC)
+    captured_times = {
+        path: start + timedelta(minutes=index * 10)
+        for index, path in enumerate(reversed(photos))
+    }
+
+    ordered = sort_images_chronologically(photos, captured_times)
+
+    assert ordered == list(reversed(photos))
+
+
+def test_boundary_history_only_applies_to_exact_hash_pairs(tmp_path: Path) -> None:
+    history = [
+        _write_photo(tmp_path / "history-a.jpg", (10, 20, 30)),
+        _write_photo(tmp_path / "history-b.jpg", (40, 50, 60)),
+    ]
+    history_hashes = [GroupingCacheRepository.sha256_file(path) for path in history]
+    start = datetime(2026, 12, 9, 10, 0, 0)
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            (180, 35, 45) if index < 4 else (35, 90, 175),
+        )
+        for index, offset in enumerate((0, 5, 10, 15, 20, 25, 30))
+    ]
+    types = ("FRONT", "BACK", "DETAIL", "CARE_LABEL", "FRONT", "BACK", "DETAIL")
+    shot_types = dict(zip(map(str, photos), types, strict=True))
+    hashes = [GroupingCacheRepository.sha256_file(path) for path in photos]
+    with LedgerDatabase(tmp_path / "history.sqlite3") as db:
+        cache = GroupingCacheRepository(db)
+        cache.learn_boundaries(history_hashes, ("CARE_LABEL", "FRONT"), ())
+        assert cache.get_learned_decisions(
+            history_hashes, ("CARE_LABEL", "FRONT")
+        ) == {0: False}
+        learned = cache.get_learned_decisions(hashes, types)
+        assert learned == {}
+
+        short_groups = group_images_by_capture_time(
+            photos, shot_types=shot_types, learned_decisions=learned
+        )
+        assert [len(group) for group in short_groups] == [4, 3]
+
+        delayed_times = {
+            path: start + timedelta(seconds=offset)
+            for path, offset in zip(photos, (0, 5, 10, 15, 215, 220, 225), strict=True)
+        }
+        long_groups = group_images_by_capture_time(
+            photos,
+            shot_types=shot_types,
+            captured_times=delayed_times,
+            learned_decisions=learned,
+        )
+        assert [len(group) for group in long_groups] == [4, 3]
+
+
+def test_front_after_second_position_keeps_capture_order(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 9, 13, 0, 0)
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            (90, 40, 140),
+        )
+        for offset in (0, 10, 20, 30)
+    ]
+    shot_types = dict(
+        zip(map(str, photos), ("BACK", "DETAIL", "FRONT", "DETAIL"), strict=True)
+    )
+
+    groups = group_images_by_capture_time(photos, shot_types=shot_types)
+
+    assert [path.name for path in groups[0]] == [path.name for path in photos]
+
+
+def test_consecutive_front_without_tags_stays_single_product(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 9, 14, 0, 0)
+    photos = [
+        _write_photo(
+            _timestamp_path(tmp_path, start + timedelta(seconds=offset)),
+            (180, 35, 45),
+        )
+        for offset in (0, 10, 20, 30, 40, 50)
+    ]
+    shot_types = dict(
+        zip(
+            map(str, photos),
+            ("FRONT", "BACK", "DETAIL", "FRONT", "DETAIL", "BACK"),
+            strict=True,
+        )
+    )
+
+    groups = group_images_by_capture_time(photos, shot_types=shot_types)
+
+    assert [len(group) for group in groups] == [6]
+    assert [path.name for path in groups[0]] == [path.name for path in photos]
 
 
 def test_filename_timestamp_precedes_exif_and_captured_times_are_used(

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image
 
+from nnos.bootstrap import NnosRuntime
 from nnos.config.paths import StorageConfig
 from nnos.domain.enums import (
     BudgetBucket,
@@ -28,7 +30,13 @@ from nnos.gpu.label_ocr import LocalLabelFacts
 from nnos.gpu.shot_and_rag import encode_f16_vector
 from nnos.gpu.vram_orchestrator import GpuError, GPUTier
 from nnos.gpu.worker import LocalPerceptionResult
-from nnos.ledger import LedgerDatabase, ListingRepository, OutboxRepository, SkuRepository
+from nnos.ledger import (
+    LedgerDatabase,
+    LedgerUnitOfWork,
+    ListingRepository,
+    OutboxRepository,
+    SkuRepository,
+)
 from nnos.orchestrator.intake_pipeline import IntakePipeline
 
 
@@ -380,6 +388,89 @@ def test_intake_persists_standard_shot_order_and_prioritizes_studio_front(
         assert all(Path(item.original_path).is_file() for item in originals)
         listing = ListingRepository(db).list_for_sku(sku_id)[0]
         assert listing.channel_payload["media_paths"][0] == media[0].original_path
+
+
+def test_regroup_orders_vault_hash_files_by_media_capture_time(tmp_path: Path) -> None:
+    names = sorted(
+        f"{hashlib.sha256(f'vault-{index}'.encode()).hexdigest()}_1200.jpg"
+        for index in range(6)
+    )
+    capture_order = [names[3], names[0], names[5], names[2], names[1], names[4]]
+    captured_at = [
+        datetime(2026, 11, 28, 10, 0, 0, tzinfo=UTC) + timedelta(seconds=30 * index)
+        for index in range(3)
+    ] + [
+        datetime(2026, 12, 2, 15, 0, 0, tzinfo=UTC) + timedelta(seconds=30 * index)
+        for index in range(3)
+    ]
+    shot_types = (
+        ShotType.FRONT,
+        ShotType.BACK,
+        ShotType.DETAIL,
+        ShotType.FRONT,
+        ShotType.BACK,
+        ShotType.DETAIL,
+    )
+    vault = tmp_path / "media_vault"
+    photo_specs = [
+        (_write_named_photo(vault, name, index), moment, shot_type)
+        for index, (name, moment, shot_type) in enumerate(
+            zip(capture_order, captured_at, shot_types, strict=True)
+        )
+    ]
+
+    with LedgerDatabase(tmp_path / "regroup.sqlite3") as db:
+        source_id = _create_photographed_sku(db, "VAULT", photo_specs)
+        runtime = NnosRuntime.__new__(NnosRuntime)
+        runtime.db = db
+        runtime.unit_of_work = LedgerUnitOfWork(db)
+
+        created_ids = runtime.regroup_studio_sku(source_id)
+
+        assert len(created_ids) == 2
+        repository = SkuRepository(db)
+        grouped_names = [
+            [Path(item.original_path).name for item in repository.list_media(sku_id)]
+            for sku_id in created_ids
+        ]
+        assert grouped_names == [capture_order[:3], capture_order[3:]]
+        source = repository.get_sku(source_id)
+        assert source is not None
+        assert source.state == SkuState.LIQUIDATED
+
+
+def _create_photographed_sku(
+    db: LedgerDatabase,
+    suffix: str,
+    photo_specs: Sequence[tuple[Path, datetime, ShotType]],
+) -> str:
+    uow = LedgerUnitOfWork(db)
+    repository = SkuRepository(db)
+    sku = uow.register_sku(
+        sku_code=f"NN-REGROUP-{suffix}",
+        content_uid=f"regroup-content-{suffix}",
+        title=f"Regroup item {suffix}",
+        brand="Test Brand",
+        size="M",
+        base_list_price_krw=25_000,
+    )
+    for index, (path, captured_at, shot_type) in enumerate(photo_specs):
+        repository.add_media(
+            sku_id=sku.sku_id,
+            original_path=str(path),
+            original_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            shot_type=shot_type,
+            sort_order=index,
+            is_primary=index == 0,
+            captured_at=captured_at.isoformat(),
+        )
+    uow.transition_sku_state(
+        sku.sku_id,
+        SkuState.PHOTOGRAPHED,
+        event_type="SKU_PHOTOGRAPHED",
+        actor="intake_test",
+    )
+    return sku.sku_id
 
 
 def _write_named_photo(root: Path, name: str, color_index: int) -> Path:
