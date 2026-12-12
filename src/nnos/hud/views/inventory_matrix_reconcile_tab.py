@@ -171,6 +171,11 @@ class SoldReconcileTabMixin:
             self._run_bunjang_sold_band_reconcile
         )
         action_bar.addWidget(self.sold_reconcile_cross_channel_button)
+        self.sold_reconcile_recover_button = QPushButton("↩ 노쇼 · 반품 원장 복구")
+        self.sold_reconcile_recover_button.clicked.connect(
+            self._run_sale_recovery
+        )
+        action_bar.addWidget(self.sold_reconcile_recover_button)
         action_bar.addStretch(1)
         layout.addLayout(action_bar)
         return tab
@@ -395,3 +400,75 @@ class SoldReconcileTabMixin:
             return result
 
         self._launch("번장 판매·밴드 노출 교차 대조 중…", operation)
+
+    def _run_sale_recovery(self) -> None:
+        from PyQt6.QtWidgets import (
+            QComboBox,
+            QDialog,
+            QDialogButtonBox,
+            QFormLayout,
+            QLineEdit,
+            QVBoxLayout,
+        )
+
+        selected = self._selected_sold_reconcile_ids()
+        sold_ids = {
+            str(row.get("sku_id"))
+            for row in self._sold_reconcile_all_rows
+            if row.get("is_sold")
+        }
+        sku_ids = tuple(sku_id for sku_id in selected if sku_id in sold_ids)
+        if not sku_ids:
+            self.status_message.emit("복구할 판매완료 상품을 선택해 주세요.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("노쇼 · 반품 판매 원장 복구")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        reason = QComboBox()
+        reason.addItem("미입금(노쇼)", "NO_SHOW")
+        reason.addItem("단순변심 반품", "RETURN")
+        form.addRow("복구 사유", reason)
+        note = QLineEdit()
+        note.setPlaceholderText("선택 사항")
+        form.addRow("메모", note)
+        layout.addLayout(form)
+        unhide = QCheckBox("번개장터 자동 재노출")
+        unhide.setChecked(True)
+        layout.addWidget(unhide)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        command = self._command("recover_no_show_or_return")
+        if command is None:
+            self.status_message.emit("판매 복구 서비스가 연결되지 않았습니다.")
+            return
+        selected_reason = str(reason.currentData())
+        selected_note = note.text().strip()
+        should_unhide = unhide.isChecked()
+
+        def operation(report: Any) -> dict[str, Any]:
+            summary = command(
+                sku_ids,
+                reason=selected_reason,
+                note=selected_note,
+                unhide_bunjang=should_unhide,
+            )
+            as_result = getattr(summary, "as_result_dict", None)
+            result = as_result() if callable(as_result) else summary
+            if not isinstance(result, dict):
+                raise TypeError("판매 복구 서비스가 요약 결과를 반환하지 않았습니다.")
+            result["sale_recovery"] = True
+            for index, sku_id in enumerate(sku_ids, start=1):
+                report(index, len(sku_ids), sku_id)
+            return result
+
+        self._launch("노쇼 · 반품 원장 복구 중…", operation)

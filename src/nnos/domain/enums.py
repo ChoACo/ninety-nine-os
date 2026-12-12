@@ -11,6 +11,9 @@ class SkuState(StrEnum):
     SOURCED = "SOURCED"
     PHOTOGRAPHED = "PHOTOGRAPHED"
     ANALYZED = "ANALYZED"
+    # Compatibility name for inventory that is prepared and ready to be listed.
+    # The persisted lifecycle has historically represented this phase as ANALYZED.
+    READY = "ANALYZED"
     LISTED = "LISTED"
     ROTATING = "ROTATING"
     SOLD = "SOLD"

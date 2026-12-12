@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from nnos.domain.entities import (
@@ -58,6 +59,16 @@ from nnos.ledger.mappers import (
 from nnos.ledger.mappers import (
     row_to_sku as _row_to_sku,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RestockFromSaleCommand:
+    """Audited operator command to reverse a completed sale and restock it."""
+
+    sku_id: str
+    reason: Literal["NO_SHOW", "RETURN"]
+    note: str = ""
+    actor: str = "operator"
 
 
 class LedgerUnitOfWork:
@@ -468,6 +479,184 @@ class LedgerUnitOfWork:
                 created_at=now_str,
             )
             return self._fetch_sku_or_raise(conn, sku_id)
+
+    def restock_from_sale(self, command: RestockFromSaleCommand) -> Sku:
+        """Atomically reverse a SOLD outcome and make its listings reusable.
+
+        This is intentionally separate from ``transition_sku_state``: it is the
+        only supported escape from the SOLD terminal state and always writes a
+        permanent sale-reversal event.
+        """
+        if command.reason not in {"NO_SHOW", "RETURN"}:
+            raise ValueError("reason must be 'NO_SHOW' or 'RETURN'")
+        now_str = kst_now_iso()
+        correlation_id = generate_id("cor")
+        with self.db.write_transaction() as conn:
+            current = self._fetch_sku_or_raise(conn, command.sku_id)
+            if current.state is not SkuState.SOLD:
+                raise ValueError(
+                    f"SKU {command.sku_id} must be SOLD to reverse a sale; "
+                    f"current state is {current.state.value}"
+                )
+
+            listing_rows = conn.execute(
+                "SELECT * FROM channel_listings WHERE sku_id = ? ORDER BY listing_id ASC;",
+                (command.sku_id,),
+            ).fetchall()
+            has_bunjang_listing = any(
+                str(row["channel_code"]) == ChannelCode.BUNJANG.value
+                for row in listing_rows
+            )
+            has_band_sold_listing = any(
+                str(row["channel_code"]) == ChannelCode.BAND.value
+                and str(row["listing_status"]) == ListingStatus.SOLD_HERE.value
+                for row in listing_rows
+            )
+            target_state = (
+                SkuState.LISTED if has_bunjang_listing else SkuState.READY
+            )
+            validate_transition(
+                current.state,
+                target_state,
+                sku_id=command.sku_id,
+                allow_sale_recovery=True,
+            )
+
+            attributes = dict(current.attributes)
+            prior_band_sale = attributes.get("band_sale")
+            if isinstance(prior_band_sale, dict):
+                prior_band_sale = dict(prior_band_sale)
+                prior_band_sale.pop("confirmed", None)
+                attributes["band_sale"] = prior_band_sale
+            for key in (
+                "double_sale_warning",
+                "double_sale_warning_label",
+                "double_sale_comment_count",
+                "band_sold_confirmed",
+                "band_sold",
+                "sold_confirmed",
+            ):
+                attributes.pop(key, None)
+            attributes["bunjang_hidden"] = has_bunjang_listing
+            reversal = {
+                "sold_channel": current.sold_channel.value
+                if current.sold_channel is not None
+                else None,
+                "sold_price_krw": current.final_sold_price,
+                "sold_reference_url": current.sold_reference_url,
+                "sold_at": current.sold_at,
+                "reason": command.reason,
+                "note": command.note,
+                "reversed_at": now_str,
+            }
+            attributes["last_sale_reversal"] = reversal
+
+            cursor = conn.execute(
+                """
+                UPDATE skus
+                SET state = ?, final_sold_price = NULL, sold_channel = NULL,
+                    sold_account_id = NULL, sold_at = NULL, sold_reference_url = NULL,
+                    attributes_json = ?, lock_version = lock_version + 1, updated_at = ?
+                WHERE sku_id = ? AND lock_version = ? AND state = ?;
+                """,
+                (
+                    target_state.value,
+                    json.dumps(attributes, ensure_ascii=False, sort_keys=True),
+                    now_str,
+                    command.sku_id,
+                    current.lock_version,
+                    SkuState.SOLD.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise OptimisticLockError(
+                    f"Concurrent sale reversal detected on {command.sku_id}"
+                )
+
+            for row in listing_rows:
+                channel_code = str(row["channel_code"])
+                current_status = str(row["listing_status"])
+                if channel_code == ChannelCode.BUNJANG.value:
+                    if current_status in {
+                        ListingStatus.SOLD_HERE.value,
+                        ListingStatus.DELIST_QUEUED.value,
+                    }:
+                        conn.execute(
+                            """
+                            UPDATE channel_listings
+                            SET listing_status = ?, delisted_at = ?, updated_at = ?
+                            WHERE listing_id = ?;
+                            """,
+                            (
+                                ListingStatus.DELISTED.value,
+                                now_str,
+                                now_str,
+                                str(row["listing_id"]),
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        UPDATE outbox_jobs
+                        SET status = ?, last_error = ?, lease_expires_at = NULL,
+                            locked_by = NULL, updated_at = ?
+                        WHERE listing_id = ? AND job_type = ?
+                          AND status IN (?, ?);
+                        """,
+                        (
+                            OutboxJobStatus.DEAD.value,
+                            "Cancelled by audited sale reversal.",
+                            now_str,
+                            str(row["listing_id"]),
+                            OutboxJobType.DELIST.value,
+                            OutboxJobStatus.PENDING.value,
+                            OutboxJobStatus.FAILED.value,
+                        ),
+                    )
+                    continue
+                if (
+                    channel_code != ChannelCode.BAND.value
+                    or current_status != ListingStatus.SOLD_HERE.value
+                ):
+                    continue
+                conn.execute(
+                    """
+                    UPDATE channel_listings
+                    SET listing_status = ?, delisted_at = ?, updated_at = ?
+                    WHERE listing_id = ? AND listing_status = ?;
+                    """,
+                    (
+                        ListingStatus.DELISTED.value,
+                        now_str,
+                        now_str,
+                        str(row["listing_id"]),
+                        ListingStatus.SOLD_HERE.value,
+                    ),
+                )
+
+            if has_band_sold_listing:
+                conn.execute(
+                    """
+                    UPDATE band_rotation_state
+                    SET rotation_status = ?, highest_bid_krw = NULL,
+                        winning_bidder_name = NULL, winning_comment_text = NULL,
+                        winning_post_url = NULL, updated_at = ?
+                    WHERE sku_id = ?;
+                    """,
+                    (BandRotationStatus.ELIGIBLE.value, now_str, command.sku_id),
+                )
+
+            self._append_event(
+                conn,
+                sku_id=command.sku_id,
+                from_state=SkuState.SOLD,
+                to_state=target_state,
+                event_type="SKU_SALE_REVERSED_RESTOCKED",
+                actor=command.actor,
+                correlation_id=correlation_id,
+                payload=reversal,
+                created_at=now_str,
+            )
+            return self._fetch_sku_or_raise(conn, command.sku_id)
 
     def record_sold_and_lock_channels(
         self,

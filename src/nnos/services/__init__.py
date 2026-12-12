@@ -413,6 +413,8 @@ __all__ = [
     'CrossChannelActionItem',
     'CrossChannelReconcileService',
     'CrossChannelReconcileSummary',
+    'SaleRecoveryItem',
+    'SaleRecoverySummary',
     'DEFAULT_BAND_URL',
     'DEFAULT_BUNJANG_URL',
     'DEFAULT_FRUITS_URL',
@@ -565,6 +567,8 @@ from .cross_channel_reconcile_service import (
     CrossChannelActionItem,
     CrossChannelReconcileService,
     CrossChannelReconcileSummary,
+    SaleRecoveryItem,
+    SaleRecoverySummary,
 )
 from .optimization_service import OptimizationServiceMixin
 from .sales_service import SalesServiceMixin

@@ -765,6 +765,8 @@ __all__ = [
     'RuntimeServiceMixin',
     'SaleOutcome',
     'SaleOutcomeRepository',
+    'SaleRecoveryItem',
+    'SaleRecoverySummary',
     'SalesPricingLearner',
     'SalesServiceMixin',
     'SecureStore',

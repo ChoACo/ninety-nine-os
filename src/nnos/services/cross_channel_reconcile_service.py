@@ -6,12 +6,12 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from nnos.domain.entities import generate_id, kst_now_iso
-from nnos.domain.enums import BandRotationStatus, ListingStatus, SkuState
+from nnos.domain.enums import BandRotationStatus, ChannelCode, ListingStatus, SkuState
 from nnos.ledger.connection import LedgerDatabase
-from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.ledger.unit_of_work import LedgerUnitOfWork, RestockFromSaleCommand
 
 
 class BunjangSoldBandAction(StrEnum):
@@ -99,6 +99,63 @@ class CrossChannelReconcileSummary:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class SaleRecoveryItem:
+    """Outcome for one SKU during a no-show/return recovery run."""
+
+    sku_id: str
+    recovered: bool
+    has_bunjang_listing: bool = False
+    band_relisting_ready: bool = False
+    bunjang_unhidden: bool = False
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SaleRecoverySummary:
+    """Immutable recovery counts and per-SKU diagnostics for HUD callers."""
+
+    items: tuple[SaleRecoveryItem, ...]
+    unhide_failed_sku_ids: tuple[str, ...] = ()
+
+    @property
+    def recovered_count(self) -> int:
+        return sum(item.recovered for item in self.items)
+
+    @property
+    def bunjang_unhidden_count(self) -> int:
+        return sum(item.bunjang_unhidden for item in self.items)
+
+    @property
+    def band_relisting_ready_count(self) -> int:
+        return sum(item.band_relisting_ready for item in self.items)
+
+    @property
+    def failed_count(self) -> int:
+        return sum(not item.recovered for item in self.items)
+
+    @property
+    def changed_sku_ids(self) -> tuple[str, ...]:
+        return tuple(item.sku_id for item in self.items if item.recovered)
+
+    def as_result_dict(self) -> dict[str, Any]:
+        return {
+            "recovered_count": self.recovered_count,
+            "bunjang_unhidden_count": self.bunjang_unhidden_count,
+            "band_relisting_ready_count": self.band_relisting_ready_count,
+            "failed_count": self.failed_count,
+            "unhide_failed_count": len(self.unhide_failed_sku_ids),
+            "unhide_failed_sku_ids": list(self.unhide_failed_sku_ids),
+            "changed_sku_ids": list(self.changed_sku_ids),
+            "failed": [
+                {"sku_id": item.sku_id, "error": item.error}
+                for item in self.items
+                if not item.recovered
+            ],
+            "items": self.items,
+        }
+
+
 class CrossChannelReconcileService:
     """Apply the manual, three-stage Bunjang-sold-to-BAND safety policy."""
 
@@ -150,6 +207,106 @@ class CrossChannelReconcileService:
         from nnos.services.cashflow_service import CashflowService
 
         return CashflowService(self.db).reconcile_band_sales_and_hide_bunjang(**kwargs)
+
+    def recover_no_show_or_return(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        reason: Literal["NO_SHOW", "RETURN"] = "NO_SHOW",
+        note: str = "",
+        unhide_bunjang: bool = True,
+        unhide_callback: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
+    ) -> SaleRecoverySummary:
+        """Reverse SOLD records, restock inventory, and optionally unhide Bunjang.
+
+        Ledger changes are committed per SKU before remote operations begin, so a
+        remote visibility failure cannot roll back the durable sale-reversal audit.
+        """
+        if reason not in {"NO_SHOW", "RETURN"}:
+            raise ValueError("reason must be 'NO_SHOW' or 'RETURN'")
+        targets = tuple(
+            dict.fromkeys(str(sku_id).strip() for sku_id in sku_ids if str(sku_id).strip())
+        )
+        items: dict[str, SaleRecoveryItem] = {}
+        unhide_targets: list[str] = []
+        for sku_id in targets:
+            try:
+                listings = self.uow.list_channel_listings(sku_id)
+                has_bunjang = any(
+                    listing.channel_code is ChannelCode.BUNJANG for listing in listings
+                )
+                has_band_sold = any(
+                    listing.channel_code is ChannelCode.BAND
+                    and listing.listing_status is ListingStatus.SOLD_HERE
+                    for listing in listings
+                )
+                self.uow.restock_from_sale(
+                    RestockFromSaleCommand(
+                        sku_id=sku_id,
+                        reason=reason,
+                        note=note,
+                    )
+                )
+            except Exception as exc:
+                items[sku_id] = SaleRecoveryItem(
+                    sku_id=sku_id,
+                    recovered=False,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                continue
+            items[sku_id] = SaleRecoveryItem(
+                sku_id=sku_id,
+                recovered=True,
+                has_bunjang_listing=has_bunjang,
+                band_relisting_ready=has_band_sold,
+            )
+            if has_bunjang and unhide_bunjang:
+                unhide_targets.append(sku_id)
+
+        unhide_failed: tuple[str, ...] = ()
+        if unhide_targets:
+            try:
+                if unhide_callback is None:
+                    raise RuntimeError("번개장터 숨김 해제 콜백이 연결되지 않았습니다.")
+                result = unhide_callback(tuple(unhide_targets))
+                changed = result.get("changed_sku_ids")
+                if isinstance(changed, (list, tuple, set, frozenset)):
+                    unhidden = {str(sku_id) for sku_id in changed}
+                elif isinstance(result.get("changed_count"), int):
+                    count = max(0, int(result["changed_count"]))
+                    unhidden = set(unhide_targets[:count])
+                else:
+                    failed_raw = result.get("failed", ())
+                    failed_ids = {
+                        str(item.get("sku_id"))
+                        for item in failed_raw
+                        if isinstance(item, Mapping) and item.get("sku_id")
+                    } if isinstance(failed_raw, (list, tuple)) else set()
+                    skipped_raw = result.get("skipped_sku_ids", ())
+                    skipped_ids = (
+                        {str(sku_id) for sku_id in skipped_raw}
+                        if isinstance(skipped_raw, (list, tuple, set, frozenset))
+                        else set()
+                    )
+                    unhidden = set(unhide_targets) - failed_ids - skipped_ids
+                for sku_id in unhide_targets:
+                    old = items[sku_id]
+                    items[sku_id] = SaleRecoveryItem(
+                        sku_id=old.sku_id,
+                        recovered=old.recovered,
+                        has_bunjang_listing=old.has_bunjang_listing,
+                        band_relisting_ready=old.band_relisting_ready,
+                        bunjang_unhidden=sku_id in unhidden,
+                        error=old.error,
+                    )
+                unhide_failed = tuple(sku_id for sku_id in unhide_targets if sku_id not in unhidden)
+            except Exception:
+                unhide_failed = tuple(unhide_targets)
+
+        return SaleRecoverySummary(
+            items=tuple(items[sku_id] for sku_id in targets),
+            unhide_failed_sku_ids=unhide_failed,
+        )
 
     def _target_sku_ids(self, sku_ids: Sequence[str] | None) -> tuple[str, ...]:
         params: list[object] = []
@@ -495,4 +652,6 @@ __all__ = [
     "CrossChannelActionItem",
     "CrossChannelReconcileService",
     "CrossChannelReconcileSummary",
+    "SaleRecoveryItem",
+    "SaleRecoverySummary",
 ]

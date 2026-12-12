@@ -40,7 +40,7 @@ class InvalidStateTransitionError(DomainInvariantError):
 # - Forward progression requires SOURCED -> PHOTOGRAPHED -> ANALYZED -> (LISTED | ROTATING).
 # - LISTED and ROTATING may transition between each other and terminate in SOLD or LIQUIDATED.
 # - Any pre-sale state may terminate directly in LIQUIDATED (e.g., severe defect / batch write-off).
-# - SOLD and LIQUIDATED are strictly absorbing terminal states (zero outgoing edges).
+# - SOLD has explicit audited sale-recovery edges; LIQUIDATED remains absorbing.
 ALLOWED_SKU_TRANSITIONS: Mapping[SkuState, frozenset[SkuState]] = {
     SkuState.SOURCED: frozenset({SkuState.PHOTOGRAPHED, SkuState.LIQUIDATED}),
     SkuState.PHOTOGRAPHED: frozenset({SkuState.ANALYZED, SkuState.LIQUIDATED}),
@@ -53,7 +53,7 @@ ALLOWED_SKU_TRANSITIONS: Mapping[SkuState, frozenset[SkuState]] = {
     SkuState.ROTATING: frozenset(
         {SkuState.LISTED, SkuState.SOLD, SkuState.LIQUIDATED}
     ),
-    SkuState.SOLD: frozenset(),
+    SkuState.SOLD: frozenset({SkuState.LISTED, SkuState.READY}),
     SkuState.LIQUIDATED: frozenset(),
 }
 
@@ -74,9 +74,14 @@ def validate_transition(
     to_state: SkuState,
     *,
     sku_id: str = "",
+    allow_sale_recovery: bool = False,
 ) -> None:
     """Validate a state transition or raise ``InvalidStateTransitionError``."""
-    if from_state in TERMINAL_SKU_STATES:
+    if from_state in TERMINAL_SKU_STATES and not (
+        allow_sale_recovery
+        and from_state is SkuState.SOLD
+        and to_state in ALLOWED_SKU_TRANSITIONS[SkuState.SOLD]
+    ):
         raise InvalidStateTransitionError(
             from_state,
             to_state,

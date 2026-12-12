@@ -1677,6 +1677,34 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             comment_count_lookup=comment_count_lookup,
         )
 
+    def recover_no_show_or_return(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        reason: str = "NO_SHOW",
+        note: str = "",
+        unhide_bunjang: bool = True,
+        unhide_callback: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
+    ) -> Any:
+        """Expose audited sale recovery on the composed application runtime."""
+        from nnos.services.cross_channel_reconcile_service import (
+            CrossChannelReconcileService,
+        )
+
+        callback = unhide_callback
+        if callback is None:
+            def callback(targets: Sequence[str]) -> Mapping[str, Any]:
+                return self.set_bunjang_hidden_batch(  # type: ignore[attr-defined]
+                    list(targets), hidden=False
+                )
+        return CrossChannelReconcileService(self.db).recover_no_show_or_return(
+            sku_ids,
+            reason=reason,  # type: ignore[arg-type]
+            note=note,
+            unhide_bunjang=unhide_bunjang,
+            unhide_callback=callback,
+        )
+
     def list_band_rotation_pool(
         self,
         policy: CashflowPolicy | None = None,

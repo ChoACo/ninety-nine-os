@@ -731,6 +731,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "band_confirm_sold_button",
             "band_refresh_button",
             "sold_reconcile_cross_channel_button",
+            "sold_reconcile_recover_button",
         ):
             button = getattr(self, name, None)
             if button is not None:
@@ -988,6 +989,18 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     f"{int(result.get('flagged_double_sale_warning_count', 0) or 0):,}건 · "
                     f"미노출 {int(result.get('no_band_exposure_count', 0) or 0):,}건 · "
                     f"실패 {int(result.get('failed_count', 0) or 0):,}건"
+                )
+            if result.get("sale_recovery") is True:
+                return (
+                    "판매 복구 "
+                    f"{int(result.get('recovered_count', 0) or 0):,}건 · "
+                    "번개장터 재노출 "
+                    f"{int(result.get('bunjang_unhidden_count', 0) or 0):,}건 · "
+                    "밴드 재등록 가능 "
+                    f"{int(result.get('band_relisting_ready_count', 0) or 0):,}건 · "
+                    f"실패 {int(result.get('failed_count', 0) or 0):,}건 · "
+                    "번장 재노출 실패 "
+                    f"{int(result.get('unhide_failed_count', 0) or 0):,}건"
                 )
             matched_count = result.get("matched_count")
             scanned_rows = result.get("scanned_rows")

@@ -277,6 +277,11 @@ def _sale_settlement(
 
     cancelled = (
         cancelled_restocked
+        or (
+            sku.state is not SkuState.SOLD
+            and isinstance(attributes.get("last_sale_reversal"), Mapping)
+            and bool(attributes.get("last_sale_reversal"))
+        )
         or _truthy(attributes.get("cancelled_restocked"))
         or _truthy(attributes.get("cancel_restocked"))
         or _truthy(attributes.get("sale_cancelled"))
