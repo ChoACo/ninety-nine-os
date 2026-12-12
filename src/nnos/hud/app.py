@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -53,7 +54,10 @@ from nnos.hud.viewmodels.mission_control_vm import (
     MissionControlSnapshot,
     MissionControlViewModel,
 )
+from nnos.hud.views.band_workspace_view import BandWorkspaceView
+from nnos.hud.views.bunjang_workspace_view import BunjangWorkspaceView
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
+from nnos.hud.views.dashboard_hub_view import DashboardHubView
 from nnos.hud.views.dashboard_view import DashboardView
 from nnos.hud.views.exception_queue import ExceptionQueueView
 from nnos.hud.views.intake_review import IntakeReviewView
@@ -292,8 +296,11 @@ class MissionControlWindow(QMainWindow):
         )
         if runtime is not None:
             set_background_mode = getattr(runtime, "set_chrome_background_mode", None)
+            transports = getattr(
+                getattr(runtime, "channel_registry", None), "transports", None
+            )
             enabled = secure_store.get("chrome_background_mode") == "true"
-            if callable(set_background_mode):
+            if callable(set_background_mode) and callable(transports):
                 set_background_mode(enabled)
                 self.settings.chrome_background_changed.connect(set_background_mode)
             else:
@@ -339,14 +346,32 @@ class MissionControlWindow(QMainWindow):
             ),
         )
         self.cashflow = CashflowLiquidationView(db, runtime)
-        self.stack.addWidget(self.dashboard)
-        self.stack.addWidget(self.inventory_matrix)
+        bunjang_inventory_panel = self.inventory_matrix.take_bunjang_session_tab()
+        band_sales_scan = self.inventory_matrix.take_band_session_tab()
+        band_reservation_panel = self.cashflow.take_band_reservation_tab()
+        self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
+        self.bunjang_workspace = BunjangWorkspaceView(
+            self.dashboard.take_bunjang_operations_panel(),
+            bunjang_inventory_panel,
+            self.optimization,
+            self.cashflow,
+        )
+        self.band_workspace = BandWorkspaceView(
+            band_sales_scan,
+            band_reservation_panel,
+            store_profile_id,
+            self.inventory_matrix.band_comment_close_button,
+            self.inventory_matrix.band_comment_open_button,
+            self.inventory_matrix.band_permission_status_label,
+        )
+        self.stack.addWidget(self.dashboard_hub)
         self.stack.addWidget(self.studio)
-        self.stack.addWidget(self.exceptions)
-        self.stack.addWidget(self.intake)
+        self.stack.addWidget(self.inventory_matrix)
+        self.stack.addWidget(self.bunjang_workspace)
+        self.stack.addWidget(self.band_workspace)
         self.stack.addWidget(self.settings)
-        self.stack.addWidget(self.optimization)
-        self.stack.addWidget(self.cashflow)
+        if show_intake_tab:
+            self.stack.addWidget(self.intake)
         workspace_layout.addWidget(self.stack, 1)
         outer.addWidget(workspace, 1)
         self.setCentralWidget(central)
@@ -361,11 +386,15 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
         self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
         self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
-        self.dashboard.optimization_requested.connect(lambda: self._select_view(6))
+        self.dashboard.optimization_requested.connect(
+            lambda: self._open_workspace_tab(3, 1)
+        )
         self.dashboard.sku_open_requested.connect(self._open_registered_product)
-        self.dashboard.studio_requested.connect(lambda: self._select_view(2))
+        self.dashboard.studio_requested.connect(lambda: self._select_view(1))
         self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
-        self.inventory_matrix.optimization_requested.connect(lambda: self._select_view(6))
+        self.inventory_matrix.optimization_requested.connect(
+            lambda: self._open_workspace_tab(3, 1)
+        )
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
         self.inventory_matrix.status_message.connect(self._show_error)
         self.studio.skus_changed.connect(self._refresh_skus_incrementally)
@@ -377,6 +406,13 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
+        self.cashflow.band_workspace_requested.connect(
+            lambda: self._open_workspace_tab(4, 1)
+        )
+        self.bunjang_workspace.currentChanged.connect(
+            self._on_bunjang_workspace_tab_changed
+        )
+        self.band_workspace.currentChanged.connect(self._on_band_workspace_tab_changed)
         self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
@@ -400,8 +436,10 @@ class MissionControlWindow(QMainWindow):
         self._select_view(0)
         if show_intake_tab:
             intake_button = QPushButton("📥 신규 사입 출고")
-            intake_button.clicked.connect(lambda: self._select_view(4))
-            self.sidebar_layout.insertWidget(5, intake_button)
+            intake_button.clicked.connect(lambda: self._select_view(6))
+            dashboard_layout = self.dashboard.layout()
+            if dashboard_layout is not None:
+                dashboard_layout.addWidget(intake_button)
             self.intake_nav_button = intake_button
         self._set_optimization_pending_count(self.optimization.optimization_pending_count)
 
@@ -554,33 +592,62 @@ class MissionControlWindow(QMainWindow):
         self.sidebar_layout.setContentsMargins(8, 14, 8, 12)
         self.sidebar_layout.setSpacing(5)
         self.nav_buttons: list[QPushButton] = []
-        self.nav_stack_indices = (0, 2, 1, 6, 3, 5)
-        labels = (
-            "📊 관제 대시보드",
-            "🎨 상품 작업실",
-            "📦 상품 통합 관리",
-            "📈 가격 · 노출 · 밴드",
-            "⚠ 예외 승인함 (0)",
-            "⚙ 설정 · 로그인",
+        self.nav_stack_indices = (0, 1, 2, 3, 4, 5)
+        sections = (
+            ("OS 코어", ("📊 관제 대시보드", "🎨 상품 작업실", "📦 통합 관리")),
+            ("판매 채널", ("⚡ 번개장터", "🟢 네이버밴드")),
+            ("시스템", ("⚙ 설정 · 로그인",)),
         )
-        for menu_index, text in enumerate(labels):
-            button = QPushButton(text)
-            button.setFixedHeight(42)
-            button.setProperty("variant", "subtle")
-            button.clicked.connect(
-                lambda _checked=False, i=menu_index: self._select_view(
-                    self.nav_stack_indices[i]
+        for section, labels in sections:
+            section_label = QLabel(section)
+            section_label.setStyleSheet("color: #7C8494; font-size: 10px; font-weight: 700;")
+            self.sidebar_layout.addWidget(section_label)
+            for text in labels:
+                menu_index = len(self.nav_buttons)
+                button = QPushButton(text)
+                button.setFixedHeight(42)
+                button.setProperty("variant", "subtle")
+                button.clicked.connect(
+                    lambda _checked=False, i=menu_index: self._select_menu(i)
                 )
-            )
-            self.nav_buttons.append(button)
-            self.sidebar_layout.addWidget(button)
-        self.cashflow_nav_button = QPushButton("🔥 급매 현금화")
-        self.cashflow_nav_button.setFixedHeight(42)
-        self.cashflow_nav_button.setProperty("variant", "subtle")
-        self.cashflow_nav_button.clicked.connect(lambda: self._select_view(7))
-        self.sidebar_layout.insertWidget(4, self.cashflow_nav_button)
+                self.nav_buttons.append(button)
+                self.sidebar_layout.addWidget(button)
         self.sidebar_layout.addStretch(1)
         return sidebar
+
+    def _select_menu(self, menu_index: int) -> None:
+        stack_index = self.nav_stack_indices[menu_index]
+        if stack_index == 0:
+            self.dashboard_hub.setCurrentIndex(0)
+        elif stack_index == 3:
+            self.bunjang_workspace.setCurrentIndex(0)
+        elif stack_index == 4:
+            self.band_workspace.setCurrentIndex(0)
+        self._select_view(stack_index)
+
+    def _open_workspace_tab(self, stack_index: int, tab_index: int) -> None:
+        self._select_view(stack_index)
+        workspace = self.stack.widget(stack_index)
+        if isinstance(workspace, QTabWidget):
+            workspace.setCurrentIndex(tab_index)
+
+    def _on_bunjang_workspace_tab_changed(self, tab_index: int) -> None:
+        if self.stack.currentWidget() is not self.bunjang_workspace:
+            return
+        if tab_index == 0:
+            self.inventory_matrix._reload_bunjang_session()
+        elif tab_index == 1:
+            self.optimization.refresh()
+        elif tab_index == 2:
+            self.cashflow.reload()
+
+    def _on_band_workspace_tab_changed(self, tab_index: int) -> None:
+        if self.stack.currentWidget() is not self.band_workspace:
+            return
+        if tab_index == 0:
+            self.inventory_matrix._refresh_band_sold_table()
+        elif tab_index == 1:
+            self.cashflow._refresh_band_candidates()
 
     def _toggle_mini_hud(self) -> None:
         if self.mini_hud.isVisible():
@@ -603,8 +670,19 @@ class MissionControlWindow(QMainWindow):
             self._show_error(message)
 
     def _set_optimization_pending_count(self, count: int) -> None:
-        if len(self.nav_buttons) > 3:
-            self.nav_buttons[3].setText(f"📈 가격 · 노출 · 밴드 ({count})")
+        if hasattr(self, "bunjang_workspace"):
+            self.bunjang_workspace.setTabText(
+                1, f"📈 가격 · 노출 최적화 ({max(0, count)})"
+            )
+
+    def _set_exception_count(self, count: int) -> None:
+        safe_count = max(0, count)
+        self.dashboard_hub.set_exception_count(safe_count)
+        self.nav_buttons[0].setText(
+            f"📊 관제 대시보드 (⚠{safe_count})"
+            if safe_count > 0
+            else "📊 관제 대시보드"
+        )
 
     def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
         if self._runtime is None:
@@ -621,18 +699,19 @@ class MissionControlWindow(QMainWindow):
         if snapshot is not None and not self._bulk_work_running():
             if index == 0:
                 self._bind_dashboard_snapshot(snapshot)
-            elif index == 3:
-                self._bind_exception_snapshot(snapshot.exceptions)
-        if index == 6:
-            self.optimization.refresh()
-        elif index == 1 and not self.inventory_matrix.has_running_task():
+            self._bind_exception_snapshot(snapshot.exceptions)
+        if index == 2 and not self.inventory_matrix.has_running_task():
             self.inventory_matrix.reload()
-        elif index == 7:
-            self.cashflow.reload()
+        elif index == 3:
+            self._on_bunjang_workspace_tab_changed(
+                self.bunjang_workspace.currentIndex()
+            )
+        elif index == 4:
+            self._on_band_workspace_tab_changed(self.band_workspace.currentIndex())
         active_menu = next(
             (menu_index for menu_index, stack_index in enumerate(self.nav_stack_indices)
              if stack_index == index),
-            -1,
+            0 if index == 6 else -1,
         )
         for button_index, button in enumerate(self.nav_buttons):
             button.setProperty("navActive", button_index == active_menu)
@@ -640,11 +719,6 @@ class MissionControlWindow(QMainWindow):
             if style is not None:
                 style.unpolish(button)
                 style.polish(button)
-        self.cashflow_nav_button.setProperty("navActive", index == 7)
-        cashflow_style = self.cashflow_nav_button.style()
-        if cashflow_style is not None:
-            cashflow_style.unpolish(self.cashflow_nav_button)
-            cashflow_style.polish(self.cashflow_nav_button)
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
@@ -740,7 +814,7 @@ class MissionControlWindow(QMainWindow):
             for state in snapshot.channel_health
         )
         self.channel_status_label.setToolTip(channel_status or "연결된 채널 없음")
-        self.nav_buttons[4].setText(f"⚠ 예외 승인함 ({len(snapshot.exceptions)})")
+        self._set_exception_count(len(snapshot.exceptions))
         self._set_optimization_pending_count(
             snapshot.business.optimization_pending_count
         )
@@ -1306,7 +1380,7 @@ class MissionControlWindow(QMainWindow):
         """Navigate to platform management and open the focused product dialog."""
         if not sku_id:
             return
-        self._select_view(1)
+        self._select_view(2)
         dialog = IntegratedProductDialog(
             self._db,
             sku_id,

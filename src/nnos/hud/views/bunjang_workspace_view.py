@@ -1,0 +1,32 @@
+"""Independent Bunjang sales-channel workspace."""
+
+from __future__ import annotations
+
+from PyQt6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+
+
+class BunjangWorkspaceView(QTabWidget):
+    """Compose existing Bunjang inventory, optimization, and liquidation views."""
+
+    def __init__(
+        self,
+        operations_panel: QWidget,
+        inventory_panel: QWidget,
+        optimization_view: QWidget,
+        cashflow_view: QWidget,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        listing_page = QWidget()
+        layout = QVBoxLayout(listing_page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        layout.addWidget(operations_panel)
+        layout.addWidget(inventory_panel, 1)
+
+        self.addTab(listing_page, "⚡ 번장 상품 · 동기화")
+        self.addTab(optimization_view, "📈 가격 · 노출 최적화")
+        self.addTab(cashflow_view, "🔥 번장 급매 · 복구")
+
+
+__all__ = ["BunjangWorkspaceView"]

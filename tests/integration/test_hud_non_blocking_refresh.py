@@ -27,11 +27,11 @@ def test_matrix_timer_guard_skips_hidden_tab_and_busy_work(
         assert window._refresh_timer.interval() == 5_000
         window._refresh_timer.timeout.emit()
         assert telemetry_refreshes == [None]
-        window._select_view(2)  # 상품 작업실
+        window._select_view(1)  # 상품 작업실
         window._refresh_matrix_if_idle()
         assert reloads == []
 
-        window._select_view(1)  # 상품 통합 관리
+        window._select_view(2)  # 상품 통합 관리
         # Opening the screen loads immediately; the timer may then refresh it.
         assert len(reloads) == 1
         window._refresh_matrix_if_idle()

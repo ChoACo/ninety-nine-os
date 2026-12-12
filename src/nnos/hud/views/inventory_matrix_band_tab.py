@@ -675,7 +675,10 @@ class BandSessionTabMixin:
             if isinstance(raw_rows, (list, tuple))
             else []
         )
-        if self.session_tabs.currentIndex() != 2:
+        if (
+            self.session_tabs.indexOf(self.band_session_tab) >= 0
+            and self.session_tabs.currentWidget() is not self.band_session_tab
+        ):
             self.session_tabs.setCurrentIndex(2)
         self._band_scan_rows = rows
         self._render_band_rows(rows)

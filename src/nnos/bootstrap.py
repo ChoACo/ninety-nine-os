@@ -360,7 +360,7 @@ class NnosRuntime(
         preset = str(preferences.get("background_preset", "AUTO")).upper()
         if preset in {"AUTO", "EDITORIAL_OFFWHITE", "SOFT_COOL_GRAY", "WARM_STONE", "PURE_WHITE"}:
             self.studio_background_preset = preset
-        if self.force_disable_watermark:
+        if getattr(self, "force_disable_watermark", False):
             self.studio_watermark = False
         else:
             self.studio_watermark = bool(preferences.get("watermark", True))

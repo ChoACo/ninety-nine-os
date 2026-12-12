@@ -134,6 +134,7 @@ class CashflowLiquidationView(QWidget):
     status_message = pyqtSignal(str, arguments=())
     task_progress = pyqtSignal(int, int, str, arguments=())
     task_finished = pyqtSignal(arguments=())
+    band_workspace_requested = pyqtSignal(arguments=())
 
     def __init__(
         self,
@@ -187,9 +188,27 @@ class CashflowLiquidationView(QWidget):
 
         self.sub_tabs = QTabWidget()
         self.sub_tabs.addTab(self._build_bunjang_tab(), "⚡ 번개장터 급매")
-        self.sub_tabs.addTab(self._build_band_tab(), "🟢 네이버밴드 급매")
+        self.band_reservation_tab = self._build_band_tab()
+        self.sub_tabs.addTab(self.band_reservation_tab, "🟢 네이버밴드 급매")
         self.sub_tabs.currentChanged.connect(self._on_subtab_changed)
         root.addWidget(self.sub_tabs, 1)
+
+    def take_band_reservation_tab(self) -> QWidget:
+        """Move Band reservation and rotation controls to the Band workspace."""
+        index = self.sub_tabs.indexOf(self.band_reservation_tab)
+        if index < 0:
+            raise RuntimeError("밴드 예약 탭이 이미 분리되었습니다.")
+        self.sub_tabs.removeTab(index)
+        self.band_reservation_tab.setParent(None)
+        placeholder = QWidget()
+        layout = QVBoxLayout(placeholder)
+        layout.addWidget(QLabel("밴드 예약·로테이션 관리는 네이버밴드 메뉴로 이동했습니다."))
+        open_button = QPushButton("📅 네이버밴드 예약 · 로테이션 열기")
+        open_button.clicked.connect(self.band_workspace_requested.emit)
+        layout.addWidget(open_button)
+        layout.addStretch(1)
+        self.sub_tabs.insertTab(index, placeholder, "🟢 네이버밴드 급매")
+        return self.band_reservation_tab
 
     def _build_bunjang_tab(self) -> QWidget:
         tab = QWidget()
@@ -1121,7 +1140,10 @@ class CashflowLiquidationView(QWidget):
         return self._service.list_band_rotation_pool(policy)
 
     def _on_subtab_changed(self, index: int) -> None:
-        if index == 1 and not self._band_candidates:
+        if (
+            self.sub_tabs.widget(index) is self.band_reservation_tab
+            and not self._band_candidates
+        ):
             self._refresh_band_candidates()
 
     def _on_band_pool_loaded(

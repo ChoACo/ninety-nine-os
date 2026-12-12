@@ -1825,20 +1825,21 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
     )
     window = MissionControlWindow(ledger_db)
     try:
-        assert window.stack.count() == 8
-        assert window.stack.widget(7) is window.cashflow
+        assert window.stack.count() == 6
+        assert window.stack.widget(3) is window.bunjang_workspace
+        assert window.stack.widget(4) is window.band_workspace
         assert len(window.nav_buttons) == 6
-        assert window.cashflow_nav_button.text() == "🔥 급매 현금화"
-        assert window.sidebar_layout.indexOf(window.cashflow_nav_button) == 4
         assert window.cashflow.band_time_edit.time().toString("HH:mm") == "10:00"
         assert "1순위" in window.cashflow.band_reconcile_button.text()
         assert window.cashflow.sub_tabs.count() == 2
         assert window.cashflow.sub_tabs.tabText(0) == "⚡ 번개장터 급매"
         assert window.cashflow.sub_tabs.tabText(1) == "🟢 네이버밴드 급매"
 
-        window.cashflow_nav_button.click()
+        window.nav_buttons[3].click()
         qapp.processEvents()  # type: ignore[attr-defined]
-        assert window.stack.currentWidget() is window.cashflow
+        assert window.stack.currentWidget() is window.bunjang_workspace
+        window.bunjang_workspace.setCurrentIndex(2)
+        assert window.bunjang_workspace.currentIndex() == 2
         window.cashflow.reload(sync=True)
         assert window.cashflow.table.rowCount() == 1
         assert window.cashflow.table.columnCount() == 14
@@ -1849,7 +1850,7 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert window.cashflow.band_table.rowCount() == sum(
             candidate.band_eligible for candidate in window.cashflow._candidates
         )
-        assert window.cashflow_nav_button.property("navActive") is True
+        assert window.nav_buttons[3].property("navActive") is True
     finally:
         window.close()
 

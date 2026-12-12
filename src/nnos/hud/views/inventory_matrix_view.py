@@ -87,6 +87,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._band_match_scope = "ALL"
         self._sold_reconcile_all_rows: list[dict[str, Any]] = []
         self._sold_reconcile_status_filter = "SOLD"
+        self.bunjang_session_tab: QWidget | None = None
+        self.band_session_tab: QWidget | None = None
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
         self.reload()
@@ -101,18 +103,33 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
 
         self.session_tabs = QTabWidget()
         self.session_tabs.addTab(self._build_all_session_tab(), "📦 전체 통합 관리")
-        self.session_tabs.addTab(
-            self._build_bunjang_session_tab(), "⚡ 번개장터 전용 관리"
-        )
-        self.session_tabs.addTab(
-            self._build_band_session_tab(), "🟢 네이버밴드 전용 관리"
-        )
-        self.session_tabs.addTab(
-            self._build_sold_reconcile_tab(), "💰 판매완료 · 숨김 대조"
-        )
+        self.bunjang_session_tab = self._build_bunjang_session_tab()
+        self.session_tabs.addTab(self.bunjang_session_tab, "⚡ 번개장터 전용 관리")
+        self.band_session_tab = self._build_band_session_tab()
+        self.session_tabs.addTab(self.band_session_tab, "🟢 네이버밴드 전용 관리")
+        self.sold_reconcile_tab = self._build_sold_reconcile_tab()
+        self.session_tabs.addTab(self.sold_reconcile_tab, "💰 판매완료 · 숨김 대조")
         self.session_tabs.currentChanged.connect(self._on_session_tab_changed)
         self.task_finished.connect(self._refresh_band_session_after_task)
         root.addWidget(self.session_tabs, 1)
+
+    def _take_session_tab(self, widget: QWidget | None) -> QWidget:
+        if widget is None:
+            raise RuntimeError("분리할 채널 관리 탭이 없습니다.")
+        index = self.session_tabs.indexOf(widget)
+        if index < 0:
+            raise RuntimeError("채널 관리 탭이 이미 분리되었습니다.")
+        self.session_tabs.removeTab(index)
+        widget.setParent(None)
+        return widget
+
+    def take_bunjang_session_tab(self) -> QWidget:
+        """Transfer the existing Bunjang listing panel to its channel hub."""
+        return self._take_session_tab(self.bunjang_session_tab)
+
+    def take_band_session_tab(self) -> QWidget:
+        """Transfer the existing Band sales scanner to its channel hub."""
+        return self._take_session_tab(self.band_session_tab)
 
     def _build_all_session_tab(self) -> QWidget:
         tab = QWidget()
@@ -331,11 +348,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         return tab
 
     def _on_session_tab_changed(self, index: int) -> None:
-        if index == 1:
+        current = self.session_tabs.widget(index)
+        if current is self.bunjang_session_tab:
             self._reload_bunjang_session()
-        elif index == 2:
+        elif current is self.band_session_tab:
             self._refresh_band_sold_table()
-        elif index == 3:
+        elif current is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
 
     def _reload_bunjang_session(self) -> None:
@@ -356,9 +374,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
 
     def _refresh_band_session_after_task(self) -> None:
-        if self.session_tabs.currentIndex() == 2 and not self._band_scan_rows:
+        if (
+            self.session_tabs.currentWidget() is self.band_session_tab
+            and not self._band_scan_rows
+        ):
             self._refresh_band_sold_table()
-        elif self.session_tabs.currentIndex() == 3:
+        elif self.session_tabs.currentWidget() is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
 
     def _add_filter(
@@ -423,7 +444,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if self._task is not None:
             self._reload_pending = True
             return
-        if self.session_tabs.currentIndex() == 3:
+        if self.session_tabs.currentWidget() is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
         filters = self._filters()
         task = _MatrixTask(
@@ -540,7 +561,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             elif not succeeded:
                 QMessageBox.warning(self, "재고 목록 조회 실패", str(result))
             self._update_action_buttons()
-            if self.session_tabs.currentIndex() == 3:
+            if self.session_tabs.currentWidget() is self.sold_reconcile_tab:
                 self._reload_sold_reconcile_tab()
             if self._reload_pending:
                 self._reload_pending = False

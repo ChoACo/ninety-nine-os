@@ -225,6 +225,7 @@ class DashboardView(QWidget):
         root.addWidget(self.checkpoint_frame)
 
         operations = QFrame()
+        self.bunjang_operations_panel = operations
         operations.setObjectName("card")
         operations_layout = QVBoxLayout(operations)
         operations_layout.setContentsMargins(12, 8, 12, 8)
@@ -283,6 +284,14 @@ class DashboardView(QWidget):
         self.command_progress.setVisible(False)
         operations_layout.addWidget(self.command_progress)
         root.addWidget(operations)
+
+    def take_bunjang_operations_panel(self) -> QWidget:
+        """Move Bunjang-only controls into the Bunjang channel workspace."""
+        layout = self.layout()
+        if layout is not None:
+            layout.removeWidget(self.bunjang_operations_panel)
+        self.bunjang_operations_panel.setParent(None)
+        return self.bunjang_operations_panel
 
     @property
     def auto_sync_settings(self) -> tuple[bool, int]:

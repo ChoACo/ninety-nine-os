@@ -18,17 +18,17 @@ def test_workflow_sidebar_order_and_navigation(
         assert [button.text() for button in window.nav_buttons] == [
             "📊 관제 대시보드",
             "🎨 상품 작업실",
-            "📦 상품 통합 관리",
-            "📈 가격 · 노출 · 밴드 (0)",
-            "⚠ 예외 승인함 (0)",
+            "📦 통합 관리",
+            "⚡ 번개장터",
+            "🟢 네이버밴드",
             "⚙ 설정 · 로그인",
         ]
         expected = (
-            window.dashboard,
+            window.dashboard_hub,
             window.studio,
             window.inventory_matrix,
-            window.optimization,
-            window.exceptions,
+            window.bunjang_workspace,
+            window.band_workspace,
             window.settings,
         )
         for button, view in zip(window.nav_buttons, expected, strict=True):
