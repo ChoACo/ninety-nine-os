@@ -139,6 +139,41 @@ class CashflowService:
             ).fetchall()
         return [row_to_sku(row) for row in rows]
 
+    def _thumbnail_paths_for(self, sku_ids: Sequence[str]) -> dict[str, str]:
+        """Load one best local media path per SKU in bounded batched queries."""
+        paths: dict[str, str] = {}
+        unique_ids = tuple(dict.fromkeys(str(sku_id) for sku_id in sku_ids if sku_id))
+        with self.db.read_connection() as conn:
+            for offset in range(0, len(unique_ids), 400):
+                batch = unique_ids[offset : offset + 400]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    WITH ranked_media AS (
+                        SELECT m.sku_id,
+                               COALESCE(NULLIF(m.studio_path, ''), NULLIF(m.original_path, ''))
+                                   AS thumbnail_path,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY m.sku_id
+                                   ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id ASC
+                               ) AS row_number
+                        FROM sku_media AS m
+                        WHERE m.sku_id IN ({placeholders})
+                    )
+                    SELECT sku_id, thumbnail_path
+                    FROM ranked_media
+                    WHERE row_number = 1;
+                    """,
+                    batch,
+                ).fetchall()
+                paths.update(
+                    {
+                        str(row["sku_id"]): str(row["thumbnail_path"] or "")
+                        for row in rows
+                    }
+                )
+        return paths
+
     def _active_channels_for(
         self, sku_ids: Sequence[str]
     ) -> dict[str, tuple[str, ...]]:
@@ -258,6 +293,7 @@ class CashflowService:
         *,
         learned_pricer: Any | None = None,
         active_channels: tuple[str, ...] = (),
+        thumbnail_path: str = "",
     ) -> CashflowCandidate | None:
         attributes = sku.attributes
         state_value = attributes.get("cashflow_bunjang_state")
@@ -560,6 +596,7 @@ class CashflowService:
             urgent_round=urgent_round,
             unsold_urgent_days=unsold_urgent_days,
             band_rationale=band_rationale,
+            thumbnail_path=thumbnail_path,
         )
 
     def list_candidates(
@@ -583,6 +620,7 @@ class CashflowService:
                 pass
         candidates: list[CashflowCandidate] = []
         channels = self._active_channels_for([sku.sku_id for sku in skus])
+        thumbnail_paths = self._thumbnail_paths_for([sku.sku_id for sku in skus])
         for sku in skus:
             candidate = self._build_candidate(
                 sku,
@@ -591,6 +629,7 @@ class CashflowService:
                 cutoff,
                 learned_pricer=learned_pricer,
                 active_channels=channels.get(sku.sku_id, ()),
+                thumbnail_path=thumbnail_paths.get(sku.sku_id, ""),
             )
             if candidate is None:
                 continue
@@ -624,6 +663,7 @@ class CashflowService:
         now = now.astimezone(KST)
         skus = self._load_skus()
         channels = self._active_channels_for([sku.sku_id for sku in skus])
+        thumbnail_paths = self._thumbnail_paths_for([sku.sku_id for sku in skus])
         learned_pricer = self._get_band_learned_pricer()
         prepare = getattr(learned_pricer, "prepare", None)
         if callable(prepare):
@@ -648,6 +688,7 @@ class CashflowService:
                 None,
                 learned_pricer=learned_pricer,
                 active_channels=channels.get(sku.sku_id, ()),
+                thumbnail_path=thumbnail_paths.get(sku.sku_id, ""),
             )
             if candidate is None or not candidate.band_eligible:
                 continue

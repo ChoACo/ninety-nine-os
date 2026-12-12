@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.domain.normalization import normalize_exact_match_title
 from nnos.hud.theme import MUTED
+from nnos.hud.thumbnail_cache import thumbnail_icon_cache
 from nnos.hud.views.inventory_matrix_models import _MatrixTask
 from nnos.ledger.inventory_matrix_repo import (
     BandScanPost,
@@ -249,6 +250,7 @@ class BandSessionTabMixin:
         self.band_sold_table.setAlternatingRowColors(True)
         self.band_sold_table.setWordWrap(False)
         self.band_sold_table.setShowGrid(False)
+        self.band_sold_table.setIconSize(QSize(48, 48))
         vertical_header = self.band_sold_table.verticalHeader()
         horizontal_header = self.band_sold_table.horizontalHeader()
         if vertical_header is None or horizontal_header is None:
@@ -295,6 +297,9 @@ class BandSessionTabMixin:
         normalized["status_label"] = "판매확정 완료"
         normalized["matched_sku_id"] = str(confirmed.get("sku_id") or "")
         normalized["matched_sku_title"] = str(confirmed.get("title") or "")
+        normalized["matched_sku_thumbnail"] = str(
+            confirmed.get("thumbnail_path") or normalized.get("matched_sku_thumbnail") or ""
+        )
         normalized["match_rationale"] = "판매확정 완료 (영구 매칭)"
         final_price = confirmed.get("final_sold_price")
         if final_price is not None:
@@ -327,6 +332,7 @@ class BandSessionTabMixin:
             for row in sku_rows
         ]
         sku_titles = {row.sku_id: row.title for row in sku_rows}
+        sku_thumbnails = {row.sku_id: row.thumbnail_path for row in sku_rows}
         rows: list[dict[str, Any]] = []
         for post in posts:
             comment_count = post.comment_count
@@ -371,6 +377,7 @@ class BandSessionTabMixin:
                     "post_url": post.post_url,
                     "matched_sku_id": matched_sku_id,
                     "matched_sku_title": sku_titles.get(matched_sku_id, ""),
+                    "matched_sku_thumbnail": sku_thumbnails.get(matched_sku_id, ""),
                     "match_rationale": rationale,
                     "is_sold": bool(post.is_sold or band_only_confirmed),
                     "candidate": None,
@@ -464,6 +471,13 @@ class BandSessionTabMixin:
                             str(row.get("account_id") or "default"),
                         )
                         item.setData(Qt.ItemDataRole.UserRole + 3, dict(row))
+                    if column == 7 and matched_sku_id:
+                        item.setIcon(
+                            thumbnail_icon_cache().icon(
+                                str(row.get("matched_sku_thumbnail") or "") or None,
+                                QSize(48, 48),
+                            )
+                        )
                     if column in {3, 5}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
@@ -472,7 +486,7 @@ class BandSessionTabMixin:
                     if column in {4, 6, 8, 9}:
                         item.setToolTip(value)
                     self.band_sold_table.setItem(row_index, column, item)
-                self.band_sold_table.setRowHeight(row_index, 30)
+                self.band_sold_table.setRowHeight(row_index, 56)
         finally:
             self.band_sold_table.blockSignals(False)
 

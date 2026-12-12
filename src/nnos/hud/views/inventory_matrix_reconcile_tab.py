@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.hud.theme import MUTED
+from nnos.hud.thumbnail_cache import thumbnail_icon_cache
 
 
 class SoldReconcileTabMixin:
@@ -120,6 +121,7 @@ class SoldReconcileTabMixin:
         self.sold_reconcile_table.setAlternatingRowColors(True)
         self.sold_reconcile_table.setWordWrap(False)
         self.sold_reconcile_table.setShowGrid(False)
+        self.sold_reconcile_table.setIconSize(QSize(48, 48))
         sold_vertical_header = self.sold_reconcile_table.verticalHeader()
         sold_horizontal_header = self.sold_reconcile_table.horizontalHeader()
         if sold_vertical_header is None or sold_horizontal_header is None:
@@ -298,6 +300,12 @@ class SoldReconcileTabMixin:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     if background is not None:
                         item.setBackground(background)
+                    if column == 1 and row.get("thumbnail_path"):
+                        item.setIcon(
+                            thumbnail_icon_cache().icon(
+                                str(row.get("thumbnail_path") or ""), QSize(48, 48)
+                            )
+                        )
                     if column == 0:
                         item.setFlags(
                             Qt.ItemFlag.ItemIsEnabled
@@ -315,7 +323,7 @@ class SoldReconcileTabMixin:
                             | Qt.AlignmentFlag.AlignVCenter
                         )
                     self.sold_reconcile_table.setItem(row_index, column, item)
-                self.sold_reconcile_table.setRowHeight(row_index, 30)
+                self.sold_reconcile_table.setRowHeight(row_index, 56)
         finally:
             self.sold_reconcile_table.blockSignals(False)
 

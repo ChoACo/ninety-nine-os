@@ -821,6 +821,7 @@ class CashflowCandidate:
     band_rationale: str = ""
     band_exposure_count: int = 0
     band_rotation_status: str = "신규 대기"
+    thumbnail_path: str = ""
 
 
 

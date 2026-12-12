@@ -75,6 +75,7 @@ class BandScanSku:
     title: str
     brand: str
     size: str
+    thumbnail_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -595,8 +596,19 @@ class InventoryMatrixRepository:
         with self._db.read_connection() as conn:
             sku_rows = conn.execute(
                 """
+                WITH ranked_media AS (
+                    SELECT m.sku_id,
+                           COALESCE(NULLIF(m.studio_path, ''), NULLIF(m.original_path, ''))
+                               AS thumbnail_path,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY m.sku_id
+                               ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id ASC
+                           ) AS row_number
+                    FROM sku_media AS m
+                )
                 SELECT s.sku_id, s.title, s.brand, s.state, s.sold_channel,
                        s.final_sold_price, s.sold_at, s.attributes_json,
+                       media.thumbnail_path,
                        EXISTS (
                            SELECT 1
                            FROM channel_listings AS hidden_listing
@@ -605,6 +617,8 @@ class InventoryMatrixRepository:
                              AND hidden_listing.listing_status = 'DELISTED'
                        ) AS has_bunjang_hidden
                 FROM skus AS s
+                LEFT JOIN ranked_media AS media
+                  ON media.sku_id = s.sku_id AND media.row_number = 1
                 WHERE s.state IN ('SOLD', 'LIQUIDATED')
                    OR EXISTS (
                        SELECT 1
@@ -687,6 +701,7 @@ class InventoryMatrixRepository:
                     "sku_id": sku_id,
                     "title": str(row["title"] or ""),
                     "brand": str(row["brand"] or ""),
+                    "thumbnail_path": str(row["thumbnail_path"] or ""),
                     "state": state,
                     "is_sold": is_sold,
                     "sold_channel": sold_channel,
@@ -713,6 +728,7 @@ class InventoryMatrixRepository:
                     "sku_id": "",
                     "title": title,
                     "brand": str(row["brand"] or ""),
+                    "thumbnail_path": "",
                     "state": "SOLD",
                     "is_sold": True,
                     "sold_channel": "band",
@@ -733,6 +749,10 @@ class InventoryMatrixRepository:
             )
         return result
 
+    def load_sold_reconcile_rows(self) -> list[dict[str, Any]]:
+        """Compatibility-named loader for the sold reconciliation projection."""
+        return self.list_sold_reconcile_rows()
+
     def confirmed_band_sales_by_url(self) -> dict[str, dict[str, Any]]:
         """Load permanent BAND sold-URL-to-SKU mappings from the ledger."""
         confirmed: dict[str, dict[str, Any]] = {}
@@ -740,20 +760,45 @@ class InventoryMatrixRepository:
             with self._db.read_connection() as conn:
                 sold_rows = conn.execute(
                     """
-                    SELECT sku_id, title, final_sold_price,
-                           sold_reference_url, sold_at
-                    FROM skus
-                    WHERE state IN ('SOLD', 'LIQUIDATED')
-                      AND LOWER(COALESCE(sold_channel, '')) = 'band'
-                      AND COALESCE(sold_reference_url, '') != '';
+                    WITH ranked_media AS (
+                        SELECT m.sku_id,
+                               COALESCE(NULLIF(m.studio_path, ''), NULLIF(m.original_path, ''))
+                                   AS thumbnail_path,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY m.sku_id
+                                   ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id ASC
+                               ) AS row_number
+                        FROM sku_media AS m
+                    )
+                    SELECT s.sku_id, s.title, s.final_sold_price,
+                           s.sold_reference_url, s.sold_at, media.thumbnail_path
+                    FROM skus AS s
+                    LEFT JOIN ranked_media AS media
+                      ON media.sku_id = s.sku_id AND media.row_number = 1
+                    WHERE s.state IN ('SOLD', 'LIQUIDATED')
+                      AND LOWER(COALESCE(s.sold_channel, '')) = 'band'
+                      AND COALESCE(s.sold_reference_url, '') != '';
                     """
                 ).fetchall()
                 listing_rows = conn.execute(
                     """
+                    WITH ranked_media AS (
+                        SELECT m.sku_id,
+                               COALESCE(NULLIF(m.studio_path, ''), NULLIF(m.original_path, ''))
+                                   AS thumbnail_path,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY m.sku_id
+                                   ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id ASC
+                               ) AS row_number
+                        FROM sku_media AS m
+                    )
                     SELECT s.sku_id, s.title, s.final_sold_price,
-                           l.remote_url AS sold_reference_url, s.sold_at
+                           l.remote_url AS sold_reference_url, s.sold_at,
+                           media.thumbnail_path
                     FROM channel_listings AS l
                     JOIN skus AS s ON s.sku_id = l.sku_id
+                    LEFT JOIN ranked_media AS media
+                      ON media.sku_id = s.sku_id AND media.row_number = 1
                     WHERE l.channel_code = 'band'
                       AND l.listing_status = 'SOLD_HERE'
                       AND COALESCE(l.remote_url, '') != '';
@@ -771,6 +816,7 @@ class InventoryMatrixRepository:
                     "final_sold_price": row["final_sold_price"],
                     "sold_reference_url": str(row["sold_reference_url"] or ""),
                     "sold_at": str(row["sold_at"] or ""),
+                    "thumbnail_path": str(row["thumbnail_path"] or ""),
                 }
         for row in listing_rows:
             url = band_post_url_key(row["sold_reference_url"])
@@ -783,6 +829,7 @@ class InventoryMatrixRepository:
                         "final_sold_price": row["final_sold_price"],
                         "sold_reference_url": str(row["sold_reference_url"] or ""),
                         "sold_at": str(row["sold_at"] or ""),
+                        "thumbnail_path": str(row["thumbnail_path"] or ""),
                     },
                 )
         return confirmed
@@ -809,10 +856,22 @@ class InventoryMatrixRepository:
             ).fetchall()
             sku_rows = conn.execute(
                 """
-                SELECT sku_id, title, brand, size
-                FROM skus
-                WHERE state NOT IN ('SOLD', 'LIQUIDATED')
-                ORDER BY updated_at DESC
+                WITH ranked_media AS (
+                    SELECT m.sku_id,
+                           COALESCE(NULLIF(m.studio_path, ''), NULLIF(m.original_path, ''))
+                               AS thumbnail_path,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY m.sku_id
+                               ORDER BY m.is_primary DESC, m.sort_order ASC, m.media_id ASC
+                           ) AS row_number
+                    FROM sku_media AS m
+                )
+                SELECT s.sku_id, s.title, s.brand, s.size, media.thumbnail_path
+                FROM skus AS s
+                LEFT JOIN ranked_media AS media
+                  ON media.sku_id = s.sku_id AND media.row_number = 1
+                WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
+                ORDER BY s.updated_at DESC
                 LIMIT ?;
                 """,
                 (int(sku_limit),),
@@ -870,6 +929,7 @@ def _band_scan_sku_from_row(row: Any) -> BandScanSku:
         title=str(row["title"] or ""),
         brand=str(row["brand"] or ""),
         size=str(row["size"] or ""),
+        thumbnail_path=str(row["thumbnail_path"] or ""),
     )
 
 

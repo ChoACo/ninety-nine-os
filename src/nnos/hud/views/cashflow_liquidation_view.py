@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from PyQt6.QtCore import QDate, Qt, QThread, QTime, pyqtSignal
+from PyQt6.QtCore import QDate, QSize, Qt, QThread, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, GOLD, MUTED, SUCCESS
+from nnos.hud.thumbnail_cache import thumbnail_icon_cache
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
 from nnos.services.cashflow_service import (
@@ -436,6 +437,7 @@ class CashflowLiquidationView(QWidget):
         )
         self.table.setWordWrap(False)
         self.table.setShowGrid(False)
+        self.table.setIconSize(QSize(48, 48))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(_COL_TITLE, QHeaderView.ResizeMode.Stretch)
@@ -483,6 +485,7 @@ class CashflowLiquidationView(QWidget):
         self.band_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.band_table.setWordWrap(False)
         self.band_table.setShowGrid(False)
+        self.band_table.setIconSize(QSize(48, 48))
         header = self.band_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
@@ -740,13 +743,19 @@ class CashflowLiquidationView(QWidget):
                 for column, value in enumerate(values, start=1):
                     item = QTableWidgetItem(str(value))
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if column == 2 and candidate.thumbnail_path:
+                        item.setIcon(
+                            thumbnail_icon_cache().icon(
+                                candidate.thumbnail_path, QSize(48, 48)
+                            )
+                        )
                     if column in {6, 7}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
                     self.band_table.setItem(row, column, item)
-                self.band_table.setRowHeight(row, 32)
+                self.band_table.setRowHeight(row, 56)
         finally:
             self.band_table.setSortingEnabled(sorting_enabled)
             self.band_table.blockSignals(signals_blocked)
@@ -796,6 +805,10 @@ class CashflowLiquidationView(QWidget):
         )
         for column, text in values:
             item = QTableWidgetItem(text)
+            if column == _COL_TITLE and candidate.thumbnail_path:
+                item.setIcon(
+                    thumbnail_icon_cache().icon(candidate.thumbnail_path, QSize(48, 48))
+                )
             if column not in {
                 _COL_COST,
                 _COL_BUNJANG,
@@ -822,7 +835,7 @@ class CashflowLiquidationView(QWidget):
             self.table.setItem(row, column, item)
 
         self._paint_price_guards(row, candidate, bunjang)
-        self.table.setRowHeight(row, 32)
+        self.table.setRowHeight(row, 56)
 
     @staticmethod
     def _profit_text(
