@@ -1,8 +1,10 @@
-"""Cashflow liquidation: AI-priced urgent sale and multi-channel channeling.
+"""Cashflow liquidation orchestration.
 
-This service is the deterministic policy engine behind the HUD's
-``🔥 급매 현금화`` tab. It only reads existing inventory, never touches source
-photo folders, and writes every mutation through the ledger repositories.
+The deterministic policy and price helpers live in
+:mod:`nnos.services.cashflow_models`; BAND-sale reconciliation lives in
+:mod:`nnos.services.cashflow_reconcile`.  This module keeps the public
+``CashflowService`` / ``CashflowServiceMixin`` facade and re-exports every
+legacy symbol for backward compatibility.
 """
 
 from __future__ import annotations
@@ -13,14 +15,13 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from typing import Any
 
 from nnos.channels.band.post_content import band_post_body, clean_band_title
 from nnos.domain.entities import KST, Sku, kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, OutboxJobType, SkuState
-from nnos.domain.normalization import normalize_exact_match_title
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.listing_repo import ListingRepository
@@ -29,796 +30,69 @@ from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 
 from . import RuntimeServiceMixin
-
-URGENT_SALE_NOTICE = (
-    "⚡ [신상 입고 전 72시간 창고 급매] 오후 4시 전 결제 시 당일 발송 / "
-    "2벌 이상 합배송 5,000원 추가 할인\n\n"
+from .cashflow_models import (
+    _ACTIVE_CHANNEL_STATUSES,
+    _BAND_CHANNELED_STATUSES,
+    _BAND_DAILY_CHECKPOINT,
+    _BAND_SALE_STATUSES,
+    _BAND_UNKNOWN_DATE,
+    _BOTTOM_TOKENS,
+    _BUNJANG_TITLE_LIMIT,
+    _CHANNEL_ORDER,
+    _COAT_TOKENS,
+    _HEAVY_OUTERWEAR_TOKENS,
+    _LIGHT_OUTERWEAR_TOKENS,
+    _LIGHT_TOP_TOKENS,
+    _MID_TOP_TOKENS,
+    _NON_TERMINAL_STATES,
+    _PADDING_TOKENS,
+    _TIER_LABELS,
+    _WINTER_TOKENS,
+    BAND_ALLOWED_PRICES,
+    SAME_DAY_TAG,
+    URGENT_SALE_NOTICE,
+    CashflowCandidate,
+    CashflowPolicy,
+    _ai_price_anchor,
+    _attribute_anchor_int,
+    _attribute_float,
+    _attribute_int,
+    _band_eligibility,
+    _band_post_title,
+    _band_price_bounds,
+    _band_row_date,
+    _band_row_is_sale,
+    _bunjang_title_with_same_day_tag,
+    _candidate_reference_date,
+    _ceil_1000,
+    _compute_ai_optimal_price_krw,
+    _compute_band_price_krw,
+    _date_prefix,
+    _earliest_band_schedule,
+    _estimate_garment_weight_kg,
+    _fee_basis_points,
+    _is_band_padding,
+    _is_band_padding_or_coat,
+    _is_excluded_attribute,
+    _normalize_tier,
+    _resolve_band_gender,
+    _round_1000,
+    _round_ratio_krw,
+    _safe_krw,
+    _sku_reference_date,
+    _snap_band_trade_price,
+    _snap_interval_to_ten,
+    _snap_minute_to_ten,
+    emit_progress,
+    pending_band_daily_sync_slot,
+    summarize_band_sales_by_date,
 )
-SAME_DAY_TAG = "[당일발송]"
-_BUNJANG_TITLE_LIMIT = 40
-_BAND_DAILY_CHECKPOINT = "band_daily_sync_2130"
-
-
-def pending_band_daily_sync_slot(
-    now_kst: datetime, last_completed_date: str | None
-) -> str | None:
-    """Return today's 21:30 KST slot, or yesterday's one-shot catch-up slot."""
-    now = now_kst.replace(tzinfo=KST) if now_kst.tzinfo is None else now_kst.astimezone(KST)
-    target = now.date() if now.time() >= time(21, 30) else now.date() - timedelta(days=1)
-    slot = target.isoformat()
-    return None if str(last_completed_date or "") == slot else slot
-
-_ACTIVE_CHANNEL_STATUSES: tuple[ListingStatus, ...] = (
-    ListingStatus.DRAFT,
-    ListingStatus.RESERVED,
-    ListingStatus.ACTIVE,
+from .cashflow_reconcile import (
+    match_band_sold_signal,
+    reconcile_band_sales_and_delete_bunjang,
+    reconcile_band_sales_and_hide_bunjang,
+    signal_identity,
 )
-_BAND_CHANNELED_STATUSES: tuple[ListingStatus, ...] = (
-    ListingStatus.RESERVED,
-    ListingStatus.ACTIVE,
-)
-_CHANNEL_ORDER = {ChannelCode.BUNJANG.value: 0, ChannelCode.BAND.value: 1}
-_NON_TERMINAL_STATES: tuple[SkuState, ...] = (
-    SkuState.SOURCED,
-    SkuState.PHOTOGRAPHED,
-    SkuState.ANALYZED,
-    SkuState.LISTED,
-    SkuState.ROTATING,
-)
-_WINTER_TOKENS = (
-    "겨울",
-    "패딩",
-    "다운",
-    "구스",
-    "코트",
-    "자켓",
-    "재킷",
-    "점퍼",
-    "니트",
-    "스웨터",
-    "후드",
-    "아우터",
-    "무스탕",
-    "가죽자켓",
-    "플리스",
-    "기모",
-)
-_TIER_LABELS = {
-    "HIGH_END": "고가",
-    "MAINSTREAM": "주류",
-    "NON_MAINSTREAM": "비주류",
-}
-_PADDING_TOKENS = (
-    "패딩",
-    "경량패딩",
-    "다운",
-    "구스",
-    "덕다운",
-    "웰론",
-    "파카",
-    "푸퍼",
-    "롱패딩",
-    "숏패딩",
-)
-_COAT_TOKENS = ("코트", "트렌치", "더플", "coat", "trench", "duffle")
-_LIGHT_OUTERWEAR_TOKENS = (
-    "자켓",
-    "재킷",
-    "점퍼",
-    "바람막이",
-    "블레이저",
-    "플리스",
-    "집업",
-)
-_HEAVY_OUTERWEAR_TOKENS = (
-    "패딩",
-    "다운",
-    "구스",
-    "코트",
-    "무스탕",
-    "가죽자켓",
-    "가죽 자켓",
-    "롱패딩",
-    "야상",
-    *_PADDING_TOKENS,
-)
-_BOTTOM_TOKENS = (
-    "청바지",
-    "데님",
-    "바지",
-    "팬츠",
-    "슬랙스",
-    "카고",
-    "조거",
-)
-_MID_TOP_TOKENS = (
-    "후드",
-    "맨투맨",
-    "니트",
-    "스웨터",
-    "가디건",
-    "원피스",
-    "트레이닝",
-)
-_LIGHT_TOP_TOKENS = (
-    "반팔",
-    "티셔츠",
-    "셔츠",
-    "블라우스",
-    "나시",
-    "폴로",
-    "카라티",
-)
-BAND_ALLOWED_PRICES = (
-    3_000,
-    5_000,
-    7_000,
-    8_000,
-    10_000,
-    12_000,
-    15_000,
-    18_000,
-    20_000,
-)
-
-
-def _round_1000(amount: int, *, min_krw: int = 3_000) -> int:
-    """Round KRW to the nearest 1,000 with an operator-safe lower bound."""
-    return max(int(min_krw), ((int(amount) + 500) // 1_000) * 1_000)
-
-
-def _ceil_1000(amount: int, *, min_krw: int = 0) -> int:
-    """Round KRW up to the next 1,000 without ever selling below ``min_krw``."""
-    return max(int(min_krw), ((int(amount) + 999) // 1_000) * 1_000)
-
-
-def _estimate_garment_weight_kg(category: str, title: str) -> float:
-    """Estimate shipping weight from garment category/title keywords.
-
-    The Bunjang loss floor prices clothing at 1kg=5,000 KRW, so a heavy padded
-    coat (1.2kg) must defend 6,000 KRW before margin and fees while a t-shirt
-    (0.3kg) only needs 1,500 KRW.
-    """
-    text = f"{category} {title}".casefold()
-    if any(token in text for token in _HEAVY_OUTERWEAR_TOKENS):
-        return 1.2
-    if any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
-        return 0.7
-    if any(token in text for token in _BOTTOM_TOKENS):
-        return 0.6
-    if any(token in text for token in _MID_TOP_TOKENS):
-        return 0.55
-    if any(token in text for token in _LIGHT_TOP_TOKENS):
-        return 0.3
-    return 0.5
-
-
-def _round_ratio_krw(amount: int, numerator: int, denominator: int) -> int:
-    if denominator <= 0:
-        return 0
-    return max(0, (int(amount) * int(numerator) + denominator // 2) // denominator)
-
-
-def _fee_basis_points(rate: float) -> int:
-    return max(0, min(10_000, int(round(float(rate) * 10_000))))
-
-
-def _normalize_tier(value: object) -> str:
-    key = str(value or "").strip().upper().replace("-", "_").replace(" ", "_")
-    if key in {"HIGH_END", "HIGHEND", "HIGH", "PREMIUM", "고가", "프리미엄"}:
-        return "HIGH_END"
-    if key in {"MAINSTREAM", "MAIN", "주류", "대중"}:
-        return "MAINSTREAM"
-    return "NON_MAINSTREAM"
-
-
-def _snap_band_trade_price(
-    amount: int, *, min_krw: int, max_krw: int
-) -> int:
-    """Snap a Band amount to the nearest supported real-trade price unit."""
-    minimum = int(min_krw)
-    maximum = int(max_krw)
-    in_range = [
-        price
-        for price in BAND_ALLOWED_PRICES
-        if minimum <= price <= maximum
-    ]
-    if in_range:
-        return min(in_range, key=lambda price: (abs(price - int(amount)), price))
-    above_minimum = [price for price in BAND_ALLOWED_PRICES if price >= minimum]
-    return min(above_minimum) if above_minimum else minimum
-
-
-def _resolve_band_gender(sku: Sku) -> str:
-    gender = str(getattr(sku.gender_target, "value", sku.gender_target) or "")
-    gender = gender.strip().upper()
-    text = f"{sku.title} {sku.category}".casefold()
-    if gender == "KIDS" or any(
-        token in text for token in ("아동", "키즈", "주니어", "유아", "여아", "남아")
-    ):
-        return "KIDS"
-    if gender == "WOMEN":
-        return "WOMEN"
-    if gender == "MEN":
-        return "MEN"
-    size = str(sku.size or "").strip().upper()
-    if any(token in sku.title for token in ("남성", "남자")) or size in {
-        "95",
-        "100",
-        "105",
-        "110",
-        "115",
-        "L",
-        "XL",
-        "2XL",
-        "XXL",
-        "32",
-        "34",
-        "36",
-    }:
-        return "MEN"
-    return "WOMEN"
-
-
-def _is_band_padding(sku: Sku) -> bool:
-    text = f"{sku.category} {sku.title}".casefold()
-    return any(token in text for token in _PADDING_TOKENS)
-
-
-def _is_band_padding_or_coat(sku: Sku) -> bool:
-    text = f"{sku.category} {sku.title}".casefold()
-    return _is_band_padding(sku) or any(token in text for token in _COAT_TOKENS)
-
-
-def _band_price_bounds(gender: str, is_padding: bool) -> tuple[int, int, int]:
-    bounds = {
-        ("KIDS", False): (3_000, 3_000, 7_000),
-        ("KIDS", True): (5_000, 7_000, 10_000),
-        ("WOMEN", False): (5_000, 5_000, 12_000),
-        ("WOMEN", True): (10_000, 12_000, 20_000),
-        ("MEN", False): (8_000, 8_000, 15_000),
-        ("MEN", True): (15_000, 15_000, 20_000),
-    }
-    return bounds.get((str(gender).upper(), bool(is_padding)), bounds[("WOMEN", False)])
-
-
-def _compute_band_price_krw(
-    sku: Sku,
-    tier: str,
-    current_price: int,
-    band_floor: int,
-    policy: CashflowPolicy,
-    *,
-    age_days: int = 0,
-    views: int = 0,
-    likes: int = 0,
-    learned_pricer: Any | None = None,
-) -> int:
-    """Return the fixed Band price for padding/coats or all other clothing."""
-    del tier, current_price, band_floor, policy, age_days, views, likes, learned_pricer
-    return 10_000 if _is_band_padding_or_coat(sku) else 5_000
-
-
-def _band_eligibility(
-    tier: str,
-    current_price: int,
-    age_days: int,
-    is_padding: bool,
-) -> tuple[bool, str]:
-    if tier == "HIGH_END":
-        return False, "고가 상품 밴드 제외"
-    if tier == "MAINSTREAM":
-        if current_price >= 45_000:
-            return False, "고가 주류 밴드 제외"
-        if current_price >= 35_000 and age_days < 30:
-            return False, "주류 브랜드 번개 보호 (3.5만원+ · 30일 미만)"
-    elif tier == "NON_MAINSTREAM" and current_price >= 45_000:
-        return False, "고가 비주류 밴드 제외"
-    if is_padding and current_price >= 60_000:
-        return False, "고가 패딩 밴드 제외"
-    return True, ""
-
-
-def _attribute_anchor_int(attributes: Mapping[str, Any], key: str) -> int:
-    value = _attribute_int(attributes, key)
-    if value > 0:
-        return value
-    for nested_key in (
-        "ai_analysis",
-        "market_analysis",
-        "pricing",
-        "price_analysis",
-        "analysis",
-    ):
-        nested = attributes.get(nested_key)
-        if isinstance(nested, Mapping):
-            value = _attribute_int(nested, key)
-            if value > 0:
-                return value
-    return 0
-
-
-def _ai_price_anchor(attributes: Mapping[str, Any]) -> int:
-    # P25 is the primary fast-sale market anchor, followed by the available
-    # recommendation and median when no lower-quartile estimate exists.
-    for key in (
-        "market_p25_krw",
-        "market_recommended_price_krw",
-        "ai_recommended_price_krw",
-        "market_median_krw",
-    ):
-        value = _attribute_anchor_int(attributes, key)
-        if value > 0:
-            return value
-    return 0
-
-
-def _compute_ai_optimal_price_krw(
-    *,
-    attributes: Mapping[str, Any],
-    current_price: int,
-    tier: str,
-    age_days: int,
-    views: int,
-    likes: int,
-    season_status: str,
-    bunjang_floor: int,
-    effective_cost_krw: int,
-    estimated_weight_kg: float,
-    policy: CashflowPolicy,
-    unsold_urgent_days: int = 0,
-    today_kst: str | None = None,
-    last_applied_date: str | None = None,
-    last_applied_price_krw: int | None = None,
-) -> tuple[int, str]:
-    """Compute a product-specific urgent price from market and sell-through signals."""
-    anchor = _ai_price_anchor(attributes)
-    p25 = _attribute_anchor_int(attributes, "market_p25_krw")
-    tier_discount_cap = {
-        "HIGH_END": 18,
-        "MAINSTREAM": 32,
-        "NON_MAINSTREAM": 45,
-    }.get(tier, 45)
-
-    # Pick a point inside each requested age-pressure band. The age progression
-    # is continuous within a band so similarly-aged items can still differ.
-    days = max(0, int(age_days))
-    if days < 14:
-        discount_pct = 5 + min(5, days * 5 / 13)
-    elif days < 30:
-        discount_pct = 12 + min(6, (days - 14) * 6 / 15)
-    elif days < 60:
-        discount_pct = 20 + min(8, (days - 30) * 8 / 29)
-    else:
-        discount_pct = 28 + min(12, (days - 60) * 12 / 60)
-
-    price_resistance = views >= 50 or likes >= 3
-    low_exposure = views < 10
-    if price_resistance:
-        discount_pct += 5 + min(3, max(0, likes - 3) / 3)
-    if season_status == "OFF_SEASON":
-        discount_pct += 8 + (4 if days >= 30 else 0)
-    elif season_status == "PEAK":
-        discount_pct -= 4
-    if low_exposure:
-        # Lack of exposure should not trigger a deep markdown. Keep the target
-        # close to market, while still positioning it 12-15% below the anchor.
-        discount_pct = 12 + min(3, max(0, days // 30))
-
-    discount_pct = max(0, min(float(tier_discount_cap), discount_pct))
-    market_base = anchor or max(0, int(current_price))
-    discount_target = int(round(max(0, current_price) * (100 - discount_pct) / 100))
-    # P25 is an initial market target ceiling, not another percentage discount.
-    # Other market anchors are advisory and never raise the current asking price.
-    market_target = min(market_base, current_price) if market_base > 0 else current_price
-    target = min(discount_target, market_target)
-    if p25 > 0:
-        target = min(target, p25)
-    tier_minimum = (
-        max(0, int(current_price)) * (100 - tier_discount_cap) + 99
-    ) // 100
-    tier_floor = _ceil_1000(tier_minimum)
-    target = max(tier_floor, target)
-    recommended = max(
-        int(bunjang_floor),
-        min(int(current_price), _round_1000(target, min_krw=1_000)),
-    )
-    applied_discount = (
-        max(0, int(round((current_price - recommended) * 100 / current_price)))
-        if current_price > 0
-        else 0
-    )
-    rationale_parts = [f"AI -{applied_discount}%", f"{days}일 정체"]
-    if price_resistance:
-        rationale_parts.append("찜저항" if likes >= 3 else "조회저항")
-    elif low_exposure:
-        rationale_parts.append("노출부족 시세-12~15%")
-    if season_status == "PEAK":
-        rationale_parts.append("성수기 +4%p 방어")
-    elif season_status == "OFF_SEASON":
-        rationale_parts.append("역시즌 급매")
-    if anchor:
-        rationale_parts.append(f"시세앵커 {anchor:,}원")
-    rationale_parts.append(f"{float(estimated_weight_kg):g}kg방어")
-
-    if today_kst and last_applied_date == today_kst:
-        if last_applied_price_krw and last_applied_price_krw > 0:
-            recommended = max(int(bunjang_floor), last_applied_price_krw)
-        rationale_parts.append("오늘 반영됨")
-    elif (
-        today_kst
-        and last_applied_date
-        and last_applied_date < today_kst
-        and unsold_urgent_days >= 1
-    ):
-        maximum_discount = {
-            "HIGH_END": 22.0,
-            "MAINSTREAM": 40.0,
-            "NON_MAINSTREAM": 55.0,
-        }.get(tier, 55.0)
-        daily_rate = {
-            "HIGH_END": 1.5,
-            "MAINSTREAM": 3.0,
-            "NON_MAINSTREAM": 4.0,
-        }.get(tier, 4.0)
-        planned_markdown = daily_rate * int(unsold_urgent_days)
-        if price_resistance:
-            planned_markdown += 2.0
-        if season_status == "PEAK" and views < 10:
-            planned_markdown *= 0.5
-        initial_discount = (
-            max(0.0, (current_price - recommended) * 100 / current_price)
-            if current_price > 0
-            else 0.0
-        )
-        re_markdown_pct = min(
-            max(0.0, maximum_discount - initial_discount), planned_markdown
-        )
-        total_discount = min(maximum_discount, initial_discount + re_markdown_pct)
-        remarkdown_target = int(
-            round(max(0, current_price) * (100 - total_discount) / 100)
-        )
-        previous_price = (
-            int(last_applied_price_krw)
-            if isinstance(last_applied_price_krw, int)
-            and not isinstance(last_applied_price_krw, bool)
-            and last_applied_price_krw > 0
-            else recommended
-        )
-        recommended = max(
-            int(bunjang_floor),
-            min(
-                previous_price,
-                recommended,
-                _round_1000(remarkdown_target, min_krw=1_000),
-            ),
-        )
-        rationale_parts.append(
-            f"재급매 {int(unsold_urgent_days)}일차(추가 -{re_markdown_pct:.0f}%p)"
-        )
-        if previous_price <= bunjang_floor or recommended <= bunjang_floor:
-            rationale_parts.append("최저방어 도달")
-
-    applied_discount = (
-        max(0, int(round((current_price - recommended) * 100 / current_price)))
-        if current_price > 0
-        else 0
-    )
-    rationale_parts[0] = f"AI -{applied_discount}%"
-    return recommended, " · ".join(rationale_parts)
-
-
-def _date_prefix(value: object) -> str | None:
-    text = str(value or "").strip()
-    if len(text) < 10:
-        return None
-    candidate = text[:10]
-    try:
-        datetime.strptime(candidate, "%Y-%m-%d")
-    except ValueError:
-        return None
-    return candidate
-
-
-def _sku_reference_date(sku: Sku) -> str | None:
-    """Use the earliest valid source, first-listing, or Bunjang registration date."""
-    attributes = sku.attributes
-    candidates = [
-        item
-        for item in (
-            _date_prefix(sku.sourced_at),
-            _date_prefix(sku.first_listed_at),
-            _date_prefix(attributes.get("bunjang_registered_at")),
-        )
-        if item
-    ]
-    return min(candidates) if candidates else None
-
-
-def _candidate_reference_date(candidate: CashflowCandidate) -> str | None:
-    candidates = [
-        item
-        for item in (
-            _date_prefix(candidate.sourced_at),
-            _date_prefix(candidate.registered_at),
-        )
-        if item
-    ]
-    return min(candidates) if candidates else None
-
-
-def _attribute_int(
-    attributes: Mapping[str, Any], key: str, default: int = 0
-) -> int:
-    value = attributes.get(key)
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, int):
-        return max(0, value)
-    if isinstance(value, float):
-        return max(0, int(value))
-    if isinstance(value, str):
-        try:
-            return max(0, int(float(value.strip())))
-        except ValueError:
-            return default
-    return default
-
-
-def _attribute_float(
-    attributes: Mapping[str, Any], key: str, default: float = 0.0
-) -> float:
-    value = attributes.get(key)
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, (int, float)):
-        return max(0.0, float(value))
-    if isinstance(value, str):
-        try:
-            return max(0.0, float(value.strip()))
-        except ValueError:
-            return default
-    return default
-
-
-def _is_excluded_attribute(value: object) -> bool:
-    if value is True:
-        return True
-    return isinstance(value, str) and value.strip().casefold() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def _band_post_title(body_text: object) -> str:
-    """Return the first non-empty body line without collapsing the whole post."""
-    for line in str(body_text or "").splitlines():
-        title = " ".join(line.split()).strip()
-        if title:
-            return title
-    return ""
-
-
-_BAND_SALE_STATUSES = {"낙찰 확정", "입찰 후보"}
-_BAND_UNKNOWN_DATE = "날짜 미상"
-
-
-def _band_row_is_sale(row: Mapping[str, Any]) -> bool:
-    """Return whether a Band row counts as a sale for daily settlement."""
-    if str(row.get("status_label") or "") in _BAND_SALE_STATUSES:
-        return True
-    sold = row.get("is_sold")
-    if isinstance(sold, str):
-        return sold.strip().casefold() in {"1", "true", "yes", "on"}
-    return sold is True or sold == 1
-
-
-def _band_row_date(row: Mapping[str, Any]) -> str:
-    posted_at = str(row.get("posted_at") or "").strip()
-    return posted_at[:10] if posted_at else _BAND_UNKNOWN_DATE
-
-
-def _safe_krw(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-def summarize_band_sales_by_date(
-    rows: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Aggregate sold Bid/Band rows by posting date, newest first.
-
-    Only ``낙찰 확정``/``입찰 후보`` (or explicitly sold) rows participate.
-    Running posts stay out of every count and amount.  The daily amount uses
-    the detected sale price first and falls back to the post list price.
-    """
-    groups: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        if not isinstance(row, Mapping) or not _band_row_is_sale(row):
-            continue
-        date_key = _band_row_date(row)
-        group = groups.setdefault(
-            date_key,
-            {
-                "date": date_key,
-                "sold_count": 0,
-                "confirmed_count": 0,
-                "bid_candidate_count": 0,
-                "total_amount_krw": 0,
-                "items": [],
-            },
-        )
-        status = str(row.get("status_label") or "")
-        amount = _safe_krw(row.get("sold_price_krw"))
-        if amount <= 0:
-            amount = _safe_krw(row.get("list_price_krw"))
-        group["sold_count"] += 1
-        if status == "낙찰 확정":
-            group["confirmed_count"] += 1
-        elif status == "입찰 후보":
-            group["bid_candidate_count"] += 1
-        group["total_amount_krw"] += amount
-        title = str(row.get("title") or "").strip() or "제목 미상"
-        size = str(row.get("size") or "").strip()
-        label = f"[{size}] {title}" if size else title
-        group["items"].append(f"{label} ({amount:,}원)")
-
-    known_dates = sorted(
-        (key for key in groups if key != _BAND_UNKNOWN_DATE),
-        reverse=True,
-    )
-    ordered_keys = [
-        *known_dates,
-        *([_BAND_UNKNOWN_DATE] if _BAND_UNKNOWN_DATE in groups else []),
-    ]
-    dates: list[dict[str, Any]] = []
-    for date_key in ordered_keys:
-        group = groups[date_key]
-        dates.append(
-            {
-                "date": date_key,
-                "sold_count": int(group["sold_count"]),
-                "confirmed_count": int(group["confirmed_count"]),
-                "bid_candidate_count": int(group["bid_candidate_count"]),
-                "total_amount_krw": int(group["total_amount_krw"]),
-                "items_summary": ", ".join(group["items"]),
-            }
-        )
-    return {
-        "dates": dates,
-        "total_sold_count": sum(item["sold_count"] for item in dates),
-        "total_confirmed_count": sum(
-            item["confirmed_count"] for item in dates
-        ),
-        "total_bid_candidate_count": sum(
-            item["bid_candidate_count"] for item in dates
-        ),
-        "total_amount_krw": sum(item["total_amount_krw"] for item in dates),
-        "days": len(dates),
-    }
-
-
-def _bunjang_title_with_same_day_tag(title: str) -> str:
-    """Add the delivery tag while preserving Bunjang's 40-character limit."""
-    tagged = title if title.startswith(SAME_DAY_TAG) else f"{SAME_DAY_TAG} {title}".strip()
-    if len(tagged) <= _BUNJANG_TITLE_LIMIT:
-        return tagged
-
-    prefix = f"{SAME_DAY_TAG} "
-    remainder = (
-        tagged[len(prefix) :]
-        if tagged.startswith(prefix)
-        else tagged[len(SAME_DAY_TAG) :].lstrip()
-    )
-    available = max(0, _BUNJANG_TITLE_LIMIT - len(prefix))
-    trimmed = remainder[:available].rstrip()
-    if len(remainder) > available and " " in trimmed:
-        trimmed = trimmed.rsplit(" ", 1)[0]
-    return f"{prefix}{trimmed}"[:_BUNJANG_TITLE_LIMIT].rstrip()
-
-
-def _snap_minute_to_ten(value: object, default: int = 0) -> int:
-    try:
-        minute = int(value)
-    except (TypeError, ValueError):
-        minute = default
-    minute = max(0, min(59, minute))
-    return (minute // 10) * 10
-
-
-def _snap_interval_to_ten(value: object, default: int = 10) -> int:
-    try:
-        interval = int(value)
-    except (TypeError, ValueError):
-        interval = default
-    return max(10, (max(10, interval) // 10) * 10)
-
-
-def _earliest_band_schedule(
-    now_kst: datetime, *, hour: int, minute: int
-) -> datetime:
-    """Mirror shell ``earliest_schedule``: today if now <= slot - 40 minutes."""
-    now_kst = now_kst.astimezone(KST)
-    target_hour = max(0, min(23, int(hour)))
-    target_minute = _snap_minute_to_ten(minute)
-    target_time = time(hour=target_hour, minute=target_minute)
-    candidate = datetime.combine(now_kst.date(), target_time, KST)
-    while now_kst > candidate - timedelta(minutes=40):
-        candidate += timedelta(days=1)
-    return candidate
-
-
-@dataclass(frozen=True, slots=True)
-class CashflowPolicy:
-    """Operator-tunable liquidation policy with loss-prevention defaults."""
-
-    target_cash_krw: int = 400_000
-    min_margin_krw: int = 5_000
-    bunjang_fee_rate: float = 0.06
-    band_auction_ratio: float = 0.85
-    cutoff_date_kst: str | None = None
-    exclude_new_sourcing: bool = True
-    band_daily_limit: int = 60
-    band_per_account_limit: int = 30
-    band_accounts: tuple[str, ...] = ("default", "slot2")
-    band_start_hour_kst: int = 10
-    band_start_minute_kst: int = 0
-    band_interval_minutes: int = 10
-    allow_below_floor: bool = False
-    band_max_bunjang_price_for_mainstream_krw: int = 45_000
-    band_min_price_krw: int = 3_000
-    band_max_price_krw: int = 20_000
-    cost_per_kg_krw: int = 5_000
-
-
-@dataclass(frozen=True, slots=True)
-class CashflowCandidate:
-    """One existing SKU with its recommended liquidation prices."""
-
-    sku_id: str
-    pid: str
-    title: str
-    brand: str
-    category: str
-    size: str
-    market_tier: str
-    season_status: str
-    sourced_at: str
-    registered_at: str | None
-    views: int
-    likes: int
-    daily_views: float
-    age_days: int
-    sourcing_cost_krw: int
-    cost_known: bool
-    estimated_weight_kg: float
-    effective_cost_krw: int
-    current_price_krw: int
-    applied_bunjang_discount_pct: int
-    applied_band_discount_pct: int
-    bunjang_floor_krw: int
-    band_floor_krw: int
-    recommended_bunjang_price_krw: int | None
-    recommended_band_price_krw: int | None
-    recommended_auction_start_krw: int | None
-    expected_band_profit_krw: int | None
-    expected_bunjang_profit_krw: int | None
-    liquidity_score: int
-    has_backup_price: bool
-    band_eligible: bool = True
-    bunjang_eligible: bool = True
-    band_ineligible_reason: str = ""
-    ai_price_rationale: str = ""
-    active_channels: tuple[str, ...] = ()
-    urgent_round: int = 0
-    unsold_urgent_days: int = 0
-    band_rationale: str = ""
-    band_exposure_count: int = 0
-    band_rotation_status: str = "신규 대기"
 
 
 class CashflowService:
@@ -1441,23 +715,11 @@ class CashflowService:
         total: int,
         label: str,
     ) -> None:
-        if callback is None:
-            return
-        try:
-            callback(current, total, label)
-        except Exception:
-            return
+        emit_progress(callback, current, total, label)
 
     @staticmethod
     def _signal_identity(signal: Any) -> tuple[str, str, str]:
-        metadata = getattr(signal, "raw_metadata", {})
-        if not isinstance(metadata, Mapping):
-            metadata = {}
-        return (
-            normalize_exact_match_title(metadata.get("title") or ""),
-            normalize_exact_match_title(metadata.get("brand") or ""),
-            normalize_exact_match_title(metadata.get("size") or ""),
-        )
+        return signal_identity(signal)
 
     def _match_band_sold_signal(
         self,
@@ -1467,53 +729,12 @@ class CashflowService:
         skus: SkuRepository,
         sku_title_index: dict[str, list[Sku]],
     ) -> tuple[Sku, Any] | None:
-        listing = listings.find_by_remote_listing(
-            channel_code=ChannelCode.BAND,
-            account_id=str(getattr(signal, "account_id", "") or ""),
-            remote_listing_id=str(getattr(signal, "remote_listing_id", "") or ""),
+        return match_band_sold_signal(
+            signal,
+            listings=listings,
+            skus=skus,
+            sku_title_index=sku_title_index,
         )
-        sku: Sku | None = None
-        signal_sku_id = str(getattr(signal, "sku_id", "") or "").strip()
-        if signal_sku_id:
-            sku = skus.get_sku(signal_sku_id)
-        if sku is None:
-            signal_sku_code = str(getattr(signal, "sku_code", "") or "").strip()
-            if signal_sku_code:
-                sku = skus.get_by_sku_code(signal_sku_code)
-        if sku is None and listing is not None:
-            sku = skus.get_sku(listing.sku_id)
-        if sku is None:
-            title, brand, size = self._signal_identity(signal)
-            if title:
-                candidates = sku_title_index.get(title, [])
-                if brand or size:
-                    candidates = [
-                        item
-                        for item in candidates
-                        if (not brand or normalize_exact_match_title(item.brand) == brand)
-                        and (not size or normalize_exact_match_title(item.size) == size)
-                    ]
-                if len(candidates) == 1:
-                    sku = candidates[0]
-        if sku is None:
-            return None
-
-        band_listing = listing
-        if band_listing is None:
-            rows = [
-                item
-                for item in listings.list_for_sku(sku.sku_id)
-                if item.channel_code == ChannelCode.BAND
-            ]
-            band_listing = next(
-                (
-                    item
-                    for item in rows
-                    if item.account_id == str(getattr(signal, "account_id", ""))
-                ),
-                rows[0] if rows else None,
-            )
-        return sku, band_listing
 
     def reconcile_band_sales_and_hide_bunjang(
         self,
@@ -1524,184 +745,13 @@ class CashflowService:
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Read only the two owned BAND feeds, mark OS sales, and hide linked Bunjang stock."""
-        registry = getattr(self, "channel_registry", None)
-        discovered_band_adapters = (
-            list(band_adapters)
-            if band_adapters is not None
-            else (
-                list(registry.list_by_channel(ChannelCode.BAND))
-                if registry is not None
-                else []
-            )
+        return reconcile_band_sales_and_hide_bunjang(
+            self,
+            band_adapters=band_adapters,
+            hide_callback=hide_callback,
+            auto_mode=auto_mode,
+            progress_callback=progress_callback,
         )
-        account_adapters: dict[str, Any] = {}
-        for adapter in discovered_band_adapters:
-            account_id = str(getattr(adapter, "account_id", "") or "")
-            if account_id in {"default", "slot2"}:
-                account_adapters.setdefault(account_id, adapter)
-        resolved_band_adapters = [
-            account_adapters[account_id]
-            for account_id in ("default", "slot2")
-            if account_id in account_adapters
-        ]
-
-        listings = ListingRepository(self.db)
-        skus = SkuRepository(self.db)
-        signals: list[Any] = []
-        sync_failures: list[dict[str, str]] = [
-            {"account_id": account_id, "error": "밴드 계정 어댑터를 찾을 수 없습니다."}
-            for account_id in ("default", "slot2")
-            if account_id not in account_adapters
-        ]
-        for index, adapter in enumerate(resolved_band_adapters, start=1):
-            account_id = str(getattr(adapter, "account_id", "") or "")
-            targets = listings.list_sync_targets(
-                channel_code=ChannelCode.BAND,
-                account_id=account_id,
-                statuses=frozenset(
-                    {ListingStatus.ACTIVE, ListingStatus.RESERVED}
-                ),
-            )
-            try:
-                account_signals = adapter.sync_sold(targets)
-            except Exception as exc:
-                sync_failures.append(
-                    {
-                        "account_id": account_id,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                )
-            else:
-                signals.extend(
-                    signal
-                    for signal in account_signals or ()
-                    if str(getattr(signal, "account_id", "") or "") == account_id
-                )
-            self._emit_progress(
-                progress_callback,
-                index,
-                len(resolved_band_adapters),
-                f"{account_id} 밴드 판매완료 스캔",
-            )
-
-        sku_title_index: dict[str, list[Sku]] = {}
-        for sku in self._load_skus():
-            title = normalize_exact_match_title(sku.title)
-            if title:
-                sku_title_index.setdefault(title, []).append(sku)
-
-        now_iso = self._now().isoformat(timespec="seconds")
-        os_marked_sold: list[str] = []
-        matched_sku_ids: list[str] = []
-        unmatched: list[dict[str, Any]] = []
-        pending_review: list[dict[str, Any]] = []
-        for signal in signals:
-            match = self._match_band_sold_signal(
-                signal,
-                listings=listings,
-                skus=skus,
-                sku_title_index=sku_title_index,
-            )
-            if match is None:
-                unmatched.append(
-                    {
-                        "account_id": str(getattr(signal, "account_id", "") or ""),
-                        "remote_listing_id": str(
-                            getattr(signal, "remote_listing_id", "") or ""
-                        ),
-                        "reason": "OS 재고 매칭 실패",
-                    }
-                )
-                continue
-            sku, band_listing = match
-            confidence = str(getattr(signal, "confidence", "") or "").upper()
-            post_key = str(getattr(signal, "post_key", "") or "").strip()
-            exact_post_match = bool(
-                band_listing is not None
-                and str(getattr(band_listing, "remote_listing_id", "") or "")
-                == str(getattr(signal, "remote_listing_id", "") or "")
-            ) or bool(
-                post_key
-                and post_key == str(getattr(signal, "remote_listing_id", "") or "")
-            )
-            if auto_mode and confidence != "HIGH" and not exact_post_match:
-                pending_review.append({
-                    "sku_id": sku.sku_id,
-                    "account_id": str(getattr(signal, "account_id", "") or ""),
-                    "remote_listing_id": str(getattr(signal, "remote_listing_id", "") or ""),
-                    "reason": "자동 처리 신뢰도 부족 · 수동 확인 필요",
-                })
-                continue
-            matched_sku_ids.append(sku.sku_id)
-            final_price = int(
-                getattr(signal, "final_sold_price_krw", 0)
-                or sku.band_list_price_krw
-                or 0
-            )
-            if sku.state not in {SkuState.SOLD, SkuState.LIQUIDATED}:
-                skus.update_sku(
-                    sku.sku_id,
-                    expected_lock_version=sku.lock_version,
-                    state=SkuState.SOLD,
-                    sold_channel=ChannelCode.BAND,
-                    sold_account_id=str(
-                        getattr(signal, "account_id", "") or "default"
-                    ),
-                    sold_reference_url=getattr(signal, "remote_url", None),
-                    final_sold_price=final_price,
-                    sold_at=now_iso,
-                )
-                os_marked_sold.append(sku.sku_id)
-            if band_listing is not None and (
-                band_listing.listing_status != ListingStatus.SOLD_HERE
-            ):
-                try:
-                    listings.transition_listing(
-                        band_listing.listing_id,
-                        ListingStatus.SOLD_HERE,
-                        expected_from=band_listing.listing_status,
-                        now=now_iso,
-                    )
-                except Exception:
-                    try:
-                        listings.update_listing(
-                            band_listing.listing_id,
-                            error_detail="밴드 판매완료 반영 확인 필요",
-                            now=now_iso,
-                        )
-                    except Exception:
-                        pass
-
-        matched_sku_ids = list(dict.fromkeys(matched_sku_ids))
-        hide = hide_callback or getattr(self, "set_bunjang_hidden_batch", None)
-        if matched_sku_ids and callable(hide):
-            hide_result = hide(matched_sku_ids, hidden=True)
-            bunjang_hidden = list(hide_result.get("changed_sku_ids", ()))
-            bunjang_hide_failed = list(hide_result.get("failed", ()))
-        else:
-            bunjang_hidden = []
-            bunjang_hide_failed = (
-                [{"sku_id": sku_id, "error": "번개장터 숨김 서비스가 연결되지 않았습니다."}
-                 for sku_id in matched_sku_ids]
-                if matched_sku_ids else []
-            )
-        self._emit_progress(
-            progress_callback,
-            len(os_marked_sold),
-            len(matched_sku_ids),
-            "밴드 판매완료 반영 · 번개 숨김",
-        )
-        result: dict[str, Any] = {
-            "band_sold_detected": len(signals),
-            "os_marked_sold": list(dict.fromkeys(os_marked_sold)),
-            "bunjang_hidden": bunjang_hidden,
-            "bunjang_hide_failed": bunjang_hide_failed,
-            "unmatched_signals": unmatched,
-            "pending_review": pending_review,
-        }
-        if sync_failures:
-            result["band_sync_failed"] = sync_failures
-        return result
 
     def reconcile_band_sales_and_delete_bunjang(
         self,
@@ -1712,9 +762,10 @@ class CashflowService:
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Deprecated compatibility alias; this path only hides, never deletes."""
-        del bunjang_adapters
-        return self.reconcile_band_sales_and_hide_bunjang(
+        return reconcile_band_sales_and_delete_bunjang(
+            self,
             band_adapters=band_adapters,
+            bunjang_adapters=bunjang_adapters,
             hide_callback=hide_callback,
             progress_callback=progress_callback,
         )
@@ -3161,13 +2212,65 @@ class CashflowServiceMixin(RuntimeServiceMixin):
 
 
 __all__ = [
+    "BAND_ALLOWED_PRICES",
     "CashflowCandidate",
     "CashflowPolicy",
     "CashflowService",
     "CashflowServiceMixin",
     "SAME_DAY_TAG",
     "URGENT_SALE_NOTICE",
+    "_ACTIVE_CHANNEL_STATUSES",
+    "_BAND_CHANNELED_STATUSES",
+    "_BAND_DAILY_CHECKPOINT",
+    "_BAND_SALE_STATUSES",
+    "_BAND_UNKNOWN_DATE",
+    "_BOTTOM_TOKENS",
+    "_BUNJANG_TITLE_LIMIT",
+    "_CHANNEL_ORDER",
+    "_COAT_TOKENS",
+    "_HEAVY_OUTERWEAR_TOKENS",
+    "_LIGHT_OUTERWEAR_TOKENS",
+    "_LIGHT_TOP_TOKENS",
+    "_MID_TOP_TOKENS",
+    "_NON_TERMINAL_STATES",
+    "_PADDING_TOKENS",
+    "_TIER_LABELS",
+    "_WINTER_TOKENS",
+    "_ai_price_anchor",
+    "_attribute_anchor_int",
+    "_attribute_float",
+    "_attribute_int",
+    "_band_eligibility",
+    "_band_post_title",
+    "_band_price_bounds",
+    "_band_row_date",
+    "_band_row_is_sale",
+    "_bunjang_title_with_same_day_tag",
+    "_candidate_reference_date",
+    "_ceil_1000",
+    "_compute_ai_optimal_price_krw",
     "_compute_band_price_krw",
+    "_date_prefix",
+    "_earliest_band_schedule",
     "_estimate_garment_weight_kg",
+    "_fee_basis_points",
+    "_is_band_padding",
+    "_is_band_padding_or_coat",
+    "_is_excluded_attribute",
+    "_normalize_tier",
+    "_resolve_band_gender",
     "_round_1000",
+    "_round_ratio_krw",
+    "_safe_krw",
+    "_sku_reference_date",
+    "_snap_band_trade_price",
+    "_snap_interval_to_ten",
+    "_snap_minute_to_ten",
+    "emit_progress",
+    "match_band_sold_signal",
+    "pending_band_daily_sync_slot",
+    "reconcile_band_sales_and_delete_bunjang",
+    "reconcile_band_sales_and_hide_bunjang",
+    "signal_identity",
+    "summarize_band_sales_by_date",
 ]
