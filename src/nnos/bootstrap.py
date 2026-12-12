@@ -335,6 +335,34 @@ class NnosRuntime(
                     logger.exception("Failed to persist BAND session verification time")
         return result
 
+    def post_band_winner_mentions(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        account_id: str = "default",
+    ) -> tuple[Any, ...]:
+        """Post confirmed Damine winner comments through the scoped shell bridge."""
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            assert_damine_leader_scope,
+            build_winner_mention_targets,
+        )
+
+        store_profile_id = str(getattr(self, "store_id", "ninety_nine"))
+        assert_damine_leader_scope(store_profile_id, account_id)
+        targets = build_winner_mention_targets(rows)
+        bridge = ShellBandBridge(
+            self.storage,
+            self.db,
+            self.channel_registry,
+            background_mode=self.chrome_background_mode,
+        )
+        return bridge.post_winner_mentions(
+            targets,
+            store_profile_id=store_profile_id,
+            account_id=account_id,
+            background=self.chrome_background_mode,
+        )
+
     def set_chrome_background_mode(self, enabled: bool) -> None:
         """Set the default launch mode on runtime and every registered WebCDP transport."""
         self.chrome_background_mode = bool(enabled)

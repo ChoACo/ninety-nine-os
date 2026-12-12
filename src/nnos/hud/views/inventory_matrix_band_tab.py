@@ -290,6 +290,21 @@ class BandSessionTabMixin:
         """Load permanent BAND sold-URL-to-SKU mappings from the SSOT ledger."""
         return self._repo.confirmed_band_sales_by_url()
 
+    def confirmed_band_winner_rows(self) -> tuple[dict[str, Any], ...]:
+        """Return all currently loaded, confirmed winner rows for safe preview."""
+        confirmed: list[dict[str, Any]] = []
+        for raw_row in self._band_all_rows:
+            row = dict(raw_row)
+            status = str(row.get("status_label") or "")
+            if not (
+                row.get("is_sold")
+                or status in {"낙찰 확정", "판매확정 완료"}
+            ):
+                continue
+            row["confirmed"] = True
+            confirmed.append(row)
+        return tuple(confirmed)
+
     def _apply_confirmed_band_sale(
         self,
         row: Mapping[str, Any],

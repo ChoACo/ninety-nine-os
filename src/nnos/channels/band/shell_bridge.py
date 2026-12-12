@@ -17,6 +17,13 @@ from nnos.channels.band.shell_band.band_jobs import BandJob
 from nnos.channels.band.shell_band.band_permission import set_band_comment_permission
 from nnos.channels.band.shell_band.band_publisher import BandPublisher
 from nnos.channels.band.shell_band.band_sold_scanner import BandSoldScanner
+from nnos.channels.band.shell_band.band_winner_mention import (
+    WinnerMentionResult,
+    WinnerMentionTarget,
+    assert_damine_leader_scope,
+    post_winner_mention_comment,
+    post_winner_mentions_batch,
+)
 from nnos.channels.band.staging_media import BandStagingMedia, cleanup_staging_for_paths
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore, default_secure_store_path
@@ -318,6 +325,60 @@ class ShellBandBridge:
                 else bool(background)
             ),
         )
+
+    def post_winner_mentions(
+        self,
+        targets: Sequence[WinnerMentionTarget],
+        *,
+        store_profile_id: str,
+        account_id: str = "default",
+        background: bool | None = None,
+    ) -> tuple[WinnerMentionResult, ...]:
+        """Post winner comments using only the guarded account's isolated profile."""
+        assert_damine_leader_scope(store_profile_id, account_id)
+        use_background = (
+            bool(getattr(self, "_background_mode", False))
+            if background is None
+            else bool(background)
+        )
+        if not targets:
+            return post_winner_mentions_batch(
+                targets,
+                store_profile_id=store_profile_id,
+                account_id=account_id,
+                background=use_background,
+            )
+
+        from nnos.channels.band.shell_band.band_session import (
+            DEFAULT_BAND_URL,
+            acquire_band_page,
+        )
+
+        account = next(
+            (item for item in self.accounts_store.load() if item.id == account_id), None
+        )
+        if account is None:
+            raise RuntimeError(f"밴드 계정 프로필을 찾을 수 없습니다: {account_id}")
+        session = self.accounts_store.session(account)
+        state = session.open(background=use_background)
+        if not state.get("connected"):
+            raise RuntimeError("밴드 전용 Chrome 연결을 확인하지 못했습니다.")
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            try:
+                page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
+                page.set_default_timeout(15_000)
+                return post_winner_mentions_batch(
+                    targets,
+                    store_profile_id=store_profile_id,
+                    account_id=account_id,
+                    page_poster=lambda target: post_winner_mention_comment(page, target),
+                    background=use_background,
+                )
+            finally:
+                browser.close()
 
     def account_status(self, account_slot: int) -> str:
         """Report the live BAND session or persisted profile-cookie status."""

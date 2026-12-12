@@ -211,6 +211,7 @@ class MissionControlWindow(QMainWindow):
         self._bunjang_task_handler: Callable[[object], None] | None = None
         self._bunjang_task_label = ""
         self._band_permission_task: _RuntimeTask | None = None
+        self._band_winner_mention_task: _RuntimeTask | None = None
         self._db_backup_task: _RuntimeTask | None = None
         self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
@@ -367,6 +368,12 @@ class MissionControlWindow(QMainWindow):
             self.inventory_matrix.band_comment_close_button,
             self.inventory_matrix.band_comment_open_button,
             self.inventory_matrix.band_permission_status_label,
+            winner_rows_provider=self.inventory_matrix.confirmed_band_winner_rows,
+            post_winner_mentions_command=(
+                self._start_band_winner_mentions
+                if runtime is not None
+                else None
+            ),
         )
         self.stack.addWidget(self.dashboard_hub)
         self.stack.addWidget(self.studio)
@@ -1161,6 +1168,50 @@ class MissionControlWindow(QMainWindow):
         )
         task.finished.connect(task.deleteLater)
         task.start()
+
+    def _start_band_winner_mentions(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Run manually confirmed winner comments away from the HUD thread."""
+        if self.store_profile_id != "damine" or self._runtime is None:
+            return
+        if self._band_winner_mention_task is not None:
+            self._show_error("낙찰자 댓글 등록 작업이 이미 실행 중입니다.")
+            return
+        command = getattr(self._runtime, "post_band_winner_mentions", None)
+        if not callable(command):
+            self._show_error("낙찰자 댓글 등록 런타임을 사용할 수 없습니다.")
+            return
+        selected_rows = tuple(dict(row) for row in rows)
+        task = _RuntimeTask(
+            lambda _report: command(selected_rows, account_id="default"),
+            self,
+            "다미네 밴드 낙찰자 댓글 등록 중...",
+        )
+        self._band_winner_mention_task = task
+        task.completed.connect(self._finish_band_winner_mentions)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_band_winner_mentions(
+        self, succeeded: bool, result: object
+    ) -> None:
+        self._band_winner_mention_task = None
+        if not succeeded:
+            self._show_error(f"낙찰자 @멘션 댓글 등록 실패: {result}")
+            return
+        results = tuple(result) if isinstance(result, (tuple, list)) else ()
+        posted = sum(getattr(item, "status", "") == "POSTED" for item in results)
+        failed = sum(getattr(item, "status", "") == "FAILED" for item in results)
+        skipped = sum(getattr(item, "status", "") == "SKIPPED" for item in results)
+        message = (
+            f"다미네 낙찰자 댓글 처리 완료 · 등록 {posted}건 · "
+            f"실패 {failed}건 · 제외 {skipped}건"
+        )
+        if failed:
+            self._show_error(message)
+        else:
+            self.statusBar().showMessage(message, 10_000)
 
     def _finish_damine_band_comment_task(
         self,
