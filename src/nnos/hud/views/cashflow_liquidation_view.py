@@ -150,6 +150,7 @@ class CashflowLiquidationView(QWidget):
         self._service = CashflowService(db)
         self._candidates: list[CashflowCandidate] = []
         self._band_candidates: list[CashflowCandidate] = []
+        self._all_band_candidates: list[CashflowCandidate] = []
         self._candidate_by_id: dict[str, CashflowCandidate] = {}
         self._band_candidate_by_id: dict[str, CashflowCandidate] = {}
         self._price_overrides: dict[str, tuple[int | None, int | None]] = {}
@@ -268,6 +269,10 @@ class CashflowLiquidationView(QWidget):
         self.band_time_edit.setTime(QTime(10, 0))
         self.band_time_edit.timeChanged.connect(self._snap_band_time)
         row.addWidget(self.band_time_edit)
+        self.band_include_unlisted = QCheckBox("번장 미등록 포함")
+        self.band_include_unlisted.setChecked(True)
+        self.band_include_unlisted.toggled.connect(self._apply_band_candidate_filter)
+        row.addWidget(self.band_include_unlisted)
         round_info = QLabel("1회차 최대 60건 · 계정1 30 + 계정2 30")
         round_info.setStyleSheet(f"color: {MUTED};")
         row.addWidget(round_info)
@@ -546,6 +551,10 @@ class CashflowLiquidationView(QWidget):
             self.band_button.setFixedHeight(38)
             self.band_button.clicked.connect(self._run_band_only)
             bar.addWidget(self.band_button)
+            self.band_solo_button = QPushButton("🟢 선택 상품 밴드 단독 직행")
+            self.band_solo_button.setFixedHeight(38)
+            self.band_solo_button.clicked.connect(self._run_band_solo)
+            bar.addWidget(self.band_solo_button)
             self.copy_button = QPushButton("📋 밴드 문구 복사")
             self.copy_button.setFixedHeight(38)
             self.copy_button.clicked.connect(self._copy_band_copy)
@@ -1178,10 +1187,23 @@ class CashflowLiquidationView(QWidget):
     def _set_band_candidates(self, candidates: object) -> None:
         if not isinstance(candidates, Sequence):
             candidates = []
-        self._band_candidates = [
+        self._all_band_candidates = [
             item
             for item in candidates
             if isinstance(item, CashflowCandidate) and item.band_eligible
+        ]
+        self._apply_band_candidate_filter()
+
+    def _apply_band_candidate_filter(self, *_args: object) -> None:
+        include_unlisted = (
+            self.band_include_unlisted.isChecked()
+            if hasattr(self, "band_include_unlisted")
+            else True
+        )
+        self._band_candidates = [
+            item
+            for item in self._all_band_candidates
+            if include_unlisted or "bunjang" in item.active_channels
         ]
         self._band_candidate_by_id = {
             item.sku_id: item for item in self._band_candidates
@@ -1318,6 +1340,32 @@ class CashflowLiquidationView(QWidget):
             ),
             self._finish_band,
             progress_label="밴드 예약 등록 중...",
+            session_context=("band", "default"),
+        )
+
+    def _run_band_solo(self) -> None:
+        runtime = self._require_runtime()
+        if runtime is None:
+            return
+        selected = self.selected_band_candidates()[:60]
+        if not selected:
+            self.status_message.emit("밴드 단독 예약할 상품을 선택해 주세요.")
+            return
+        if not self._confirm(
+            "밴드 단독 예약",
+            f"번개장터 등록 없이 선택 상품 {len(selected):,}건을 밴드 예약합니다.\n계속할까요?",
+        ):
+            return
+        command = getattr(runtime, "enqueue_band_solo_reservations", None)
+        if not callable(command):
+            self.status_message.emit("밴드 단독 예약 서비스가 연결되지 않았습니다.")
+            return
+        ids = [item.sku_id for item in selected]
+        self._start_task(
+            "밴드 단독 예약 중...",
+            lambda report: command(ids, progress_callback=report),
+            self._finish_band,
+            progress_label="번장 미등록 포함 · 밴드 단독 직행 예약 중...",
             session_context=("band", "default"),
         )
 
@@ -1517,6 +1565,7 @@ class CashflowLiquidationView(QWidget):
             self.band_daily_button,
             self.bunjang_button,
             self.band_button,
+            self.band_solo_button,
             self.restore_button,
             self.copy_button,
             self.refresh_button,

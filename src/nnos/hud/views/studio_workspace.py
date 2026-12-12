@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from typing import cast
+from typing import Any, cast
 
 from PyQt6.QtCore import (
     QItemSelectionModel,
@@ -711,6 +711,7 @@ class StudioWorkspace(QWidget):
         delete_bunjang_remote_command: DeleteBunjangRemoteCommand | None = None,
         record_sale_outcome_command: RecordSaleOutcomeCommand | None = None,
         show_vton_controls: bool = False,
+        band_solo_publish_command: Callable[[Sequence[str]], dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(640)
@@ -735,6 +736,7 @@ class StudioWorkspace(QWidget):
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
         self._record_sale_outcome_command = record_sale_outcome_command
+        self._band_solo_publish_command = band_solo_publish_command
         self._show_vton_controls = show_vton_controls
         self._thumbnail_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._sku_progress_lock = Lock()
@@ -1178,6 +1180,11 @@ class StudioWorkspace(QWidget):
         self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
         self._job_buttons.append(self.bunjang_all_button)
         actions.addWidget(self.bunjang_all_button, 1, 1)
+        self.band_solo_publish_button = QPushButton("🟢 밴드 단독 예약")
+        self.band_solo_publish_button.setProperty("variant", "primary")
+        self.band_solo_publish_button.clicked.connect(self._publish_band_solo_selected)
+        self._job_buttons.append(self.band_solo_publish_button)
+        actions.addWidget(self.band_solo_publish_button, 2, 0, 1, 2)
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
@@ -2437,6 +2444,52 @@ class StudioWorkspace(QWidget):
 
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
+
+    def _publish_band_solo_selected(self) -> None:
+        sku_ids = tuple(self._selected_sku_ids())
+        if not sku_ids:
+            self.status_message.emit("밴드 단독 예약할 상품을 선택하세요.")
+            return
+        command = self._band_solo_publish_command
+        if command is None:
+            self.status_message.emit("밴드 단독 예약 서비스가 연결되지 않았습니다.")
+            return
+
+        def operation(progress: ProgressReporter) -> object:
+            progress(0, len(sku_ids), "번장 등록 없이 밴드 단독 예약 중...")
+            result = command(sku_ids)
+            progress(len(sku_ids), len(sku_ids), "밴드 단독 예약 결과 확인")
+            return result
+
+        def finish(result: object) -> None:
+            if not isinstance(result, dict):
+                self.status_message.emit("밴드 단독 예약 결과를 확인할 수 없습니다.")
+                return
+            shell_result = result.get("shell_band")
+            succeeded = (
+                int(shell_result.get("queued_count", 0))
+                if isinstance(shell_result, dict)
+                else int(result.get("queued_count", 0) or 0)
+            )
+            skipped = (
+                int(result.get("skipped_count", 0) or 0)
+                + int(result.get("blocked_count", 0) or 0)
+                + int(result.get("skipped_ineligible_count", 0) or 0)
+                + len(result.get("already_channeled", ()))
+            )
+            failed = int(result.get("failed_count", 0) or 0)
+            self.skus_changed.emit(sku_ids)
+            self.refresh()
+            self.status_message.emit(
+                f"밴드 단독 예약 완료 · 예약 성공 {succeeded}건 · "
+                f"스킵 {skipped}건 · 실패 {failed}건"
+            )
+
+        self._start_background_task(
+            f"선택 상품 {len(sku_ids)}건 밴드 단독 예약 중...",
+            operation,
+            finish,
+        )
 
     def _publish_bunjang(self, sku_ids: Sequence[str], *, all_items: bool) -> None:
         ready_ids = self._ready_bunjang_ids(sku_ids)

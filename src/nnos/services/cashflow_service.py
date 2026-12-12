@@ -679,7 +679,14 @@ class CashflowService:
         for sku in skus:
             if not str(sku.title or "").strip():
                 continue
-            if int(sku.base_list_price_krw or 0) <= 0:
+            has_band_price = int(sku.band_list_price_krw or 0) > 0
+            has_base_price = int(sku.base_list_price_krw or 0) > 0
+            if (
+                not has_band_price
+                and not has_base_price
+                and sku.state is not SkuState.ANALYZED
+                and sku.attributes.get("band_only") is not True
+            ):
                 continue
             candidate = self._build_candidate(
                 sku,
@@ -1201,6 +1208,7 @@ class CashflowService:
         now_kst: datetime | None = None,
         direct_shell: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        allow_excluded: bool = False,
     ) -> dict[str, Any]:
         active_policy = policy or CashflowPolicy()
         now = (now_kst or self._now())
@@ -1299,7 +1307,7 @@ class CashflowService:
                         {"sku_id": candidate.sku_id, "error": "SKU를 찾을 수 없습니다."}
                     )
                     continue
-                if self._sku_is_excluded(sku, cutoff):
+                if not allow_excluded and self._sku_is_excluded(sku, cutoff):
                     blocked.append(
                         {
                             "sku_id": sku.sku_id,
@@ -1467,6 +1475,144 @@ class CashflowService:
             "last_scheduled_kst": last_scheduled,
             "queued": queued,
         }
+
+    def _prepare_band_solo_candidates(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        band_price_override_krw: int | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> tuple[list[CashflowCandidate], list[dict[str, str]], list[dict[str, str]]]:
+        """Mark eligible ledger SKUs as BAND-only and prepare queue candidates."""
+        if band_price_override_krw is not None and (
+            isinstance(band_price_override_krw, bool)
+            or not isinstance(band_price_override_krw, int)
+            or band_price_override_krw <= 0
+        ):
+            raise ValueError("밴드 예약가는 양의 정수 KRW여야 합니다.")
+
+        requested_ids = tuple(dict.fromkeys(str(value).strip() for value in sku_ids))
+        requested_ids = tuple(value for value in requested_ids if value)
+        skus = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        now = self._now()
+        policy = CashflowPolicy(exclude_new_sourcing=False)
+        channels = self._active_channels_for(requested_ids)
+        candidates: list[CashflowCandidate] = []
+        skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+
+        for index, sku_id in enumerate(requested_ids, start=1):
+            self._emit_progress(
+                progress_callback, index, len(requested_ids), "밴드 단독 상품 확인"
+            )
+            sku = skus.get_sku(sku_id)
+            if sku is None:
+                failed.append({"sku_id": sku_id, "error": "SKU를 찾을 수 없습니다."})
+                continue
+            if sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                skipped.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": f"{sku.state.value} 상품은 예약할 수 없습니다.",
+                    }
+                )
+                continue
+
+            active_bunjang = any(
+                listing.channel_code is ChannelCode.BUNJANG
+                and listing.listing_status is ListingStatus.ACTIVE
+                for listing in listings.list_for_sku(sku_id)
+            )
+            price_source = (
+                band_price_override_krw
+                if band_price_override_krw is not None
+                else (
+                    sku.band_list_price_krw
+                    if sku.band_list_price_krw > 0
+                    else sku.base_list_price_krw
+                )
+            )
+            band_price = (
+                int(band_price_override_krw)
+                if band_price_override_krw is not None
+                else max(10_000, int(price_source or 10_000))
+            )
+            attributes = dict(sku.attributes)
+            attributes["band_only"] = not active_bunjang
+            try:
+                skus.update_sku(
+                    sku_id,
+                    expected_lock_version=sku.lock_version,
+                    attributes=attributes,
+                    band_list_price_krw=band_price,
+                )
+            except Exception as exc:
+                failed.append(
+                    {"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"}
+                )
+                continue
+
+            updated_sku = skus.get_sku(sku_id)
+            if updated_sku is None:
+                failed.append({"sku_id": sku_id, "error": "SKU를 다시 읽지 못했습니다."})
+                continue
+            # Solo publishing is an explicit user action: ordinary cashflow tier,
+            # sourcing-cutoff, and manual-exclusion filters do not apply here.
+            candidate_sku = updated_sku
+            if _is_excluded_attribute(candidate_sku.attributes.get("cashflow_excluded")):
+                candidate_sku = replace(
+                    candidate_sku,
+                    attributes={**candidate_sku.attributes, "cashflow_excluded": False},
+                )
+            candidate = self._build_candidate(
+                candidate_sku,
+                policy,
+                now,
+                None,
+                active_channels=channels.get(sku_id, ()),
+            )
+            if candidate is None:
+                failed.append({"sku_id": sku_id, "error": "밴드 예약 후보를 만들 수 없습니다."})
+                continue
+            candidates.append(
+                replace(
+                    candidate,
+                    band_eligible=True,
+                    band_ineligible_reason="",
+                    recommended_band_price_krw=band_price,
+                )
+            )
+        return candidates, skipped, failed
+
+    def enqueue_band_solo_reservations(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        band_price_override_krw: int | None = None,
+        direct_shell: bool = True,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Queue ledger products directly to BAND without requiring Bunjang."""
+        candidates, skipped, preparation_failures = self._prepare_band_solo_candidates(
+            sku_ids,
+            band_price_override_krw=band_price_override_krw,
+            progress_callback=progress_callback,
+        )
+        result = self.enqueue_band_channeling_reservations(
+            candidates,
+            mode="SHELL",
+            allow_below_floor=True,
+            policy=CashflowPolicy(exclude_new_sourcing=False),
+            direct_shell=direct_shell,
+            progress_callback=progress_callback,
+            allow_excluded=True,
+        )
+        result["failed"].extend(preparation_failures)
+        result["failed_count"] += len(preparation_failures)
+        result["skipped"] = skipped
+        result["skipped_count"] = len(skipped)
+        return result
 
     def build_band_copy_text(
         self,
@@ -2036,7 +2182,9 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         mode: str = "SHELL",
         allow_below_floor: bool = False,
         policy: CashflowPolicy | None = None,
+        direct_shell: bool = True,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        allow_excluded: bool = False,
     ) -> dict[str, Any]:
         try:
             from nnos.channels.band.shell_bridge import ShellBandBridge
@@ -2055,13 +2203,15 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         except (ImportError, AttributeError, TypeError, OSError):
             account_ids = set()
             bridge = None
-        if bridge is None or account_ids != {"default", "slot2"}:
+        if not direct_shell or bridge is None or account_ids != {"default", "slot2"}:
             return CashflowService(self.db).enqueue_band_channeling_reservations(
                 items,
                 mode=mode,
                 allow_below_floor=allow_below_floor,
                 policy=policy,
+                direct_shell=False,
                 progress_callback=progress_callback,
+                allow_excluded=allow_excluded,
             )
         result = CashflowService(self.db).enqueue_band_channeling_reservations(
             items,
@@ -2070,6 +2220,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             policy=policy,
             direct_shell=True,
             progress_callback=progress_callback,
+            allow_excluded=allow_excluded,
         )
         shell_result = bridge.publish_cashflow_reservations(
             result.get("queued", ()),
@@ -2087,6 +2238,36 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         result["shell_band_direct"] = True
         result["failed_count"] += int(shell_result.get("failed_count", 0))
         result["failed"].extend(shell_result.get("failed", ()))
+        return result
+
+    def enqueue_band_solo_reservations(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        band_price_override_krw: int | None = None,
+        direct_shell: bool = True,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare ledger SKUs for BAND-only publishing, then use the shared pipeline."""
+        service = CashflowService(self.db)
+        candidates, skipped, preparation_failures = service._prepare_band_solo_candidates(
+            sku_ids,
+            band_price_override_krw=band_price_override_krw,
+            progress_callback=progress_callback,
+        )
+        result = self.enqueue_band_channeling_reservations(
+            candidates,
+            mode="SHELL",
+            allow_below_floor=True,
+            policy=CashflowPolicy(exclude_new_sourcing=False),
+            direct_shell=direct_shell,
+            progress_callback=progress_callback,
+            allow_excluded=True,
+        )
+        result["failed"].extend(preparation_failures)
+        result["failed_count"] += len(preparation_failures)
+        result["skipped"] = skipped
+        result["skipped_count"] = len(skipped)
         return result
 
     def execute_full_cashflow_channeling(

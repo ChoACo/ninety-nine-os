@@ -283,6 +283,9 @@ class MissionControlWindow(QMainWindow):
             record_sale_outcome_command=(
                 runtime.record_manual_sale_outcome if runtime is not None else None
             ),
+            band_solo_publish_command=(
+                runtime.enqueue_band_solo_reservations if runtime is not None else None
+            ),
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
