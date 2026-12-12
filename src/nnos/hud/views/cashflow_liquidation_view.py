@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, GOLD, MUTED, SUCCESS
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
 from nnos.services.cashflow_service import (
     CashflowCandidate,
     CashflowPolicy,
@@ -142,6 +143,7 @@ class CashflowLiquidationView(QWidget):
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._db = db
+        self._repo = InventoryMatrixRepository(db)
         self._runtime = runtime
         self._service = CashflowService(db)
         self._candidates: list[CashflowCandidate] = []
@@ -377,12 +379,7 @@ class CashflowLiquidationView(QWidget):
         return card
 
     def _refresh_band_daily_badge(self) -> None:
-        with self._db.read_connection() as conn:
-            row = conn.execute(
-                "SELECT last_succeeded_at FROM scheduler_checkpoints WHERE task_key = ?;",
-                ("band_daily_sync_2130",),
-            ).fetchone()
-        value = str(row["last_succeeded_at"] or "") if row else ""
+        value = self._repo.get_band_daily_last_succeeded_at()
         badge = f"최근 완료: {value[:16].replace('T', ' ')}" if value else "최근 완료: 기록 없음"
         self.band_daily_badge.setText(badge)
 

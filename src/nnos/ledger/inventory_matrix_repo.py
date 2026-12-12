@@ -1,4 +1,4 @@
-"""Paginated read model for Bunjang inventory management."""
+"""Ledger repository for inventory matrix, BAND reconciliation, and liquidation reads."""
 
 from __future__ import annotations
 
@@ -46,6 +46,43 @@ class InventoryMatrixRow:
         if self.views is None or self.age_days is None:
             return None
         return self.views / max(1, self.age_days)
+
+
+@dataclass(frozen=True, slots=True)
+class BandScanPost:
+    """One own BAND post consumed by the sold-scan tab."""
+
+    post_uid: str
+    post_url: str
+    account_id: str
+    body_text: str
+    brand: str
+    size: str
+    list_price_krw: int
+    comment_count: int
+    comments_summary: str
+    is_sold: int
+    sold_price_krw: int | None
+    unsold_reason: str
+    posted_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class BandScanSku:
+    """One inventory SKU that a BAND post may still be matched against."""
+
+    sku_id: str
+    title: str
+    brand: str
+    size: str
+
+
+@dataclass(frozen=True, slots=True)
+class BandScanRows:
+    """Snapshot of own BAND posts and open SKUs for the sold-scan tab."""
+
+    posts: tuple[BandScanPost, ...]
+    skus: tuple[BandScanSku, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +196,11 @@ def _sort_expressions(sort_by: str, today: date) -> tuple[str, ...]:
     return tuple(expressions)
 
 
+def band_post_url_key(post_url: object) -> str:
+    """Normalize a BAND post URL so stored sold references and scan rows match."""
+    return str(post_url or "").strip().split("#", 1)[0].rstrip("/")
+
+
 def _as_object(value: object) -> dict[str, Any]:
     try:
         decoded = json.loads(str(value or "{}"))
@@ -196,7 +238,7 @@ def _date_value(value: object) -> date | None:
 
 
 class InventoryMatrixRepository:
-    """Fetch filtered matrix pages and total counts without per-SKU lookups."""
+    """Fetch matrix projections and BAND reconciliation data without per-SKU lookups."""
 
     def __init__(self, db: LedgerDatabase) -> None:
         self._db = db
@@ -539,11 +581,306 @@ class InventoryMatrixRepository:
             )
         return result, total
 
+    def get_band_daily_last_succeeded_at(self) -> str:
+        """Return the cashflow HUD's last Band daily-sync success timestamp."""
+        with self._db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT last_succeeded_at FROM scheduler_checkpoints WHERE task_key = ?;",
+                ("band_daily_sync_2130",),
+            ).fetchone()
+        return str(row["last_succeeded_at"] or "") if row else ""
+
+    def list_sold_reconcile_rows(self) -> list[dict[str, Any]]:
+        """Return terminal/hidden SKUs plus confirmed Band-only sales for reconciliation."""
+        with self._db.read_connection() as conn:
+            sku_rows = conn.execute(
+                """
+                SELECT s.sku_id, s.title, s.brand, s.state, s.sold_channel,
+                       s.final_sold_price, s.sold_at, s.attributes_json,
+                       EXISTS (
+                           SELECT 1
+                           FROM channel_listings AS hidden_listing
+                           WHERE hidden_listing.sku_id = s.sku_id
+                             AND hidden_listing.channel_code = 'bunjang'
+                             AND hidden_listing.listing_status = 'DELISTED'
+                       ) AS has_bunjang_hidden
+                FROM skus AS s
+                WHERE s.state IN ('SOLD', 'LIQUIDATED')
+                   OR EXISTS (
+                       SELECT 1
+                       FROM channel_listings AS hidden_listing
+                       WHERE hidden_listing.sku_id = s.sku_id
+                         AND hidden_listing.channel_code = 'bunjang'
+                         AND hidden_listing.listing_status = 'DELISTED'
+                   );
+                """
+            ).fetchall()
+            listing_rows = conn.execute(
+                """
+                SELECT sku_id, remote_listing_id, listing_status,
+                       listed_price_krw, updated_at, listing_id
+                FROM channel_listings
+                WHERE channel_code = 'bunjang'
+                ORDER BY sku_id ASC, updated_at DESC, listing_id DESC;
+                """
+            ).fetchall()
+            band_only_rows = conn.execute(
+                """
+                SELECT post_url, body_text, brand, list_price_krw,
+                       sold_price_krw, posted_at
+                FROM band_market_posts
+                WHERE is_own_post = 1
+                  AND unsold_reason = 'CONFIRMED_BAND_ONLY'
+                ORDER BY posted_at DESC, post_url ASC;
+                """
+            ).fetchall()
+
+        latest_listing: dict[str, Any] = {}
+        for listing in listing_rows:
+            latest_listing.setdefault(str(listing["sku_id"]), listing)
+
+        result: list[dict[str, Any]] = []
+        for row in sku_rows:
+            sku_id = str(row["sku_id"] or "")
+            state = str(row["state"] or "")
+            sold_channel = str(row["sold_channel"] or "").casefold()
+            is_sold = state in {"SOLD", "LIQUIDATED"}
+            listing = latest_listing.get(sku_id)
+            listing_status = str(listing["listing_status"] or "") if listing else ""
+            remote_listing_id = str(listing["remote_listing_id"] or "") if listing else ""
+            listed_price = listing["listed_price_krw"] if listing else None
+            attributes = _as_object(row["attributes_json"])
+            bunjang_pid = remote_listing_id or str(attributes.get("bunjang_pid") or "")
+
+            if is_sold:
+                if sold_channel == "band" and listing_status == "ACTIVE":
+                    reconcile_code = "BAND_SOLD_BJ_ACTIVE"
+                    reconcile_label = "⚠️ 번장 숨김 필요"
+                elif sold_channel == "band" and listing_status == "DELISTED":
+                    reconcile_code = "OK_BAND_HIDDEN"
+                    reconcile_label = "정상 (밴드판매·번장숨김)"
+                elif sold_channel == "bunjang":
+                    reconcile_code = "OK_BJ_SOLD"
+                    reconcile_label = "정상 (번장 판매)"
+                elif not listing_status:
+                    reconcile_code = "OK_NO_BJ"
+                    reconcile_label = "정상 (번장 미등록)"
+                else:
+                    reconcile_code = "OK_OTHER"
+                    reconcile_label = "정상 (판매완료)"
+            else:
+                reconcile_code = "BJ_HIDDEN_UNSOLD"
+                reconcile_label = "⚠️ 판매기록 없는 숨김"
+
+            if sold_channel == "band":
+                sales_platform_key = "band"
+                sales_platform = "네이버밴드"
+            elif sold_channel == "bunjang":
+                sales_platform_key = "bunjang"
+                sales_platform = "번개장터"
+            else:
+                sales_platform_key = "other"
+                sales_platform = "기타·미판매"
+
+            result.append(
+                {
+                    "sku_id": sku_id,
+                    "title": str(row["title"] or ""),
+                    "brand": str(row["brand"] or ""),
+                    "state": state,
+                    "is_sold": is_sold,
+                    "sold_channel": sold_channel,
+                    "sales_platform_key": sales_platform_key,
+                    "sales_platform": sales_platform,
+                    "final_sold_price": row["final_sold_price"],
+                    "sold_at": str(row["sold_at"] or ""),
+                    "bunjang_pid": bunjang_pid,
+                    "bunjang_status": listing_status,
+                    "bunjang_listed_price_krw": listed_price,
+                    "bunjang_hidden": bool(row["has_bunjang_hidden"]),
+                    "reconcile_code": reconcile_code,
+                    "reconcile_label": reconcile_label,
+                }
+            )
+        for row in band_only_rows:
+            body_text = str(row["body_text"] or "")
+            title = next(
+                (line.strip() for line in body_text.splitlines() if line.strip()),
+                "",
+            )
+            result.append(
+                {
+                    "sku_id": "",
+                    "title": title,
+                    "brand": str(row["brand"] or ""),
+                    "state": "SOLD",
+                    "is_sold": True,
+                    "sold_channel": "band",
+                    "sales_platform_key": "band",
+                    "sales_platform": "네이버밴드 (단독)",
+                    "final_sold_price": row["sold_price_krw"]
+                    if row["sold_price_krw"] is not None
+                    else row["list_price_krw"],
+                    "sold_at": str(row["posted_at"] or ""),
+                    "bunjang_pid": "",
+                    "bunjang_status": "미등록",
+                    "bunjang_listed_price_krw": None,
+                    "bunjang_hidden": False,
+                    "reconcile_code": "OK_BAND_ONLY",
+                    "reconcile_label": "정상 (밴드 단독)",
+                    "post_url": str(row["post_url"] or ""),
+                }
+            )
+        return result
+
+    def confirmed_band_sales_by_url(self) -> dict[str, dict[str, Any]]:
+        """Load permanent BAND sold-URL-to-SKU mappings from the ledger."""
+        confirmed: dict[str, dict[str, Any]] = {}
+        try:
+            with self._db.read_connection() as conn:
+                sold_rows = conn.execute(
+                    """
+                    SELECT sku_id, title, final_sold_price,
+                           sold_reference_url, sold_at
+                    FROM skus
+                    WHERE state IN ('SOLD', 'LIQUIDATED')
+                      AND LOWER(COALESCE(sold_channel, '')) = 'band'
+                      AND COALESCE(sold_reference_url, '') != '';
+                    """
+                ).fetchall()
+                listing_rows = conn.execute(
+                    """
+                    SELECT s.sku_id, s.title, s.final_sold_price,
+                           l.remote_url AS sold_reference_url, s.sold_at
+                    FROM channel_listings AS l
+                    JOIN skus AS s ON s.sku_id = l.sku_id
+                    WHERE l.channel_code = 'band'
+                      AND l.listing_status = 'SOLD_HERE'
+                      AND COALESCE(l.remote_url, '') != '';
+                    """
+                ).fetchall()
+        except Exception:
+            return confirmed
+
+        for row in sold_rows:
+            url = band_post_url_key(row["sold_reference_url"])
+            if url:
+                confirmed[url] = {
+                    "sku_id": str(row["sku_id"] or ""),
+                    "title": str(row["title"] or ""),
+                    "final_sold_price": row["final_sold_price"],
+                    "sold_reference_url": str(row["sold_reference_url"] or ""),
+                    "sold_at": str(row["sold_at"] or ""),
+                }
+        for row in listing_rows:
+            url = band_post_url_key(row["sold_reference_url"])
+            if url:
+                confirmed.setdefault(
+                    url,
+                    {
+                        "sku_id": str(row["sku_id"] or ""),
+                        "title": str(row["title"] or ""),
+                        "final_sold_price": row["final_sold_price"],
+                        "sold_reference_url": str(row["sold_reference_url"] or ""),
+                        "sold_at": str(row["sold_at"] or ""),
+                    },
+                )
+        return confirmed
+
+    def load_band_scan_rows(
+        self,
+        *,
+        post_limit: int = 500,
+        sku_limit: int = 3000,
+    ) -> BandScanRows:
+        """Return own BAND posts and open SKUs used by the sold-scan tab."""
+        with self._db.read_connection() as conn:
+            posts = conn.execute(
+                """
+                SELECT post_uid, post_url, account_id, body_text, brand, size,
+                       list_price_krw, comment_count, comments_summary,
+                       is_sold, sold_price_krw, unsold_reason, posted_at
+                FROM band_market_posts
+                WHERE is_own_post = 1
+                ORDER BY posted_at DESC, post_uid ASC
+                LIMIT ?;
+                """,
+                (int(post_limit),),
+            ).fetchall()
+            sku_rows = conn.execute(
+                """
+                SELECT sku_id, title, brand, size
+                FROM skus
+                WHERE state NOT IN ('SOLD', 'LIQUIDATED')
+                ORDER BY updated_at DESC
+                LIMIT ?;
+                """,
+                (int(sku_limit),),
+            ).fetchall()
+        return BandScanRows(
+            posts=tuple(_band_scan_post_from_row(row) for row in posts),
+            skus=tuple(_band_scan_sku_from_row(row) for row in sku_rows),
+        )
+
+    def confirm_band_solo_sales(self, entries: Sequence[tuple[str, int]]) -> int:
+        """Persist Band-only sale confirmations and return the number applied."""
+        values = [
+            (int(sold_price), str(post_url)) for post_url, sold_price in entries
+        ]
+        if not values:
+            return 0
+        with self._db.write_transaction() as conn:
+            for sold_price, post_url in values:
+                conn.execute(
+                    """
+                    UPDATE band_market_posts
+                    SET is_sold = 1,
+                        sold_price_krw = COALESCE(NULLIF(?, 0), list_price_krw),
+                        unsold_reason = 'CONFIRMED_BAND_ONLY'
+                    WHERE post_url = ? AND is_own_post = 1;
+                    """,
+                    (sold_price, post_url),
+                )
+        return len(values)
+
+
+def _band_scan_post_from_row(row: Any) -> BandScanPost:
+    return BandScanPost(
+        post_uid=str(row["post_uid"] or ""),
+        post_url=str(row["post_url"] or ""),
+        account_id=str(row["account_id"] or ""),
+        body_text=str(row["body_text"] or ""),
+        brand=str(row["brand"] or ""),
+        size=str(row["size"] or ""),
+        list_price_krw=int(row["list_price_krw"] or 0),
+        comment_count=int(row["comment_count"] or 0),
+        comments_summary=str(row["comments_summary"] or ""),
+        is_sold=int(row["is_sold"] or 0),
+        sold_price_krw=(
+            int(row["sold_price_krw"]) if row["sold_price_krw"] is not None else None
+        ),
+        unsold_reason=str(row["unsold_reason"] or ""),
+        posted_at=str(row["posted_at"] or ""),
+    )
+
+
+def _band_scan_sku_from_row(row: Any) -> BandScanSku:
+    return BandScanSku(
+        sku_id=str(row["sku_id"] or ""),
+        title=str(row["title"] or ""),
+        brand=str(row["brand"] or ""),
+        size=str(row["size"] or ""),
+    )
+
 
 __all__ = [
     "PAGE_SIZE",
     "SortDirection",
+    "BandScanPost",
+    "BandScanRows",
+    "BandScanSku",
     "InventoryMatrixFilters",
     "InventoryMatrixRepository",
     "InventoryMatrixRow",
+    "band_post_url_key",
 ]
