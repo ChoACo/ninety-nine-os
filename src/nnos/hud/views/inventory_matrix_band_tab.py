@@ -12,11 +12,14 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -115,6 +118,9 @@ class BandSessionTabMixin:
             self._confirm_selected_band_sales
         )
         controls.addWidget(self.band_confirm_sold_button)
+        self.band_settlement_button = QPushButton("📦 합배송 정산표")
+        self.band_settlement_button.clicked.connect(self._show_band_settlement)
+        controls.addWidget(self.band_settlement_button)
         self.band_refresh_button = QPushButton("🔄 새로고침")
         self.band_refresh_button.clicked.connect(self._refresh_band_sold_table)
         controls.addWidget(self.band_refresh_button)
@@ -374,6 +380,8 @@ class BandSessionTabMixin:
                     "size": post.size,
                     "comment_count": comment_count,
                     "winning_or_last_comment": signal.winning_or_last_comment,
+                    "comments_summary": post.comments_summary,
+                    "post_uid": post.post_uid,
                     "post_url": post.post_url,
                     "matched_sku_id": matched_sku_id,
                     "matched_sku_title": sku_titles.get(matched_sku_id, ""),
@@ -677,6 +685,105 @@ class BandSessionTabMixin:
         else:
             self._band_date_filter = ""
             self._apply_band_filters()
+
+    def _show_band_settlement(self) -> None:
+        """Show and copy settlements for confirmed rows currently on screen."""
+        from PyQt6.QtWidgets import QApplication
+
+        from nnos.services.band_settlement_service import (
+            build_buyer_settlement_groups,
+            build_settlement_summary_text,
+        )
+
+        visible_rows: list[dict[str, Any]] = []
+        for index in range(self.band_sold_table.rowCount()):
+            item = self.band_sold_table.item(index, 0)
+            row_data = item.data(Qt.ItemDataRole.UserRole + 3) if item else None
+            if not isinstance(row_data, Mapping):
+                continue
+            row = dict(row_data)
+            status = str(row.get("status_label") or "")
+            # A displayed auction winner is confirmed for settlement, even when
+            # it has not yet been persisted as is_sold in the ledger.
+            row["confirmed"] = bool(
+                row.get("is_sold") or status in {"낙찰 확정", "판매확정 완료"}
+            )
+            visible_rows.append(row)
+
+        profile_name = "다미네옷가게" if self.store_profile_id == "damine" else "나인티나인"
+        groups = build_buyer_settlement_groups(
+            visible_rows,
+            store_name=profile_name,
+        )
+        if not groups:
+            QMessageBox.information(self, "합배송 정산표", "현재 표시된 확정 판매가 없습니다.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("밴드 낙찰자별 합배송 정산표")
+        dialog.resize(760, 620)
+        layout = QVBoxLayout(dialog)
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        content = QWidget(scroll)
+        content_layout = QVBoxLayout(content)
+        for group in groups:
+            box = QGroupBox(f"@{group.buyer_nickname} · {group.item_count}건", content)
+            box_layout = QVBoxLayout(box)
+            totals = QLabel(
+                f"상품 합계 ₩{group.subtotal_krw:,} · "
+                f"배송비 ₩{group.shipping_fee_krw:,} · "
+                f"총 입금액 ₩{group.total_krw:,}"
+            )
+            box_layout.addWidget(totals)
+            table = QTableWidget(len(group.items), 3, box)
+            table.setHorizontalHeaderLabels(("상품", "단가", "게시일"))
+            table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            table.setMaximumHeight(min(150, 34 + 30 * len(group.items)))
+            for row_index, item in enumerate(group.items):
+                table.setItem(row_index, 0, QTableWidgetItem(item.title))
+                table.setItem(row_index, 1, QTableWidgetItem(f"₩{item.sold_price_krw:,}"))
+                table.setItem(row_index, 2, QTableWidgetItem(item.posted_date or "—"))
+            table.horizontalHeader().setStretchLastSection(True)
+            box_layout.addWidget(table)
+            copy_button = QPushButton("안내문 복사", box)
+            copy_status = QLabel("")
+            copy_row = QHBoxLayout()
+            copy_row.addWidget(copy_button)
+            copy_row.addWidget(copy_status)
+            copy_row.addStretch(1)
+            box_layout.addLayout(copy_row)
+
+            def copy_notice(
+                notice: str = group.notice_text,
+                status_label: QLabel = copy_status,
+            ) -> None:
+                QApplication.clipboard().setText(notice)
+                status_label.setText("복사 완료")
+
+            copy_button.clicked.connect(copy_notice)
+            content_layout.addWidget(box)
+        content_layout.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+
+        footer = QHBoxLayout()
+        copy_all = QPushButton("전체 정산표 복사", dialog)
+        summary_status = QLabel("")
+
+        def copy_summary() -> None:
+            QApplication.clipboard().setText(build_settlement_summary_text(groups))
+            summary_status.setText("복사 완료")
+
+        copy_all.clicked.connect(copy_summary)
+        footer.addWidget(copy_all)
+        footer.addWidget(summary_status)
+        footer.addStretch(1)
+        close_button = QPushButton("닫기", dialog)
+        close_button.clicked.connect(dialog.accept)
+        footer.addWidget(close_button)
+        layout.addLayout(footer)
+        dialog.exec()
 
     def _apply_band_scan_result(self, result: object) -> None:
         raw_rows: object = None
