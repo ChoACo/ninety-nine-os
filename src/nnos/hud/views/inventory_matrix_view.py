@@ -730,6 +730,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "band_scan_button",
             "band_confirm_sold_button",
             "band_refresh_button",
+            "sold_reconcile_cross_channel_button",
         ):
             button = getattr(self, name, None)
             if button is not None:
@@ -977,6 +978,17 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
     @staticmethod
     def _result_summary(result: object) -> str:
         if isinstance(result, dict):
+            if result.get("cross_channel_reconcile") is True:
+                return (
+                    "교차 정리 완료 · 예약 취소 "
+                    f"{int(result.get('cancelled_queue_count', 0) or 0):,}건 · "
+                    "댓글 0개 삭제 "
+                    f"{int(result.get('deleted_zero_comment_post_count', 0) or 0):,}건 · "
+                    "⚠️ 이중판매 경고 "
+                    f"{int(result.get('flagged_double_sale_warning_count', 0) or 0):,}건 · "
+                    f"미노출 {int(result.get('no_band_exposure_count', 0) or 0):,}건 · "
+                    f"실패 {int(result.get('failed_count', 0) or 0):,}건"
+                )
             matched_count = result.get("matched_count")
             scanned_rows = result.get("scanned_rows")
             if isinstance(matched_count, int) and isinstance(scanned_rows, int):

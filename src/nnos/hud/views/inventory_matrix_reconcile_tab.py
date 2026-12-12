@@ -50,12 +50,14 @@ class SoldReconcileTabMixin:
             "SOLD",
             "BAND_SOLD_BJ_ACTIVE",
             "BJ_HIDDEN_UNSOLD",
+            "DOUBLE_SALE_WARNING",
             "ALL",
         )
         filter_labels = {
             "SOLD": "전체 판매완료",
             "BAND_SOLD_BJ_ACTIVE": "⚠️ 밴드판매 · 번장 노출중",
             "BJ_HIDDEN_UNSOLD": "⚠️ 번장숨김 · 판매기록 없음",
+            "DOUBLE_SALE_WARNING": "⚠️ 경고: 이중판매",
             "ALL": "전체 대조",
         }
         for button_id, filter_value in enumerate(self._sold_reconcile_filter_values):
@@ -162,6 +164,13 @@ class SoldReconcileTabMixin:
             lambda: self._run_sale(self._selected_sold_reconcile_ids())
         )
         action_bar.addWidget(self.sold_reconcile_sale_button)
+        self.sold_reconcile_cross_channel_button = QPushButton(
+            "번장 판매 → 밴드 교차 정리"
+        )
+        self.sold_reconcile_cross_channel_button.clicked.connect(
+            self._run_bunjang_sold_band_reconcile
+        )
+        action_bar.addWidget(self.sold_reconcile_cross_channel_button)
         action_bar.addStretch(1)
         layout.addLayout(action_bar)
         return tab
@@ -218,6 +227,10 @@ class SoldReconcileTabMixin:
                 row["reconcile_code"] == "BJ_HIDDEN_UNSOLD"
                 for row in self._sold_reconcile_all_rows
             ),
+            "DOUBLE_SALE_WARNING": sum(
+                row["reconcile_code"] == "DOUBLE_SALE_WARNING"
+                for row in self._sold_reconcile_all_rows
+            ),
             "ALL": len(self._sold_reconcile_all_rows),
         }
         for filter_value, button in self.sold_reconcile_filter_buttons.items():
@@ -240,6 +253,7 @@ class SoldReconcileTabMixin:
         elif self._sold_reconcile_status_filter in {
             "BAND_SOLD_BJ_ACTIVE",
             "BJ_HIDDEN_UNSOLD",
+            "DOUBLE_SALE_WARNING",
         }:
             rows = [
                 row
@@ -269,7 +283,11 @@ class SoldReconcileTabMixin:
     def _render_sold_reconcile_rows(
         self, rows: Sequence[Mapping[str, Any]]
     ) -> None:
-        priority = {"BAND_SOLD_BJ_ACTIVE": 0, "BJ_HIDDEN_UNSOLD": 1}
+        priority = {
+            "DOUBLE_SALE_WARNING": 0,
+            "BAND_SOLD_BJ_ACTIVE": 1,
+            "BJ_HIDDEN_UNSOLD": 2,
+        }
         ordered = sorted(rows, key=lambda row: str(row.get("sold_at") or ""), reverse=True)
         ordered.sort(
             key=lambda row: priority.get(str(row.get("reconcile_code") or ""), 2)
@@ -294,6 +312,7 @@ class SoldReconcileTabMixin:
                 background = {
                     "BAND_SOLD_BJ_ACTIVE": QColor(127, 29, 29, 48),
                     "BJ_HIDDEN_UNSOLD": QColor(180, 83, 9, 52),
+                    "DOUBLE_SALE_WARNING": QColor(153, 27, 27, 90),
                 }.get(code)
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
@@ -348,3 +367,31 @@ class SoldReconcileTabMixin:
             checkbox.setCheckState(
                 Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
             )
+
+    def _run_bunjang_sold_band_reconcile(self) -> None:
+        selected = self._selected_sold_reconcile_ids()
+        sku_ids = selected or tuple(
+            str(row["sku_id"])
+            for row in self._sold_reconcile_all_rows
+            if row.get("is_sold")
+            and str(row.get("sold_channel") or "").casefold() == "bunjang"
+            and row.get("sku_id")
+        )
+        if not sku_ids:
+            self.status_message.emit("대조할 번개장터 판매완료 상품이 없습니다.")
+            return
+        command = self._command("reconcile_bunjang_sold_against_band")
+        if command is None:
+            self.status_message.emit("교차 대조 서비스가 연결되지 않았습니다.")
+            return
+
+        def operation(_report: Any) -> dict[str, Any]:
+            summary = command(sku_ids)
+            as_result = getattr(summary, "as_result_dict", None)
+            result = as_result() if callable(as_result) else summary
+            if not isinstance(result, dict):
+                raise TypeError("교차 대조 서비스가 요약 결과를 반환하지 않았습니다.")
+            result["cross_channel_reconcile"] = True
+            return result
+
+        self._launch("번장 판매·밴드 노출 교차 대조 중…", operation)

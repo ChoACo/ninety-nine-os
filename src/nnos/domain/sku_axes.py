@@ -343,6 +343,8 @@ def _exception_flags(
     drift: bool,
 ) -> frozenset[ExceptionAlertFlag]:
     flags: set[ExceptionAlertFlag] = set()
+    if attributes.get("double_sale_warning") is True:
+        flags.add(ExceptionAlertFlag.DOUBLE_SALE_RISK)
     band_sale = _mapping(attributes.get("band_sale"))
     band_sold = (
         sale in _SOLD_SETTLEMENTS

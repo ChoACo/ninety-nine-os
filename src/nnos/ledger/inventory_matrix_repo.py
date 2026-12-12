@@ -686,6 +686,13 @@ class InventoryMatrixRepository:
                 reconcile_code = "BJ_HIDDEN_UNSOLD"
                 reconcile_label = "⚠️ 판매기록 없는 숨김"
 
+            double_sale_warning = attributes.get("double_sale_warning") is True
+            if is_sold and double_sale_warning:
+                reconcile_code = "DOUBLE_SALE_WARNING"
+                reconcile_label = str(
+                    attributes.get("double_sale_warning_label") or "⚠️ 경고: 이중판매"
+                )
+
             if sold_channel == "band":
                 sales_platform_key = "band"
                 sales_platform = "네이버밴드"
@@ -713,6 +720,7 @@ class InventoryMatrixRepository:
                     "bunjang_status": listing_status,
                     "bunjang_listed_price_krw": listed_price,
                     "bunjang_hidden": bool(row["has_bunjang_hidden"]),
+                    "double_sale_warning": double_sale_warning,
                     "reconcile_code": reconcile_code,
                     "reconcile_label": reconcile_label,
                 }

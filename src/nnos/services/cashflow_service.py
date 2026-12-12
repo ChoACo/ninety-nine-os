@@ -1659,6 +1659,24 @@ class CashflowServiceMixin(RuntimeServiceMixin):
     ) -> list[CashflowCandidate]:
         return CashflowService(self.db).list_candidates(preset, policy)
 
+    def reconcile_bunjang_sold_against_band(
+        self,
+        sku_ids: Sequence[str] | None = None,
+        *,
+        delete_band_post: Callable[[str], bool] | None = None,
+        comment_count_lookup: Mapping[str, int | None] | None = None,
+    ) -> Any:
+        """Manually run the fail-closed Bunjang-sale/BAND-exposure check."""
+        from nnos.services.cross_channel_reconcile_service import (
+            CrossChannelReconcileService,
+        )
+
+        return CrossChannelReconcileService(self.db).reconcile_bunjang_sold_against_band(
+            sku_ids,
+            delete_band_post=delete_band_post,
+            comment_count_lookup=comment_count_lookup,
+        )
+
     def list_band_rotation_pool(
         self,
         policy: CashflowPolicy | None = None,
