@@ -155,10 +155,29 @@ _BAND_FEATURE_WEIGHTS = {
     "미세오염": 1.0,
 }
 _BAND_NOTICE_TOKENS = ("업뎃", "마감은", "좋은아침", "고맙습니다")
+_BAND_COMMENT_UI_TEXT = (
+    "주소 복사",
+    "이 멤버의 댓글 차단하기",
+    "신고하기",
+    "댓글 삭제",
+    "번역 보기",
+    "원문 보기",
+    "답글 쓰기",
+    "좋아요",
+    "더보기",
+)
 
 
 def _normalize(text: object) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def clean_band_comment_text(text: str) -> str:
+    """Remove BAND comment-menu labels and normalize the remaining text."""
+    cleaned = str(text or "")
+    for menu_text in _BAND_COMMENT_UI_TEXT:
+        cleaned = cleaned.replace(menu_text, " ")
+    return _normalize(cleaned)
 
 
 def _as_kst(value: datetime) -> datetime:
@@ -248,9 +267,14 @@ def evaluate_band_sale_signal(
     conservative enough for a human to confirm the final row.
     """
     if isinstance(comments, str):
-        items = [comments.strip()] if comments.strip() else []
+        cleaned = clean_band_comment_text(comments)
+        items = [cleaned] if cleaned else []
     else:
-        items = [str(item).strip() for item in comments if str(item).strip()]
+        items = [
+            cleaned
+            for item in comments
+            if (cleaned := clean_band_comment_text(str(item)))
+        ]
     joined = " ".join(items)
     leaders = list(_LEADER_BID_PATTERN.finditer(joined))
     effective_count = max(0, int(comment_count or 0), len(items))
@@ -576,7 +600,7 @@ def _extract_comments(card: Any) -> list[str]:
     )
     for selector in selectors:
         for node in card.select(selector):
-            text = _normalize(node.get_text(" ", strip=True))
+            text = clean_band_comment_text(node.get_text(" ", strip=True))
             if not text or text in seen:
                 continue
             seen.add(text)
@@ -798,7 +822,7 @@ def parse_band_posts_html(
                 author_name=author_name,
                 photo_urls=photo_urls,
                 feature_tags=feature_tags,
-                comments_summary=_normalize(comment_text)[:1_000],
+                comments_summary=clean_band_comment_text(comment_text)[:1_000],
                 is_sold=1 if is_sold else 0,
                 sold_price_krw=sold_price,
                 thumbnail_path=_extract_thumbnail(card) or (photo_urls[0] if photo_urls else ""),
@@ -1437,7 +1461,45 @@ class BandHistoryCollector:
             now=self._now(),
         )
         if diagnosed:
+            confirmed_solo: dict[str, int] = {}
+            post_uids = [post.post_uid for post in diagnosed if post.post_uid]
+            with self.db.read_connection() as conn:
+                for offset in range(0, len(post_uids), 400):
+                    batch = post_uids[offset : offset + 400]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"""
+                        SELECT post_uid, sold_price_krw, list_price_krw
+                        FROM band_market_posts
+                        WHERE unsold_reason = 'CONFIRMED_BAND_ONLY'
+                          AND post_uid IN ({placeholders});
+                        """,
+                        tuple(batch),
+                    ).fetchall()
+                    confirmed_solo.update(
+                        {
+                            str(row["post_uid"]): int(
+                                row["sold_price_krw"] or row["list_price_krw"] or 0
+                            )
+                            for row in rows
+                        }
+                    )
             self.repo.upsert_posts(diagnosed)
+            if confirmed_solo:
+                with self.db.write_transaction() as conn:
+                    conn.executemany(
+                        """
+                        UPDATE band_market_posts
+                        SET is_sold = 1,
+                            sold_price_krw = ?,
+                            unsold_reason = 'CONFIRMED_BAND_ONLY'
+                        WHERE post_uid = ?;
+                        """,
+                        [
+                            (sold_price, post_uid)
+                            for post_uid, sold_price in confirmed_solo.items()
+                        ],
+                    )
         sold_count = sum(1 for post in diagnosed if post.is_sold)
         self.repo.record_learning_run(
             scope=scope,
@@ -1650,6 +1712,7 @@ __all__ = [
     "BandSaleSignal",
     "DEFAULT_THUMB_ROOT",
     "brands_match",
+    "clean_band_comment_text",
     "detect_brand",
     "detect_category",
     "detect_gender",

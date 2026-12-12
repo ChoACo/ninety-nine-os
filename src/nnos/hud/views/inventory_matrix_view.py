@@ -496,6 +496,7 @@ class InventoryMatrixView(QWidget):
         self._band_all_rows: list[dict[str, Any]] = []
         self._band_date_filter = ""
         self._band_status_filter = "낙찰 확정"
+        self._band_match_scope = "ALL"
         self._sold_reconcile_all_rows: list[dict[str, Any]] = []
         self._sold_reconcile_status_filter = "SOLD"
         self.setStyleSheet(DARK_MONOCHROME_QSS)
@@ -888,6 +889,24 @@ class InventoryMatrixView(QWidget):
             self._on_band_date_combo_changed
         )
         band_filter_bar.addWidget(self.band_date_combo)
+        band_filter_bar.addSpacing(12)
+        band_filter_bar.addWidget(QLabel("연동 구분"))
+        self.band_match_scope_combo = QComboBox()
+        for label, value in (
+            ("전체 연동", "ALL"),
+            ("번장+밴드 동시 (매칭됨)", "MATCHED"),
+            ("밴드 단독 (미매칭)", "BAND_ONLY"),
+        ):
+            self.band_match_scope_combo.addItem(label, value)
+        self.band_match_scope_combo.currentIndexChanged.connect(
+            self._on_band_match_scope_changed
+        )
+        band_filter_bar.addWidget(self.band_match_scope_combo)
+        self.band_select_all_checkbox = QCheckBox("전체 선택")
+        self.band_select_all_checkbox.clicked.connect(
+            self._toggle_band_select_all_visible
+        )
+        band_filter_bar.addWidget(self.band_select_all_checkbox)
         band_filter_bar.addStretch(1)
         layout.addLayout(band_filter_bar)
 
@@ -984,6 +1003,11 @@ class InventoryMatrixView(QWidget):
         self.sold_search_input.setPlaceholderText("상품명 · 브랜드 · 번장 PID 검색")
         self.sold_search_input.textChanged.connect(self._apply_sold_reconcile_filters)
         filter_bar.addWidget(self.sold_search_input, 1)
+        self.sold_reconcile_select_all_checkbox = QCheckBox("전체 선택")
+        self.sold_reconcile_select_all_checkbox.clicked.connect(
+            self._toggle_sold_reconcile_select_all_visible
+        )
+        filter_bar.addWidget(self.sold_reconcile_select_all_checkbox)
         self.sold_reconcile_refresh_button = QPushButton("🔄 새로고침")
         self.sold_reconcile_refresh_button.clicked.connect(
             self._reload_sold_reconcile_tab
@@ -1114,6 +1138,16 @@ class InventoryMatrixView(QWidget):
                 ORDER BY sku_id ASC, updated_at DESC, listing_id DESC;
                 """
             ).fetchall()
+            band_only_rows = conn.execute(
+                """
+                SELECT post_url, body_text, brand, list_price_krw,
+                       sold_price_krw, posted_at
+                FROM band_market_posts
+                WHERE is_own_post = 1
+                  AND unsold_reason = 'CONFIRMED_BAND_ONLY'
+                ORDER BY posted_at DESC, post_url ASC;
+                """
+            ).fetchall()
 
         latest_listing: dict[str, Any] = {}
         for listing in listing_rows:
@@ -1185,6 +1219,35 @@ class InventoryMatrixView(QWidget):
                     "bunjang_hidden": bool(row["has_bunjang_hidden"]),
                     "reconcile_code": reconcile_code,
                     "reconcile_label": reconcile_label,
+                }
+            )
+        for row in band_only_rows:
+            body_text = str(row["body_text"] or "")
+            title = next(
+                (line.strip() for line in body_text.splitlines() if line.strip()),
+                "",
+            )
+            result.append(
+                {
+                    "sku_id": "",
+                    "title": title,
+                    "brand": str(row["brand"] or ""),
+                    "state": "SOLD",
+                    "is_sold": True,
+                    "sold_channel": "band",
+                    "sales_platform_key": "band",
+                    "sales_platform": "네이버밴드 (단독)",
+                    "final_sold_price": row["sold_price_krw"]
+                    if row["sold_price_krw"] is not None
+                    else row["list_price_krw"],
+                    "sold_at": str(row["posted_at"] or ""),
+                    "bunjang_pid": "",
+                    "bunjang_status": "미등록",
+                    "bunjang_listed_price_krw": None,
+                    "bunjang_hidden": False,
+                    "reconcile_code": "OK_BAND_ONLY",
+                    "reconcile_label": "정상 (밴드 단독)",
+                    "post_url": str(row["post_url"] or ""),
                 }
             )
         return result
@@ -1326,6 +1389,10 @@ class InventoryMatrixView(QWidget):
                         )
                         item.setCheckState(Qt.CheckState.Unchecked)
                         item.setData(Qt.ItemDataRole.UserRole, str(row["sku_id"]))
+                        item.setData(
+                            Qt.ItemDataRole.UserRole + 1,
+                            str(row.get("post_url") or ""),
+                        )
                     if column == 4:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
@@ -1438,7 +1505,7 @@ class InventoryMatrixView(QWidget):
                     """
                     SELECT post_uid, post_url, account_id, body_text, brand, size,
                            list_price_krw, comment_count, comments_summary,
-                           is_sold, sold_price_krw, posted_at
+                           is_sold, sold_price_krw, unsold_reason, posted_at
                     FROM band_market_posts
                     WHERE is_own_post = 1
                     ORDER BY posted_at DESC, post_uid ASC
@@ -1491,10 +1558,20 @@ class InventoryMatrixView(QWidget):
                 normalize_exact_match_title(post["size"]),
                 sku_index,
             )
+            band_only_confirmed = (
+                str(post["unsold_reason"] or "") == "CONFIRMED_BAND_ONLY"
+            )
+            status_label = "판매확정 완료" if band_only_confirmed else signal.status_label
+            if band_only_confirmed:
+                sold_price = int(
+                    post["sold_price_krw"] or post["list_price_krw"] or 0
+                ) or None
+                matched_sku_id = ""
+                rationale = "밴드 단독 판매확정"
             rows.append(
                 {
                     "account_id": str(post["account_id"] or "default"),
-                    "status_label": signal.status_label,
+                    "status_label": status_label,
                     "sold_price_krw": sold_price,
                     "list_price_krw": int(post["list_price_krw"] or 0),
                     "posted_at": str(post["posted_at"] or ""),
@@ -1506,6 +1583,7 @@ class InventoryMatrixView(QWidget):
                     "matched_sku_id": matched_sku_id,
                     "matched_sku_title": sku_titles.get(matched_sku_id, ""),
                     "match_rationale": rationale,
+                    "is_sold": bool(post["is_sold"] or band_only_confirmed),
                     "candidate": None,
                 }
             )
@@ -1672,6 +1750,12 @@ class InventoryMatrixView(QWidget):
         self._sync_band_daily_selection()
         self._apply_band_filters()
 
+    def _on_band_match_scope_changed(self, _index: int) -> None:
+        self._band_match_scope = str(
+            self.band_match_scope_combo.currentData() or "ALL"
+        )
+        self._apply_band_filters()
+
     def _sync_band_daily_selection(self) -> None:
         self.band_daily_table.clearSelection()
         if not self._band_date_filter:
@@ -1702,7 +1786,35 @@ class InventoryMatrixView(QWidget):
                 for row in filtered
                 if self._band_date_for_row(row) == self._band_date_filter
             ]
+        if self._band_match_scope == "MATCHED":
+            filtered = [row for row in filtered if row.get("matched_sku_id")]
+        elif self._band_match_scope == "BAND_ONLY":
+            filtered = [row for row in filtered if not row.get("matched_sku_id")]
         self._render_band_sold_rows(filtered)
+
+    def _toggle_band_select_all_visible(self, checked: bool) -> None:
+        for row in range(self.band_sold_table.rowCount()):
+            checkbox = self.band_sold_table.item(row, 0)
+            if checkbox is None:
+                continue
+            flags = checkbox.flags()
+            if not flags & Qt.ItemFlag.ItemIsEnabled or not flags & Qt.ItemFlag.ItemIsUserCheckable:
+                continue
+            checkbox.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+
+    def _toggle_sold_reconcile_select_all_visible(self, checked: bool) -> None:
+        for row in range(self.sold_reconcile_table.rowCount()):
+            checkbox = self.sold_reconcile_table.item(row, 0)
+            if checkbox is None:
+                continue
+            flags = checkbox.flags()
+            if not flags & Qt.ItemFlag.ItemIsEnabled or not flags & Qt.ItemFlag.ItemIsUserCheckable:
+                continue
+            checkbox.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
 
     def _refresh_band_daily_table(
         self, rows: Sequence[Mapping[str, Any]]
@@ -1893,42 +2005,47 @@ class InventoryMatrixView(QWidget):
         )
 
     def _confirm_selected_band_sales(self) -> None:
-        selected: list[SimpleNamespace] = []
+        matched: list[SimpleNamespace] = []
+        band_only: list[tuple[str, int]] = []
         for row in range(self.band_sold_table.rowCount()):
             check = self.band_sold_table.item(row, 0)
             if check is None or check.checkState() != Qt.CheckState.Checked:
                 continue
             sku_id = str(check.data(Qt.ItemDataRole.UserRole) or "")
-            if not sku_id:
-                continue
             row_data = check.data(Qt.ItemDataRole.UserRole + 3)
-            sold_price = (
-                int(row_data.get("sold_price_krw") or 0)
-                if isinstance(row_data, Mapping)
-                else 0
-            )
-            selected.append(
-                SimpleNamespace(
-                    sku_id=sku_id,
-                    account_id=str(
-                        check.data(Qt.ItemDataRole.UserRole + 2) or "default"
-                    ),
-                    post_url=str(check.data(Qt.ItemDataRole.UserRole + 1) or ""),
-                    sold_price_krw=sold_price,
+            if not isinstance(row_data, Mapping):
+                continue
+            post_url = str(check.data(Qt.ItemDataRole.UserRole + 1) or "")
+            if not post_url:
+                continue
+            sold_price = int(row_data.get("sold_price_krw") or 0)
+            if sku_id:
+                matched.append(
+                    SimpleNamespace(
+                        sku_id=sku_id,
+                        account_id=str(
+                            check.data(Qt.ItemDataRole.UserRole + 2) or "default"
+                        ),
+                        post_url=post_url,
+                        sold_price_krw=sold_price,
+                    )
                 )
-            )
-        if not selected:
+            else:
+                band_only.append(
+                    (post_url, sold_price or int(row_data.get("list_price_krw") or 0))
+                )
+        if not matched and not band_only:
             QMessageBox.information(
                 self,
                 "판매 확정",
-                "먼저 매칭된 OS 상품이 있는 밴드 행을 선택해 주세요.",
+                "먼저 판매 확정할 밴드 행을 선택해 주세요.",
             )
             return
         answer = QMessageBox.question(
             self,
             "밴드 판매 확정",
-            f"선택한 {len(selected)}건을 OS SOLD(band) 처리하고 "
-            "연결된 번개장터 상품을 숨김 처리합니다.\n"
+            f"매칭된 {len(matched)}건은 OS SOLD(band) 처리 후 번개장터 상품을 숨기고, "
+            f"밴드 단독 {len(band_only)}건은 밴드 판매 기록으로 저장합니다.\n"
             "밴드 게시글은 수정·삭제하지 않습니다.\n\n계속하시겠습니까?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1936,7 +2053,7 @@ class InventoryMatrixView(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
         command = self._command("confirm_band_sold_match_candidates")
-        if command is None:
+        if matched and command is None:
             QMessageBox.warning(
                 self,
                 "서비스 미연결",
@@ -1944,9 +2061,30 @@ class InventoryMatrixView(QWidget):
             )
             return
         self._band_scan_rows = []
+
+        def confirm_sales(report: Callable[[int, int, str], None]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            if matched and command is not None:
+                result["matched"] = command(matched, progress_callback=report)
+            if band_only:
+                with self._db.write_transaction() as conn:
+                    for post_url, sold_price in band_only:
+                        conn.execute(
+                            """
+                            UPDATE band_market_posts
+                            SET is_sold = 1,
+                                sold_price_krw = COALESCE(NULLIF(?, 0), list_price_krw),
+                                unsold_reason = 'CONFIRMED_BAND_ONLY'
+                            WHERE post_url = ? AND is_own_post = 1;
+                            """,
+                            (sold_price, post_url),
+                        )
+                result["band_only_confirmed"] = len(band_only)
+            return result
+
         self._launch(
             "선택 판매 확정 처리 중…",
-            lambda report: command(selected, progress_callback=report),
+            confirm_sales,
         )
 
     def _refresh_band_session_after_task(self) -> None:

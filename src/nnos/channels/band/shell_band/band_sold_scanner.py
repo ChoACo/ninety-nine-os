@@ -82,14 +82,27 @@ def _extract_article_comment_count(article) -> int | None:
     # The snapshot's comment collection is empty while collapsed. If BAND has
     # rendered its contents, count only non-empty direct children of that
     # card-local collection; do not inspect generic .count/read badges.
-    collection = article.select_one(COMMENT_COLLECTION_SELECTOR)
-    if collection:
-        item_count = sum(bool(child.get_text(" ", strip=True))
-                         for child in collection.find_all(recursive=False))
-        if item_count:
-            values.append(item_count)
+    comments = _extract_article_comments(article)
+    if comments:
+        values.append(len(comments))
     positive = max(values, default=0)
     return positive if positive > 0 else None
+
+
+def _extract_article_comments(article) -> list[str]:
+    """Collect comment text without including BAND's per-comment menu labels."""
+    collection = article.select_one(COMMENT_COLLECTION_SELECTOR)
+    if collection is None:
+        return []
+    # Import lazily: band_market_learner imports this module's BAND selectors.
+    from nnos.intelligence.band_market_learner import clean_band_comment_text
+
+    comments = []
+    for child in collection.find_all(recursive=False):
+        cleaned = clean_band_comment_text(child.get_text(" ", strip=True))
+        if cleaned:
+            comments.append(cleaned)
+    return comments
 
 
 class BandSoldScanner:
