@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -213,7 +213,6 @@ class MissionControlWindow(QMainWindow):
         self._band_permission_task: _RuntimeTask | None = None
         self._band_winner_mention_task: _RuntimeTask | None = None
         self._db_backup_task: _RuntimeTask | None = None
-        self._auto_sync_last_run: datetime | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self._latest_snapshot: MissionControlSnapshot | None = None
         self._bound_exceptions: tuple[ExceptionItem, ...] = ()
@@ -424,7 +423,6 @@ class MissionControlWindow(QMainWindow):
             self._on_bunjang_workspace_tab_changed
         )
         self.band_workspace.currentChanged.connect(self._on_band_workspace_tab_changed)
-        self.dashboard.auto_sync_changed.connect(self._configure_auto_sync)
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
             task_view.task_progress.connect(self._update_mini_hud_progress)
@@ -462,10 +460,6 @@ class MissionControlWindow(QMainWindow):
         self._matrix_refresh_timer.setInterval(15_000)
         self._matrix_refresh_timer.timeout.connect(self._refresh_matrix_if_idle)
         self._matrix_refresh_timer.start()
-        self._auto_sync_timer = QTimer(self)
-        self._auto_sync_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
-        self._auto_sync_timer.timeout.connect(self._run_auto_sync)
-        self._configure_auto_sync(*self.dashboard.auto_sync_settings)
         self._damine_comment_timer: QTimer | None = None
         if self.store_profile_id == "damine":
             self._damine_comment_timer = QTimer(self)
@@ -1070,51 +1064,9 @@ class MissionControlWindow(QMainWindow):
         if not requested:
             return
         self.inventory_matrix.refresh_sku_ids(requested)
+        self.inventory_matrix._reload_bunjang_session()
         self.optimization.refresh_for_skus(requested)
         self.view_model.refresh()
-
-    def _configure_auto_sync(self, enabled: bool, minutes: int) -> None:
-        if not enabled or minutes <= 0:
-            self._auto_sync_timer.stop()
-            self.dashboard.set_auto_sync_status(self._auto_sync_last_run, None)
-            return
-        self._auto_sync_timer.setInterval(minutes * 60_000)
-        self._auto_sync_timer.start()
-        self.dashboard.set_auto_sync_status(
-            self._auto_sync_last_run, kst_now() + timedelta(minutes=minutes)
-        )
-
-    def _auto_sync_interval_minutes(self) -> int:
-        enabled, minutes = self.dashboard.auto_sync_settings
-        return minutes if enabled and minutes > 0 else 0
-
-    def _run_auto_sync(self) -> None:
-        minutes = self._auto_sync_interval_minutes()
-        if minutes <= 0:
-            return
-        next_run = kst_now() + timedelta(minutes=minutes)
-        runtime = self._runtime
-        if self._bunjang_task is not None or runtime is None:
-            self.dashboard.set_auto_sync_status(
-                self._auto_sync_last_run, next_run, skipped=True
-            )
-            return
-        self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
-
-        def operation(_report: ProgressReporter) -> object:
-            return {
-                "sold": runtime.run_bunjang_sync_sold(),
-                "listings": runtime.sync_bunjang_live_listings(),
-            }
-
-        task = _RuntimeTask(operation, self, f"{minutes}분 자동 동기화 중...")
-        self._bunjang_task = task
-        self._bunjang_task_handler = None
-        self._bunjang_task_label = "자동 동기화"
-        task.progress.connect(self._update_mini_hud_progress)
-        task.completed.connect(self._finish_auto_sync)
-        task.finished.connect(task.deleteLater)
-        task.start()
 
     def _band_comment_completed_dates(self) -> dict[str, str]:
         """Read today's checkpoint dates for the Damine comment schedule."""
@@ -1264,35 +1216,6 @@ class MissionControlWindow(QMainWindow):
         )
         self.inventory_matrix.band_permission_status_label.setText(message)
         self._show_error(message)
-
-    def _finish_auto_sync(self, succeeded: bool, result: object) -> None:
-        self._bunjang_task = None
-        self._bunjang_task_handler = None
-        self._clear_mini_hud_task()
-        self.dashboard.clear_command_progress()
-        minutes = self._auto_sync_interval_minutes()
-        next_run = (
-            kst_now() + timedelta(minutes=minutes) if minutes > 0 else None
-        )
-        if not succeeded:
-            self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
-            prompt_open_failed_session(
-                self,
-                self._runtime,
-                channel="bunjang",
-                title="자동 동기화 실패",
-                error_text=str(result),
-            )
-            return
-        self._mark_session_verified("bunjang", "default")
-        self._bunjang_task_label = ""
-        self._auto_sync_last_run = kst_now()
-        self.dashboard.set_auto_sync_status(self._auto_sync_last_run, next_run)
-        self._refresh_after_command()
-        self.optimization.refresh()
-        self._set_optimization_pending_count(
-            self.optimization.optimization_pending_count
-        )
 
     def _run_bunjang_sync_sold(self) -> None:
         runtime = self._runtime
@@ -1529,10 +1452,14 @@ class MissionControlWindow(QMainWindow):
     def _refresh_after_command(self) -> None:
         self.view_model.refresh()
         self._refresh_matrix_if_idle()
+        if not self.inventory_matrix.has_running_task():
+            self.inventory_matrix._reload_bunjang_session()
 
     def _refresh_after_ledger_reset(self, _counts: object) -> None:
         self.studio.refresh()
         self.view_model.refresh()
+        if not self.inventory_matrix.has_running_task():
+            self.inventory_matrix._reload_bunjang_session()
 
     def _show_error(self, message: str) -> None:
         status_bar = self.statusBar()
@@ -1596,7 +1523,6 @@ class MissionControlWindow(QMainWindow):
                 return
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
-        self._auto_sync_timer.stop()
         if self._damine_comment_timer is not None:
             self._damine_comment_timer.stop()
         self.mini_hud.close()

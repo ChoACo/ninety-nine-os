@@ -277,8 +277,10 @@ class DashboardView(QWidget):
         self.auto_sync_status.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
         auto_sync_row.addWidget(self.auto_sync_status, 1)
         operations_layout.addLayout(auto_sync_row)
-        self.auto_sync_toggle.toggled.connect(self._emit_auto_sync_changed)
-        self.auto_sync_interval.currentIndexChanged.connect(self._emit_auto_sync_changed)
+        # Compatibility-only controls: synchronization is manual-only.
+        self.auto_sync_toggle.setVisible(False)
+        self.auto_sync_interval.setVisible(False)
+        self.auto_sync_status.setVisible(False)
         self.command_progress = QProgressBar()
         self.command_progress.setTextVisible(True)
         self.command_progress.setVisible(False)
@@ -295,16 +297,10 @@ class DashboardView(QWidget):
 
     @property
     def auto_sync_settings(self) -> tuple[bool, int]:
-        minutes = int(self.auto_sync_interval.currentData() or 0)
-        return self.auto_sync_toggle.isChecked(), minutes
+        return False, 0
 
     def _emit_auto_sync_changed(self, *_args: object) -> None:
-        enabled, minutes = self.auto_sync_settings
-        self.auto_sync_toggle.setText(
-            f"⏱ 자동 동기화 ({minutes}분)" if enabled and minutes > 0 else "⏱ 자동 동기화 (꺼짐)"
-        )
-        self.auto_sync_interval.setEnabled(enabled)
-        self.auto_sync_changed.emit(enabled, minutes)
+        """Retained as a no-op for callers from older dashboard integrations."""
 
     def set_auto_sync_status(
         self,

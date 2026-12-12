@@ -1868,15 +1868,25 @@ class ProshopEditMixin(ProshopCommonMixin):
           const required = ['상품번호', '상품명', '가격', '상품 설명'];
           const tables = Array.from(document.querySelectorAll('table'));
           const table = tables.find(candidate => {
-            const labels = Array.from(candidate.querySelectorAll(
+            let headerNodes = Array.from(candidate.querySelectorAll(
               'thead th[role="columnheader"]'
-            )).map(header => header.innerText.trim());
+            ));
+            let labels = headerNodes.map(header => header.innerText.trim());
+            if (required.some(label => labels.filter(value => value === label).length !== 1)) {
+              headerNodes = Array.from(candidate.querySelectorAll('thead th'));
+              labels = headerNodes.map(header => header.innerText.trim());
+            }
             return required.every(label => labels.filter(value => value === label).length === 1);
           });
           if (!table) return {headers: [], rows: []};
-          const headers = Array.from(table.querySelectorAll(
+          let headerNodes = Array.from(table.querySelectorAll(
             'thead th[role="columnheader"]'
-          )).map(header => header.innerText.trim());
+          ));
+          let headers = headerNodes.map(header => header.innerText.trim());
+          if (required.some(label => headers.filter(value => value === label).length !== 1)) {
+            headerNodes = Array.from(table.querySelectorAll('thead th'));
+            headers = headerNodes.map(header => header.innerText.trim());
+          }
           const indices = Object.fromEntries(required.map(label => [
             label, headers.indexOf(label)
           ]));
@@ -1885,9 +1895,12 @@ class ProshopEditMixin(ProshopCommonMixin):
             const input = cell.querySelector('input');
             return input ? input.value : cell.innerText;
           };
-          const rows = Array.from(table.querySelectorAll('tbody tr[role="row"]'))
+          let rowNodes = Array.from(table.querySelectorAll('tbody tr[role="row"]'));
+          if (!rowNodes.length) rowNodes = Array.from(table.querySelectorAll('tbody tr'));
+          const rows = rowNodes
             .map(row => {
-              const cells = Array.from(row.querySelectorAll('td[role="cell"]'));
+              let cells = Array.from(row.querySelectorAll('td[role="cell"]'));
+              if (!cells.length) cells = Array.from(row.querySelectorAll('td'));
               return Object.fromEntries(required.map(label => [
                 label, value(cells[indices[label]])
               ]));
@@ -1898,10 +1911,17 @@ class ProshopEditMixin(ProshopCommonMixin):
         while time.monotonic() < deadline:
             try:
                 snapshot = page.evaluate(snapshot_script)
+                required = ("상품번호", "상품명", "가격", "상품 설명")
+                if not self._has_proshop_normal_view_headers(snapshot, required):
+                    self._wait_for_proshop_normal_view_dom(page)
+                    snapshot = page.evaluate(snapshot_script)
+                    if not self._has_proshop_normal_view_headers(snapshot, required):
+                        self._restore_proshop_normal_view(page)
+                        self._wait_for_proshop_normal_view_dom(page)
+                        snapshot = page.evaluate(snapshot_script)
                 if not isinstance(snapshot, Mapping):
                     raise RuntimeError("일반 보기 테이블 스냅샷 형식이 올바르지 않습니다.")
                 labels = [str(label).strip() for label in snapshot.get("headers", ())]
-                required = ("상품번호", "상품명", "가격", "상품 설명")
                 if any(labels.count(label) != 1 for label in required):
                     raise RuntimeError(
                         f"일반 보기 테이블의 검증 열을 확인하지 못했습니다: {labels!r}"
@@ -2017,6 +2037,68 @@ class ProshopEditMixin(ProshopCommonMixin):
             )
             for pid in unresolved
         }
+
+    @staticmethod
+    def _has_proshop_normal_view_headers(
+        snapshot: object, required: Sequence[str]
+    ) -> bool:
+        if not isinstance(snapshot, Mapping):
+            return False
+        labels = snapshot.get("headers", ())
+        if not isinstance(labels, Sequence) or isinstance(labels, str | bytes):
+            return False
+        normalized = [str(label).strip() for label in labels]
+        return all(normalized.count(label) == 1 for label in required)
+
+    @staticmethod
+    def _wait_for_proshop_normal_view_dom(page: Any) -> None:
+        """Give the normal listing table a brief chance to finish rendering."""
+        wait_for = getattr(page, "wait_for_function", None)
+        if callable(wait_for):
+            try:
+                wait_for(
+                    """() => {
+                      const required = ['상품번호', '상품명', '가격', '상품 설명'];
+                      return Array.from(document.querySelectorAll('table')).some(table => {
+                        let headers = Array.from(table.querySelectorAll(
+                          'thead th[role=\"columnheader\"]'
+                        )).map(header => header.innerText.trim());
+                        const invalidHeaders = required.some(label =>
+                          headers.filter(value => value === label).length !== 1
+                        );
+                        if (invalidHeaders) {
+                          headers = Array.from(table.querySelectorAll('thead th'))
+                            .map(header => header.innerText.trim());
+                        }
+                        return required.every(label =>
+                          headers.filter(value => value === label).length === 1
+                        );
+                      });
+                    }""",
+                    timeout=1_200,
+                )
+                return
+            except Exception:
+                pass
+        page.wait_for_timeout(250)
+
+    def _restore_proshop_normal_view(self, page: Any) -> None:
+        """Return to the manage-list URL and leave edit/simple views if needed."""
+        expected_path = urlsplit(BUNJANG_MANAGE_URL).path
+        current_url = str(getattr(page, "url", ""))
+        if urlsplit(current_url).path != expected_path:
+            page.goto(BUNJANG_MANAGE_URL, wait_until="domcontentloaded")
+
+        normal_view_button = page.get_by_role("button", name="일반 보기", exact=True)
+        if normal_view_button.count() == 1 and normal_view_button.is_visible():
+            normal_view_button.click()
+
+        exit_button = page.get_by_role(
+            "button", name=EDIT_MODE_EXIT_LABEL, exact=True
+        )
+        if exit_button.count() == 1 and exit_button.is_visible():
+            exit_button.click()
+        self._wait_for_proshop_normal_view_dom(page)
 
 
     def _recover_after_proshop_row_failure(self, page: Any) -> None:

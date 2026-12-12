@@ -130,7 +130,9 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
 
     def take_bunjang_session_tab(self) -> QWidget:
         """Transfer the existing Bunjang listing panel to its channel hub."""
-        return self._take_session_tab(self.bunjang_session_tab)
+        panel = self._take_session_tab(self.bunjang_session_tab)
+        panel.setVisible(True)
+        return panel
 
     def take_band_session_tab(self) -> QWidget:
         """Transfer the existing Band sales scanner to its channel hub."""

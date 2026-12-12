@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QSizePolicy, QTabWidget, QVBoxLayout, QWidget
 
 
 class BunjangWorkspaceView(QTabWidget):
@@ -21,8 +21,12 @@ class BunjangWorkspaceView(QTabWidget):
         layout = QVBoxLayout(listing_page)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
+        operations_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+        )
         layout.addWidget(operations_panel)
         layout.addWidget(inventory_panel, 1)
+        inventory_panel.setVisible(True)
 
         self.addTab(listing_page, "⚡ 번장 상품 · 동기화")
         self.addTab(optimization_view, "📈 가격 · 노출 최적화")
