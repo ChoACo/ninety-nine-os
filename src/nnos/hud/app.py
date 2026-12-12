@@ -262,6 +262,23 @@ class MissionControlWindow(QMainWindow):
             regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
             channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
             bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
+            band_direct_reserve_command=(
+                runtime.enqueue_band_direct_reservations
+                if runtime is not None
+                else None
+            ),
+            band_session_error_prompt=(
+                lambda account, error: prompt_open_failed_session(
+                    self,
+                    runtime,
+                    channel="band",
+                    account=account,
+                    title="네이버밴드 단독 예약 실패",
+                    error_text=error,
+                )
+                if runtime is not None
+                else None
+            ),
             hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
             push_bunjang_updates_command=(
                 runtime.push_bunjang_updates if runtime is not None else None

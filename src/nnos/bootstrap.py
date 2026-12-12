@@ -268,6 +268,27 @@ class NnosRuntime(
             f"session_verified:{channel}:{account}", timestamp
         )
 
+    def enqueue_band_direct_reservations(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        accounts: tuple[str, ...] = ("default", "slot2"),
+        start_hour_kst: int = 10,
+        start_minute_kst: int = 0,
+        interval_minutes: int = 10,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Expose direct Band-only reservations on the composed runtime API."""
+        return CashflowServiceMixin.enqueue_band_direct_reservations(
+            self,
+            sku_ids,
+            accounts=accounts,
+            start_hour_kst=start_hour_kst,
+            start_minute_kst=start_minute_kst,
+            interval_minutes=interval_minutes,
+            progress_callback=progress_callback,
+        )
+
     def scan_and_mark_sold(
         self,
         sold_sku_ids: Sequence[str] | None = None,

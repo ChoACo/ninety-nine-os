@@ -92,6 +92,8 @@ RegroupCommand = Callable[[str], tuple[str, ...]]
 ChannelCommand = Callable[[str, str], object]
 LookbookCommand = Callable[[str, str], object]
 BatchBunjangCommand = Callable[..., object]
+BandDirectReserveCommand = Callable[..., object]
+BandSessionErrorPrompt = Callable[[str, str], object]
 ManualBunjangExportCommand = Callable[[list[str], Path], object]
 RecordSaleOutcomeCommand = Callable[[str, int, str, str], object]
 BunjangRecoveryImport = Callable[[Path], object]
@@ -212,6 +214,66 @@ class _SaleOutcomeDialog(QDialog):
     @property
     def notes(self) -> str:
         return self.notes_input.text().strip()
+
+
+class _BandDirectReservationDialog(QDialog):
+    """Account and start-time options for direct BAND-only reservations."""
+
+    def __init__(self, sku_count: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("네이버밴드 단독 예약 설정")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        notice = QLabel(
+            f"선택한 {sku_count}벌을 번개장터 등록 없이 네이버밴드에만 예약 발행합니다.\n"
+            "본문은 2줄 형식(제목 + 10,000원/5,000원)으로 자동 생성됩니다."
+        )
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+
+        form = QFormLayout()
+        self.account_combo = QComboBox()
+        for label, accounts in (
+            ("계정 1 + 계정 2 자동 분산", ("default", "slot2")),
+            ("계정 1만 (default)", ("default",)),
+            ("계정 2만 (slot2)", ("slot2",)),
+        ):
+            self.account_combo.addItem(label, accounts)
+        form.addRow("예약 계정", self.account_combo)
+
+        self.start_hour_spin = QSpinBox()
+        self.start_hour_spin.setRange(0, 23)
+        self.start_hour_spin.setValue(10)
+        self.start_hour_spin.setSuffix("시")
+        form.addRow("시작 시각", self.start_hour_spin)
+
+        self.start_minute_combo = QComboBox()
+        for minute in (0, 10, 20, 30, 40, 50):
+            self.start_minute_combo.addItem(f"{minute:02d}분", minute)
+        form.addRow("시작 분", self.start_minute_combo)
+
+        self.interval_combo = QComboBox()
+        for interval in (10, 20, 30, 60):
+            self.interval_combo.addItem(f"{interval}분", interval)
+        form.addRow("게시 간격", self.interval_combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def reservation_options(self) -> dict[str, object]:
+        accounts = self.account_combo.currentData()
+        return {
+            "accounts": tuple(accounts) if isinstance(accounts, (tuple, list)) else (),
+            "start_hour_kst": self.start_hour_spin.value(),
+            "start_minute_kst": int(self.start_minute_combo.currentData() or 0),
+            "interval_minutes": int(self.interval_combo.currentData() or 10),
+        }
 
 
 class _InventoryList(QListWidget):
@@ -706,6 +768,8 @@ class StudioWorkspace(QWidget):
         regroup_command: RegroupCommand | None = None,
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
+        band_direct_reserve_command: BandDirectReserveCommand | None = None,
+        band_session_error_prompt: BandSessionErrorPrompt | None = None,
         hide_bunjang_command: HideBunjangCommand | None = None,
         push_bunjang_updates_command: PushBunjangUpdatesCommand | None = None,
         set_bunjang_hidden_batch_command: SetBunjangHiddenBatchCommand | None = None,
@@ -730,6 +794,8 @@ class StudioWorkspace(QWidget):
         self._regroup_command = regroup_command
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
+        self._band_direct_reserve_command = band_direct_reserve_command
+        self._band_session_error_prompt = band_session_error_prompt
         self._hide_bunjang_command = hide_bunjang_command
         self._push_bunjang_updates_command = push_bunjang_updates_command
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
@@ -1179,6 +1245,13 @@ class StudioWorkspace(QWidget):
         self._job_buttons.append(self.bunjang_all_button)
         actions.addWidget(self.bunjang_all_button, 1, 1)
         root.addWidget(actions_widget)
+        band_reserve_row = QHBoxLayout()
+        band_reserve_row.addStretch(1)
+        self.publish_band_selected_button = QPushButton("🟢 선택 밴드 단독 예약")
+        self.publish_band_selected_button.clicked.connect(self._publish_band_selected)
+        self._job_buttons.append(self.publish_band_selected_button)
+        band_reserve_row.addWidget(self.publish_band_selected_button)
+        root.addLayout(band_reserve_row)
         self.review_scroll = scroll
         return panel
 
@@ -2702,6 +2775,92 @@ class StudioWorkspace(QWidget):
 
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
+
+    def _publish_band_selected(self, *_args: object) -> None:
+        sku_ids = self._selected_sku_ids()
+        if not sku_ids:
+            QMessageBox.information(
+                self, "밴드 단독 예약", "먼저 밴드에 예약할 상품을 선택해 주세요."
+            )
+            return
+        command = self._band_direct_reserve_command
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "밴드 단독 예약 서비스가 연결되지 않았습니다."
+            )
+            return
+        options = self._band_direct_reservation_options(len(sku_ids))
+        if options is None:
+            return
+        ids = tuple(dict.fromkeys(sku_ids))
+
+        def reserve(progress: ProgressReporter) -> object:
+            try:
+                return command(
+                    list(ids),
+                    **options,
+                    progress_callback=progress,
+                )
+            except Exception as exc:
+                return {
+                    "queued_count": 0,
+                    "skipped_count": 0,
+                    "failed_count": 1,
+                    "failed": [
+                        {"error": f"{type(exc).__name__}: {exc}"}
+                    ],
+                }
+
+        self._start_background_task(
+            f"네이버밴드 단독 예약 중... ({len(ids)}벌)",
+            reserve,
+            self._finish_band_direct_reservations,
+        )
+
+    def _band_direct_reservation_options(
+        self, sku_count: int
+    ) -> dict[str, object] | None:
+        dialog = _BandDirectReservationDialog(sku_count, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.reservation_options
+
+    def _finish_band_direct_reservations(self, payload: object) -> None:
+        self.refresh()
+        if not isinstance(payload, Mapping):
+            payload = {}
+        queued_count = max(0, int(payload.get("queued_count") or 0))
+        skipped_count = max(0, int(payload.get("skipped_count") or 0))
+        failed_count = max(0, int(payload.get("failed_count") or 0))
+        summary = (
+            f"예약 완료 {queued_count}건 · 건너뜀 {skipped_count}건 · 실패 {failed_count}건"
+        )
+        self.status_message.emit(summary)
+        QMessageBox.information(self, "밴드 단독 예약 결과", summary)
+        failures = payload.get("failed", ())
+        if not isinstance(failures, (list, tuple)):
+            return
+        prompted_accounts: set[str] = set()
+        for failure in failures:
+            if not isinstance(failure, Mapping) or not failure.get("session_error"):
+                continue
+            account = str(failure.get("account_id") or "default")
+            if account in prompted_accounts:
+                continue
+            prompted_accounts.add(account)
+            prompt = self._band_session_error_prompt
+            if prompt is not None:
+                prompt(account, str(failure.get("error") or "밴드 세션 오류"))
+
+        queued = payload.get("queued", ())
+        if isinstance(queued, (list, tuple)):
+            completed_ids = tuple(
+                str(item.get("sku_id") or "")
+                for item in queued
+                if isinstance(item, Mapping) and str(item.get("sku_id") or "")
+            )
+            if completed_ids:
+                self.skus_changed.emit(completed_ids)
 
     def _publish_bunjang(self, sku_ids: Sequence[str], *, all_items: bool) -> None:
         ready_ids = self._ready_bunjang_ids(sku_ids)

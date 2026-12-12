@@ -12,14 +12,17 @@ from __future__ import annotations
 # mypy: disable-error-code=attr-defined
 import json
 import os
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 from nnos.channels.band.post_content import band_post_body, clean_band_title
 from nnos.domain.entities import KST, Sku, kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, OutboxJobType, SkuState
+from nnos.domain.media_order import effective_media
 from nnos.domain.normalization import normalize_exact_match_title
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
 from nnos.ledger.band_rotation_repo import BandRotationRepository
@@ -2376,6 +2379,216 @@ class CashflowService:
             "queued": queued,
         }
 
+    def enqueue_band_direct_reservations(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        accounts: tuple[str, ...] = ("default", "slot2"),
+        start_hour_kst: int = 10,
+        start_minute_kst: int = 0,
+        interval_minutes: int = 10,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Queue hand-selected SKUs for BAND without cashflow eligibility rules."""
+        account_ids = tuple(dict.fromkeys(str(account).strip() for account in accounts))
+        if not account_ids or any(
+            account not in {"default", "slot2"} for account in account_ids
+        ):
+            raise ValueError("밴드 예약 계정은 default 또는 slot2여야 합니다.")
+        if not 0 <= int(start_hour_kst) <= 23:
+            raise ValueError("예약 시작 시각은 0~23시여야 합니다.")
+        if not 0 <= int(start_minute_kst) <= 59:
+            raise ValueError("예약 시작 분은 0~59분이어야 합니다.")
+
+        ids = tuple(dict.fromkeys(str(sku_id).strip() for sku_id in sku_ids if str(sku_id).strip()))
+        interval = _snap_interval_to_ten(interval_minutes)
+        start_minute = _snap_minute_to_ten(start_minute_kst)
+        now = self._now()
+        base_start = _earliest_band_schedule(
+            now, hour=int(start_hour_kst), minute=start_minute
+        )
+        skus = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        queued: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+        per_account_count = {account: 0 for account in account_ids}
+        account_limit = 30
+
+        for index, sku_id in enumerate(ids, start=1):
+            self._emit_progress(
+                progress_callback, index, len(ids), "밴드 단독 예약 대상 확인"
+            )
+            sku = skus.get_sku(sku_id)
+            if sku is None:
+                skipped.append({"sku_id": sku_id, "reason": "SKU를 찾을 수 없습니다."})
+                continue
+            if sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                skipped.append(
+                    {"sku_id": sku_id, "reason": "판매 또는 폐기 완료 상품입니다."}
+                )
+                continue
+            if sku.state not in {SkuState.ANALYZED, SkuState.LISTED, SkuState.ROTATING}:
+                skipped.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": f"예약할 수 없는 상품 상태입니다: {sku.state.value}",
+                    }
+                )
+                continue
+            if not sku.title.strip() or not clean_band_title(sku.title, sku.attributes):
+                skipped.append({"sku_id": sku_id, "reason": "상품 제목이 비어 있습니다."})
+                continue
+
+            media = effective_media(skus.list_media(sku_id))
+            photo_paths = []
+            for item in media:
+                if item.media_role.value == "STUDIO_VTON":
+                    continue
+                candidate_path = (
+                    item.studio_path
+                    if item.media_role.value == "STUDIO_SHADOW" and item.studio_path
+                    else item.original_path
+                )
+                path = Path(candidate_path)
+                if path.is_file() and path.suffix.casefold() in {
+                    ".jpg", ".jpeg", ".png", ".webp"
+                }:
+                    photo_paths.append(str(path.resolve(strict=False)))
+            photo_paths = list(dict.fromkeys(photo_paths))[:10]
+            if not photo_paths:
+                skipped.append({"sku_id": sku_id, "reason": "등록할 사진이 없습니다."})
+                continue
+            if len(photo_paths) < 3:
+                skipped.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": f"밴드 예약에는 사진 3~10장이 필요합니다 ({len(photo_paths)}장).",
+                    }
+                )
+                continue
+
+            price = (
+                int(sku.band_list_price_krw)
+                if int(sku.band_list_price_krw or 0) > 0
+                else 10_000 if _is_band_padding_or_coat(sku) else 5_000
+            )
+            body = band_post_body(sku, price)
+            account_id = next(
+                (
+                    account
+                    for account in account_ids
+                    if per_account_count[account] < account_limit
+                ),
+                "",
+            )
+            if not account_id:
+                skipped.append(
+                    {
+                        "sku_id": sku_id,
+                        "reason": "선택한 밴드 계정의 예약 한도(계정당 30건)를 초과했습니다.",
+                    }
+                )
+                continue
+            schedule_index = len(queued)
+            scheduled = base_start + timedelta(minutes=schedule_index * interval)
+            scheduled_text = scheduled.isoformat(timespec="seconds")
+            payload: dict[str, Any] = {
+                "price_krw": price,
+                "scheduled_for_kst": scheduled_text,
+                "title": body.splitlines()[0],
+                "body": body,
+                "media_paths": photo_paths,
+                "extra_payload": {
+                    "band_direct_reservation": True,
+                    "band_interval_minutes": interval,
+                },
+            }
+            try:
+                with self.db.write_transaction():
+                    current = skus.get_sku(sku_id)
+                    if current is None:
+                        raise ValueError("SKU를 찾을 수 없습니다.")
+                    if current.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                        skipped.append(
+                            {"sku_id": sku_id, "reason": "판매 또는 폐기 완료 상품입니다."}
+                        )
+                        continue
+                    if current.state not in {
+                        SkuState.ANALYZED,
+                        SkuState.LISTED,
+                        SkuState.ROTATING,
+                    }:
+                        skipped.append(
+                            {
+                                "sku_id": sku_id,
+                                "reason": (
+                                    "예약할 수 없는 상품 상태입니다: "
+                                    f"{current.state.value}"
+                                ),
+                            }
+                        )
+                        continue
+                    if any(
+                        listing.channel_code is ChannelCode.BAND
+                        and listing.listing_status
+                        in {ListingStatus.ACTIVE, ListingStatus.RESERVED}
+                        for listing in listings.list_for_sku(sku_id)
+                    ):
+                        skipped.append(
+                            {"sku_id": sku_id, "reason": "이미 밴드에 예약 또는 게시된 상품입니다."}
+                        )
+                        continue
+                    listing = listings.create_listing(
+                        sku_id=sku_id,
+                        channel_code=ChannelCode.BAND,
+                        account_id=account_id,
+                        listed_price_krw=price,
+                        listing_status=ListingStatus.DRAFT,
+                        channel_payload=payload,
+                    )
+                    fields: dict[str, Any] = {"band_list_price_krw": price}
+                    if current.state is SkuState.ANALYZED:
+                        fields["state"] = SkuState.LISTED
+                    skus.update_sku(
+                        sku_id,
+                        expected_lock_version=current.lock_version,
+                        **fields,
+                    )
+            except Exception as exc:
+                failed.append(
+                    {"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"}
+                )
+                continue
+
+            queued.append(
+                {
+                    "sku_id": sku_id,
+                    "account_id": account_id,
+                    "price_krw": price,
+                    "scheduled_for_kst": scheduled_text,
+                    "listing_id": listing.listing_id,
+                    "title": payload["title"],
+                    "body": body,
+                    "media_paths": photo_paths,
+                }
+            )
+            per_account_count[account_id] += 1
+
+        if ids and progress_callback is not None:
+            progress_callback(len(ids), len(ids), "밴드 단독 예약 큐 생성 완료")
+        return {
+            "queued_count": len(queued),
+            "queued": queued,
+            "skipped_count": len(skipped),
+            "skipped": skipped,
+            "failed_count": len(failed),
+            "failed": failed,
+            "band_interval_minutes": interval,
+            "first_scheduled_kst": queued[0]["scheduled_for_kst"] if queued else None,
+            "last_scheduled_kst": queued[-1]["scheduled_for_kst"] if queued else None,
+        }
+
     def build_band_copy_text(
         self,
         items: Sequence[CashflowCandidate],
@@ -2936,6 +3149,304 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             "pushed": pushed is not None,
             "push": pushed,
         }
+
+    def enqueue_band_direct_reservations(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        accounts: tuple[str, ...] = ("default", "slot2"),
+        start_hour_kst: int = 10,
+        start_minute_kst: int = 0,
+        interval_minutes: int = 10,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Queue hand-selected BAND-only items, then publish via the shell bridge."""
+        result = CashflowService(self.db).enqueue_band_direct_reservations(
+            sku_ids,
+            accounts=accounts,
+            start_hour_kst=start_hour_kst,
+            start_minute_kst=start_minute_kst,
+            interval_minutes=interval_minutes,
+            progress_callback=progress_callback,
+        )
+        reservations = [
+            dict(item)
+            for item in result.get("queued", ())
+            if isinstance(item, Mapping)
+        ]
+        if not reservations:
+            return result
+
+        bridge = None
+        staged_files: list[Path] = []
+        staged_directories: list[Path] = []
+        shell_failed: list[dict[str, Any]] = []
+        successful_ids: set[str] = set()
+        succeeded_accounts: set[str] = set()
+        account_reservations: dict[str, list[dict[str, Any]]] = {}
+        for item in reservations:
+            account = str(item.get("account_id") or "default")
+            account_reservations.setdefault(account, []).append(item)
+
+        def is_session_error(text: str) -> bool:
+            lowered = text.casefold()
+            return any(
+                token in lowered
+                for token in ("세션", "연결", "chrome", "로그인", "cdp")
+            )
+
+        try:
+            from nnos.channels.band.shell_bridge import ShellBandBridge
+
+            bridge = ShellBandBridge(
+                self.storage,
+                self.db,
+                getattr(self, "channel_registry", None),
+                background_mode=bool(getattr(self, "chrome_background_mode", False)),
+            )
+            stage_root = (Path(self.storage.app_root) / ".band_staging").resolve(
+                strict=False
+            )
+            for item in reservations:
+                sku_id = str(item.get("sku_id") or "")
+                try:
+                    source_paths = [
+                        Path(str(path)).resolve(strict=False)
+                        for path in item.get("media_paths", ())
+                    ]
+                    folder = (stage_root / sku_id).resolve(strict=False)
+                    if folder.parent != stage_root:
+                        raise ValueError(f"잘못된 밴드 사진 스테이징 SKU ID: {sku_id}")
+                    existing = (
+                        sorted(
+                            path
+                            for path in folder.iterdir()
+                            if path.is_file()
+                            and path.suffix.casefold()
+                            in {".jpg", ".jpeg", ".png", ".webp"}
+                        )
+                        if folder.is_dir()
+                        else []
+                    )
+                    if 3 <= len(existing) <= 10:
+                        continue
+                    if folder.exists():
+                        raise ValueError(
+                            f"기존 밴드 사진 스테이징 폴더를 확인할 수 없습니다: {sku_id}"
+                        )
+                    if len(source_paths) < 3:
+                        raise ValueError(f"밴드 예약에 필요한 사진이 부족합니다: {sku_id}")
+                    folder.mkdir(parents=True, exist_ok=False)
+                    staged_directories.append(folder)
+                    for image_index, source in enumerate(source_paths[:10], start=1):
+                        if not source.is_file():
+                            raise FileNotFoundError(
+                                f"밴드 등록 사진을 찾을 수 없습니다: {source}"
+                            )
+                        target = folder / f"{image_index:02d}{source.suffix.casefold()}"
+                        shutil.copy2(source, target)
+                        staged_files.append(target)
+                except Exception as exc:
+                    shell_failed.append(
+                        {
+                            "sku_id": sku_id,
+                            "account_id": str(item.get("account_id") or "default"),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    account = str(item.get("account_id") or "default")
+                    account_reservations[account] = [
+                        candidate
+                        for candidate in account_reservations.get(account, [])
+                        if str(candidate.get("sku_id") or "") != sku_id
+                    ]
+
+            batch_factory = bridge._batch_factory
+            current_account = "default"
+
+            source_accounts_store = bridge.accounts_store
+            actual_accounts = {
+                str(account.id): account
+                for account in source_accounts_store.load()
+            }
+            for account, group in tuple(account_reservations.items()):
+                if group and (
+                    account not in actual_accounts
+                    or not bool(actual_accounts[account].enabled)
+                ):
+                    shell_failed.extend(
+                        {
+                            "sku_id": str(item.get("sku_id") or ""),
+                            "account_id": account,
+                            "error": f"선택한 밴드 계정이 비활성화되었거나 없습니다: {account}",
+                        }
+                        for item in group
+                    )
+                    account_reservations[account] = []
+
+            class DirectAccountStore:
+                """Keep BandBatch's selected account update from dropping the other slot."""
+
+                def load(self) -> list[Any]:
+                    loaded = source_accounts_store.load()
+                    for account in loaded:
+                        if str(account.id) in {"default", "slot2"}:
+                            account.enabled = True
+                    return loaded
+
+                def session(self, account: Any) -> Any:
+                    return source_accounts_store.session(account)
+
+                def save(self, selected_accounts: Sequence[Any]) -> None:
+                    merged = {
+                        str(account.id): account
+                        for account in source_accounts_store.load()
+                    }
+                    for selected in selected_accounts:
+                        target = merged.get(str(selected.id))
+                        if target is not None:
+                            for name, value in vars(selected).items():
+                                setattr(target, name, value)
+                    source_accounts_store.save(list(merged.values()))
+
+            batch_account_store = DirectAccountStore()
+            bridge.accounts_store = batch_account_store
+
+            def account_batch_factory(
+                accounts_store: Any,
+                available_accounts: Sequence[Any],
+                journal: Path,
+                **kwargs: Any,
+            ) -> Any:
+                selected = [
+                    account
+                    for account in available_accounts
+                    if str(getattr(account, "id", "")) == current_account
+                ]
+                return batch_factory(batch_account_store, selected, journal, **kwargs)
+
+            bridge._batch_factory = account_batch_factory
+            for account in dict.fromkeys(str(value) for value in accounts):
+                current_account = str(account)
+                group = account_reservations.get(current_account, [])
+                if not group:
+                    continue
+                try:
+                    shell_result = bridge.publish_cashflow_reservations(
+                        group,
+                        progress_callback=progress_callback,
+                        background=bool(
+                            getattr(self, "chrome_background_mode", False)
+                        ),
+                    )
+                except Exception as exc:
+                    shell_failed.extend(
+                        {
+                            "sku_id": str(item.get("sku_id") or ""),
+                            "account_id": current_account,
+                            "session_error": is_session_error(str(exc)),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        for item in group
+                    )
+                    continue
+                successful = {
+                    str(sku_id)
+                    for sku_id in shell_result.get("succeeded_sku_ids", ())
+                }
+                successful_ids.update(successful)
+                succeeded_accounts.update(
+                    str(account_id)
+                    for account_id in shell_result.get("succeeded_accounts", ())
+                )
+                reported_failures = {
+                    str(failure.get("sku_id") or "")
+                    for failure in shell_result.get("failed", ())
+                    if isinstance(failure, Mapping)
+                }
+                for failure in shell_result.get("failed", ()):
+                    if isinstance(failure, Mapping):
+                        shell_failed.append(
+                            {
+                                "sku_id": str(failure.get("sku_id") or ""),
+                                "account_id": current_account,
+                                "session_error": False,
+                                "error": str(failure.get("error") or "밴드 예약 발행 실패"),
+                            }
+                        )
+                messages = [str(message) for message in shell_result.get("messages", ())]
+                for item in group:
+                    sku_id = str(item.get("sku_id") or "")
+                    if sku_id in successful or sku_id in reported_failures:
+                        continue
+                    shell_failed.append(
+                        {
+                            "sku_id": sku_id,
+                            "account_id": current_account,
+                            "session_error": bool(messages)
+                            and is_session_error(messages[0]),
+                            "error": messages[0]
+                            if messages
+                            else "밴드 예약 발행이 완료되지 않았습니다.",
+                        }
+                    )
+
+            marker = getattr(self, "mark_channel_session_verified", None)
+            if callable(marker):
+                for account in succeeded_accounts:
+                    try:
+                        marker("band", account)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            shell_failed.extend(
+                {
+                    "sku_id": str(item.get("sku_id") or ""),
+                    "account_id": str(item.get("account_id") or "default"),
+                    "session_error": is_session_error(str(exc)),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                for item in reservations
+                if str(item.get("sku_id") or "") not in successful_ids
+                and not any(
+                    failure.get("sku_id") == str(item.get("sku_id") or "")
+                    for failure in shell_failed
+                )
+            )
+        finally:
+            for path in staged_files:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for directory in reversed(staged_directories):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+
+        all_failures = [
+            *(
+                dict(item)
+                for item in result.get("failed", ())
+                if isinstance(item, Mapping)
+            ),
+            *shell_failed,
+        ]
+        successful_reservations = [
+            item
+            for item in reservations
+            if str(item.get("sku_id") or "") in successful_ids
+        ]
+        result.update(
+            queued_count=len(successful_reservations),
+            queued=successful_reservations,
+            failed=all_failures,
+            failed_count=len(all_failures),
+            shell_band_direct=True,
+            succeeded_accounts=tuple(sorted(succeeded_accounts)),
+        )
+        return result
 
     def enqueue_band_channeling_reservations(
         self,
