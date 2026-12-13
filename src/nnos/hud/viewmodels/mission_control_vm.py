@@ -515,7 +515,8 @@ class MissionControlViewModel(QObject):
                 FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
                 WHERE l.channel_code = 'bunjang' GROUP BY l.sku_id
             ), lifecycle AS (
-                SELECT s.sku_id, s.state, COALESCE(l.registered, 0) AS registered,
+                SELECT s.sku_id, s.state, s.base_list_price_krw,
+                       COALESCE(l.registered, 0) AS registered,
                        COALESCE(l.selling, 0) AS selling,
                        COALESCE(l.hidden, 0) AS hidden,
                        COALESCE(l.error, 0) AS error,
@@ -534,7 +535,10 @@ class MissionControlViewModel(QObject):
             SELECT
                 SUM(CASE WHEN state IN ('SOURCED', 'PHOTOGRAPHED', 'ANALYZED')
                               AND registered = 0 THEN 1 ELSE 0 END) AS unlisted_count,
-                SUM(registered) AS platform_count,
+                SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
+                              THEN 1 ELSE 0 END) AS platform_count,
+                COALESCE(SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
+                              THEN base_list_price_krw ELSE 0 END), 0) AS platform_value_krw,
                 SUM(CASE WHEN registered = 1 AND state != 'SOLD' AND selling = 1
                               AND hidden = 0 AND error = 0 THEN 1 ELSE 0 END) AS selling_count,
                 SUM(CASE WHEN registered = 1 AND hidden = 1 AND state != 'SOLD'
@@ -552,7 +556,11 @@ class MissionControlViewModel(QObject):
         ).fetchone()
         return BusinessKpiSnapshot(
             inventory_count=int(row["inventory_count"]),
-            inventory_value_krw=int(row["inventory_value"]),
+            inventory_value_krw=int(
+                lifecycle["platform_value_krw"]
+                if int(lifecycle["platform_count"] or 0) > 0
+                else row["inventory_value"]
+            ),
             visible_count=int(row["visible_count"]),
             hidden_count=int(row["hidden_count"]),
             recent_revenue_krw=int(row["recent_revenue"]),

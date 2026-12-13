@@ -362,6 +362,7 @@ class CoreSyncOrchestrator:
                     sync_errors += 1
                     logger.warning("Reconcile OS->Band failed for %s: %s", sku_id, exc)
 
+        band_sold_synced = self.reconcile_band_sold_to_os(grace_days=3)
         snapshot = self.compute_three_core_consistency(days=days)
         return {
             "backfilled_band_posts": backfilled,
@@ -370,6 +371,76 @@ class CoreSyncOrchestrator:
             "band_only": int(link_result.get("band_only", 0)),
             "os_to_band_synced": os_to_band_synced,
             "band_to_os_synced": band_to_os_synced,
+            "band_sold_synced_to_os": band_sold_synced,
             "sync_errors": sync_errors,
             "consistency": snapshot.as_dict(),
         }
+
+    def reconcile_band_sold_to_os(self, *, grace_days: int = 3) -> int:
+        """Propagate sold Band posts to linked OS SKUs as SOLD with 3-day Bunjang grace."""
+        from datetime import datetime, timedelta
+
+        from nnos.domain.entities import kst_now
+        from nnos.domain.enums import ChannelCode, SkuState
+        from nnos.ledger.sku_repo import SkuRepository
+
+        now = kst_now()
+        now_iso = now.isoformat(timespec="seconds")
+        sku_repo = SkuRepository(self._db)
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT
+                    x.sku_id,
+                    bp.band_pid,
+                    bp.account_id,
+                    bp.post_url,
+                    bp.posted_at,
+                    COALESCE(bp.sold_price_krw, bp.list_price_krw, 0) AS sold_price
+                FROM cross_channel_links AS x
+                JOIN band_ledger_posts AS bp ON bp.band_pid = x.remote_pid
+                JOIN skus AS s ON s.sku_id = x.sku_id
+                WHERE LOWER(x.channel_code) = 'band'
+                  AND x.match_status != 'UNLINKED'
+                  AND UPPER(COALESCE(bp.post_status, '')) = 'SOLD'
+                  AND s.state NOT IN ('SOLD', 'LIQUIDATED');
+                """
+            ).fetchall()
+
+        updated = 0
+        for row in rows:
+            sku_id = str(row["sku_id"] or "").strip()
+            sku = sku_repo.get_sku(sku_id)
+            if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                continue
+            sold_at_raw = str(row["posted_at"] or "").strip() or now_iso
+            try:
+                base_dt = datetime.fromisoformat(sold_at_raw)
+                if base_dt.tzinfo is None:
+                    base_dt = base_dt.replace(tzinfo=now.tzinfo)
+            except ValueError:
+                base_dt = now
+            eligible_iso = (base_dt + timedelta(days=max(1, int(grace_days)))).isoformat(
+                timespec="seconds"
+            )
+            sold_price = int(row["sold_price"] or 0) or int(
+                sku.band_list_price_krw or sku.base_list_price_krw or 0
+            )
+            attrs = dict(sku.attributes)
+            attrs["band_sold_at"] = sold_at_raw
+            attrs["bunjang_delete_eligible_at"] = eligible_iso
+            attrs["bunjang_hidden"] = True
+            with self._db.write_transaction():
+                sku_repo.update_sku(
+                    sku.sku_id,
+                    expected_lock_version=sku.lock_version,
+                    state=SkuState.SOLD,
+                    sold_channel=ChannelCode.BAND,
+                    sold_account_id=str(row["account_id"] or "default"),
+                    sold_reference_url=str(row["post_url"] or "") or None,
+                    final_sold_price=sold_price,
+                    sold_at=sold_at_raw,
+                    attributes=attrs,
+                )
+            updated += 1
+        return updated

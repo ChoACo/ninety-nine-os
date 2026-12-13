@@ -178,6 +178,15 @@ class BandLedgerServiceMixin:
                 confirmed_price = int(
                     sku.band_list_price_krw or sku.base_list_price_krw or 0
                 )
+            from datetime import timedelta
+
+            eligible_iso = (service._now() + timedelta(days=3)).isoformat(
+                timespec="seconds"
+            )
+            sold_attrs = dict(sku.attributes)
+            sold_attrs["band_sold_at"] = now_iso
+            sold_attrs["bunjang_delete_eligible_at"] = eligible_iso
+            sold_attrs["bunjang_hidden"] = True
             repo.update_sku(
                 sku_id,
                 expected_lock_version=sku.lock_version,
@@ -189,6 +198,7 @@ class BandLedgerServiceMixin:
                 sold_reference_url=str(getattr(candidate, "post_url", "") or "") or None,
                 final_sold_price=confirmed_price,
                 sold_at=now_iso,
+                attributes=sold_attrs,
             )
             marked.append(sku_id)
             post_url = str(getattr(candidate, "post_url", "") or "")

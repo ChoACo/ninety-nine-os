@@ -139,6 +139,22 @@ class BandRotationRepository:
             ).fetchall()
         return [row_to_band_rotation(row) for row in rows]
 
+    def list_scheduled_rotations(self, *, limit: int = 200) -> list[BandRotation]:
+        """Return Band rotations currently queued/scheduled for posting."""
+        if limit <= 0:
+            raise ValueError("limit must be > 0")
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM band_rotation_state
+                WHERE rotation_status = 'SCHEDULED'
+                ORDER BY updated_at DESC, sku_id ASC
+                LIMIT ?;
+                """,
+                (limit,),
+            ).fetchall()
+        return [row_to_band_rotation(row) for row in rows]
+
     def list_expiry_targets(
         self,
         *,

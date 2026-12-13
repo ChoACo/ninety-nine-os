@@ -4005,3 +4005,156 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             details = [f"{code}: {reason}" for code, reason in failures[:5]]
             summary += " | " + " / ".join(details)
         return summary
+
+    def list_band_sold_bunjang_cleanup_targets(
+        self,
+        *,
+        grace_days: int = 3,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """List Band-sold SKUs still on Bunjang and flag those past the 3-day grace window."""
+        current_now = now or kst_now()
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        targets: list[dict[str, Any]] = []
+        for sku in repository.list_by_state(SkuState.SOLD):
+            if sku.sold_channel != ChannelCode.BAND:
+                continue
+            if bool(sku.attributes.get("bunjang_deleted_after_3d")):
+                continue
+            bj_listings = [
+                item
+                for item in listings.list_for_sku(sku.sku_id)
+                if item.channel_code == ChannelCode.BUNJANG
+                and item.remote_listing_id
+                and item.listing_status != ListingStatus.DELISTED
+            ]
+            if not bj_listings:
+                continue
+            sold_raw = str(
+                sku.attributes.get("band_sold_at") or sku.sold_at or ""
+            ).strip()
+            try:
+                sold_dt = datetime.fromisoformat(sold_raw)
+                if sold_dt.tzinfo is None:
+                    sold_dt = sold_dt.replace(tzinfo=current_now.tzinfo)
+            except ValueError:
+                sold_dt = current_now
+            days_elapsed = max(0.0, (current_now - sold_dt).total_seconds() / 86400.0)
+            targets.append(
+                {
+                    "sku_id": sku.sku_id,
+                    "sku_code": sku.sku_code,
+                    "title": sku.title,
+                    "sold_at": sold_raw,
+                    "days_elapsed": round(days_elapsed, 1),
+                    "eligible": days_elapsed >= float(max(1, int(grace_days))),
+                    "remote_listing_ids": [
+                        str(item.remote_listing_id) for item in bj_listings
+                    ],
+                }
+            )
+        targets.sort(key=lambda item: float(item["days_elapsed"]), reverse=True)
+        return targets
+
+    def cleanup_band_sold_bunjang_after_grace(
+        self,
+        *,
+        grace_days: int = 3,
+        dry_run: bool = False,
+        now: datetime | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Remove Bunjang listings for Band-sold SKUs past 3-day hidden grace, keeping OS SOLD."""
+        current_now = now or kst_now()
+        now_iso = current_now.isoformat(timespec="seconds")
+        targets = self.list_band_sold_bunjang_cleanup_targets(
+            grace_days=grace_days, now=current_now
+        )
+        eligible = [item for item in targets if item["eligible"]]
+        waiting = [item for item in targets if not item["eligible"]]
+        if dry_run or not eligible:
+            return {
+                "checked_count": len(targets),
+                "eligible_count": len(eligible),
+                "waiting_grace_count": len(waiting),
+                "deleted_count": 0,
+                "failed_count": 0,
+                "deleted_sku_ids": [],
+                "failed": [],
+            }
+
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
+        failed: list[dict[str, str]] = []
+        for idx, entry in enumerate(eligible, start=1):
+            sku_id = str(entry["sku_id"])
+            if progress_callback is not None:
+                progress_callback(
+                    idx - 1,
+                    len(eligible),
+                    f"3일 경과 정리 준비 · {entry['title'][:20]}",
+                )
+            for listing in listings.list_for_sku(sku_id):
+                if (
+                    listing.channel_code != ChannelCode.BUNJANG
+                    or not listing.remote_listing_id
+                    or listing.listing_status == ListingStatus.DELISTED
+                ):
+                    continue
+                adapter = self.channel_registry.find(ChannelCode.BUNJANG, listing.account_id)
+                if not isinstance(adapter, BunjangAdapter):
+                    failed.append({"sku_id": sku_id, "error": "번개장터 어댑터 미연결"})
+                    continue
+                batch = next(
+                    (items for cur, items in adapter_batches if cur is adapter),
+                    None,
+                )
+                if batch is None:
+                    batch = []
+                    adapter_batches.append((adapter, batch))
+                batch.append(listing)
+
+        deleted_sku_ids: list[str] = []
+        for adapter, batch in adapter_batches:
+            outcomes = adapter.delete_listings_remote_batch(batch)
+            for listing in batch:
+                outcome = outcomes.get(listing.listing_id)
+                if outcome is not None and outcome.succeeded and outcome.verified:
+                    with self.db.write_transaction():
+                        listings.transition_listing(
+                            listing.listing_id,
+                            ListingStatus.DELISTED,
+                            expected_from=listing.listing_status,
+                            now=now_iso,
+                            error_detail="",
+                        )
+                        sku = repository.get_sku(listing.sku_id)
+                        if sku is not None:
+                            attrs = dict(sku.attributes)
+                            attrs["bunjang_deleted_after_3d"] = True
+                            attrs["bunjang_deleted_at"] = now_iso
+                            attrs["bunjang_hidden"] = True
+                            repository.update_sku(
+                                sku.sku_id,
+                                expected_lock_version=sku.lock_version,
+                                attributes=attrs,
+                            )
+                    if listing.sku_id not in deleted_sku_ids:
+                        deleted_sku_ids.append(listing.sku_id)
+                else:
+                    detail = outcome.error_detail if outcome is not None else "삭제 응답 미확인"
+                    failed.append({"sku_id": listing.sku_id, "error": detail})
+
+        if progress_callback is not None:
+            progress_callback(len(eligible), len(eligible), "밴드 판매 3일 경과 번장 정리 완료")
+        return {
+            "checked_count": len(targets),
+            "eligible_count": len(eligible),
+            "waiting_grace_count": len(waiting),
+            "deleted_count": len(deleted_sku_ids),
+            "failed_count": len(failed),
+            "deleted_sku_ids": deleted_sku_ids,
+            "failed": failed,
+        }

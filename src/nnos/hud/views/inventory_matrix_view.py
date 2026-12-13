@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSpinBox,
+    QStackedWidget,
     QTableView,
     QTabWidget,
     QVBoxLayout,
@@ -34,6 +35,7 @@ from nnos.domain.entities import Sku
 from nnos.domain.enums import SkuState
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS
+from nnos.hud.views.band_native_inventory_panel import BandNativeInventoryPanel
 from nnos.hud.views.inventory_matrix_band_tab import BandSessionTabMixin
 from nnos.hud.views.inventory_matrix_models import (
     _SORT_BY_COLUMN,
@@ -102,6 +104,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._sort_by = "listed_at"
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
+        self._filter_labels: dict[str, QLabel] = {}
         self._channel_filter = "ALL"
         self._channel_chip_buttons: dict[str, QPushButton] = {}
         self._damine_only_buttons: list[QPushButton] = []
@@ -219,6 +222,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
         root.addLayout(first_bar)
 
+        self._inventory_stack = QStackedWidget()
+        self._unified_inventory_page = QWidget()
+        unified_layout = QVBoxLayout(self._unified_inventory_page)
+        unified_layout.setContentsMargins(0, 0, 0, 0)
+        unified_layout.setSpacing(8)
+
         second_bar = QHBoxLayout()
         clear_button = QPushButton("필터 초기화")
         clear_button.clicked.connect(self.reset_filters)
@@ -240,7 +249,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         second_bar.addStretch(1)
         self.count_label = QLabel("총 0건 / 선택 0건")
         second_bar.addWidget(self.count_label)
-        root.addLayout(second_bar)
+        unified_layout.addLayout(second_bar)
 
         self.model = InventoryTableModel(self)
         self.proxy = InventorySortProxyModel(self)
@@ -297,7 +306,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.model.dataChanged.connect(self._update_count)
         self.proxy.rowsInserted.connect(self._update_count)
         self.proxy.rowsRemoved.connect(self._update_count)
-        root.addWidget(self.table, 1)
+        unified_layout.addWidget(self.table, 1)
 
         pagination = QHBoxLayout()
         self.first_page_button = QPushButton("⏮ 처음")
@@ -318,7 +327,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             self.last_page_button,
         ):
             pagination.addWidget(button, 1 if button is self.page_label else 0)
-        root.addLayout(pagination)
+        unified_layout.addLayout(pagination)
 
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
@@ -370,7 +379,21 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         optimization_button.clicked.connect(self.optimization_requested.emit)
         actions.addWidget(optimization_button)
         actions.addStretch(1)
-        root.addLayout(actions)
+        unified_layout.addLayout(actions)
+        self._inventory_stack.addWidget(self._unified_inventory_page)
+
+        self.band_native_panel = BandNativeInventoryPanel(self._db, self)
+        self.band_native_panel.open_sku_requested.connect(
+            self.open_integrated_requested.emit
+        )
+        self.band_native_panel.three_core_sync_requested.connect(
+            self._run_three_core_reconcile
+        )
+        self.band_native_panel.cleanup_3d_requested.connect(
+            self._run_cleanup_band_sold_bunjang_3d
+        )
+        self._inventory_stack.addWidget(self.band_native_panel)
+        root.addWidget(self._inventory_stack, 1)
         return tab
 
     def _build_bunjang_session_tab(self) -> QWidget:
@@ -585,7 +608,9 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 combo.addItem(labels.get(item, item), item)
         combo.currentIndexChanged.connect(self._filters_changed)
         self._filter_widgets[key] = combo
-        layout.addWidget(QLabel(label))
+        filter_label = QLabel(label)
+        self._filter_labels[key] = filter_label
+        layout.addWidget(filter_label)
         layout.addWidget(combo)
 
     def _add_action(
@@ -623,6 +648,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             if style is not None:
                 style.unpolish(chip)
                 style.polish(chip)
+        is_band = normalized == "BAND"
+        op_combo = self._filter_widgets.get("operating_status")
+        op_label = self._filter_labels.get("operating_status")
+        if op_combo is not None:
+            op_combo.setVisible(not is_band)
+        if op_label is not None:
+            op_label.setVisible(not is_band)
+        if hasattr(self, "_inventory_stack"):
+            self._inventory_stack.setCurrentIndex(1 if is_band else 0)
         self._page = 1
         self.reload()
 
@@ -634,6 +668,10 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if self.session_tabs.currentWidget() is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
         self._reload_bunjang_session()
+        if self._channel_filter == "BAND" and hasattr(self, "band_native_panel"):
+            self.band_native_panel.set_search_text(self.search.currentText())
+            self.band_native_panel.reload()
+            return
         filters = self._filters()
 
         def load_rows(
@@ -907,6 +945,9 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.set_channel_filter("ALL")
 
     def _filters_changed(self, *_args: object) -> None:
+        if self._channel_filter == "BAND" and hasattr(self, "band_native_panel"):
+            self.band_native_panel.set_search_text(self.search.currentText())
+            return
         self._page = 1
         self.reload()
 
@@ -1025,10 +1066,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "sold_reconcile_safe_unhide_all_button",
             "sold_reconcile_import_bj_sold_button",
             "three_core_sync_button",
+            "band_cleanup_3d_button",
         ):
             button = getattr(self, name, None)
             if button is not None:
                 button.setEnabled(idle)
+        if hasattr(self, "band_native_panel"):
+            self.band_native_panel.set_actions_enabled(idle)
         for button in self._damine_only_buttons:
             button.setEnabled(self.store_profile_id == "damine" and idle)
 
@@ -1065,8 +1109,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             self.skus_changed.emit(())
             err_count = int(result.get("sync_errors", 0))
             err_suffix = f" · 부분 오류 {err_count}건" if err_count else ""
+            band_sold_synced = int(result.get("band_sold_synced_to_os", 0))
+            if hasattr(self, "band_native_panel"):
+                self.band_native_panel.reload()
             summary = (
                 f"3코어 통합 동기화 완료 · 1:1 연결 {result['linked_1to1']}건 · "
+                f"밴드 판매→OS 반영 {band_sold_synced}건 · "
                 f"양방향 전파 OS→밴드 {result['os_to_band_synced']}건 / "
                 f"밴드→OS {result['band_to_os_synced']}건 · "
                 f"잔여 불일치 {cons['total_drift']}건 · "
@@ -1092,6 +1140,66 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             QApplication.restoreOverrideCursor()
             if button is not None:
                 button.setEnabled(self._task is None)
+
+    def _run_cleanup_band_sold_bunjang_3d(self, _checked: bool = False) -> None:
+        cleanup_cmd = self._command("cleanup_band_sold_bunjang_after_grace")
+        list_cmd = self._command("list_band_sold_bunjang_cleanup_targets")
+        if cleanup_cmd is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "밴드 판매 3일 경과 번장 정리 서비스가 연결되지 않았습니다.",
+            )
+            return
+        eligible_count = 0
+        waiting_count = 0
+        if callable(list_cmd):
+            try:
+                preview = list_cmd(grace_days=3)
+                if isinstance(preview, Mapping):
+                    eligible_count = int(preview.get("eligible_count", 0) or 0)
+                    waiting_count = int(preview.get("waiting_grace_count", 0) or 0)
+                elif isinstance(preview, Sequence):
+                    eligible_count = sum(
+                        1
+                        for item in preview
+                        if isinstance(item, Mapping) and bool(item.get("eligible"))
+                    )
+                    waiting_count = sum(
+                        1
+                        for item in preview
+                        if isinstance(item, Mapping) and not bool(item.get("eligible"))
+                    )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self, "3일 경과 정리 대상 조회 실패", str(exc)
+                )
+                return
+        if callable(list_cmd) and eligible_count == 0:
+            QMessageBox.information(
+                self,
+                "밴드 판매 3일 경과 번장 정리",
+                f"현재 3일이 지나 번개장터에서 정리할 상품이 없습니다.\n"
+                f"· 3일 숨김 보관 대기 중: {waiting_count:,}건",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "밴드 판매 3일 경과 번장 정리",
+            f"밴드에서 판매완료(낙찰)된 뒤 3일이 지난 번개장터 상품 "
+            f"{eligible_count:,}건을 번개장터에서 정리할까요?\n"
+            f"· 3일 미만 숨김 보관 유지: {waiting_count:,}건\n"
+            f"· OS 판매완료 원장과 밴드 판매 이력은 그대로 보존됩니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._launch(
+            f"밴드 판매 3일 경과 번장 정리 중 ({eligible_count:,}건)…",
+            lambda report: cleanup_cmd(grace_days=3, progress_callback=report),
+            session_context=("bunjang", "default"),
+        )
 
     def _open_inventory_audit_dialog(self, _checked: bool = False) -> None:
         from nnos.hud.widgets.inventory_audit_dialog import InventoryAuditDialog

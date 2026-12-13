@@ -137,6 +137,15 @@ class BandSessionTabMixin:
             self._confirm_selected_band_sales
         )
         controls.addWidget(self.band_confirm_sold_button)
+        self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리")
+        self.band_cleanup_3d_button.setToolTip(
+            "밴드 판매완료(낙찰) 후 3일간 번개장터에 숨김 보관된 상품을 정리합니다. "
+            "(OS 판매완료·밴드 이력은 보존)"
+        )
+        self.band_cleanup_3d_button.clicked.connect(
+            self._run_cleanup_band_sold_bunjang_3d
+        )
+        controls.addWidget(self.band_cleanup_3d_button)
         self.band_settlement_button = QPushButton("📦 합배송 정산표")
         self.band_settlement_button.clicked.connect(self._show_band_settlement)
         controls.addWidget(self.band_settlement_button)
