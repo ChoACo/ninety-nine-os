@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from PyQt6.QtWidgets import QApplication
 
 from nnos.bootstrap import NnosRuntime
 from nnos.channels.bunjang.adapter import BunjangAdapter
+from nnos.channels.bunjang.proshop_common import BUNJANG_MANAGE_URL
 from nnos.channels.bunjang.proshop_sync import ProshopSyncMixin
 from nnos.channels.registry import ChannelRegistry
 from nnos.config.paths import StorageConfig
@@ -140,6 +142,8 @@ def test_crawl_and_rebuild_bunjang_ledger_creates_backup_and_is_idempotent(
     assert result["hidden_count"] == 1
     assert result["skipped_existing"] == 0
     assert result["failed_count"] == 0
+    assert result["total_photos"] == 2
+    assert result["empty_photo_count"] == 0
 
     # Verify backup folders & metadata.json
     meta_files = sorted(backup_root.rglob("metadata.json"))
@@ -175,6 +179,223 @@ def test_crawl_and_rebuild_bunjang_ledger_creates_backup_and_is_idempotent(
     assert second["imported_count"] == 0
     assert second["skipped_existing"] == 2
     db.close()
+
+
+@pytest.mark.parametrize(
+    ("api_payload", "expects_fallback"),
+    [
+        (None, True),
+        (
+            {
+                "data": {
+                    "product": {
+                        "name": "API 상품",
+                        "description": "",
+                        "imageUrls": [],
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "data": {
+                    "product": {
+                        "name": "API 상품",
+                        "description": "API 설명",
+                        "imageUrls": [],
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "data": {
+                    "product": {
+                        "name": "API 상품",
+                        "description": "",
+                        "imageUrls": ["https://media.bunjang.co.kr/api-only.jpg"],
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "data": {
+                    "product": {
+                        "name": "API 상품",
+                        "description": "API 설명",
+                        "imageUrls": ["https://media.bunjang.co.kr/api-only.jpg"],
+                    }
+                }
+            },
+            False,
+        ),
+    ],
+)
+def test_fetch_proshop_product_details_uses_mobile_dom_fallback(
+    api_payload: object,
+    expects_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_urls = [
+        "https://media.bunjang.co.kr/product/380099_2_170000_w640.jpg?width=640",
+        "https://media.bunjang.co.kr/product/380099_1_170000_w640.jpg",
+        "https://media.bunjang.co.kr/product/380099_1_170000_w1280.jpg",
+        "https://media.bunjang.co.kr/product/380099_2_170000.jpg",
+        "https://media.bunjang.co.kr/product/999999_1_170000_w2048.jpg",
+    ]
+
+    class _FakePage:
+        url = "https://m.bunjang.co.kr/products/380099"
+
+        def __init__(self) -> None:
+            self.gotos: list[tuple[str, str | None]] = []
+            self.waits: list[int] = []
+
+        def goto(
+            self, url: str, *, wait_until: str, timeout: int | None = None
+        ) -> None:
+            _ = timeout
+            self.gotos.append((url, wait_until))
+
+        def evaluate(self, expression: str, arg: object = None) -> object:
+            if "const urls = [" in expression:
+                return api_payload
+            if "document.images" in expression:
+                return image_urls
+            if "document.querySelectorAll" in expression:
+                return {
+                    "description": "상세 설명\n배송비 3,000원\n이 상품과 비슷해요",
+                    "bodyText": "",
+                }
+            if "window.scrollTo" in expression:
+                return None
+            raise AssertionError(f"Unexpected evaluate expression: {expression[:80]}")
+
+        def wait_for_timeout(self, milliseconds: int) -> None:
+            self.waits.append(milliseconds)
+
+    class _FakeTransport:
+        def acquire_session(self, _name: str) -> Any:
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        def ensure_single_tab(self) -> None:
+            return None
+
+        def acquire_primary_page(self) -> _FakePage:
+            return page
+
+    page = _FakePage()
+    adapter = BunjangAdapter(transport=_FakeTransport())  # type: ignore[arg-type]
+    monkeypatch.setattr(adapter, "_acquire_page", lambda: page)
+
+    details = adapter.fetch_proshop_product_details(["380099"])
+
+    assert page.gotos[0] == (BUNJANG_MANAGE_URL, "domcontentloaded")
+    detail = details["380099"]
+    if expects_fallback:
+        assert page.gotos[1] == (
+            "https://m.bunjang.co.kr/products/380099",
+            "domcontentloaded",
+        )
+        assert detail["image_urls"] == (
+            "https://media.bunjang.co.kr/product/380099_1_170000_w1280.jpg",
+            "https://media.bunjang.co.kr/product/380099_2_170000.jpg",
+        )
+        assert detail["image_url_candidates"] == (
+            (
+                "https://media.bunjang.co.kr/product/380099_1_170000_w1280.jpg",
+                "https://media.bunjang.co.kr/product/380099_1_170000_w640.jpg",
+            ),
+            (
+                "https://media.bunjang.co.kr/product/380099_2_170000.jpg",
+                "https://media.bunjang.co.kr/product/380099_2_170000_w640.jpg?width=640",
+            ),
+        )
+        assert 600 in page.waits
+    else:
+        assert len(page.gotos) == 1
+        assert detail["image_urls"] == ("https://media.bunjang.co.kr/api-only.jpg",)
+        assert page.waits == [100]
+    expected_description = "상세 설명"
+    if isinstance(api_payload, dict):
+        api_product = api_payload.get("data", {}).get("product", {})
+        if api_product.get("description"):
+            expected_description = api_product["description"]
+    assert detail["description"] == expected_description
+
+
+def test_download_bunjang_image_strips_resize_query_and_saves_jpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+
+    from nnos.bootstrap import NnosRuntime
+
+    source = io.BytesIO()
+    Image.new("RGBA", (20, 12), color=(255, 0, 0, 100)).save(source, format="PNG")
+    payload = source.getvalue()
+    requested: list[str] = []
+
+    def _fake_urlopen(request: Any, timeout: int) -> io.BytesIO:
+        _ = timeout
+        requested.append(request.full_url)
+        if len(requested) == 1:
+            raise OSError("original candidate unavailable")
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    dest = tmp_path / "01.jpg"
+    url = (
+        "https://media.bunjang.co.kr/product/380099_1_170000_w640.jpg"
+        "?width=320&quality=70&token=keep"
+    )
+
+    assert NnosRuntime._download_bunjang_image(url, dest)
+    assert requested == [
+        "https://media.bunjang.co.kr/product/380099_1_170000_w640.jpg?token=keep",
+        url,
+    ]
+    with Image.open(dest) as saved:
+        assert saved.format == "JPEG"
+        assert saved.mode == "RGB"
+        assert saved.size == (20, 12)
+        red, green, blue = saved.getpixel((0, 0))
+        assert red > green > 0 and red > blue > 0
+    assert not dest.with_suffix(".jpg.part").exists()
+
+
+def test_download_bunjang_image_applies_exif_orientation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+
+    from nnos.bootstrap import NnosRuntime
+
+    source = io.BytesIO()
+    image = Image.new("RGB", (20, 12), color="navy")
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(source, format="JPEG", exif=exif)
+    payload = source.getvalue()
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _request, timeout: io.BytesIO(payload),
+    )
+    dest = tmp_path / "02.jpg"
+
+    assert NnosRuntime._download_bunjang_image(
+        "https://media.bunjang.co.kr/product/380099_2_170000.jpg", dest
+    )
+    with Image.open(dest) as saved:
+        assert saved.size == (12, 20)
+        assert saved.getexif().get(274, 1) == 1
 
 
 def test_reset_inventory_ledger_creates_backup_and_preserves_market_intelligence(

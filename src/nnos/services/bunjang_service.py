@@ -2525,28 +2525,94 @@ class BunjangServiceMixin(RuntimeServiceMixin):
 
     @staticmethod
     def _download_bunjang_image(url: str, dest: Path) -> bool:
+        import io
         import urllib.request
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        from PIL import Image, ImageOps
 
         if dest.is_file() and dest.stat().st_size > 0:
-            return True
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "NinetyNineOS/2.0",
-                "Referer": "https://m.bunjang.co.kr/",
-            },
+            try:
+                with Image.open(dest) as existing:
+                    orientation = existing.getexif().get(274, 1)
+                    if (
+                        existing.format == "JPEG"
+                        and existing.mode == "RGB"
+                        and orientation in (None, 1)
+                    ):
+                        existing.verify()
+                        return True
+            except Exception:
+                pass
+
+        resize_keys = {
+            "w",
+            "h",
+            "width",
+            "height",
+            "q",
+            "quality",
+            "resize",
+            "thumb",
+            "thumbnail",
+            "fit",
+            "fm",
+            "format",
+            "dpr",
+            "auto",
+        }
+        parsed = urlsplit(url)
+        original_query = urlencode(
+            [
+                (key, value)
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                if key.casefold() not in resize_keys
+            ]
         )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
-                data = resp.read()
-            if not data:
-                return False
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            return True
-        except Exception as exc:
-            logger.warning("Failed to download Bunjang image %s: %s", url, exc)
-            return False
+        original_url = urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path, original_query, parsed.fragment)
+        )
+        candidates = [original_url]
+        if original_url != url:
+            candidates.append(url)
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = dest.with_suffix(".jpg.part")
+        for candidate in candidates:
+            req = urllib.request.Request(
+                candidate,
+                headers={
+                    "User-Agent": "NinetyNineOS/2.0",
+                    "Referer": "https://m.bunjang.co.kr/",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
+                    data = resp.read()
+                if not data:
+                    raise ValueError("empty image response")
+
+                with Image.open(io.BytesIO(data)) as opened:
+                    image = ImageOps.exif_transpose(opened)
+                    if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                        rgba = image.convert("RGBA")
+                        background = Image.new("RGB", rgba.size, "white")
+                        background.paste(rgba, mask=rgba.getchannel("A"))
+                        image = background
+                    else:
+                        image = image.convert("RGB")
+                    image.save(temp_path, format="JPEG", quality=95, optimize=True)
+                temp_path.replace(dest)
+                return True
+            except Exception as exc:
+                temp_path.unlink(missing_ok=True)
+                logger.warning(
+                    "Failed to download Bunjang image %s from %s: %s",
+                    url,
+                    candidate,
+                    exc,
+                )
+        return False
 
     def crawl_and_rebuild_bunjang_ledger(
         self,
@@ -2583,6 +2649,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 "failed_count": 0,
                 "backup_dir": "",
                 "sku_ids": (),
+                "total_photos": 0,
+                "empty_photo_count": 0,
             }
 
         with self.db.read_connection() as conn:
@@ -2610,6 +2678,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 "failed_count": 0,
                 "backup_dir": "",
                 "sku_ids": (),
+                "total_photos": 0,
+                "empty_photo_count": 0,
             }
 
         missing_pids = [
@@ -2632,6 +2702,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         visible_count = 0
         hidden_count = 0
         failed_count = 0
+        total_photos = 0
+        empty_photo_count = 0
         total = len(missing_products)
 
         for idx, raw in enumerate(missing_products, start=1):
@@ -2648,6 +2720,26 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             hidden = bool(raw.get("bunjang_hidden", False))
             description = str(detail.get("description") or "").strip()
             image_urls = tuple(detail.get("image_urls") or ())
+            raw_image_candidates = detail.get("image_url_candidates")
+            if (
+                isinstance(raw_image_candidates, (tuple, list))
+                and len(raw_image_candidates) == len(image_urls)
+            ):
+                image_candidates = tuple(
+                    (
+                        tuple(
+                            str(url)
+                            for url in candidates
+                            if str(url).startswith("http")
+                        )
+                        or (str(image_urls[index]),)
+                    )
+                    if isinstance(candidates, (tuple, list))
+                    else (str(image_urls[index]),)
+                    for index, candidates in enumerate(raw_image_candidates)
+                )
+            else:
+                image_candidates = tuple((str(url),) for url in image_urls)
 
             if progress_callback is not None:
                 progress_callback(
@@ -2659,11 +2751,15 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             folder = target_backup_dir / self._sanitize_backup_folder_name(pid, title)
             folder.mkdir(parents=True, exist_ok=True)
             downloaded_images: list[Path] = []
-            for img_idx, url in enumerate(image_urls, start=1):
-                ext = ".png" if ".png" in url.lower() else ".jpg"
-                dest = folder / f"{img_idx:02d}{ext}"
-                if self._download_bunjang_image(url, dest):
-                    downloaded_images.append(dest)
+            for candidates in image_candidates:
+                dest = folder / f"{len(downloaded_images) + 1:02d}.jpg"
+                for url in candidates:
+                    if self._download_bunjang_image(url, dest):
+                        downloaded_images.append(dest)
+                        break
+            total_photos += len(downloaded_images)
+            if not downloaded_images:
+                empty_photo_count += 1
 
             metadata_payload = {
                 "pid": pid,
@@ -2752,4 +2848,6 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "failed_count": failed_count,
             "backup_dir": str(target_backup_dir),
             "sku_ids": tuple(imported_ids),
+            "total_photos": total_photos,
+            "empty_photo_count": empty_photo_count,
         }

@@ -1489,10 +1489,15 @@ class MissionControlWindow(QMainWindow):
         hidden = int(result.get("hidden_count", 0))
         skipped = int(result.get("skipped_existing", 0))
         failed = int(result.get("failed_count", 0))
+        total_photos = int(result.get("total_photos", 0))
+        empty_photo_count = int(result.get("empty_photo_count", 0))
         backup_dir = str(result.get("backup_dir") or "")
         message = (
             f"번장 프로샵 원장 재구축 완료\n"
             f"신규 등록 {imported:,}벌 (판매중 {visible:,} · 숨김 {hidden:,})\n"
+            f"사진 {total_photos:,}장 저장"
+            + (f" · 사진 0장 상품 {empty_photo_count:,}개" if empty_photo_count else "")
+            + "\n"
             f"기존 중복 건너뜀 {skipped:,}벌 · 실패 {failed:,}건"
         )
         if backup_dir:

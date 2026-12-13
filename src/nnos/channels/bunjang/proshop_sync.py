@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from urllib.parse import urljoin
 
 from .proshop_common import (
     ALL_HIDDEN_STATUS_LABEL,
@@ -28,6 +29,7 @@ from .proshop_common import (
     Sequence,
     SoldSignal,
     datetime,
+    logger,
     normalize_exact_match_title,
     parse_qs,
     re,
@@ -38,6 +40,114 @@ from .proshop_common import (
 
 
 class ProshopSyncMixin(ProshopCommonMixin):
+    @staticmethod
+    def _trim_bunjang_description(value: str) -> str:
+        boundary = re.search(
+            r"(?im)^\s*(?:배송비|내 상품 관리|이 상품과 비슷해요)", value
+        )
+        if boundary is not None:
+            value = value[: boundary.start()]
+        return value.strip()
+
+    @classmethod
+    def _extract_bunjang_dom_description(cls, page: Any) -> str:
+        result = page.evaluate(
+            """() => {
+              const visible = (el) => !!(
+                el.offsetWidth || el.offsetHeight || el.getClientRects().length
+              );
+              const nodes = [...document.querySelectorAll(
+                '[class*="description" i], [id*="description" i], ' +
+                '[class*="desc" i], [id*="desc" i], ' +
+                '[data-testid*="description" i], [aria-label*="상품 설명"], ' +
+                '[aria-label*="상품정보"]'
+              )].filter(visible);
+              const text = (el) => (el.innerText || el.textContent || '').trim();
+              const candidates = nodes.map((el) => text(el)).filter(
+                (s) => s.length >= 5 && s.length <= 12000
+              );
+              const description = candidates.sort((a, b) => b.length - a.length)[0] || '';
+              return {
+                description,
+                bodyText: description ? '' : (document.body.innerText || '')
+              };
+            }"""
+        )
+        description = str(result.get("description") or "").strip()
+        if description:
+            return cls._trim_bunjang_description(description)
+
+        body_text = str(result.get("bodyText") or "")
+        start = re.search(r"수량\s*\r?\n\s*1개", body_text)
+        if start is None:
+            return ""
+        text = body_text[start.end() :]
+        boundary = re.search(
+            r"(?im)^\s*(?:배송비|내 상품 관리|이 상품과 비슷해요)", text
+        )
+        if boundary is not None:
+            text = text[: boundary.start()]
+        lines = [line.strip() for line in text.splitlines()]
+        return cls._trim_bunjang_description("\n".join(line for line in lines if line))
+
+    @staticmethod
+    def _extract_bunjang_dom_images(
+        page: Any, pid: str
+    ) -> tuple[tuple[str, ...], ...]:
+        raw_urls = page.evaluate(
+            """() => [...document.images].flatMap((img) => {
+              const values = [img.currentSrc, img.src, img.getAttribute('data-src'),
+                img.getAttribute('data-original')];
+              const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+              for (const entry of srcset.split(',')) {
+                const candidate = entry.trim().split(/\\s+/)[0];
+                if (candidate) values.push(candidate);
+              }
+              const rect = img.getBoundingClientRect();
+              if (rect.width < 50 || rect.height < 50) return [];
+              return values.filter(Boolean);
+            })"""
+        )
+        pattern = re.compile(
+            rf"^https://media\.bunjang\.co\.kr/product/{re.escape(pid)}_"
+            r"(\d+)_(\d+)(?:_w(\d+))?\.jpg(?:\?.*)?$"
+        )
+        grouped: dict[int, list[tuple[int | None, str]]] = {}
+        seen: set[str] = set()
+        for raw_url in raw_urls or ():
+            url = urljoin(str(getattr(page, "url", "")), str(raw_url).strip())
+            match = pattern.match(url)
+            if match is None or url in seen:
+                continue
+            seen.add(url)
+            image_index = int(match.group(1))
+            width = int(match.group(3)) if match.group(3) else None
+            grouped.setdefault(image_index, []).append((width, url))
+
+        selected: list[tuple[str, ...]] = []
+        for image_index in sorted(grouped):
+            variants = sorted(
+                grouped[image_index],
+                key=lambda item: (item[0] is None, item[0] or 0),
+                reverse=True,
+            )
+            selected.append(tuple(url for _width, url in variants))
+        return tuple(selected)
+
+    @staticmethod
+    def _scroll_bunjang_detail_for_images(page: Any) -> None:
+        page.evaluate(
+            """async () => {
+              const step = Math.max(350, Math.floor(window.innerHeight * 0.75));
+              for (let y = 0; y < document.body.scrollHeight; y += step) {
+                window.scrollTo(0, y);
+                await new Promise((resolve) => setTimeout(resolve, 180));
+              }
+              window.scrollTo(0, 0);
+            }"""
+        )
+        page.wait_for_timeout(350)
+
     @staticmethod
     def _capture_proshop_products_response(
         response: Any, records: dict[str, dict[str, Any]]
@@ -602,7 +712,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
         with self.transport.acquire_session("bunjang_fetch_details"):
             self.transport.ensure_single_tab()
             page = self._acquire_page()
-            self._open_manage_page(page)
+            page.goto(BUNJANG_MANAGE_URL, wait_until="domcontentloaded")
             total = len(clean_pids)
             for idx, pid in enumerate(clean_pids, start=1):
                 if progress_callback is not None:
@@ -628,9 +738,9 @@ class ProshopSyncMixin(ProshopCommonMixin):
                     pid,
                 )
                 if isinstance(raw, Mapping):
-                    details[pid] = self._parse_bunjang_detail_payload(pid, raw)
+                    detail = self._parse_bunjang_detail_payload(pid, raw)
                 else:
-                    details[pid] = {
+                    detail = {
                         "pid": pid,
                         "title": "",
                         "price_krw": None,
@@ -640,5 +750,37 @@ class ProshopSyncMixin(ProshopCommonMixin):
                         "keywords": (),
                         "image_urls": (),
                     }
-                page.wait_for_timeout(100)
+                detail["image_url_candidates"] = tuple(
+                    (url,) for url in detail["image_urls"]
+                )
+                needs_dom_fallback = not detail["image_urls"] or not detail["description"]
+                if needs_dom_fallback:
+                    detail_url = f"https://m.bunjang.co.kr/products/{pid}"
+                    try:
+                        page.goto(
+                            detail_url,
+                            wait_until="domcontentloaded",
+                            timeout=45_000,
+                        )
+                        page.wait_for_timeout(700)
+                        self._scroll_bunjang_detail_for_images(page)
+                        dom_image_candidates = self._extract_bunjang_dom_images(page, pid)
+                        dom_description = self._extract_bunjang_dom_description(page)
+                        if dom_image_candidates:
+                            # The rendered detail page is authoritative for the complete
+                            # image set and retains fallback renditions per image.
+                            detail["image_url_candidates"] = dom_image_candidates
+                            detail["image_urls"] = tuple(
+                                candidates[0] for candidates in dom_image_candidates
+                            )
+                        if not detail["description"] and dom_description:
+                            detail["description"] = dom_description
+                    except Exception as exc:
+                        logger.warning(
+                            "Bunjang DOM detail fallback failed for %s: %s", pid, exc
+                        )
+                    page.wait_for_timeout(600)
+                else:
+                    page.wait_for_timeout(100)
+                details[pid] = detail
         return details
