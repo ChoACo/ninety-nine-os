@@ -51,6 +51,8 @@ _cached_at = 0.0
 _process_cache_lock = threading.Lock()
 _process_cached_mb = 0
 _process_cached_at = 0.0
+_nvml_available: bool | None = None
+_GPU_RUNTIME_MODULES = ("torch", "onnxruntime", "paddle")
 
 
 def parse_nvidia_smi_csv(output: str) -> SystemGpuMetrics:
@@ -72,8 +74,12 @@ def parse_nvidia_smi_csv(output: str) -> SystemGpuMetrics:
 
 
 def _read_nvml() -> SystemGpuMetrics | None:
+    global _nvml_available
+    if _nvml_available is False:
+        return None
     try:
         nvml: Any = importlib.import_module("pynvml")
+        _nvml_available = True
         nvml.nvmlInit()
         device = nvml.nvmlDeviceGetHandleByIndex(0)
         name_value = nvml.nvmlDeviceGetName(device)
@@ -94,6 +100,9 @@ def _read_nvml() -> SystemGpuMetrics | None:
             vram_free_mb=max(0, total_mb - used_mb),
             source="pynvml",
         )
+    except ModuleNotFoundError:
+        _nvml_available = False
+        return None
     except Exception as exc:
         logger.debug("NVML GPU telemetry unavailable: %s", exc)
         return None
@@ -141,6 +150,10 @@ def current_process_gpu_allocated_mb() -> int:
         now = time.monotonic()
         if now - _process_cached_at < _CACHE_TTL_SEC:
             return _process_cached_mb
+        if not any(mod in sys.modules for mod in _GPU_RUNTIME_MODULES):
+            _process_cached_mb = 0
+            _process_cached_at = now
+            return 0
         allocated_mb = _read_current_process_nvml_mb()
         if allocated_mb is None:
             allocated_mb = _read_current_process_smi_mb()
@@ -162,8 +175,12 @@ def current_process_gpu_allocated_mb() -> int:
 
 
 def _read_current_process_nvml_mb() -> int | None:
+    global _nvml_available
+    if _nvml_available is False:
+        return None
     try:
         nvml: Any = importlib.import_module("pynvml")
+        _nvml_available = True
         nvml.nvmlInit()
         device = nvml.nvmlDeviceGetHandleByIndex(0)
         process_id = os.getpid()

@@ -135,6 +135,7 @@ class OptimizationCenter(QWidget):
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
         approve_band_disposal_command: Callable[..., object] | None = None,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(620)
@@ -337,8 +338,9 @@ class OptimizationCenter(QWidget):
         )
         band_layout.addWidget(self.approve_band_reservations_button)
         self._update_band_schedule_label()
-
-        self.refresh()
+        self._initial_load_done = not defer_initial_load
+        if not defer_initial_load:
+            self.refresh()
 
     def take_band_disposal_tab(self) -> QWidget:
         """Detach Band disposal recommendations for the Band workspace."""
@@ -579,6 +581,7 @@ class OptimizationCenter(QWidget):
         return item
 
     def refresh(self, *_args: object) -> None:
+        self._initial_load_done = True
         self._refresh_learning_summary()
         status = self.status_filter.currentData()
         entries = self._proposals.list_proposals(

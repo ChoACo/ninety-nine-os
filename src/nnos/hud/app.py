@@ -216,6 +216,8 @@ class MissionControlWindow(QMainWindow):
         self._band_permission_task: _RuntimeTask | None = None
         self._band_winner_mention_task: _RuntimeTask | None = None
         self._db_backup_task: _RuntimeTask | None = None
+        self._login_status_task: _RuntimeTask | None = None
+        self._db_backup_delay_timer: QTimer | None = None
         self._exception_items: dict[str, ExceptionItem] = {}
         self._latest_snapshot: MissionControlSnapshot | None = None
         self._bound_exceptions: tuple[ExceptionItem, ...] = ()
@@ -237,7 +239,7 @@ class MissionControlWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.dashboard = DashboardView()
         self.inventory_matrix = InventoryMatrixView(
-            db, runtime, store_profile_id=store_profile_id
+            db, runtime, store_profile_id=store_profile_id, defer_initial_load=True
         )
         effective_storage = storage or StorageConfig.load(ledger_db_path=db.db_path)
         secure_store = SecureStore(
@@ -290,6 +292,7 @@ class MissionControlWindow(QMainWindow):
             band_solo_publish_command=(
                 runtime.enqueue_band_solo_reservations if runtime is not None else None
             ),
+            defer_initial_load=True,
         )
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
@@ -300,6 +303,7 @@ class MissionControlWindow(QMainWindow):
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
             store_id=store_profile_id,
+            defer_login_status=True,
         )
         if runtime is not None:
             set_background_mode = getattr(runtime, "set_chrome_background_mode", None)
@@ -351,13 +355,18 @@ class MissionControlWindow(QMainWindow):
             approve_band_disposal_command=(
                 runtime.approve_band_disposal_reservations if runtime is not None else None
             ),
+            defer_initial_load=True,
         )
         self.cashflow = CashflowLiquidationView(db, runtime)
         bunjang_inventory_panel = self.inventory_matrix.take_bunjang_session_tab()
         band_sales_scan = self.inventory_matrix.take_band_session_tab()
         band_reservation_panel = self.cashflow.take_band_reservation_tab()
-        self.bunjang_studio = BunjangStudioView(db, runtime, store_profile_id)
-        self.band_studio = BandStudioView(db, runtime, store_profile_id)
+        self.bunjang_studio = BunjangStudioView(
+            db, runtime, store_profile_id, defer_initial_load=True
+        )
+        self.band_studio = BandStudioView(
+            db, runtime, store_profile_id, defer_initial_load=True
+        )
         self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
         self.bunjang_workspace = BunjangWorkspaceView(
             self.dashboard.take_bunjang_operations_panel(),
@@ -510,7 +519,13 @@ class MissionControlWindow(QMainWindow):
                     self._prewarm_thread.completed.connect(self._on_prewarm_completed)
                     self._prewarm_thread.start()
             if secure_store.get("db_backup_enabled") != "false":
-                self._start_db_backup(force=False)
+                self._db_backup_delay_timer = QTimer(self)
+                self._db_backup_delay_timer.setSingleShot(True)
+                self._db_backup_delay_timer.setInterval(15_000)
+                self._db_backup_delay_timer.timeout.connect(
+                    lambda: self._start_db_backup(force=False)
+                )
+                self._db_backup_delay_timer.start()
 
     def _run_db_backup_requested(self, force: bool) -> None:
         self._start_db_backup(force=force)
@@ -871,7 +886,9 @@ class MissionControlWindow(QMainWindow):
             if index == 0:
                 self._bind_dashboard_snapshot(snapshot)
             self._bind_exception_snapshot(snapshot.exceptions)
-        if index == 2 and not self.inventory_matrix.has_running_task():
+        if index == 1 and not getattr(self.studio, "_initial_load_done", True):
+            self.studio.refresh()
+        elif index == 2 and not self.inventory_matrix.has_running_task():
             self.inventory_matrix.reload()
         elif index == 3:
             self._on_bunjang_workspace_tab_changed(
@@ -879,7 +896,27 @@ class MissionControlWindow(QMainWindow):
             )
         elif index == 4:
             self._on_band_workspace_tab_changed(self.band_workspace.currentIndex())
+        elif index == 5 and not getattr(self.settings, "_login_status_loaded", True):
+            self._refresh_settings_login_statuses_async()
         self._sync_sidebar_selection(index)
+
+    def _refresh_settings_login_statuses_async(self) -> None:
+        if self._login_status_task is not None and self._login_status_task.isRunning():
+            return
+        task = _RuntimeTask(
+            lambda _report: self.settings.collect_login_statuses(),
+            self,
+            "채널 로그인 상태 확인 중…",
+        )
+        self._login_status_task = task
+        task.completed.connect(self._finish_settings_login_statuses)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _finish_settings_login_statuses(self, succeeded: bool, result: object) -> None:
+        self._login_status_task = None
+        if succeeded and isinstance(result, dict):
+            self.settings.apply_login_statuses(result)
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
@@ -1662,6 +1699,10 @@ class MissionControlWindow(QMainWindow):
             )
             event.ignore()  # type: ignore[attr-defined]
             return
+        if self._db_backup_delay_timer is not None:
+            self._db_backup_delay_timer.stop()
+        if self._login_status_task is not None and self._login_status_task.isRunning():
+            self._login_status_task.wait(1_500)
         if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
             self._prewarm_thread.wait()
         if self._db_backup_task is not None and self._db_backup_task.isRunning():
@@ -1829,7 +1870,7 @@ class MultiStoreShellWindow(QMainWindow):
             parent=self.store_stack,
             catchup_command=lambda: runtime.run_catchup(PowerEvent.COLD_BOOT),
             intake_command=runtime.run_intake,
-            shutdown_command=runtime.shutdown,
+            shutdown_command=partial(runtime.shutdown, close_transports=False),
             session_shutdown_command=runtime.close_transports,
             runtime=runtime,
             storage=storage,

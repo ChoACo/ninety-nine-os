@@ -74,6 +74,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         parent: QWidget | None = None,
         *,
         store_profile_id: str = "ninety_nine",
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._db = db
@@ -100,9 +101,11 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._sold_reconcile_status_filter = "SOLD"
         self.bunjang_session_tab: QWidget | None = None
         self.band_session_tab: QWidget | None = None
+        self._initial_load_done = not defer_initial_load
         self.setStyleSheet(DARK_MONOCHROME_QSS)
         self._build_ui()
-        self.reload()
+        if not defer_initial_load:
+            self.reload()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -468,6 +471,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         return InventoryMatrixFilters(**values)
 
     def reload(self, *_args: object) -> None:
+        self._initial_load_done = True
         if self._task is not None:
             self._reload_pending = True
             return

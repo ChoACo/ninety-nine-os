@@ -733,6 +733,7 @@ class StudioWorkspace(QWidget):
         show_vton_controls: bool = False,
         band_solo_publish_command: Callable[[Sequence[str]], dict[str, Any]] | None = None,
         store_profile_id: str = "ninety_nine",
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self.setMinimumHeight(640)
@@ -816,7 +817,9 @@ class StudioWorkspace(QWidget):
         self.progress_bar.setVisible(False)
         status_row.addWidget(self.progress_bar)
         root.addLayout(status_row)
-        self.refresh()
+        self._initial_load_done = not defer_initial_load
+        if not defer_initial_load:
+            self.refresh()
 
     @property
     def inventory_cards(self) -> dict[str, _InventoryCard]:
@@ -1256,6 +1259,7 @@ class StudioWorkspace(QWidget):
         return panel
 
     def refresh(self, *_args: object) -> None:
+        self._initial_load_done = True
         current_id = self._current_sku.sku_id if self._current_sku else None
         scrollbar = self.inventory_list.verticalScrollBar()
         assert scrollbar is not None

@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -402,30 +403,59 @@ class NnosRuntime(
         return next(root for root in roots if root.name == "media_vault")
 
     def close_transports(self) -> None:
-        """Close all registered browser sessions and report any unconfirmed exit."""
+        """Close all registered browser sessions (in parallel for active Chrome profiles)."""
         errors: list[str] = []
+        active_cdp: list[WebCDPTransport] = []
+        other_transports: list[object] = []
         for transport in self.channel_registry.transports():
             close = getattr(transport, "close", None)
-            if callable(close):
+            if not callable(close):
+                continue
+            if isinstance(transport, WebCDPTransport):
+                if transport.has_live_or_stale_session():
+                    active_cdp.append(transport)
+            else:
+                other_transports.append(transport)
+
+        if len(active_cdp) >= 2:
+            def _close_one(item: WebCDPTransport) -> str | None:
                 try:
-                    close()
+                    item.close()
                 except Exception as exc:
-                    errors.append(f"{getattr(transport, 'transport_id', transport)}: {exc}")
+                    return f"{getattr(item, 'transport_id', item)}: {exc}"
+                return None
+
+            with ThreadPoolExecutor(
+                max_workers=min(6, len(active_cdp)),
+                thread_name_prefix="nnos-cdp-close",
+            ) as pool:
+                for error in pool.map(_close_one, active_cdp):
+                    if error is not None:
+                        errors.append(error)
+        else:
+            other_transports = [*active_cdp, *other_transports]
+
+        for transport in other_transports:
+            try:
+                transport.close()  # type: ignore[attr-defined]
+            except Exception as exc:
+                errors.append(f"{getattr(transport, 'transport_id', transport)}: {exc}")
         if errors:
             raise RuntimeError(
                 "일부 전용 Chrome 세션 종료를 확인하지 못했습니다: " + "; ".join(errors)
             )
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, close_transports: bool = True) -> None:
         errors: list[str] = []
         try:
             self.gpu_worker.shutdown(wait=True)
         except Exception as exc:
             errors.append(f"GPU worker: {exc}")
-        try:
-            self.close_transports()
-        except Exception as exc:
-            errors.append(str(exc))
+        if close_transports:
+            try:
+                self.close_transports()
+            except Exception as exc:
+                errors.append(str(exc))
         if errors:
             raise RuntimeError("안전 종료를 확인하지 못했습니다: " + "; ".join(errors))
         self.db.close()

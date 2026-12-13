@@ -219,6 +219,8 @@ class MissionControlViewModel(QObject):
             with self._refresh_lock:
                 if self._in_flight is done:
                     self._in_flight = None
+                if self._closed:
+                    return
             try:
                 self.snapshot_ready.emit(done.result())
             except Exception as exc:

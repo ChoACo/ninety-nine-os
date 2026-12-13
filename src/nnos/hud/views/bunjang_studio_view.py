@@ -125,27 +125,28 @@ class BunjangStudioView(QWidget):
         runtime: object | None = None,
         store_profile_id: str = "ninety_nine",
         parent: QWidget | None = None,
+        *,
+        defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._db = db
         self._runtime = runtime
         self.store_profile_id = store_profile_id
         self._plain_description = store_profile_id == "damine"
         self._sku_repository = SkuRepository(db)
         self._studio_repository = StudioWorkspaceRepository(db)
         self._channel_recommender = BandChannelRecommender()
-        try:
-            self._brand_sold_stats = InventoryMatrixRepository(
-                db
-            ).load_band_sold_brand_counts()
-        except Exception:
-            self._brand_sold_stats = {}
+        self._brand_sold_stats: dict[str, int] = {}
+        self._brand_sold_stats_loaded = False
         self._skus: list[Sku] = []
         self._current_sku: Sku | None = None
         self._task: ChannelStudioTask | None = None
         self._task_sku_ids: tuple[str, ...] = ()
         self._action_buttons: list[QPushButton] = []
+        self._initial_load_done = not defer_initial_load
         self._build_ui()
-        self.refresh()
+        if not defer_initial_load:
+            self.refresh()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -339,6 +340,15 @@ class BunjangStudioView(QWidget):
     # -------------------------------------------------------------- loading
     def refresh(self, *_args: object) -> None:
         """Reload Bunjang-unregistered drafts while preserving selection."""
+        self._initial_load_done = True
+        if not self._brand_sold_stats_loaded:
+            try:
+                self._brand_sold_stats = InventoryMatrixRepository(
+                    self._db
+                ).load_band_sold_brand_counts()
+            except Exception:
+                self._brand_sold_stats = {}
+            self._brand_sold_stats_loaded = True
         current_id = self._current_sku.sku_id if self._current_sku else None
         try:
             snapshot = self._studio_repository.load_workspace("UNLISTED")

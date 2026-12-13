@@ -68,6 +68,7 @@ class SettingsView(QWidget):
         clear_ai_cache_command: AiCacheClearCommand | None = None,
         show_vton_controls: bool = False,
         store_id: str = "ninety_nine",
+        defer_login_status: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._storage = storage
@@ -76,6 +77,7 @@ class SettingsView(QWidget):
         self._reset_ledger_command = reset_ledger_command
         self._clear_ai_cache_command = clear_ai_cache_command
         self._store_id = store_id
+        self._login_status_loaded = not defer_login_status
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.scroll_area = QScrollArea()
@@ -147,7 +149,11 @@ class SettingsView(QWidget):
                 lambda _checked=False, code=channel, slot=account: self._login(code, slot)
             )
             row.addWidget(button)
-            status = QLabel(self._initial_login_status(channel, account))
+            status = QLabel(
+                "확인 대기 중"
+                if defer_login_status
+                else self._initial_login_status(channel, account)
+            )
             self.login_status[(channel, account)] = status
             row.addWidget(status, 1)
             login_layout.addLayout(row)
@@ -521,11 +527,23 @@ class SettingsView(QWidget):
         except Exception:
             return "연결 안 됨"
 
+    def collect_login_statuses(self) -> dict[tuple[str, str], str]:
+        """Query all channel login statuses (safe to run on a worker thread)."""
+        return {
+            (channel, account): self._initial_login_status(channel, account)
+            for channel, account, _label in _CHANNELS
+        }
+
+    def apply_login_statuses(self, statuses: dict[tuple[str, str], str]) -> None:
+        """Apply collected login statuses onto the SettingsView labels."""
+        self._login_status_loaded = True
+        for key, text in statuses.items():
+            label = self.login_status.get(key)
+            if label is not None:
+                label.setText(text)
+
     def _refresh_login_statuses(self) -> None:
-        for channel, account, _label in _CHANNELS:
-            self.login_status[(channel, account)].setText(
-                self._initial_login_status(channel, account)
-            )
+        self.apply_login_statuses(self.collect_login_statuses())
 
     def _save_chrome_background_mode(self, enabled: bool) -> None:
         try:

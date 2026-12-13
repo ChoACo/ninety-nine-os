@@ -90,11 +90,11 @@ def derive_owned_hosts(target_url: str, extra_hosts: Sequence[str] = ()) -> froz
 class CdpHttpClient(Protocol):
     """Injectable local loopback HTTP client for Chrome DevTools JSON endpoints."""
 
-    def get_json(self, port: int, route: str, *, timeout_sec: float = 1.0) -> Any:
+    def get_json(self, port: int, route: str, *, timeout_sec: float = 0.25) -> Any:
         """GET ``http://127.0.0.1:{port}{route}`` and decode JSON."""
         ...
 
-    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 1.0) -> None:
+    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 0.25) -> None:
         """Close a tab target via ``http://127.0.0.1:{port}/json/close/{target_id}``."""
         ...
 
@@ -105,12 +105,12 @@ class UrllibCdpHttpClient:
     def __init__(self) -> None:
         self._opener = build_opener(ProxyHandler({}))
 
-    def get_json(self, port: int, route: str, *, timeout_sec: float = 1.0) -> Any:
+    def get_json(self, port: int, route: str, *, timeout_sec: float = 0.25) -> Any:
         url = f"http://127.0.0.1:{port}{route}"
         with self._opener.open(url, timeout=timeout_sec) as response:
             return json.load(response)
 
-    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 1.0) -> None:
+    def close_target(self, port: int, target_id: str, *, timeout_sec: float = 0.25) -> None:
         url = f"http://127.0.0.1:{port}/json/close/{target_id}"
         with self._opener.open(url, timeout=timeout_sec) as response:
             _ = response.read()
@@ -1217,8 +1217,20 @@ class WebCDPTransport:
         except Exception:
             return True
 
+    def has_live_or_stale_session(self) -> bool:
+        """Fast local check for whether this transport may need cleanup on close."""
+        return bool(
+            self._active_handle is not None
+            or self._chrome_process_is_running()
+            or (self._profile_dir / "DevToolsActivePort").exists()
+            or self._has_profile_lock_files()
+        )
+
     def close(self) -> None:
         """Flush cookies, send ``Browser.close`` absorbing socket errors, and await lock release."""
+        if not self.has_live_or_stale_session():
+            self._running_background = None
+            return
         verified = self._probe_verified_endpoint()
         if (
             verified is None
@@ -1261,7 +1273,7 @@ class WebCDPTransport:
 
         close_attempts = min(
             self._close_poll_attempts,
-            max(1, int(5.0 / max(self._close_poll_interval_sec, 0.01))),
+            max(1, int(3.0 / max(self._close_poll_interval_sec, 0.01))),
         )
         for _ in range(close_attempts):
             if (
@@ -1285,7 +1297,7 @@ class WebCDPTransport:
                 logger.exception(
                     "Failed to terminate dedicated Chrome process %s", self._chrome_pid
                 )
-            for _ in range(max(1, int(5.0 / max(self._close_poll_interval_sec, 0.01)))):
+            for _ in range(max(1, int(2.5 / max(self._close_poll_interval_sec, 0.01)))):
                 if (
                     self._probe_verified_endpoint() is None
                     and not self._has_profile_lock_files()
