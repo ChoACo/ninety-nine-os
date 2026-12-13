@@ -480,6 +480,21 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Return whether the optional local Tier-A SigLIP pipeline is enabled."""
         return bool(getattr(self, "use_local_siglip", False))
 
+    @staticmethod
+    def _web_anchor_allowed(*, market_tier: str, style_code: str) -> bool:
+        """Gate expensive `:online` web-search anchor calls (default: high-end/style-code)."""
+        import os
+
+        mode = os.environ.get("NNOS_WEB_ANCHOR_MODE", "high_end").strip().lower()
+        if mode in {"off", "0", "false", "disabled", "none"}:
+            return False
+        if mode in {"all", "1", "true", "always"}:
+            return True
+        normalized_tier = str(market_tier or "").strip().upper()
+        if normalized_tier in {"HIGH_END", "LUXURY", "DESIGNER", "PREMIUM"}:
+            return True
+        return bool(str(style_code or "").strip())
+
     def _market_price_provider(self) -> BunjangPriceProvider | None:
         """Return an injected live-pricing provider, or a bounded default client."""
         injected = getattr(self, "bunjang_price_client", None)
@@ -1072,13 +1087,29 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         originals = ordered_originals
 
                 shot_types = [item.shot_type.value for item in originals]
-                payloads = [
-                    ImagePayload.from_file(
-                        Path(originals[index].original_path),
-                        shot_type=originals[index].shot_type.value,
-                    )
-                    for index in select_vision_image_indices(shot_types)
-                ]
+                selected_indices = select_vision_image_indices(shot_types)
+                if len(selected_indices) >= 3:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    targets = [
+                        (Path(originals[idx].original_path), originals[idx].shot_type.value)
+                        for idx in selected_indices
+                    ]
+                    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+                        payloads = list(
+                            pool.map(
+                                lambda pair: ImagePayload.from_file(pair[0], shot_type=pair[1]),
+                                targets,
+                            )
+                        )
+                else:
+                    payloads = [
+                        ImagePayload.from_file(
+                            Path(originals[index].original_path),
+                            shot_type=originals[index].shot_type.value,
+                        )
+                        for index in selected_indices
+                    ]
                 facts = [
                     {"shot_type": item.shot_type.value, "ocr": item.local_ocr_text}
                     for item in originals
@@ -1534,21 +1565,26 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ai_market_tier=ai_market_tier,
             )
 
-            web_anchor, web_anchor_invoked = lookup_web_market_anchor_if_needed(
-                getattr(self, "openrouter_client", None),
-                domestic_sample_count=market_estimate.sample_count,
-                market_tier=resolved_tier,
-                style_code=style_code,
-                model_line=model_line,
-                retail_price_krw=retail_price,
-                brand=brand,
-                category=category,
-                gender_target=str(data.get("gender_target") or current.gender_target.value),
-                size=size,
-                cache=ai_pricing_cache,
-                sku_id=sku_id,
-                force_refresh=force_refresh,
-            )
+            if self._web_anchor_allowed(
+                market_tier=resolved_tier, style_code=style_code
+            ):
+                web_anchor, web_anchor_invoked = lookup_web_market_anchor_if_needed(
+                    getattr(self, "openrouter_client", None),
+                    domestic_sample_count=market_estimate.sample_count,
+                    market_tier=resolved_tier,
+                    style_code=style_code,
+                    model_line=model_line,
+                    retail_price_krw=retail_price,
+                    brand=brand,
+                    category=category,
+                    gender_target=str(data.get("gender_target") or current.gender_target.value),
+                    size=size,
+                    cache=ai_pricing_cache,
+                    sku_id=sku_id,
+                    force_refresh=force_refresh,
+                )
+            else:
+                web_anchor, web_anchor_invoked = None, False
 
             anchor_confidence = str((web_anchor or {}).get("confidence") or "").upper()
             anchor_sources_value = (web_anchor or {}).get("sources")

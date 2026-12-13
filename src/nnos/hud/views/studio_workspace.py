@@ -2078,7 +2078,7 @@ class StudioWorkspace(QWidget):
                 finally:
                     self._emit_sku_progress(sku_id, "")
 
-            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="nnos-analysis") as pool:
+            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="nnos-analysis") as pool:
                 futures = [pool.submit(analyze_one, sku_id) for sku_id in sku_ids]
                 for index, future in enumerate(as_completed(futures), start=1):
                     sku_id, error = future.result()

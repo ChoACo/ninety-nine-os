@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_BIREFNET_MODEL_ID: Final[str] = "birefnet_segmenter"
 BIREFNET_ESTIMATED_VRAM_MB: Final[int] = 2_000
 DEFAULT_RMBG_MODEL_NAME: Final[str] = "birefnet-general"
+DEFAULT_TORCH_BIREFNET_HF_MODEL: Final[str] = "ZhengPeng7/BiRefNet"
+DEFAULT_TORCH_BIREFNET_INPUT_SIZE: Final[int] = 1_024
+DEFAULT_SEGMENTATION_MAX_EDGE_PX: Final[int] = 1_600
 DEFAULT_U2NET_FILENAME: Final[str] = "u2net.onnx"
 U2NET_SHA256_ENV: Final[str] = "NNOS_U2NET_SHA256"
 
@@ -212,6 +215,111 @@ def _normalize_rgba(output: Image.Image, size: tuple[int, int]) -> Image.Image:
     return rgba
 
 
+def _downscale_for_segmentation(
+    image: Image.Image, *, max_edge: int = DEFAULT_SEGMENTATION_MAX_EDGE_PX
+) -> Image.Image:
+    """Shrink oversized photos before segmentation to avoid wasted CPU post-processing."""
+    rgb = image.convert("RGB")
+    longest = max(rgb.size)
+    if max_edge > 0 and longest > max_edge:
+        scale = max_edge / float(longest)
+        target = (max(1, int(round(rgb.width * scale))), max(1, int(round(rgb.height * scale))))
+        return rgb.resize(target, Image.Resampling.LANCZOS)
+    return rgb
+
+
+class TorchBiRefNetCudaBackend:
+    """Native PyTorch CUDA fp16 BiRefNet backend (avoids ONNX CUDA DLL mismatches)."""
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_TORCH_BIREFNET_HF_MODEL,
+        *,
+        input_size: int = DEFAULT_TORCH_BIREFNET_INPUT_SIZE,
+        local_files_only: bool = False,
+    ) -> None:
+        self._model_name = model_name.strip()
+        self._input_size = max(256, int(input_size))
+        self._local_files_only = bool(local_files_only)
+        self._torch: Any | None = None
+        self._np: Any | None = None
+        self._model: Any | None = None
+        self._device = "cuda"
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    def load(self) -> None:
+        if self._model is not None:
+            return
+        try:
+            torch_mod = importlib.import_module("torch")
+            transformers_mod = importlib.import_module("transformers")
+            np_mod = importlib.import_module("numpy")
+        except ImportError as exc:
+            raise GpuError(
+                "PyTorch CUDA BiRefNet requires 'torch', 'transformers', and 'numpy'"
+            ) from exc
+        if not bool(torch_mod.cuda.is_available()):
+            raise GpuError("PyTorch CUDA is unavailable for TorchBiRefNetCudaBackend")
+        try:
+            model = transformers_mod.AutoModelForImageSegmentation.from_pretrained(
+                self._model_name,
+                trust_remote_code=True,
+                local_files_only=self._local_files_only,
+            )
+            model.to("cuda")
+            model.half()
+            model.eval()
+        except Exception as exc:
+            raise GpuError(
+                f"Failed to load PyTorch CUDA BiRefNet '{self._model_name}': {exc}"
+            ) from exc
+        self._torch = torch_mod
+        self._np = np_mod
+        self._model = model
+        self._device = "cuda"
+
+    def unload(self) -> None:
+        self._model = None
+        gc.collect()
+        if self._torch is not None and bool(self._torch.cuda.is_available()):
+            self._torch.cuda.empty_cache()
+
+    def segment_rgba(self, image: Image.Image) -> Image.Image:
+        if self._model is None or self._torch is None or self._np is None:
+            self.load()
+        assert self._model is not None
+        assert self._torch is not None
+        assert self._np is not None
+
+        torch_mod = self._torch
+        np = self._np
+        work = _downscale_for_segmentation(image)
+        resized = work.resize(
+            (self._input_size, self._input_size), Image.Resampling.BILINEAR
+        )
+        array = np.asarray(resized, dtype=np.float32) / 255.0
+        mean = np.asarray(_IMAGENET_MEAN, dtype=np.float32)
+        std = np.asarray(_IMAGENET_STD, dtype=np.float32)
+        array = (array - mean) / std
+        tensor_np = np.ascontiguousarray(np.transpose(array, (2, 0, 1))[np.newaxis, ...])
+        tensor = torch_mod.from_numpy(tensor_np).to(self._device, dtype=torch_mod.float16)
+
+        inference_ctx = getattr(torch_mod, "inference_mode", torch_mod.no_grad)
+        with inference_ctx():
+            outputs = self._model(tensor)
+            pred = outputs[-1] if isinstance(outputs, list | tuple) else outputs
+            mask_tensor = pred.float().sigmoid().squeeze()
+            mask_np = (mask_tensor.clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+
+        mask = Image.fromarray(mask_np, mode="L")
+        if mask.size != work.size:
+            mask = mask.resize(work.size, Image.Resampling.BILINEAR)
+        return _normalize_rgba(_apply_alpha_mask(work, mask), image.size)
+
+
 class RmbgBiRefNetBackend:
     """Lazy RMBG/BiRefNet CUDA backend built on ``rembg`` + ``onnxruntime-gpu``."""
 
@@ -268,6 +376,19 @@ class RmbgBiRefNetBackend:
                 f"Failed to initialize RMBG BiRefNet session '{self._model_name}': {exc}"
             ) from exc
 
+        if self._require_cuda:
+            inner = getattr(session, "inner_session", None)
+            active_providers = (
+                tuple(str(p) for p in inner.get_providers())
+                if inner is not None and callable(getattr(inner, "get_providers", None))
+                else ()
+            )
+            if active_providers and "CUDAExecutionProvider" not in active_providers:
+                raise GpuError(
+                    "rembg BiRefNet silently fell back to CPU "
+                    f"(active_providers={list(active_providers)})"
+                )
+
         self._rembg = rembg
         self._session = session
 
@@ -281,8 +402,9 @@ class RmbgBiRefNetBackend:
             self.load()
         assert self._session is not None
         assert self._rembg is not None
+        work = _downscale_for_segmentation(image)
         raw_mask = self._rembg.remove(
-            image.convert("RGB"),
+            work,
             session=self._session,
             only_mask=True,
             post_process_mask=True,
@@ -428,9 +550,12 @@ class BiRefNetSegmenter:
         self._model_id = model_id.strip()
         self._estimated_vram_mb = int(estimated_vram_mb)
         primary = backend if backend is not None else primary_backend
-        self._primary: SegmentationBackend = (
-            primary if primary is not None else RmbgBiRefNetBackend()
-        )
+        self._secondary_cuda: SegmentationBackend | None = None
+        if primary is not None:
+            self._primary: SegmentationBackend = primary
+        else:
+            self._primary = TorchBiRefNetCudaBackend()
+            self._secondary_cuda = RmbgBiRefNetBackend()
         if fallback_backend is not None:
             self._fallback: SegmentationBackend | None = fallback_backend
         elif enable_cpu_fallback:
@@ -477,7 +602,7 @@ class BiRefNetSegmenter:
         """Load the CUDA backend, falling back to local U2Net when unsupported/failing."""
 
         external_busy = False
-        if isinstance(self._primary, RmbgBiRefNetBackend):
+        if isinstance(self._primary, (RmbgBiRefNetBackend, TorchBiRefNetCudaBackend)):
             metrics = read_system_gpu_metrics()
             external_busy = is_external_gpu_busy(
                 metrics,
@@ -493,12 +618,30 @@ class BiRefNetSegmenter:
         try:
             _load_backend(self._primary)
         except Exception as exc:
-            logger.warning(
-                "BiRefNet CUDA backend unavailable (%s); falling back to u2net.onnx CPU",
-                exc,
-            )
-            fallback = self._fallback
             _unload_backend(self._primary)
+            if self._secondary_cuda is not None:
+                try:
+                    _load_backend(self._secondary_cuda)
+                except Exception as sec_exc:
+                    _unload_backend(self._secondary_cuda)
+                    logger.warning(
+                        "BiRefNet CUDA backends unavailable (%s; %s); "
+                        "falling back to u2net.onnx CPU",
+                        exc,
+                        sec_exc,
+                    )
+                else:
+                    self._active = self._secondary_cuda
+                    self._using_cpu_fallback = False
+                    self._external_cpu_mode = False
+                    self._loaded = True
+                    return
+            else:
+                logger.warning(
+                    "BiRefNet CUDA backend unavailable (%s); falling back to u2net.onnx CPU",
+                    exc,
+                )
+            fallback = self._fallback
             if fallback is None:
                 raise GpuError(
                     f"BiRefNet backend failed and CPU fallback is disabled: {exc}"
@@ -593,6 +736,8 @@ class BiRefNetSegmenter:
         """Release both primary and fallback backends."""
 
         _unload_backend(self._primary)
+        if self._secondary_cuda is not None:
+            _unload_backend(self._secondary_cuda)
         if self._fallback is not None:
             _unload_backend(self._fallback)
         self._active = None
@@ -612,7 +757,10 @@ __all__ = [
     "LoadableSegmentationBackend",
     "ModelIntegrityError",
     "OnnxU2NetCpuBackend",
+    "DEFAULT_SEGMENTATION_MAX_EDGE_PX",
+    "DEFAULT_TORCH_BIREFNET_HF_MODEL",
     "RmbgBiRefNetBackend",
+    "TorchBiRefNetCudaBackend",
     "SegmentationBackend",
     "compute_sha256",
     "default_u2net_model_path",

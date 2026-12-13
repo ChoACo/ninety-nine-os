@@ -10,6 +10,8 @@ can load it under ``GPUTier.TIER_B_STUDIO`` and evict it after the 120s idle tim
 from __future__ import annotations
 
 import logging
+import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Final
 
@@ -59,6 +61,22 @@ def _validate_rgb(color: tuple[int, int, int], *, field: str) -> None:
         raise ValueError(f"{field} must be 3 ints in 0..255, got {color!r}")
 
 
+@lru_cache(maxsize=16)
+def _cached_gradient_background(
+    width: int,
+    height: int,
+    top_rgb: tuple[int, int, int],
+    bottom_rgb: tuple[int, int, int],
+) -> Image.Image:
+    gradient = Image.linear_gradient("L").resize(
+        (width, height),
+        Image.Resampling.BILINEAR,
+    )
+    top_layer = Image.new("RGB", (width, height), top_rgb)
+    bottom_layer = Image.new("RGB", (width, height), bottom_rgb)
+    return Image.composite(bottom_layer, top_layer, gradient)
+
+
 def _build_gradient_background(
     width: int,
     height: int,
@@ -72,15 +90,7 @@ def _build_gradient_background(
         raise ValueError(f"background size must be positive, got {width}x{height}")
     _validate_rgb(top_rgb, field="top_rgb")
     _validate_rgb(bottom_rgb, field="bottom_rgb")
-    gradient = Image.linear_gradient("L").resize(
-        (width, height),
-        Image.Resampling.BILINEAR,
-    )
-    top_layer = Image.new("RGB", (width, height), top_rgb)
-    bottom_layer = Image.new("RGB", (width, height), bottom_rgb)
-    # ``linear_gradient`` is 0 at the top and 255 at the bottom, so mask 0 selects
-    # ``top_layer`` (image2) while mask 255 selects ``bottom_layer`` (image1).
-    return Image.composite(bottom_layer, top_layer, gradient)
+    return _cached_gradient_background(width, height, top_rgb, bottom_rgb).copy()
 
 
 def _fit_garment_to_canvas(
@@ -134,7 +144,15 @@ def _shadow_layer(
         (position[0] + offset[0], position[1] + offset[1]),
     )
     if blur_radius > 0:
-        alpha = alpha.filter(ImageFilter.GaussianBlur(blur_radius))
+        if blur_radius >= 8 and min(canvas_width, canvas_height) >= 600:
+            small_size = (max(1, canvas_width // 4), max(1, canvas_height // 4))
+            alpha = (
+                alpha.resize(small_size, Image.Resampling.BILINEAR)
+                .filter(ImageFilter.GaussianBlur(blur_radius / 4.0))
+                .resize(canvas_size, Image.Resampling.BILINEAR)
+            )
+        else:
+            alpha = alpha.filter(ImageFilter.GaussianBlur(blur_radius))
     if opacity < 1.0:
         alpha = alpha.point(lambda value: int(round(value * opacity)))
     shadow = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
@@ -358,9 +376,20 @@ class StudioShadowCompositor:
         self._validate_studio_shot(spec)
         self._ensure_loaded()
 
-        source = self._open_source(spec.source_image_path)
-        segmented = self._segment_source(source)
+        started = time.perf_counter()
         canvas_size = (spec.canvas_width, spec.canvas_height)
+        source = self._open_source(spec.source_image_path)
+        max_work_edge = max(1_600, int(max(canvas_size) * 4 // 3))
+        if max(source.size) > max_work_edge:
+            scale = max_work_edge / float(max(source.size))
+            source = source.resize(
+                (
+                    max(1, int(round(source.width * scale))),
+                    max(1, int(round(source.height * scale))),
+                ),
+                Image.Resampling.LANCZOS,
+            )
+        segmented = self._segment_source(source)
         output_path = self._resolve_output_path(spec)
         backgrounds_dir = spec.extra_options.get("backgrounds_dir")
         composer = EditorialBackgroundComposer(
@@ -375,6 +404,15 @@ class StudioShadowCompositor:
             natural_shadow=spec.enable_natural_shadow,
             output_path=output_path,
             size=canvas_size,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1_000)
+        active = getattr(self._segmenter, "active_backend", self._segmenter)
+        logger.info(
+            "Studio cutout rendered in %dms via %s (%s -> %s)",
+            elapsed_ms,
+            type(active).__name__,
+            spec.source_image_path.name,
+            output_path.name,
         )
         return StudioRenderResult(
             output_image_path=output_path,
