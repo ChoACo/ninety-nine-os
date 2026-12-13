@@ -12,7 +12,6 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QPushButton, QTableWidget
-
 from scripts.qa_hud_audit import (
     audit_database,
     create_snapshot,

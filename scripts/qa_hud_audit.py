@@ -333,7 +333,7 @@ def audit_database(db_path: Path, *, now: datetime | None = None) -> dict[str, A
 
         exceptions: dict[str, Any] = {"unprocessed_count": 0, "by_type": {}}
         if {"channel_listings", "outbox_jobs", "skus", "band_rotation_state"}.issubset(table_names):
-             exception_query = """SELECT kind, COUNT(*) AS count FROM (
+            exception_query = """SELECT kind, COUNT(*) AS count FROM (
                  SELECT 'listing' AS kind FROM channel_listings l JOIN skus s ON s.sku_id = l.sku_id
                    WHERE l.listing_status = 'RECONCILE_REQUIRED'
                      OR (l.error_detail != '' AND l.listing_status NOT IN ('SOLD_HERE', 'DELISTED')
@@ -475,10 +475,26 @@ def inspect_widget_tree(root: Any) -> dict[str, Any]:
                 for index in range(model.columnCount())
             ]
             widths = [widget.columnWidth(index) for index in range(model.columnCount())]
+            header_metrics = widget.horizontalHeader().fontMetrics()
             risky = [
-                {"header": header, "width": widths[index]}
+                {
+                    "header": header,
+                    "width": widths[index],
+                    "min_expected_width": max(
+                        24,
+                        header_metrics.horizontalAdvance(header) + 12,
+                        len(header) * 12,
+                    ),
+                }
                 for index, header in enumerate(headers)
-                if widths[index] <= 0 or widths[index] < max(24, len(header) * 7) * 0.65
+                if widths[index] <= 0
+                or widths[index]
+                < max(
+                    24,
+                    header_metrics.horizontalAdvance(header) + 12,
+                    len(header) * 12,
+                )
+                * 0.85
             ]
             table_data.append(
                 {
