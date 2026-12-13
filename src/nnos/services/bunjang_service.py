@@ -2495,3 +2495,261 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     },
                 )
         return listing
+
+
+    @staticmethod
+    def _parse_title_brand_and_size(title: str) -> tuple[str, str]:
+        """Extract bracketed [BRAND] and [SIZE] hints from a Bunjang listing title."""
+        tokens = [m.strip() for m in re.findall(r"\[([^\]]+)\]", title) if m.strip()]
+        skip_tags = {"당일발송", "무료배송", "정품", "새상품", "택포", "급처", "할인", "세일"}
+        size_pattern = re.compile(
+            r"^(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|FREE|F|ONE|\d{2,3}(?:[-~]\d{2,3})?|\d{2}x\d{2}|W\d{2}(?:L\d{2})?)$",
+            re.IGNORECASE,
+        )
+        brand = ""
+        size = "Free"
+        for token in tokens:
+            if token in skip_tags:
+                continue
+            if size == "Free" and size_pattern.fullmatch(token):
+                size = token.upper()
+            elif not brand:
+                brand = token
+        return brand, size
+
+    @staticmethod
+    def _sanitize_backup_folder_name(pid: str, title: str) -> str:
+        safe = re.sub(r'[\\/:*?"<>|]+', " ", title).strip()
+        safe = re.sub(r"\s+", " ", safe)[:64].strip(" .")
+        return f"{pid}_{safe}" if safe else pid
+
+    @staticmethod
+    def _download_bunjang_image(url: str, dest: Path) -> bool:
+        import urllib.request
+
+        if dest.is_file() and dest.stat().st_size > 0:
+            return True
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "NinetyNineOS/2.0",
+                "Referer": "https://m.bunjang.co.kr/",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
+                data = resp.read()
+            if not data:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to download Bunjang image %s: %s", url, exc)
+            return False
+
+    def crawl_and_rebuild_bunjang_ledger(
+        self,
+        *,
+        backup_root: Path | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, object]:
+        """Crawl live Bunjang Proshop listings, build a fresh backup folder, and populate ledger."""
+        self._managed_media_roots()
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter) and adapter.account_id == "default"
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 기본 계정 어댑터가 연결되지 않았습니다.")
+        adapter = adapters[0]
+
+        if progress_callback is not None:
+            progress_callback(0, 0, "번개장터 프로샵 전체 목록(판매중·숨김) 스캔 중…")
+        live = adapter.sync_proshop_listings()
+        products = [
+            item
+            for item in live.get("listings", ())
+            if isinstance(item, Mapping)
+            and str(item.get("remote_listing_id") or "").strip().isdigit()
+        ]
+        if not products:
+            return {
+                "imported_count": 0,
+                "visible_count": 0,
+                "hidden_count": 0,
+                "skipped_existing": 0,
+                "failed_count": 0,
+                "backup_dir": "",
+                "sku_ids": (),
+            }
+
+        with self.db.read_connection() as conn:
+            existing_pids = {
+                str(row["remote_listing_id"]).strip()
+                for row in conn.execute(
+                    "SELECT remote_listing_id FROM channel_listings "
+                    "WHERE channel_code = ? AND remote_listing_id IS NOT NULL;",
+                    (ChannelCode.BUNJANG.value,),
+                ).fetchall()
+            }
+
+        missing_products = [
+            item
+            for item in products
+            if str(item.get("remote_listing_id") or "").strip() not in existing_pids
+        ]
+        skipped_existing = len(products) - len(missing_products)
+        if not missing_products:
+            return {
+                "imported_count": 0,
+                "visible_count": 0,
+                "hidden_count": 0,
+                "skipped_existing": skipped_existing,
+                "failed_count": 0,
+                "backup_dir": "",
+                "sku_ids": (),
+            }
+
+        missing_pids = [
+            str(item["remote_listing_id"]).strip() for item in missing_products
+        ]
+        details_by_pid = adapter.fetch_proshop_product_details(
+            missing_pids,
+            progress_callback=progress_callback,
+        )
+
+        target_backup_dir = (
+            Path(backup_root)
+            if backup_root is not None
+            else Path(self.storage.app_root) / "bunjang_backup" / f"{kst_now():%Y%m%d}"
+        )
+        target_backup_dir.mkdir(parents=True, exist_ok=True)
+
+        repository = SkuRepository(self.db)
+        imported_ids: list[str] = []
+        visible_count = 0
+        hidden_count = 0
+        failed_count = 0
+        total = len(missing_products)
+
+        for idx, raw in enumerate(missing_products, start=1):
+            pid = str(raw["remote_listing_id"]).strip()
+            detail = details_by_pid.get(pid, {})
+            title = str(
+                raw.get("bunjang_remote_title") or detail.get("title") or f"번개상품 {pid}"
+            ).strip()
+            price_krw = raw.get("bunjang_remote_price_krw")
+            if not isinstance(price_krw, int) or isinstance(price_krw, bool) or price_krw < 0:
+                price_krw = detail.get("price_krw")
+            if not isinstance(price_krw, int) or isinstance(price_krw, bool) or price_krw < 0:
+                price_krw = 0
+            hidden = bool(raw.get("bunjang_hidden", False))
+            description = str(detail.get("description") or "").strip()
+            image_urls = tuple(detail.get("image_urls") or ())
+
+            if progress_callback is not None:
+                progress_callback(
+                    idx,
+                    total,
+                    f"백업 폴더 생성 및 원장 등록 중 ({idx}/{total}) · {title[:24]}",
+                )
+
+            folder = target_backup_dir / self._sanitize_backup_folder_name(pid, title)
+            folder.mkdir(parents=True, exist_ok=True)
+            downloaded_images: list[Path] = []
+            for img_idx, url in enumerate(image_urls, start=1):
+                ext = ".png" if ".png" in url.lower() else ".jpg"
+                dest = folder / f"{img_idx:02d}{ext}"
+                if self._download_bunjang_image(url, dest):
+                    downloaded_images.append(dest)
+
+            metadata_payload = {
+                "pid": pid,
+                "title": title,
+                "price": price_krw,
+                "description": description,
+                "bunjang_hidden": hidden,
+                "category_id": str(detail.get("category_id") or ""),
+                "brand_name": str(detail.get("brand_name") or ""),
+                "keywords": list(detail.get("keywords") or ()),
+                "views": int(raw.get("bunjang_views") or 0),
+                "likes": raw.get("bunjang_likes"),
+                "registered_at": raw.get("bunjang_registered_at"),
+                "modified_at": raw.get("bunjang_modified_at"),
+                "image_urls": list(image_urls),
+                "crawled_at": kst_now().isoformat(timespec="seconds"),
+            }
+            (folder / "metadata.json").write_text(
+                json.dumps(metadata_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            try:
+                image_data: tuple[tuple[str, str], ...] = ()
+                if downloaded_images:
+                    digests = [_sha256_path(p) for p in downloaded_images]
+                    vault_paths = ingest_paths_to_vault_parallel(
+                        downloaded_images, self._media_vault_dir()
+                    )
+                    image_data = tuple(
+                        (str(vault_paths[p]), digest)
+                        for p, digest in zip(downloaded_images, digests, strict=True)
+                    )
+                title_brand, title_size = self._parse_title_brand_and_size(title)
+                brand = str(detail.get("brand_name") or "").strip() or title_brand
+                sku_id = repository.import_bunjang_recovery_sku(
+                    pid=pid,
+                    title=title,
+                    price_krw=price_krw,
+                    description=description,
+                    images=image_data,
+                    account_id=adapter.account_id,
+                    bunjang_hidden=hidden,
+                    brand=brand,
+                    size=title_size,
+                    bunjang_category_id=str(detail.get("category_id") or ""),
+                    bunjang_views=int(raw.get("bunjang_views") or 0),
+                    bunjang_likes=(
+                        int(raw["bunjang_likes"])
+                        if isinstance(raw.get("bunjang_likes"), int)
+                        and not isinstance(raw.get("bunjang_likes"), bool)
+                        else None
+                    ),
+                    bunjang_registered_at=(
+                        str(raw["bunjang_registered_at"])
+                        if raw.get("bunjang_registered_at")
+                        else None
+                    ),
+                    bunjang_modified_at=(
+                        str(raw["bunjang_modified_at"])
+                        if raw.get("bunjang_modified_at")
+                        else None
+                    ),
+                    synced_now=True,
+                    allow_empty_images=True,
+                )
+            except Exception as exc:
+                logger.warning("Failed to ingest live Bunjang product %s: %s", pid, exc)
+                failed_count += 1
+                continue
+
+            if sku_id is None:
+                skipped_existing += 1
+            else:
+                imported_ids.append(sku_id)
+                if hidden:
+                    hidden_count += 1
+                else:
+                    visible_count += 1
+
+        return {
+            "imported_count": len(imported_ids),
+            "visible_count": visible_count,
+            "hidden_count": hidden_count,
+            "skipped_existing": skipped_existing,
+            "failed_count": failed_count,
+            "backup_dir": str(target_backup_dir),
+            "sku_ids": tuple(imported_ids),
+        }

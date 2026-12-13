@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from .proshop_common import (
     ALL_HIDDEN_STATUS_LABEL,
     BUNJANG_MANAGE_URL,
@@ -501,3 +503,142 @@ class ProshopSyncMixin(ProshopCommonMixin):
             finally:
                 if listener_attached and callable(getattr(page, "remove_listener", None)):
                     page.remove_listener("response", capture_orders_response)
+
+
+    @staticmethod
+    def _parse_bunjang_detail_payload(
+        pid: str, payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Normalize Bunjang PMS v3 or legacy detail_info JSON into one detail dict."""
+        data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
+        product: Mapping[str, Any] = {}
+        if isinstance(data, Mapping):
+            if isinstance(data.get("product"), Mapping):
+                product = data["product"]
+            elif isinstance(data.get("item_info"), Mapping):
+                product = data["item_info"]
+            else:
+                product = data
+
+        description = str(
+            product.get("description")
+            or product.get("description_for_detail")
+            or ""
+        ).strip()
+        title = str(product.get("name") or product.get("title") or "").strip()
+        raw_price = product.get("price")
+        price_krw: int | None = None
+        if isinstance(raw_price, int) and not isinstance(raw_price, bool):
+            price_krw = raw_price
+        elif isinstance(raw_price, str) and raw_price.strip().isdigit():
+            price_krw = int(raw_price.strip())
+
+        category_id = ""
+        raw_category = product.get("category")
+        if isinstance(raw_category, Mapping) and raw_category.get("id"):
+            category_id = str(raw_category["id"]).strip()
+        elif product.get("category_id"):
+            category_id = str(product["category_id"]).strip()
+
+        brand_name = ""
+        raw_brand = product.get("brand")
+        if isinstance(raw_brand, Mapping) and raw_brand.get("name"):
+            brand_name = str(raw_brand["name"]).strip()
+        elif isinstance(raw_brand, str):
+            brand_name = raw_brand.strip()
+
+        raw_keywords = product.get("keywords") or product.get("tags") or ()
+        keywords: list[str] = []
+        if isinstance(raw_keywords, (list, tuple)):
+            keywords = [str(item).strip() for item in raw_keywords if str(item).strip()]
+
+        image_urls: list[str] = []
+        explicit_urls = product.get("imageUrls") or product.get("images")
+        if isinstance(explicit_urls, (list, tuple)) and explicit_urls:
+            for item in explicit_urls:
+                url = str(item.get("url") if isinstance(item, Mapping) else item).strip()
+                if url.startswith("http"):
+                    image_urls.append(url.replace("{res}", "856"))
+        else:
+            template_url = str(
+                product.get("imageUrl") or product.get("product_image") or ""
+            ).strip()
+            raw_count = product.get("imageCount") or product.get("image_cnt") or 1
+            try:
+                image_count = max(1, min(12, int(raw_count)))
+            except (TypeError, ValueError):
+                image_count = 1
+            if template_url.startswith("http"):
+                resolved_template = template_url.replace("{res}", "856")
+                if "{cnt}" in resolved_template:
+                    for idx in range(1, image_count + 1):
+                        image_urls.append(resolved_template.replace("{cnt}", str(idx)))
+                else:
+                    image_urls.append(resolved_template)
+
+        return {
+            "pid": pid,
+            "title": title,
+            "price_krw": price_krw,
+            "description": description,
+            "category_id": category_id,
+            "brand_name": brand_name,
+            "keywords": tuple(keywords),
+            "image_urls": tuple(dict.fromkeys(image_urls)),
+        }
+
+    def fetch_proshop_product_details(
+        self,
+        pids: Sequence[str],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch full descriptions and image URLs for Bunjang PIDs via the live browser."""
+        clean_pids = tuple(dict.fromkeys(str(p).strip() for p in pids if str(p).strip().isdigit()))
+        if not clean_pids:
+            return {}
+
+        details: dict[str, dict[str, Any]] = {}
+        with self.transport.acquire_session("bunjang_fetch_details"):
+            self.transport.ensure_single_tab()
+            page = self._acquire_page()
+            self._open_manage_page(page)
+            total = len(clean_pids)
+            for idx, pid in enumerate(clean_pids, start=1):
+                if progress_callback is not None:
+                    progress_callback(
+                        idx, total, f"번장 상세 정보 수집 중 ({idx}/{total}) · PID {pid}"
+                    )
+                raw = page.evaluate(
+                    """async (pid) => {
+                        const urls = [
+                            `https://api.bunjang.co.kr/api/pms/v3/products-detail/${pid}?viewerUid=-1`,
+                            `https://api.bunjang.co.kr/api/1/product/${pid}/detail_info.json?version=5`,
+                        ];
+                        for (const url of urls) {
+                            try {
+                                const res = await fetch(url, { credentials: "include" });
+                                if (res.ok) {
+                                    return await res.json();
+                                }
+                            } catch (_err) {}
+                        }
+                        return null;
+                    }""",
+                    pid,
+                )
+                if isinstance(raw, Mapping):
+                    details[pid] = self._parse_bunjang_detail_payload(pid, raw)
+                else:
+                    details[pid] = {
+                        "pid": pid,
+                        "title": "",
+                        "price_krw": None,
+                        "description": "",
+                        "category_id": "",
+                        "brand_name": "",
+                        "keywords": (),
+                        "image_urls": (),
+                    }
+                page.wait_for_timeout(100)
+        return details

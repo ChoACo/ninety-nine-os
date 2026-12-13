@@ -227,6 +227,18 @@ class SkuRepository:
         price_krw: int,
         description: str,
         images: Sequence[tuple[str, str]],
+        account_id: str = "default",
+        bunjang_hidden: bool = True,
+        brand: str = "",
+        size: str = "Free",
+        category: str = "기타",
+        bunjang_category_id: str = "",
+        bunjang_views: int = 0,
+        bunjang_likes: int | None = None,
+        bunjang_registered_at: str | None = None,
+        bunjang_modified_at: str | None = None,
+        synced_now: bool = False,
+        allow_empty_images: bool = False,
     ) -> str | None:
         """Atomically create one listed SKU, its photos, and Bunjang listing.
 
@@ -235,7 +247,7 @@ class SkuRepository:
         """
         if not pid.isdigit():
             raise ValueError("Bunjang PID must contain only digits")
-        if not images:
+        if not images and not allow_empty_images:
             raise ValueError("At least one recovery image is required")
 
         from nnos.ledger.listing_repo import ListingRepository
@@ -252,22 +264,36 @@ class SkuRepository:
             if existing is not None:
                 return None
 
+            attrs: dict[str, Any] = {
+                "bunjang_pid": pid,
+                "bunjang_remote_title": title,
+                "bunjang_hidden": bool(bunjang_hidden),
+                "bunjang_sync_dirty": False,
+                "bunjang_dirty_fields": [],
+                "imported_from_bunjang": True,
+                "bunjang_views": max(0, int(bunjang_views)),
+            }
+            if bunjang_category_id:
+                attrs["bunjang_category_id"] = str(bunjang_category_id)
+            if bunjang_likes is not None and bunjang_likes >= 0:
+                attrs["bunjang_likes"] = int(bunjang_likes)
+            if bunjang_registered_at:
+                attrs["bunjang_registered_at"] = bunjang_registered_at
+            if bunjang_modified_at:
+                attrs["bunjang_modified_at"] = bunjang_modified_at
+
             sku = self.create_sku(
                 sku_code=pid,
                 content_uid=f"bunjang-pid-{pid}",
                 state=SkuState.LISTED,
                 title=title,
+                brand=brand,
+                size=size or "Free",
+                category=category or "기타",
                 description=description,
                 base_list_price_krw=price_krw,
                 band_list_price_krw=price_krw,
-                attributes={
-                    "bunjang_pid": pid,
-                    "bunjang_remote_title": title,
-                    "bunjang_hidden": True,
-                    "bunjang_sync_dirty": False,
-                    "bunjang_dirty_fields": [],
-                    "imported_from_bunjang": True,
-                },
+                attributes=attrs,
             )
             for sort_order, (source_path, digest) in enumerate(images):
                 self.add_media(
@@ -277,14 +303,37 @@ class SkuRepository:
                     sort_order=sort_order,
                     is_primary=sort_order == 0,
                 )
+            synced_at = kst_now_iso() if synced_now else None
+            channel_payload: dict[str, Any] = {
+                "bunjang_hidden": bool(bunjang_hidden),
+                "bunjang_remote_title": title,
+                "bunjang_remote_price_krw": price_krw,
+                "bunjang_views": max(0, int(bunjang_views)),
+            }
+            if bunjang_likes is not None and bunjang_likes >= 0:
+                channel_payload["bunjang_likes"] = int(bunjang_likes)
+            if bunjang_registered_at:
+                channel_payload["bunjang_registered_at"] = bunjang_registered_at
+            if bunjang_modified_at:
+                channel_payload["bunjang_modified_at"] = bunjang_modified_at
+            if synced_at:
+                channel_payload["bunjang_metrics_synced_at"] = synced_at
+
             ListingRepository(self.db).create_listing(
                 sku_id=sku.sku_id,
                 channel_code=ChannelCode.BUNJANG,
-                account_id="default",
+                account_id=account_id,
                 remote_listing_id=pid,
                 remote_url=f"https://m.bunjang.co.kr/products/{pid}",
                 listed_price_krw=price_krw,
-                listing_status=ListingStatus.ACTIVE,
+                listing_status=(
+                    ListingStatus.DELISTED
+                    if (synced_now and bunjang_hidden)
+                    else ListingStatus.ACTIVE
+                ),
+                channel_payload=channel_payload,
+                last_synced_at=synced_at,
+                published_at=bunjang_registered_at or None,
             )
             return sku.sku_id
 

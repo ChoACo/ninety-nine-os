@@ -53,6 +53,7 @@ class SettingsView(QWidget):
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
+    bunjang_live_crawl_requested = pyqtSignal()
     studio_settings_saved = pyqtSignal(object, arguments=())
     chrome_background_changed = pyqtSignal(bool)
     db_backup_requested = pyqtSignal(bool)
@@ -299,7 +300,19 @@ class SettingsView(QWidget):
         style_surface_card(data_card)
         data_layout = QVBoxLayout(data_card)
         data_layout.addWidget(QLabel("데이터 유틸리티"))
-        self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기")
+        self.bunjang_live_crawl_button = QPushButton(
+            "🌐 번장 프로샵 전체 원장 새로 긁어오기 (백업 생성)"
+        )
+        self.bunjang_live_crawl_button.setProperty("variant", "primary")
+        self.bunjang_live_crawl_button.setToolTip(
+            "현재 번개장터 프로샵의 판매중·숨김 상품과 사진·설명문을 긁어와 "
+            "새 백업 폴더를 만들고 원장에 등록합니다."
+        )
+        self.bunjang_live_crawl_button.clicked.connect(
+            self.bunjang_live_crawl_requested.emit
+        )
+        data_layout.addWidget(self.bunjang_live_crawl_button)
+        self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기 (로컬 폴더)")
         self.bunjang_recovery_button.setToolTip("기존 번개 사진 복구 폴더를 원장에 1회 연결합니다.")
         self.bunjang_recovery_button.clicked.connect(self._choose_bunjang_recovery_folder)
         data_layout.addWidget(self.bunjang_recovery_button)

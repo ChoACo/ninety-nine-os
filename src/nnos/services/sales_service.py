@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import logging
+import shutil
+from pathlib import Path
+
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
@@ -26,6 +30,8 @@ from . import (
     kst_now_iso,
     safe_delete_managed_files,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class SalesServiceMixin(RuntimeServiceMixin):
@@ -173,24 +179,35 @@ class SalesServiceMixin(RuntimeServiceMixin):
             for path in root.rglob("*")
             if path.is_file()
         )
+        db_path = Path(self.db.db_path)
+        if db_path.is_file():
+            stamp = kst_now_iso()[:19].replace("-", "").replace(":", "").replace("T", "_")
+            backup_path = db_path.with_name(f"nnos.pre_reset_{stamp}.sqlite3")
+            try:
+                shutil.copy2(db_path, backup_path)
+            except OSError:
+                logger.warning("Pre-reset ledger backup failed for %s", db_path, exc_info=True)
+
         deleted: dict[str, int] = {}
         with self.db.write_transaction() as conn:
-            # Find current and future Band-rotation ledger tables without touching
-            # unrelated tables. The current schema's table is band_rotation_state.
-            rotation_tables = [
+            existing_tables = {
                 str(row["name"])
                 for row in conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name LIKE 'band_rotation%';"
+                    "SELECT name FROM sqlite_master WHERE type = 'table';"
                 ).fetchall()
-            ]
+            }
+            rotation_tables = sorted(
+                name for name in existing_tables if name.startswith("band_rotation")
+            )
             table_order = [
                 "outbox_jobs",
                 *rotation_tables,
+                "optimization_proposals",
                 "channel_listings",
                 "sku_media",
                 "sku_embeddings",
                 "sku_events",
+                "grouping_boundary_history",
                 "skus",
                 "scheduler_checkpoints",
             ]
@@ -199,9 +216,16 @@ class SalesServiceMixin(RuntimeServiceMixin):
             # transaction; no intermediate state is ever visible to readers.
             conn.execute("UPDATE skus SET state = 'ANALYZED';")
             for table in dict.fromkeys(table_order):
+                if table not in existing_tables:
+                    continue
                 quoted_table = '"' + table.replace('"', '""') + '"'
                 cursor = conn.execute(f"DELETE FROM {quoted_table};")
                 deleted[table] = cursor.rowcount
+            if "band_market_posts" in existing_tables:
+                cursor = conn.execute(
+                    "DELETE FROM band_market_posts WHERE is_own_post = 1;"
+                )
+                deleted["band_market_posts_own"] = cursor.rowcount
             self.db.after_commit(
                 lambda: safe_delete_managed_files(
                     managed_files, roots, db=self.db

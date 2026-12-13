@@ -330,6 +330,9 @@ class MissionControlWindow(QMainWindow):
         self.settings.bunjang_recovery_requested.connect(
             self._run_bunjang_recovery_import
         )
+        self.settings.bunjang_live_crawl_requested.connect(
+            self._run_bunjang_live_crawl
+        )
         self.optimization = OptimizationCenter(
             db,
             diagnose_command=(
@@ -1215,6 +1218,7 @@ class MissionControlWindow(QMainWindow):
         for button in self.dashboard.operation_buttons:
             button.setEnabled(True)
         self.settings.bunjang_recovery_button.setEnabled(True)
+        self.settings.bunjang_live_crawl_button.setEnabled(True)
         if not succeeded:
             self._bunjang_task_handler = None
             self._bunjang_task_label = ""
@@ -1449,6 +1453,51 @@ class MissionControlWindow(QMainWindow):
             lambda: runtime.import_bunjang_recovery_folder(Path(folder)),
             self._show_bunjang_recovery_result,
         )
+
+    def _run_bunjang_live_crawl(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            self._show_error("번개장터 원장 수집 서비스가 연결되지 않았습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "번장 프로샵 전체 원장 새로 긁어오기",
+            "현재 번개장터 프로샵(판매중·숨김)의 전체 상품 정보와 이미지를 수집해\n"
+            "새 백업 폴더를 만들고 OS 원장에 1:1 등록합니다.\n"
+            "(이미 연결된 PID는 건너뛰므로 중단 후 재실행해도 안전합니다.)\n\n"
+            "진행할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.settings.bunjang_live_crawl_button.setEnabled(False)
+        self._start_bunjang_task(
+            "번장 프로샵 전체 원장 수집 및 백업 중...",
+            runtime.crawl_and_rebuild_bunjang_ledger,
+            self._show_bunjang_live_crawl_result,
+            progress_operation=lambda report: runtime.crawl_and_rebuild_bunjang_ledger(
+                progress_callback=report
+            ),
+        )
+
+    def _show_bunjang_live_crawl_result(self, payload: object) -> None:
+        self.settings.bunjang_live_crawl_button.setEnabled(True)
+        result = payload if isinstance(payload, dict) else {}
+        imported = int(result.get("imported_count", 0))
+        visible = int(result.get("visible_count", 0))
+        hidden = int(result.get("hidden_count", 0))
+        skipped = int(result.get("skipped_existing", 0))
+        failed = int(result.get("failed_count", 0))
+        backup_dir = str(result.get("backup_dir") or "")
+        message = (
+            f"번장 프로샵 원장 재구축 완료\n"
+            f"신규 등록 {imported:,}벌 (판매중 {visible:,} · 숨김 {hidden:,})\n"
+            f"기존 중복 건너뜀 {skipped:,}벌 · 실패 {failed:,}건"
+        )
+        if backup_dir:
+            message += f"\n\n새 백업 폴더:\n{backup_dir}"
+        QMessageBox.information(self, "번장 프로샵 전체 원장 긁어오기", message)
 
     def _show_bunjang_list_sync_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
