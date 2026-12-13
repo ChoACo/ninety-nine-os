@@ -137,6 +137,15 @@ def apply_suggested_audit_prices(
             attributes=attrs,
         )
         updated += 1
+    if updated > 0:
+        from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+        orchestrator = CoreSyncOrchestrator(db)
+        for sku_id in price_map:
+            try:
+                orchestrator.propagate_os_sku_to_band(sku_id)
+            except Exception:
+                continue
     return {"updated": updated, "skipped": skipped}
 
 

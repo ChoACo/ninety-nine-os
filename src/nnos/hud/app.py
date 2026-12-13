@@ -1276,13 +1276,17 @@ class MissionControlWindow(QMainWindow):
         self._refresh_after_command()
 
     def _refresh_skus_incrementally(self, payload: object) -> None:
-        """Refresh only the rows touched by one local ledger event."""
+        """Propagate local ledger changes cleanly across all 3 core views."""
         requested = _sku_ids_from_payload(payload)
-        if not requested:
-            return
-        self.inventory_matrix.refresh_sku_ids(requested)
+        if requested:
+            self.inventory_matrix.refresh_sku_ids(requested)
+            self.optimization.refresh_for_skus(requested)
         self.inventory_matrix._reload_bunjang_session()
-        self.optimization.refresh_for_skus(requested)
+        self.inventory_matrix._refresh_band_sold_table()
+        if getattr(self.bunjang_studio, "_initial_load_done", False):
+            self.bunjang_studio.refresh()
+        if getattr(self.band_studio, "_initial_load_done", False):
+            self.band_studio.refresh()
         self.view_model.refresh()
 
     def _band_comment_completed_dates(self) -> dict[str, str]:

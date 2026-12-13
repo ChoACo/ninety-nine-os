@@ -310,6 +310,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
         self.audit_inventory_button.clicked.connect(self._open_inventory_audit_dialog)
         actions.addWidget(self.audit_inventory_button)
+        self.three_core_sync_button = QPushButton("🔗 3코어 통합 동기화")
+        self.three_core_sync_button.setToolTip(
+            "번개장터·OS 원장·네이버밴드 3코어의 1:1 연결, 양방향 메타 전파, "
+            "품절/불일치 정합성을 한 번에 동기화합니다."
+        )
+        self.three_core_sync_button.clicked.connect(self._run_three_core_reconcile)
+        actions.addWidget(self.three_core_sync_button)
         self.repair_metadata_button = QPushButton("🧹 메타 일괄 보정")
         self.repair_metadata_button.setToolTip(
             "브랜드·카테고리·성별·사이즈·시즌·3-Tier를 제목과 상세 정보 기준으로 즉시 보정합니다."
@@ -935,6 +942,28 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if source_index.isValid():
             self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
 
+    def _run_three_core_reconcile(self) -> dict[str, object]:
+        from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+        orchestrator = CoreSyncOrchestrator(
+            self._db, store_profile_id=self.store_profile_id
+        )
+        result = orchestrator.run_three_core_reconcile(days=30)
+        cons = result["consistency"]
+        self.reload()
+        self._reload_bunjang_session()
+        self._refresh_band_sold_table()
+        self.skus_changed.emit(())
+        summary = (
+            f"3코어 통합 동기화 완료 · 1:1 연결 {result['linked_1to1']}건 · "
+            f"양방향 전파 OS→밴드 {result['os_to_band_synced']}건 / "
+            f"밴드→OS {result['band_to_os_synced']}건 · "
+            f"잔여 불일치 {cons['total_drift']}건 · "
+            f"가격/메타 치명 경고 {cons['audit_critical_count']}건"
+        )
+        self.status_message.emit(summary)
+        return result
+
     def _open_inventory_audit_dialog(self) -> None:
         from nnos.hud.widgets.inventory_audit_dialog import InventoryAuditDialog
 
@@ -945,7 +974,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
         dialog.exec()
         if dialog.applied_price_count > 0:
-            self.refresh()
+            self.reload()
             self.status_message.emit(
                 f"가격 검증 제안가 {dialog.applied_price_count}건을 반영했습니다 "
                 "(번장 수정대기 등록)."

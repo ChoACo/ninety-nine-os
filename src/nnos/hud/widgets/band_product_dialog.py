@@ -364,7 +364,16 @@ class BandProductDialog(QDialog):
         if updated is not None:
             self._modified = True
             self._populate(updated)
-            self.feedback_label.setText("밴드 원장 메타데이터가 저장되었습니다.")
+            from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+            os_enriched = CoreSyncOrchestrator(self._db).propagate_band_post_to_os(
+                self._post.band_pid, mark_bunjang_dirty=True
+            )
+            self.feedback_label.setText(
+                "밴드 원장 저장 완료 · 연결된 OS 원장 빈 메타도 자동 보강했습니다."
+                if os_enriched
+                else "밴드 원장 메타데이터가 저장되었습니다."
+            )
             if self._on_changed is not None:
                 self._on_changed()
 
@@ -379,7 +388,18 @@ class BandProductDialog(QDialog):
         if refreshed is not None:
             self._modified = True
             self._populate(refreshed)
-            self.feedback_label.setText("번장/OS 상품과 수동 1:1 연결을 저장했습니다.")
+            from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+            orchestrator = CoreSyncOrchestrator(self._db)
+            os_enriched = orchestrator.propagate_band_post_to_os(
+                self._post.band_pid, mark_bunjang_dirty=True
+            )
+            orchestrator.propagate_os_sku_to_band(sku_id)
+            self.feedback_label.setText(
+                "수동 1:1 연결 저장 · OS↔밴드 양방향 메타를 동기화했습니다."
+                if os_enriched
+                else "번장/OS 상품과 수동 1:1 연결을 저장했습니다."
+            )
             if self._on_changed is not None:
                 self._on_changed()
 
