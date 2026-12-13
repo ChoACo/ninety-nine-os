@@ -3804,3 +3804,204 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 k: v for k, v in queue_snapshot.items() if k != "body_folded"
             },
         }
+
+    def publish_bunjang_instant(
+        self,
+        sku_ids: Sequence[str],
+        *,
+        submit: bool = True,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> str:
+        """Publish selected SKUs immediately via https://m.bunjang.co.kr/products/new."""
+        unique_ids = tuple(dict.fromkeys(sku_ids))
+        if not unique_ids:
+            raise ValueError("즉시 올릴 상품을 선택하세요.")
+
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter)
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 어댑터가 연결되지 않았습니다.")
+        adapter = adapters[0]
+
+        succeeded = 0
+        prepared = 0
+        already_active = 0
+        failures: list[tuple[str, str]] = []
+        total = len(unique_ids)
+
+        for idx, sku_id in enumerate(unique_ids, start=1):
+            sku = repository.get_sku(sku_id)
+            if sku is None:
+                failures.append((sku_id, "SKU를 찾을 수 없습니다."))
+                continue
+            short_title = (sku.title or sku.sku_code)[:22]
+            if progress_callback is not None:
+                progress_callback(idx - 1, total, f"단건 즉시 올리기 준비 · {short_title}")
+
+            channel_rows = [
+                item
+                for item in listings.list_for_sku(sku_id)
+                if item.channel_code == ChannelCode.BUNJANG
+            ]
+            if any(item.listing_status == ListingStatus.ACTIVE for item in channel_rows):
+                already_active += 1
+                continue
+            if sku.state not in {SkuState.ANALYZED, SkuState.LISTED, SkuState.ROTATING}:
+                failures.append((sku.sku_code, f"등록 불가 상태입니다: {sku.state.value}"))
+                continue
+            title = sku.title.strip()
+            price = sku.base_list_price_krw
+            if not title:
+                failures.append((sku.sku_code, "상품명이 없습니다."))
+                continue
+            if price <= 0:
+                failures.append((sku.sku_code, "등록 가격이 없습니다."))
+                continue
+            media_paths = tuple(
+                Path(item.studio_path or item.original_path)
+                for item in effective_media(repository.list_media(sku_id))[
+                    :IMAGE_LIMIT_PER_PRODUCT
+                ]
+            )
+            if not media_paths or any(not path.is_file() for path in media_paths):
+                failures.append((sku.sku_code, "사진 파일이 없거나 접근할 수 없습니다."))
+                continue
+
+            listing_id: str | None = None
+            idempotency_key = f"instant_prepare:{sku_id}"
+            if submit:
+                try:
+                    with self.db.write_transaction():
+                        repository.supersede_publish_attempts(sku_id, ChannelCode.BUNJANG)
+                        draft = listings.create_listing(
+                            sku_id=sku_id,
+                            channel_code=ChannelCode.BUNJANG,
+                            account_id="default",
+                            listed_price_krw=price,
+                            listing_status=ListingStatus.DRAFT,
+                            channel_payload={"instant_upload": True},
+                        )
+                        listing_id = draft.listing_id
+                        idempotency_key = f"instant_publish:{listing_id}"
+                except Exception as exc:
+                    failures.append((sku.sku_code, f"초안 생성 실패: {exc}"))
+                    continue
+
+            request = PublishRequest(
+                sku=sku,
+                channel_code=ChannelCode.BUNJANG,
+                account_id="default",
+                price_krw=price,
+                media_paths=media_paths,
+                idempotency_key=idempotency_key,
+                title_override=title,
+                body_override=sku.description,
+                extra_payload={**sku.attributes, "dry_run": not submit, "instant_upload": True},
+            )
+            try:
+                outcome = adapter.publish_instant(request, submit=submit)
+            except Exception as exc:
+                failures.append((sku.sku_code, f"{type(exc).__name__}: {exc}"))
+                continue
+
+            if not submit:
+                if outcome.succeeded and outcome.verified:
+                    prepared += 1
+                else:
+                    failures.append((sku.sku_code, outcome.error_detail or "즉시 등록 검수 실패"))
+                continue
+
+            if (
+                outcome.succeeded
+                and outcome.verified
+                and not outcome.reconcile_required
+                and outcome.listing_status == ListingStatus.ACTIVE
+                and outcome.remote_listing_id
+                and listing_id is not None
+            ):
+                try:
+                    with self.db.write_transaction():
+                        listings.transition_listing(
+                            listing_id,
+                            ListingStatus.ACTIVE,
+                            expected_from=ListingStatus.DRAFT,
+                            remote_listing_id=outcome.remote_listing_id,
+                            remote_url=outcome.remote_url,
+                            error_detail="",
+                            now=outcome.published_at,
+                        )
+                        current = repository.get_sku(sku_id)
+                        if current is not None:
+                            attrs = dict(current.attributes)
+                            attrs["bunjang_pid"] = outcome.remote_listing_id
+                            attrs["bunjang_remote_title"] = current.title
+                            attrs["bunjang_queue_status"] = "PUBLISHED"
+                            attrs["price_review_required"] = False
+                            attrs["price_review_reason"] = ""
+                            existing_owner = repository.get_by_sku_code(
+                                outcome.remote_listing_id
+                            )
+                            target_code = (
+                                current.sku_code
+                                if existing_owner is not None
+                                and existing_owner.sku_id != current.sku_id
+                                else outcome.remote_listing_id
+                            )
+                            repository.update_sku(
+                                sku_id,
+                                expected_lock_version=current.lock_version,
+                                sku_code=target_code,
+                                attributes=attrs,
+                            )
+                            target_state = (
+                                SkuState.ROTATING
+                                if current.state == SkuState.ROTATING
+                                else SkuState.LISTED
+                            )
+                            if current.state != target_state:
+                                self.unit_of_work.transition_sku_state(
+                                    sku_id,
+                                    target_state,
+                                    event_type=(
+                                        "SKU_BAND_RESERVED"
+                                        if target_state == SkuState.ROTATING
+                                        else "SKU_LISTED"
+                                    ),
+                                    actor="outbox_publish:bunjang_instant",
+                                    payload={
+                                        "listing_id": listing_id,
+                                        "remote_listing_id": outcome.remote_listing_id,
+                                        "remote_url": outcome.remote_url,
+                                        "listing_status": ListingStatus.ACTIVE.value,
+                                    },
+                                )
+                    succeeded += 1
+                except Exception as exc:
+                    failures.append((sku.sku_code, f"등록 DB 반영 실패: {exc}"))
+            else:
+                failures.append(
+                    (sku.sku_code, outcome.error_detail or "즉시 등록 결과를 확인하지 못했습니다.")
+                )
+
+            if progress_callback is not None:
+                progress_callback(idx, total, f"단건 즉시 올리기 완료 · {short_title}")
+
+        if submit:
+            summary = (
+                f"번개장터 즉시 올리기 완료 · 성공 {succeeded}벌 · "
+                f"실패/미준비 {len(failures)}벌 · 기존 등록 건너뜀 {already_active}벌"
+            )
+        else:
+            summary = (
+                f"번개장터 즉시 올리기 검수 완료 · 통과 {prepared}벌 · "
+                f"실패/미준비 {len(failures)}벌 · 기존 등록 건너뜀 {already_active}벌"
+            )
+        if failures:
+            details = [f"{code}: {reason}" for code, reason in failures[:5]]
+            summary += " | " + " / ".join(details)
+        return summary

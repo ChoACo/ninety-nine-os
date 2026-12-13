@@ -370,11 +370,20 @@ class BunjangStudioView(QWidget):
         self.bunjang_selected_button.clicked.connect(self.publish_selected)
         self._action_buttons.append(self.bunjang_selected_button)
         actions.addWidget(self.bunjang_selected_button, 0, 1)
-        self.bunjang_all_button = QPushButton("⚡ 번개 전체 등록")
-        self.bunjang_all_button.setProperty("variant", "primary")
+        self.bunjang_instant_button = QPushButton("🚀 선택 즉시 올리기 (단건)")
+        self.bunjang_instant_button.setToolTip(
+            "일괄등록 대기열을 거치지 않고 m.bunjang.co.kr/products/new 에서 "
+            "선택 상품을 즉시 등록합니다."
+        )
+        self.bunjang_instant_button.setProperty("variant", "primary")
+        self.bunjang_instant_button.clicked.connect(self.publish_selected_instant)
+        self._action_buttons.append(self.bunjang_instant_button)
+        actions.addWidget(self.bunjang_instant_button, 1, 0)
+        self.bunjang_all_button = QPushButton("⚡ 번개 전체 일괄등록")
+        self.bunjang_all_button.setProperty("variant", "subtle")
         self.bunjang_all_button.clicked.connect(self.publish_all)
         self._action_buttons.append(self.bunjang_all_button)
-        actions.addWidget(self.bunjang_all_button, 1, 0, 1, 2)
+        actions.addWidget(self.bunjang_all_button, 1, 1)
         outer.addWidget(actions_widget)
 
         self.save_bunjang_settings_button = self.save_button
@@ -742,6 +751,30 @@ class BunjangStudioView(QWidget):
             self.status_message.emit("번개 등록할 상품을 선택하세요.")
             return
         self._start_publish(sku_ids, all_items=False)
+
+    def publish_selected_instant(self) -> None:
+        """Publish selected SKUs immediately via m.bunjang.co.kr/products/new."""
+        sku_ids = self._selected_sku_ids()
+        if not sku_ids:
+            self.status_message.emit("즉시 올릴 상품을 선택하세요.")
+            return
+        command = getattr(self._runtime, "publish_bunjang_instant", None)
+        if not callable(command):
+            self.status_message.emit("번개장터 즉시 올리기 서비스가 연결되지 않았습니다.")
+            return
+        ids = tuple(dict.fromkeys(sku_ids))
+        self._task_sku_ids = ids
+
+        def operation(report) -> object:
+            report(f"단건 즉시 올리기 준비 · {len(ids)}벌")
+            return call_with_supported_kwargs(
+                command,
+                list(ids),
+                submit=True,
+                progress_callback=progress_callback(report),
+            )
+
+        self._run_task(f"선택 상품 즉시 올리기 중 · {len(ids)}벌", operation)
 
     def publish_all(self) -> None:
         """Publish every Bunjang-unregistered draft in the current list."""

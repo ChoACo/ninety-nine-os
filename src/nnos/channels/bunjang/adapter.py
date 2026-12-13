@@ -12,6 +12,7 @@ from nnos.transports.base import TransportHealth
 from nnos.transports.web_cdp import WebCDPTransport
 
 from .bulk_upload import BulkUploadMixin, image_chunks  # noqa: F401
+from .instant_upload import InstantUploadMixin
 from .proshop_common import *  # noqa: F403
 from .proshop_common import (
     DEFAULT_BUNJANG_URL,
@@ -33,6 +34,7 @@ from .proshop_sync import ProshopSyncMixin
 
 class BunjangAdapter(
     BulkUploadMixin,
+    InstantUploadMixin,
     ProshopEditMixin,
     ProshopStateMixin,
     ProshopSyncMixin,
