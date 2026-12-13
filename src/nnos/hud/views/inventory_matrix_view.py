@@ -1258,6 +1258,26 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             lambda report: command(target_ids, progress_callback=report),
         )
 
+    def _sku_display_labels(self, ids: Sequence[str]) -> dict[str, str]:
+        """Map SKU IDs to short human-readable titles for progress labels."""
+        labels: dict[str, str] = {}
+        for row in self.model.rows:
+            title = str(row.title or "").strip()
+            if row.sku_id and title:
+                labels[row.sku_id] = title[:28] + ("…" if len(title) > 28 else "")
+        missing = [sid for sid in ids if sid not in labels]
+        if missing:
+            from nnos.ledger.sku_repo import SkuRepository
+
+            repo = SkuRepository(self._db)
+            for sid in missing:
+                sku = repo.get_sku(sid)
+                if sku is not None:
+                    title = str(sku.title or sku.sku_code or "").strip()
+                    if title:
+                        labels[sid] = title[:28] + ("…" if len(title) > 28 else "")
+        return labels
+
     def _run_ai_reanalyze(self, ids: tuple[str, ...]) -> None:
         if not self._selected(ids):
             return
@@ -1278,13 +1298,19 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
+        display_labels = self._sku_display_labels(ids)
+
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             import os
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             applied: list[str] = []
             failed: list[dict[str, str]] = []
-            report(0, len(ids), f"선택 {len(ids):,}벌 AI 재분석 시작 (병렬)")
+            report(
+                0,
+                len(ids),
+                f"선택 {len(ids):,}벌 AI 재분석 준비 중 (태그 OCR · AI 요청 전송…)",
+            )
             try:
                 max_workers = max(
                     1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12")))
@@ -1310,7 +1336,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                         applied.append(sku_id)
                     else:
                         failed.append({"sku_id": sku_id, "error": err})
-                    report(index, len(ids), f"AI 재분석 · {sku_id}")
+                    label = display_labels.get(sku_id, f"상품 #{index}")
+                    report(index, len(ids), f"AI 재분석 · {label}")
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),
@@ -1444,6 +1471,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             QMessageBox.warning(self, "서비스 미연결", "판매 확정 서비스가 연결되지 않았습니다.")
             return
 
+        display_labels = self._sku_display_labels(ids)
+
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             applied: list[str] = []
             failed: list[dict[str, str]] = []
@@ -1454,7 +1483,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     applied.append(sku_id)
                 except Exception as exc:
                     failed.append({"sku_id": sku_id, "error": str(exc)})
-                report(index, len(ids), f"판매 확정 · {sku_id}")
+                label = display_labels.get(sku_id, f"상품 #{index}")
+                report(index, len(ids), f"판매 확정 · {label}")
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),
