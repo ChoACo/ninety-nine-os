@@ -219,9 +219,8 @@ class BandNativeInventoryPanel(QWidget):
     def _on_refresh_clicked(self, *_args: object) -> None:
         self.reload()
         ts = kst_now().strftime("%H:%M:%S")
-        self.summary_label.setText(
-            f"{self.summary_label.text()} · 새로고침 완료 ({ts})"
-        )
+        base_text = self.count_label.text().split(" · 새로고침")[0]
+        self.count_label.setText(f"{base_text} · 새로고침 완료 ({ts})")
 
     def reload(self, *_args: object) -> None:
         """Load Band-native rows directly from BandLedgerRepository & BandRotationRepository."""

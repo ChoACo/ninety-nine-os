@@ -378,17 +378,20 @@ class BandStudioView(QWidget):
                 self._brand_sold_stats = {}
             self._brand_sold_stats_loaded = True
         current_id = self._current_sku.sku_id if self._current_sku else None
+        from nnos.services.cashflow_service import CashflowService
+
         try:
             unlisted = self._studio_repository.load_workspace("UNLISTED").skus
             active = self._studio_repository.load_workspace("ACTIVE").skus
             linked = self._studio_repository.list_linked_bunjang_sku_ids()
+            sold_ids = CashflowService(self._db)._sold_or_unavailable_sku_ids()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
             return
-        candidates = list(unlisted)
+        candidates = [sku for sku in unlisted if sku.sku_id not in sold_ids]
         seen = {sku.sku_id for sku in candidates}
         for sku in active:
-            if sku.sku_id in seen:
+            if sku.sku_id in seen or sku.sku_id in sold_ids:
                 continue
             if sku.attributes.get("band_only") is True and sku.sku_id not in linked:
                 candidates.append(sku)

@@ -388,7 +388,7 @@ class BandSessionTabMixin:
     def _on_band_refresh_clicked(self, *_args: object) -> None:
         self._refresh_band_sold_table()
         ts = datetime.now().strftime("%H:%M:%S")
-        count = len(getattr(self, "_band_scan_rows", ()))
+        count = len(getattr(self, "_band_all_rows", ()))
         self.status_message.emit(f"밴드 30일 게시물 새로고침 완료 · {count:,}건 ({ts})")
 
     def _refresh_band_sold_table(self, *_args: object) -> None:
@@ -652,7 +652,11 @@ class BandSessionTabMixin:
             button.setText(
                 f"{self._band_status_filter_labels[status]} ({counts[status]:,})"
             )
-        linked_count = sum(1 for r in self._band_all_rows if bool(r.get("sku_id")))
+        linked_count = sum(
+            1
+            for r in self._band_all_rows
+            if bool(r.get("matched_sku_id") or r.get("sku_id"))
+        )
         band_only_count = len(self._band_all_rows) - linked_count
         sold_rev = sum(
             int(r.get("sold_price_krw") or 0)

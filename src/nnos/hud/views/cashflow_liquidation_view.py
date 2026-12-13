@@ -185,6 +185,7 @@ class CashflowLiquidationView(QWidget):
         self._band_load_generation = 0
         self._band_pending_refresh = False
         self._band_refresh_after_task = False
+        self._band_auto_plan_requested = False
         self._task_handler: ResultHandler | None = None
         self._task_session_context: tuple[str, str] | None = None
         self._pending_band_match_candidates: list[object] | None = None
@@ -283,10 +284,27 @@ class CashflowLiquidationView(QWidget):
         self.band_include_unlisted.setChecked(True)
         self.band_include_unlisted.toggled.connect(self._apply_band_candidate_filter)
         row.addWidget(self.band_include_unlisted)
+        self.band_today_only_checkbox = QCheckBox("오늘 작업 60벌만 보기")
+        self.band_today_only_checkbox.setChecked(False)
+        self.band_today_only_checkbox.setToolTip(
+            "오늘 1회차 예약 대상 상위 60벌(계정1 30 + 계정2 30)만 추려서 표시합니다."
+        )
+        self.band_today_only_checkbox.toggled.connect(
+            self._apply_band_candidate_filter
+        )
+        row.addWidget(self.band_today_only_checkbox)
         round_info = QLabel("1회차 최대 60건 · 계정1 30 + 계정2 30")
         round_info.setProperty("role", "caption")
         row.addWidget(round_info)
         row.addStretch(1)
+        self.band_auto_plan_button = QPushButton("🎯 오늘 60벌 자동 편성")
+        set_button_variant(self.band_auto_plan_button, "primary")
+        self.band_auto_plan_button.setToolTip(
+            "판매완료 상품을 제외하고 신규·7일+ 재순환·보충 순으로 "
+            "오늘 작업할 최대 60벌(계정1 30 + 계정2 30)을 자동 편성합니다."
+        )
+        self.band_auto_plan_button.clicked.connect(self._auto_plan_band_batch)
+        row.addWidget(self.band_auto_plan_button)
         self.band_select_all_button = QPushButton("전체 선택")
         self.band_select_all_button.clicked.connect(
             lambda: self._set_band_all_checked(True)
@@ -489,7 +507,7 @@ class CashflowLiquidationView(QWidget):
         return self.table
 
     def _build_band_table(self) -> QTableWidget:
-        self.band_table = QTableWidget(0, 10)
+        self.band_table = QTableWidget(0, 11)
         self.band_table.setHorizontalHeaderLabels(
             (
                 "선택",
@@ -500,6 +518,7 @@ class CashflowLiquidationView(QWidget):
                 "등급",
                 "번개 현재가",
                 "밴드 시작가",
+                "예정 계정",
                 "선정 근거",
                 "로테이션 상태",
             )
@@ -523,11 +542,12 @@ class CashflowLiquidationView(QWidget):
             2: 220,
             3: 110,
             4: 70,
-            5: 90,
-            6: 105,
-            7: 105,
-            8: 250,
-            9: 125,
+            5: 80,
+            6: 98,
+            7: 98,
+            8: 84,
+            9: 230,
+            10: 155,
         }.items():
             self.band_table.setColumnWidth(column, width)
         apply_unified_table_style(self.band_table, with_thumbnails=True)
@@ -646,6 +666,8 @@ class CashflowLiquidationView(QWidget):
             self._pending_load = request
             return
         self._start_candidate_load(*request)
+        if self._all_band_candidates or self.band_reservation_tab.isVisible():
+            self._refresh_band_candidates()
 
     def _reload_after_task(self) -> None:
         self.reload()
@@ -751,16 +773,23 @@ class CashflowLiquidationView(QWidget):
             self.band_table.setRowCount(len(eligible))
             for row, candidate in enumerate(eligible):
                 check = QTableWidgetItem()
-                check.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-                )
+                selectable = bool(candidate.band_selectable)
+                if selectable:
+                    check.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                else:
+                    check.setFlags(Qt.ItemFlag.NoItemFlags)
                 check.setCheckState(
                     Qt.CheckState.Checked
-                    if candidate.sku_id in self._band_selected_ids
+                    if selectable and candidate.sku_id in self._band_selected_ids
                     else Qt.CheckState.Unchecked
                 )
                 self.band_table.setItem(row, 0, check)
                 _bunjang, _band = self._effective_prices(candidate)
+                planned_account = candidate.band_planned_account or (
+                    "-" if not selectable else "대기"
+                )
                 values = (
                     candidate.sku_id,
                     candidate.title,
@@ -769,6 +798,7 @@ class CashflowLiquidationView(QWidget):
                     _TIER_LABELS.get(candidate.market_tier, candidate.market_tier),
                     _fmt_krw(candidate.current_price_krw),
                     _fmt_krw(candidate.recommended_band_price_krw or 0),
+                    planned_account,
                     candidate.band_rationale or candidate.ai_price_rationale,
                     candidate.band_rotation_status,
                 )
@@ -786,6 +816,10 @@ class CashflowLiquidationView(QWidget):
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
+                    elif column == 8:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if not selectable:
+                        item.setForeground(Qt.GlobalColor.gray)
                     self.band_table.setItem(row, column, item)
                 self.band_table.setRowHeight(row, 56)
         finally:
@@ -993,8 +1027,10 @@ class CashflowLiquidationView(QWidget):
                     else None
                 )
                 if check is not None:
-                    selected = checked and candidate is not None and (
-                        candidate.band_rotation_status != "예약중"
+                    selected = (
+                        checked
+                        and candidate is not None
+                        and bool(candidate.band_selectable)
                     )
                     check.setCheckState(
                         Qt.CheckState.Checked
@@ -1017,7 +1053,7 @@ class CashflowLiquidationView(QWidget):
                 candidate = self._band_candidate_by_id.get(sku.text())
                 if candidate is None:
                     continue
-                if candidate.band_rotation_status == "예약중":
+                if not candidate.band_selectable:
                     check.setCheckState(Qt.CheckState.Unchecked)
                 elif check.checkState() == Qt.CheckState.Checked:
                     selected.add(sku.text())
@@ -1142,7 +1178,7 @@ class CashflowLiquidationView(QWidget):
             if (
                 candidate.sku_id in self._band_selected_ids
                 and candidate.band_eligible
-                and candidate.band_rotation_status != "예약중"
+                and candidate.band_selectable
             ):
                 bunjang, band = self._effective_prices(candidate)
                 result.append(
@@ -1154,6 +1190,15 @@ class CashflowLiquidationView(QWidget):
                 )
         return result
 
+    def _auto_plan_band_batch(self) -> None:
+        """One-click autonomous 60-item planner (30 default + 30 slot2)."""
+        self._band_auto_plan_requested = True
+        if hasattr(self, "band_today_only_checkbox"):
+            self.band_today_only_checkbox.blockSignals(True)
+            self.band_today_only_checkbox.setChecked(True)
+            self.band_today_only_checkbox.blockSignals(False)
+        self._refresh_band_candidates()
+
     def _refresh_band_candidates(self) -> None:
         if self.has_running_task():
             self._band_refresh_after_task = True
@@ -1162,6 +1207,14 @@ class CashflowLiquidationView(QWidget):
             self._band_pending_refresh = True
             return
         self.band_refresh_button.setEnabled(False)
+        if hasattr(self, "band_auto_plan_button"):
+            self.band_auto_plan_button.setEnabled(False)
+        if hasattr(self, "band_action_label"):
+            self.band_action_label.setText(
+                "오늘 60벌 자동 편성 중..."
+                if self._band_auto_plan_requested
+                else "밴드 대상 갱신 중..."
+            )
         self._band_load_generation += 1
         generation = self._band_load_generation
         policy = self.current_policy()
@@ -1197,10 +1250,36 @@ class CashflowLiquidationView(QWidget):
             return
         self._band_load_worker = None
         self.band_refresh_button.setEnabled(True)
+        if hasattr(self, "band_auto_plan_button"):
+            self.band_auto_plan_button.setEnabled(True)
+        was_auto_plan = self._band_auto_plan_requested
+        self._band_auto_plan_requested = False
+        ts = datetime.now().strftime("%H:%M:%S")
         if succeeded:
             self._set_band_candidates(result)
+            selected = self.selected_band_candidates()[:60]
+            acc1 = sum(1 for item in selected if item.band_planned_account == "계정1")
+            acc2 = sum(1 for item in selected if item.band_planned_account == "계정2")
+            if acc1 == 0 and acc2 == 0:
+                acc1 = min(30, len(selected))
+                acc2 = max(0, len(selected) - 30)
+            selectable_total = sum(
+                1 for item in self._all_band_candidates if item.band_selectable
+            )
+            prefix = "오늘 60벌 자동 편성 완료" if was_auto_plan else "밴드 대상 갱신 완료"
+            msg = (
+                f"{prefix} · 전체 {len(self._all_band_candidates):,}건 · "
+                f"예약가능 {selectable_total:,}건 · 오늘 편성 {len(selected):,}건 "
+                f"(계정1 {acc1} + 계정2 {acc2}) ({ts})"
+            )
+            if hasattr(self, "band_action_label"):
+                self.band_action_label.setText(msg)
+            self.status_message.emit(msg)
         else:
-            self.status_message.emit(f"밴드 대상 갱신 실패: {result}")
+            msg = f"밴드 대상 갱신 실패: {result}"
+            if hasattr(self, "band_action_label"):
+                self.band_action_label.setText(msg)
+            self.status_message.emit(msg)
             self._set_band_candidates([])
         if self._band_pending_refresh:
             self._band_pending_refresh = False
@@ -1222,22 +1301,23 @@ class CashflowLiquidationView(QWidget):
             if hasattr(self, "band_include_unlisted")
             else True
         )
-        self._band_candidates = [
+        today_only = (
+            self.band_today_only_checkbox.isChecked()
+            if hasattr(self, "band_today_only_checkbox")
+            else False
+        )
+        filtered = [
             item
             for item in self._all_band_candidates
             if include_unlisted or "bunjang" in item.active_channels
         ]
+        available = [item for item in filtered if item.band_selectable]
+        planned_batch = available[:60]
+        self._band_candidates = planned_batch if today_only else filtered
         self._band_candidate_by_id = {
             item.sku_id: item for item in self._band_candidates
         }
-        available = [
-            item
-            for item in self._band_candidates
-            if item.band_rotation_status != "예약중"
-        ]
-        self._band_selected_ids = {
-            item.sku_id for item in available[:60]
-        }
+        self._band_selected_ids = {item.sku_id for item in planned_batch}
         self._render_band_table()
         self._update_kpis()
 
@@ -1293,12 +1373,17 @@ class CashflowLiquidationView(QWidget):
             )
             for item in batch
         )
+        acc1 = sum(1 for item in batch if item.band_planned_account == "계정1")
+        acc2 = sum(1 for item in batch if item.band_planned_account == "계정2")
+        if acc1 == 0 and acc2 == 0:
+            acc1 = min(30, len(batch))
+            acc2 = max(0, len(batch) - 30)
         scheduled = self.band_time_edit.time().toString("HH:mm")
         return (
             f"선택 {len(items)}건 중 이번 회차 상위 {len(batch)}건을 "
             "네이버밴드에 예약합니다.\n"
-            f"계정 배분: 계정1(default) {min(30, len(batch))}건 + "
-            f"계정2(slot2) {max(0, len(batch) - 30)}건\n"
+            f"계정 배분: 계정1(default) {acc1}건 + "
+            f"계정2(slot2) {acc2}건\n"
             f"예약 시각: KST {scheduled}\n"
             f"이번 회차 밴드 시작가 합계: ₩{band_batch_total:,}\n\n"
             "계속하시겠습니까?"
@@ -1359,6 +1444,7 @@ class CashflowLiquidationView(QWidget):
                 mode=self._band_mode(),
                 allow_below_floor=policy.allow_below_floor,
                 policy=policy,
+                progress_callback=report,
             ),
             self._finish_band,
             progress_label="밴드 예약 등록 중...",
@@ -1597,6 +1683,7 @@ class CashflowLiquidationView(QWidget):
             self.restore_button,
             self.copy_button,
             self.refresh_button,
+            self.band_auto_plan_button,
             self.band_refresh_button,
             self.band_select_all_button,
             self.band_select_none_button,

@@ -20,8 +20,21 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from nnos.channels.band.post_content import band_post_body, clean_band_title
+from nnos.domain.band_rotation_planner import (
+    assign_two_account_slots,
+    classify_rotation_slot,
+    inspect_band_listings_for_rotation,
+    interleave_rotation_batch,
+    parse_kst_datetime,
+)
 from nnos.domain.entities import KST, Sku, kst_now
-from nnos.domain.enums import ChannelCode, ListingStatus, OutboxJobType, SkuState
+from nnos.domain.enums import (
+    BandRotationStatus,
+    ChannelCode,
+    ListingStatus,
+    OutboxJobType,
+    SkuState,
+)
 from nnos.intelligence.pricing_engine_v2 import season_status_for_month
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.listing_repo import ListingRepository
@@ -31,6 +44,11 @@ from nnos.ledger.sku_repo import SkuRepository
 
 from . import RuntimeServiceMixin
 from .band_ledger_service import BandLedgerServiceMixin
+from .band_rotation_queries import (
+    load_active_future_band_reserved_sku_ids,
+    load_band_ledger_exposure_history,
+    load_sold_or_unavailable_sku_ids,
+)
 from .cashflow_models import (
     _ACTIVE_CHANNEL_STATUSES,
     _BAND_CHANNELED_STATUSES,
@@ -268,33 +286,22 @@ class CashflowService:
             for sku_id, channels in result.items()
         }
 
-    def _band_channeled_sku_ids(self, sku_ids: Sequence[str]) -> set[str]:
-        if not sku_ids:
-            return set()
-        placeholders = ", ".join("?" for _ in sku_ids)
-        with self.db.read_connection() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT DISTINCT sku_id FROM channel_listings
-                WHERE sku_id IN ({placeholders})
-                  AND channel_code = ?
-                  AND (
-                      listing_status = ?
-                      OR (
-                          listing_status = ?
-                          AND remote_listing_id IS NOT NULL
-                          AND TRIM(remote_listing_id) != ''
-                      )
-                  );
-                """,
-                (
-                    *sku_ids,
-                    ChannelCode.BAND.value,
-                    ListingStatus.ACTIVE.value,
-                    ListingStatus.RESERVED.value,
-                ),
-            ).fetchall()
-        return {str(row["sku_id"]) for row in rows}
+    def _sold_or_unavailable_sku_ids(
+        self, skus: Sequence[Sku] | None = None
+    ) -> set[str]:
+        return load_sold_or_unavailable_sku_ids(self.db, skus)
+
+    def _band_ledger_exposure_history(
+        self,
+    ) -> dict[str, tuple[int, datetime | None]]:
+        return load_band_ledger_exposure_history(self.db)
+
+    def _band_channeled_sku_ids(
+        self, sku_ids: Sequence[str], *, now_kst: datetime | None = None
+    ) -> set[str]:
+        return load_active_future_band_reserved_sku_ids(
+            self.db, sku_ids, now_kst=parse_kst_datetime(now_kst) or self._now()
+        )
 
     def _reserved_slots_on(self, kst_date: str) -> int:
         """Count Band reservations already queued for one KST start date."""
@@ -712,19 +719,19 @@ class CashflowService:
         *,
         now_kst: datetime | None = None,
     ) -> list[CashflowCandidate]:
-        """List all active Plan-B Band candidates in rotation priority order."""
+        """List unsold Band candidates ordered by daily 60-item rotation priority."""
         active_policy = replace(
             policy or CashflowPolicy(),
             cutoff_date_kst=None,
             exclude_new_sourcing=False,
         )
-        now = now_kst or self._now()
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=KST)
-        now = now.astimezone(KST)
-        skus = self._load_skus()
+        now = parse_kst_datetime(now_kst) or self._now()
+        raw_skus = self._load_skus()
+        sold_ids = self._sold_or_unavailable_sku_ids(raw_skus)
+        skus = [sku for sku in raw_skus if sku.sku_id not in sold_ids]
         channels = self._active_channels_for([sku.sku_id for sku in skus])
         thumbnail_paths = self._thumbnail_paths_for([sku.sku_id for sku in skus])
+        ledger_history = self._band_ledger_exposure_history()
         learned_pricer = self._get_band_learned_pricer()
         prepare = getattr(learned_pricer, "prepare", None)
         if callable(prepare):
@@ -736,7 +743,10 @@ class CashflowService:
         rotations = BandRotationRepository(self.db)
         listings = ListingRepository(self.db)
         pool: list[CashflowCandidate] = []
-        posted_at_by_sku: dict[str, str] = {}
+        posted_sort_key_by_sku: dict[str, str] = {}
+        preferred_slot_by_sku: dict[str, str] = {}
+        gender_by_sku: dict[str, str] = {}
+
         for sku in skus:
             if not str(sku.title or "").strip():
                 continue
@@ -760,47 +770,105 @@ class CashflowService:
             )
             if candidate is None or not candidate.band_eligible:
                 continue
+
             rotation = rotations.get_rotation(sku.sku_id)
-            exposure_count = rotation.exposure_count if rotation is not None else 0
-            last_posted_at = rotation.last_posted_at if rotation is not None else None
-            posted_at_by_sku[sku.sku_id] = (
-                last_posted_at or "" if exposure_count > 0 else ""
+            if rotation is not None and rotation.rotation_status is BandRotationStatus.SOLD:
+                continue
+
+            listing_info = inspect_band_listings_for_rotation(
+                listings.list_for_sku(sku.sku_id),
+                now_kst=now,
             )
-            pending_reservation = any(
-                listing.channel_code is ChannelCode.BAND
-                and listing.listing_status
-                in {ListingStatus.RESERVED, ListingStatus.ACTIVE}
-                and bool(str(listing.remote_listing_id or "").strip())
-                for listing in listings.list_for_sku(sku.sku_id)
+            ledger_count, ledger_last_dt = ledger_history.get(sku.sku_id, (0, None))
+            rot_count = rotation.exposure_count if rotation is not None else 0
+            rot_last_dt = (
+                parse_kst_datetime(rotation.last_posted_at)
+                if rotation is not None
+                else None
             )
-            rotation_status = (
-                "예약중"
-                if pending_reservation
-                else (
-                    "신규 대기"
-                    if exposure_count == 0
-                    else f"{exposure_count}회 노출 · 재순환"
-                )
+
+            exposure_count = max(rot_count, listing_info.past_post_count, ledger_count)
+            latest_dt: datetime | None = None
+            for dt_candidate in (rot_last_dt, listing_info.latest_posted_at, ledger_last_dt):
+                if dt_candidate is not None and (latest_dt is None or dt_candidate > latest_dt):
+                    latest_dt = dt_candidate
+
+            slot_info = classify_rotation_slot(
+                exposure_count=exposure_count,
+                last_posted_at=latest_dt,
+                has_active_future_reservation=listing_info.has_active_future_reservation,
+                active_reservation_at=listing_info.active_reservation_scheduled_at,
+                now_kst=now,
             )
+            last_posted_iso = latest_dt.isoformat(timespec="seconds") if latest_dt else ""
+            posted_sort_key_by_sku[sku.sku_id] = last_posted_iso
+            preferred_slot_by_sku[sku.sku_id] = (
+                str(rotation.next_account_slot or "default")
+                if rotation is not None
+                else "default"
+            )
+            gender_by_sku[sku.sku_id] = sku.gender_target.value
+
             pool.append(
                 replace(
                     candidate,
                     band_exposure_count=exposure_count,
-                    band_rotation_status=rotation_status,
+                    band_rotation_status=slot_info.status_label,
+                    band_last_posted_at=last_posted_iso,
+                    band_rotation_tier=slot_info.tier,
+                    band_selectable=slot_info.selectable,
+                    band_planned_account="",
                 )
             )
 
-        pool.sort(
+        selectable = [item for item in pool if item.band_selectable]
+        locked = [item for item in pool if not item.band_selectable]
+
+        selectable.sort(
             key=lambda item: (
-                item.band_rotation_status == "예약중",
-                item.band_exposure_count > 0,
+                item.band_rotation_tier,
+                posted_sort_key_by_sku.get(item.sku_id, ""),
                 item.band_exposure_count,
-                posted_at_by_sku.get(item.sku_id, ""),
                 -item.liquidity_score,
                 item.sku_id,
             )
         )
-        return pool
+        locked.sort(
+            key=lambda item: (
+                item.band_rotation_tier,
+                posted_sort_key_by_sku.get(item.sku_id, ""),
+                item.sku_id,
+            )
+        )
+
+        # Interleave the top 60 selectable items for diverse Band feed cadence
+        # and assign 30 + 30 across default (계정1) & slot2 (계정2).
+        top_60_interleaved = interleave_rotation_batch(
+            selectable,
+            key_fn=lambda item: (
+                item.brand.strip().casefold() or "(브랜드 미상)",
+                item.category.strip().casefold() or "(카테고리 미상)",
+                gender_by_sku.get(item.sku_id, ""),
+            ),
+            max_count=60,
+        )
+        assigned_pairs = assign_two_account_slots(
+            top_60_interleaved,
+            preferred_slot_fn=lambda item: preferred_slot_by_sku.get(item.sku_id, "default"),
+            per_account=30,
+        )
+        top_60_ids = {item.sku_id for item, _slot in assigned_pairs}
+        planned_top_60 = [
+            replace(
+                item,
+                band_planned_account="계정1" if slot == "default" else "계정2",
+            )
+            for item, slot in assigned_pairs
+        ]
+        remaining_selectable = [
+            item for item in selectable if item.sku_id not in top_60_ids
+        ]
+        return [*planned_top_60, *remaining_selectable, *locked]
 
     def update_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         if isinstance(cost_krw, bool) or not isinstance(cost_krw, int):
@@ -1337,15 +1405,24 @@ class CashflowService:
             hour=active_policy.band_start_hour_kst,
             minute=active_policy.band_start_minute_kst,
         )
+        sold_ids = self._sold_or_unavailable_sku_ids()
+        sold_blocked = [
+            {"sku_id": item.sku_id, "reason": "이미 판매완료된 상품입니다."}
+            for item in candidates
+            if item.sku_id in sold_ids
+        ]
+        candidates = [item for item in candidates if item.sku_id not in sold_ids]
         already_channeled = sorted(
-            self._band_channeled_sku_ids([item.sku_id for item in candidates])
+            self._band_channeled_sku_ids(
+                [item.sku_id for item in candidates], now_kst=now
+            )
         )
         already_set = set(already_channeled)
         skus = SkuRepository(self.db)
         listings = ListingRepository(self.db)
         outbox = OutboxRepository(self.db)
         queued: list[dict[str, Any]] = []
-        blocked: list[dict[str, Any]] = [dict(item) for item in excluded]
+        blocked: list[dict[str, Any]] = [dict(item) for item in excluded] + sold_blocked
         failed: list[dict[str, str]] = []
         schedule_index = (
             0
@@ -1405,7 +1482,25 @@ class CashflowService:
                     continue
 
                 if direct_shell:
-                    account_id = "default" if candidate_index <= 30 else "slot2"
+                    default_used = sum(
+                        1 for q in queued if q.get("account_id") == "default"
+                    )
+                    slot2_used = sum(
+                        1 for q in queued if q.get("account_id") == "slot2"
+                    )
+                    preferred = (
+                        "slot2"
+                        if candidate.band_planned_account == "계정2"
+                        else "default"
+                    )
+                    if preferred == "default" and default_used < 30:
+                        account_id = "default"
+                    elif preferred == "slot2" and slot2_used < 30:
+                        account_id = "slot2"
+                    elif default_used < 30:
+                        account_id = "default"
+                    else:
+                        account_id = "slot2"
                     scheduled = base_start
                 else:
                     day_offset = schedule_index // round_capacity

@@ -825,6 +825,10 @@ class CashflowCandidate:
     band_exposure_count: int = 0
     band_rotation_status: str = "신규 대기"
     thumbnail_path: str = ""
+    band_last_posted_at: str = ""
+    band_rotation_tier: int = 0
+    band_selectable: bool = True
+    band_planned_account: str = ""
 
 
 
