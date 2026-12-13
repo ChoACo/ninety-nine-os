@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -152,6 +153,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         prog_layout.addWidget(self.progress)
+        self._progress_started_at: float = 0.0
+        self._progress_heartbeat_tick: int = 0
+        self._progress_base_text: str = ""
+        self._progress_heartbeat_timer = QTimer(self)
+        self._progress_heartbeat_timer.setInterval(500)
+        self._progress_heartbeat_timer.timeout.connect(self._on_progress_heartbeat)
         self._set_progress_active(False)
         root.addWidget(self.progress_container)
 
@@ -884,6 +891,31 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             except Exception as exc:
                 self.status_message.emit(f"로그인 확인 시각 저장 실패: {exc}")
 
+    @staticmethod
+    def _format_elapsed_korean(elapsed_seconds: float) -> str:
+        secs = max(0, int(elapsed_seconds))
+        if secs < 60:
+            return f"{secs}초"
+        mins, rem = divmod(secs, 60)
+        return f"{mins}분 {rem:02d}초"
+
+    def _on_progress_heartbeat(self) -> None:
+        if not self.progress_container.isVisible() or not self._progress_base_text:
+            return
+        frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        frame = frames[self._progress_heartbeat_tick % len(frames)]
+        self._progress_heartbeat_tick += 1
+        elapsed = self._format_elapsed_korean(time.monotonic() - self._progress_started_at)
+        live_text = f"{self._progress_base_text} · {frame} {elapsed}"
+        self.progress.setFormat(live_text)
+        self.progress_label.setText(live_text)
+        band_bar = getattr(self, "band_progress", None)
+        band_label = getattr(self, "band_progress_label", None)
+        if band_bar is not None:
+            band_bar.setFormat(live_text)
+        if band_label is not None:
+            band_label.setText(live_text)
+
     def _set_progress_active(self, active: bool, title: str = "") -> None:
         self.progress_container.setVisible(active)
         self.progress.setVisible(active)
@@ -892,7 +924,9 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         band_label = getattr(self, "band_progress_label", None)
         if active:
             status_title = title or "작업 준비 중"
-            apply_progress_state(
+            self._progress_started_at = time.monotonic()
+            self._progress_heartbeat_tick = 0
+            self._progress_base_text = apply_progress_state(
                 self.progress,
                 0,
                 0,
@@ -911,7 +945,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     status_label=band_label,
                     indeterminate=True,
                 )
+            if not self._progress_heartbeat_timer.isActive():
+                self._progress_heartbeat_timer.start()
         else:
+            if self._progress_heartbeat_timer.isActive():
+                self._progress_heartbeat_timer.stop()
+            self._progress_base_text = ""
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.progress.setFormat("")
@@ -928,7 +967,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
     def _show_progress(self, completed: int, total: int, label: str) -> None:
         self.task_progress.emit(completed, total, label)
         indeterminate = total <= 0 or "건 수집" in str(label)
-        apply_progress_state(
+        self._progress_base_text = apply_progress_state(
             self.progress,
             completed,
             total,
@@ -1312,14 +1351,21 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
 
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             import os
+            import threading
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             applied: list[str] = []
             failed: list[dict[str, str]] = []
+            total_items = len(ids)
+            total_steps = max(1, total_items * 3)
+            progress_lock = threading.Lock()
+            started_count = 0
+            completed_count = 0
+            step_units = 0
             report(
                 0,
-                len(ids),
-                f"선택 {len(ids):,}벌 AI 재분석 준비 중 (태그 OCR · AI 요청 전송…)",
+                total_steps,
+                f"선택 {total_items:,}벌 AI 재분석 준비 중 (태그 OCR · AI 요청 전송…)",
             )
             try:
                 max_workers = max(
@@ -1329,6 +1375,16 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 max_workers = 12
 
             def _analyze_one(sku_id: str) -> tuple[str, str | None]:
+                nonlocal started_count, step_units
+                item_label = display_labels.get(sku_id, sku_id)
+                with progress_lock:
+                    started_count += 1
+                    step_units = min(total_steps, step_units + 1)
+                    report(
+                        step_units,
+                        total_steps,
+                        f"AI 분석 중 ({started_count:,}/{total_items:,}벌) · {item_label}",
+                    )
                 try:
                     command((sku_id,), force_refresh=True)
                     return sku_id, None
@@ -1336,18 +1392,25 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     return sku_id, str(exc)
 
             with ThreadPoolExecutor(
-                max_workers=min(max_workers, max(1, len(ids))),
+                max_workers=min(max_workers, max(1, total_items)),
                 thread_name_prefix="nnos-matrix-ai",
             ) as pool:
                 futures = [pool.submit(_analyze_one, sid) for sid in ids]
-                for index, future in enumerate(as_completed(futures), start=1):
+                for future in as_completed(futures):
                     sku_id, err = future.result()
                     if err is None:
                         applied.append(sku_id)
                     else:
                         failed.append({"sku_id": sku_id, "error": err})
-                    label = display_labels.get(sku_id, f"상품 #{index}")
-                    report(index, len(ids), f"AI 재분석 · {label}")
+                    with progress_lock:
+                        completed_count += 1
+                        step_units = min(total_steps, step_units + 2)
+                        label = display_labels.get(sku_id, f"상품 #{completed_count}")
+                        report(
+                            step_units,
+                            total_steps,
+                            f"AI 재분석 완료 ({completed_count:,}/{total_items:,}벌) · {label}",
+                        )
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),

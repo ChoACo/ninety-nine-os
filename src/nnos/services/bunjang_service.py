@@ -1253,6 +1253,13 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                         pass
             outcomes.update(page_outcomes)
             outcomes.update(replacements)
+            if progress_callback is not None and selected:
+                done_so_far = min(len(selected), len(outcomes))
+                progress_callback(
+                    done_so_far,
+                    len(selected),
+                    f"번개장터 삭제 반영 중 ({done_so_far:,}/{len(selected):,}벌)",
+                )
             return replacements
 
         for adapter, batch in adapter_batches:
@@ -1486,6 +1493,14 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                         pass
             outcomes.update(page_outcomes)
             outcomes.update(replacements)
+            if progress_callback is not None and selected:
+                done_so_far = min(len(selected), len(outcomes))
+                action_label = "숨김" if hidden else "숨김 해제"
+                progress_callback(
+                    done_so_far,
+                    len(selected),
+                    f"번개장터 {action_label} 반영 중 ({done_so_far:,}/{len(selected):,}벌)",
+                )
             return replacements
 
         for adapter, batch in adapter_batches:
@@ -2089,9 +2104,21 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         outcomes: dict[str, MutationOutcome | str] = {}
         completed_ids: set[str] = set()
         completed = 0
+        step_scale = 4
+        total_steps = max(1, len(selected) * step_scale)
+        highest_step = 0
         sku_labels: dict[str, str] = {}
+
+        def emit_steps(step_units: int, label: str) -> None:
+            nonlocal highest_step
+            if progress_callback is None or not selected:
+                return
+            clamped = min(max(int(step_units), highest_step), total_steps)
+            highest_step = clamped
+            progress_callback(clamped, total_steps, label)
+
         if progress_callback is not None and selected:
-            progress_callback(0, len(selected), f"번개장터 수정 준비 · 총 {len(selected):,}벌")
+            emit_steps(0, f"번개장터 수정 준비 · 총 {len(selected):,}벌")
 
         def report_done(sku_id: str) -> None:
             nonlocal completed
@@ -2099,9 +2126,11 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 return
             completed_ids.add(sku_id)
             completed += 1
-            if progress_callback is not None:
-                display = sku_labels.get(sku_id, sku_id)
-                progress_callback(completed, len(selected), f"번개 수정 반영 · {display}")
+            display = sku_labels.get(sku_id, sku_id)
+            emit_steps(
+                completed * step_scale,
+                f"번개 수정 반영 ({completed:,}/{len(selected):,}벌) · {display}",
+            )
 
         def fail(sku_id: str, detail: str) -> None:
             outcomes[sku_id] = detail
@@ -2258,13 +2287,26 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     }
                 return None
 
+            batch_start_steps = completed * step_scale
+
+            def _on_proshop_progress(
+                sub_current: int, _sub_total: int, sub_label: str, base: int = batch_start_steps
+            ) -> None:
+                emit_steps(base + int(sub_current), sub_label)
+
             try:
-                outcomes.update(
-                    adapter.update_listings_in_proshop_edit_mode(
+                try:
+                    batch_outcomes = adapter.update_listings_in_proshop_edit_mode(
+                        batch_items,
+                        page_saved_callback=commit_saved_page,
+                        progress_callback=_on_proshop_progress,
+                    )
+                except TypeError:
+                    batch_outcomes = adapter.update_listings_in_proshop_edit_mode(
                         batch_items,
                         page_saved_callback=commit_saved_page,
                     )
-                )
+                outcomes.update(batch_outcomes)
             except Exception as exc:
                 for item in batch_items:
                     if item.sku.sku_id not in outcomes:

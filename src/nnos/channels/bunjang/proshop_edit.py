@@ -639,6 +639,7 @@ class ProshopEditMixin(ProshopCommonMixin):
             Mapping[str, MutationOutcome] | None,
         ]
         | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, MutationOutcome]:
         """Edit exact PID rows in PC Proshop and save each affected page once.
 
@@ -774,6 +775,24 @@ class ProshopEditMixin(ProshopCommonMixin):
         if not pending_by_pass["all"]:
             return outcomes
 
+        total_prepared = len(prepared_by_pid)
+        step_scale = 4
+        total_progress_units = max(1, total_prepared * step_scale)
+        highest_emitted_units = 0
+        committed_items_count = 0
+
+        def emit_edit_progress(units: int, label: str) -> None:
+            nonlocal highest_emitted_units
+            if progress_callback is None:
+                return
+            clamped = min(max(int(units), highest_emitted_units), total_progress_units)
+            highest_emitted_units = clamped
+            try:
+                progress_callback(clamped, total_progress_units, label)
+            except Exception:
+                pass
+
+        emit_edit_progress(0, f"프로상점 편집모드 진입 중 · 총 {total_prepared:,}벌")
         page: Any | None = None
         try:
             with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
@@ -899,6 +918,11 @@ class ProshopEditMixin(ProshopCommonMixin):
                                     "편집모드의 총 상품 수/현재 페이지 범위를 확인하지 못했습니다."
                                 )
                             total, _start, end, counter_text = counter
+                            emit_edit_progress(
+                                highest_emitted_units,
+                                f"프로상점 페이지 스캔 ({_start}~{end}번 · "
+                                f"남은 {len(pending):,}/{total_prepared:,}벌)",
+                            )
                             if total == 0:
                                 # A save may reset 숨김상태 to 노출 and empty the
                                 # page; restore the requested filter before any
@@ -952,7 +976,17 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 changed_page_items: list[_PreparedBunjangEdit] = []
                                 verified_page_items: list[_PreparedBunjangEdit] = []
                                 failed_by_pid: dict[str, str] = {}
-                                for prepared in page_items:
+                                base_page_units = committed_items_count * step_scale
+                                for row_idx, prepared in enumerate(page_items, start=1):
+                                    short_title = prepared.title[:22]
+                                    item_seq = min(
+                                        total_prepared, committed_items_count + row_idx
+                                    )
+                                    emit_edit_progress(
+                                        base_page_units + (row_idx * 2) - 1,
+                                        f"번개 입력 중 ({item_seq:,}/{total_prepared:,}벌) · "
+                                        f"{short_title}",
+                                    )
                                     try:
                                         row = self._find_manage_row(
                                             page, prepared.remote_id, columns
@@ -967,6 +1001,11 @@ class ProshopEditMixin(ProshopCommonMixin):
                                         ):
                                             changed_page_items.append(prepared)
                                         verified_page_items.append(prepared)
+                                        emit_edit_progress(
+                                            base_page_units + (row_idx * 2),
+                                            f"번개 입력 완료 ({item_seq:,}/{total_prepared:,}벌) · "
+                                            f"{short_title}",
+                                        )
                                     except Exception as row_exc:
                                         self._recover_after_proshop_row_failure(page)
                                         outcomes[prepared.item.sku.sku_id] = (
@@ -988,6 +1027,10 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 )
                                 try:
                                     if changed_page_items:
+                                        emit_edit_progress(
+                                            base_page_units + (len(page_items) * 3),
+                                            f"페이지 저장·검증 중 ({len(page_items):,}벌)…",
+                                        )
                                         page_save_attempted = True
                                         self._save_proshop_edit_page(
                                             page, changed_page_items
@@ -1161,6 +1204,12 @@ class ProshopEditMixin(ProshopCommonMixin):
                                 page_save_restarts = 0
                                 for prepared in verified_page_items:
                                     pending.pop(prepared.remote_id, None)
+                                committed_items_count = total_prepared - len(pending)
+                                emit_edit_progress(
+                                    committed_items_count * step_scale,
+                                    f"번개 수정 반영 완료 "
+                                    f"({committed_items_count:,}/{total_prepared:,}벌)",
+                                )
                                 if not pending:
                                     page_save_attempted = False
                                     break
