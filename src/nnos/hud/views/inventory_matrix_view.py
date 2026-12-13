@@ -135,6 +135,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.session_tabs.currentChanged.connect(self._on_session_tab_changed)
         self.task_finished.connect(self._refresh_band_session_after_task)
         root.addWidget(self.session_tabs, 1)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFixedHeight(18)
+        self.progress.setTextVisible(True)
+        self._set_progress_active(False)
+        root.addWidget(self.progress)
 
     def _take_session_tab(self, widget: QWidget | None) -> QWidget:
         if widget is None:
@@ -299,11 +306,6 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             pagination.addWidget(button, 1 if button is self.page_label else 0)
         root.addLayout(pagination)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setVisible(False)
-        root.addWidget(self.progress)
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
         self._add_action(actions, "💰 판매 확정", self._run_sale)
@@ -662,10 +664,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._task = task
         self._task_action = action
         self._task_session_context = session_context
-        self.progress.setVisible(action != "load")
         if action != "load":
-            self.progress.setRange(0, 100)
-            self.progress.setValue(0)
+            self._set_progress_active(True, self.progress.format() or "작업 진행 중…")
             task.progress.connect(self._show_progress)
         self._update_action_buttons()
         task.completed.connect(self._finish_task)
@@ -680,7 +680,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._task_session_context = None
         if action == "band_scan":
             self._update_action_buttons()
-            self.progress.setVisible(False)
+            self._set_progress_active(False)
             if not succeeded:
                 error_text = str(result)
                 account = (
@@ -711,7 +711,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             return
         if action == "band_permission":
             self._update_action_buttons()
-            self.progress.setVisible(False)
+            self._set_progress_active(False)
             self.task_finished.emit()
             if not succeeded:
                 message = f"밴드 댓글 권한 변경 실패: {result}"
@@ -761,7 +761,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 self.reload()
             return
         self._update_action_buttons()
-        self.progress.setVisible(False)
+        self._set_progress_active(False)
         if not succeeded:
             if session_context is not None:
                 self._prompt_session_error("일괄 작업 실패", str(result), session_context)
@@ -813,11 +813,56 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             except Exception as exc:
                 self.status_message.emit(f"로그인 확인 시각 저장 실패: {exc}")
 
+    def _set_progress_active(self, active: bool, title: str = "") -> None:
+        self.progress.setVisible(active)
+        band_container = getattr(self, "band_progress_container", None)
+        band_bar = getattr(self, "band_progress", None)
+        band_label = getattr(self, "band_progress_label", None)
+        if active:
+            self.progress.setRange(0, 0)
+            if title:
+                self.progress.setFormat(title)
+            if band_container is not None:
+                band_container.setVisible(True)
+            if band_bar is not None:
+                band_bar.setRange(0, 0)
+                if title:
+                    band_bar.setFormat(title)
+            if band_label is not None and title:
+                band_label.setText(title)
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            if band_container is not None:
+                band_container.setVisible(False)
+            if band_bar is not None:
+                band_bar.setRange(0, 100)
+                band_bar.setValue(0)
+            if band_label is not None:
+                band_label.setText("")
+
     def _show_progress(self, completed: int, total: int, label: str) -> None:
         self.task_progress.emit(completed, total, label)
-        self.progress.setRange(0, max(1, total))
-        self.progress.setValue(min(completed, max(1, total)))
-        self.progress.setFormat(f"{label} · {completed}/{total}")
+        indeterminate = total <= 0 or "건 수집" in str(label)
+        formatted = (
+            f"{label} ({completed}/{total})"
+            if indeterminate and total > 0
+            else (f"{label} · {completed}/{total}" if total > 0 else str(label))
+        )
+        bars = [self.progress]
+        band_bar = getattr(self, "band_progress", None)
+        if band_bar is not None:
+            bars.append(band_bar)
+        for bar in bars:
+            if indeterminate:
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, max(1, total))
+                bar.setValue(min(completed, max(1, total)))
+            bar.setFormat(formatted)
+        band_label = getattr(self, "band_progress_label", None)
+        if band_label is not None:
+            band_label.setText(formatted)
 
     def reset_filters(self) -> None:
         self.search.setCurrentText("")
@@ -1171,7 +1216,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if self._task is not None:
             QMessageBox.information(self, "작업 진행 중", "현재 작업이 끝난 뒤 다시 시도해 주세요.")
             return
-        self.progress.setFormat(title)
+        self._set_progress_active(True, title)
         self.task_progress.emit(0, 0, title)
         self._start_task(
             _MatrixTask(operation, self), "action", session_context=session_context

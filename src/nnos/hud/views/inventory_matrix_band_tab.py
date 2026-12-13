@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTableWidget,
@@ -147,6 +148,22 @@ class BandSessionTabMixin:
         controls.addWidget(self.band_permission_status_label)
         controls.addStretch(1)
         layout.addLayout(controls)
+
+        self.band_progress_container = QWidget()
+        band_prog_layout = QVBoxLayout(self.band_progress_container)
+        band_prog_layout.setContentsMargins(0, 2, 0, 2)
+        band_prog_layout.setSpacing(4)
+        self.band_progress_label = QLabel("")
+        self.band_progress_label.setProperty("role", "caption")
+        band_prog_layout.addWidget(self.band_progress_label)
+        self.band_progress = QProgressBar()
+        self.band_progress.setRange(0, 100)
+        self.band_progress.setValue(0)
+        self.band_progress.setFixedHeight(18)
+        self.band_progress.setTextVisible(True)
+        band_prog_layout.addWidget(self.band_progress)
+        self.band_progress_container.setVisible(False)
+        layout.addWidget(self.band_progress_container)
 
         self.band_summary_label = QLabel(
             "게시 상품 (30일) 0건 · 판매확정 완료 0건 · 최근 30일 전체 0건"
@@ -1033,7 +1050,7 @@ class BandSessionTabMixin:
             if background
             else "밴드 판매완료 스캔 중… (크롬 표시)"
         )
-        self.progress.setFormat(title)
+        self._set_progress_active(True, title)
         self.task_progress.emit(0, 0, title)
         self._start_task(
             _MatrixTask(
@@ -1065,7 +1082,7 @@ class BandSessionTabMixin:
         mode = "블라인드" if background else "크롬 표시"
         title = f"밴드 댓글 권한 변경 중… ({target_label} · {mode})"
         self.band_permission_status_label.setText(title)
-        self.progress.setFormat(title)
+        self._set_progress_active(True, title)
         self.task_progress.emit(0, 0, title)
         self._start_task(
             _MatrixTask(

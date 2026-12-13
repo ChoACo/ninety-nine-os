@@ -121,3 +121,43 @@ def test_band_sold_scanner_collects_beyond_120_until_true_end(
     )
     assert len(collected) == 160
     assert truncated is False
+
+
+def test_pr_33_8_band_tab_has_dedicated_live_progress_gauge_when_detached(
+    tmp_path: Path,
+) -> None:
+    from PyQt6.QtWidgets import QApplication
+
+    from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
+
+    app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
+    db = LedgerDatabase(tmp_path / "band_progress.sqlite3")
+    db.migrate()
+
+    view = InventoryMatrixView(db, defer_initial_load=True)
+    detached_band_tab = view.take_band_session_tab()
+    assert detached_band_tab is view.band_session_tab
+    assert view.band_progress_container.isHidden()
+
+    view._set_progress_active(True, "밴드 원장 최신화 중…")
+    assert not view.band_progress_container.isHidden()
+    assert view.band_progress.maximum() == 0  # indeterminate pulse
+    assert "밴드 원장 최신화" in view.band_progress_label.text()
+
+    view._show_progress(1, 2, "default 내 게시글 스캔 중… (145건 수집)")
+    assert view.band_progress.maximum() == 0
+    assert "145건 수집" in view.band_progress_label.text()
+    assert "(1/2)" in view.band_progress_label.text()
+
+    view._show_progress(2, 2, "slot2 내 게시글 스캔 완료")
+    assert view.band_progress.maximum() == 2
+    assert view.band_progress.value() == 2
+
+    view._set_progress_active(False)
+    assert view.band_progress_container.isHidden()
+    assert view.band_progress_label.text() == ""
+
+    detached_band_tab.close()
+    view.close()
+    db.close()
