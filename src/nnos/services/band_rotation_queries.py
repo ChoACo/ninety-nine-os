@@ -71,23 +71,47 @@ def load_sold_or_unavailable_sku_ids(
                         sold_ids.add(val)
             except Exception:
                 pass
-        # Standalone Band ledger (band_ledger_posts + cross_channel_links)
-        try:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT l.sku_id
-                FROM cross_channel_links AS l
-                JOIN band_ledger_posts AS bp
-                  ON l.channel_code = 'band' AND l.remote_pid = bp.band_pid
-                WHERE bp.post_status = 'SOLD';
-                """
-            ).fetchall()
-            for row in rows:
-                val = str(row["sku_id"] or "").strip()
-                if val:
-                    sold_ids.add(val)
-        except Exception:
-            pass
+        # Standalone Band ledger (cross_channel_links + channel_listings joined by PID or URL)
+        for ledger_sql in (
+            """
+            SELECT DISTINCT l.sku_id
+            FROM cross_channel_links AS l
+            JOIN band_ledger_posts AS bp
+              ON l.channel_code = 'band'
+             AND (
+                 l.remote_pid = bp.band_pid
+                 OR (
+                     COALESCE(l.remote_url, '') != ''
+                     AND RTRIM(l.remote_url, '/') = RTRIM(COALESCE(bp.post_url, ''), '/')
+                 )
+             )
+            WHERE bp.post_status = 'SOLD'
+              AND COALESCE(l.match_status, '') != 'UNLINKED'
+              AND TRIM(COALESCE(l.sku_id, '')) != '';
+            """,
+            """
+            SELECT DISTINCT cl.sku_id
+            FROM channel_listings AS cl
+            JOIN band_ledger_posts AS bp
+              ON cl.channel_code = 'band'
+             AND (
+                 cl.remote_listing_id = bp.band_pid
+                 OR (
+                     COALESCE(cl.remote_url, '') != ''
+                     AND RTRIM(cl.remote_url, '/') = RTRIM(COALESCE(bp.post_url, ''), '/')
+                 )
+             )
+            WHERE bp.post_status = 'SOLD'
+              AND TRIM(COALESCE(cl.sku_id, '')) != '';
+            """,
+        ):
+            try:
+                for row in conn.execute(ledger_sql).fetchall():
+                    val = str(row["sku_id"] or "").strip()
+                    if val:
+                        sold_ids.add(val)
+            except Exception:
+                pass
         # Historical band_market_posts matched sold records
         try:
             rows = conn.execute(
@@ -123,6 +147,7 @@ def load_band_ledger_exposure_history(
                 JOIN band_ledger_posts AS bp
                   ON l.channel_code = 'band' AND l.remote_pid = bp.band_pid
                 WHERE l.sku_id IS NOT NULL AND TRIM(l.sku_id) != ''
+                  AND COALESCE(l.match_status, '') != 'UNLINKED'
                 GROUP BY l.sku_id;
                 """
             ).fetchall()

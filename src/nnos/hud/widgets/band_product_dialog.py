@@ -309,7 +309,21 @@ class BandProductDialog(QDialog):
             self.unlink_button.setEnabled(False)
 
         self.open_url_button.setEnabled(bool(post.post_url))
-        self.confirm_sold_button.setEnabled(post.post_status != "SOLD")
+        linked_sku_unsold = False
+        if post.linked_sku_id:
+            from nnos.domain.enums import SkuState
+            from nnos.ledger.sku_repo import SkuRepository
+
+            linked_sku = SkuRepository(self._db).get_sku(post.linked_sku_id)
+            linked_sku_unsold = (
+                linked_sku is not None and linked_sku.state is not SkuState.SOLD
+            )
+        if post.post_status == "SOLD" and linked_sku_unsold:
+            self.confirm_sold_button.setText("💰 연결 OS 판매확정 + 번장 숨김 (미반영)")
+            self.confirm_sold_button.setEnabled(True)
+        else:
+            self.confirm_sold_button.setText("💰 판매 확정 (OS SOLD + 연결 번장 숨김)")
+            self.confirm_sold_button.setEnabled(post.post_status != "SOLD")
 
     def _refresh_sku_picker(self, query: str) -> None:
         items = self._repo.search_linkable_skus(query, limit=40)
@@ -406,11 +420,17 @@ class BandProductDialog(QDialog):
                 orchestrator.propagate_os_sku_to_band(sku_id)
             except Exception as exc:
                 logger.warning("3-core propagation failed on manual link: %s", exc)
-            self.feedback_label.setText(
-                "수동 1:1 연결 저장 · OS↔밴드 양방향 메타를 동기화했습니다."
-                if os_enriched
-                else "번장/OS 상품과 수동 1:1 연결을 저장했습니다."
-            )
+            if refreshed.post_status == "SOLD":
+                self.feedback_label.setText(
+                    "수동 1:1 연결 저장 · 밴드 예약 목록에서 즉시 제외되었습니다. "
+                    "하단 [연결 OS 판매확정 + 번장 숨김]으로 OS/번장도 반영하세요."
+                )
+            else:
+                self.feedback_label.setText(
+                    "수동 1:1 연결 저장 · OS↔밴드 양방향 메타를 동기화했습니다."
+                    if os_enriched
+                    else "번장/OS 상품과 수동 1:1 연결을 저장했습니다."
+                )
             if self._on_changed is not None:
                 self._on_changed()
 

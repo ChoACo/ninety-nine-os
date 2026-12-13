@@ -368,21 +368,27 @@ class BandSessionTabMixin:
         confirmed_sales: Mapping[str, Mapping[str, Any]],
     ) -> dict[str, Any]:
         normalized = dict(row)
+        link_status = str(normalized.get("link_status") or "").strip().upper()
+        if link_status == "UNLINKED":
+            return normalized
         url_key = self._band_post_url_key(normalized.get("post_url"))
         confirmed = confirmed_sales.get(url_key)
         if confirmed is None:
             return normalized
         normalized["status_label"] = "판매확정"
+        normalized["is_sold"] = True
+        final_price = confirmed.get("final_sold_price")
+        if final_price is not None and not normalized.get("sold_price_krw"):
+            normalized["sold_price_krw"] = int(final_price)
+        # Respect explicit user 1:1 MANUAL link over stale sold_reference_url
+        if link_status == "MANUAL" and str(normalized.get("matched_sku_id") or "").strip():
+            return normalized
         normalized["matched_sku_id"] = str(confirmed.get("sku_id") or "")
         normalized["matched_sku_title"] = str(confirmed.get("title") or "")
         normalized["matched_sku_thumbnail"] = str(
             confirmed.get("thumbnail_path") or normalized.get("matched_sku_thumbnail") or ""
         )
         normalized["match_rationale"] = "판매확정 (영구 매칭)"
-        final_price = confirmed.get("final_sold_price")
-        if final_price is not None:
-            normalized["sold_price_krw"] = int(final_price)
-        normalized["is_sold"] = True
         return normalized
 
     def _on_band_refresh_clicked(self, *_args: object) -> None:
@@ -460,6 +466,7 @@ class BandSessionTabMixin:
                     "matched_sku_id": matched_sku_id,
                     "matched_sku_title": matched_display,
                     "matched_sku_thumbnail": post.linked_sku_thumbnail if matched_sku_id else "",
+                    "link_status": post.link_status,
                     "match_rationale": rationale,
                     "is_sold": is_sold,
                     "candidate": None,

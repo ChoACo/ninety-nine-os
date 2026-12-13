@@ -667,6 +667,58 @@ class BandLedgerRepository:
             verified_at=now_iso,
         )
 
+    @staticmethod
+    def _detach_stale_post_bindings(
+        conn: Any,
+        *,
+        band_pid: str,
+        post_url: str,
+        post_uid: str = "",
+        keep_sku_id: str | None = None,
+    ) -> None:
+        """Detach stale sold_reference_url, Band listings, and market rows from other SKUs."""
+        norm_url = normalize_band_url(post_url)
+        keep = str(keep_sku_id or "").strip()
+        if norm_url:
+            if keep:
+                conn.execute(
+                    "UPDATE skus SET sold_reference_url = NULL "
+                    "WHERE sku_id != ? "
+                    "AND RTRIM(COALESCE(sold_reference_url, ''), '/') = ?;",
+                    (keep, norm_url),
+                )
+                conn.execute(
+                    "DELETE FROM channel_listings "
+                    "WHERE channel_code = 'band' AND sku_id != ? "
+                    "AND (remote_listing_id = ? "
+                    "OR RTRIM(COALESCE(remote_url, ''), '/') = ?);",
+                    (keep, band_pid, norm_url),
+                )
+            else:
+                conn.execute(
+                    "UPDATE skus SET sold_reference_url = NULL "
+                    "WHERE RTRIM(COALESCE(sold_reference_url, ''), '/') = ?;",
+                    (norm_url,),
+                )
+                conn.execute(
+                    "DELETE FROM channel_listings "
+                    "WHERE channel_code = 'band' "
+                    "AND (remote_listing_id = ? "
+                    "OR RTRIM(COALESCE(remote_url, ''), '/') = ?);",
+                    (band_pid, norm_url),
+                )
+            if not keep:
+                conn.execute(
+                    "UPDATE band_market_posts SET sku_id = NULL "
+                    "WHERE RTRIM(COALESCE(post_url, ''), '/') = ?;",
+                    (norm_url,),
+                )
+        if post_uid and not keep:
+            conn.execute(
+                "UPDATE band_market_posts SET sku_id = NULL WHERE post_uid = ?;",
+                (post_uid,),
+            )
+
     def set_manual_cross_link(self, band_pid: str, sku_id: str) -> CrossChannelLink:
         """Permanently bind one Band post to one OS/Bunjang SKU (1:1 MANUAL)."""
         post = self.get_post(band_pid)
@@ -685,20 +737,57 @@ class BandLedgerRepository:
             confidence=1.0,
             match_rationale="수동 1:1 연결",
         )
-        if post.post_uid:
-            with self._db.write_transaction() as conn:
+        norm_url = normalize_band_url(post.post_url)
+        is_sold = str(post.post_status or "").upper() == "SOLD"
+        now_iso = kst_now_iso()
+        with self._db.write_transaction() as conn:
+            self._detach_stale_post_bindings(
+                conn,
+                band_pid=post.band_pid,
+                post_url=post.post_url,
+                post_uid=post.post_uid,
+                keep_sku_id=clean_sku_id,
+            )
+            if post.post_uid:
                 conn.execute(
-                    "UPDATE band_market_posts SET sku_id = ? WHERE post_uid = ?;",
+                    "UPDATE band_market_posts SET sku_id = ? "
+                    "WHERE post_uid = ?;",
                     (clean_sku_id, post.post_uid),
+                )
+            if norm_url:
+                conn.execute(
+                    "UPDATE band_market_posts SET sku_id = ? "
+                    "WHERE RTRIM(COALESCE(post_url, ''), '/') = ?;",
+                    (clean_sku_id, norm_url),
+                )
+            if is_sold:
+                conn.execute(
+                    "UPDATE band_rotation_state "
+                    "SET rotation_status = 'SOLD', updated_at = ? "
+                    "WHERE sku_id = ?;",
+                    (now_iso, clean_sku_id),
                 )
         listings = ListingRepository(self._db)
         existing_band = [
             item
             for item in listings.list_for_sku(clean_sku_id)
             if item.channel_code == ChannelCode.BAND
-            and normalize_band_url(item.remote_url) == normalize_band_url(post.post_url)
+            and (
+                normalize_band_url(item.remote_url) == norm_url
+                or str(item.remote_listing_id or "") == post.band_pid
+            )
         ]
-        if not existing_band and post.post_url:
+        if existing_band:
+            if is_sold:
+                with self._db.write_transaction() as conn:
+                    for item in existing_band:
+                        conn.execute(
+                            "UPDATE channel_listings "
+                            "SET listing_status = 'SOLD_HERE', updated_at = ? "
+                            "WHERE listing_id = ?;",
+                            (now_iso, item.listing_id),
+                        )
+        elif post.post_url:
             try:
                 listings.create_listing(
                     sku_id=clean_sku_id,
@@ -711,7 +800,7 @@ class BandLedgerRepository:
                     ),
                     listing_status=(
                         ListingStatus.SOLD_HERE
-                        if post.post_status == "SOLD"
+                        if is_sold
                         else ListingStatus.ACTIVE
                     ),
                     channel_payload={
@@ -728,7 +817,7 @@ class BandLedgerRepository:
         return link
 
     def unlink_cross_link(self, band_pid: str) -> None:
-        """Permanently mark a Band post as UNLINKED so auto-matching never re-links it."""
+        """Permanently mark a Band post as UNLINKED and detach stale SKU bindings."""
         post = self.get_post(band_pid)
         if post is None:
             return
@@ -767,11 +856,13 @@ class BandLedgerRepository:
                         now_iso,
                     ),
                 )
-            if post.post_uid:
-                conn.execute(
-                    "UPDATE band_market_posts SET sku_id = NULL WHERE post_uid = ?;",
-                    (post.post_uid,),
-                )
+            self._detach_stale_post_bindings(
+                conn,
+                band_pid=post.band_pid,
+                post_url=post.post_url,
+                post_uid=post.post_uid,
+                keep_sku_id=None,
+            )
 
     def search_linkable_skus(
         self, query: str = "", *, limit: int = 40
