@@ -297,13 +297,23 @@ INTAKE_CATALOG_PROMPT = (
     "후드/집업, 맨투맨, 니트/스웨터, 셔츠/남방, 티셔츠, 데님/청바지, "
     "슬랙스/팬츠, 트레이닝/조거, 반바지, 원피스, 스커트, 가방·모자·신발·"
     "패션잡화 등). 브랜드/품목이 불확실하면 추측하지 마세요.\n"
-    "목택/케어택에서 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140호, 150호, 160호, BOYS, GIRLS, "
-    "YOUTH, JUNIOR, KIDS 등 명확한 아동/주니어 표기가 확인되면 "
-    "XL/L 등 성인 문자 표기가 함께 있어도 "
-    "gender_target은 반드시 KIDS입니다. "
-    "단, 155/80A, 160/84A, 165/88A, 170/92A, 175/96A, 180/100A처럼 슬래시(/)가 포함된 "
-    "GB/T 신장/둘레 표기는 중국 성인 의류 사이즈입니다(예: 160/84A는 여성 S(55)); "
-    "이 표기의 155~180 숫자만 보고 절대 KIDS로 분류하지 마세요. "
+    "성별(gender_target: KIDS/WOMEN/MEN/UNISEX)은 아래 우선순위로 정밀 판정하세요. "
+    "(1) KIDS: 유아·아동 전문 브랜드(베베드피노/BEBE DE PINO, 블루독, 밍크뮤, 압소바, "
+    "에뜨와, 모이몰른, 아가방, 봉쁘앙, 자카디, 쁘띠바또, 보보쇼즈, 미니로디니 및 "
+    "~KIDS/BABY/JUNIOR 서브라인), 유아동 전용 품목(바디수트·우주복·롬퍼·배냇저고리·"
+    "유아 상하복), 또는 목택/케어택의 아동 표기(60~160호, 3M~24M, 2T~7T, YRS/YR, "
+    "10-12Y, 13-15Y, 100-160CM, BOYS/GIRLS/YOUTH/JUNIOR/KIDS)가 확인되면 "
+    "원피스·스커트·XL/L·85/90/100/110 표기가 함께 있어도 반드시 KIDS입니다. "
+    "단, 155/80A, 160/84A, 165/88A, 170/92A, 175/96A, 180/100A처럼 슬래시(/)가 "
+    "포함된 GB/T 신장/둘레 표기는 성인 의류 사이즈(예: 160/84A는 여성 S/55)이므로 "
+    "숫자만 보고 KIDS로 분류하지 마세요. "
+    "(2) WOMEN: 성인 여성 전용 품목(원피스·스커트·블라우스·크롭), 여성 전용 브랜드"
+    "(미쏘·쉬즈미스·ab.f.z·럭키슈에뜨·타임·마인·시스템·온앤온·지컷·스튜디오톰보이·"
+    "써스데이아일랜드·막스마라 등), 여성 사이즈(44/55/66/77/88), 여성 우임 실루엣. "
+    "(3) MEN: 남성 전용 브랜드(우영미·솔리드옴므·시스템옴므·지이크·지오지아·"
+    "커스텀멜로우 등) 또는 남성 표기/실루엣. "
+    "(4) UNISEX: 성별 표기가 없고 남녀 모두 착용 가능한 캐주얼(후드·맨투맨·티셔츠·"
+    "바람막이 등)은 무리하게 MEN으로 단정하지 말고 UNISEX로 분류하세요. "
     "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
     "JILL STUART 등 유명 브랜드를 외관으로 추측·단정하지 말고 brand를 노브랜드(또는 빈티지)로 "
     "반환하세요.\n"
@@ -1142,19 +1152,36 @@ def _parse_strict_completion(
         parsed.setdefault("market_tier", "MAINSTREAM")
         parsed.setdefault("vintage_signals", [])
         parsed.setdefault("rarity_class", "STANDARD")
+        from nnos.domain.gender_taxonomy import (
+            classify_brand_gender,
+            is_kids_only_garment,
+            is_unambiguous_kids_size,
+        )
+
         size_evidence = " ".join(
             str(parsed.get(key) or "")
-            for key in ("size", "title", "clean_search_query")
-        ).upper()
+            for key in ("size", "title", "clean_search_query", "category")
+        )
+        brand_gender = classify_brand_gender(parsed.get("brand"), size_evidence)
         youth_marker = re.search(
             r"(?<![A-Z0-9])(?:YRS?|\d{1,2}\s*-\s*\d{1,2}\s*Y|"
-            r"\d{3}\s*-\s*\d{3}\s*CM|(?:100|110|120|130|140|150|160)\s*호|"
+            r"\d{3}\s*-\s*\d{3}\s*CM|"
+            r"(?:60|65|70|75|80|85|90|95|100|110|120|130|140|150|160|170)\s*호|"
             r"BOYS|GIRLS|YOUTH|JUNIOR|KIDS)"
             r"(?![A-Z0-9])",
-            size_evidence,
+            size_evidence.upper(),
         )
-        if youth_marker is not None:
+        if (
+            youth_marker is not None
+            or brand_gender == "KIDS"
+            or is_kids_only_garment(size_evidence)
+            or is_unambiguous_kids_size(parsed.get("size"), size_evidence)
+        ):
             parsed["gender_target"] = "KIDS"
+        elif brand_gender in {"WOMEN", "MEN"} and str(
+            parsed.get("gender_target") or ""
+        ).upper() not in {"KIDS", "WOMEN", "MEN"}:
+            parsed["gender_target"] = brand_gender
         label_condition_evidence = " ".join(
             str(parsed.get(key) or "")
             for key in ("condition_notes", "item_comment", "description")

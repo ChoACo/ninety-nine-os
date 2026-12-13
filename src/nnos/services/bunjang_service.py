@@ -3492,6 +3492,15 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             if str(attrs.get("market_tier") or "").upper() != inferred.market_tier:
                 attrs["market_tier"] = inferred.market_tier
                 attr_changed = True
+            if "category" in changes or "gender_target" in changes:
+                final_cat = str(changes.get("category", sku.category))
+                final_gender = changes.get("gender_target", sku.gender_target)
+                new_cat_id = resolve_category_id(final_cat, final_gender)
+                if new_cat_id and str(attrs.get("bunjang_category_id") or "") != str(new_cat_id):
+                    attrs["bunjang_category_id"] = str(new_cat_id)
+                    attr_changed = True
+                attrs["bunjang_dirty"] = True
+                attr_changed = True
             if attr_changed:
                 changes["attributes"] = attrs
 

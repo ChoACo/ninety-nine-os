@@ -55,7 +55,7 @@ def test_extracts_brand_size_category_and_material_from_tag_and_care_labels() ->
     assert facts.size == "M"
     assert facts.category == "셔츠/남방"
     assert facts.material == "코튼"
-    assert facts.gender_target == GenderTarget.MEN
+    assert facts.gender_target == GenderTarget.UNISEX
     assert facts.can_skip_paid_ai_for_band is True
     assert facts.confidence == pytest.approx(1.0)
     assert facts.brand_source == "OCR"
@@ -99,7 +99,8 @@ def test_kid_mohair_and_baby_cashmere_are_materials_not_kids_audience() -> None:
             "BRAND: ACNE STUDIOS",
         )
     )
-    assert baby_cashmere.gender_target == GenderTarget.MEN
+    assert baby_cashmere.gender_target == GenderTarget.UNISEX
+    assert baby_cashmere.gender_target != GenderTarget.KIDS
     assert baby_cashmere.category == "니트/스웨터"
     assert baby_cashmere.can_skip_paid_ai_for_band is True
 

@@ -699,7 +699,11 @@ def extract_label_facts(
         (match.gender_target for match in matches if match.gender_target is not None),
         None,
     )
-    audience = explicit_audience or rag_audience or GenderTarget.MEN
+    from nnos.domain.gender_taxonomy import classify_brand_gender
+
+    brand_gender = classify_brand_gender(brand, " ".join(texts))
+    brand_audience = GenderTarget(brand_gender) if brand_gender is not None else None
+    audience = explicit_audience or brand_audience or rag_audience or GenderTarget.UNISEX
     guarded_target, guarded_category = enforce_audience_guardrail(
         audience.value,
         category or "기타",

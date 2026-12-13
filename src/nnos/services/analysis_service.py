@@ -1183,9 +1183,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         "절대 출력에 복사하거나 지어내지 마세요. "
                         "목택에 실제 인쇄된 영문·한글 브랜드 글자를 케어택 제조사·판매원이나 "
                         "의류 외관보다 최우선으로 읽으세요. "
-                        "목택·케어택에 연령 숫자나 아동·주니어 전용 표기가 실제로 찍혀 있을 때만 "
-                        "gender_target을 KIDS로 판정하고, 성인 신장/둘레 슬래시(예: 165/88A)나 "
-                        "성인·프리 표기(F, F1, Free, 55, 66 등)는 절대 KIDS로 분류하지 마세요. "
+                        "유아·아동 전문 브랜드(베베드피노·블루독·밍크뮤 등)나 바디수트·"
+                        "우주복·롬퍼, 또는 목택·케어택의 연령/신장/아동 표기가 확인되면 "
+                        "반드시 gender_target을 KIDS로 판정하고, 성인 신장/둘레 슬래시"
+                        "(예: 165/88A)나 성인·프리 표기(F, F1, Free, 55, 66 등)는 "
+                        "절대 KIDS로 분류하지 마세요. "
                         "사이즈(size)는 목택·케어택에 실제 인쇄된 값만 그대로 기록하고, "
                         "숫자 없는 단위 문자열만 단독 반환하지 마세요. "
                         "목택이 없거나 훼손되어 브랜드 글자를 전혀 읽을 수 없을 때만 "
@@ -1356,6 +1358,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         ocr_summary,
                         label_ocr_text,
                         "" if force_refresh else current.title,
+                        data.get("title"),
+                        data.get("seo_title"),
+                        data.get("model_line"),
                         data.get("size"),
                         response_data.get("size"),
                     )

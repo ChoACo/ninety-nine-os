@@ -9,6 +9,12 @@ from typing import Any
 
 from nnos.domain.categories import BunjangCategoryLeaf, load_bunjang_categories
 from nnos.domain.enums import GenderTarget
+from nnos.domain.gender_taxonomy import (
+    classify_brand_gender,
+    heal_corrupted_category,
+    is_kids_only_garment,
+    is_unambiguous_kids_size,
+)
 from nnos.intelligence.pricing_engine_v2 import resolve_market_tier
 
 _SKIP_BRACKET_TOKENS = frozenset(
@@ -402,33 +408,45 @@ def infer_sku_metadata(
             if not category:
                 category = "기타"
 
-    # Gender
-    gender: GenderTarget | None = gender_from_id
-    if gender is None:
-        if (
-            any(h in lowered for h in _KIDS_HINTS)
-            or _AGE_SIZE_RE.fullmatch(size) is not None
-            or (
-                size in _KIDS_SIZES
-                and (
-                    "키즈" in lowered
-                    or "아동" in lowered
-                    or (size.isdigit() and int(size) >= 120)
-                )
+    # Gender (strong brand/garment/size signals override stale/misfiled category_id)
+    brand_gender = classify_brand_gender(brand, combined)
+    strong_kids = (
+        brand_gender == "KIDS"
+        or is_kids_only_garment(f"{category} {combined}")
+        or is_unambiguous_kids_size(size, combined)
+        or any(h in lowered for h in _KIDS_HINTS)
+        or _AGE_SIZE_RE.fullmatch(size) is not None
+        or (
+            size in _KIDS_SIZES
+            and (
+                "키즈" in lowered
+                or "아동" in lowered
+                or (size.isdigit() and (int(size) <= 80 or int(size) >= 120))
             )
-        ):
-            gender = GenderTarget.KIDS
-        elif any(h in lowered for h in _WOMEN_HINTS) or size.upper() in _WOMEN_SIZES:
-            gender = GenderTarget.WOMEN
-        elif any(h in lowered for h in _MEN_HINTS):
-            gender = GenderTarget.MEN
-        else:
-            existing = (
-                current_gender
-                if isinstance(current_gender, GenderTarget)
-                else GenderTarget(str(current_gender or "UNISEX"))
-            )
-            gender = existing if existing != GenderTarget.MEN else GenderTarget.UNISEX
+        )
+    )
+    gender: GenderTarget | None
+    if strong_kids:
+        gender = GenderTarget.KIDS
+    elif gender_from_id is not None:
+        gender = gender_from_id
+    elif brand_gender == "MEN" or any(h in lowered for h in _MEN_HINTS):
+        gender = GenderTarget.MEN
+    elif (
+        brand_gender == "WOMEN"
+        or any(h in lowered for h in _WOMEN_HINTS)
+        or size.upper() in _WOMEN_SIZES
+    ):
+        gender = GenderTarget.WOMEN
+    else:
+        existing = (
+            current_gender
+            if isinstance(current_gender, GenderTarget)
+            else GenderTarget(str(current_gender or "UNISEX"))
+        )
+        gender = existing if existing != GenderTarget.MEN else GenderTarget.UNISEX
+
+    category = heal_corrupted_category(category, gender)
 
     # Season
     if any(h in lowered for h in _WINTER_HINTS):

@@ -8,6 +8,12 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from nnos.domain.categories import is_size_exempt_category
+from nnos.domain.gender_taxonomy import (
+    classify_brand_gender,
+    heal_corrupted_category,
+    is_kids_only_garment,
+    is_unambiguous_kids_size,
+)
 
 _UNKNOWN_SIZE_VALUES = {
     "",
@@ -56,7 +62,9 @@ _INVALID_BARE_SIZE_TOKENS: frozenset[str] = frozenset({
     "UNKNOWN",
 })
 _AUDIENCE_PREFIX_RE = re.compile(
-    r"^(?:여주니어|남주니어|주니어|베이비|여아|남아|키즈|아동|유아)\s*", re.I
+    r"^(?:유아동의류|유아동복|아동의류|아동복|유아복|유아동|"
+    r"여주니어|남주니어|주니어|베이비|여아|남아|키즈|아동|유아)(?:[\s>/·-]+|$)",
+    re.I,
 )
 _KIDS_MASK_RE = re.compile(
     r"\b(?:KID\s*(?:MOHAIR|SKIN|LEATHER)|BABY\s*(?:ALPACA|CASHMERE|LAMBSWOOL)|"
@@ -183,10 +191,10 @@ _ADULT_MEASUREMENT_RANGE_RE = re.compile(
 _GBT_ADULT_SIZE_RE = re.compile(r"(?<!\d)(1[5-9]\d)\s*/\s*(\d{2,3})([ABCY]?)\b", re.I)
 _EXPLICIT_KIDS_RE = re.compile(
     r"\b(?:KIDS?|JUNIOR|BABY|TODDLER|INFANT|BOYS?|GIRLS?|YOUTH)\b|"
-    r"남아|여아|유아|베이비|주니어|아동|키즈|신생아|"
+    r"남아|여아|유아|베이비|주니어|아동|키즈|신생아|바디수트|보디수트|우주복|롬퍼|배냇저고리|"
     r"\b\d{1,2}\s*(?:개월|세|MONTHS?|MOS?|YEARS?|YRS?)\b|"
-    r"\b(?:12M|18M|24M|[2-6]T|\d{1,2}-\d{1,2}Y)\b|"
-    r"(?<!\d)(?:100|110|120|130|140|150|160)\s*호\b",
+    r"\b(?:3M|6M|9M|12M|18M|24M|36M|[2-7]T|\d{1,2}-\d{1,2}Y)\b|"
+    r"(?<!\d)(?:60|65|70|75|80|85|90|95|100|110|120|130|140|150|160|170)\s*호(?![가-힣])",
     re.I,
 )
 _NUMBERED_SIZE_LABEL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*사이즈(?![가-힣])", re.I)
@@ -463,7 +471,7 @@ def enforce_audience_guardrail(
     target = str(getattr(gender_target, "value", gender_target) or "MEN").upper().strip()
     category_text = str(category or "").strip()
     if "gender_target" in set(manual_locked_fields):
-        return target, category_text
+        return target, heal_corrupted_category(category_text, target)
     evidence_text = " ".join(str(item or "") for item in evidence)
     combined = _KIDS_MASK_RE.sub(
         " ", f"{brand} {category_text} {size} {evidence_text}"
@@ -499,8 +507,16 @@ def enforce_audience_guardrail(
             re.I,
         )
     )
-    if explicit_kids_in_evidence:
-        return "KIDS", category_text
+    brand_gender = classify_brand_gender(brand, evidence_text)
+    kids_garment = is_kids_only_garment(f"{category_text} {evidence_text}")
+    kids_size_strict = is_unambiguous_kids_size(size, evidence_text)
+    if (
+        explicit_kids_in_evidence
+        or brand_gender == "KIDS"
+        or kids_garment
+        or kids_size_strict
+    ):
+        return "KIDS", heal_corrupted_category(category_text, "KIDS")
 
     adult_brand = any(
         term.casefold() in f"{brand} {evidence_text}".casefold() for term in _ADULT_BRANDS
@@ -560,19 +576,20 @@ def enforce_audience_guardrail(
     )
     unisex_explicit = bool(re.search(r"\bUNISEX\b|남녀공용", combined, re.I))
     women_item = any(term in category_text for term in ("원피스", "스커트", "치마", "블라우스"))
-    men_brand = any(
+    men_brand = brand_gender == "MEN" or any(
         term in f"{brand} {evidence_text}".casefold()
         for term in ("우영미", "wooyoungmi", "솔리드옴므", "solid homme", "homme", "uomo")
     )
+    women_brand = brand_gender == "WOMEN"
     if target != "KIDS":
         if women_explicit:
-            return "WOMEN", category_text
+            return "WOMEN", heal_corrupted_category(category_text, "WOMEN")
         if unisex_explicit:
-            return "UNISEX", category_text
+            return "UNISEX", heal_corrupted_category(category_text, "UNISEX")
         if men_explicit or men_brand:
-            return "MEN", category_text
-        if women_numeric_size:
-            return "WOMEN", category_text
+            return "MEN", heal_corrupted_category(category_text, "MEN")
+        if women_numeric_size or women_brand:
+            return "WOMEN", heal_corrupted_category(category_text, "WOMEN")
     if target == "KIDS" and (
         adult_brand
         or adult_size
@@ -583,7 +600,12 @@ def enforce_audience_guardrail(
         or unisex_explicit
         or (women_item and not explicit_kids)
     ):
-        if women_explicit or women_numeric_size or (women_item and not men_explicit):
+        if (
+            women_explicit
+            or women_numeric_size
+            or (women_brand and not men_explicit)
+            or (women_item and not men_explicit)
+        ):
             target = "WOMEN"
         elif unisex_explicit:
             target = "UNISEX"
@@ -593,7 +615,7 @@ def enforce_audience_guardrail(
             target = "MEN"
         if men_brand:
             target = "MEN"
-        category_text = _AUDIENCE_PREFIX_RE.sub("", category_text).strip() or "기타"
+        category_text = _AUDIENCE_PREFIX_RE.sub("", category_text).strip(" >/·-") or "기타"
     elif target not in {"KIDS", "MEN", "WOMEN", "UNISEX"}:
         if women_explicit or women_item:
             target = "WOMEN"
