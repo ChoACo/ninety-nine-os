@@ -257,7 +257,8 @@ class BandSoldScanner:
                           target_band_id: str) -> tuple[list[MyPostCard], bool]:
         candidates: dict[str, MyPostCard] = {}
         stable_scrolls = 0
-        for _ in range(max(1, max_posts)):
+        max_scrolls = max(100, int(max_posts) // 4 + 20)
+        for _ in range(max_scrolls):
             if cancel_token and cancel_token.is_cancelled:
                 break
             try:
@@ -270,18 +271,34 @@ class BandSoldScanner:
             if len(candidates) >= max_posts:
                 break
             try:
-                page.evaluate("window.scrollBy(0, Math.max(600, window.innerHeight))")
-                page.wait_for_timeout(350)
+                before_h = page.evaluate(
+                    "() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)"
+                )
+                page.evaluate(
+                    "() => window.scrollTo(0, Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))"
+                )
+                grew = False
+                for _poll in range(5):
+                    page.wait_for_timeout(300)
+                    after_h = page.evaluate(
+                        "() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)"
+                    )
+                    if isinstance(after_h, (int, float)) and isinstance(before_h, (int, float)) and after_h > before_h:
+                        grew = True
+                        break
             except Exception:
                 break
-            stable_scrolls = stable_scrolls + 1 if len(candidates) == before else 0
-            if stable_scrolls >= 2:
-                break
+            if len(candidates) == before and not grew:
+                stable_scrolls += 1
+                if stable_scrolls >= 4:
+                    break
+            else:
+                stable_scrolls = 0
         cards = list(candidates.values())
         return cards[:max_posts], len(cards) >= max_posts
 
     def scan(self, accounts, *, cancel_token=None, progress_callback=None,
-             log_callback=None, max_feed_posts: int = 120, jobs_path=None,
+             log_callback=None, max_feed_posts: int = 1_000, jobs_path=None,
              background: bool = False) -> dict:
         from playwright.sync_api import sync_playwright
 

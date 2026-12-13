@@ -1385,12 +1385,12 @@ class BandHistoryCollector:
         self,
         accounts: Sequence[str] = ("default", "slot2"),
         days: int = 30,
-        max_posts: int = 500,
+        max_posts: int = 2_000,
         *,
         background: bool = True,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[BandMarketPost]:
-        """Scan only ``/my/post`` for each account and keep the recent window.
+        """Scan ``/my/post`` for each account across full infinite scroll up to ``days``.
 
         ``background=False`` closes any headless connection first and reopens
         the dedicated Chrome profile visibly so the owner can watch the scan.
@@ -1401,6 +1401,7 @@ class BandHistoryCollector:
         cutoff = self._now() - timedelta(days=max(1, int(days)))
         collected: dict[str, BandMarketPost] = {}
         account_ids = tuple(str(account) for account in accounts if str(account))
+        max_scrolls = max(120, int(max_posts) // 4 + 20)
         for index, account_id in enumerate(account_ids, start=1):
             page = self._open_account_page(
                 account_id, MY_POSTS_URL, background=background
@@ -1411,7 +1412,9 @@ class BandHistoryCollector:
                 if not BandSoldScanner._open_my_posts_page(page):
                     continue
                 seen: dict[str, BandMarketPost] = {}
-                for _ in range(max(1, int(max_posts) // 10 + 5)):
+                stale_scrolls = 0
+                past_cutoff_batches = 0
+                for _ in range(max_scrolls):
                     self._expand_own_post_comments(page)
                     parsed = parse_band_posts_html(
                         page.content(),
@@ -1419,11 +1422,36 @@ class BandHistoryCollector:
                         is_own_post=True,
                         now=self._now(),
                     )
+                    before_seen = len(seen)
+                    batch_oldest: datetime | None = None
                     for post in parsed:
                         seen.setdefault(post.post_uid, post)
+                        posted = parse_posted_at(post.posted_at, now=self._now())
+                        if posted:
+                            dt = datetime.fromisoformat(posted)
+                            if batch_oldest is None or dt < batch_oldest:
+                                batch_oldest = dt
+                    if progress_callback is not None:
+                        progress_callback(
+                            index,
+                            len(account_ids),
+                            f"{account_id} 내 게시글 스캔 중… ({len(seen):,}건 수집)",
+                        )
                     if len(seen) >= max_posts:
                         break
-                    self._scroll(page)
+                    if batch_oldest is not None and batch_oldest < cutoff:
+                        past_cutoff_batches += 1
+                        if past_cutoff_batches >= 2:
+                            break
+                    else:
+                        past_cutoff_batches = 0
+                    grew = self._scroll_to_bottom_and_wait(page)
+                    if len(seen) == before_seen and not grew:
+                        stale_scrolls += 1
+                        if stale_scrolls >= 4:
+                            break
+                    else:
+                        stale_scrolls = 0
                 for post in seen.values():
                     posted = parse_posted_at(post.posted_at, now=self._now())
                     if posted and datetime.fromisoformat(posted) < cutoff:
@@ -1432,7 +1460,11 @@ class BandHistoryCollector:
             finally:
                 self._close_session(account_id)
             if progress_callback is not None:
-                progress_callback(index, len(account_ids), f"{account_id} 내 게시글 스캔 중...")
+                progress_callback(
+                    index,
+                    len(account_ids),
+                    f"{account_id} 내 게시글 스캔 완료 ({len(collected):,}건 누적)",
+                )
         return self._finalize(
             list(collected.values()),
             scope="MY_POSTS_30D",
@@ -1699,10 +1731,67 @@ class BandHistoryCollector:
     @staticmethod
     def _scroll(page: Any) -> None:
         try:
-            page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight))")
-            page.wait_for_timeout(400)
+            page.evaluate(
+                "() => { window.scrollTo(0, document.documentElement.scrollHeight); }"
+            )
+            page.wait_for_timeout(600)
         except Exception:
             return
+
+    @staticmethod
+    def _scroll_to_bottom_and_wait(
+        page: Any,
+        *,
+        max_wait_polls: int = 6,
+        poll_ms: int = 300,
+    ) -> bool:
+        """Jump to the true bottom of Band infinite scroll and wait for XHR growth."""
+        measure_script = """
+        () => {
+          const docH = Math.max(
+            document.documentElement ? document.documentElement.scrollHeight : 0,
+            document.body ? document.body.scrollHeight : 0
+          );
+          const cards = document.querySelectorAll(
+            'article.cContentsCard._postMainWrap, article, div.cCard'
+          ).length;
+          return [docH, cards];
+        }
+        """
+        jump_script = """
+        () => {
+          const docH = Math.max(
+            document.documentElement ? document.documentElement.scrollHeight : 0,
+            document.body ? document.body.scrollHeight : 0
+          );
+          window.scrollTo(0, docH);
+          const containers = document.querySelectorAll(
+            'main, [data-viewname="DMyWritingPostListView"], .cPostList'
+          );
+          for (const el of containers) {
+            if (el && el.scrollHeight > el.clientHeight) {
+              el.scrollTop = el.scrollHeight;
+            }
+          }
+        }
+        """
+        try:
+            before = page.evaluate(measure_script)
+            has_before = isinstance(before, (list, tuple)) and len(before) >= 2
+            before_h = int(before[0]) if has_before else 0
+            before_c = int(before[1]) if has_before else 0
+            page.evaluate(jump_script)
+            for _ in range(max(1, int(max_wait_polls))):
+                page.wait_for_timeout(max(100, int(poll_ms)))
+                after = page.evaluate(measure_script)
+                has_after = isinstance(after, (list, tuple)) and len(after) >= 2
+                after_h = int(after[0]) if has_after else 0
+                after_c = int(after[1]) if has_after else 0
+                if after_h > before_h or after_c > before_c:
+                    return True
+            return False
+        except Exception:
+            return False
 
 
 __all__ = [
