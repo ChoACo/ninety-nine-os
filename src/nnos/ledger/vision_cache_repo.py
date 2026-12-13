@@ -16,6 +16,29 @@ def _brand_key(value: object) -> str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "", str(value or "")).casefold()
 
 
+_GENERIC_BRAND_ALIAS_KEYS: frozenset[str] = frozenset(
+    _brand_key(item)
+    for item in (
+        "노브랜드",
+        "빈티지",
+        "보세",
+        "기타",
+        "미상",
+        "미확인",
+        "확인 필요",
+        "unbranded",
+        "nobrand",
+        "no brand",
+        "vintage",
+        "unknown",
+        "n/a",
+        "na",
+        "none",
+        "null",
+    )
+)
+
+
 class VisionCacheRepository:
     """Store durable zero-cost analysis results and corrected brand spellings."""
 
@@ -126,7 +149,14 @@ class VisionCacheRepository:
     def learn_brand_alias(self, raw_text_pattern: object, canonical_brand: object) -> None:
         raw = str(raw_text_pattern or "").strip()
         canonical = str(canonical_brand or "").strip()
-        if not raw or not canonical or _brand_key(raw) == _brand_key(canonical):
+        raw_key = _brand_key(raw)
+        if (
+            not raw
+            or not canonical
+            or not raw_key
+            or raw_key in _GENERIC_BRAND_ALIAS_KEYS
+            or raw_key == _brand_key(canonical)
+        ):
             return
         now = datetime.now(UTC).isoformat(timespec="seconds")
         with self.db.write_transaction() as conn:
@@ -141,7 +171,11 @@ class VisionCacheRepository:
             )
 
     def match_learned_brand(self, *values: object) -> str | None:
-        keys = {_brand_key(value) for value in values if _brand_key(value)}
+        keys = {
+            key
+            for value in values
+            if (key := _brand_key(value)) and key not in _GENERIC_BRAND_ALIAS_KEYS
+        }
         if not keys:
             return None
         with self.db.read_connection() as conn:
@@ -151,7 +185,9 @@ class VisionCacheRepository:
             ).fetchall()
         for row in rows:
             alias_key = _brand_key(row["raw_text_pattern"])
-            if alias_key and any(
+            if not alias_key or alias_key in _GENERIC_BRAND_ALIAS_KEYS:
+                continue
+            if any(
                 alias_key == key or (len(alias_key) >= 4 and alias_key in key)
                 for key in keys
             ):

@@ -81,6 +81,9 @@ def _catalog_title(
     for brand_part in brand_parts:
         candidate = re.sub(re.escape(brand_part), "", candidate, flags=re.IGNORECASE).strip()
     display_brand = brand_parts[0] if brand_parts else ""
+    if display_brand and display_brand.casefold() not in {"노브랜드", "nobrand", "unbranded"}:
+        candidate = re.sub(r"(?i)\b(?:노브랜드|nobrand|unbranded)\b", "", candidate).strip()
+        candidate = re.sub(r"\s+", " ", candidate).strip()
     combined = " ".join(part for part in (display_brand, candidate) if part).strip()
     if category and category.casefold() not in combined.casefold():
         combined = " ".join(part for part in (combined, category) if part)

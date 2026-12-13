@@ -64,8 +64,8 @@ VISION_IMAGE_JPEG_QUALITY = VISION_STANDARD_JPEG_QUALITY
 KOREAN_COPY_REQUIREMENT = (
     "상품명(title, seo_title), 카테고리(category), 상태 메모(condition_notes), "
     "상세설명(description)은 반드시 자연스러운 한국어 중고 의류 판매 문체로 작성하라. "
-    "의류 상품명은 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 형식으로 작성하고 "
-    "색상 단어는 절대 넣지 말며, "
+    "의류 상품명은 [사이즈], 브랜드, 실제 확인된 디자인 특징, 품목 순서로 작성하고 "
+    "(프롬프트 안내어 자체를 복사하지 말고) 색상 단어는 절대 넣지 말며, "
     "잡화는 사이즈 말머리를 생략하라. "
     "브랜드 고유명사와 사이즈 표기(XL, 50 등)를 제외한 영문 문장 출력은 절대 금지한다."
 )
@@ -307,8 +307,8 @@ INTAKE_CATALOG_PROMPT = (
     "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
     "JILL STUART 등 유명 브랜드를 외관으로 추측·단정하지 말고 brand를 노브랜드(또는 빈티지)로 "
     "반환하세요.\n"
-    "상품명은 의류의 경우 '[사이즈] 브랜드 핵심 디테일/패턴 아이템'으로 작성하고 "
-    "카테고리 경로(> 포함 문자열)나 중복 사이즈 표기를 넣지 마세요. 번개장터 제목은 "
+    "상품명은 의류의 경우 [사이즈], 브랜드, 실제 확인된 디자인 특징, 품목 순서로 작성하고 "
+    "안내어 자체나 카테고리 경로(> 포함 문자열), 중복 사이즈 표기를 넣지 마세요. 번개장터 제목은 "
     "40자 이내로 작성하세요. 블랙/검정/화이트/네이비 등 어떤 색상어도 제목에 포함하지 마세요. "
     "색상은 사진에서 확인할 수 있을 때만 color 메타 필드에 한국어로 작성하고, "
     "title/seo_title/description에는 색상을 넣지 마세요. 잡화는 확인되지 않은 "
@@ -1214,6 +1214,38 @@ def _remove_forbidden_copy(value: object) -> str:
     ).strip()
 
 
+_PROMPT_ECHO_PHRASE_RE = re.compile(
+    r"(?:핵심\s*디테일\s*/\s*패턴\s*아이템"
+    r"|핵심\s*디테일\s*아이템"
+    r"|핵심\s*디테일\s*/\s*패턴"
+    r"|핵심\s*디테일"
+    r"|디테일\s*/\s*패턴\s*아이템"
+    r"|디테일\s*아이템"
+    r"|패턴\s*아이템)",
+    flags=re.IGNORECASE,
+)
+_EMPTY_MODEL_LINE_TOKENS: frozenset[str] = frozenset(
+    {"", "-", "n/a", "na", "none", "null", "없음", "미상", "미확인", "확인 필요", "확인필요"}
+)
+
+
+def _strip_prompt_echo_phrases(value: object) -> str:
+    cleaned = _PROMPT_ECHO_PHRASE_RE.sub(" ", str(value or ""))
+    return re.sub(r"\s+", " ", cleaned).strip(" /-,")
+
+
+def _sanitize_model_line(value: object) -> str:
+    cleaned = _strip_prompt_echo_phrases(value)
+    if cleaned.casefold() in _EMPTY_MODEL_LINE_TOKENS:
+        return ""
+    return cleaned
+
+
+def _is_thinking_vision_model(model_id: str) -> bool:
+    base = model_id.strip().split(":", 1)[0].casefold()
+    return base.startswith("google/gemini-2.5-flash") and "flash-lite" not in base
+
+
 def ensure_korean_catalog_copy(data: Mapping[str, Any]) -> dict[str, Any]:
     """Replace English-dominant catalog copy with conservative Korean fallbacks."""
     normalized = dict(data)
@@ -1230,7 +1262,12 @@ def ensure_korean_catalog_copy(data: Mapping[str, Any]) -> dict[str, Any]:
         normalized["condition_notes"] = (
             "사진에서 확인되는 범위의 상태입니다. 세부 상태는 등록된 사진을 참고해 주세요."
         )
+    if "model_line" in normalized:
+        normalized["model_line"] = _sanitize_model_line(normalized.get("model_line"))
     for key in ("title", "seo_title"):
+        if key in normalized:
+            cleaned_title = _strip_prompt_echo_phrases(normalized[key])
+            normalized[key] = cleaned_title if cleaned_title else safe_title
         if key in normalized and not _is_korean_dominant(str(normalized[key])):
             normalized[key] = safe_title
         if key in normalized:
@@ -1527,6 +1564,7 @@ class OpenRouterClient:
         total_images = len(images) + len(references)
 
         force_fallback = False
+        override_failed = False
         relax_provider_routing = False
         reduced_token_limit: int | None = None
         format_retry_count = 0
@@ -1539,12 +1577,20 @@ class OpenRouterClient:
 
         while attempt < self._max_attempts and dispatches < max_total_dispatches:
             dispatches += 1
+            override_active = bool(model_override and not override_failed)
+            base_max_tokens = (
+                max(max_tokens, 2_400)
+                if override_active and _is_thinking_vision_model(str(model_override))
+                else max_tokens
+            )
             if reduced_token_limit is not None:
                 desired_max_tokens = reduced_token_limit
             elif format_retry_count > 0 and not force_fallback:
-                desired_max_tokens = min(4_000, max(max_tokens + 512, int(max_tokens * 1.5)))
+                desired_max_tokens = min(
+                    4_000, max(base_max_tokens + 512, int(base_max_tokens * 1.5))
+                )
             else:
-                desired_max_tokens = max_tokens
+                desired_max_tokens = base_max_tokens
 
             # Step 2: Atomic BEGIN IMMEDIATE pre-flight reservation
             lease = self._governor.acquire_lease(
@@ -1564,8 +1610,8 @@ class OpenRouterClient:
             )
             if use_fallback_model:
                 selected_model = resolve_fallback_model(lease.mode)
-            elif model_override and lease.mode != BudgetMode.DEGRADED_80:
-                selected_model = model_override
+            elif override_active and lease.mode != BudgetMode.DEGRADED_80:
+                selected_model = str(model_override)
             else:
                 selected_model = lease.effective_model
 
@@ -1639,7 +1685,14 @@ class OpenRouterClient:
                     if self._rate_limit_backoff_sec > 0.0:
                         self._sleep_fn(self._rate_limit_backoff_sec * (attempt + 1))
 
-                force_fallback = True
+                if (
+                    override_active
+                    and lease.mode != BudgetMode.DEGRADED_80
+                    and selected_model != lease.effective_model
+                ):
+                    override_failed = True
+                else:
+                    force_fallback = True
                 relax_provider_routing = True
                 last_error = exc
                 attempt += 1
@@ -1666,6 +1719,12 @@ class OpenRouterClient:
                     latency_ms=latency_ms,
                     response_payload=None,
                 )
+                if (
+                    override_active
+                    and lease.mode != BudgetMode.DEGRADED_80
+                    and selected_model != lease.effective_model
+                ):
+                    override_failed = True
                 last_error = parse_exc
                 format_retry_count += 1
                 attempt += 1

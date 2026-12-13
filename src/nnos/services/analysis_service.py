@@ -1191,8 +1191,8 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         "목택이 없거나 훼손되어 브랜드 글자를 전혀 읽을 수 없을 때만 "
                         "brand를 노브랜드로 반환하세요. "
                         "작은 목택 보조 사이즈를 확인하세요. "
-                        "상품명은 의류 '[사이즈] 브랜드 핵심 디테일 아이템' 순서로 작성하고 "
-                        "색상은 쓰지 마세요. "
+                        "상품명은 의류의 경우 [사이즈], 브랜드, 디자인 특징, 품목 순서로 작성하고 "
+                        "(안내어 자체를 복사하지 말고) 색상은 쓰지 마세요. "
                         "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
                         "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
                         "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
@@ -1210,7 +1210,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     bucket=analysis_bucket,
                     images=payloads,
                     max_images=STUDIO_VISION_MAX_IMAGE_COUNT,
-                    max_tokens=1_200,
+                    max_tokens=2_400 if force_refresh else 1_200,
                     sku_id=sku_id,
                     extra_cache_context={"studio_review": True},
                     force_refresh=force_refresh,
@@ -1321,29 +1321,30 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             raw_size = str(raw_field_values.get("size") or "")
             learned_user_fields: set[str] = set()
             applied_user_corrections: list[dict[str, str]] = []
-            corrections = UserCorrectionRepository(self.db)
-            for field_name in ("brand", "size", "gender_target", "category"):
-                if field_name in locked_fields:
-                    continue
-                correction = corrections.find_correction(
-                    field_name=field_name,
-                    ai_value=raw_field_values.get(field_name),
-                    brand=raw_brand,
-                    size_raw=raw_size,
-                    evidence=ocr_summary,
-                )
-                if correction is None:
-                    continue
-                corrected_value = str(correction["user_value"])
-                data[field_name] = corrected_value
-                learned_user_fields.add(field_name)
-                applied_user_corrections.append(
-                    {
-                        "field_name": field_name,
-                        "ai_value": str(raw_field_values.get(field_name) or ""),
-                        "user_value": corrected_value,
-                    }
-                )
+            if not force_refresh:
+                corrections = UserCorrectionRepository(self.db)
+                for field_name in ("brand", "size", "gender_target", "category"):
+                    if field_name in locked_fields:
+                        continue
+                    correction = corrections.find_correction(
+                        field_name=field_name,
+                        ai_value=raw_field_values.get(field_name),
+                        brand=raw_brand,
+                        size_raw=raw_size,
+                        evidence=ocr_summary,
+                    )
+                    if correction is None:
+                        continue
+                    corrected_value = str(correction["user_value"])
+                    data[field_name] = corrected_value
+                    learned_user_fields.add(field_name)
+                    applied_user_corrections.append(
+                        {
+                            "field_name": field_name,
+                            "ai_value": str(raw_field_values.get(field_name) or ""),
+                            "user_value": corrected_value,
+                        }
+                    )
             locked_category = str(
                 data.get("category") or ("기타" if force_refresh else current.category)
             )
@@ -1386,7 +1387,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     data["size"] = gbt_size
                     data["size_source"] = "care_tag"
             price = data.get("ai_suggested_price")
-            learned_brand = vision_cache.match_learned_brand(data.get("brand"), label_ocr_text)
+            learned_brand = (
+                None
+                if force_refresh
+                else vision_cache.match_learned_brand(data.get("brand"), label_ocr_text)
+            )
             brand = (
                 current.brand
                 if "brand" in locked_fields
