@@ -104,7 +104,10 @@ class BandSession:
             self._prune_extra_http_tabs(port, pages)
             target = next((page for page in pages if page.get("type") == "page"
                            and page.get("url", "").split("#")[0] == DEFAULT_BAND_URL), None)
+            ua = f"{version.get('User-Agent', '')} {version.get('Browser', '')}".lower()
+            is_headless = "headlesschrome" in ua
             return {"connected": True, "target_ready": target is not None,
+                    "headless": is_headless,
                     "endpoint": f"http://127.0.0.1:{port}",
                     "profile": str(self.profile), "target_id": target.get("id") if target else None}
         except (OSError, ValueError, KeyError, IndexError):
@@ -183,14 +186,18 @@ class BandSession:
             if self._last_background is not None
             else self._read_persisted_mode()
         )
-        if (
-            current["connected"]
-            and running_background is not None
-            and running_background != bool(background)
+        if running_background is None and current.get("connected") and "headless" in current:
+            running_background = bool(current["headless"])
+        if current["connected"] and (
+            (running_background is not None and running_background != bool(background))
+            or (background and not current["target_ready"])
         ):
             self.close()
             current = self.status()
         if current["connected"] and (current["target_ready"] or not background):
+            self._last_background = bool(background)
+            _LAST_BACKGROUND_BY_PROFILE[self._profile_key] = bool(background)
+            self._write_persisted_mode(bool(background))
             return current
         chrome = self.chrome_path()
         self.profile.mkdir(parents=True, exist_ok=True)

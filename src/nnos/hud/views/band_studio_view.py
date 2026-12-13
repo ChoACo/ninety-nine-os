@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
 
 from nnos.domain.entities import Sku
 from nnos.domain.enums import ChannelCode
-from nnos.hud.theme import MUTED, SUCCESS
+from nnos.hud.theme import MUTED, SUCCESS, WARNING
 from nnos.hud.views.channel_studio_shared import (
     CHANNEL_CARD_QSS,
     ChannelSkuCard,
@@ -238,6 +238,10 @@ class BandStudioView(QWidget):
         self.band_evidence_label.setWordWrap(True)
         set_badge_tint(self.band_evidence_label, SUCCESS)
         outer.addWidget(self.band_evidence_label)
+        self.validation_badge = QLabel("밴드 규격: 상품 선택 필요")
+        self.validation_badge.setWordWrap(True)
+        self.validation_badge.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        outer.addWidget(self.validation_badge)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -508,8 +512,7 @@ class BandStudioView(QWidget):
         self.meta_summary_label.setText(
             " · ".join(meta_parts) if meta_parts else "카테고리 · 사이즈 미지정"
         )
-        media = self._sku_repository.list_media(sku.sku_id)
-        pixmap = load_sku_thumbnail(media, size=84)
+        pixmap = load_sku_thumbnail(self._sku_repository, sku.sku_id, size=84)
         if pixmap is not None and not pixmap.isNull():
             self.preview_thumb_label.setText("")
             self.preview_thumb_label.setPixmap(pixmap)
@@ -634,9 +637,37 @@ class BandStudioView(QWidget):
         self.status_message.emit(f"AI 추천가 {recommended:,}원을 적용했습니다.")
 
     def _update_preview(self, *_args: object) -> None:
+        from nnos.domain.band_validator import validate_band_listing
+
         title = self.band_title_input.text().strip()
         body = self.band_body_edit.toPlainText().strip()
         price = self.band_price_input.value()
+        if hasattr(self, "validation_badge"):
+            if self._current_sku is None:
+                self.validation_badge.setText("밴드 규격: 상품 선택 필요")
+                self.validation_badge.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            else:
+                res = validate_band_listing(
+                    title=title,
+                    body=body,
+                    price_krw=price,
+                    plain_description=(self.store_profile_id == "damine"),
+                )
+                if not res.ok:
+                    self.validation_badge.setText(f"❌ 규격 오류: {' · '.join(res.errors)}")
+                    self.validation_badge.setStyleSheet(
+                        f"color: {WARNING}; font-weight: 700; font-size: 11px;"
+                    )
+                elif res.warnings:
+                    self.validation_badge.setText(f"⚠️ 주의: {' · '.join(res.warnings)}")
+                    self.validation_badge.setStyleSheet(
+                        f"color: {WARNING}; font-size: 11px;"
+                    )
+                else:
+                    self.validation_badge.setText("✅ 밴드 게시 규격 적합")
+                    self.validation_badge.setStyleSheet(
+                        f"color: {SUCCESS}; font-weight: 600; font-size: 11px;"
+                    )
         if body:
             preview = f"{body}\n\n시작가: {price:,}원"
         else:

@@ -903,12 +903,25 @@ class BandLedgerRepository:
 
     def summarize(self, *, days: int = 30) -> dict[str, Any]:
         posts = self.list_posts(days=days)
+        sold_revenue = sum(
+            int(p.sold_price_krw or p.list_price_krw or 0)
+            for p in posts
+            if p.post_status == "SOLD"
+        )
         return {
             "total": len(posts),
             "active": sum(1 for p in posts if p.post_status != "SOLD"),
             "sold": sum(1 for p in posts if p.post_status == "SOLD"),
+            "sold_revenue_krw": sold_revenue,
             "linked": sum(1 for p in posts if bool(p.linked_sku_id)),
             "band_only": sum(1 for p in posts if not p.linked_sku_id),
+            "missing_photo_count": sum(
+                1 for p in posts if not p.thumbnail_path and not p.photo_urls
+            ),
+            "missing_brand_count": sum(1 for p in posts if not str(p.brand or "").strip()),
+            "commented_active_count": sum(
+                1 for p in posts if p.post_status != "SOLD" and int(p.comment_count or 0) > 0
+            ),
         }
 
 

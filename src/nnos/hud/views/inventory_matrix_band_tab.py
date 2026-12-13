@@ -619,10 +619,18 @@ class BandSessionTabMixin:
             button.setText(
                 f"{self._band_status_filter_labels[status]} ({counts[status]:,})"
             )
+        linked_count = sum(1 for r in self._band_all_rows if bool(r.get("sku_id")))
+        band_only_count = len(self._band_all_rows) - linked_count
+        sold_rev = sum(
+            int(r.get("sold_price_krw") or 0)
+            for r in self._band_all_rows
+            if r.get("is_sold") or r.get("status_label") in {"낙찰 확정", "판매확정"}
+        )
         self.band_summary_label.setText(
             f"게시 상품 (30일) {counts['POSTED']:,}건 · "
-            f"판매확정 완료 {counts['SOLD']:,}건 · "
-            f"최근 30일 전체 {len(self._band_all_rows):,}건"
+            f"판매확정 완료 {counts['SOLD']:,}건 (₩{sold_rev:,}) · "
+            f"1:1 연결 {linked_count:,}건 · 밴드 단독 {band_only_count:,}건 · "
+            f"전체 {len(self._band_all_rows):,}건"
         )
 
     def _on_band_status_filter_clicked(self, button_id: int) -> None:
