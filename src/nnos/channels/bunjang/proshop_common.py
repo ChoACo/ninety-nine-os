@@ -1212,12 +1212,18 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         if visible_present and not hidden_present:
             return "visible"
         try:
+            cell_text = str(cell.inner_text() or "").strip()
+        except Exception:
+            cell_text = ""
+        try:
             button_texts = cell.locator("button").all_text_contents()
         except Exception:
             button_texts = []
+        if "숨김불가" in cell_text and not button_texts:
+            return "unhideable"
         raise RuntimeError(
             "대상 행의 기존 숨김 상태 컨트롤을 명확히 읽지 못했습니다. "
-            f"상품숨김 셀 텍스트={cell.inner_text()!r}, 버튼 텍스트={button_texts!r}"
+            f"상품숨김 셀 텍스트={cell_text!r}, 버튼 텍스트={button_texts!r}"
         )
 
     def _select_only_state_rows(

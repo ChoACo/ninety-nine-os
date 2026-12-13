@@ -740,6 +740,7 @@ class StudioWorkspace(QWidget):
         show_vton_controls: bool = False,
         band_solo_publish_command: Callable[[Sequence[str]], dict[str, Any]] | None = None,
         store_profile_id: str = "ninety_nine",
+        channel_mode: str = "ALL",
         defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -767,6 +768,10 @@ class StudioWorkspace(QWidget):
         self._delete_bunjang_remote_command = delete_bunjang_remote_command
         self._record_sale_outcome_command = record_sale_outcome_command
         self._band_solo_publish_command = band_solo_publish_command
+        normalized_mode = str(channel_mode or "ALL").strip().upper()
+        self.channel_mode = (
+            normalized_mode if normalized_mode in {"ALL", "BUNJANG", "BAND"} else "ALL"
+        )
         self._plain_description = store_profile_id == "damine"
         self._channel_recommender = BandChannelRecommender()
         try:
@@ -803,12 +808,16 @@ class StudioWorkspace(QWidget):
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(SECTION_SPACING)
         self._job_buttons: list[QWidget] = []
-        root.addWidget(
-            make_page_header(
-                "🎨 플랫폼 작업실",
-                "촬영 · AI 분석 · 누끼 · 번장 즉시/일괄 등록 · 밴드 단독 예약 원스톱",
-            )
-        )
+        if self.channel_mode == "BUNJANG":
+            header_title = "🎨 번장 작업실 · 촬영 · AI · 누끼"
+            header_subtitle = "촬영 폴더 불러오기 · AI 분석 · 누끼 · 번개장터 즉시/일괄 등록"
+        elif self.channel_mode == "BAND":
+            header_title = "🎨 밴드 작업실 · 촬영 · AI · 누끼"
+            header_subtitle = "촬영 폴더 불러오기 · AI 분석 · 누끼 · 네이버밴드 단독 예약"
+        else:
+            header_title = "🎨 작업실"
+            header_subtitle = "촬영 · AI 분석 · 누끼 · 채널 등록 원스톱"
+        root.addWidget(make_page_header(header_title, header_subtitle))
         root.addWidget(self._build_toolbar())
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -915,6 +924,11 @@ class StudioWorkspace(QWidget):
         self._job_buttons.append(self.state_filter)
         toolbar.addWidget(QLabel("상태"))
         toolbar.addWidget(self.state_filter)
+        self.refresh_button = QPushButton("🔄 새로고침")
+        self.refresh_button.setProperty("variant", "subtle")
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
+        self._job_buttons.append(self.refresh_button)
+        toolbar.addWidget(self.refresh_button)
         container = QWidget()
         container.setLayout(toolbar)
         return container
@@ -1294,6 +1308,14 @@ class StudioWorkspace(QWidget):
         handoff_widget = QWidget()
         handoff_widget.setLayout(handoff_row)
         actions.addWidget(handoff_widget, 2, 1)
+        if self.channel_mode == "BUNJANG":
+            self.band_solo_publish_button.setVisible(False)
+            self.open_band_studio_button.setVisible(False)
+        elif self.channel_mode == "BAND":
+            self.bunjang_instant_button.setVisible(False)
+            self.bunjang_selected_button.setVisible(False)
+            self.bunjang_all_button.setVisible(False)
+            self.open_bunjang_studio_button.setVisible(False)
 
         self.reconcile_widget = QWidget()
         self.reconcile_widget.setLayout(reconcile_row)
@@ -1302,6 +1324,14 @@ class StudioWorkspace(QWidget):
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
+
+    def _on_refresh_clicked(self, *_args: object) -> None:
+        self._thumbnail_cache.clear()
+        self.refresh()
+        ts = datetime.now().strftime("%H:%M:%S")
+        msg = f"작업실 새로고침 완료 · {len(self._skus):,}벌 ({ts})"
+        self.progress_label.setText(msg)
+        self.status_message.emit(msg)
 
     def refresh(self, *_args: object) -> None:
         self._initial_load_done = True

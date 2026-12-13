@@ -189,7 +189,7 @@ class BandNativeInventoryPanel(QWidget):
         actions.addWidget(self.cleanup_3d_button)
 
         self.refresh_button = QPushButton("🔄 새로고침")
-        self.refresh_button.clicked.connect(self.reload)
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
         actions.addWidget(self.refresh_button)
         actions.addStretch(1)
         layout.addLayout(actions)
@@ -216,7 +216,14 @@ class BandNativeInventoryPanel(QWidget):
                 style.polish(btn)
         self._apply_filter_and_render()
 
-    def reload(self) -> None:
+    def _on_refresh_clicked(self, *_args: object) -> None:
+        self.reload()
+        ts = kst_now().strftime("%H:%M:%S")
+        self.summary_label.setText(
+            f"{self.summary_label.text()} · 새로고침 완료 ({ts})"
+        )
+
+    def reload(self, *_args: object) -> None:
         """Load Band-native rows directly from BandLedgerRepository & BandRotationRepository."""
         now = kst_now()
         band_repo = BandLedgerRepository(self._db)

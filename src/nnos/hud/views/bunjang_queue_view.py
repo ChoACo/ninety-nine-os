@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import Any
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
@@ -106,16 +107,8 @@ class BunjangQueueView(QWidget):
 
         self.refresh_button = QPushButton("🔄 목록 새로고침")
         set_button_variant(self.refresh_button, "subtle")
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
         bar.addWidget(self.refresh_button)
-
-        self.warm_tabs_button = QPushButton("⚡ 번장 멀티탭 예열")
-        self.warm_tabs_button.setToolTip(
-            "동기화·일괄등록·상품관리·즉시등록 전용 탭을 순차 예열합니다."
-        )
-        set_button_variant(self.warm_tabs_button, "subtle")
-        self.warm_tabs_button.clicked.connect(self._warm_role_tabs)
-        bar.addWidget(self.warm_tabs_button)
 
         self.sync_queue_button = QPushButton("🔍 대기열 · 최근 2일 확인")
         self.sync_queue_button.setToolTip(
@@ -191,8 +184,15 @@ class BunjangQueueView(QWidget):
                 self.table.setItem(row, col, item)
         self.quota_label.setText(f"로컬 번장 등록 대기열: {len(queued):,}벌")
 
+    def _on_refresh_clicked(self, *_args: object) -> None:
+        self.refresh()
+        ts = datetime.now().strftime("%H:%M:%S")
+        msg = f"목록 새로고침 완료 · 대기 {len(self._queued_skus):,}벌 ({ts})"
+        self.progress_label.setText(msg)
+        self.status_message.emit(msg)
+
     def _set_busy(self, busy: bool, title: str = "") -> None:
-        for btn in (self.refresh_button, self.warm_tabs_button, self.sync_queue_button):
+        for btn in (self.refresh_button, self.sync_queue_button):
             btn.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         if busy:

@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from PyQt6.QtCore import QModelIndex, Qt, QTimer, pyqtSignal
@@ -480,7 +481,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         btn_row.addWidget(self.bunjang_hub_push_dirty_button)
 
         refresh_btn = QPushButton("🔄 현황 새로고침")
-        refresh_btn.clicked.connect(self._reload_bunjang_session)
+        refresh_btn.clicked.connect(self._on_bunjang_hub_refresh_clicked)
         btn_row.addWidget(refresh_btn)
         btn_row.addStretch(1)
         card_layout.addLayout(btn_row)
@@ -499,7 +500,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         elif current is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
 
-    def _reload_bunjang_session(self) -> None:
+    def _on_bunjang_hub_refresh_clicked(self, *_args: object) -> None:
+        self._reload_bunjang_session()
+        if not self.has_running_task():
+            self.reload()
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.status_message.emit(f"번개장터 현황 새로고침 완료 ({ts})")
+
+    def _reload_bunjang_session(self, *_args: object) -> None:
         try:
             summary = self._repo.summarize_bunjang_hub()
         except Exception as exc:

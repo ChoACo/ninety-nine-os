@@ -98,21 +98,30 @@ def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
 
 
 class _SessionPrewarmTask(QThread):
-    """Open the default Bunjang session without blocking the HUD startup."""
+    """Open the default Bunjang session and role tabs without blocking HUD startup."""
 
     completed = pyqtSignal(bool, str, arguments=())
 
-    def __init__(self, transport: object, parent: QWidget) -> None:
+    def __init__(
+        self,
+        transport: object,
+        parent: QWidget,
+        *,
+        warm_role_tabs: Callable[[], object] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._transport = transport
+        self._warm_role_tabs = warm_role_tabs
 
     def run(self) -> None:
         try:
             self._transport.open()  # type: ignore[attr-defined]
+            if callable(self._warm_role_tabs):
+                self._warm_role_tabs()
         except Exception as exc:
-            self.completed.emit(False, f"번개장터 백그라운드 세션 예열 실패: {exc}")
+            self.completed.emit(False, f"번개장터 백그라운드 멀티탭 예열 보류: {exc}")
         else:
-            self.completed.emit(True, "번개장터 백그라운드 세션 예열 완료")
+            self.completed.emit(True, "번개장터 병렬 멀티탭 백그라운드 예열 완료")
 
 
 class _RuntimeTask(QThread):
@@ -211,6 +220,7 @@ class MissionControlWindow(QMainWindow):
         self._shutdown_command = shutdown_command
         self._session_shutdown_command = session_shutdown_command
         self._prewarm_thread: _SessionPrewarmTask | None = None
+        self._prewarm_delay_timer: QTimer | None = None
         self._bunjang_task: _RuntimeTask | None = None
         self._bunjang_task_handler: Callable[[object], None] | None = None
         self._bunjang_task_label = ""
@@ -253,49 +263,65 @@ class MissionControlWindow(QMainWindow):
         }
         if runtime is not None:
             runtime.configure_studio_preferences(studio_preferences)
-        self.studio = StudioWorkspace(
-            db,
-            store_profile_id=store_profile_id,
-            folder_import=runtime.import_studio_folder if runtime is not None else None,
-            analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
-            studio_command=runtime.render_studio_sku if runtime is not None else None,
-            tryon_command=runtime.render_premium_tryon if runtime is not None else None,
-            lookbook_command=runtime.render_openrouter_lookbook if runtime is not None else None,
-            studio_background_command=(
-                runtime.render_studio_with_background if runtime is not None else None
-            ),
-            studio_background_default=(
-                runtime.studio_background_preset if runtime is not None else "AUTO"
-            ),
-            custom_backgrounds=tuple(
-                path.name
-                for path in (effective_storage.app_root / "studio_backgrounds").glob("*")
-                if path.is_file() and path.suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp"}
-            ),
-            save_command=runtime.save_studio_sku if runtime is not None else None,
-            shot_type_command=(runtime.update_studio_shot_type if runtime is not None else None),
-            regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
-            channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
-            bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
-            bunjang_instant_command=(
-                getattr(runtime, "publish_bunjang_instant", None) if runtime is not None else None
-            ),
-            hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
-            push_bunjang_updates_command=(
-                runtime.push_bunjang_updates if runtime is not None else None
-            ),
-            set_bunjang_hidden_batch_command=(
-                runtime.set_bunjang_hidden_batch if runtime is not None else None
-            ),
-            delete_bunjang_remote_command=None,
-            record_sale_outcome_command=(
-                runtime.record_manual_sale_outcome if runtime is not None else None
-            ),
-            band_solo_publish_command=(
-                runtime.enqueue_band_solo_reservations if runtime is not None else None
-            ),
-            defer_initial_load=True,
+        custom_backgrounds = tuple(
+            path.name
+            for path in (effective_storage.app_root / "studio_backgrounds").glob("*")
+            if path.is_file() and path.suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp"}
         )
+
+        def _make_channel_studio(channel_mode: str) -> StudioWorkspace:
+            return StudioWorkspace(
+                db,
+                store_profile_id=store_profile_id,
+                channel_mode=channel_mode,
+                folder_import=runtime.import_studio_folder if runtime is not None else None,
+                analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
+                studio_command=runtime.render_studio_sku if runtime is not None else None,
+                tryon_command=runtime.render_premium_tryon if runtime is not None else None,
+                lookbook_command=(
+                    runtime.render_openrouter_lookbook if runtime is not None else None
+                ),
+                studio_background_command=(
+                    runtime.render_studio_with_background if runtime is not None else None
+                ),
+                studio_background_default=(
+                    runtime.studio_background_preset if runtime is not None else "AUTO"
+                ),
+                custom_backgrounds=custom_backgrounds,
+                save_command=runtime.save_studio_sku if runtime is not None else None,
+                shot_type_command=(
+                    runtime.update_studio_shot_type if runtime is not None else None
+                ),
+                regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
+                channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
+                bunjang_batch_command=(
+                    runtime.publish_bunjang_batch if runtime is not None else None
+                ),
+                bunjang_instant_command=(
+                    getattr(runtime, "publish_bunjang_instant", None)
+                    if runtime is not None
+                    else None
+                ),
+                hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
+                push_bunjang_updates_command=(
+                    runtime.push_bunjang_updates if runtime is not None else None
+                ),
+                set_bunjang_hidden_batch_command=(
+                    runtime.set_bunjang_hidden_batch if runtime is not None else None
+                ),
+                delete_bunjang_remote_command=None,
+                record_sale_outcome_command=(
+                    runtime.record_manual_sale_outcome if runtime is not None else None
+                ),
+                band_solo_publish_command=(
+                    runtime.enqueue_band_solo_reservations if runtime is not None else None
+                ),
+                defer_initial_load=True,
+            )
+
+        self.bunjang_intake_studio = _make_channel_studio("BUNJANG")
+        self.band_intake_studio = _make_channel_studio("BAND")
+        self.studio = self.bunjang_intake_studio
         self.exceptions = ExceptionQueueView()
         self.intake = IntakeReviewView()
         self.settings = SettingsView(
@@ -379,12 +405,32 @@ class MissionControlWindow(QMainWindow):
             db, runtime, store_profile_id, defer_initial_load=True
         )
         self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
+        self.bunjang_studio_tabs = QTabWidget()
+        self.bunjang_studio_tabs.addTab(
+            self.bunjang_intake_studio, "📸 촬영 · AI · 누끼 · 번장 등록"
+        )
+        self.bunjang_studio_tabs.addTab(
+            self.bunjang_studio, "🏷 번장 제목 · 가격 · 문구 상세"
+        )
+        self.bunjang_studio_tabs.currentChanged.connect(
+            self._on_bunjang_studio_subtab_changed
+        )
+        self.band_studio_tabs = QTabWidget()
+        self.band_studio_tabs.addTab(
+            self.band_intake_studio, "📸 촬영 · AI · 누끼 · 밴드 등록"
+        )
+        self.band_studio_tabs.addTab(
+            self.band_studio, "🟢 밴드 시작가 · 문구 · 예약 상세"
+        )
+        self.band_studio_tabs.currentChanged.connect(
+            self._on_band_studio_subtab_changed
+        )
         self.bunjang_workspace = BunjangWorkspaceView(
-            self.dashboard.take_bunjang_operations_panel(),
+            None,
             bunjang_inventory_panel,
             self.optimization,
             self.cashflow,
-            studio_view=self.bunjang_studio,
+            studio_view=self.bunjang_studio_tabs,
             queue_view=self.bunjang_queue,
         )
         self.band_workspace = BandWorkspaceView(
@@ -400,7 +446,7 @@ class MissionControlWindow(QMainWindow):
                 if runtime is not None
                 else None
             ),
-            studio_view=self.band_studio,
+            studio_view=self.band_studio_tabs,
         )
         for tab_widget in (
             self.dashboard_hub,
@@ -410,7 +456,7 @@ class MissionControlWindow(QMainWindow):
         ):
             tab_widget.tabBar().hide()
         self.stack.addWidget(self.dashboard_hub)
-        self.stack.addWidget(self.studio)
+        self.stack.addWidget(QWidget())
         self.stack.addWidget(self.inventory_matrix)
         self.stack.addWidget(self.bunjang_workspace)
         self.stack.addWidget(self.band_workspace)
@@ -431,35 +477,53 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
         self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
         self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
+        self.dashboard.band_sync_ledger_requested.connect(
+            self.inventory_matrix._scan_band_sales
+        )
+        self.dashboard.band_cleanup_3d_requested.connect(
+            self.inventory_matrix._run_cleanup_band_sold_bunjang_3d
+        )
+        self.dashboard.bunjang_queue_sync_requested.connect(
+            self.bunjang_queue._sync_queue
+        )
+        self.dashboard.dashboard_refresh_requested.connect(self._refresh_all_views_now)
         self.dashboard.optimization_requested.connect(
-            lambda: self._open_workspace_tab(3, 2)
+            lambda: self._open_workspace_tab(3, 3)
         )
         self.dashboard.sku_open_requested.connect(self._open_registered_product)
-        self.dashboard.studio_requested.connect(lambda: self._select_view(1))
+        self.dashboard.studio_requested.connect(lambda: self._open_workspace_tab(3, 0))
         self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
         self.inventory_matrix.open_unified_channel_requested.connect(
             self._open_unified_inventory_channel
         )
         self.inventory_matrix.optimization_requested.connect(
-            lambda: self._open_workspace_tab(3, 2)
+            lambda: self._open_workspace_tab(3, 3)
         )
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
         self.inventory_matrix.status_message.connect(self._show_error)
-        self.studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.bunjang_intake_studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.band_intake_studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.bunjang_studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.band_studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.bunjang_queue.skus_changed.connect(self._refresh_skus_incrementally)
         self.bunjang_studio.status_message.connect(self._show_error)
         self.band_studio.status_message.connect(self._show_error)
+        self.bunjang_queue.status_message.connect(self._show_error)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
-        self.studio.status_message.connect(self._show_error)
+        self.bunjang_intake_studio.status_message.connect(self._show_error)
+        self.band_intake_studio.status_message.connect(self._show_error)
         self.optimization.status_message.connect(self._show_error)
         self.optimization.pending_count_changed.connect(self._set_optimization_pending_count)
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
-        self.studio.open_bunjang_studio_requested.connect(self._open_bunjang_studio_for_sku)
-        self.studio.open_band_studio_requested.connect(self._open_band_studio_for_sku)
+        self.bunjang_intake_studio.open_bunjang_studio_requested.connect(
+            self._open_bunjang_studio_for_sku
+        )
+        self.band_intake_studio.open_band_studio_requested.connect(
+            self._open_band_studio_for_sku
+        )
         self.cashflow.band_workspace_requested.connect(
             lambda: self._open_workspace_tab(4, 2)
         )
@@ -480,7 +544,13 @@ class MissionControlWindow(QMainWindow):
             lambda index: self._on_nested_tab_changed(4, index)
         )
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
-        for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
+        for task_view in (
+            self.bunjang_intake_studio,
+            self.band_intake_studio,
+            self.inventory_matrix,
+            self.optimization,
+            self.cashflow,
+        ):
             task_view.task_progress.connect(self._update_mini_hud_progress)
             task_view.task_finished.connect(self._clear_mini_hud_task)
         self.settings.status_message.connect(self._show_error)
@@ -532,9 +602,15 @@ class MissionControlWindow(QMainWindow):
             if hasattr(transport, "bring_to_foreground"):
                 transport.attention_callback = self.session_attention.emit
                 if prewarm_cdp:
-                    self._prewarm_thread = _SessionPrewarmTask(transport, self)
-                    self._prewarm_thread.completed.connect(self._on_prewarm_completed)
-                    self._prewarm_thread.start()
+                    self._prewarm_delay_timer = QTimer(self)
+                    self._prewarm_delay_timer.setSingleShot(True)
+                    self._prewarm_delay_timer.setInterval(4_000)
+                    self._prewarm_delay_timer.timeout.connect(
+                        lambda t=transport, rt=runtime: self._start_background_bunjang_prewarm(
+                            t, rt
+                        )
+                    )
+                    self._prewarm_delay_timer.start()
             if secure_store.get("db_backup_enabled") != "false":
                 self._db_backup_delay_timer = QTimer(self)
                 self._db_backup_delay_timer.setSingleShot(True)
@@ -659,7 +735,7 @@ class MissionControlWindow(QMainWindow):
         self.sidebar_layout.setContentsMargins(8, 14, 8, 12)
         self.sidebar_layout.setSpacing(5)
         self.nav_buttons: list[QPushButton] = []
-        self.nav_stack_indices = (0, 1, 2, 3, 4, 5)
+        self.nav_stack_indices = (0, 2, 3, 4, 5)
         self.nav_groups: list[AccordionNavGroup] = []
         band_subcategories = (
             ("밴드 작업실", 0),
@@ -679,7 +755,6 @@ class MissionControlWindow(QMainWindow):
                         0,
                         (("운영 개요", 0), ("⚠ 예외 승인함 (0)", 1)),
                     ),
-                    ("🎨 플랫폼 작업실", 1, ()),
                     (
                         "📦 통합 관리",
                         2,
@@ -828,13 +903,67 @@ class MissionControlWindow(QMainWindow):
             return self.band_workspace.currentIndex()
         return None
 
+    def _start_background_bunjang_prewarm(
+        self, transport: object, runtime: object
+    ) -> None:
+        if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
+            return
+        warm_cmd = getattr(runtime, "warm_bunjang_role_tabs", None)
+        self._prewarm_thread = _SessionPrewarmTask(
+            transport,
+            self,
+            warm_role_tabs=warm_cmd if callable(warm_cmd) else None,
+        )
+        self._prewarm_thread.completed.connect(self._on_prewarm_completed)
+        self._prewarm_thread.start()
+
+    def _refresh_all_views_now(self, *_args: object) -> None:
+        self.view_model.refresh()
+        if not self.inventory_matrix.has_running_task():
+            self.inventory_matrix._reload_bunjang_session()
+            self.inventory_matrix._refresh_band_sold_table()
+            if self.stack.currentWidget() is self.inventory_matrix:
+                self.inventory_matrix.reload()
+        if getattr(self.bunjang_intake_studio, "_initial_load_done", False):
+            self.bunjang_intake_studio.refresh()
+        if getattr(self.band_intake_studio, "_initial_load_done", False):
+            self.band_intake_studio.refresh()
+        if getattr(self.bunjang_intake_studio, "_initial_load_done", False):
+            self.bunjang_intake_studio.refresh()
+        if getattr(self.band_intake_studio, "_initial_load_done", False):
+            self.band_intake_studio.refresh()
+        if getattr(self.bunjang_studio, "_initial_load_done", False):
+            self.bunjang_studio.refresh()
+        if getattr(self.band_studio, "_initial_load_done", False):
+            self.band_studio.refresh()
+        self.bunjang_queue.refresh()
+        ts = kst_now().strftime("%H:%M:%S")
+        msg = f"전체 현황 새로고침 완료 ({ts})"
+        if hasattr(self.dashboard, "command_status_label"):
+            self.dashboard.command_status_label.setText(msg)
+        self._show_error(msg)
+
+    def _on_bunjang_studio_subtab_changed(self, subtab_index: int) -> None:
+        if subtab_index == 0:
+            self.bunjang_intake_studio.refresh()
+        elif subtab_index == 1:
+            self.bunjang_studio.refresh()
+
+    def _on_band_studio_subtab_changed(self, subtab_index: int) -> None:
+        if subtab_index == 0:
+            self.band_intake_studio.refresh()
+        elif subtab_index == 1:
+            self.band_studio.refresh()
+
     def _open_bunjang_studio_for_sku(self, sku_id: str) -> None:
         self._open_workspace_tab(3, 0)
+        self.bunjang_studio_tabs.setCurrentIndex(1)
         if sku_id:
             self.bunjang_studio.select_sku_by_id(sku_id)
 
     def _open_band_studio_for_sku(self, sku_id: str) -> None:
         self._open_workspace_tab(4, 0)
+        self.band_studio_tabs.setCurrentIndex(1)
         if sku_id:
             self.band_studio.select_sku_by_id(sku_id)
 
@@ -842,19 +971,25 @@ class MissionControlWindow(QMainWindow):
         if self.stack.currentWidget() is not self.bunjang_workspace:
             return
         if tab_index == 0:
-            self.bunjang_studio.refresh()
+            self._on_bunjang_studio_subtab_changed(
+                self.bunjang_studio_tabs.currentIndex()
+            )
         elif tab_index == 1:
-            self.inventory_matrix._reload_bunjang_session()
+            self.bunjang_queue.refresh()
         elif tab_index == 2:
-            self.optimization.refresh()
+            self.inventory_matrix._reload_bunjang_session()
         elif tab_index == 3:
+            self.optimization.refresh()
+        elif tab_index == 4:
             self.cashflow.reload()
 
     def _on_band_workspace_tab_changed(self, tab_index: int) -> None:
         if self.stack.currentWidget() is not self.band_workspace:
             return
         if tab_index == 0:
-            self.band_studio.refresh()
+            self._on_band_studio_subtab_changed(
+                self.band_studio_tabs.currentIndex()
+            )
         elif tab_index == 1:
             self.inventory_matrix._refresh_band_sold_table()
         elif tab_index == 2:
@@ -877,13 +1012,15 @@ class MissionControlWindow(QMainWindow):
         self._show_error(message)
 
     def _on_prewarm_completed(self, succeeded: bool, message: str) -> None:
-        if not succeeded:
+        if succeeded:
             self._show_error(message)
+        else:
+            logger.warning("%s", message)
 
     def _set_optimization_pending_count(self, count: int) -> None:
         if hasattr(self, "bunjang_workspace"):
             self.bunjang_workspace.setTabText(
-                2, f"📈 가격 · 노출 최적화 ({max(0, count)})"
+                3, f"📈 가격 · 노출 최적화 ({max(0, count)})"
             )
 
     def _set_exception_count(self, count: int) -> None:
@@ -908,14 +1045,15 @@ class MissionControlWindow(QMainWindow):
             self._show_error(f"{type(exc).__name__}: {exc}")
 
     def _select_view(self, index: int) -> None:
+        if index == 1:
+            self._open_workspace_tab(3, 0)
+            return
         self.stack.setCurrentIndex(index)
         snapshot = self._latest_snapshot
         if snapshot is not None and not self._bulk_work_running():
             if index == 0:
                 self._bind_dashboard_snapshot(snapshot)
             self._bind_exception_snapshot(snapshot.exceptions)
-        if index == 1 and not getattr(self.studio, "_initial_load_done", True):
-            self.studio.refresh()
         elif index == 2 and not self.inventory_matrix.has_running_task():
             self.inventory_matrix.reload()
         elif index == 3:
@@ -954,7 +1092,8 @@ class MissionControlWindow(QMainWindow):
         bunjang_task = self._bunjang_task
         cashflow = getattr(self, "cashflow", None)
         return bool(
-            self.studio.has_running_task()
+            self.bunjang_intake_studio.has_running_task()
+            or self.band_intake_studio.has_running_task()
             or self.optimization.has_running_task()
             or (cashflow is not None and cashflow.has_running_task())
             or bunjang_task is not None
@@ -1785,7 +1924,8 @@ class MissionControlWindow(QMainWindow):
             self.inventory_matrix._reload_bunjang_session()
 
     def _refresh_after_ledger_reset(self, _counts: object) -> None:
-        self.studio.refresh()
+        self.bunjang_intake_studio.refresh()
+        self.band_intake_studio.refresh()
         self.view_model.refresh()
         if not self.inventory_matrix.has_running_task():
             self.inventory_matrix._reload_bunjang_session()
@@ -1825,7 +1965,8 @@ class MissionControlWindow(QMainWindow):
         )
         if (
             not self.inventory_matrix.prepare_shutdown()
-            or self.studio.has_running_task()
+            or self.bunjang_intake_studio.has_running_task()
+            or self.band_intake_studio.has_running_task()
             or bunjang_task_running
         ):
             QMessageBox.information(
@@ -1835,6 +1976,8 @@ class MissionControlWindow(QMainWindow):
             )
             event.ignore()  # type: ignore[attr-defined]
             return
+        if self._prewarm_delay_timer is not None:
+            self._prewarm_delay_timer.stop()
         if self._db_backup_delay_timer is not None:
             self._db_backup_delay_timer.stop()
         if self._login_status_task is not None and self._login_status_task.isRunning():
@@ -2138,7 +2281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     application.setStyleSheet(DARK_MONOCHROME_QSS)
     window = MultiStoreShellWindow(
         master_storage=storage,
-        prewarm_cdp=False,
+        prewarm_cdp=not args.smoke_test,
     )
     window.show()
     if args.smoke_test:

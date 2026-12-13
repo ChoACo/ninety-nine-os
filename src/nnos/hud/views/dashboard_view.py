@@ -107,6 +107,10 @@ class DashboardView(QWidget):
     bunjang_sync_sold_requested = pyqtSignal(arguments=())
     bunjang_diagnose_requested = pyqtSignal(arguments=())
     bunjang_apply_dirty_requested = pyqtSignal(arguments=())
+    band_sync_ledger_requested = pyqtSignal(arguments=())
+    band_cleanup_3d_requested = pyqtSignal(arguments=())
+    bunjang_queue_sync_requested = pyqtSignal(arguments=())
+    dashboard_refresh_requested = pyqtSignal(arguments=())
     optimization_requested = pyqtSignal(arguments=())
     sku_open_requested = pyqtSignal(str, arguments=())
     studio_requested = pyqtSignal(arguments=())
@@ -251,33 +255,62 @@ class DashboardView(QWidget):
         style_surface_card(operations)
         operations_layout = QVBoxLayout(operations)
         operations_layout.setContentsMargins(12, 8, 12, 8)
-        operations_layout.addWidget(
-            style_section_title(QLabel("번개 원클릭 운영 커맨드"))
+        ops_header = QHBoxLayout()
+        ops_header.addWidget(
+            style_section_title(QLabel("플랫폼 통합 원클릭 운영 커맨드 (번개장터 · 네이버밴드)"))
         )
+        ops_header.addStretch(1)
+        self.command_status_label = style_caption(QLabel("대기 중"))
+        ops_header.addWidget(self.command_status_label)
+        operations_layout.addLayout(ops_header)
+
         buttons = QHBoxLayout()
-        self.bunjang_sync_list_button = QPushButton("🔄 번개 리스트 동기화")
-        self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화")
-        self.bunjang_diagnose_button = QPushButton("🔍 전체 가격·노출 진단")
-        self.bunjang_apply_dirty_button = QPushButton("🚀 미반영 전체 반영")
+        self.bunjang_sync_list_button = QPushButton("🔄 번장 재고 동기화")
+        self.bunjang_sync_sold_button = QPushButton("🧾 번장 판매완료 동기화")
+        self.bunjang_apply_dirty_button = QPushButton("🚀 번장 미반영 전체 반영")
         self.bunjang_apply_dirty_button.setProperty("variant", "primary")
+        self.bunjang_diagnose_button = QPushButton("🔍 번장 가격·노출 진단")
         self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
         self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
-        self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
         self.bunjang_apply_dirty_button.clicked.connect(self.bunjang_apply_dirty_requested.emit)
+        self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
         for button in (
             self.bunjang_sync_list_button,
             self.bunjang_sync_sold_button,
-            self.bunjang_diagnose_button,
             self.bunjang_apply_dirty_button,
+            self.bunjang_diagnose_button,
         ):
             buttons.addWidget(button)
+        operations_layout.addLayout(buttons)
+
+        band_buttons = QHBoxLayout()
+        self.band_sync_ledger_button = QPushButton("🟢 밴드 원장 최신화 (계정1+2)")
+        self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리")
+        self.bunjang_queue_sync_button = QPushButton("⏳ 번장 등록 대기열 대조")
+        self.dashboard_refresh_button = QPushButton("🔄 전체 새로고침")
+        self.dashboard_refresh_button.setProperty("variant", "subtle")
+        self.band_sync_ledger_button.clicked.connect(self.band_sync_ledger_requested.emit)
+        self.band_cleanup_3d_button.clicked.connect(self.band_cleanup_3d_requested.emit)
+        self.bunjang_queue_sync_button.clicked.connect(self.bunjang_queue_sync_requested.emit)
+        self.dashboard_refresh_button.clicked.connect(self.dashboard_refresh_requested.emit)
+        for button in (
+            self.band_sync_ledger_button,
+            self.band_cleanup_3d_button,
+            self.bunjang_queue_sync_button,
+            self.dashboard_refresh_button,
+        ):
+            band_buttons.addWidget(button)
+        operations_layout.addLayout(band_buttons)
+
         self.operation_buttons = (
             self.bunjang_sync_list_button,
             self.bunjang_sync_sold_button,
-            self.bunjang_diagnose_button,
             self.bunjang_apply_dirty_button,
+            self.bunjang_diagnose_button,
+            self.band_sync_ledger_button,
+            self.band_cleanup_3d_button,
+            self.bunjang_queue_sync_button,
         )
-        operations_layout.addLayout(buttons)
         auto_sync_row = QHBoxLayout()
         self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화 (꺼짐)")
         self.auto_sync_toggle.setChecked(False)

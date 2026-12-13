@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from PyQt6.QtCore import QSize, Qt
@@ -98,7 +99,7 @@ class SoldReconcileTabMixin:
         filter_bar.addWidget(self.sold_reconcile_select_all_checkbox)
         self.sold_reconcile_refresh_button = QPushButton("🔄 새로고침")
         self.sold_reconcile_refresh_button.clicked.connect(
-            self._reload_sold_reconcile_tab
+            self._on_sold_reconcile_refresh_clicked
         )
         filter_bar.addWidget(self.sold_reconcile_refresh_button)
         layout.addLayout(filter_bar)
@@ -213,7 +214,13 @@ class SoldReconcileTabMixin:
         """Return the deduplicated union of terminal SKUs and Bunjang-hidden SKUs."""
         return self._repo.list_sold_reconcile_rows()
 
-    def _reload_sold_reconcile_tab(self) -> None:
+    def _on_sold_reconcile_refresh_clicked(self, *_args: object) -> None:
+        self._reload_sold_reconcile_tab()
+        ts = datetime.now().strftime("%H:%M:%S")
+        count = len(getattr(self, "_sold_reconcile_all_rows", ()))
+        self.status_message.emit(f"판매완료·숨김 대조 새로고침 완료 · {count:,}건 ({ts})")
+
+    def _reload_sold_reconcile_tab(self, *_args: object) -> None:
         try:
             self._sold_reconcile_all_rows = self._query_sold_reconcile_rows()
             self._update_sold_reconcile_summary()

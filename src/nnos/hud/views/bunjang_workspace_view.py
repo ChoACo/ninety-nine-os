@@ -10,7 +10,7 @@ class BunjangWorkspaceView(QTabWidget):
 
     def __init__(
         self,
-        operations_panel: QWidget,
+        operations_panel: QWidget | None,
         inventory_panel: QWidget,
         optimization_view: QWidget,
         cashflow_view: QWidget,
@@ -30,10 +30,11 @@ class BunjangWorkspaceView(QTabWidget):
         layout = QVBoxLayout(listing_page)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
-        operations_panel.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
-        )
-        layout.addWidget(operations_panel)
+        if operations_panel is not None:
+            operations_panel.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
+            )
+            layout.addWidget(operations_panel)
         layout.addWidget(inventory_panel, 1)
         inventory_panel.setVisible(True)
 

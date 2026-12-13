@@ -150,7 +150,7 @@ class BandSessionTabMixin:
         self.band_settlement_button.clicked.connect(self._show_band_settlement)
         controls.addWidget(self.band_settlement_button)
         self.band_refresh_button = QPushButton("🔄 새로고침")
-        self.band_refresh_button.clicked.connect(self._refresh_band_sold_table)
+        self.band_refresh_button.clicked.connect(self._on_band_refresh_clicked)
         controls.addWidget(self.band_refresh_button)
         self.band_permission_status_label = style_caption(QLabel(""))
         self.band_permission_status_label.setVisible(damine_only)
@@ -385,7 +385,13 @@ class BandSessionTabMixin:
         normalized["is_sold"] = True
         return normalized
 
-    def _refresh_band_sold_table(self) -> None:
+    def _on_band_refresh_clicked(self, *_args: object) -> None:
+        self._refresh_band_sold_table()
+        ts = datetime.now().strftime("%H:%M:%S")
+        count = len(getattr(self, "_band_scan_rows", ()))
+        self.status_message.emit(f"밴드 30일 게시물 새로고침 완료 · {count:,}건 ({ts})")
+
+    def _refresh_band_sold_table(self, *_args: object) -> None:
         """Reload standalone 1st-class Band ledger posts joined with 1:1 cross-channel links."""
         from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
         from nnos.ledger.band_ledger_repo import BandLedgerRepository

@@ -162,7 +162,7 @@ class BunjangStudioView(QWidget):
         )
         self.refresh_button = QPushButton("🔄 새로고침")
         set_button_variant(self.refresh_button, "subtle")
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
         header_layout = header.layout()
         if header_layout is not None:
             header_layout.addWidget(self.refresh_button)
@@ -392,6 +392,14 @@ class BunjangStudioView(QWidget):
         return panel
 
     # -------------------------------------------------------------- loading
+    def _on_refresh_clicked(self, *_args: object) -> None:
+        self._brand_sold_stats_loaded = False
+        self.refresh()
+        ts = datetime.now().strftime("%H:%M:%S")
+        msg = f"번장 작업실 새로고침 완료 · 대기 {len(self._skus):,}벌 ({ts})"
+        self.progress_label.setText(msg)
+        self.status_message.emit(msg)
+
     def refresh(self, *_args: object) -> None:
         """Reload Bunjang-unregistered drafts while preserving selection."""
         self._initial_load_done = True

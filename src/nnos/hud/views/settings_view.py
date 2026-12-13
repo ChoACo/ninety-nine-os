@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
@@ -608,8 +609,14 @@ class SettingsView(QWidget):
             if label is not None:
                 label.setText(text)
 
-    def _refresh_login_statuses(self) -> None:
-        self.apply_login_statuses(self.collect_login_statuses())
+    def _refresh_login_statuses(self, *_args: object) -> None:
+        self.refresh_login_status_button.setEnabled(False)
+        try:
+            self.apply_login_statuses(self.collect_login_statuses())
+            ts = datetime.now().strftime("%H:%M:%S")
+            self.status_message.emit(f"채널 로그인 상태 새로고침 완료 ({ts})")
+        finally:
+            self.refresh_login_status_button.setEnabled(True)
 
     def _save_chrome_background_mode(self, enabled: bool) -> None:
         try:

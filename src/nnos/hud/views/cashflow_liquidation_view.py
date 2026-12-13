@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import datetime
 
 from PyQt6.QtCore import QDate, QSize, Qt, QThread, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -331,7 +332,7 @@ class CashflowLiquidationView(QWidget):
         row.addStretch(1)
         self.refresh_button = QPushButton("🔄 새로고침")
         self.refresh_button.setFixedHeight(32)
-        self.refresh_button.clicked.connect(self.reload)
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
         row.addWidget(self.refresh_button)
         return row
 
@@ -624,7 +625,12 @@ class CashflowLiquidationView(QWidget):
         self.reload()
 
     # -------------------------------------------------------------- loading
-    def reload(self, *, sync: bool = False) -> None:
+    def _on_refresh_clicked(self, *_args: object) -> None:
+        self.reload()
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.status_message.emit(f"급매 · 복구 후보 새로고침 요청 ({ts})")
+
+    def reload(self, *_args: object, sync: bool = False) -> None:
         if self.has_running_task():
             return
         request = (self._preset, self.current_policy())
