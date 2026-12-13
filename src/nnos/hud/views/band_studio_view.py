@@ -39,6 +39,16 @@ from nnos.hud.views.channel_studio_shared import (
     load_sku_thumbnail,
     progress_callback,
 )
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    set_badge_tint,
+    set_button_variant,
+    style_caption,
+    style_metric_value,
+    style_surface_card,
+)
 from nnos.intelligence.band_channel_recommender import (
     BandChannelRecommender,
     ChannelRecommendation,
@@ -138,21 +148,17 @@ class BandStudioView(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
 
-        header = QHBoxLayout()
-        title = QLabel("🎨 밴드 작업실")
-        title.setStyleSheet("font-size: 17px; font-weight: 800;")
-        header.addWidget(title)
-        subtitle = QLabel("네이버밴드 전용 시작가 · 간결 문구 · 단독 예약")
-        subtitle.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        header.addWidget(subtitle)
-        header.addStretch(1)
+        header = make_page_header(
+            "🎨 밴드 작업실", "네이버밴드 전용 시작가 · 간결 문구 · 단독 예약"
+        )
         self.refresh_button = QPushButton("🔄 새로고침")
+        set_button_variant(self.refresh_button, "subtle")
         self.refresh_button.clicked.connect(self.refresh)
-        header.addWidget(self.refresh_button)
-        root.addLayout(header)
+        header.layout().addWidget(self.refresh_button)
+        root.addWidget(header)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -162,13 +168,13 @@ class BandStudioView(QWidget):
         splitter.setStretchFactor(1, 5)
         root.addWidget(splitter, 1)
 
-        self.progress_label = QLabel("대기 중")
-        self.progress_label.setStyleSheet(f"color: {MUTED};")
+        self.progress_label = style_caption(QLabel("대기 중"))
         root.addWidget(self.progress_label)
 
     def _build_inventory_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         panel.setMinimumWidth(320)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -176,8 +182,7 @@ class BandStudioView(QWidget):
         heading = QHBoxLayout()
         heading.addWidget(QLabel("🟢 밴드 발행 대기"))
         heading.addStretch(1)
-        self.count_label = QLabel("0벌")
-        self.count_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.count_label = style_caption(QLabel("0벌"))
         heading.addWidget(self.count_label)
         layout.addLayout(heading)
         self.search_input = QLineEdit()
@@ -199,25 +204,20 @@ class BandStudioView(QWidget):
     def _build_editor_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(7)
 
-        self.selection_label = QLabel("상품을 선택하세요")
-        self.selection_label.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self.selection_label = style_metric_value(QLabel("상품을 선택하세요"))
         outer.addWidget(self.selection_label)
         self.recommendation_badge = QLabel("채널 추천 · 상품 선택 필요")
         self.recommendation_badge.setWordWrap(True)
-        self.recommendation_badge.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.recommendation_badge.setProperty("role", "badge")
         outer.addWidget(self.recommendation_badge)
         self.band_evidence_label = QLabel("실거래 기반 추천 · 상품 선택 필요")
         self.band_evidence_label.setWordWrap(True)
-        self.band_evidence_label.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; "
-            "background: #20362d; color: #c6f3d5; }"
-        )
+        set_badge_tint(self.band_evidence_label, SUCCESS)
         outer.addWidget(self.band_evidence_label)
 
         scroll = QScrollArea()
@@ -468,10 +468,7 @@ class BandStudioView(QWidget):
             if recommendation.kind == ChannelRecommendationKind.BAND_DIRECT
             else MUTED
         )
-        self.recommendation_badge.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; "
-            f"background: #25252a; color: {tone}; }}"
-        )
+        set_badge_tint(self.recommendation_badge, tone)
         self.band_price_input.setValue(
             sku.band_list_price_krw or sku.base_list_price_krw
         )

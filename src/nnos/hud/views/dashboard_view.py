@@ -25,6 +25,16 @@ from nnos.hud.viewmodels.mission_control_vm import (
     ActionSkuSnapshot,
     MissionControlSnapshot,
 )
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    set_list_action,
+    style_caption,
+    style_metric_value,
+    style_section_title,
+    style_surface_card,
+)
 
 
 class _ClickableLabel(QLabel):
@@ -104,11 +114,9 @@ class DashboardView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(10)
-        heading = QLabel("관제 대시보드 v2 · 운영 현황")
-        heading.setStyleSheet("font-size: 20px; font-weight: 700;")
-        root.addWidget(heading)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("관제 대시보드 v2 · 운영 현황"))
 
         cards = QGridLayout()
         cards.setSpacing(8)
@@ -126,19 +134,18 @@ class DashboardView(QWidget):
         for index, (key, title) in enumerate(kpi_names):
             card = QFrame()
             card.setObjectName("card")
+            style_surface_card(card, "kpiCard")
             layout = QVBoxLayout(card)
             layout.setContentsMargins(12, 9, 12, 9)
-            label = QLabel(title)
-            label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            label = style_caption(QLabel(title))
             value: QLabel = (
                 _ClickableLabel("—")
                 if key in {"optimization", "workshop"}
                 else QLabel("—")
             )
-            value.setStyleSheet("font-size: 23px; font-weight: 750; color: #F4F5F7;")
+            style_metric_value(value)
             value.setWordWrap(True)
-            supporting = QLabel("—")
-            supporting.setStyleSheet("font-size: 12px; color: #9CA3AF;")
+            supporting = style_caption(QLabel("—"))
             supporting.setWordWrap(True)
             layout.addWidget(label)
             layout.addWidget(value)
@@ -159,10 +166,12 @@ class DashboardView(QWidget):
 
         warehouse_card = QFrame()
         warehouse_card.setObjectName("card")
+        style_surface_card(warehouse_card, "toolbarCard")
         warehouse_layout = QHBoxLayout(warehouse_card)
         warehouse_layout.setContentsMargins(12, 8, 12, 8)
-        self.market_warehouse_summary = QLabel("🌐 시세 DB: 누적 0건 (판매완료 0건)")
-        self.market_warehouse_summary.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.market_warehouse_summary = style_section_title(
+            QLabel("🌐 시세 DB: 누적 0건 (판매완료 0건)")
+        )
         warehouse_layout.addWidget(self.market_warehouse_summary, 1)
         self.market_harvest_button = QPushButton("📥 우리 상점 브랜드 시세 DB 보강")
         self.market_harvest_button.clicked.connect(self.market_harvest_requested.emit)
@@ -175,13 +184,19 @@ class DashboardView(QWidget):
 
         self.portfolio_frame = QFrame()
         self.portfolio_frame.setObjectName("card")
+        style_surface_card(self.portfolio_frame)
         portfolio_layout = QVBoxLayout(self.portfolio_frame)
         portfolio_layout.setContentsMargins(12, 8, 12, 8)
-        portfolio_layout.addWidget(QLabel("3-Tier 재고 포트폴리오 · 건수 / 평가액 비율"))
+        portfolio_layout.addWidget(
+            style_section_title(
+                QLabel("3-Tier 재고 포트폴리오 · 건수 / 평가액 비율")
+            )
+        )
         self.portfolio_bar = _PortfolioStackBar()
         portfolio_layout.addWidget(self.portfolio_bar)
-        self.portfolio_label = QLabel("비주류 0건 · 주류 0건 · 고가 0건")
-        self.portfolio_label.setStyleSheet("font-size: 12px; color: #9CA3AF;")
+        self.portfolio_label = style_caption(
+            QLabel("비주류 0건 · 주류 0건 · 고가 0건")
+        )
         portfolio_layout.addWidget(self.portfolio_label)
         root.addWidget(self.portfolio_frame)
 
@@ -202,10 +217,13 @@ class DashboardView(QWidget):
 
         self.checkpoint_frame = QFrame()
         self.checkpoint_frame.setObjectName("card")
+        style_surface_card(self.checkpoint_frame)
         runbook_layout = QVBoxLayout(self.checkpoint_frame)
         runbook_layout.setContentsMargins(12, 8, 12, 8)
         runbook_header = QHBoxLayout()
-        runbook_header.addWidget(QLabel("일일 자동 운영 체크포인트"))
+        runbook_header.addWidget(
+            style_section_title(QLabel("일일 자동 운영 체크포인트"))
+        )
         runbook_header.addStretch(1)
         self.catchup_button = QPushButton("지금 캐치업 실행")
         self.catchup_button.setProperty("variant", "primary")
@@ -229,9 +247,12 @@ class DashboardView(QWidget):
         operations = QFrame()
         self.bunjang_operations_panel = operations
         operations.setObjectName("card")
+        style_surface_card(operations)
         operations_layout = QVBoxLayout(operations)
         operations_layout.setContentsMargins(12, 8, 12, 8)
-        operations_layout.addWidget(QLabel("번개 원클릭 운영 커맨드"))
+        operations_layout.addWidget(
+            style_section_title(QLabel("번개 원클릭 운영 커맨드"))
+        )
         buttons = QHBoxLayout()
         self.bunjang_sync_list_button = QPushButton("🔄 번개 리스트 동기화")
         self.bunjang_sync_sold_button = QPushButton("🔄 번개 판매 동기화")
@@ -275,8 +296,9 @@ class DashboardView(QWidget):
         self.auto_sync_interval.setCurrentIndex(1)
         self.auto_sync_interval.setEnabled(False)
         auto_sync_row.addWidget(self.auto_sync_interval)
-        self.auto_sync_status = QLabel("마지막 자동 동기화 — · 다음 예정 —")
-        self.auto_sync_status.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.auto_sync_status = style_caption(
+            QLabel("마지막 자동 동기화 — · 다음 예정 —")
+        )
         auto_sync_row.addWidget(self.auto_sync_status, 1)
         operations_layout.addLayout(auto_sync_row)
         # Compatibility-only controls: synchronization is manual-only.
@@ -321,11 +343,12 @@ class DashboardView(QWidget):
     def _action_list(self, title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
         frame = QFrame()
         frame.setObjectName("card")
+        style_surface_card(frame)
         frame.setMinimumHeight(230)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(2)
-        layout.addWidget(QLabel(title))
+        layout.addWidget(style_section_title(QLabel(title)))
         buttons: list[QPushButton] = []
         for _ in range(5):
             button = QPushButton("데이터 없음")
@@ -336,9 +359,7 @@ class DashboardView(QWidget):
                 )
             )
             button.setMinimumHeight(44)
-            button.setStyleSheet(
-                "text-align: left; font-size: 11px; padding: 4px 8px;"
-            )
+            set_list_action(button)
             layout.addWidget(button)
             buttons.append(button)
         return frame, layout, buttons
@@ -453,7 +474,7 @@ class DashboardView(QWidget):
                 f"{brand_title}\n₩{item.price_krw:,} · {activity} · "
                 f"경과 {item.age_days}일"
             )
-            button.setStyleSheet("text-align: left; font-size: 11px; padding: 4px 8px;")
+            set_list_action(button)
             button.setMinimumHeight(44)
             button.setToolTip(f"{brand_title} · PID {item.pid or '—'}")
             button.setProperty("sku_id", item.sku_id)

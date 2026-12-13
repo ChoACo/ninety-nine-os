@@ -67,23 +67,6 @@ class AccordionNavGroup(QWidget):
         self.animation.setDuration(180)
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.animation.finished.connect(self._on_animation_finished)
-        self.setStyleSheet(
-            "QPushButton[accordionHeader='true'] {"
-            " text-align: left; padding: 0 8px; border-radius: 5px;"
-            "}"
-            "QPushButton[subNavButton='true'] {"
-            " text-align: left; padding: 0 8px 0 12px; border: none;"
-            " border-left: 2px solid transparent; border-radius: 0 5px 5px 0;"
-            " color: #A8AFBC; background: transparent;"
-            "}"
-            "QPushButton[subNavButton='true']:hover {"
-            " color: #F4F5F7; background: #1A1E26;"
-            "}"
-            "QPushButton[subNavActive='true'] {"
-            " color: #F4F5F7; background: #202630;"
-            " border-left: 2px solid #60A5FA; font-weight: 700;"
-            "}"
-        )
         self._refresh_header()
 
     @property

@@ -32,8 +32,19 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.hud.session_error_prompt import prompt_open_failed_session
-from nnos.hud.theme import DARK_MONOCHROME_QSS, ERROR, GOLD, MUTED, SUCCESS
+from nnos.hud.theme import DARK_MONOCHROME_QSS
 from nnos.hud.thumbnail_cache import thumbnail_icon_cache
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    apply_unified_table_style,
+    make_page_header,
+    set_button_variant,
+    set_label_tone,
+    style_caption,
+    style_metric_value,
+    style_surface_card,
+)
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
 from nnos.services.cashflow_service import (
@@ -180,18 +191,13 @@ class CashflowLiquidationView(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(9)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
 
-        header = QHBoxLayout()
-        title = QLabel("급매 현금화")
-        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #F4F5F7;")
-        header.addWidget(title)
-        header.addStretch(1)
-        self.status_label = QLabel("대기")
-        self.status_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        header.addWidget(self.status_label)
-        root.addLayout(header)
+        header = make_page_header("급매 현금화")
+        self.status_label = style_caption(QLabel("대기"))
+        header.layout().addWidget(self.status_label)
+        root.addWidget(header)
 
         self.sub_tabs = QTabWidget()
         self.sub_tabs.addTab(self._build_bunjang_tab(), "⚡ 번개장터 급매")
@@ -238,6 +244,7 @@ class CashflowLiquidationView(QWidget):
     def _build_bunjang_policy_bar(self) -> QWidget:
         card = QFrame()
         card.setObjectName("card")
+        style_surface_card(card, "toolbarCard")
         row = QHBoxLayout(card)
         row.setContentsMargins(12, 8, 12, 8)
         row.setSpacing(8)
@@ -258,6 +265,7 @@ class CashflowLiquidationView(QWidget):
     def _build_band_toolbar(self) -> QWidget:
         card = QFrame()
         card.setObjectName("card")
+        style_surface_card(card, "toolbarCard")
         row = QHBoxLayout(card)
         row.setContentsMargins(10, 6, 10, 6)
         row.setSpacing(8)
@@ -272,7 +280,7 @@ class CashflowLiquidationView(QWidget):
         self.band_include_unlisted.toggled.connect(self._apply_band_candidate_filter)
         row.addWidget(self.band_include_unlisted)
         round_info = QLabel("1회차 최대 60건 · 계정1 30 + 계정2 30")
-        round_info.setStyleSheet(f"color: {MUTED};")
+        round_info.setProperty("role", "caption")
         row.addWidget(round_info)
         row.addStretch(1)
         self.band_select_all_button = QPushButton("전체 선택")
@@ -364,6 +372,7 @@ class CashflowLiquidationView(QWidget):
     def _build_band_learning_row(self) -> QWidget:
         card = QFrame()
         card.setObjectName("card")
+        style_surface_card(card, "toolbarCard")
         row = QHBoxLayout(card)
         row.setContentsMargins(9, 6, 9, 6)
         row.setSpacing(8)
@@ -372,9 +381,7 @@ class CashflowLiquidationView(QWidget):
         )
         self.band_reconcile_button = self.band_match_button
         self.band_match_button.setFixedHeight(36)
-        self.band_match_button.setStyleSheet(
-            f"background-color: {ERROR}; color: #FFF7F7; font-weight: 800; padding: 0 10px;"
-        )
+        set_button_variant(self.band_match_button, "danger")
         self.band_match_button.clicked.connect(self._run_band_match_scan)
         row.addWidget(self.band_match_button)
         self.band_learning_button = QPushButton(
@@ -394,8 +401,7 @@ class CashflowLiquidationView(QWidget):
             lambda: self.run_band_daily_sync_and_learn(manual=True)
         )
         row.addWidget(self.band_daily_button)
-        self.band_daily_badge = QLabel("최근 완료: 기록 없음")
-        self.band_daily_badge.setStyleSheet(f"color: {MUTED}; font-size: 10px;")
+        self.band_daily_badge = style_caption(QLabel("최근 완료: 기록 없음"))
         row.addWidget(self.band_daily_badge)
         row.addStretch(1)
         self._refresh_band_daily_badge()
@@ -473,6 +479,7 @@ class CashflowLiquidationView(QWidget):
         }.items():
             self.table.setColumnWidth(column, width)
         self.table.setColumnHidden(_COL_COST, True)
+        apply_unified_table_style(self.table, with_thumbnails=True)
         self.table.cellChanged.connect(self._on_cell_changed)
         return self.table
 
@@ -517,18 +524,19 @@ class CashflowLiquidationView(QWidget):
             9: 125,
         }.items():
             self.band_table.setColumnWidth(column, width)
+        apply_unified_table_style(self.band_table, with_thumbnails=True)
         self.band_table.cellChanged.connect(self._on_band_cell_changed)
         return self.band_table
 
     def _build_action_bar(self, channel: str) -> QWidget:
         card = QFrame()
         card.setObjectName("card")
+        style_surface_card(card, "toolbarCard")
         bar = QHBoxLayout(card)
         bar.setContentsMargins(10, 8, 10, 8)
         bar.setSpacing(8)
 
-        action_label = QLabel("대기")
-        action_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        action_label = style_caption(QLabel("대기"))
         bar.addWidget(action_label)
         progress = QProgressBar()
         progress.setRange(0, 100)
@@ -573,20 +581,17 @@ class CashflowLiquidationView(QWidget):
 
     @staticmethod
     def _field_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        return label
+        return style_caption(QLabel(text))
 
     def _kpi_card(self, title: str) -> tuple[QFrame, QLabel]:
         card = QFrame()
         card.setObjectName("card")
+        style_surface_card(card, "kpiCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(2)
-        caption = QLabel(title)
-        caption.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        value = QLabel("-")
-        value.setStyleSheet(f"color: {SUCCESS}; font-size: 20px; font-weight: 800;")
+        caption = style_caption(QLabel(title))
+        value = style_metric_value(QLabel("-"))
         layout.addWidget(caption)
         layout.addWidget(value)
         return card, value
@@ -907,14 +912,13 @@ class CashflowLiquidationView(QWidget):
         self.kpi_target_value.setText(f"{len(candidates):,}건")
         self.kpi_cash_value.setText(f"₩{cash:,}")
         self.kpi_profit_value.setText(f"₩{sum(profits):,}" if profits else "-")
-        self.kpi_profit_value.setStyleSheet(
-            f"color: {SUCCESS if sum(profits) >= 0 else ERROR}; "
-            "font-size: 20px; font-weight: 800;"
+        set_label_tone(
+            self.kpi_profit_value,
+            "positive" if sum(profits) >= 0 else "negative",
         )
         self.kpi_liquidity_value.setText(f"{liquidity:.1f}")
-        self.kpi_cash_value.setStyleSheet(
-            f"color: {SUCCESS if cash else GOLD}; "
-            "font-size: 20px; font-weight: 800;"
+        set_label_tone(
+            self.kpi_cash_value, "positive" if cash else "warning"
         )
         band_items = self.selected_band_candidates()
         batch = band_items[:60]

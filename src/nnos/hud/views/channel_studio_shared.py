@@ -20,52 +20,53 @@ from PyQt6.QtWidgets import (
 from nnos.domain.entities import Sku, SkuMedia
 from nnos.domain.enums import MediaRole
 from nnos.domain.media_order import effective_media
+from nnos.hud.theme import BORDER, ELEVATED, FOREGROUND, MUTED, SUCCESS, SURFACE
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
 from nnos.ledger.sku_repo import SkuRepository
 
 ProgressLabel = Callable[[str], None]
 StudioOperation = Callable[[ProgressLabel], object]
 
-CHANNEL_CARD_QSS = """
-QListWidget#channelSkuList {
-    background-color: #121212;
+CHANNEL_CARD_QSS = f"""
+QListWidget#channelSkuList {{
+    background-color: {SURFACE};
     border: 0;
-}
-QListWidget#channelSkuList::item {
+}}
+QListWidget#channelSkuList::item {{
     background: transparent;
     border: 0;
     padding: 0;
-}
-QFrame#channelSkuCard {
-    background-color: #1a1a1d;
-    border: 1px solid #29292d;
-    border-radius: 9px;
-}
-QFrame#channelSkuCard[selected="true"] {
-    background-color: #26262b;
-    border: 1px solid #85858f;
-}
-QLabel#channelSkuThumbnail {
+}}
+QFrame#channelSkuCard {{
+    background-color: {SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+QFrame#channelSkuCard[selected="true"] {{
+    background-color: {ELEVATED};
+    border: 1px solid {SUCCESS};
+}}
+QLabel#channelSkuThumbnail {{
     background: transparent;
     border: 0;
-}
-QLabel#channelSkuTitle {
-    color: #f4f4f5;
+}}
+QLabel#channelSkuTitle {{
+    color: {FOREGROUND};
     font-size: 13px;
     font-weight: 600;
-}
-QLabel#channelSkuPrice {
-    color: #b8b8c0;
+}}
+QLabel#channelSkuPrice {{
+    color: {MUTED};
     font-size: 11px;
-}
-QLabel#channelSkuBadge {
-    color: #c6f3d5;
-    background-color: #20362d;
-    border: 1px solid #2c4a3c;
+}}
+QLabel#channelSkuBadge {{
+    color: {SUCCESS};
+    background-color: {ELEVATED};
+    border: 1px solid {BORDER};
     border-radius: 8px;
     padding: 1px 6px;
     font-size: 10px;
-}
+}}
 """
 
 

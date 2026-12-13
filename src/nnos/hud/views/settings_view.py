@@ -27,6 +27,12 @@ from PyQt6.QtWidgets import (
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore
 from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    style_surface_card,
+)
 
 LoginCommand = Callable[[str, str], str]
 LedgerResetCommand = Callable[[], dict[str, int]]
@@ -77,13 +83,15 @@ class SettingsView(QWidget):
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         root = QVBoxLayout(content)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("설정"))
         outer.addWidget(self.scroll_area)
         self.scroll_area.setWidget(content)
 
         key_card = QFrame()
         key_card.setObjectName("card")
+        style_surface_card(key_card)
         key_layout = QVBoxLayout(key_card)
         key_layout.addWidget(QLabel("OpenRouter API 키"))
         key_row = QHBoxLayout()
@@ -123,6 +131,7 @@ class SettingsView(QWidget):
 
         login_card = QFrame()
         login_card.setObjectName("card")
+        style_surface_card(login_card)
         login_layout = QVBoxLayout(login_card)
         login_header = QHBoxLayout()
         login_header.addWidget(QLabel("채널별 전용 Chrome 로그인"), 1)
@@ -154,6 +163,7 @@ class SettingsView(QWidget):
 
         config_card = QFrame()
         config_card.setObjectName("card")
+        style_surface_card(config_card)
         config_layout = QVBoxLayout(config_card)
         config_layout.addWidget(QLabel("네이버밴드 가격표 · 명품 브랜드"))
         form = QFormLayout()
@@ -177,6 +187,7 @@ class SettingsView(QWidget):
 
         studio_card = QFrame()
         studio_card.setObjectName("card")
+        style_surface_card(studio_card)
         studio_layout = QFormLayout(studio_card)
         self.studio_background_combo = QComboBox()
         for label, value in (
@@ -203,6 +214,7 @@ class SettingsView(QWidget):
 
         storage_card = QFrame()
         storage_card.setObjectName("card")
+        style_surface_card(storage_card)
         storage_layout = QVBoxLayout(storage_card)
         storage_paths = QFormLayout()
         self.model_cache_path = QLabel(str(storage.model_cache_root))
@@ -232,6 +244,7 @@ class SettingsView(QWidget):
 
         backup_card = QFrame()
         backup_card.setObjectName("card")
+        style_surface_card(backup_card)
         backup_layout = QVBoxLayout(backup_card)
         backup_layout.addWidget(QLabel("원장 DB 자동 백업 (Google Drive)"))
         self.db_backup_enabled_checkbox = QCheckBox("일일 자동 백업 사용")
@@ -277,6 +290,7 @@ class SettingsView(QWidget):
 
         data_card = QFrame()
         data_card.setObjectName("card")
+        style_surface_card(data_card)
         data_layout = QVBoxLayout(data_card)
         data_layout.addWidget(QLabel("데이터 유틸리티"))
         self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기")
@@ -293,10 +307,7 @@ class SettingsView(QWidget):
 
         danger_card = QFrame()
         danger_card.setObjectName("dangerZone")
-        danger_card.setStyleSheet(
-            "QFrame#dangerZone { background: #1B1417; border: 1px solid #7F1D1D; "
-            "border-radius: 10px; }"
-        )
+        danger_card.setProperty("role", "dangerCard")
         danger_layout = QVBoxLayout(danger_card)
         danger_layout.addWidget(QLabel("위험 구역 · 실행 후 복구할 수 없습니다"))
         self.clear_ai_caches_button = QPushButton("🧹 전체 AI 캐시 초기화")

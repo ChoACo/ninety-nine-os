@@ -24,6 +24,7 @@ from nnos.channels.band.shell_band.band_winner_mention import (
     build_winner_mention_targets,
     format_winner_mention_comment,
 )
+from nnos.hud.widgets.design_system import PAGE_MARGINS, apply_unified_table_style
 
 
 class WinnerMentionPreviewDialog(QDialog):
@@ -54,6 +55,7 @@ class WinnerMentionPreviewDialog(QDialog):
         self.preview_table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers
         )
+        apply_unified_table_style(self.preview_table)
         self.preview_table.horizontalHeader().setStretchLastSection(True)
         for row_index, target in enumerate(self.targets):
             values = (
@@ -158,7 +160,7 @@ class BandWorkspaceView(QTabWidget):
         if is_damine:
             permission_page = QWidget()
             layout = QVBoxLayout(permission_page)
-            layout.setContentsMargins(20, 16, 20, 16)
+            layout.setContentsMargins(*PAGE_MARGINS)
             guard = QLabel(
                 "다미네 계정 1 리더 전용 · 21:00 댓글 마감 / 21:30 댓글 열기 상태와 "
                 "수동 실행을 관리합니다."

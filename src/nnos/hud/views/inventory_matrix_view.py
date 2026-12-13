@@ -41,6 +41,12 @@ from nnos.hud.views.inventory_matrix_models import (
     _MatrixTask,
 )
 from nnos.hud.views.inventory_matrix_reconcile_tab import SoldReconcileTabMixin
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    apply_unified_table_style,
+    make_page_header,
+)
 from nnos.intelligence.band_channel_recommender import BandChannelRecommender
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import (
@@ -100,11 +106,9 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(8)
-        title = QLabel("상품 통합 관리")
-        title.setStyleSheet("font-size: 20px; font-weight: 700; color: #f4f4f5;")
-        root.addWidget(title)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("상품 통합 관리"))
 
         self.session_tabs = QTabWidget()
         self.session_tabs.addTab(self._build_all_session_tab(), "📦 전체 통합 관리")
@@ -189,6 +193,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.table = QTableView()
         self.table.setModel(self.proxy)
+        apply_unified_table_style(self.table, with_thumbnails=True)
         self.table.setSortingEnabled(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -314,6 +319,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.bunjang_session_proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.bunjang_session_table = QTableView()
         self.bunjang_session_table.setModel(self.bunjang_session_proxy)
+        apply_unified_table_style(self.bunjang_session_table, with_thumbnails=True)
         self.bunjang_session_table.setSortingEnabled(False)
         self.bunjang_session_table.setAlternatingRowColors(True)
         self.bunjang_session_table.setSelectionBehavior(

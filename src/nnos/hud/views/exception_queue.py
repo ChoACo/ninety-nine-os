@@ -19,6 +19,12 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.hud.viewmodels.mission_control_vm import ExceptionItem
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    style_metric_value,
+)
 
 
 class ExceptionQueueView(QWidget):
@@ -28,8 +34,10 @@ class ExceptionQueueView(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
-        root = QHBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("예외 승인함"))
         self.list_panel = QWidget()
         list_panel_layout = QHBoxLayout(self.list_panel)
         list_panel_layout.setContentsMargins(0, 0, 0, 0)
@@ -54,8 +62,7 @@ class ExceptionQueueView(QWidget):
         list_panel_layout.addWidget(list_actions_widget)
         self.detail_panel = QWidget()
         detail = QVBoxLayout(self.detail_panel)
-        self.detail_title = QLabel("예외 항목 선택")
-        self.detail_title.setStyleSheet("font-size: 17px; font-weight: 600;")
+        self.detail_title = style_metric_value(QLabel("예외 항목 선택"))
         detail.addWidget(self.detail_title)
         self.evidence = QPlainTextEdit()
         self.evidence.setReadOnly(True)
@@ -82,11 +89,8 @@ class ExceptionQueueView(QWidget):
         )
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_state.setWordWrap(True)
-        self.empty_state.setStyleSheet(
-            "QLabel { background: #15171C; border: 1px solid #262A34; "
-            "border-radius: 14px; padding: 36px; color: #10B981; "
-            "font-size: 18px; font-weight: 650; }"
-        )
+        self.empty_state.setProperty("role", "emptyState")
+        self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.content_panel = QWidget()
         content_layout = QHBoxLayout(self.content_panel)
         content_layout.setContentsMargins(0, 0, 0, 0)

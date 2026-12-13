@@ -18,6 +18,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+)
+
 
 class IntakeReviewView(QWidget):
     """Collect intake inputs and emit one structured pipeline command."""
@@ -27,7 +33,9 @@ class IntakeReviewView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("상품 입고"))
         form = QFormLayout()
         folder_row = QHBoxLayout()
         self.folder_input = QLineEdit()

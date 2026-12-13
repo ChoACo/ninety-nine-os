@@ -36,6 +36,16 @@ from nnos.channels.band.planner import next_band_reservation_datetime
 from nnos.domain.entities import kst_now
 from nnos.domain.enums import GenderTarget
 from nnos.hud.theme import status_color, status_label
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    apply_unified_table_style,
+    make_page_header,
+    set_button_variant,
+    style_metric_value,
+    style_section_title,
+    style_surface_card,
+)
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.intelligence.band_disposal_selector import (
     BandDisposalCandidate,
@@ -150,8 +160,9 @@ class OptimizationCenter(QWidget):
         self._result_dialog: QMessageBox | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+        root.addWidget(make_page_header("가격 · 노출 최적화"))
         self.subtabs = QTabWidget()
         self.bunjang_tab = QWidget()
         self.bunjang_layout = QVBoxLayout(self.bunjang_tab)
@@ -167,10 +178,7 @@ class OptimizationCenter(QWidget):
         self.learning_summary_label = QLabel()
         self.learning_summary_label.setObjectName("salesLearningSummary")
         self.learning_summary_label.setWordWrap(True)
-        self.learning_summary_label.setStyleSheet(
-            "QLabel#salesLearningSummary { color: #9a9aa2; font-size: 11px; "
-            "padding-left: 2px; }"
-        )
+        self.learning_summary_label.setProperty("role", "caption")
         self.bunjang_layout.addWidget(self.learning_summary_label)
         toolbar = QHBoxLayout()
         self.diagnose_button = QPushButton("🔍 전체 상품 진단 실행")
@@ -207,14 +215,14 @@ class OptimizationCenter(QWidget):
 
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         detail = QVBoxLayout(panel)
         detail.setContentsMargins(14, 12, 14, 12)
-        self.detail_title = QLabel("제안을 선택하세요")
-        self.detail_title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.detail_title = style_metric_value(QLabel("제안을 선택하세요"))
         detail.addWidget(self.detail_title)
         self.reason_label = QLabel("진단 사유가 여기에 표시됩니다.")
         self.reason_label.setWordWrap(True)
-        self.reason_label.setStyleSheet("color: #b0b0b8; padding: 4px;")
+        self.reason_label.setProperty("role", "caption")
         detail.addWidget(self.reason_label)
         self.metrics_label = QLabel("")
         self.metrics_label.setWordWrap(True)
@@ -224,9 +232,7 @@ class OptimizationCenter(QWidget):
         self.comparison_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self.comparison_label.setStyleSheet(
-            "background: #202024; border-radius: 6px; padding: 8px;"
-        )
+        self.comparison_label.setProperty("role", "statusPill")
         detail.addWidget(self.comparison_label)
         self.price_evidence_button = QPushButton("📊 가격 산정 근거")
         self.price_evidence_button.setObjectName("priceEvidenceButton")
@@ -260,6 +266,7 @@ class OptimizationCenter(QWidget):
         self.apply_now_button.clicked.connect(self.apply_selected_now)
         actions.addWidget(self.apply_now_button)
         self.reject_button = QPushButton("❌ 반려")
+        set_button_variant(self.reject_button, "danger")
         self.reject_button.clicked.connect(self.reject_selected)
         actions.addWidget(self.reject_button)
         detail.addLayout(actions)
@@ -269,8 +276,7 @@ class OptimizationCenter(QWidget):
         self.bunjang_layout.addWidget(splitter, 1)
 
         band_header = QHBoxLayout()
-        self.band_schedule_label = QLabel()
-        self.band_schedule_label.setStyleSheet("font-size: 14px; font-weight: 650;")
+        self.band_schedule_label = style_section_title(QLabel())
         band_header.addWidget(self.band_schedule_label)
         band_header.addStretch(1)
         self.generate_band_recommendations_button = QPushButton("🔍 밴드 처분 추천 생성")
@@ -317,6 +323,7 @@ class OptimizationCenter(QWidget):
         self.band_recommendation_table.setColumnWidth(5, 72)
         self.band_recommendation_table.setColumnWidth(6, 115)
         self.band_recommendation_table.setColumnWidth(7, 115)
+        apply_unified_table_style(self.band_recommendation_table)
         band_layout.addWidget(self.band_recommendation_table, 1)
         self.approve_band_reservations_button = QPushButton(
             "🚀 선택 상품 밴드 예약 승인"
@@ -360,10 +367,6 @@ class OptimizationCenter(QWidget):
         bar.setTextVisible(False)
         bar.setFixedHeight(8)
         bar.setMinimumWidth(220)
-        bar.setStyleSheet(
-            "QProgressBar { background: #29292d; border: 0; border-radius: 4px; } "
-            "QProgressBar::chunk { background: #f4f4f5; border-radius: 4px; }"
-        )
         bar.setVisible(False)
         row.addWidget(bar)
         layout.addLayout(row)

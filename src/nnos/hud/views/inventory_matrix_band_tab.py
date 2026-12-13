@@ -28,9 +28,13 @@ from PyQt6.QtWidgets import (
 
 from nnos.domain.entities import KST
 from nnos.domain.normalization import normalize_exact_match_title
-from nnos.hud.theme import MUTED
 from nnos.hud.thumbnail_cache import thumbnail_icon_cache
 from nnos.hud.views.inventory_matrix_models import _MatrixTask
+from nnos.hud.widgets.design_system import (
+    apply_unified_table_style,
+    style_caption,
+    style_section_title,
+)
 from nnos.ledger.inventory_matrix_repo import (
     BandScanPost,
     BandScanSku,
@@ -118,10 +122,7 @@ class BandSessionTabMixin:
         self.band_refresh_button = QPushButton("🔄 새로고침")
         self.band_refresh_button.clicked.connect(self._refresh_band_sold_table)
         controls.addWidget(self.band_refresh_button)
-        self.band_permission_status_label = QLabel("")
-        self.band_permission_status_label.setStyleSheet(
-            f"color: {MUTED}; font-size: 11px;"
-        )
+        self.band_permission_status_label = style_caption(QLabel(""))
         self.band_permission_status_label.setVisible(damine_only)
         controls.addWidget(self.band_permission_status_label)
         controls.addStretch(1)
@@ -130,12 +131,12 @@ class BandSessionTabMixin:
         self.band_summary_label = QLabel(
             "게시 상품 (30일) 0건 · 판매확정 완료 0건 · 최근 30일 전체 0건"
         )
-        self.band_summary_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.band_summary_label.setProperty("role", "caption")
         layout.addWidget(self.band_summary_label)
 
         daily_header = QHBoxLayout()
         daily_title = QLabel("📅 날짜별 밴드 판매 정산")
-        daily_title.setStyleSheet("font-weight: 600;")
+        style_section_title(daily_title)
         daily_header.addWidget(daily_title)
         daily_header.addStretch(1)
         self.band_date_clear_button = QPushButton("전체 날짜 보기")
@@ -146,9 +147,7 @@ class BandSessionTabMixin:
         self.band_sales_total_label = QLabel(
             "최근 30일 판매확정 0건 · 판매금액 ₩0"
         )
-        self.band_sales_total_label.setStyleSheet(
-            f"color: {MUTED}; font-size: 11px;"
-        )
+        self.band_sales_total_label.setProperty("role", "caption")
         layout.addWidget(self.band_sales_total_label)
 
         self.band_daily_table = QTableWidget(0, len(_BAND_DAILY_HEADERS))
@@ -177,6 +176,7 @@ class BandSessionTabMixin:
             3: 620,
         }.items():
             self.band_daily_table.setColumnWidth(column, width)
+        apply_unified_table_style(self.band_daily_table)
         self.band_daily_table.cellClicked.connect(
             self._on_band_daily_date_clicked
         )
@@ -262,6 +262,7 @@ class BandSessionTabMixin:
             9: 110,
         }.items():
             self.band_sold_table.setColumnWidth(column, width)
+        apply_unified_table_style(self.band_sold_table, with_thumbnails=True)
         layout.addWidget(self.band_sold_table, 1)
         self._refresh_band_sold_table()
         return tab

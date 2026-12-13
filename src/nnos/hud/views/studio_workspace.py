@@ -73,7 +73,26 @@ from nnos.domain.media_order import (
 )
 from nnos.domain.normalization import normalize_size
 from nnos.domain.uid import compute_item_uid
-from nnos.hud.theme import ERROR, MUTED, SUCCESS, WARNING, status_label
+from nnos.hud.theme import (
+    BASE,
+    BORDER,
+    ELEVATED,
+    ERROR,
+    FOREGROUND,
+    MUTED,
+    SUCCESS,
+    SURFACE,
+    WARNING,
+    status_label,
+)
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    set_badge_tint,
+    style_caption,
+    style_surface_card,
+)
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
@@ -317,86 +336,86 @@ _STATE_LABELS = {
 }
 _FILENAME_CAPTURE_TIME = re.compile(r"(?<!\d)(\d{8})_(\d{6})(?!\d)")
 
-_INVENTORY_CARD_QSS = """
-QListWidget#inventoryList, QListWidget#filmstrip {
-    background-color: #121212;
+_INVENTORY_CARD_QSS = f"""
+QListWidget#inventoryList, QListWidget#filmstrip {{
+    background-color: {BASE};
     border: 0;
-}
-QListWidget#inventoryList::item, QListWidget#filmstrip::item {
+}}
+QListWidget#inventoryList::item, QListWidget#filmstrip::item {{
     background: transparent;
     border: 0;
     padding: 0;
-}
+}}
 QLabel#inventoryThumbnail, QLabel#filmstripThumbnailImage,
 QLabel#inventoryTitle, QLabel#inventoryPhotoCount, QLabel#inventoryPrice,
-QLabel#inventoryProgressLabel, QWidget#inventoryProgress {
+QLabel#inventoryProgressLabel, QWidget#inventoryProgress {{
     background: transparent;
     border: 0;
     padding: 0;
-}
-QFrame#inventoryCard {
-    background-color: #1a1a1d;
-    border: 1px solid #29292d;
-    border-radius: 9px;
-}
-QFrame#inventoryCard[selected="true"] {
-    background-color: #26262b;
-    border: 1px solid #85858f;
-}
-QLabel#inventoryTitle {
-    color: #f4f4f5;
+}}
+QFrame#inventoryCard {{
+    background-color: {SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+QFrame#inventoryCard[selected="true"] {{
+    background-color: {ELEVATED};
+    border: 1px solid {SUCCESS};
+}}
+QLabel#inventoryTitle {{
+    color: {FOREGROUND};
     font-size: 13px;
     font-weight: 600;
-}
-QLabel#inventoryPhotoCount {
-    color: #f4f4f5;
+}}
+QLabel#inventoryPhotoCount {{
+    color: {FOREGROUND};
     font-size: 12px;
     font-weight: 700;
-}
-QLabel#inventoryPrice {
-    color: #b8b8c0;
+}}
+QLabel#inventoryPrice {{
+    color: {MUTED};
     font-size: 11px;
-}
-QLabel#inventoryState {
-    color: #c9c9d1;
-    background-color: #2b2b31;
-    border: 1px solid #38383f;
+}}
+QLabel#inventoryState {{
+    color: {MUTED};
+    background-color: {ELEVATED};
+    border: 1px solid {BORDER};
     border-radius: 8px;
     padding: 1px 7px;
     font-size: 10px;
-}
-QLabel#inventoryProgressLabel {
-    color: #bcbcc4;
+}}
+QLabel#inventoryProgressLabel {{
+    color: {MUTED};
     font-size: 10px;
-}
-QProgressBar#inventoryProgressBar {
-    background-color: #2b2b31;
+}}
+QProgressBar#inventoryProgressBar {{
+    background-color: {ELEVATED};
     border: 0;
     border-radius: 3px;
     min-height: 6px;
     max-height: 6px;
-}
-QProgressBar#inventoryProgressBar::chunk {
-    background-color: #f4f4f5;
+}}
+QProgressBar#inventoryProgressBar::chunk {{
+    background-color: {SUCCESS};
     border-radius: 3px;
-}
-QFrame#filmstripThumbnail {
-    background-color: #1a1a1d;
-    border: 2px solid #2b2b31;
+}}
+QFrame#filmstripThumbnail {{
+    background-color: {SURFACE};
+    border: 2px solid {BORDER};
     border-radius: 9px;
-}
-QFrame#filmstripThumbnail[selected="true"] {
-    background-color: #26262b;
-    border: 2px solid #f4f4f5;
-}
-QLabel#filmstripNumber {
-    background-color: rgba(18, 18, 18, 225);
-    color: #ffffff;
+}}
+QFrame#filmstripThumbnail[selected="true"] {{
+    background-color: {ELEVATED};
+    border: 2px solid {SUCCESS};
+}}
+QLabel#filmstripNumber {{
+    background-color: rgba(14, 16, 21, 225);
+    color: {FOREGROUND};
     border: 1px solid rgba(255, 255, 255, 135);
     border-radius: 9px;
     font-size: 11px;
     font-weight: 700;
-}
+}}
 """
 
 
@@ -503,7 +522,7 @@ class _InventoryCard(QFrame):
             ERROR if shipping_hold else WARNING if bunjang_dirty
             else SUCCESS if bunjang_synced else MUTED
         )
-        self.state_label.setStyleSheet(f"color: {tint}; font-size: 14px; font-weight: 800;")
+        set_badge_tint(self.state_label, tint)
         self.state_label.setToolTip(state_text)
         meta.addWidget(self.state_label)
         info.addLayout(meta)
@@ -647,10 +666,7 @@ class _ChipGroup(QWidget):
         for label, value in entries:
             button = QPushButton(label)
             button.setCheckable(True)
-            button.setStyleSheet(
-                "QPushButton { padding: 5px 8px; border-radius: 12px; }"
-                "QPushButton:checked { background: #45454d; border-color: #9b9ba3; }"
-            )
+            button.setProperty("role", "chip")
             self._group.addButton(button)
             self._buttons[value] = button
             row.addWidget(button)
@@ -775,9 +791,10 @@ class StudioWorkspace(QWidget):
         self.sku_analysis_saved.connect(self._refresh_after_analysis_sku)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
         self._job_buttons: list[QWidget] = []
+        root.addWidget(make_page_header("원장 작업실"))
         root.addWidget(self._build_toolbar())
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -789,7 +806,7 @@ class StudioWorkspace(QWidget):
         splitter.setStretchFactor(2, 4)
         root.addWidget(splitter, 1)
         status_row = QHBoxLayout()
-        self.progress_label = QLabel("대기 중")
+        self.progress_label = style_caption(QLabel("대기 중"))
         self.progress_label.setMinimumWidth(240)
         status_row.addWidget(self.progress_label, 1)
         self.progress_bar = QProgressBar()
@@ -882,6 +899,7 @@ class StudioWorkspace(QWidget):
     def _build_inventory_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         panel.setMinimumWidth(300)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -935,6 +953,7 @@ class StudioWorkspace(QWidget):
     def _build_media_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
         header = QHBoxLayout()
@@ -1014,15 +1033,14 @@ class StudioWorkspace(QWidget):
     def _build_review_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         root = QVBoxLayout(panel)
         root.setContentsMargins(10, 10, 10, 10)
         root.addWidget(QLabel("상품 검수"))
         self.bunjang_sync_label = QLabel("번개 연결 정보 없음")
         self.bunjang_sync_label.setObjectName("bunjangSyncState")
         self.bunjang_sync_label.setWordWrap(True)
-        self.bunjang_sync_label.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.bunjang_sync_label.setProperty("role", "badge")
         root.addWidget(self.bunjang_sync_label)
         readiness_row = QVBoxLayout()
         self.bunjang_readiness_label = QLabel("번개장터 · 상품 선택 필요")
@@ -1032,17 +1050,13 @@ class StudioWorkspace(QWidget):
         self.fruits_readiness_label.setVisible(False)
         for badge in (self.bunjang_readiness_label, self.fruits_readiness_label):
             badge.setWordWrap(True)
-            badge.setStyleSheet(
-                "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-            )
+            badge.setProperty("role", "badge")
             readiness_row.addWidget(badge)
         root.addLayout(readiness_row)
         self.channel_recommendation_badge = QLabel("채널 추천 · 상품 선택 필요")
         self.channel_recommendation_badge.setObjectName("channelRecommendation")
         self.channel_recommendation_badge.setWordWrap(True)
-        self.channel_recommendation_badge.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.channel_recommendation_badge.setProperty("role", "badge")
         root.addWidget(self.channel_recommendation_badge)
         copy_row = QHBoxLayout()
         self.platform_copy_combo = QComboBox()
@@ -1127,9 +1141,7 @@ class StudioWorkspace(QWidget):
         self.price_evidence_label = QLabel("AI 추정가: - (번개 시세 표본 없음)")
         self.price_evidence_label.setObjectName("priceEvidence")
         self.price_evidence_label.setWordWrap(True)
-        self.price_evidence_label.setStyleSheet(
-            "QLabel#priceEvidence { color: #9a9aa2; font-size: 11px; padding-left: 2px; }"
-        )
+        self.price_evidence_label.setProperty("role", "caption")
         form.addRow(self.price_evidence_label)
         self.title_input = QLineEdit()
         self.brand_input = QLineEdit()
@@ -3077,14 +3089,10 @@ class StudioWorkspace(QWidget):
         self.copy_platform_text_button.setEnabled(False)
         self.bunjang_readiness_label.setText("번개장터 · 상품 선택 필요")
         self.bunjang_readiness_label.setToolTip("")
-        self.bunjang_readiness_label.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.bunjang_readiness_label.setProperty("role", "badge")
         self.fruits_readiness_label.setText("후루츠패밀리 · 상품 선택 필요")
         self.fruits_readiness_label.setToolTip("")
-        self.fruits_readiness_label.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.fruits_readiness_label.setProperty("role", "badge")
         self.price_input.setValue(0)
         self._ai_recommended_price = None
         self.ai_price_button.setText("AI 추천가 적용")
@@ -3370,17 +3378,11 @@ class StudioWorkspace(QWidget):
             label.setText(
                 f"{channel} · 준비 미완료 · 필수 누락 {len(missing)} ({missing_detail})"
             )
-            label.setStyleSheet(
-                "QLabel { padding: 5px 7px; border-radius: 6px; "
-                "background: #3b2922; color: #ffd0ad; }"
-            )
+            set_badge_tint(label, WARNING)
             label.setToolTip(detail + "\n" + missing_detail)
         else:
             label.setText(f"{channel} · 등록 준비됨 · 카테고리/사이즈/필수값 확인")
-            label.setStyleSheet(
-                "QLabel { padding: 5px 7px; border-radius: 6px; "
-                "background: #20362d; color: #c6f3d5; }"
-            )
+            set_badge_tint(label, SUCCESS)
             label.setToolTip(detail + "\n필수 항목 누락 없음")
 
     def save_current(self) -> None:

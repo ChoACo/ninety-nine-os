@@ -22,8 +22,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from nnos.hud.theme import MUTED
 from nnos.hud.thumbnail_cache import thumbnail_icon_cache
+from nnos.hud.widgets.design_system import apply_unified_table_style, style_caption
 
 
 class SoldReconcileTabMixin:
@@ -35,9 +35,8 @@ class SoldReconcileTabMixin:
         layout.setContentsMargins(4, 8, 4, 4)
         layout.setSpacing(8)
 
-        self.sold_reconcile_summary_label = QLabel("판매완료 0건 · 번장 숨김 0건")
-        self.sold_reconcile_summary_label.setStyleSheet(
-            f"color: {MUTED}; font-size: 11px;"
+        self.sold_reconcile_summary_label = style_caption(
+            QLabel("판매완료 0건 · 번장 숨김 0건")
         )
         self.sold_reconcile_summary_label.setWordWrap(True)
         layout.addWidget(self.sold_reconcile_summary_label)
@@ -148,6 +147,7 @@ class SoldReconcileTabMixin:
             8: 210,
         }.items():
             self.sold_reconcile_table.setColumnWidth(column, width)
+        apply_unified_table_style(self.sold_reconcile_table, with_thumbnails=True)
         layout.addWidget(self.sold_reconcile_table, 1)
 
         action_bar = QHBoxLayout()

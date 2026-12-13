@@ -38,6 +38,16 @@ from nnos.hud.views.channel_studio_shared import (
     load_sku_thumbnail,
     progress_callback,
 )
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    make_page_header,
+    set_badge_tint,
+    set_button_variant,
+    style_caption,
+    style_metric_value,
+    style_surface_card,
+)
 from nnos.intelligence.band_channel_recommender import (
     BandChannelRecommender,
     ChannelRecommendation,
@@ -140,21 +150,19 @@ class BunjangStudioView(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
 
-        header = QHBoxLayout()
-        title = QLabel("🎨 번장 작업실")
-        title.setStyleSheet("font-size: 17px; font-weight: 800;")
-        header.addWidget(title)
-        subtitle = QLabel("번개장터 전용 제목 · 가격 · 문구 세팅")
-        subtitle.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
-        header.addWidget(subtitle)
-        header.addStretch(1)
+        header = make_page_header(
+            "🎨 번장 작업실", "번개장터 전용 제목 · 가격 · 문구 세팅"
+        )
         self.refresh_button = QPushButton("🔄 새로고침")
+        set_button_variant(self.refresh_button, "subtle")
         self.refresh_button.clicked.connect(self.refresh)
-        header.addWidget(self.refresh_button)
-        root.addLayout(header)
+        header_layout = header.layout()
+        if header_layout is not None:
+            header_layout.addWidget(self.refresh_button)
+        root.addWidget(header)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -164,13 +172,13 @@ class BunjangStudioView(QWidget):
         splitter.setStretchFactor(1, 5)
         root.addWidget(splitter, 1)
 
-        self.progress_label = QLabel("대기 중")
-        self.progress_label.setStyleSheet(f"color: {MUTED};")
+        self.progress_label = style_caption(QLabel("대기 중"))
         root.addWidget(self.progress_label)
 
     def _build_inventory_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         panel.setMinimumWidth(320)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -178,8 +186,7 @@ class BunjangStudioView(QWidget):
         heading = QHBoxLayout()
         heading.addWidget(QLabel("⚡ 번개 발행 대기"))
         heading.addStretch(1)
-        self.count_label = QLabel("0벌")
-        self.count_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.count_label = style_caption(QLabel("0벌"))
         heading.addWidget(self.count_label)
         layout.addLayout(heading)
         self.search_input = QLineEdit()
@@ -201,18 +208,16 @@ class BunjangStudioView(QWidget):
     def _build_editor_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("card")
+        style_surface_card(panel)
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(7)
 
-        self.selection_label = QLabel("상품을 선택하세요")
-        self.selection_label.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self.selection_label = style_metric_value(QLabel("상품을 선택하세요"))
         outer.addWidget(self.selection_label)
         self.recommendation_badge = QLabel("채널 추천 · 상품 선택 필요")
         self.recommendation_badge.setWordWrap(True)
-        self.recommendation_badge.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; background: #25252a; }"
-        )
+        self.recommendation_badge.setProperty("role", "badge")
         outer.addWidget(self.recommendation_badge)
 
         scroll = QScrollArea()
@@ -277,7 +282,7 @@ class BunjangStudioView(QWidget):
         form.addLayout(adjust_row)
         self.ai_price_label = QLabel("AI 추천가: - (분석 전)")
         self.ai_price_label.setWordWrap(True)
-        self.ai_price_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.ai_price_label.setProperty("role", "caption")
         form.addWidget(self.ai_price_label)
 
         form.addWidget(QLabel("번장 검색 태그"))
@@ -446,10 +451,7 @@ class BunjangStudioView(QWidget):
             if recommendation.kind == ChannelRecommendationKind.BAND_DIRECT
             else MUTED
         )
-        self.recommendation_badge.setStyleSheet(
-            "QLabel { padding: 5px 7px; border-radius: 6px; "
-            f"background: #25252a; color: {tone}; }}"
-        )
+        set_badge_tint(self.recommendation_badge, tone)
         self.title_input.setText(bundle.title if bundle is not None else sku.title)
         self.price_input.setValue(sku.base_list_price_krw)
         self.tags_input.setText(", ".join(_tags_from_attributes(sku)))
