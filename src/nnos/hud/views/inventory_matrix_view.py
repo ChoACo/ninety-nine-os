@@ -842,6 +842,16 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         summary = self._result_summary(result)
         QMessageBox.information(self, "일괄 작업 결과", summary)
         changed_sku_ids = _changed_sku_ids(result)
+        failed_count = (
+            int(result.get("failed_count", 0) or 0)
+            if isinstance(result, dict)
+            else 0
+        )
+        if failed_count == 0:
+            self._clear_all_selections()
+        elif changed_sku_ids:
+            self.model.set_checked_sku_ids(changed_sku_ids, checked=False)
+            self._update_count()
         if changed_sku_ids:
             self.refresh_sku_ids(changed_sku_ids)
             self.skus_changed.emit(changed_sku_ids)
