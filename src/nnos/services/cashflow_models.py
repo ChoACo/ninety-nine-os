@@ -666,7 +666,10 @@ def summarize_band_sales_by_date(
         group["total_amount_krw"] += amount
         title = str(row.get("title") or "").strip() or "제목 미상"
         size = str(row.get("size") or "").strip()
-        label = f"[{size}] {title}" if size else title
+        if size and size.casefold() != "free" and not title.startswith("["):
+            label = f"[{size}] {title}"
+        else:
+            label = title
         group["items"].append(f"{label} ({amount:,}원)")
 
     known_dates = sorted(

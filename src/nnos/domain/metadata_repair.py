@@ -36,7 +36,8 @@ _SKIP_BRACKET_TOKENS = frozenset(
 
 _SIZE_TOKEN_RE = re.compile(
     r"^(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|FREE|F\d?|ONE|OS|원사이즈|프리|"
-    r"\d{2,3}(?:[-~/]\d{2,3}[A-Z]?)?|\d{2}x\d{2}|W\d{2}(?:L\d{2})?)$",
+    r"\d{1,3}(?:[-~/]\d{1,3}[A-Z]?)?(?:세|호|개월|Y|M|T)?|"
+    r"\d{2}x\d{2}|W\d{2}(?:L\d{2})?)$",
     re.IGNORECASE,
 )
 
@@ -47,17 +48,29 @@ _KIDS_HINTS = (
     "junior",
     "아동",
     "유아",
+    "베이비",
     "여아",
     "남아",
     "어린이",
     "초등",
+    "바디수트",
+    "우주복",
+    "롬퍼",
     "탑텐키즈",
     "아디다스키즈",
     "노스페이스키즈",
     "닥스키즈",
     "닥스 키즈",
+    "베베드피노",
+    "베베 드 피노",
+    "bebe de pino",
+    "로아앤제인",
+    "roa&jane",
 )
-_KIDS_SIZES = frozenset({"100", "110", "120", "128", "130", "140", "150", "160", "165"})
+_KIDS_SIZES = frozenset(
+    {"80", "85", "90", "100", "110", "120", "128", "130", "140", "150", "155", "160", "165"}
+)
+_AGE_SIZE_RE = re.compile(r"^\d{1,2}(?:[-~/]\d{1,2})?(?:세|개월|Y|M|T)$", re.IGNORECASE)
 
 _WOMEN_HINTS = (
     "여성",
@@ -89,6 +102,14 @@ _WOMEN_HINTS = (
     "올리브데올리브",
     "쥬시쥬디",
     "톰보이",
+    "스튜디오톰보이",
+    "스튜디오 톰보이",
+    "studio tomboy",
+    "써스데이아일랜드",
+    "써스데이 아일랜드",
+    "thursday island",
+    "듀엘",
+    "dewl",
     "로엠",
     "whaleco",
 )
@@ -110,8 +131,8 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("가디건", ("가디건", "카디건")),
     ("후드/맨투맨", ("후드", "후디", "맨투맨", "스웻셔츠", "스웨트셔츠")),
     ("셔츠/블라우스", ("블라우스", "셔츠", "남방", "옥스포드")),
-    ("티셔츠", ("티셔츠", "반팔", "긴팔티", "폴로", "카라티", "피케")),
-    ("원피스", ("원피스", "드레스", "점프수트")),
+    ("티셔츠", ("티셔츠", "반팔", "긴팔티", "폴로", "카라티", "피케", "나시티", "나시", "민소매")),
+    ("원피스", ("바디수트", "점프수트", "롬퍼", "우주복", "원피스", "드레스")),
     ("스커트", ("스커트", "치마", "미니스커트", "롱스커트")),
     ("데님/청바지", ("청바지", "데님", "진", "501", "513", "스트레이트핏")),
     (
@@ -147,6 +168,7 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("노스페이스", "노스페이스"),
     ("KOLON SPORT", "코오롱스포츠"),
     ("코오롱스포츠", "코오롱스포츠"),
+    ("코오롱", "코오롱스포츠"),
     ("ADIDAS KIDS", "아디다스키즈"),
     ("아디다스 키즈", "아디다스키즈"),
     ("ADIDAS", "아디다스"),
@@ -155,7 +177,7 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("나이키", "나이키"),
     ("MUSINSA STANDARD", "무신사스탠다드"),
     ("무신사스탠다드", "무신사스탠다드"),
-    ("NBA", "NBA"),
+    ("무신사 스탠다드", "무신사스탠다드"),
     ("POLO RALPH LAUREN", "폴로랄프로렌"),
     ("RALPH LAUREN", "폴로랄프로렌"),
     ("폴로", "폴로랄프로렌"),
@@ -169,7 +191,6 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("버버리", "버버리"),
     ("KENZO", "겐조"),
     ("겐조", "겐조"),
-    ("BOSS", "보스"),
     ("LEVI'S", "리바이스"),
     ("리바이스", "리바이스"),
     ("LUCKY CHOUETTE", "럭키슈에뜨"),
@@ -181,12 +202,76 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("TOMMY HILFIGER", "타미힐피거"),
     ("타미힐피거", "타미힐피거"),
     ("STUSSY", "스투시"),
+    ("스투시", "스투시"),
     ("CARHARTT", "칼하트"),
+    ("칼하트", "칼하트"),
     ("PATAGONIA", "파타고니아"),
+    ("파타고니아", "파타고니아"),
     ("ARC'TERYX", "아크테릭스"),
+    ("아크테릭스", "아크테릭스"),
     ("DESCENTE", "데상트"),
+    ("데상트", "데상트"),
     ("NEW BALANCE", "뉴발란스"),
+    ("뉴발란스", "뉴발란스"),
     ("WHALECO", "Whaleco"),
+    # Expanded production Band/Bunjang brand dictionary (PR-32.6)
+    ("UNITED COLORS OF BENETTON", "베네통"),
+    ("BENETTON", "베네통"),
+    ("베네통", "베네통"),
+    ("STUDIO TOMBOY", "스튜디오톰보이"),
+    ("스튜디오 톰보이", "스튜디오톰보이"),
+    ("스튜디오톰보이", "스튜디오톰보이"),
+    ("THURSDAY ISLAND", "써스데이아일랜드"),
+    ("써스데이 아일랜드", "써스데이아일랜드"),
+    ("써스데이아일랜드", "써스데이아일랜드"),
+    ("BEBE DE PINO", "베베드피노"),
+    ("베베 드 피노", "베베드피노"),
+    ("베베드피노", "베베드피노"),
+    ("UNDER ARMOUR", "언더아머"),
+    ("언더아머", "언더아머"),
+    ("CALVIN KLEIN", "캘빈클라인"),
+    ("캘빈클라인", "캘빈클라인"),
+    ("LOUIS CASTEL", "루이카스텔"),
+    ("루이카스텔", "루이카스텔"),
+    ("루이까또즈", "루이까또즈"),
+    ("CHASECULT", "체스컬트"),
+    ("체스컬트", "체스컬트"),
+    ("KANGOL", "캉골"),
+    ("캉골", "캉골"),
+    ("AGNES B.", "아그네스베"),
+    ("AGNES B", "아그네스베"),
+    ("아가네스베", "아그네스베"),
+    ("아그네스베", "아그네스베"),
+    ("ROA&JANE", "로아앤제인"),
+    ("로아앤제인", "로아앤제인"),
+    ("S-BIN JEANS", "S-BIN"),
+    ("S-BIN", "S-BIN"),
+    ("COLUMBIA", "컬럼비아"),
+    ("콜롬비아", "컬럼비아"),
+    ("컬럼비아", "컬럼비아"),
+    ("STONE ISLAND", "스톤아일랜드"),
+    ("스톤아일랜드", "스톤아일랜드"),
+    ("MONCLER", "몽클레르"),
+    ("몽클레르", "몽클레르"),
+    ("MAXMARA", "막스마라"),
+    ("MAX MARA", "막스마라"),
+    ("막스마라", "막스마라"),
+    ("ONITSUKA TIGER", "오니츠카타이거"),
+    ("오니츠카타이거", "오니츠카타이거"),
+    ("WOOYOUNGMI", "우영미"),
+    ("우영미", "우영미"),
+    ("EDITION", "에디션"),
+    ("에디션", "에디션"),
+    ("DEWL", "듀엘"),
+    ("듀엘", "듀엘"),
+    ("EIDER", "아이더"),
+    ("아이더", "아이더"),
+    ("NBA", "NBA"),
+    ("MLB", "MLB"),
+    ("BOSS", "보스"),
+    ("K2", "K2"),
+    ("SJYP", "SJYP"),
+    ("SJ", "SJ"),
 )
 
 
@@ -212,7 +297,7 @@ def _bunjang_leaves() -> dict[int, BunjangCategoryLeaf]:
 
 
 def is_bogus_brand(value: str) -> bool:
-    """Return True if a brand string is empty or actually a size/promo token."""
+    """Return True if a brand string is empty or actually a size/age/promo token."""
     cleaned = value.strip()
     if not cleaned or cleaned in {"—", "-", "기타", "없음"}:
         return True
@@ -224,12 +309,20 @@ def is_bogus_brand(value: str) -> bool:
     return False
 
 
+def _brand_pattern_matches(pattern: str, haystack: str) -> bool:
+    token = pattern.upper()
+    # Short ASCII brand abbreviations require word boundaries to prevent substring collisions.
+    if len(token) <= 4 and token.isascii() and token.replace("-", "").isalnum():
+        return re.search(rf"(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])", haystack) is not None
+    return token in haystack
+
+
 def _extract_brand(title: str, description: str, current_brand: str) -> str:
     if not is_bogus_brand(current_brand):
         return current_brand.strip()
     haystack = f"{title} {description[:200]}".upper()
     for pattern, canonical in _KNOWN_BRAND_PATTERNS:
-        if pattern.upper() in haystack:
+        if _brand_pattern_matches(pattern, haystack):
             return canonical
     for token in re.findall(r"\[([^\]]+)\]", title):
         candidate = token.strip()
@@ -247,7 +340,9 @@ def _extract_size(title: str, current_size: str) -> str:
         if candidate in _SKIP_BRACKET_TOKENS and candidate.upper() not in {"F1", "원사이즈"}:
             continue
         if _SIZE_TOKEN_RE.fullmatch(candidate):
-            return "Free" if candidate in {"원사이즈", "프리"} else candidate.upper()
+            if candidate in {"원사이즈", "프리"}:
+                return "Free"
+            return candidate if any("가" <= ch <= "힣" for ch in candidate) else candidate.upper()
     return cleaned or "Free"
 
 
@@ -290,8 +385,12 @@ def infer_sku_metadata(
 
     cat_from_id, gender_from_id = _infer_from_bunjang_category_id(bunjang_category_id)
 
-    # Category
+    # Category — also repair known misclassifications such as 바디수트 -> 정장/수트
     category = current_category.strip()
+    if category == "정장/수트" and any(
+        kw in lowered for kw in ("바디수트", "점프수트", "롬퍼", "우주복")
+    ):
+        category = ""
     if not category or category == "기타":
         if cat_from_id:
             category = cat_from_id
@@ -306,8 +405,17 @@ def infer_sku_metadata(
     # Gender
     gender: GenderTarget | None = gender_from_id
     if gender is None:
-        if any(h in lowered for h in _KIDS_HINTS) or (
-            size in _KIDS_SIZES and ("키즈" in lowered or int(size) >= 120)
+        if (
+            any(h in lowered for h in _KIDS_HINTS)
+            or _AGE_SIZE_RE.fullmatch(size) is not None
+            or (
+                size in _KIDS_SIZES
+                and (
+                    "키즈" in lowered
+                    or "아동" in lowered
+                    or (size.isdigit() and int(size) >= 120)
+                )
+            )
         ):
             gender = GenderTarget.KIDS
         elif any(h in lowered for h in _WOMEN_HINTS) or size.upper() in _WOMEN_SIZES:

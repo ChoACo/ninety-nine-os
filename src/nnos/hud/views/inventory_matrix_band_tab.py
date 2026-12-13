@@ -45,7 +45,8 @@ from nnos.services.cashflow_reconcile import (
 
 _BAND_SOLD_HEADERS = (
     "선택",
-    "밴드 PID",
+    "사진",
+    "게시글 ID",
     "계정",
     "상태",
     "판매/게시 가격",
@@ -106,12 +107,24 @@ class BandSessionTabMixin:
             button.setVisible(damine_only)
             button.setEnabled(damine_only)
             controls.addWidget(button)
-        self.band_scan_button = QPushButton("🔍 밴드 판매완료 스캔 (계정1+2)")
+        self.band_scan_button = QPushButton(
+            "🔄 밴드 원장 최신화 (계정1+2 + 교차검증)"
+        )
+        self.band_scan_button.setToolTip(
+            "계정 1+2의 최근 30일 밴드 게시물·댓글·사진을 수집하고 "
+            "메타 보정 및 번장↔밴드 1:1 교차검증을 한 번에 실행합니다."
+        )
         self.band_scan_button.clicked.connect(self._scan_band_sales)
         controls.addWidget(self.band_scan_button)
-        self.band_crosslink_button = QPushButton("🔗 1:1 교차검증 실행")
+        self.band_repair_button = QPushButton("🧹 밴드 메타 보정")
+        self.band_repair_button.setToolTip(
+            "밴드 단독 원장의 브랜드·카테고리·성별·사이즈를 최신 규칙으로 일괄 재보정합니다."
+        )
+        self.band_repair_button.clicked.connect(self._repair_band_metadata)
+        controls.addWidget(self.band_repair_button)
+        self.band_crosslink_button = QPushButton("🔗 1:1 교차검증")
         self.band_crosslink_button.setToolTip(
-            "네이버밴드 단독 원장과 OS(번개장터) 상품을 카테고리·성별·브랜드·제목 기준으로 "
+            "네이버밴드 단독 원장과 OS(번개장터) 상품을 텍스트·시각 유사도 기준으로 "
             "정밀 1:1 교차검증합니다."
         )
         self.band_crosslink_button.clicked.connect(self._run_band_crosslink)
@@ -238,6 +251,9 @@ class BandSessionTabMixin:
             self._toggle_band_select_all_visible
         )
         band_filter_bar.addWidget(self.band_select_all_checkbox)
+        band_filter_bar.addSpacing(12)
+        self.band_filter_count_label = style_caption(QLabel("현재 필터 0건 표시"))
+        band_filter_bar.addWidget(self.band_filter_count_label)
         band_filter_bar.addStretch(1)
         layout.addLayout(band_filter_bar)
 
@@ -261,20 +277,24 @@ class BandSessionTabMixin:
         self.band_sold_table.setSortingEnabled(True)
         for column, width in {
             0: 44,
-            1: 118,
-            2: 68,
-            3: 80,
-            4: 96,
-            5: 230,
-            6: 165,
-            7: 58,
-            8: 200,
-            9: 170,
-            10: 155,
-            11: 96,
+            1: 60,
+            2: 96,
+            3: 66,
+            4: 78,
+            5: 94,
+            6: 225,
+            7: 170,
+            8: 56,
+            9: 185,
+            10: 175,
+            11: 148,
+            12: 96,
         }.items():
             self.band_sold_table.setColumnWidth(column, width)
         apply_unified_table_style(self.band_sold_table, with_thumbnails=True)
+        self.band_sold_table.cellDoubleClicked.connect(
+            self._open_band_product_dialog
+        )
         layout.addWidget(self.band_sold_table, 1)
         self._refresh_band_sold_table()
         return tab
@@ -403,9 +423,10 @@ class BandSessionTabMixin:
                     "comments_summary": post.comments_summary,
                     "post_uid": post.post_uid,
                     "post_url": post.post_url,
+                    "band_thumbnail_path": post.thumbnail_path,
                     "matched_sku_id": matched_sku_id,
                     "matched_sku_title": matched_display,
-                    "matched_sku_thumbnail": post.linked_sku_thumbnail or post.thumbnail_path,
+                    "matched_sku_thumbnail": post.linked_sku_thumbnail if matched_sku_id else "",
                     "match_rationale": rationale,
                     "is_sold": is_sold,
                     "candidate": None,
@@ -474,16 +495,27 @@ class BandSessionTabMixin:
                 if price_val is None:
                     raw_list = int(row.get("list_price_krw") or 0)
                     price_val = raw_list if raw_list > 0 else None
+                from nnos.ledger.band_ledger_repo import (
+                    extract_band_pid,
+                    format_short_band_pid,
+                )
+
                 band_pid = str(row.get("band_pid") or "").strip()
                 if not band_pid:
-                    from nnos.ledger.band_ledger_repo import extract_band_pid
-
                     band_pid = extract_band_pid(
                         row.get("post_url") or "", row.get("post_uid") or ""
                     )
+                short_pid = format_short_band_pid(band_pid) or "—"
+                band_thumb = str(row.get("band_thumbnail_path") or "").strip()
+                linked_thumb = (
+                    str(row.get("matched_sku_thumbnail") or "").strip()
+                    if matched_sku_id
+                    else ""
+                )
                 values = (
                     "",
-                    band_pid or "—",
+                    "",
+                    short_pid,
                     str(row.get("account_id") or "default"),
                     status,
                     f"{int(price_val):,}원" if price_val is not None else "—",
@@ -491,7 +523,7 @@ class BandSessionTabMixin:
                     str(row.get("spec_text") or "—"),
                     f"{int(row.get('comment_count') or 0):,}",
                     str(row.get("winning_or_last_comment") or "—"),
-                    matched_sku_title or matched_sku_id or "—",
+                    (matched_sku_title or matched_sku_id) if matched_sku_id else "—",
                     rationale,
                     self._band_date_for_row(row),
                 )
@@ -516,19 +548,24 @@ class BandSessionTabMixin:
                             str(row.get("account_id") or "default"),
                         )
                         item.setData(Qt.ItemDataRole.UserRole + 3, dict(row))
-                    if column == 9 and (matched_sku_id or row.get("matched_sku_thumbnail")):
+                    elif column == 1 and band_thumb:
                         item.setIcon(
-                            thumbnail_icon_cache().icon(
-                                str(row.get("matched_sku_thumbnail") or "") or None,
-                                QSize(48, 48),
-                            )
+                            thumbnail_icon_cache().icon(band_thumb, QSize(48, 48))
                         )
-                    if column in {4, 7}:
+                    elif column == 2:
+                        item.setToolTip(
+                            f"전체 밴드 PID: {band_pid}\n{row.get('post_url') or ''}".strip()
+                        )
+                    elif column == 10 and matched_sku_id and linked_thumb:
+                        item.setIcon(
+                            thumbnail_icon_cache().icon(linked_thumb, QSize(48, 48))
+                        )
+                    if column in {5, 8}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
-                    if column in {1, 5, 6, 8, 9, 10, 11}:
+                    if column in {6, 7, 9, 10, 11, 12}:
                         item.setToolTip(value)
                     self.band_sold_table.setItem(row_index, column, item)
                 self.band_sold_table.setRowHeight(row_index, 56)
@@ -635,10 +672,20 @@ class BandSessionTabMixin:
                 for row in filtered
                 if self._band_date_for_row(row) == self._band_date_filter
             ]
+        before_scope_count = len(filtered)
         if self._band_match_scope == "MATCHED":
             filtered = [row for row in filtered if row.get("matched_sku_id")]
         elif self._band_match_scope == "BAND_ONLY":
             filtered = [row for row in filtered if not row.get("matched_sku_id")]
+        if hasattr(self, "band_filter_count_label"):
+            scope_note = (
+                f" (연동 필터 전 {before_scope_count:,}건)"
+                if self._band_match_scope != "ALL" and before_scope_count != len(filtered)
+                else ""
+            )
+            self.band_filter_count_label.setText(
+                f"현재 필터 {len(filtered):,}건 표시{scope_note} · 더블클릭: 개별 관리"
+            )
         self._render_band_sold_rows(filtered)
 
     def _toggle_band_select_all_visible(self, checked: bool) -> None:
@@ -818,6 +865,14 @@ class BandSessionTabMixin:
         dialog.exec()
 
     def _apply_band_scan_result(self, result: object) -> None:
+        if (
+            self.session_tabs.indexOf(self.band_session_tab) >= 0
+            and self.session_tabs.currentWidget() is not self.band_session_tab
+        ):
+            self.session_tabs.setCurrentIndex(2)
+        if isinstance(result, Mapping) and "rows" not in result:
+            self._refresh_band_sold_table()
+            return
         raw_rows: object = None
         if isinstance(result, Mapping):
             raw_rows = result.get("rows")
@@ -828,13 +883,11 @@ class BandSessionTabMixin:
             if isinstance(raw_rows, (list, tuple))
             else []
         )
-        if (
-            self.session_tabs.indexOf(self.band_session_tab) >= 0
-            and self.session_tabs.currentWidget() is not self.band_session_tab
-        ):
-            self.session_tabs.setCurrentIndex(2)
         self._band_scan_rows = rows
-        self._render_band_rows(rows)
+        if rows:
+            self._render_band_rows(rows)
+        else:
+            self._refresh_band_sold_table()
 
     @staticmethod
     def _match_band_post(
@@ -868,6 +921,47 @@ class BandSessionTabMixin:
                     fallback = fallback or (sku_id, "브랜드·제목 포함 일치")
         return fallback or ("", "미매칭")
 
+    def _open_band_product_dialog(self, row: int, _column: int) -> None:
+        from nnos.hud.widgets.band_product_dialog import BandProductDialog
+
+        item = self.band_sold_table.item(row, 0)
+        if item is None:
+            return
+        row_data = item.data(Qt.ItemDataRole.UserRole + 3)
+        if not isinstance(row_data, Mapping):
+            return
+        band_pid = str(row_data.get("band_pid") or "").strip()
+        if not band_pid:
+            return
+        dialog = BandProductDialog(
+            self._db,
+            band_pid,
+            runtime=self._runtime,
+            on_changed=self._refresh_band_sold_table,
+            parent=self,
+        )
+        dialog.exec()
+        if dialog.modified:
+            self._refresh_band_sold_table()
+
+    def _repair_band_metadata(self) -> None:
+        from nnos.ledger.band_ledger_repo import BandLedgerRepository
+
+        try:
+            band_repo = BandLedgerRepository(self._db)
+            repaired = band_repo.repair_all_metadata(days=90)
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "밴드 메타 보정 실패", f"{type(exc).__name__}: {exc}"
+            )
+            return
+        self._refresh_band_sold_table()
+        QMessageBox.information(
+            self,
+            "밴드 메타 일괄 보정 완료",
+            f"밴드 단독 원장 중 {repaired:,}건의 브랜드·카테고리·성별·사이즈를 보정했습니다.",
+        )
+
     def _run_band_crosslink(self) -> None:
         from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
         from nnos.ledger.band_ledger_repo import BandLedgerRepository
@@ -875,6 +969,7 @@ class BandSessionTabMixin:
         try:
             band_repo = BandLedgerRepository(self._db)
             backfilled = band_repo.backfill_from_band_market_posts(days=90)
+            repaired = band_repo.repair_all_metadata(days=90)
             result = ChannelCrossLinker(self._db).reconcile_band_to_skus(days=30)
         except Exception as exc:
             QMessageBox.warning(
@@ -886,8 +981,9 @@ class BandSessionTabMixin:
             self,
             "번장↔밴드 1:1 교차검증 완료",
             f"밴드 단독 원장 {result['total_band_posts']:,}건 "
-            f"(이관 {backfilled:,}건)을 검증했습니다.\n"
-            f"• 번장↔밴드 1:1 연결: {result['linked_1to1']:,}건\n"
+            f"(이관 {backfilled:,}건 · 메타 보정 {repaired:,}건)을 검증했습니다.\n"
+            f"• 번장↔밴드 1:1 연결: {result['linked_1to1']:,}건 "
+            f"(시각 유사도 {result.get('visual_linked', 0):,}건 포함)\n"
             f"• 밴드 단독 상품: {result['band_only']:,}건",
         )
 
@@ -899,7 +995,10 @@ class BandSessionTabMixin:
                 "현재 작업이 끝난 뒤 다시 시도해 주세요.",
             )
             return
-        command = self._command("scan_band_own_posts_with_matches")
+        command = (
+            self._command("import_band_30d_ledger")
+            or self._command("scan_band_own_posts_with_matches")
+        )
         if command is None:
             command = self._command("find_band_sold_match_candidates")
             if command is None:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import numpy as np
+
 from nnos.domain.entities import Sku
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.domain.normalization import normalize_exact_match_title
@@ -24,6 +26,8 @@ from nnos.services.cashflow_reconcile import (
 _SAME_DAY_RE = re.compile(r"\[\s*당일\s*발송\s*\]", re.IGNORECASE)
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _TOKEN_RE = re.compile(r"[\s\[\](){}<>·,.\-_/|:+]+")
+
+_VISUAL_COSINE_THRESHOLD = 0.88
 
 _STOPWORDS = frozenset(
     {
@@ -65,7 +69,7 @@ _CATEGORY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "조거", "레깅스", "반바지", "쇼츠", "스커트", "치마",
         ),
     ),
-    ("ONEPIECE", ("원피스", "드레스", "점프수트", "바디수트")),
+    ("ONEPIECE", ("원피스", "드레스", "점프수트", "바디수트", "롬퍼", "우주복")),
     ("SHOES", ("신발", "스니커즈", "운동화", "부츠", "로퍼", "샌들", "슬리퍼", "구두")),
     (
         "TOP",
@@ -107,6 +111,24 @@ def _core_tokens(text: str, brand: str) -> set[str]:
         if len(tok) >= 2 and not tok.isdigit()
     }
     return tokens - _STOPWORDS - brand_tokens
+
+
+def _decode_unit_vector(blob: bytes | memoryview | None, dim: int) -> np.ndarray | None:
+    if not blob or dim <= 0:
+        return None
+    raw = bytes(blob)
+    if len(raw) == dim * 4:
+        vec = np.frombuffer(raw, dtype=np.float32).copy()
+    elif len(raw) == dim * 2:
+        vec = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+    else:
+        return None
+    if vec.size != dim or not np.isfinite(vec).all():
+        return None
+    norm = float(np.linalg.norm(vec))
+    if norm <= 0:
+        return None
+    return vec / norm
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +232,40 @@ def score_band_to_sku(post: BandLedgerPost, sku: Sku) -> CrossLinkCandidate | No
     return None
 
 
+def score_band_to_sku_visual(
+    post: BandLedgerPost,
+    sku: Sku,
+    post_vector: np.ndarray,
+    sku_vector: np.ndarray,
+    *,
+    min_cosine: float = _VISUAL_COSINE_THRESHOLD,
+) -> CrossLinkCandidate | None:
+    """2nd-pass visual-embedding similarity check with category/gender/brand guards."""
+    if post_vector.shape != sku_vector.shape or post_vector.size == 0:
+        return None
+    post_group = _category_group(post.category, post.title)
+    sku_group = _category_group(sku.category, sku.title)
+    if post_group and sku_group and post_group != sku_group:
+        return None
+    if not _gender_compatible(post.gender_target, sku.gender_target.value):
+        return None
+    # Block contradictory known brands
+    post_brands = normalized_brand_evidence(post.brand, post.title)
+    sku_brands = normalized_brand_evidence(sku.brand, sku.title)
+    if post_brands and sku_brands and not (post_brands & sku_brands):
+        return None
+    cosine = float(np.dot(post_vector, sku_vector))
+    if cosine < min_cosine:
+        return None
+    return CrossLinkCandidate(
+        band_pid=post.band_pid,
+        sku_id=sku.sku_id,
+        confidence=round(min(0.96, cosine), 3),
+        match_status="AUTO_HIGH",
+        rationale=f"사진 시각 유사도 1:1 ({int(round(cosine * 100))}%)",
+    )
+
+
 class ChannelCrossLinker:
     """Reconcile standalone Band ledger posts against OS SKUs with strict 1:1 assignment."""
 
@@ -219,8 +275,72 @@ class ChannelCrossLinker:
         self._sku_repo = SkuRepository(db)
         self._listing_repo = ListingRepository(db)
 
-    def reconcile_band_to_skus(self, *, days: int = 30) -> dict[str, int]:
-        """Compute strict 1:1 links and persist into cross_channel_links & channel_listings."""
+    def _load_band_embeddings(self, posts: list[BandLedgerPost]) -> dict[str, np.ndarray]:
+        uids = [p.post_uid for p in posts if p.post_uid]
+        urls = [normalize_band_url(p.post_url) for p in posts if p.post_url]
+        uid_to_pid = {p.post_uid: p.band_pid for p in posts if p.post_uid}
+        url_to_pid = {normalize_band_url(p.post_url): p.band_pid for p in posts if p.post_url}
+        vectors: dict[str, np.ndarray] = {}
+        if not uids and not urls:
+            return vectors
+        try:
+            with self._db.read_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT post_uid, post_url, visual_embedding, embedding_dim
+                    FROM band_market_posts
+                    WHERE visual_embedding IS NOT NULL AND embedding_dim > 0;
+                    """
+                ).fetchall()
+            for row in rows:
+                pid = uid_to_pid.get(str(row["post_uid"] or "")) or url_to_pid.get(
+                    normalize_band_url(row["post_url"])
+                )
+                if not pid or pid in vectors:
+                    continue
+                vec = _decode_unit_vector(row["visual_embedding"], int(row["embedding_dim"] or 0))
+                if vec is not None:
+                    vectors[pid] = vec
+        except Exception:
+            return vectors
+        return vectors
+
+    def _load_sku_embeddings(self, sku_ids: set[str]) -> dict[str, np.ndarray]:
+        vectors: dict[str, np.ndarray] = {}
+        if not sku_ids:
+            return vectors
+        ordered = sorted(sku_ids)
+        try:
+            with self._db.read_connection() as conn:
+                for offset in range(0, len(ordered), 400):
+                    batch = ordered[offset : offset + 400]
+                    placeholders = ", ".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"""
+                        SELECT sku_id, vector_dim, front_embedding_f16
+                        FROM sku_embeddings
+                        WHERE sku_id IN ({placeholders});
+                        """,
+                        tuple(batch),
+                    ).fetchall()
+                    for row in rows:
+                        vec = _decode_unit_vector(
+                            row["front_embedding_f16"], int(row["vector_dim"] or 0)
+                        )
+                        if vec is not None:
+                            vectors[str(row["sku_id"])] = vec
+        except Exception:
+            return vectors
+        return vectors
+
+    def reconcile_band_to_skus(
+        self,
+        *,
+        days: int = 30,
+        enable_visual_pass: bool = True,
+        visual_cosine_threshold: float = _VISUAL_COSINE_THRESHOLD,
+    ) -> dict[str, int]:
+        """Compute strict 1:1 links (Pass 1 text/URL + Pass 2 visual cosine) and persist."""
         posts = self._band_repo.list_posts(days=days)
         skus = [
             sku
@@ -229,21 +349,42 @@ class ChannelCrossLinker:
             for sku in self._sku_repo.list_by_state(state)
         ]
 
-        # 1. Also honor existing explicit Band channel_listings URLs
+        # Honor explicit user decisions (MANUAL, CONFIRMED, UNLINKED) from cross_channel_links
+        locked_band_pids: set[str] = set()
+        used_sku_ids: set[str] = set()
+        locked_linked_count = 0
         url_to_sku: dict[str, str] = {}
         with self._db.read_connection() as conn:
+            for row in conn.execute(
+                "SELECT remote_pid, sku_id, match_status FROM cross_channel_links "
+                "WHERE channel_code = 'band';"
+            ).fetchall():
+                status = str(row["match_status"] or "")
+                pid = str(row["remote_pid"] or "")
+                sid = str(row["sku_id"] or "")
+                if status == "UNLINKED":
+                    locked_band_pids.add(pid)
+                elif status in {"MANUAL", "CONFIRMED"} and sid:
+                    locked_band_pids.add(pid)
+                    used_sku_ids.add(sid)
+                    locked_linked_count += 1
             for row in conn.execute(
                 "SELECT sku_id, remote_url FROM channel_listings "
                 "WHERE channel_code = 'band' AND COALESCE(remote_url, '') != '';"
             ).fetchall():
                 url_to_sku[normalize_band_url(row["remote_url"])] = str(row["sku_id"])
 
-        scored: list[CrossLinkCandidate] = []
         post_by_pid = {p.band_pid: p for p in posts}
+        used_band_pids: set[str] = set(locked_band_pids)
+
+        # Pass 1: Direct URL + strict text/brand/category/gender 1:1 scoring
+        scored_pass1: list[CrossLinkCandidate] = []
         for post in posts:
+            if post.band_pid in used_band_pids:
+                continue
             direct_sku = url_to_sku.get(normalize_band_url(post.post_url))
-            if direct_sku:
-                scored.append(
+            if direct_sku and direct_sku not in used_sku_ids:
+                scored_pass1.append(
                     CrossLinkCandidate(
                         band_pid=post.band_pid,
                         sku_id=direct_sku,
@@ -254,23 +395,58 @@ class ChannelCrossLinker:
                 )
                 continue
             for sku in skus:
+                if sku.sku_id in used_sku_ids:
+                    continue
                 cand = score_band_to_sku(post, sku)
                 if cand is not None:
-                    scored.append(cand)
+                    scored_pass1.append(cand)
 
-        # Greedy 1:1 assignment (highest confidence first)
-        scored.sort(key=lambda c: (-c.confidence, c.band_pid, c.sku_id))
-        used_band_pids: set[str] = set()
-        used_sku_ids: set[str] = set()
+        scored_pass1.sort(key=lambda c: (-c.confidence, c.band_pid, c.sku_id))
         assigned: list[CrossLinkCandidate] = []
-        for cand in scored:
+        for cand in scored_pass1:
             if cand.band_pid in used_band_pids or cand.sku_id in used_sku_ids:
                 continue
             used_band_pids.add(cand.band_pid)
             used_sku_ids.add(cand.sku_id)
             assigned.append(cand)
 
-        linked_count = 0
+        # Pass 2: Visual embedding cosine similarity for remaining unmatched posts
+        visual_linked = 0
+        if enable_visual_pass:
+            remaining_posts = [p for p in posts if p.band_pid not in used_band_pids]
+            remaining_skus = [s for s in skus if s.sku_id not in used_sku_ids]
+            if remaining_posts and remaining_skus:
+                band_vecs = self._load_band_embeddings(remaining_posts)
+                if band_vecs:
+                    sku_vecs = self._load_sku_embeddings({s.sku_id for s in remaining_skus})
+                    scored_pass2: list[CrossLinkCandidate] = []
+                    for post in remaining_posts:
+                        pvec = band_vecs.get(post.band_pid)
+                        if pvec is None:
+                            continue
+                        for sku in remaining_skus:
+                            svec = sku_vecs.get(sku.sku_id)
+                            if svec is None:
+                                continue
+                            cand = score_band_to_sku_visual(
+                                post,
+                                sku,
+                                pvec,
+                                svec,
+                                min_cosine=visual_cosine_threshold,
+                            )
+                            if cand is not None:
+                                scored_pass2.append(cand)
+                    scored_pass2.sort(key=lambda c: (-c.confidence, c.band_pid, c.sku_id))
+                    for cand in scored_pass2:
+                        if cand.band_pid in used_band_pids or cand.sku_id in used_sku_ids:
+                            continue
+                        used_band_pids.add(cand.band_pid)
+                        used_sku_ids.add(cand.sku_id)
+                        assigned.append(cand)
+                        visual_linked += 1
+
+        linked_count = locked_linked_count
         created_listings = 0
         for cand in assigned:
             post = post_by_pid[cand.band_pid]
@@ -332,9 +508,15 @@ class ChannelCrossLinker:
         return {
             "total_band_posts": len(posts),
             "linked_1to1": linked_count,
+            "visual_linked": visual_linked,
             "band_only": max(0, len(posts) - linked_count),
             "created_listings": created_listings,
         }
 
 
-__all__ = ["ChannelCrossLinker", "CrossLinkCandidate", "score_band_to_sku"]
+__all__ = [
+    "ChannelCrossLinker",
+    "CrossLinkCandidate",
+    "score_band_to_sku",
+    "score_band_to_sku_visual",
+]

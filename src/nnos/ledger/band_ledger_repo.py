@@ -5,16 +5,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from nnos.domain.entities import KST, generate_id, kst_now, kst_now_iso
+from nnos.domain.enums import ChannelCode, ListingStatus
 from nnos.domain.metadata_repair import infer_sku_metadata
 from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
 
 _BAND_POST_URL_RE = re.compile(r"/band/(\d+)/post/(\d+)")
+_SAFE_DIR_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 
 def normalize_band_url(post_url: object) -> str:
@@ -35,6 +42,16 @@ def extract_band_pid(post_url: object, post_uid: object = "") -> str:
         return uid[:64]
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
     return f"band_{digest}"
+
+
+def format_short_band_pid(band_pid: object) -> str:
+    """Format a readable short post ID (e.g. '72376285_10461234' -> '10461234')."""
+    raw = str(band_pid or "").strip()
+    if "_" in raw:
+        prefix, tail = raw.rsplit("_", 1)
+        if prefix.isdigit() and tail.isdigit():
+            return tail
+    return raw
 
 
 def extract_band_post_title(body_text: object) -> str:
@@ -98,6 +115,92 @@ class CrossChannelLink:
     confidence: float = 0.0
     match_rationale: str = ""
     verified_at: str = ""
+
+
+_LIST_POSTS_SQL_PREFIX = """
+WITH primary_media AS (
+    SELECT sku_id,
+           COALESCE(studio_path, original_path) AS thumbnail_path,
+           ROW_NUMBER() OVER (
+               PARTITION BY sku_id
+               ORDER BY is_primary DESC, sort_order ASC, media_id
+           ) AS rn
+    FROM sku_media
+    WHERE storage_tier != 'PURGED_VECTOR_KEPT'
+), bunjang_pid AS (
+    SELECT sku_id, remote_listing_id,
+           ROW_NUMBER() OVER (
+               PARTITION BY sku_id
+               ORDER BY CASE listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                        updated_at DESC
+           ) AS rn
+    FROM channel_listings
+    WHERE channel_code = 'bunjang'
+      AND COALESCE(remote_listing_id, '') != ''
+)
+SELECT p.*,
+       COALESCE(cl.sku_id, '') AS linked_sku_id,
+       COALESCE(s.title, '') AS linked_sku_title,
+       COALESCE(pm.thumbnail_path, '') AS linked_sku_thumbnail,
+       COALESCE(bp.remote_listing_id, '') AS linked_bunjang_pid,
+       COALESCE(cl.match_status, '') AS link_status,
+       COALESCE(cl.confidence, 0.0) AS link_confidence,
+       COALESCE(cl.match_rationale, '') AS link_rationale
+FROM band_ledger_posts AS p
+LEFT JOIN cross_channel_links AS cl
+  ON cl.channel_code = 'band'
+ AND cl.remote_pid = p.band_pid
+ AND cl.match_status != 'UNLINKED'
+LEFT JOIN skus AS s ON s.sku_id = cl.sku_id
+LEFT JOIN primary_media AS pm ON pm.sku_id = cl.sku_id AND pm.rn = 1
+LEFT JOIN bunjang_pid AS bp ON bp.sku_id = cl.sku_id AND bp.rn = 1
+"""
+
+
+def _row_to_post(row: Any) -> BandLedgerPost:
+    try:
+        raw_photos = json.loads(str(row["photo_urls_json"] or "[]"))
+        photos = tuple(str(u) for u in raw_photos if isinstance(u, str) and u)
+    except (TypeError, ValueError):
+        photos = ()
+    return BandLedgerPost(
+        band_pid=str(row["band_pid"]),
+        post_uid=str(row["post_uid"] or ""),
+        post_url=str(row["post_url"] or ""),
+        band_id=str(row["band_id"] or ""),
+        account_id=str(row["account_id"] or "default"),
+        title=str(row["title"] or ""),
+        body_text=str(row["body_text"] or ""),
+        brand=str(row["brand"] or ""),
+        category=str(row["category"] or "기타"),
+        gender_target=str(row["gender_target"] or "UNISEX"),
+        size=str(row["size"] or "Free"),
+        garment_season=str(row["garment_season"] or "SPRING_FALL"),
+        market_tier=str(row["market_tier"] or "MAINSTREAM"),
+        list_price_krw=int(row["list_price_krw"] or 0),
+        sold_price_krw=(
+            int(row["sold_price_krw"])
+            if row["sold_price_krw"] is not None
+            else None
+        ),
+        post_status=str(row["post_status"] or "ACTIVE"),
+        comment_count=int(row["comment_count"] or 0),
+        winning_comment=str(row["winning_comment"] or ""),
+        buyer_name=str(row["buyer_name"] or ""),
+        comments_summary=str(row["comments_summary"] or ""),
+        thumbnail_path=str(row["thumbnail_path"] or ""),
+        photo_urls=photos,
+        posted_at=str(row["posted_at"] or ""),
+        last_synced_at=str(row["last_synced_at"] or ""),
+        updated_at=str(row["updated_at"] or ""),
+        linked_sku_id=str(row["linked_sku_id"] or ""),
+        linked_sku_title=str(row["linked_sku_title"] or ""),
+        linked_sku_thumbnail=str(row["linked_sku_thumbnail"] or ""),
+        linked_bunjang_pid=str(row["linked_bunjang_pid"] or ""),
+        link_status=str(row["link_status"] or ""),
+        link_confidence=float(row["link_confidence"] or 0.0),
+        link_rationale=str(row["link_rationale"] or ""),
+    )
 
 
 class BandLedgerRepository:
@@ -323,6 +426,140 @@ class BandLedgerRepository:
             )
         return self.upsert_posts(list(deduped.values()))
 
+    def repair_all_metadata(self, *, days: int = 90) -> int:
+        """Re-run deterministic metadata repair on existing standalone Band posts."""
+        posts = self.list_posts(days=days)
+        if not posts:
+            return 0
+        now_iso = kst_now_iso()
+        repaired = 0
+        with self._db.write_transaction() as conn:
+            for post in posts:
+                inferred = infer_sku_metadata(
+                    title=post.title,
+                    description=post.body_text,
+                    current_brand=post.brand,
+                    current_category=post.category,
+                    current_gender=post.gender_target,
+                    current_size=post.size,
+                    price_krw=int(post.sold_price_krw or post.list_price_krw or 0),
+                )
+                changed = (
+                    inferred.brand != post.brand
+                    or inferred.category != post.category
+                    or inferred.gender_target.value != post.gender_target
+                    or inferred.size != post.size
+                    or inferred.garment_season != post.garment_season
+                    or inferred.market_tier != post.market_tier
+                )
+                if not changed:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE band_ledger_posts
+                    SET brand = ?, category = ?, gender_target = ?, size = ?,
+                        garment_season = ?, market_tier = ?, updated_at = ?
+                    WHERE band_pid = ?;
+                    """,
+                    (
+                        inferred.brand,
+                        inferred.category,
+                        inferred.gender_target.value,
+                        inferred.size,
+                        inferred.garment_season,
+                        inferred.market_tier,
+                        now_iso,
+                        post.band_pid,
+                    ),
+                )
+                repaired += 1
+        return repaired
+
+    def get_post(self, band_pid: str) -> BandLedgerPost | None:
+        """Fetch one standalone Band post by band_pid with cross-channel projection."""
+        pid = str(band_pid or "").strip()
+        if not pid:
+            return None
+        with self._db.read_connection() as conn:
+            row = conn.execute(
+                _LIST_POSTS_SQL_PREFIX + " WHERE p.band_pid = ? LIMIT 1;",
+                (pid,),
+            ).fetchone()
+        return _row_to_post(row) if row is not None else None
+
+    def update_post_metadata(
+        self,
+        band_pid: str,
+        *,
+        title: str | None = None,
+        brand: str | None = None,
+        category: str | None = None,
+        gender_target: str | None = None,
+        size: str | None = None,
+        list_price_krw: int | None = None,
+        sold_price_krw: int | None = None,
+        post_status: str | None = None,
+        thumbnail_path: str | None = None,
+    ) -> BandLedgerPost | None:
+        """Persist user-edited or AI-reanalyzed metadata for one Band ledger post."""
+        existing = self.get_post(band_pid)
+        if existing is None:
+            return None
+        now_iso = kst_now_iso()
+        new_title = existing.title if title is None else str(title).strip()
+        new_brand = existing.brand if brand is None else str(brand).strip()
+        new_cat = existing.category if category is None else str(category).strip() or "기타"
+        new_gender = (
+            existing.gender_target
+            if gender_target is None
+            else str(gender_target).strip().upper() or "UNISEX"
+        )
+        new_size = existing.size if size is None else str(size).strip() or "Free"
+        new_list_price = (
+            existing.list_price_krw
+            if list_price_krw is None
+            else max(0, int(list_price_krw))
+        )
+        new_sold_price = (
+            existing.sold_price_krw
+            if sold_price_krw is None
+            else (int(sold_price_krw) if int(sold_price_krw) > 0 else None)
+        )
+        new_status = (
+            existing.post_status
+            if post_status is None
+            else str(post_status).strip().upper() or existing.post_status
+        )
+        new_thumb = (
+            existing.thumbnail_path
+            if thumbnail_path is None
+            else str(thumbnail_path).strip()
+        )
+        with self._db.write_transaction() as conn:
+            conn.execute(
+                """
+                UPDATE band_ledger_posts
+                SET title = ?, brand = ?, category = ?, gender_target = ?, size = ?,
+                    list_price_krw = ?, sold_price_krw = ?, post_status = ?,
+                    thumbnail_path = ?, updated_at = ?
+                WHERE band_pid = ?;
+                """,
+                (
+                    new_title,
+                    new_brand,
+                    new_cat,
+                    new_gender,
+                    new_size,
+                    new_list_price,
+                    new_sold_price,
+                    new_status,
+                    new_thumb,
+                    now_iso,
+                    existing.band_pid,
+                ),
+            )
+        return self.get_post(existing.band_pid)
+
     def list_posts(
         self,
         *,
@@ -336,97 +573,14 @@ class BandLedgerRepository:
         cutoff = (captured - timedelta(days=max(1, int(days)))).date().isoformat()
         with self._db.read_connection() as conn:
             rows = conn.execute(
-                """
-                WITH primary_media AS (
-                    SELECT sku_id,
-                           COALESCE(studio_path, original_path) AS thumbnail_path,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY sku_id
-                               ORDER BY is_primary DESC, sort_order ASC, media_id
-                           ) AS rn
-                    FROM sku_media
-                    WHERE storage_tier != 'PURGED_VECTOR_KEPT'
-                ), bunjang_pid AS (
-                    SELECT sku_id, remote_listing_id,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY sku_id
-                               ORDER BY CASE listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
-                                        updated_at DESC
-                           ) AS rn
-                    FROM channel_listings
-                    WHERE channel_code = 'bunjang'
-                      AND COALESCE(remote_listing_id, '') != ''
-                )
-                SELECT p.*,
-                       COALESCE(cl.sku_id, '') AS linked_sku_id,
-                       COALESCE(s.title, '') AS linked_sku_title,
-                       COALESCE(pm.thumbnail_path, '') AS linked_sku_thumbnail,
-                       COALESCE(bp.remote_listing_id, '') AS linked_bunjang_pid,
-                       COALESCE(cl.match_status, '') AS link_status,
-                       COALESCE(cl.confidence, 0.0) AS link_confidence,
-                       COALESCE(cl.match_rationale, '') AS link_rationale
-                FROM band_ledger_posts AS p
-                LEFT JOIN cross_channel_links AS cl
-                  ON cl.channel_code = 'band'
-                 AND cl.remote_pid = p.band_pid
-                 AND cl.match_status != 'UNLINKED'
-                LEFT JOIN skus AS s ON s.sku_id = cl.sku_id
-                LEFT JOIN primary_media AS pm ON pm.sku_id = cl.sku_id AND pm.rn = 1
-                LEFT JOIN bunjang_pid AS bp ON bp.sku_id = cl.sku_id AND bp.rn = 1
+                _LIST_POSTS_SQL_PREFIX
+                + """
                 WHERE p.posted_at = '' OR substr(p.posted_at, 1, 10) >= ?
                 ORDER BY p.posted_at DESC, p.band_pid DESC;
                 """,
                 (cutoff,),
             ).fetchall()
-
-        results: list[BandLedgerPost] = []
-        for row in rows:
-            try:
-                raw_photos = json.loads(str(row["photo_urls_json"] or "[]"))
-                photos = tuple(str(u) for u in raw_photos if isinstance(u, str) and u)
-            except (TypeError, ValueError):
-                photos = ()
-            results.append(
-                BandLedgerPost(
-                    band_pid=str(row["band_pid"]),
-                    post_uid=str(row["post_uid"] or ""),
-                    post_url=str(row["post_url"] or ""),
-                    band_id=str(row["band_id"] or ""),
-                    account_id=str(row["account_id"] or "default"),
-                    title=str(row["title"] or ""),
-                    body_text=str(row["body_text"] or ""),
-                    brand=str(row["brand"] or ""),
-                    category=str(row["category"] or "기타"),
-                    gender_target=str(row["gender_target"] or "UNISEX"),
-                    size=str(row["size"] or "Free"),
-                    garment_season=str(row["garment_season"] or "SPRING_FALL"),
-                    market_tier=str(row["market_tier"] or "MAINSTREAM"),
-                    list_price_krw=int(row["list_price_krw"] or 0),
-                    sold_price_krw=(
-                        int(row["sold_price_krw"])
-                        if row["sold_price_krw"] is not None
-                        else None
-                    ),
-                    post_status=str(row["post_status"] or "ACTIVE"),
-                    comment_count=int(row["comment_count"] or 0),
-                    winning_comment=str(row["winning_comment"] or ""),
-                    buyer_name=str(row["buyer_name"] or ""),
-                    comments_summary=str(row["comments_summary"] or ""),
-                    thumbnail_path=str(row["thumbnail_path"] or ""),
-                    photo_urls=photos,
-                    posted_at=str(row["posted_at"] or ""),
-                    last_synced_at=str(row["last_synced_at"] or ""),
-                    updated_at=str(row["updated_at"] or ""),
-                    linked_sku_id=str(row["linked_sku_id"] or ""),
-                    linked_sku_title=str(row["linked_sku_title"] or ""),
-                    linked_sku_thumbnail=str(row["linked_sku_thumbnail"] or ""),
-                    linked_bunjang_pid=str(row["linked_bunjang_pid"] or ""),
-                    link_status=str(row["link_status"] or ""),
-                    link_confidence=float(row["link_confidence"] or 0.0),
-                    link_rationale=str(row["link_rationale"] or ""),
-                )
-            )
-        return results
+        return [_row_to_post(row) for row in rows]
 
     def upsert_cross_link(
         self,
@@ -440,7 +594,7 @@ class BandLedgerRepository:
         confidence: float = 0.0,
         match_rationale: str = "",
     ) -> CrossChannelLink:
-        """Persist a 1:1 cross-channel link (preserving MANUAL/CONFIRMED over AUTO)."""
+        """Persist a 1:1 cross-channel link (preserving MANUAL/CONFIRMED/UNLINKED over AUTO)."""
         now_iso = kst_now_iso()
         link_id = generate_id("xlnk")
         with self._db.write_transaction() as conn:
@@ -454,7 +608,6 @@ class BandLedgerRepository:
                 and str(existing["match_status"]) in {"CONFIRMED", "MANUAL", "UNLINKED"}
                 and match_status == "AUTO_HIGH"
             ):
-                # Never overwrite explicit user decisions with automatic heuristics.
                 link_id = str(existing["link_id"])
             else:
                 conn.execute(
@@ -499,6 +652,231 @@ class BandLedgerRepository:
             verified_at=now_iso,
         )
 
+    def set_manual_cross_link(self, band_pid: str, sku_id: str) -> CrossChannelLink:
+        """Permanently bind one Band post to one OS/Bunjang SKU (1:1 MANUAL)."""
+        post = self.get_post(band_pid)
+        if post is None:
+            raise ValueError(f"밴드 원장 상품을 찾을 수 없습니다: {band_pid}")
+        clean_sku_id = str(sku_id or "").strip()
+        if not clean_sku_id:
+            raise ValueError("연결할 OS 상품 SKU ID가 비어 있습니다.")
+        link = self.upsert_cross_link(
+            sku_id=clean_sku_id,
+            channel_code=ChannelCode.BAND.value,
+            remote_pid=post.band_pid,
+            account_id=post.account_id,
+            remote_url=post.post_url,
+            match_status="MANUAL",
+            confidence=1.0,
+            match_rationale="수동 1:1 연결",
+        )
+        if post.post_uid:
+            with self._db.write_transaction() as conn:
+                conn.execute(
+                    "UPDATE band_market_posts SET sku_id = ? WHERE post_uid = ?;",
+                    (clean_sku_id, post.post_uid),
+                )
+        listings = ListingRepository(self._db)
+        existing_band = [
+            item
+            for item in listings.list_for_sku(clean_sku_id)
+            if item.channel_code == ChannelCode.BAND
+            and normalize_band_url(item.remote_url) == normalize_band_url(post.post_url)
+        ]
+        if not existing_band and post.post_url:
+            try:
+                listings.create_listing(
+                    sku_id=clean_sku_id,
+                    channel_code=ChannelCode.BAND,
+                    account_id=post.account_id or "default",
+                    remote_listing_id=post.band_pid,
+                    remote_url=post.post_url,
+                    listed_price_krw=max(
+                        0, int(post.sold_price_krw or post.list_price_krw or 0)
+                    ),
+                    listing_status=(
+                        ListingStatus.SOLD_HERE
+                        if post.post_status == "SOLD"
+                        else ListingStatus.ACTIVE
+                    ),
+                    channel_payload={
+                        "band_pid": post.band_pid,
+                        "band_post_status": post.post_status,
+                        "band_posted_at": post.posted_at,
+                        "band_comment_count": post.comment_count,
+                        "manual_link": True,
+                    },
+                    published_at=post.posted_at or None,
+                )
+            except Exception:
+                pass
+        return link
+
+    def unlink_cross_link(self, band_pid: str) -> None:
+        """Permanently mark a Band post as UNLINKED so auto-matching never re-links it."""
+        post = self.get_post(band_pid)
+        if post is None:
+            return
+        now_iso = kst_now_iso()
+        with self._db.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT link_id FROM cross_channel_links "
+                "WHERE channel_code = 'band' AND remote_pid = ?;",
+                (post.band_pid,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE cross_channel_links
+                    SET match_status = 'UNLINKED',
+                        confidence = 0.0,
+                        match_rationale = '수동 연결 해제',
+                        verified_at = ?
+                    WHERE channel_code = 'band' AND remote_pid = ?;
+                    """,
+                    (now_iso, post.band_pid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO cross_channel_links (
+                        link_id, sku_id, channel_code, remote_pid, account_id,
+                        remote_url, match_status, confidence, match_rationale, verified_at
+                    ) VALUES (?, '', 'band', ?, ?, ?, 'UNLINKED', 0.0, '수동 연결 해제', ?);
+                    """,
+                    (
+                        generate_id("xlnk"),
+                        post.band_pid,
+                        post.account_id or "default",
+                        normalize_band_url(post.post_url),
+                        now_iso,
+                    ),
+                )
+            if post.post_uid:
+                conn.execute(
+                    "UPDATE band_market_posts SET sku_id = NULL WHERE post_uid = ?;",
+                    (post.post_uid,),
+                )
+
+    def search_linkable_skus(
+        self, query: str = "", *, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        """Search OS/Bunjang SKUs for 1:1 manual Band linking (0 raw SQL in HUD)."""
+        cleaned = str(query or "").strip()
+        like = f"%{cleaned}%"
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                WITH primary_media AS (
+                    SELECT sku_id,
+                           COALESCE(studio_path, original_path) AS thumbnail_path,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY sku_id
+                               ORDER BY is_primary DESC, sort_order ASC, media_id
+                           ) AS rn
+                    FROM sku_media
+                    WHERE storage_tier != 'PURGED_VECTOR_KEPT'
+                ), bunjang_pid AS (
+                    SELECT sku_id, remote_listing_id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY sku_id
+                               ORDER BY CASE listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                                        updated_at DESC
+                           ) AS rn
+                    FROM channel_listings
+                    WHERE channel_code = 'bunjang'
+                      AND COALESCE(remote_listing_id, '') != ''
+                )
+                SELECT s.sku_id, s.title, s.brand, s.category, s.size, s.state,
+                       s.base_list_price_krw,
+                       COALESCE(bp.remote_listing_id, '') AS bunjang_pid,
+                       COALESCE(pm.thumbnail_path, '') AS thumbnail_path
+                FROM skus AS s
+                LEFT JOIN bunjang_pid AS bp ON bp.sku_id = s.sku_id AND bp.rn = 1
+                LEFT JOIN primary_media AS pm ON pm.sku_id = s.sku_id AND pm.rn = 1
+                WHERE s.state != 'LIQUIDATED'
+                  AND (
+                      ? = ''
+                      OR s.title LIKE ?
+                      OR s.brand LIKE ?
+                      OR s.sku_id LIKE ?
+                      OR COALESCE(bp.remote_listing_id, '') LIKE ?
+                  )
+                ORDER BY CASE s.state WHEN 'LISTED' THEN 0 WHEN 'SOLD' THEN 1 ELSE 2 END,
+                         s.updated_at DESC
+                LIMIT ?;
+                """,
+                (cleaned, like, like, like, like, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {
+                "sku_id": str(row["sku_id"]),
+                "title": str(row["title"] or ""),
+                "brand": str(row["brand"] or ""),
+                "category": str(row["category"] or ""),
+                "size": str(row["size"] or ""),
+                "state": str(row["state"] or ""),
+                "base_list_price_krw": int(row["base_list_price_krw"] or 0),
+                "bunjang_pid": str(row["bunjang_pid"] or ""),
+                "thumbnail_path": str(row["thumbnail_path"] or ""),
+            }
+            for row in rows
+        ]
+
+    def backup_post_photos(
+        self,
+        app_root: Path | str,
+        post: BandLedgerPost,
+        *,
+        download_remote: bool = True,
+        timeout_sec: float = 8.0,
+    ) -> list[str]:
+        """Persist Band post photos under ``<app_root>/band_backup/YYYYMMDD/<band_pid>/``."""
+        root = Path(app_root)
+        date_folder = (
+            post.posted_at[:10].replace("-", "")
+            if len(post.posted_at) >= 10 and post.posted_at[:4].isdigit()
+            else f"{kst_now():%Y%m%d}"
+        )
+        safe_pid = _SAFE_DIR_RE.sub("_", post.band_pid or "unknown")[:64]
+        target_dir = root / "band_backup" / date_folder / safe_pid
+        saved: list[str] = []
+
+        # 1. Copy local thumbnail_path into band_backup if present
+        if post.thumbnail_path:
+            src = Path(post.thumbnail_path)
+            if src.is_file():
+                target_dir.mkdir(parents=True, exist_ok=True)
+                ext = src.suffix.lower() if src.suffix else ".jpg"
+                dest = target_dir / f"00_thumb{ext}"
+                if not dest.exists():
+                    shutil.copy2(src, dest)
+                saved.append(str(dest))
+
+        # 2. Download remote photo_urls into band_backup (idempotent, fail-safe)
+        if download_remote and post.photo_urls:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for idx, url in enumerate(post.photo_urls[:8], start=1):
+                if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                    continue
+                dest = target_dir / f"{idx:02d}.jpg"
+                if dest.exists() and dest.stat().st_size > 0:
+                    saved.append(str(dest))
+                    continue
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                        data = resp.read(10 * 1024 * 1024)
+                    if data:
+                        dest.write_bytes(data)
+                        saved.append(str(dest))
+                except Exception:
+                    continue
+
+        if saved and (not post.thumbnail_path or not Path(post.thumbnail_path).is_file()):
+            self.update_post_metadata(post.band_pid, thumbnail_path=saved[0])
+        return saved
+
     def mark_band_post_sold(
         self,
         *,
@@ -540,5 +918,6 @@ __all__ = [
     "CrossChannelLink",
     "extract_band_pid",
     "extract_band_post_title",
+    "format_short_band_pid",
     "normalize_band_url",
 ]

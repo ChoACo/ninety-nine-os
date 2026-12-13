@@ -384,15 +384,25 @@ class CrossChannelReconcileService:
             for listing in band_rows:
                 remote_url = str(listing["remote_url"] or "").strip()
                 if remote_url:
+                    counts_found: list[int] = []
                     post = conn.execute(
                         "SELECT comment_count FROM band_market_posts WHERE post_url = ? LIMIT 1;",
                         (remote_url,),
                     ).fetchone()
-                    if post is not None:
-                        value = post["comment_count"]
-                        stored_comment_counts[str(listing["listing_id"])] = (
-                            int(value) if value is not None else None
-                        )
+                    if post is not None and post["comment_count"] is not None:
+                        counts_found.append(int(post["comment_count"]))
+                    try:
+                        ledger_post = conn.execute(
+                            "SELECT comment_count FROM band_ledger_posts "
+                            "WHERE post_url = ? LIMIT 1;",
+                            (remote_url,),
+                        ).fetchone()
+                        if ledger_post is not None and ledger_post["comment_count"] is not None:
+                            counts_found.append(int(ledger_post["comment_count"]))
+                    except Exception:
+                        pass
+                    if counts_found:
+                        stored_comment_counts[str(listing["listing_id"])] = max(counts_found)
 
         queued_listings = [
             row

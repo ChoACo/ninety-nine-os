@@ -111,6 +111,19 @@ def _band_post_url_owners(
         reference = str(listing.remote_url or "").strip()
         if reference:
             owners.setdefault(reference, set()).add(listing.sku_id)
+    try:
+        with db.read_connection() as conn:
+            for row in conn.execute(
+                "SELECT sku_id, remote_url FROM cross_channel_links "
+                "WHERE channel_code = 'band' "
+                "AND match_status IN ('CONFIRMED', 'MANUAL', 'AUTO_HIGH') "
+                "AND COALESCE(remote_url, '') != '' AND COALESCE(sku_id, '') != '';"
+            ).fetchall():
+                reference = str(row["remote_url"] or "").strip()
+                if reference:
+                    owners.setdefault(reference, set()).add(str(row["sku_id"]))
+    except Exception:
+        pass
     return owners
 
 
@@ -2066,13 +2079,29 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             )
         if standalone_posts:
             band_repo.upsert_posts(standalone_posts)
+        repaired_meta = band_repo.repair_all_metadata(days=max(days, 90))
+
+        backed_up_photos = 0
+        storage = getattr(self, "storage", None)
+        app_root = getattr(storage, "app_root", None) if storage is not None else None
+        if app_root is not None:
+            for post in band_repo.list_posts(days=days):
+                try:
+                    saved = band_repo.backup_post_photos(app_root, post)
+                    if saved:
+                        backed_up_photos += 1
+                except Exception:
+                    continue
 
         link_result = ChannelCrossLinker(self.db).reconcile_band_to_skus(days=days)
         return {
             "total_posts": int(scan.get("total", len(rows))),
             "matched_skus": int(link_result.get("linked_1to1", 0)),
+            "visual_linked": int(link_result.get("visual_linked", 0)),
             "linked_listings": int(link_result.get("created_listings", 0)),
             "band_only": int(link_result.get("band_only", 0)),
+            "repaired_meta": repaired_meta,
+            "backed_up_photos": backed_up_photos,
             "confirmed_sold": int(scan.get("confirmed", 0)),
             "bid_candidates": int(scan.get("candidates", 0)),
         }

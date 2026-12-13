@@ -221,10 +221,10 @@ def test_unified_push_buttons_and_band_table_zero_blank_cells_with_sorting(
         window.inventory_matrix._refresh_band_sold_table()
         table = window.inventory_matrix.band_sold_table
         assert table.isSortingEnabled() is True
-        assert table.columnCount() == 12
+        assert table.columnCount() == 13
         assert table.rowCount() == 2
         for r in range(table.rowCount()):
-            for c in range(1, table.columnCount()):
+            for c in range(2, table.columnCount()):
                 item = table.item(r, c)
                 assert item is not None, f"Blank item at row={r}, col={c}"
                 assert item.text().strip() != "", f"Empty text at row={r}, col={c}"
