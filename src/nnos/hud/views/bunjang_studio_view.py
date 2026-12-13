@@ -772,13 +772,25 @@ class BunjangStudioView(QWidget):
         self._run_task(f"{label} 중...", operation)
 
     def _finish_publish(self, result: object) -> None:
-        self.progress_label.setText("작업 완료")
         ids = self._task_sku_ids
         self._task_sku_ids = ()
         self.refresh()
         self.skus_changed.emit(ids)
-        detail = f" · {result}" if isinstance(result, str) and result else ""
-        self.status_message.emit(f"번개 등록 완료 · {len(ids)}벌{detail}")
+        summary = (
+            result.strip()
+            if isinstance(result, str) and result.strip()
+            else f"번개장터 일괄 등록 완료 · {len(ids)}벌"
+        )
+        has_failure = "실패/미준비 0벌" not in summary and (
+            "실패" in summary or "오류" in summary or "Error" in summary
+        )
+        self.progress_label.setText(summary)
+        self.status_message.emit(summary)
+        if self.isVisible():
+            if has_failure:
+                QMessageBox.warning(self, "번개장터 등록 결과 (일부 확인 필요)", summary)
+            else:
+                QMessageBox.information(self, "번개장터 등록 완료", summary)
 
     # --------------------------------------------------------------- tasks
     def _run_task(self, label: str, operation) -> None:
@@ -799,6 +811,8 @@ class BunjangStudioView(QWidget):
     def _on_task_failed(self, message: str) -> None:
         self.progress_label.setText(message)
         self.status_message.emit(message)
+        if self.isVisible():
+            QMessageBox.warning(self, "번개장터 등록 실패", message)
 
     def _on_task_finished(self) -> None:
         task = self._task

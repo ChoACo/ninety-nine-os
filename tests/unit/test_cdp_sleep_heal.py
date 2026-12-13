@@ -397,9 +397,9 @@ def test_background_window_uses_real_chrome_and_foreground_reuses_existing_sessi
     )
     transport.open(background=True)
     original_spawn_count = len(cluster.spawn_history)
-    assert "--headless" not in transport.last_launch_arguments
-    assert "--window-position=-32000,-32000" in transport.last_launch_arguments
-    assert "--start-minimized" in transport.last_launch_arguments
+    assert "--headless=new" in transport.last_launch_arguments
+    assert "--window-position=-32000,-32000" not in transport.last_launch_arguments
+    assert "--start-minimized" not in transport.last_launch_arguments
 
     transport.bring_to_foreground()
 
@@ -444,6 +444,7 @@ def test_default_transport_launches_visible_and_closes_chrome_safely(
     transport.open()
 
     arguments = transport.last_launch_arguments
+    assert "--headless=new" not in arguments
     assert "--window-position=-32000,-32000" not in arguments
     assert "--start-minimized" not in arguments
     assert cluster.spawn_history

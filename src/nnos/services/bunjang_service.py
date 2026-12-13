@@ -1051,7 +1051,33 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             if len(failures) > 5:
                 detail += f" / 외 {len(failures) - 5}건"
             message += f" · {detail}"
+        self._close_background_bunjang_transport()
         return message
+
+    def _close_background_bunjang_transport(self) -> None:
+        """Shut down the Bunjang Chrome process after a background batch completes."""
+        registry = getattr(self, "channel_registry", None)
+        if registry is None:
+            return
+        try:
+            adapter = registry.get(ChannelCode.BUNJANG, "default")
+        except Exception:
+            return
+        transport = getattr(adapter, "transport", None)
+        if transport is None:
+            return
+        is_bg = bool(
+            getattr(transport, "_running_background", False)
+            or getattr(transport, "_background", False)
+        )
+        if not is_bg:
+            return
+        close_fn = getattr(transport, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.debug("Background Bunjang browser cleanup skipped: %s", exc)
 
     @staticmethod
     def _resolve_bunjang_remote_title(

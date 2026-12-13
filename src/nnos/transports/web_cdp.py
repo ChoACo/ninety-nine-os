@@ -474,12 +474,12 @@ def build_chrome_launch_arguments(
         "--no-default-browser-check",
     ]
     if background:
-        # Keep this legacy option explicit; normal transport operations must be visible.
+        # True Chrome headless prevents taskbar ghost windows and prevents
+        # child popups (e.g. Bunjang image-upload) from jumping onto screen.
         arguments.extend(
             [
-                "--window-position=-32000,-32000",
-                "--window-size=1280,900",
-                "--start-minimized",
+                "--headless=new",
+                "--window-size=1440,1000",
             ]
         )
     for flag in extra_flags:
