@@ -303,6 +303,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
         self._add_action(actions, "💰 판매 확정", self._run_sale)
+        self.audit_inventory_button = QPushButton("🩺 전체 가격·메타 검증")
+        self.audit_inventory_button.setToolTip(
+            "활성 재고 전체의 급매 잔류·저가·과고가·AI 오분석·브랜드 혼입·"
+            "사진 누락을 한 번에 점검합니다."
+        )
+        self.audit_inventory_button.clicked.connect(self._open_inventory_audit_dialog)
+        actions.addWidget(self.audit_inventory_button)
         self.repair_metadata_button = QPushButton("🧹 메타 일괄 보정")
         self.repair_metadata_button.setToolTip(
             "브랜드·카테고리·성별·사이즈·시즌·3-Tier를 제목과 상세 정보 기준으로 즉시 보정합니다."
@@ -927,6 +934,31 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         source_index = self.proxy.mapToSource(proxy_index)
         if source_index.isValid():
             self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
+
+    def _open_inventory_audit_dialog(self) -> None:
+        from nnos.hud.widgets.inventory_audit_dialog import InventoryAuditDialog
+
+        dialog = InventoryAuditDialog(
+            self._db,
+            store_profile_id=self.store_profile_id,
+            parent=self,
+        )
+        dialog.exec()
+        if dialog.applied_price_count > 0:
+            self.refresh()
+            self.status_message.emit(
+                f"가격 검증 제안가 {dialog.applied_price_count}건을 반영했습니다 "
+                "(번장 수정대기 등록)."
+            )
+        if dialog.selected_for_reanalysis:
+            target_ids = set(dialog.selected_for_reanalysis)
+            self.model.set_checked_sku_ids(target_ids)
+            self._sync_header_check_state()
+            self._update_action_buttons()
+            self.status_message.emit(
+                f"이상 항목 {len(target_ids)}건을 선택했습니다. "
+                "'✨ 선택 AI 재분석' 또는 '🧹 메타 일괄 보정'을 실행하세요."
+            )
 
     def _run_repair_metadata(self, ids: tuple[str, ...]) -> None:
         command = self._command("repair_inventory_metadata")

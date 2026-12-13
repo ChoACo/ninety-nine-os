@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 from pathlib import Path
 
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
@@ -181,12 +180,22 @@ class SalesServiceMixin(RuntimeServiceMixin):
         )
         db_path = Path(self.db.db_path)
         if db_path.is_file():
+            import sqlite3
+
             stamp = kst_now_iso()[:19].replace("-", "").replace(":", "").replace("T", "_")
             backup_path = db_path.with_name(f"nnos.pre_reset_{stamp}.sqlite3")
             try:
-                shutil.copy2(db_path, backup_path)
-            except OSError:
-                logger.warning("Pre-reset ledger backup failed for %s", db_path, exc_info=True)
+                with sqlite3.connect(str(db_path)) as src, sqlite3.connect(
+                    str(backup_path)
+                ) as dst:
+                    src.backup(dst)
+                    check = dst.execute("PRAGMA quick_check;").fetchone()
+                    if not check or str(check[0]).lower() != "ok":
+                        logger.warning("Pre-reset backup quick_check warning: %s", check)
+            except Exception:
+                logger.warning(
+                    "WAL-safe pre-reset ledger backup failed for %s", db_path, exc_info=True
+                )
 
         deleted: dict[str, int] = {}
         with self.db.write_transaction() as conn:
@@ -199,9 +208,18 @@ class SalesServiceMixin(RuntimeServiceMixin):
             rotation_tables = sorted(
                 name for name in existing_tables if name.startswith("band_rotation")
             )
+            if "band_market_posts" in existing_tables:
+                cols = {
+                    str(c["name"])
+                    for c in conn.execute("PRAGMA table_info(band_market_posts);").fetchall()
+                }
+                if "sku_id" in cols:
+                    conn.execute("UPDATE band_market_posts SET sku_id = NULL;")
             table_order = [
                 "outbox_jobs",
                 *rotation_tables,
+                "cross_channel_links",
+                "sale_outcomes",
                 "optimization_proposals",
                 "channel_listings",
                 "sku_media",

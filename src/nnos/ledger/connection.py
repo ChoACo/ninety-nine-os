@@ -266,6 +266,40 @@ class LedgerDatabase:
             "temp_store": temp_store,
         }
 
+    def diagnose_health(self) -> dict[str, object]:
+        """Run non-destructive SQLite WAL integrity, FK, and storage health checks."""
+        with self.read_connection() as conn:
+            quick_rows = [
+                str(row[0]) for row in conn.execute("PRAGMA quick_check;").fetchall()
+            ]
+            fk_rows = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            migration_count = int(
+                conn.execute("SELECT COUNT(*) FROM schema_migrations;").fetchone()[0]
+            )
+            sku_count = int(conn.execute("SELECT COUNT(*) FROM skus;").fetchone()[0])
+            listing_count = int(
+                conn.execute("SELECT COUNT(*) FROM channel_listings;").fetchone()[0]
+            )
+            journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+
+        db_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+        quick_ok = quick_rows == ["ok"]
+        fk_ok = len(fk_rows) == 0
+        return {
+            "healthy": quick_ok and fk_ok and journal_mode == "wal",
+            "journal_mode": journal_mode,
+            "quick_check_ok": quick_ok,
+            "quick_check_messages": tuple(quick_rows),
+            "foreign_key_violations": len(fk_rows),
+            "migration_count": migration_count,
+            "sku_count": sku_count,
+            "listing_count": listing_count,
+            "db_size_bytes": db_bytes,
+            "wal_size_bytes": wal_bytes,
+        }
+
     def wal_checkpoint(self, mode: CheckpointMode = "PASSIVE") -> tuple[int, int, int]:
         """Run a WAL checkpoint (used before Windows sleep or during idle maintenance)."""
         if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:

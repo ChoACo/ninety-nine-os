@@ -289,11 +289,24 @@ class SettingsView(QWidget):
         else:
             self.db_backup_status_label.setText("마지막 백업 기록이 없습니다.")
         backup_layout.addWidget(self.db_backup_status_label)
+        backup_btn_row = QHBoxLayout()
+        backup_btn_row.setSpacing(8)
         self.db_backup_now_button = QPushButton("지금 즉시 백업")
         self.db_backup_now_button.clicked.connect(
             lambda: self.db_backup_requested.emit(True)
         )
-        backup_layout.addWidget(self.db_backup_now_button)
+        self.db_health_check_button = QPushButton("🔍 원장 DB 무결성·WAL 진단")
+        self.db_health_check_button.setToolTip(
+            "SQLite WAL 무결성(quick_check), 외래키 정합성(foreign_key_check), "
+            "WAL 용량을 점검합니다."
+        )
+        self.db_health_check_button.clicked.connect(self._run_db_health_check)
+        backup_btn_row.addWidget(self.db_backup_now_button)
+        backup_btn_row.addWidget(self.db_health_check_button)
+        backup_layout.addLayout(backup_btn_row)
+        self.db_health_status_label = QLabel("")
+        self.db_health_status_label.setWordWrap(True)
+        backup_layout.addWidget(self.db_health_status_label)
         root.addWidget(backup_card)
 
         data_card = QFrame()
@@ -408,6 +421,34 @@ class SettingsView(QWidget):
             )
         except Exception as exc:
             self.status_message.emit(f"백업 폴더 저장 실패: {type(exc).__name__}: {exc}")
+
+    def _run_db_health_check(self) -> dict[str, object]:
+        from nnos.ledger.connection import LedgerDatabase
+
+        db_path = self._storage.ledger_db_path
+        if not db_path.is_file():
+            msg = "원장 DB 파일이 아직 생성되지 않았습니다."
+            self.db_health_status_label.setText(msg)
+            self.status_message.emit(msg)
+            return {"healthy": False, "error": "missing"}
+        db = LedgerDatabase(db_path, auto_migrate=False)
+        try:
+            report = db.diagnose_health()
+        finally:
+            db.close()
+        db_mb = int(report["db_size_bytes"]) / (1024 * 1024)
+        wal_kb = int(report["wal_size_bytes"]) / 1024
+        status_icon = "✅ 정상" if report["healthy"] else "⚠️ 점검 필요"
+        summary = (
+            f"{status_icon} · WAL={report['journal_mode']} · "
+            f"FK위반={report['foreign_key_violations']}건 · "
+            f"스키마={report['migration_count']}단계 · "
+            f"SKU={report['sku_count']}건 · "
+            f"DB {db_mb:.2f}MB / WAL {wal_kb:.1f}KB"
+        )
+        self.db_health_status_label.setText(summary)
+        self.status_message.emit(f"DB 무결성 진단 완료: {summary}")
+        return report
 
     def set_db_backup_status(self, message: str) -> None:
         """Update the visible result of an automatic or manual backup."""

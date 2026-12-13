@@ -600,6 +600,31 @@ class SkuRepository:
             conn.execute("DELETE FROM sku_embeddings WHERE sku_id = ?;", (sku_id,))
             conn.execute("DELETE FROM band_rotation_state WHERE sku_id = ?;", (sku_id,))
             conn.execute("DELETE FROM outbox_jobs WHERE sku_id = ?;", (sku_id,))
+            existing_tables = {
+                str(row["name"])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table';"
+                ).fetchall()
+            }
+            for optional_table in (
+                "cross_channel_links",
+                "sale_outcomes",
+                "optimization_proposals",
+            ):
+                if optional_table in existing_tables:
+                    conn.execute(
+                        f"DELETE FROM {optional_table} WHERE sku_id = ?;", (sku_id,)
+                    )
+            if "band_market_posts" in existing_tables:
+                cols = {
+                    str(c["name"])
+                    for c in conn.execute("PRAGMA table_info(band_market_posts);").fetchall()
+                }
+                if "sku_id" in cols:
+                    conn.execute(
+                        "UPDATE band_market_posts SET sku_id = NULL WHERE sku_id = ?;",
+                        (sku_id,),
+                    )
             cursor = conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
             return cursor.rowcount == 1
 
@@ -721,6 +746,34 @@ class SkuRepository:
                 f"DELETE FROM sku_events WHERE sku_id IN ({selected_placeholders});",
                 params,
             )
+            existing_tables = {
+                str(row["name"])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table';"
+                ).fetchall()
+            }
+            for optional_table in (
+                "cross_channel_links",
+                "sale_outcomes",
+                "optimization_proposals",
+            ):
+                if optional_table in existing_tables:
+                    conn.execute(
+                        f"DELETE FROM {optional_table} "
+                        f"WHERE sku_id IN ({selected_placeholders});",
+                        params,
+                    )
+            if "band_market_posts" in existing_tables:
+                cols = {
+                    str(c["name"])
+                    for c in conn.execute("PRAGMA table_info(band_market_posts);").fetchall()
+                }
+                if "sku_id" in cols:
+                    conn.execute(
+                        "UPDATE band_market_posts SET sku_id = NULL "
+                        f"WHERE sku_id IN ({selected_placeholders});",
+                        params,
+                    )
             cursor = conn.execute(
                 f"DELETE FROM skus WHERE sku_id IN ({selected_placeholders});",
                 params,
