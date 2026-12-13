@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import statistics
 import threading
@@ -42,6 +43,15 @@ from nnos.ledger.visual_vector_repo import VisualVectorRepository
 # returned 404 during the direct live verification on 2026-12-04.
 BUNJANG_SEARCH_URL = "https://api.bunjang.co.kr/api/search/v8/web/search"
 BUNJANG_FIND_URL = BUNJANG_SEARCH_URL
+def _bunjang_price_concurrency() -> int:
+    try:
+        return max(1, min(12, int(os.environ.get("NNOS_BUNJANG_PRICE_CONCURRENCY", "5"))))
+    except ValueError:
+        return 5
+
+
+_BUNJANG_PRICE_SEMAPHORE = threading.BoundedSemaphore(_bunjang_price_concurrency())
+
 BUNJANG_SIMILAR_PRODUCTS_URL = "https://api.bunjang.co.kr/api/rec/v3/products/product-detail"
 KARROT_SEARCH_URL = "https://www.daangn.com/kr/buy-sell/"
 JOONGNA_SEARCH_URL = "https://web.joongna.com/search/"
@@ -1911,12 +1921,13 @@ class BunjangMarketPriceClient:
         if not pid or not pid.isdigit():
             return []
         try:
-            self._pace_request()
-            payload = self._transport.get_json(
-                f"{BUNJANG_SIMILAR_PRODUCTS_URL}?{urlencode({'pid': pid})}",
-                headers=self._headers,
-                timeout_sec=self._timeout_seconds,
-            )
+            with _BUNJANG_PRICE_SEMAPHORE:
+                self._pace_request()
+                payload = self._transport.get_json(
+                    f"{BUNJANG_SIMILAR_PRODUCTS_URL}?{urlencode({'pid': pid})}",
+                    headers=self._headers,
+                    timeout_sec=self._timeout_seconds,
+                )
             data = payload.get("data")
             rows = data.get("data") if isinstance(data, Mapping) else None
             if not isinstance(rows, list):

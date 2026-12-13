@@ -160,12 +160,20 @@ class DefaultChromeProcessLauncher:
                     return candidate
         raise TransportConnectionError("Google Chrome을 설치한 뒤 다시 시도해 주세요.")
 
+    @staticmethod
+    def _win_no_window_kwargs() -> dict[str, int]:
+        if os.name == "nt":
+            return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        return {}
+
     def spawn(self, arguments: Sequence[str]) -> int | None:
-        proc = subprocess.Popen(
-            list(arguments),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if any(str(arg).startswith("--headless") for arg in arguments):
+            kwargs.update(self._win_no_window_kwargs())
+        proc = subprocess.Popen(list(arguments), **kwargs)
         self._processes[proc.pid] = proc
         return proc.pid
 
@@ -177,6 +185,7 @@ class DefaultChromeProcessLauncher:
                 capture_output=True,
                 check=False,
                 timeout=5,
+                **self._win_no_window_kwargs(),
             )
         elif proc is not None and proc.poll() is None:
             proc.terminate()
@@ -194,6 +203,7 @@ class DefaultChromeProcessLauncher:
                 capture_output=True,
                 check=False,
                 timeout=5,
+                **self._win_no_window_kwargs(),
             )
         elif proc is not None and proc.poll() is None:
             proc.kill()

@@ -163,10 +163,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         return widget
 
     def take_bunjang_session_tab(self) -> QWidget:
-        """Transfer the existing Bunjang listing panel to its channel hub."""
-        panel = self._take_session_tab(self.bunjang_session_tab)
-        panel.setVisible(True)
-        return panel
+        """Transfer the existing Bunjang listing panel without flashing a top-level window."""
+        return self._take_session_tab(self.bunjang_session_tab)
 
     def take_band_session_tab(self) -> QWidget:
         """Transfer the existing Band sales scanner to its channel hub."""
@@ -347,6 +345,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             lambda: self._run_repair_metadata(self.model.checked_sku_ids)
         )
         actions.addWidget(self.repair_metadata_button)
+        self.strip_phrases_button = QPushButton("✂️ 문구 일괄 정리")
+        self.strip_phrases_button.setToolTip(
+            "OS 원장·번장·밴드 문구에서 당일배송/급매 등 불필요한 문구를 일괄 삭제하고 "
+            "번개장터 수정대기(즉시 반영 가능)로 등록합니다."
+        )
+        self.strip_phrases_button.clicked.connect(
+            lambda: self._run_strip_phrases(self.model.checked_sku_ids)
+        )
+        actions.addWidget(self.strip_phrases_button)
         self.ai_reanalyze_button = QPushButton("✨ 선택 AI 재분석")
         self.ai_reanalyze_button.setToolTip(
             "선택한 상품의 사진과 정보를 AI로 다시 분석해 메타데이터와 시세를 보강합니다."
@@ -1164,16 +1171,38 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             return
 
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
+            import os
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
             applied: list[str] = []
             failed: list[dict[str, str]] = []
-            report(0, len(ids), f"선택 {len(ids):,}벌 AI 재분석 시작")
-            for index, sku_id in enumerate(ids, start=1):
+            report(0, len(ids), f"선택 {len(ids):,}벌 AI 재분석 시작 (병렬)")
+            try:
+                max_workers = max(
+                    1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12")))
+                )
+            except ValueError:
+                max_workers = 12
+
+            def _analyze_one(sku_id: str) -> tuple[str, str | None]:
                 try:
                     command((sku_id,), force_refresh=True)
-                    applied.append(sku_id)
+                    return sku_id, None
                 except Exception as exc:
-                    failed.append({"sku_id": sku_id, "error": str(exc)})
-                report(index, len(ids), f"AI 재분석 · {sku_id}")
+                    return sku_id, str(exc)
+
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, max(1, len(ids))),
+                thread_name_prefix="nnos-matrix-ai",
+            ) as pool:
+                futures = [pool.submit(_analyze_one, sid) for sid in ids]
+                for index, future in enumerate(as_completed(futures), start=1):
+                    sku_id, err = future.result()
+                    if err is None:
+                        applied.append(sku_id)
+                    else:
+                        failed.append({"sku_id": sku_id, "error": err})
+                    report(index, len(ids), f"AI 재분석 · {sku_id}")
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),
@@ -1183,6 +1212,85 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             }
 
         self._launch(f"선택 {len(ids):,}벌 AI 재분석 중…", operation)
+
+    def _run_strip_phrases(self, ids: tuple[str, ...]) -> None:
+        command = self._command("strip_phrases_from_skus")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "문구 일괄 정리 서비스가 연결되지 않았습니다."
+            )
+            return
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QVBoxLayout
+
+        scope_label = f"선택한 {len(ids):,}벌" if ids else "전체 활성 재고"
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"문구 일괄 정리 · {scope_label}")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(
+                f"{scope_label}에서 삭제할 문구를 쉼표(,)로 구분해 입력하세요.\n"
+                "정리된 상품은 번개장터 수정대기(bunjang_dirty_fields)로 자동 마킹됩니다."
+            )
+        )
+        phrases_input = QLineEdit("당일배송, 급매, 당일발송")
+        layout.addWidget(phrases_input)
+        clean_os_cb = QCheckBox("OS 원장 (제목 · 본문)")
+        clean_os_cb.setChecked(True)
+        clean_bj_cb = QCheckBox("번개장터 전용 문구")
+        clean_bj_cb.setChecked(True)
+        clean_band_cb = QCheckBox("네이버밴드 전용 문구")
+        clean_band_cb.setChecked(True)
+        push_now_cb = QCheckBox("정리 직후 번개장터 수정 즉시 반영")
+        push_now_cb.setChecked(False)
+        for cb in (clean_os_cb, clean_bj_cb, clean_band_cb, push_now_cb):
+            layout.addWidget(cb)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        phrases = [
+            part.strip()
+            for part in phrases_input.text().replace("\n", ",").split(",")
+            if part.strip()
+        ]
+        if not phrases:
+            self.status_message.emit("삭제할 문구를 1개 이상 입력해 주세요.")
+            return
+        target_ids = list(ids) if ids else None
+        push_command = self._command("push_bunjang_updates") if push_now_cb.isChecked() else None
+
+        def operation(report: Callable[[int, int, str], None]) -> object:
+            result = command(
+                target_ids,
+                phrases,
+                clean_os=clean_os_cb.isChecked(),
+                clean_bunjang=clean_bj_cb.isChecked(),
+                clean_band=clean_band_cb.isChecked(),
+                mark_bunjang_dirty=True,
+                progress_callback=report,
+            )
+            if (
+                push_command is not None
+                and isinstance(result, Mapping)
+                and result.get("bunjang_ready_sku_ids")
+            ):
+                ready_ids = list(result["bunjang_ready_sku_ids"])
+                push_result = push_command(ready_ids, progress_callback=report)
+                return {
+                    **dict(result),
+                    "bunjang_push": push_result,
+                }
+            return result
+
+        self._launch(
+            f"{scope_label} 문구 일괄 정리 중…",
+            operation,
+            session_context=("bunjang", "default") if push_command is not None else None,
+        )
 
     def _sync_bunjang_list(self) -> None:
         command = self._command("sync_bunjang_live_listings")
@@ -1312,16 +1420,38 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             return
 
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
+            import os
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
             analyzed: list[str] = []
             failed: list[dict[str, str]] = []
-            report(0, len(ids), f"선택 {len(ids):,}벌 재분석 시작")
-            for index, sku_id in enumerate(ids, start=1):
+            report(0, len(ids), f"선택 {len(ids):,}벌 재분석 시작 (병렬)")
+            try:
+                max_workers = max(
+                    1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12")))
+                )
+            except ValueError:
+                max_workers = 12
+
+            def _one(sku_id: str) -> tuple[str, str | None]:
                 try:
                     command((sku_id,))
-                    analyzed.append(sku_id)
+                    return sku_id, None
                 except Exception as exc:
-                    failed.append({"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"})
-                report(index, len(ids), f"상품 재분석 · {sku_id}")
+                    return sku_id, f"{type(exc).__name__}: {exc}"
+
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, max(1, len(ids))),
+                thread_name_prefix="nnos-matrix-reanalyze",
+            ) as pool:
+                futures = [pool.submit(_one, sid) for sid in ids]
+                for index, future in enumerate(as_completed(futures), start=1):
+                    sku_id, err = future.result()
+                    if err is None:
+                        analyzed.append(sku_id)
+                    else:
+                        failed.append({"sku_id": sku_id, "error": err})
+                    report(index, len(ids), f"상품 재분석 · {sku_id}")
             return {
                 "applied_count": len(analyzed),
                 "failed_count": len(failed),

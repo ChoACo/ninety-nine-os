@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -861,6 +863,14 @@ class StudioWorkspace(QWidget):
         self.studio_all_button.clicked.connect(self._run_studio_all)
         self._job_buttons.append(self.studio_all_button)
         toolbar.addWidget(self.studio_all_button)
+        self.analyze_and_cutout_button = QPushButton("⚡ AI 분석+누끼 동시")
+        self.analyze_and_cutout_button.setProperty("variant", "primary")
+        self.analyze_and_cutout_button.setToolTip(
+            "선택 상품의 AI 분석(네트워크 12병렬)과 스튜디오 누끼(로컬 GPU)를 동시에 실행합니다."
+        )
+        self.analyze_and_cutout_button.clicked.connect(self._run_analyze_and_cutout)
+        self._job_buttons.append(self.analyze_and_cutout_button)
+        toolbar.addWidget(self.analyze_and_cutout_button)
         self.studio_background_combo = QComboBox()
         for label, value in (
             ("자동 배경", "AUTO"),
@@ -2079,7 +2089,14 @@ class StudioWorkspace(QWidget):
                 finally:
                     self._emit_sku_progress(sku_id, "")
 
-            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="nnos-analysis") as pool:
+            try:
+                ai_workers = max(1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12"))))
+            except ValueError:
+                ai_workers = 12
+            with ThreadPoolExecutor(
+                max_workers=min(ai_workers, max(1, len(sku_ids))),
+                thread_name_prefix="nnos-analysis",
+            ) as pool:
                 futures = [pool.submit(analyze_one, sku_id) for sku_id in sku_ids]
                 for index, future in enumerate(as_completed(futures), start=1):
                     sku_id, error = future.result()
@@ -2275,6 +2292,125 @@ class StudioWorkspace(QWidget):
         if mode == "shadow" and accepts_background:
             return command(sku_id, mode, str(self.studio_background_combo.currentData()))
         return command(sku_id, mode)
+
+    def _run_analyze_and_cutout(self, *_args: object) -> None:
+        """Run network-bound AI analysis (12 workers) and GPU cutout concurrently."""
+        sku_ids = self._selected_ids()
+        if not sku_ids:
+            self.status_message.emit("AI 분석과 누끼를 동시에 실행할 상품을 선택하세요.")
+            return
+        if self._analyze_command is None or self._studio_command is None:
+            self.status_message.emit("AI 분석 또는 스튜디오 누끼 서비스가 연결되지 않았습니다.")
+            return
+        analyze_command = self._analyze_command
+        studio_command = self._studio_command
+
+        def combined(progress: ProgressReporter) -> dict[str, object]:
+            total_steps = len(sku_ids) * 2
+            done_steps = 0
+            step_lock = threading.Lock()
+            ai_ok: list[str] = []
+            ai_fail: list[tuple[str, str]] = []
+            cutout_ok: list[str] = []
+            cutout_fail: list[tuple[str, str]] = []
+
+            def tick(detail: str) -> None:
+                nonlocal done_steps
+                with step_lock:
+                    done_steps += 1
+                    cur = done_steps
+                progress(cur, total_steps, detail)
+
+            progress(0, total_steps, f"AI 분석+누끼 동시 시작 · {len(sku_ids):,}벌")
+
+            def run_ai_branch() -> None:
+                try:
+                    workers = max(
+                        1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12")))
+                    )
+                except ValueError:
+                    workers = 12
+
+                def one_ai(sku_id: str) -> tuple[str, str | None]:
+                    self._emit_sku_progress(sku_id, "AI+누끼 병렬 중...")
+                    try:
+                        analyze_command((sku_id,))
+                        return sku_id, None
+                    except Exception as exc:
+                        return sku_id, f"{type(exc).__name__}: {exc}"
+
+                with ThreadPoolExecutor(
+                    max_workers=min(workers, max(1, len(sku_ids))),
+                    thread_name_prefix="nnos-ai-par",
+                ) as pool:
+                    futures = [pool.submit(one_ai, sid) for sid in sku_ids]
+                    for fut in as_completed(futures):
+                        sid, err = fut.result()
+                        if err is None:
+                            ai_ok.append(sid)
+                            self.sku_analysis_saved.emit(sid)
+                        else:
+                            ai_fail.append((sid, err))
+                        tick(f"AI 분석 완료 · {sid}")
+
+            def run_cutout_branch() -> None:
+                for sid in sku_ids:
+                    if self._has_studio_shadow(sid):
+                        cutout_ok.append(sid)
+                        tick(f"누끼 기존 유지 · {sid}")
+                        continue
+                    try:
+                        self._call_studio_command(studio_command, sid, "shadow")
+                        cutout_ok.append(sid)
+                        self.sku_studio_completed.emit(sid)
+                    except Exception as exc:
+                        cutout_fail.append((sid, f"{type(exc).__name__}: {exc}"))
+                    finally:
+                        self._emit_sku_progress(sid, "")
+                    tick(f"누끼 완료 · {sid}")
+
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="nnos-dual") as dual:
+                f_ai = dual.submit(run_ai_branch)
+                f_gpu = dual.submit(run_cutout_branch)
+                f_ai.result()
+                f_gpu.result()
+
+            for sid in sku_ids:
+                self._emit_sku_progress(sid, "")
+
+            return {
+                "ai_ok": tuple(ai_ok),
+                "ai_fail": tuple(ai_fail),
+                "cutout_ok": tuple(cutout_ok),
+                "cutout_fail": tuple(cutout_fail),
+            }
+
+        def finish_combined(result: object) -> None:
+            self.refresh()
+            if isinstance(result, Mapping):
+                ai_ok = tuple(result.get("ai_ok", ()))
+                ai_fail = tuple(result.get("ai_fail", ()))
+                cutout_ok = tuple(result.get("cutout_ok", ()))
+                cutout_fail = tuple(result.get("cutout_fail", ()))
+                changed = tuple(dict.fromkeys((*ai_ok, *cutout_ok)))
+                if changed:
+                    self.skus_changed.emit(changed)
+                summary = (
+                    f"AI+누끼 동시 완료 · AI 성공 {len(ai_ok)} / 실패 {len(ai_fail)} · "
+                    f"누끼 성공 {len(cutout_ok)} / 실패 {len(cutout_fail)}"
+                )
+            else:
+                summary = f"AI+누끼 동시 완료: {result}"
+            self.progress_label.setText(summary)
+            self.status_message.emit(summary)
+            if self.isVisible():
+                QMessageBox.information(self, "AI 분석 + 누끼 동시 완료", summary)
+
+        self._start_background_task(
+            f"AI 분석 + 누끼 동시 실행 중... ({len(sku_ids)}벌)",
+            combined,
+            finish_combined,
+        )
 
     def _run_studio(self, mode: str) -> None:
         if mode == "shadow":

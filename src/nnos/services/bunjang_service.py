@@ -3443,3 +3443,169 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "updated": updated,
             "skipped_locked": skipped_locked,
         }
+
+    def strip_phrases_from_skus(
+        self,
+        sku_ids: Sequence[str] | None,
+        phrases: Sequence[str],
+        *,
+        clean_os: bool = True,
+        clean_bunjang: bool = True,
+        clean_band: bool = True,
+        mark_bunjang_dirty: bool = True,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Remove unwanted phrases (e.g. 당일배송/급매) across OS, Bunjang, and Band copies."""
+        cleaned_phrases = [
+            str(phrase).strip()
+            for phrase in dict.fromkeys(phrases)
+            if str(phrase).strip()
+        ]
+        if not cleaned_phrases:
+            return {
+                "scanned": 0,
+                "updated": 0,
+                "applied_count": 0,
+                "failed_count": 0,
+                "skipped_count": 0,
+                "changed_sku_ids": [],
+                "bunjang_ready_sku_ids": [],
+            }
+
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        if sku_ids:
+            targets = [
+                sku
+                for sid in dict.fromkeys(str(s) for s in sku_ids if str(s))
+                if (sku := repository.get_sku(sid)) is not None
+            ]
+        else:
+            targets = [
+                sku
+                for state in SkuState
+                if state not in {SkuState.SOLD, SkuState.LIQUIDATED}
+                for sku in repository.list_by_state(state)
+            ]
+
+        def _strip_text(value: str) -> str:
+            text = value
+            for phrase in cleaned_phrases:
+                text = re.sub(re.escape(phrase), "", text, flags=re.IGNORECASE)
+            # Clean empty brackets/parens left behind after stripping phrases
+            text = re.sub(r"[\[\(\【\<]\s*[\]\)\】\>]", "", text)
+            lines = [re.sub(r"[ 	]{2,}", " ", line).strip() for line in text.splitlines()]
+            # Collapse consecutive blank lines
+            compact: list[str] = []
+            for line in lines:
+                if not line and (not compact or not compact[-1]):
+                    continue
+                compact.append(line)
+            while compact and not compact[-1]:
+                compact.pop()
+            return "\n".join(compact).strip()
+
+        def _strip_single_line(value: str) -> str:
+            cleaned = _strip_text(value).replace("\n", " ")
+            cleaned = re.sub(r"\s{2,}", " ", cleaned)
+            cleaned = re.sub(r"^[\s·/\-_|]+|[\s·/\-_|]+$", "", cleaned)
+            return cleaned.strip()
+
+        total = len(targets)
+        updated_ids: list[str] = []
+        bunjang_ready_ids: list[str] = []
+        skipped_count = 0
+        if progress_callback is not None and total > 0:
+            progress_callback(0, total, f"문구 정리 준비 · 총 {total:,}벌")
+
+        for index, sku in enumerate(targets, start=1):
+            if progress_callback is not None:
+                short_title = (sku.title or sku.sku_code).strip()[:24]
+                progress_callback(index, total, f"문구 정리 · {short_title}")
+
+            changes: dict[str, Any] = {}
+            dirty_additions: set[str] = set()
+            attrs = dict(sku.attributes or {})
+            attrs_changed = False
+
+            if clean_os:
+                new_title = _strip_single_line(sku.title)
+                if new_title != sku.title and new_title:
+                    changes["title"] = new_title
+                    dirty_additions.add("title")
+                new_desc = _strip_text(sku.description)
+                if new_desc != sku.description:
+                    changes["description"] = new_desc
+                    dirty_additions.add("description")
+
+            copies_raw = attrs.get("platform_copies")
+            copies = dict(copies_raw) if isinstance(copies_raw, Mapping) else {}
+            copies_changed = False
+
+            for channel_key, enabled in (("bunjang", clean_bunjang), ("band", clean_band)):
+                if not enabled:
+                    continue
+                entry_raw = copies.get(channel_key)
+                if not isinstance(entry_raw, Mapping):
+                    continue
+                entry = dict(entry_raw)
+                entry_changed = False
+                if isinstance(entry.get("title"), str):
+                    stripped = _strip_single_line(entry["title"])
+                    if stripped != entry["title"] and stripped:
+                        entry["title"] = stripped
+                        entry_changed = True
+                        if channel_key == "bunjang":
+                            dirty_additions.add("title")
+                if isinstance(entry.get("body"), str):
+                    stripped = _strip_text(entry["body"])
+                    if stripped != entry["body"]:
+                        entry["body"] = stripped
+                        entry_changed = True
+                        if channel_key == "bunjang":
+                            dirty_additions.add("description")
+                if entry_changed:
+                    copies[channel_key] = entry
+                    copies_changed = True
+
+            if copies_changed:
+                attrs["platform_copies"] = copies
+                attrs_changed = True
+
+            if not changes and not attrs_changed:
+                skipped_count += 1
+                continue
+
+            has_bunjang_listing = any(
+                listing.channel_code == ChannelCode.BUNJANG and listing.remote_listing_id
+                for listing in listings.list_for_sku(sku.sku_id)
+            )
+            if mark_bunjang_dirty and has_bunjang_listing:
+                existing_dirty = attrs.get("bunjang_dirty_fields", [])
+                merged_dirty = set(
+                    str(field) for field in existing_dirty
+                ) if isinstance(existing_dirty, list) else set()
+                merged_dirty.update(dirty_additions or {"title", "description"})
+                attrs["bunjang_dirty_fields"] = sorted(merged_dirty)
+                attrs_changed = True
+                bunjang_ready_ids.append(sku.sku_id)
+
+            if attrs_changed:
+                changes["attributes"] = attrs
+
+            repository.update_sku(
+                sku.sku_id,
+                expected_lock_version=sku.lock_version,
+                **changes,
+            )
+            updated_ids.append(sku.sku_id)
+
+        return {
+            "scanned": total,
+            "updated": len(updated_ids),
+            "applied_count": len(updated_ids),
+            "failed_count": 0,
+            "skipped_count": skipped_count,
+            "changed_sku_ids": updated_ids,
+            "bunjang_ready_sku_ids": bunjang_ready_ids,
+        }

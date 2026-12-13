@@ -209,8 +209,13 @@ class BandSession:
         if background:
             arguments.extend(["--headless=new", "--window-size=1440,1000"])
         arguments.append(DEFAULT_BAND_URL)
-        subprocess.Popen(arguments,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if background and os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(arguments, **popen_kwargs)
         for _ in range(50):
             result = self.status()
             if result["connected"]:

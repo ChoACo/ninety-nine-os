@@ -86,15 +86,17 @@ class SubprocessAdbRunner:
         executable = self.resolve_adb_executable()
         cmd = [executable, *(str(a) for a in args)]
         try:
-            completed = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
-            )
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": timeout_sec,
+                "check": False,
+            }
+            if os.name == "nt":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            completed = subprocess.run(cmd, **run_kwargs)
             return AdbCommandResult(
                 args=tuple(str(a) for a in args),
                 returncode=int(completed.returncode),

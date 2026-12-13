@@ -13,6 +13,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import re
 import socket
 import time
@@ -1858,8 +1859,14 @@ class OpenRouterClient:
         else:
             missing = [Path(path) for path in paths]
 
-        for offset in range(0, len(missing), 6):
-            chunk = missing[offset : offset + 6]
+        chunks = [
+            (offset, missing[offset : offset + 6])
+            for offset in range(0, len(missing), 6)
+        ]
+
+        def _classify_chunk(
+            offset: int, chunk: list[Path]
+        ) -> tuple[list[Path], dict[int, Mapping[str, Any]], str]:
             payloads = [_shot_classification_payload(path) for path in chunk]
             result = self.call_role(
                 "grouping",
@@ -1897,6 +1904,33 @@ class OpenRouterClient:
             }
             if set(entries_by_index) != set(range(len(chunk))):
                 raise OpenRouterSchemaError("사진 샷 분류 결과의 index가 누락되었습니다.")
+            return chunk, entries_by_index, result.model
+
+        try:
+            max_workers = max(1, min(16, int(os.environ.get("NNOS_GROUPING_WORKERS", "10"))))
+        except ValueError:
+            max_workers = 10
+
+        chunk_outputs: list[tuple[list[Path], dict[int, Mapping[str, Any]], str]] = []
+        if len(chunks) <= 1 or max_workers == 1:
+            for offset, chunk in chunks:
+                chunk_outputs.append(_classify_chunk(offset, chunk))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, len(chunks)),
+                thread_name_prefix="nnos-grouping-vlm",
+            ) as pool:
+                futures = [
+                    pool.submit(_classify_chunk, offset, chunk)
+                    for offset, chunk in chunks
+                ]
+                for future in futures:
+                    chunk_outputs.append(future.result())
+
+        cache_entries: list[dict[str, Any]] = []
+        for chunk, entries_by_index, model_name in chunk_outputs:
             classified.update(
                 (str(path), str(entries_by_index[index]["shot_type"]))
                 for index, path in enumerate(chunk)
@@ -1904,14 +1938,27 @@ class OpenRouterClient:
             if self._grouping_cache_repo is not None:
                 for index, path in enumerate(chunk):
                     entry = entries_by_index[index]
-                    self._grouping_cache_repo.cache_classification(
-                        sha256=path_hashes[path],
-                        shot_type=str(entry["shot_type"]),
-                        confidence=float(entry.get("confidence", 0.0)),
-                        rotation_degrees=int(entry.get("rotation_degrees", 0)),
-                        rotation_confidence=float(entry.get("rotation_confidence", 0.0)),
-                        model=result.model,
+                    cache_entries.append(
+                        {
+                            "sha256": path_hashes[path],
+                            "shot_type": str(entry["shot_type"]),
+                            "confidence": float(entry.get("confidence", 0.0)),
+                            "rotation_degrees": int(entry.get("rotation_degrees", 0)),
+                            "rotation_confidence": float(
+                                entry.get("rotation_confidence", 0.0)
+                            ),
+                            "model": model_name,
+                        }
                     )
+        if self._grouping_cache_repo is not None and cache_entries:
+            batch_writer = getattr(
+                self._grouping_cache_repo, "cache_classifications_batch", None
+            )
+            if callable(batch_writer):
+                batch_writer(cache_entries)
+            else:
+                for item in cache_entries:
+                    self._grouping_cache_repo.cache_classification(**item)
         return classified
 
 
