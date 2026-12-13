@@ -46,8 +46,10 @@ from nnos.hud.views.inventory_matrix_reconcile_tab import SoldReconcileTabMixin
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     apply_unified_table_style,
     make_page_header,
+    style_progress_bar,
 )
 from nnos.intelligence.band_channel_recommender import BandChannelRecommender
 from nnos.ledger.connection import LedgerDatabase
@@ -135,13 +137,20 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.session_tabs.currentChanged.connect(self._on_session_tab_changed)
         self.task_finished.connect(self._refresh_band_session_after_task)
         root.addWidget(self.session_tabs, 1)
-        self.progress = QProgressBar()
+        self.progress_container = QWidget()
+        prog_layout = QVBoxLayout(self.progress_container)
+        prog_layout.setContentsMargins(0, 2, 0, 0)
+        prog_layout.setSpacing(4)
+        self.progress_label = QLabel("")
+        self.progress_label.setObjectName("matrixProgressLabel")
+        self.progress_label.setStyleSheet("font-weight: 600; font-size: 12px;")
+        prog_layout.addWidget(self.progress_label)
+        self.progress = style_progress_bar(QProgressBar())
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setFixedHeight(18)
-        self.progress.setTextVisible(True)
+        prog_layout.addWidget(self.progress)
         self._set_progress_active(False)
-        root.addWidget(self.progress)
+        root.addWidget(self.progress_container)
 
     def _take_session_tab(self, widget: QWidget | None) -> QWidget:
         if widget is None:
@@ -821,55 +830,68 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 self.status_message.emit(f"로그인 확인 시각 저장 실패: {exc}")
 
     def _set_progress_active(self, active: bool, title: str = "") -> None:
+        self.progress_container.setVisible(active)
         self.progress.setVisible(active)
         band_container = getattr(self, "band_progress_container", None)
         band_bar = getattr(self, "band_progress", None)
         band_label = getattr(self, "band_progress_label", None)
         if active:
-            self.progress.setRange(0, 0)
-            if title:
-                self.progress.setFormat(title)
+            status_title = title or "작업 준비 중"
+            apply_progress_state(
+                self.progress,
+                0,
+                0,
+                status_title,
+                status_label=self.progress_label,
+                indeterminate=True,
+            )
             if band_container is not None:
                 band_container.setVisible(True)
             if band_bar is not None:
-                band_bar.setRange(0, 0)
-                if title:
-                    band_bar.setFormat(title)
-            if band_label is not None and title:
-                band_label.setText(title)
+                apply_progress_state(
+                    band_bar,
+                    0,
+                    0,
+                    status_title,
+                    status_label=band_label,
+                    indeterminate=True,
+                )
         else:
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
+            self.progress.setFormat("")
+            self.progress_label.setText("")
             if band_container is not None:
                 band_container.setVisible(False)
             if band_bar is not None:
                 band_bar.setRange(0, 100)
                 band_bar.setValue(0)
+                band_bar.setFormat("")
             if band_label is not None:
                 band_label.setText("")
 
     def _show_progress(self, completed: int, total: int, label: str) -> None:
         self.task_progress.emit(completed, total, label)
         indeterminate = total <= 0 or "건 수집" in str(label)
-        formatted = (
-            f"{label} ({completed}/{total})"
-            if indeterminate and total > 0
-            else (f"{label} · {completed}/{total}" if total > 0 else str(label))
+        apply_progress_state(
+            self.progress,
+            completed,
+            total,
+            label,
+            status_label=self.progress_label,
+            indeterminate=indeterminate,
         )
-        bars = [self.progress]
         band_bar = getattr(self, "band_progress", None)
-        if band_bar is not None:
-            bars.append(band_bar)
-        for bar in bars:
-            if indeterminate:
-                bar.setRange(0, 0)
-            else:
-                bar.setRange(0, max(1, total))
-                bar.setValue(min(completed, max(1, total)))
-            bar.setFormat(formatted)
         band_label = getattr(self, "band_progress_label", None)
-        if band_label is not None:
-            band_label.setText(formatted)
+        if band_bar is not None:
+            apply_progress_state(
+                band_bar,
+                completed,
+                total,
+                label,
+                status_label=band_label,
+                indeterminate=indeterminate,
+            )
 
     def reset_filters(self) -> None:
         self.search.setCurrentText("")
@@ -1144,13 +1166,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             applied: list[str] = []
             failed: list[dict[str, str]] = []
+            report(0, len(ids), f"선택 {len(ids):,}벌 AI 재분석 시작")
             for index, sku_id in enumerate(ids, start=1):
                 try:
                     command((sku_id,), force_refresh=True)
                     applied.append(sku_id)
                 except Exception as exc:
                     failed.append({"sku_id": sku_id, "error": str(exc)})
-                report(index, len(ids), f"AI 재분석 ({index}/{len(ids)})")
+                report(index, len(ids), f"AI 재분석 · {sku_id}")
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),
@@ -1170,9 +1193,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 "번개 리스트 동기화 서비스가 연결되지 않았습니다.",
             )
             return
+        def operation(report: Callable[[int, int, str], None]) -> object:
+            try:
+                return command(progress_callback=report)
+            except TypeError:
+                return command()
+
         self._launch(
             "번개 리스트 동기화 중…",
-            lambda _report: command(),
+            operation,
             session_context=("bunjang", "default"),
         )
 
@@ -1198,13 +1227,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             applied: list[str] = []
             failed: list[dict[str, str]] = []
+            report(0, len(ids), f"선택 {len(ids):,}벌 판매 확정 시작")
             for index, sku_id in enumerate(ids, start=1):
                 try:
                     command(sku_id, price, "BUNJANG", "")
                     applied.append(sku_id)
                 except Exception as exc:
                     failed.append({"sku_id": sku_id, "error": str(exc)})
-                report(index, len(ids), sku_id)
+                report(index, len(ids), f"판매 확정 · {sku_id}")
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),
@@ -1284,13 +1314,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             analyzed: list[str] = []
             failed: list[dict[str, str]] = []
+            report(0, len(ids), f"선택 {len(ids):,}벌 재분석 시작")
             for index, sku_id in enumerate(ids, start=1):
                 try:
                     command((sku_id,))
                     analyzed.append(sku_id)
                 except Exception as exc:
                     failed.append({"sku_id": sku_id, "error": f"{type(exc).__name__}: {exc}"})
-                report(index, len(ids), sku_id)
+                report(index, len(ids), f"상품 재분석 · {sku_id}")
             return {
                 "applied_count": len(analyzed),
                 "failed_count": len(failed),

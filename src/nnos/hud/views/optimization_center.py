@@ -39,10 +39,12 @@ from nnos.hud.theme import status_color, status_label
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     apply_unified_table_style,
     make_page_header,
     set_button_variant,
     style_metric_value,
+    style_progress_bar,
     style_section_title,
     style_surface_card,
 )
@@ -363,13 +365,10 @@ class OptimizationCenter(QWidget):
         label.setObjectName(label_name)
         label.setMinimumWidth(240)
         row.addWidget(label, 1)
-        bar = QProgressBar()
+        bar = style_progress_bar(QProgressBar(), min_width=240)
         bar.setObjectName(bar_name)
         bar.setRange(0, 100)
         bar.setValue(0)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(8)
-        bar.setMinimumWidth(220)
         bar.setVisible(False)
         row.addWidget(bar)
         layout.addLayout(row)
@@ -983,9 +982,15 @@ class OptimizationCenter(QWidget):
         self._task_label = label
         self._task_has_popup = popup
         for label_widget, progress_bar in self._progress_widgets:
-            label_widget.setText(progress_label or label)
-            progress_bar.setRange(0, 0)
             progress_bar.setVisible(True)
+            apply_progress_state(
+                progress_bar,
+                0,
+                0,
+                progress_label or label,
+                status_label=label_widget,
+                indeterminate=True,
+            )
         task = _OptimizationTask(operation, self, progress_label or label)
         self._active_task = task
         self._task_handler = handler
@@ -1038,14 +1043,13 @@ class OptimizationCenter(QWidget):
     def _update_progress(self, current: int, total: int, label: str) -> None:
         self.task_progress.emit(current, total, label)
         for progress_label, progress_bar in self._progress_widgets:
-            progress_label.setText(
-                f"{label} ({current}/{total})" if total > 0 else f"{label} (0/0)"
+            apply_progress_state(
+                progress_bar,
+                current,
+                total,
+                label,
+                status_label=progress_label,
             )
-            if total <= 0:
-                progress_bar.setRange(0, 0)
-            else:
-                progress_bar.setRange(0, total)
-                progress_bar.setValue(min(max(current, 0), total))
 
     def _set_task_buttons(self, enabled: bool) -> None:
         self.diagnose_button.setEnabled(enabled and self._diagnose_command is not None)
@@ -1083,9 +1087,15 @@ def _invoke_with_progress(
     except (TypeError, ValueError):
         supports_progress = False
     if supports_progress:
-        kwargs["progress_callback"] = (
-            lambda current, total, _detail: report(current, total, progress_label)
-        )
+        def _forward_progress(current: int, total: int, detail: str = "") -> None:
+            clean_detail = str(detail or "").strip()
+            if clean_detail and clean_detail != progress_label:
+                combined = f"{progress_label} · {clean_detail}"
+            else:
+                combined = progress_label
+            report(current, total, combined)
+
+        kwargs["progress_callback"] = _forward_progress
         return command(*args, **kwargs)
     report(0, 0, progress_label)
     result = command(*args, **kwargs)

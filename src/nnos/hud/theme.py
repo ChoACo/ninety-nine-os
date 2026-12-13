@@ -163,10 +163,12 @@ QComboBox QAbstractItemView {{
 
 /* ------------------------------------------------------ progress */
 QProgressBar {{
-    background-color: {ELEVATED}; color: {FOREGROUND}; border: 0;
-    border-radius: 4px; text-align: center; height: 8px;
+    background-color: {ELEVATED}; color: {FOREGROUND};
+    border: 1px solid {BORDER}; border-radius: 6px;
+    text-align: center; min-height: 20px;
+    font-size: 11px; font-weight: 600;
 }}
-QProgressBar::chunk {{ background-color: {ACCENT}; border-radius: 4px; }}
+QProgressBar::chunk {{ background-color: {ACCENT}; border-radius: 5px; }}
 
 /* --------------------------------------------------------- tabs */
 QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 8px; top: -1px; }}

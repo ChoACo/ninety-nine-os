@@ -88,9 +88,11 @@ from nnos.hud.theme import (
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     make_page_header,
     set_badge_tint,
     style_caption,
+    style_progress_bar,
     style_surface_card,
 )
 from nnos.hud.widgets.image_canvas import AspectImageCanvas
@@ -812,10 +814,9 @@ class StudioWorkspace(QWidget):
         self.progress_label = style_caption(QLabel("대기 중"))
         self.progress_label.setMinimumWidth(240)
         status_row.addWidget(self.progress_label, 1)
-        self.progress_bar = QProgressBar()
+        self.progress_bar = style_progress_bar(QProgressBar(), min_width=240)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setMinimumWidth(220)
         self.progress_bar.setVisible(False)
         status_row.addWidget(self.progress_bar)
         root.addLayout(status_row)
@@ -2716,9 +2717,15 @@ class StudioWorkspace(QWidget):
         self._clear_all_sku_progress()
         self._task_outcome = None
         self._task_success_handler = success_handler
-        self.progress_label.setText(label)
-        self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
+        apply_progress_state(
+            self.progress_bar,
+            0,
+            0,
+            label,
+            status_label=self.progress_label,
+            indeterminate=True,
+        )
         for button in self._job_buttons:
             button.setEnabled(False)
         task = _BackgroundTask(operation, self)
@@ -2731,12 +2738,13 @@ class StudioWorkspace(QWidget):
     @pyqtSlot(int, int, str)
     def _update_task_progress(self, current: int, total: int, label: str) -> None:
         self.task_progress.emit(current, total, label)
-        self.progress_label.setText(label)
-        if total <= 0:
-            self.progress_bar.setRange(0, 0)
-        else:
-            self.progress_bar.setRange(0, total)
-            self.progress_bar.setValue(min(current, total))
+        apply_progress_state(
+            self.progress_bar,
+            current,
+            total,
+            label,
+            status_label=self.progress_label,
+        )
 
     @pyqtSlot(bool, object)
     def _record_task_outcome(self, succeeded: bool, result: object) -> None:

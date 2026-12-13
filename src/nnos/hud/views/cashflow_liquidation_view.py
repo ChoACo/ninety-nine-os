@@ -37,12 +37,14 @@ from nnos.hud.thumbnail_cache import thumbnail_icon_cache
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     apply_unified_table_style,
     make_page_header,
     set_button_variant,
     set_label_tone,
     style_caption,
     style_metric_value,
+    style_progress_bar,
     style_surface_card,
 )
 from nnos.ledger.connection import LedgerDatabase
@@ -541,12 +543,9 @@ class CashflowLiquidationView(QWidget):
 
         action_label = style_caption(QLabel("대기"))
         bar.addWidget(action_label)
-        progress = QProgressBar()
+        progress = style_progress_bar(QProgressBar(), min_width=220)
         progress.setRange(0, 100)
         progress.setValue(0)
-        progress.setTextVisible(False)
-        progress.setFixedHeight(8)
-        progress.setMinimumWidth(150)
         progress.setVisible(False)
         bar.addWidget(progress)
         if channel == "bunjang":
@@ -1562,9 +1561,15 @@ class CashflowLiquidationView(QWidget):
             (self.action_label, self.progress),
             (self.band_action_label, self.band_progress),
         ):
-            action_label.setText(progress_label)
             progress.setVisible(True)
-            progress.setRange(0, 0)
+            apply_progress_state(
+                progress,
+                0,
+                0,
+                progress_label,
+                status_label=action_label,
+                indeterminate=True,
+            )
         self._set_actions_enabled(False)
         task = _CashflowTask(operation, self)
         task.progress.connect(self._on_task_progress)
@@ -1599,10 +1604,13 @@ class CashflowLiquidationView(QWidget):
             (self.action_label, self.progress),
             (self.band_action_label, self.band_progress),
         ):
-            if total > 0:
-                progress.setRange(0, total)
-                progress.setValue(current)
-            action_label.setText(label or "진행 중...")
+            apply_progress_state(
+                progress,
+                current,
+                total,
+                label or "진행 중",
+                status_label=action_label,
+            )
         self.task_progress.emit(current, total, label)
 
     def _on_task_completed(self, succeeded: bool, result: object) -> None:

@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -41,11 +42,13 @@ from nnos.hud.views.channel_studio_shared import (
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     make_page_header,
     set_badge_tint,
     set_button_variant,
     style_caption,
     style_metric_value,
+    style_progress_bar,
     style_surface_card,
 )
 from nnos.intelligence.band_channel_recommender import (
@@ -173,8 +176,18 @@ class BunjangStudioView(QWidget):
         splitter.setStretchFactor(1, 5)
         root.addWidget(splitter, 1)
 
+        progress_row = QHBoxLayout()
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.setSpacing(10)
         self.progress_label = style_caption(QLabel("대기 중"))
-        root.addWidget(self.progress_label)
+        self.progress_label.setMinimumWidth(240)
+        progress_row.addWidget(self.progress_label, 1)
+        self.progress_bar = style_progress_bar(QProgressBar(), min_width=240)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        progress_row.addWidget(self.progress_bar)
+        root.addLayout(progress_row)
 
     def _build_inventory_panel(self) -> QWidget:
         panel = QFrame()
@@ -797,16 +810,34 @@ class BunjangStudioView(QWidget):
         if self._task is not None:
             self.status_message.emit("이미 작업이 진행 중입니다.")
             return
-        self.progress_label.setText(label)
+        self.progress_bar.setVisible(True)
+        apply_progress_state(
+            self.progress_bar,
+            0,
+            0,
+            label,
+            status_label=self.progress_label,
+            indeterminate=True,
+        )
         for button in self._action_buttons:
             button.setEnabled(False)
         task = ChannelStudioTask(operation, self)
-        task.progress.connect(self.progress_label.setText)
+        task.progress_detail.connect(self._on_task_progress_detail)
         task.succeeded.connect(self._finish_publish)
         task.failed.connect(self._on_task_failed)
         task.finished.connect(self._on_task_finished)
         self._task = task
         task.start()
+
+    def _on_task_progress_detail(self, current: int, total: int, label: str) -> None:
+        self.progress_bar.setVisible(True)
+        apply_progress_state(
+            self.progress_bar,
+            current,
+            total,
+            label,
+            status_label=self.progress_label,
+        )
 
     def _on_task_failed(self, message: str) -> None:
         self.progress_label.setText(message)
@@ -819,6 +850,9 @@ class BunjangStudioView(QWidget):
         self._task = None
         if task is not None:
             task.deleteLater()
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
         for button in self._action_buttons:
             button.setEnabled(True)
 

@@ -21,6 +21,7 @@ from nnos.domain.entities import Sku, SkuMedia
 from nnos.domain.enums import MediaRole
 from nnos.domain.media_order import effective_media
 from nnos.hud.theme import BORDER, ELEVATED, FOREGROUND, MUTED, SUCCESS, SURFACE
+from nnos.hud.widgets.design_system import format_progress_text
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
 from nnos.ledger.sku_repo import SkuRepository
 
@@ -74,6 +75,7 @@ class ChannelStudioTask(QThread):
     """Run one channel publish/save command without blocking the HUD thread."""
 
     progress = pyqtSignal(str)
+    progress_detail = pyqtSignal(int, int, str)
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -83,9 +85,20 @@ class ChannelStudioTask(QThread):
         super().__init__(parent)
         self._operation = operation
 
+    def emit_progress(self, *args: object) -> None:
+        """Accept either (text,) or (current, total, label) progress reports."""
+        if len(args) >= 3 and isinstance(args[0], int) and isinstance(args[1], int):
+            current, total, message = args[0], args[1], str(args[2])
+            self.progress_detail.emit(current, total, message)
+            self.progress.emit(format_progress_text(current, total, message))
+            return
+        text = str(args[0]) if args else "진행 중…"
+        self.progress_detail.emit(0, 0, text)
+        self.progress.emit(text)
+
     def run(self) -> None:
         try:
-            result = self._operation(self.progress.emit)
+            result = self._operation(self.emit_progress)
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         else:
@@ -218,15 +231,22 @@ def load_sku_thumbnail(
     )
 
 
-def progress_callback(report: ProgressLabel) -> Callable[..., None]:
-    """Adapt a one-line studio progress sink to 3-argument service callbacks."""
+def progress_callback(report: Callable[..., None]) -> Callable[..., None]:
+    """Adapt a studio progress sink to 3-argument service callbacks with % formatting."""
 
     def callback(*args: object) -> None:
         if len(args) == 1:
             report(str(args[0]))
             return
         if len(args) >= 3:
-            current, total, message = args[0], args[1], args[2]
+            current, total, message = args[0], args[1], str(args[2])
+            if isinstance(current, int) and isinstance(total, int):
+                try:
+                    report(current, total, message)
+                    return
+                except TypeError:
+                    report(format_progress_text(current, total, message))
+                    return
             suffix = f" ({current}/{total})" if total else ""
             report(f"{message}{suffix}")
             return

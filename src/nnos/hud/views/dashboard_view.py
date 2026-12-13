@@ -28,10 +28,12 @@ from nnos.hud.viewmodels.mission_control_vm import (
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
+    apply_progress_state,
     make_page_header,
     set_list_action,
     style_caption,
     style_metric_value,
+    style_progress_bar,
     style_section_title,
     style_surface_card,
 )
@@ -177,8 +179,7 @@ class DashboardView(QWidget):
         self.market_harvest_button.clicked.connect(self.market_harvest_requested.emit)
         warehouse_layout.addWidget(self.market_harvest_button)
         root.addWidget(warehouse_card)
-        self.market_harvest_progress = QProgressBar()
-        self.market_harvest_progress.setTextVisible(True)
+        self.market_harvest_progress = style_progress_bar(QProgressBar())
         self.market_harvest_progress.setVisible(False)
         root.addWidget(self.market_harvest_progress)
 
@@ -305,8 +306,7 @@ class DashboardView(QWidget):
         self.auto_sync_toggle.setVisible(False)
         self.auto_sync_interval.setVisible(False)
         self.auto_sync_status.setVisible(False)
-        self.command_progress = QProgressBar()
-        self.command_progress.setTextVisible(True)
+        self.command_progress = style_progress_bar(QProgressBar())
         self.command_progress.setVisible(False)
         operations_layout.addWidget(self.command_progress)
         root.addWidget(operations)
@@ -483,13 +483,7 @@ class DashboardView(QWidget):
     def show_command_progress(self, completed: int, total: int, label: str) -> None:
         """Render worker progress without moving work onto the GUI thread."""
         self.command_progress.setVisible(True)
-        if total <= 0:
-            self.command_progress.setRange(0, 0)
-            self.command_progress.setFormat(f"{label} · {completed:,}")
-            return
-        self.command_progress.setRange(0, total)
-        self.command_progress.setValue(min(completed, total))
-        self.command_progress.setFormat(f"{label} · {completed:,}/{total:,}")
+        apply_progress_state(self.command_progress, completed, total, label)
 
     def clear_command_progress(self) -> None:
         self.command_progress.setVisible(False)
@@ -505,13 +499,7 @@ class DashboardView(QWidget):
     def show_market_harvest_progress(self, completed: int, total: int, label: str) -> None:
         """Render background target-harvest progress."""
         self.market_harvest_progress.setVisible(True)
-        if total <= 0:
-            self.market_harvest_progress.setRange(0, 0)
-            self.market_harvest_progress.setFormat(label)
-            return
-        self.market_harvest_progress.setRange(0, total)
-        self.market_harvest_progress.setValue(min(completed, total))
-        self.market_harvest_progress.setFormat(f"{label} · {completed:,}/{total:,}")
+        apply_progress_state(self.market_harvest_progress, completed, total, label)
 
     def clear_market_harvest_progress(self) -> None:
         """Hide target-harvest progress after completion."""

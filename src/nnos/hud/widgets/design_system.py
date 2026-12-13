@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QTableView,
     QTableWidget,
@@ -23,6 +24,7 @@ SECTION_SPACING = 12
 TABLE_HEADER_HEIGHT = 34
 TABLE_ROW_HEIGHT = 30
 TABLE_ROW_HEIGHT_WITH_THUMBNAILS = 58
+PROGRESS_BAR_HEIGHT = 22
 
 TableLike = QTableWidget | QTableView
 
@@ -149,14 +151,86 @@ def set_label_tone(label: QLabel, tone: str) -> None:
     _repolish(label)
 
 
+def format_progress_text(
+    current: int,
+    total: int,
+    label: str = "",
+    *,
+    indeterminate: bool = False,
+) -> str:
+    """Format a clear progress string with percentage and current/total counts."""
+    clean_label = str(label or "").strip()
+    if total > 0 and not indeterminate:
+        clamped = min(max(int(current), 0), int(total))
+        pct = int(round((clamped / total) * 100))
+        counter = f"{clamped:,}/{total:,} ({pct}%)"
+        return f"{clean_label} · {counter}" if clean_label else counter
+    if total > 0 and current > 0:
+        counter = f"({int(current):,}/{int(total):,}) 진행 중…"
+        return f"{clean_label} · {counter}" if clean_label else counter
+    if current > 0:
+        counter = f"{int(current):,}건 진행 중…"
+        return f"{clean_label} · {counter}" if clean_label else counter
+    return f"{clean_label} · 진행 중…" if clean_label else "진행 중…"
+
+
+def style_progress_bar(
+    bar: QProgressBar,
+    *,
+    height: int = PROGRESS_BAR_HEIGHT,
+    min_width: int | None = None,
+) -> QProgressBar:
+    """Apply consistent high-visibility progress bar geometry and centered text."""
+    bar.setFixedHeight(height)
+    bar.setTextVisible(True)
+    bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    if min_width is not None:
+        bar.setMinimumWidth(min_width)
+    return bar
+
+
+def apply_progress_state(
+    bar: QProgressBar,
+    current: int,
+    total: int,
+    label: str = "",
+    *,
+    status_label: QLabel | None = None,
+    indeterminate: bool = False,
+) -> str:
+    """Update a QProgressBar (and optional companion status label) uniformly."""
+    is_indeterminate = indeterminate or total <= 0
+    text = format_progress_text(
+        current,
+        total,
+        label,
+        indeterminate=is_indeterminate,
+    )
+    bar.setTextVisible(True)
+    if is_indeterminate:
+        bar.setRange(0, 0)
+    else:
+        safe_total = max(1, int(total))
+        safe_current = min(max(int(current), 0), safe_total)
+        bar.setRange(0, safe_total)
+        bar.setValue(safe_current)
+    bar.setFormat(text)
+    if status_label is not None:
+        status_label.setText(text)
+    return text
+
+
 __all__ = [
     "PAGE_MARGINS",
+    "PROGRESS_BAR_HEIGHT",
     "SECTION_SPACING",
     "TABLE_HEADER_HEIGHT",
     "TABLE_ROW_HEIGHT",
     "TABLE_ROW_HEIGHT_WITH_THUMBNAILS",
     "PageHeader",
+    "apply_progress_state",
     "apply_unified_table_style",
+    "format_progress_text",
     "make_page_header",
     "set_badge_tint",
     "set_button_variant",
@@ -164,6 +238,7 @@ __all__ = [
     "set_list_action",
     "style_caption",
     "style_metric_value",
+    "style_progress_bar",
     "style_section_title",
     "style_surface_card",
 ]

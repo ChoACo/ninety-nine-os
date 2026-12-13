@@ -1333,6 +1333,11 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         listings = ListingRepository(self.db)
         skus = SkuRepository(self.db)
         selected = list(dict.fromkeys(sku_ids))
+        if progress_callback is not None and selected:
+            action_label = "숨김" if hidden else "숨김 해제"
+            progress_callback(
+                0, len(selected), f"번개장터 {action_label} 준비 · 총 {len(selected):,}벌"
+            )
         changed: list[str] = []
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
@@ -2058,6 +2063,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         outcomes: dict[str, MutationOutcome | str] = {}
         completed_ids: set[str] = set()
         completed = 0
+        sku_labels: dict[str, str] = {}
+        if progress_callback is not None and selected:
+            progress_callback(0, len(selected), f"번개장터 수정 준비 · 총 {len(selected):,}벌")
 
         def report_done(sku_id: str) -> None:
             nonlocal completed
@@ -2066,7 +2074,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             completed_ids.add(sku_id)
             completed += 1
             if progress_callback is not None:
-                progress_callback(completed, len(selected), sku_id)
+                display = sku_labels.get(sku_id, sku_id)
+                progress_callback(completed, len(selected), f"번개 수정 반영 · {display}")
 
         def fail(sku_id: str, detail: str) -> None:
             outcomes[sku_id] = detail
@@ -2074,6 +2083,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
 
         for sku_id in selected:
             sku = skus.get_sku(sku_id)
+            if sku is not None:
+                short_title = (sku.title or sku.sku_code).strip()[:28]
+                sku_labels[sku_id] = f"{short_title} ({sku.sku_code})" 
             sku_listings = [
                 listing
                 for listing in listings.list_for_sku(sku_id)
