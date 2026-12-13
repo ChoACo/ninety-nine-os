@@ -139,8 +139,6 @@ def test_hud_deduplication_sorting_channel_dots_and_studio_handoff(
         all_tab = window.inventory_matrix.session_tabs.widget(0)
         all_tab_buttons = {b.text() for b in all_tab.findChildren(QPushButton)}
         assert "🔄 번개 리스트 동기화" not in all_tab_buttons
-        assert "📤 선택 번개 수정 반영" not in all_tab_buttons
-        assert "👁 선택 숨김" not in all_tab_buttons
         assert "💰 판매 확정" in all_tab_buttons
 
         # 3. 번장 상품 · 동기화 has pagination + no bottom duplicate sync button

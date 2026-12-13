@@ -36,8 +36,6 @@ from nnos.hud.widgets.design_system import (
     style_section_title,
 )
 from nnos.ledger.inventory_matrix_repo import (
-    BandScanPost,
-    BandScanSku,
     band_post_url_key,
 )
 from nnos.services.cashflow_reconcile import (
@@ -47,14 +45,16 @@ from nnos.services.cashflow_reconcile import (
 
 _BAND_SOLD_HEADERS = (
     "선택",
+    "밴드 PID",
     "계정",
     "상태",
-    "판매 금액",
+    "판매/게시 가격",
     "게시물 제목",
+    "브랜드 · 카테고리 · 사이즈",
     "댓글 수",
     "최근 댓글",
-    "매칭 OS 상품",
-    "매칭 근거",
+    "연결 OS 상품",
+    "연결 근거",
     "게시일",
 )
 
@@ -109,6 +109,13 @@ class BandSessionTabMixin:
         self.band_scan_button = QPushButton("🔍 밴드 판매완료 스캔 (계정1+2)")
         self.band_scan_button.clicked.connect(self._scan_band_sales)
         controls.addWidget(self.band_scan_button)
+        self.band_crosslink_button = QPushButton("🔗 1:1 교차검증 실행")
+        self.band_crosslink_button.setToolTip(
+            "네이버밴드 단독 원장과 OS(번개장터) 상품을 카테고리·성별·브랜드·제목 기준으로 "
+            "정밀 1:1 교차검증합니다."
+        )
+        self.band_crosslink_button.clicked.connect(self._run_band_crosslink)
+        controls.addWidget(self.band_crosslink_button)
         self.band_confirm_sold_button = QPushButton(
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
         )
@@ -207,6 +214,7 @@ class BandSessionTabMixin:
         band_filter_bar.addSpacing(12)
         band_filter_bar.addWidget(QLabel("날짜"))
         self.band_date_combo = QComboBox()
+        self.band_date_combo.setMinimumWidth(165)
         self.band_date_combo.addItem("전체 날짜", "")
         self.band_date_combo.currentIndexChanged.connect(
             self._on_band_date_combo_changed
@@ -252,16 +260,18 @@ class BandSessionTabMixin:
         horizontal_header.setStretchLastSection(True)
         self.band_sold_table.setSortingEnabled(True)
         for column, width in {
-            0: 46,
-            1: 78,
-            2: 88,
-            3: 86,
-            4: 250,
-            5: 60,
-            6: 280,
-            7: 145,
-            8: 185,
-            9: 110,
+            0: 44,
+            1: 118,
+            2: 68,
+            3: 80,
+            4: 96,
+            5: 230,
+            6: 165,
+            7: 58,
+            8: 200,
+            9: 170,
+            10: 155,
+            11: 96,
         }.items():
             self.band_sold_table.setColumnWidth(column, width)
         apply_unified_table_style(self.band_sold_table, with_thumbnails=True)
@@ -329,77 +339,73 @@ class BandSessionTabMixin:
         return normalized
 
     def _refresh_band_sold_table(self) -> None:
-        """Reload persisted own posts; refresh always shows database truth."""
-        from nnos.intelligence.band_market_learner import evaluate_band_sale_signal
+        """Reload standalone 1st-class Band ledger posts joined with 1:1 cross-channel links."""
+        from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
+        from nnos.ledger.band_ledger_repo import BandLedgerRepository
 
         self._band_scan_rows = []
-        posts: Sequence[BandScanPost] = ()
-        sku_rows: Sequence[BandScanSku] = ()
         confirmed_sales = self._load_confirmed_band_sales_by_url()
+        band_repo = BandLedgerRepository(self._db)
         try:
-            scan = self._repo.load_band_scan_rows()
+            posts = band_repo.list_posts(days=30)
+            if not posts:
+                backfilled = band_repo.backfill_from_band_market_posts(days=90)
+                if backfilled > 0:
+                    ChannelCrossLinker(self._db).reconcile_band_to_skus(days=30)
+                    posts = band_repo.list_posts(days=30)
         except Exception:
-            pass
-        else:
-            posts = scan.posts
-            sku_rows = scan.skus
-        sku_index = [
-            (
-                row.sku_id,
-                normalize_exact_match_title(row.title),
-                normalize_exact_match_title(row.brand),
-                normalize_exact_match_title(row.size),
-            )
-            for row in sku_rows
-        ]
-        sku_titles = {row.sku_id: row.title for row in sku_rows}
-        sku_thumbnails = {row.sku_id: row.thumbnail_path for row in sku_rows}
+            posts = []
+
         rows: list[dict[str, Any]] = []
+        seen_pids: set[str] = set()
         for post in posts:
-            comment_count = post.comment_count
-            signal = evaluate_band_sale_signal(
-                post.comments_summary,
-                comment_count=comment_count,
-                list_price_krw=post.list_price_krw,
-            )
-            band_only_confirmed = post.unsold_reason == "CONFIRMED_BAND_ONLY"
-            is_sold = band_only_confirmed
-            sold_price = post.sold_price_krw if band_only_confirmed else None
-            body_text = post.body_text.strip()
-            title = next(
-                (line.strip() for line in body_text.splitlines() if line.strip()),
-                "",
-            )
-            matched_sku_id, rationale = self._match_band_post(
-                title,
-                normalize_exact_match_title(post.brand),
-                normalize_exact_match_title(post.size),
-                sku_index,
-            )
+            if post.band_pid in seen_pids:
+                continue
+            seen_pids.add(post.band_pid)
+            is_sold = post.post_status == "SOLD"
             status_label = "판매확정" if is_sold else "게시중"
-            if band_only_confirmed:
-                sold_price = int(
-                    post.sold_price_krw or post.list_price_krw or 0
-                ) or None
-                matched_sku_id = ""
-                rationale = "밴드 단독 판매확정"
+            display_price = (
+                post.sold_price_krw
+                if post.sold_price_krw is not None
+                else (post.list_price_krw if post.list_price_krw > 0 else None)
+            )
+            matched_sku_id = post.linked_sku_id
+            matched_sku_title = post.linked_sku_title
+            if post.linked_bunjang_pid and matched_sku_title:
+                matched_display = f"[{post.linked_bunjang_pid}] {matched_sku_title}"
+            else:
+                matched_display = matched_sku_title or matched_sku_id
+            rationale = post.link_rationale or ("밴드 단독" if not matched_sku_id else "1:1 연결")
+            spec_parts = [
+                part
+                for part in (
+                    post.brand or "",
+                    post.category or "",
+                    post.size or "",
+                )
+                if part and part != "—"
+            ]
+            spec_text = " · ".join(spec_parts) if spec_parts else "—"
             rows.append(
                 {
+                    "band_pid": post.band_pid,
                     "account_id": post.account_id or "default",
                     "status_label": status_label,
-                    "sold_price_krw": sold_price,
+                    "sold_price_krw": post.sold_price_krw if is_sold else None,
+                    "display_price_krw": display_price,
                     "list_price_krw": post.list_price_krw,
                     "posted_at": post.posted_at,
-                    "title": title,
+                    "title": post.title or "—",
+                    "spec_text": spec_text,
                     "size": post.size,
-                    "comment_count": comment_count,
-                    "winning_or_last_comment": signal.winning_or_last_comment,
+                    "comment_count": post.comment_count,
+                    "winning_or_last_comment": post.winning_comment,
                     "comments_summary": post.comments_summary,
                     "post_uid": post.post_uid,
                     "post_url": post.post_url,
                     "matched_sku_id": matched_sku_id,
-                    "matched_sku_title": sku_titles.get(matched_sku_id, ""),
-                    "matched_sku_thumbnail": sku_thumbnails.get(matched_sku_id, ""),
+                    "matched_sku_title": matched_display,
+                    "matched_sku_thumbnail": post.linked_sku_thumbnail or post.thumbnail_path,
                     "match_rationale": rationale,
                     "is_sold": is_sold,
                     "candidate": None,
@@ -438,15 +444,18 @@ class BandSessionTabMixin:
     def _render_band_sold_rows(
         self, rows: Sequence[Mapping[str, Any]]
     ) -> None:
-        """Render only the sold table (optionally filtered by date)."""
+        """Render the standalone Band ledger table safely without Qt sort-scrambling."""
         ordered = sorted(
             rows,
             key=lambda row: (
                 _BAND_STATUS_ORDER.get(str(row.get("status_label") or "게시중"), 9),
-                str(row.get("account_id") or ""),
-                str(row.get("post_url") or ""),
+                str(row.get("posted_at") or ""),
+                str(row.get("band_pid") or row.get("post_url") or ""),
             ),
+            reverse=False,
         )
+        was_sorting = self.band_sold_table.isSortingEnabled()
+        self.band_sold_table.setSortingEnabled(False)
         self.band_sold_table.blockSignals(True)
         try:
             self.band_sold_table.setRowCount(len(ordered))
@@ -457,19 +466,33 @@ class BandSessionTabMixin:
                 matched_sku_title = str(row.get("matched_sku_title") or "")
                 rationale = str(
                     row.get("match_rationale")
-                    or ("미매칭" if not matched_sku_id else "")
+                    or ("밴드 단독" if not matched_sku_id else "1:1 연결")
                 )
-                sold_price = row.get("sold_price_krw")
+                price_val = row.get("sold_price_krw")
+                if price_val is None:
+                    price_val = row.get("display_price_krw")
+                if price_val is None:
+                    raw_list = int(row.get("list_price_krw") or 0)
+                    price_val = raw_list if raw_list > 0 else None
+                band_pid = str(row.get("band_pid") or "").strip()
+                if not band_pid:
+                    from nnos.ledger.band_ledger_repo import extract_band_pid
+
+                    band_pid = extract_band_pid(
+                        row.get("post_url") or "", row.get("post_uid") or ""
+                    )
                 values = (
                     "",
+                    band_pid or "—",
                     str(row.get("account_id") or "default"),
                     status,
-                    f"{int(sold_price):,}원" if sold_price is not None else "—",
+                    f"{int(price_val):,}원" if price_val is not None else "—",
                     str(row.get("title") or "—"),
+                    str(row.get("spec_text") or "—"),
                     f"{int(row.get('comment_count') or 0):,}",
                     str(row.get("winning_or_last_comment") or "—"),
                     matched_sku_title or matched_sku_id or "—",
-                    rationale or "미매칭",
+                    rationale,
                     self._band_date_for_row(row),
                 )
                 for column, value in enumerate(values):
@@ -493,24 +516,25 @@ class BandSessionTabMixin:
                             str(row.get("account_id") or "default"),
                         )
                         item.setData(Qt.ItemDataRole.UserRole + 3, dict(row))
-                    if column == 7 and matched_sku_id:
+                    if column == 9 and (matched_sku_id or row.get("matched_sku_thumbnail")):
                         item.setIcon(
                             thumbnail_icon_cache().icon(
                                 str(row.get("matched_sku_thumbnail") or "") or None,
                                 QSize(48, 48),
                             )
                         )
-                    if column in {3, 5}:
+                    if column in {4, 7}:
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight
                             | Qt.AlignmentFlag.AlignVCenter
                         )
-                    if column in {4, 6, 8, 9}:
+                    if column in {1, 5, 6, 8, 9, 10, 11}:
                         item.setToolTip(value)
                     self.band_sold_table.setItem(row_index, column, item)
                 self.band_sold_table.setRowHeight(row_index, 56)
         finally:
             self.band_sold_table.blockSignals(False)
+            self.band_sold_table.setSortingEnabled(was_sorting)
 
     def _refresh_band_date_combo(
         self, rows: Sequence[Mapping[str, Any]]
@@ -641,6 +665,8 @@ class BandSessionTabMixin:
             f"판매금액 ₩{summary['total_amount_krw']:,}"
         )
         groups = summary["dates"]
+        was_daily_sorting = self.band_daily_table.isSortingEnabled()
+        self.band_daily_table.setSortingEnabled(False)
         self.band_daily_table.blockSignals(True)
         try:
             self.band_daily_table.setRowCount(len(groups))
@@ -669,6 +695,7 @@ class BandSessionTabMixin:
                 self.band_daily_table.setRowHeight(row_index, 28)
         finally:
             self.band_daily_table.blockSignals(False)
+            self.band_daily_table.setSortingEnabled(was_daily_sorting)
 
     @staticmethod
     def _band_date_for_row(row: Mapping[str, Any]) -> str:
@@ -840,6 +867,29 @@ class BandSessionTabMixin:
                 ):
                     fallback = fallback or (sku_id, "브랜드·제목 포함 일치")
         return fallback or ("", "미매칭")
+
+    def _run_band_crosslink(self) -> None:
+        from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
+        from nnos.ledger.band_ledger_repo import BandLedgerRepository
+
+        try:
+            band_repo = BandLedgerRepository(self._db)
+            backfilled = band_repo.backfill_from_band_market_posts(days=90)
+            result = ChannelCrossLinker(self._db).reconcile_band_to_skus(days=30)
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "1:1 교차검증 실패", f"{type(exc).__name__}: {exc}"
+            )
+            return
+        self._refresh_band_sold_table()
+        QMessageBox.information(
+            self,
+            "번장↔밴드 1:1 교차검증 완료",
+            f"밴드 단독 원장 {result['total_band_posts']:,}건 "
+            f"(이관 {backfilled:,}건)을 검증했습니다.\n"
+            f"• 번장↔밴드 1:1 연결: {result['linked_1to1']:,}건\n"
+            f"• 밴드 단독 상품: {result['band_only']:,}건",
+        )
 
     def _scan_band_sales(self) -> None:
         if self._task is not None:

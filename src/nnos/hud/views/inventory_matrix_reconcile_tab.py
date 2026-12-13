@@ -300,6 +300,8 @@ class SoldReconcileTabMixin:
         ordered.sort(
             key=lambda row: priority.get(str(row.get("reconcile_code") or ""), 2)
         )
+        was_sorting = self.sold_reconcile_table.isSortingEnabled()
+        self.sold_reconcile_table.setSortingEnabled(False)
         self.sold_reconcile_table.blockSignals(True)
         try:
             self.sold_reconcile_table.setRowCount(len(ordered))
@@ -353,6 +355,7 @@ class SoldReconcileTabMixin:
                 self.sold_reconcile_table.setRowHeight(row_index, 56)
         finally:
             self.sold_reconcile_table.blockSignals(False)
+            self.sold_reconcile_table.setSortingEnabled(was_sorting)
 
     def _selected_sold_reconcile_ids(self) -> tuple[str, ...]:
         selected = []

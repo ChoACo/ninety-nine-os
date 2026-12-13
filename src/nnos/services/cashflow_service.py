@@ -1977,6 +1977,22 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             ),
         }
 
+    def reconcile_band_cross_links(self, *, days: int = 30) -> dict[str, int]:
+        """Backfill standalone Band ledger posts and run strict 1:1 cross-channel linking."""
+        from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
+        from nnos.ledger.band_ledger_repo import BandLedgerRepository
+
+        band_repo = BandLedgerRepository(self.db)
+        backfilled = band_repo.backfill_from_band_market_posts(days=max(days, 90))
+        link_result = ChannelCrossLinker(self.db).reconcile_band_to_skus(days=days)
+        return {
+            "backfilled_posts": backfilled,
+            "total_band_posts": int(link_result.get("total_band_posts", 0)),
+            "linked_1to1": int(link_result.get("linked_1to1", 0)),
+            "band_only": int(link_result.get("band_only", 0)),
+            "created_listings": int(link_result.get("created_listings", 0)),
+        }
+
     def import_band_30d_ledger(
         self,
         *,
@@ -1984,64 +2000,79 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         background: bool | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Import 30-day own Band posts as 1st-class ledger links into channel_listings."""
+        """Collect 30-day own Band posts into standalone Band ledger, then 1:1 cross-link."""
+        from nnos.domain.metadata_repair import infer_sku_metadata
+        from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
+        from nnos.ledger.band_ledger_repo import (
+            BandLedgerPost,
+            BandLedgerRepository,
+            extract_band_pid,
+            normalize_band_url,
+        )
+
         scan = self.scan_band_own_posts_with_matches(
             days=days,
             background=background,
             progress_callback=progress_callback,
         )
         rows = scan.get("rows", []) if isinstance(scan, dict) else []
-        listings_repo = ListingRepository(self.db)
-        linked_listings = 0
-        matched_skus: set[str] = set()
+        band_repo = BandLedgerRepository(self.db)
+        band_repo.backfill_from_band_market_posts(days=max(days, 90))
+
+        standalone_posts: list[BandLedgerPost] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            sku_id = str(row.get("matched_sku_id") or "").strip()
-            post_url = str(row.get("post_url") or "").strip()
-            if not sku_id or not post_url:
+            url = normalize_band_url(row.get("post_url"))
+            if not url:
                 continue
-            matched_skus.add(sku_id)
-            account_id = str(row.get("account_id") or "default").strip() or "default"
-            existing = [
-                item
-                for item in listings_repo.list_for_sku(sku_id)
-                if item.channel_code == ChannelCode.BAND
-                and (item.remote_url or "").rstrip("/") == post_url.rstrip("/")
-            ]
-            if existing:
-                continue
-            status_label = str(row.get("status_label") or "")
-            list_price = int(row.get("sold_price_krw") or row.get("list_price_krw") or 0)
-            target_status = (
-                ListingStatus.SOLD_HERE
-                if status_label == "낙찰 확정"
-                else ListingStatus.ACTIVE
+            title = str(row.get("title") or "").strip()
+            list_price = max(0, int(row.get("list_price_krw") or 0))
+            sold_price_raw = row.get("sold_price_krw")
+            sold_price = int(sold_price_raw) if sold_price_raw is not None else None
+            inferred = infer_sku_metadata(
+                title=title,
+                current_size=str(row.get("size") or "Free"),
+                price_krw=sold_price or list_price,
             )
-            try:
-                listings_repo.create_listing(
-                    sku_id=sku_id,
-                    channel_code=ChannelCode.BAND,
-                    account_id=account_id,
-                    remote_listing_id=post_url.rsplit("/", 1)[-1] or post_url,
-                    remote_url=post_url,
-                    listed_price_krw=max(0, list_price),
-                    listing_status=target_status,
-                    channel_payload={
-                        "band_status_label": status_label,
-                        "band_posted_at": str(row.get("posted_at") or ""),
-                        "band_comment_count": int(row.get("comment_count") or 0),
-                    },
-                    published_at=str(row.get("posted_at") or "") or None,
+            status_label = str(row.get("status_label") or "")
+            post_status = (
+                "SOLD"
+                if status_label == "낙찰 확정"
+                else "BID_CANDIDATE"
+                if status_label == "입찰 후보"
+                else "ACTIVE"
+            )
+            standalone_posts.append(
+                BandLedgerPost(
+                    band_pid=extract_band_pid(url),
+                    post_uid=str(row.get("post_uid") or ""),
+                    post_url=url,
+                    account_id=str(row.get("account_id") or "default") or "default",
+                    title=title,
+                    brand=inferred.brand,
+                    category=inferred.category,
+                    gender_target=inferred.gender_target.value,
+                    size=inferred.size,
+                    garment_season=inferred.garment_season,
+                    market_tier=inferred.market_tier,
+                    list_price_krw=list_price,
+                    sold_price_krw=sold_price,
+                    post_status=post_status,
+                    comment_count=max(0, int(row.get("comment_count") or 0)),
+                    winning_comment=str(row.get("winning_or_last_comment") or ""),
+                    posted_at=str(row.get("posted_at") or ""),
                 )
-                linked_listings += 1
-            except Exception:
-                continue
+            )
+        if standalone_posts:
+            band_repo.upsert_posts(standalone_posts)
 
+        link_result = ChannelCrossLinker(self.db).reconcile_band_to_skus(days=days)
         return {
             "total_posts": int(scan.get("total", len(rows))),
-            "matched_skus": len(matched_skus),
-            "linked_listings": linked_listings,
+            "matched_skus": int(link_result.get("linked_1to1", 0)),
+            "linked_listings": int(link_result.get("created_listings", 0)),
+            "band_only": int(link_result.get("band_only", 0)),
             "confirmed_sold": int(scan.get("confirmed", 0)),
             "bid_candidates": int(scan.get("candidates", 0)),
         }
@@ -2104,6 +2135,27 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                             "WHERE post_url = ?;",
                             (sku_id, confirmed_price, post_url),
                         )
+                    from nnos.ledger.band_ledger_repo import (
+                        BandLedgerRepository,
+                        extract_band_pid,
+                    )
+
+                    band_repo = BandLedgerRepository(self.db)
+                    band_repo.mark_band_post_sold(
+                        post_url=post_url, sold_price_krw=confirmed_price
+                    )
+                    band_repo.upsert_cross_link(
+                        sku_id=sku_id,
+                        channel_code=ChannelCode.BAND.value,
+                        remote_pid=extract_band_pid(post_url),
+                        account_id=str(
+                            getattr(candidate, "account_id", "default") or "default"
+                        ),
+                        remote_url=post_url,
+                        match_status="CONFIRMED",
+                        confidence=1.0,
+                        match_rationale="판매확정 (영구 1:1 연결)",
+                    )
                 except Exception:
                     pass
             for listing in listings.list_for_sku(sku_id):

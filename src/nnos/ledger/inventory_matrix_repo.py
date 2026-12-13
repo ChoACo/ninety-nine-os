@@ -471,6 +471,10 @@ class InventoryMatrixRepository:
                 SELECT DISTINCT sku_id
                 FROM band_market_posts
                 WHERE COALESCE(sku_id, '') != ''
+                UNION
+                SELECT DISTINCT sku_id
+                FROM cross_channel_links
+                WHERE channel_code = 'band' AND match_status != 'UNLINKED'
             ), ranked_media AS (
                 SELECT m.sku_id,
                        COALESCE(m.studio_path, m.original_path) AS thumbnail_path,
@@ -517,6 +521,10 @@ class InventoryMatrixRepository:
                     SELECT DISTINCT sku_id
                     FROM band_market_posts
                     WHERE COALESCE(sku_id, '') != ''
+                    UNION
+                    SELECT DISTINCT sku_id
+                    FROM cross_channel_links
+                    WHERE channel_code = 'band' AND match_status != 'UNLINKED'
                 )
                 SELECT COUNT(*) AS total
                 FROM skus AS s
