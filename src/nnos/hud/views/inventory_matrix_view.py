@@ -88,6 +88,10 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._reload_pending = False
         self._page = 1
         self._total_rows = 0
+        self._bunjang_page = 1
+        self._bunjang_total_rows = 0
+        self._bunjang_sort_by = "created_at"
+        self._bunjang_sort_dir = "DESC"
         self._sort_by = "listed_at"
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
@@ -169,8 +173,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._add_filter(
             first_bar,
             "operating_status",
-            "플랫폼 상태",
-            ("ALL", "VISIBLE", "HIDDEN", "DIRTY", "SOLD"),
+            "재고 상태",
+            ("ACTIVE_ONLY", "VISIBLE", "HIDDEN", "DIRTY", "SOLD", "ALL"),
         )
         root.addLayout(first_bar)
 
@@ -220,7 +224,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             4: 105,
             5: 115,
             6: 95,
-            7: 110,
+            7: 136,
             8: 100,
             9: 85,
             10: 100,
@@ -275,16 +279,11 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         root.addWidget(self.progress)
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
-        sync_button = QPushButton("🔄 번개 리스트 동기화")
-        sync_button.clicked.connect(self._sync_bunjang_list)
-        actions.addWidget(sync_button)
-        self._add_action(actions, "📤 선택 번개 수정 반영", self._run_push)
-        self._add_action(actions, "👁 선택 숨김", lambda ids: self._run_hidden(ids, True))
-        self._add_action(actions, "👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False))
         self._add_action(actions, "💰 판매 확정", self._run_sale)
         optimization_button = QPushButton("📊 가격·노출 관리")
         optimization_button.clicked.connect(self.optimization_requested.emit)
         actions.addWidget(optimization_button)
+        actions.addStretch(1)
         root.addLayout(actions)
         return tab
 
@@ -342,10 +341,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         vertical_header.setDefaultSectionSize(40)
         horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         horizontal_header.setStretchLastSection(True)
+        horizontal_header.setSectionsClickable(True)
+        horizontal_header.setSortIndicatorShown(True)
+        horizontal_header.setSortIndicator(14, Qt.SortOrder.DescendingOrder)
+        horizontal_header.sectionClicked.connect(self._bunjang_header_section_clicked)
         for column, width in {
             0: 42,
             1: 54,
             3: 270,
+            7: 136,
             10: 90,
             14: 170,
             15: 180,
@@ -353,10 +357,34 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             self.bunjang_session_table.setColumnWidth(column, width)
         layout.addWidget(self.bunjang_session_table, 1)
 
+        bj_pagination = QHBoxLayout()
+        self.bunjang_first_page_button = QPushButton("⏮ 처음")
+        self.bunjang_first_page_button.clicked.connect(lambda: self._go_to_bunjang_page(1))
+        self.bunjang_prev_page_button = QPushButton("◀ 이전")
+        self.bunjang_prev_page_button.clicked.connect(
+            lambda: self._go_to_bunjang_page(self._bunjang_page - 1)
+        )
+        self.bunjang_page_label = QLabel("0 / 0 페이지 (총 0벌 중 0~0)")
+        self.bunjang_page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bunjang_next_page_button = QPushButton("다음 ▶")
+        self.bunjang_next_page_button.clicked.connect(
+            lambda: self._go_to_bunjang_page(self._bunjang_page + 1)
+        )
+        self.bunjang_last_page_button = QPushButton("끝 ⏭")
+        self.bunjang_last_page_button.clicked.connect(
+            lambda: self._go_to_bunjang_page(self._bunjang_page_count())
+        )
+        for ctrl in (
+            self.bunjang_first_page_button,
+            self.bunjang_prev_page_button,
+            self.bunjang_page_label,
+            self.bunjang_next_page_button,
+            self.bunjang_last_page_button,
+        ):
+            bj_pagination.addWidget(ctrl, 1 if ctrl is self.bunjang_page_label else 0)
+        layout.addLayout(bj_pagination)
+
         actions = QHBoxLayout()
-        sync_button = QPushButton("🔄 번개 리스트 동기화")
-        sync_button.clicked.connect(self._sync_bunjang_list)
-        actions.addWidget(sync_button)
         for text, callback in (
             ("📤 선택 번개 수정 반영", self._run_push),
             ("👁 선택 숨김", lambda ids: self._run_hidden(ids, True)),
@@ -386,21 +414,77 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         elif current is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
 
+    def _bunjang_page_count(self) -> int:
+        return max(1, (self._bunjang_total_rows + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    def _go_to_bunjang_page(self, page: int) -> None:
+        target = min(max(1, page), self._bunjang_page_count())
+        if target == self._bunjang_page:
+            return
+        self._bunjang_page = target
+        self._reload_bunjang_session()
+
+    def _update_bunjang_pagination(self) -> None:
+        pages = self._bunjang_page_count()
+        total = self._bunjang_total_rows
+        start = (self._bunjang_page - 1) * PAGE_SIZE + 1 if total else 0
+        end = min(self._bunjang_page * PAGE_SIZE, total)
+        self.bunjang_page_label.setText(
+            f"{self._bunjang_page if total else 0} / {pages if total else 0} 페이지 "
+            f"(총 {total:,}벌 중 {start:,}~{end:,})"
+        )
+        self.bunjang_first_page_button.setEnabled(self._bunjang_page > 1 and total > 0)
+        self.bunjang_prev_page_button.setEnabled(self._bunjang_page > 1 and total > 0)
+        self.bunjang_next_page_button.setEnabled(self._bunjang_page < pages and total > 0)
+        self.bunjang_last_page_button.setEnabled(self._bunjang_page < pages and total > 0)
+
+    def _bunjang_header_section_clicked(self, section: int) -> None:
+        sort_by = _SORT_BY_COLUMN.get(section)
+        if sort_by is None:
+            return
+        if sort_by == self._bunjang_sort_by:
+            self._bunjang_sort_dir = "ASC" if self._bunjang_sort_dir == "DESC" else "DESC"
+        else:
+            self._bunjang_sort_by = sort_by
+            self._bunjang_sort_dir = "ASC"
+        self._bunjang_page = 1
+        header = self.bunjang_session_table.horizontalHeader()
+        if header is not None:
+            header.setSortIndicator(
+                section,
+                Qt.SortOrder.AscendingOrder
+                if self._bunjang_sort_dir == "ASC"
+                else Qt.SortOrder.DescendingOrder,
+            )
+        self._reload_bunjang_session()
+
     def _reload_bunjang_session(self) -> None:
         filters = InventoryMatrixFilters(
-            search=self.bunjang_session_search.currentText().strip()
+            search=self.bunjang_session_search.currentText().strip(),
+            operating_status="ACTIVE_ONLY",
         )
         try:
             rows, total = self._repo.list_page(
-                filters, page=1, page_size=PAGE_SIZE
+                filters,
+                page=self._bunjang_page,
+                page_size=PAGE_SIZE,
+                sort_by=self._bunjang_sort_by,
+                sort_dir=self._bunjang_sort_dir,
             )
         except Exception as exc:
+            self._bunjang_total_rows = 0
             self.bunjang_session_model.set_rows([])
+            self._update_bunjang_pagination()
             self.bunjang_session_count_label.setText(f"번개장터 조회 실패: {exc}")
             return
+        self._bunjang_total_rows = total
+        pages = self._bunjang_page_count()
+        if self._bunjang_page > pages:
+            self._bunjang_page = pages
         self.bunjang_session_model.set_rows(rows)
+        self._update_bunjang_pagination()
         self.bunjang_session_count_label.setText(
-            f"번개장터 연동 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
+            f"번개장터 운영 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
         )
 
     def _refresh_band_session_after_task(self) -> None:
@@ -425,7 +509,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             combo.addItem("ALL", "ALL")
         else:
             labels = {
-                "ALL": "전체 연동" if key == "operating_status" else "전체",
+                "ACTIVE_ONLY": "운영 중 (판매완료 제외)",
+                "ALL": "전체 (판매완료 포함)" if key == "operating_status" else "전체",
                 "VISIBLE": "판매중",
                 "HIDDEN": "숨김",
                 "DIRTY": "수정 미반영",

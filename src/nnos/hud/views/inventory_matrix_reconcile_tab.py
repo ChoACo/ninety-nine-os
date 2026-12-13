@@ -147,6 +147,7 @@ class SoldReconcileTabMixin:
             8: 210,
         }.items():
             self.sold_reconcile_table.setColumnWidth(column, width)
+        self.sold_reconcile_table.setSortingEnabled(True)
         apply_unified_table_style(self.sold_reconcile_table, with_thumbnails=True)
         layout.addWidget(self.sold_reconcile_table, 1)
 

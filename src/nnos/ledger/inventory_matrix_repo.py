@@ -373,7 +373,9 @@ class InventoryMatrixRepository:
                 "(COALESCE(l.error_detail, '') != '' OR l.listing_status = 'RECONCILE_REQUIRED')"
             )
 
-        if options.operating_status == "VISIBLE":
+        if options.operating_status == "ACTIVE_ONLY":
+            clauses.append("s.state != 'SOLD' AND COALESCE(l.listing_status, '') != 'SOLD_HERE'")
+        elif options.operating_status == "VISIBLE":
             clauses.append(
                 "l.listing_status = 'ACTIVE' AND COALESCE("
                 "json_extract(s.attributes_json, '$.bunjang_hidden'), "

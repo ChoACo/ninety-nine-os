@@ -704,6 +704,8 @@ class StudioWorkspace(QWidget):
     sku_studio_completed = pyqtSignal(str, arguments=())
     sku_analysis_saved = pyqtSignal(str, arguments=())
     skus_changed = pyqtSignal(object, arguments=())
+    open_bunjang_studio_requested = pyqtSignal(str, arguments=())
+    open_band_studio_requested = pyqtSignal(str, arguments=())
     task_progress = pyqtSignal(int, int, str, arguments=())
     task_finished = pyqtSignal(arguments=())
 
@@ -1180,7 +1182,8 @@ class StudioWorkspace(QWidget):
         size_row.addWidget(self.size_input)
         self.size_custom_input = QLineEdit()
         self.size_custom_input.setPlaceholderText("직접 입력")
-        self.size_custom_input.setMaximumWidth(86)
+        self.size_custom_input.setMinimumWidth(112)
+        self.size_custom_input.setMaximumWidth(148)
         self.size_custom_input.textEdited.connect(self._size_text_changed)
         for button in self.size_input.findChildren(QPushButton):
             button.clicked.connect(
@@ -1232,9 +1235,24 @@ class StudioWorkspace(QWidget):
         actions.setColumnStretch(0, 1)
         actions.setColumnStretch(1, 1)
         actions.addWidget(self.save_button, 0, 0)
-        reconcile_widget = QWidget()
-        reconcile_widget.setLayout(reconcile_row)
-        actions.addWidget(reconcile_widget, 0, 1)
+        self.open_bunjang_studio_button = QPushButton("⚡ 번장 작업실로")
+        self.open_bunjang_studio_button.setProperty("variant", "subtle")
+        self.open_bunjang_studio_button.clicked.connect(self._request_open_bunjang_studio)
+        self.open_band_studio_button = QPushButton("🟢 밴드 작업실로")
+        self.open_band_studio_button.setProperty("variant", "subtle")
+        self.open_band_studio_button.clicked.connect(self._request_open_band_studio)
+        handoff_row = QHBoxLayout()
+        handoff_row.setContentsMargins(0, 0, 0, 0)
+        handoff_row.setSpacing(6)
+        handoff_row.addWidget(self.open_bunjang_studio_button, 1)
+        handoff_row.addWidget(self.open_band_studio_button, 1)
+        handoff_widget = QWidget()
+        handoff_widget.setLayout(handoff_row)
+        actions.addWidget(handoff_widget, 0, 1)
+        self.reconcile_widget = QWidget()
+        self.reconcile_widget.setLayout(reconcile_row)
+        self.reconcile_widget.setVisible(False)
+        actions.addWidget(self.reconcile_widget, 1, 0, 1, 2)
 
         self.bunjang_selected_button = QPushButton("⚡ 번개 선택 등록")
         self.bunjang_selected_button.setProperty("variant", "primary")
@@ -3119,6 +3137,8 @@ class StudioWorkspace(QWidget):
         self.save_button.setEnabled(False)
         self.reconcile_channel_input.clear()
         self.reconcile_channel_input.setEnabled(False)
+        if hasattr(self, "reconcile_widget"):
+            self.reconcile_widget.setVisible(False)
         self.release_reconcile_button.setEnabled(False)
         self.release_reconcile_button.setVisible(False)
 
@@ -3253,12 +3273,22 @@ class StudioWorkspace(QWidget):
         if not enabled:
             self.reconcile_channel_input.setCurrentIndex(-1)
         self.reconcile_channel_input.setEnabled(enabled)
+        if hasattr(self, "reconcile_widget"):
+            self.reconcile_widget.setVisible(bool(enabled))
         self.reconcile_channel_input.setToolTip(
             "미등록 확인이 필요한 채널이 있는 상품을 선택하세요."
             if not enabled
             else "출고 보류 해제 대상 채널"
         )
         self.release_reconcile_button.setEnabled(enabled)
+
+    def _request_open_bunjang_studio(self) -> None:
+        sku_id = self._current_sku.sku_id if getattr(self, "_current_sku", None) is not None else ""
+        self.open_bunjang_studio_requested.emit(sku_id)
+
+    def _request_open_band_studio(self) -> None:
+        sku_id = self._current_sku.sku_id if getattr(self, "_current_sku", None) is not None else ""
+        self.open_band_studio_requested.emit(sku_id)
 
     def release_unlisted_reconcile(self, *_args: object) -> None:
         sku = self._current_sku

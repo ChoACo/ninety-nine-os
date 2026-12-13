@@ -271,6 +271,7 @@ class CashflowLiquidationView(QWidget):
         row.setSpacing(8)
         row.addWidget(self._field_label("예약 시각 (10분 단위)"))
         self.band_time_edit = QTimeEdit()
+        self.band_time_edit.setMinimumWidth(122)
         self.band_time_edit.setDisplayFormat("HH:mm")
         self.band_time_edit.setTime(QTime(10, 0))
         self.band_time_edit.timeChanged.connect(self._snap_band_time)
@@ -479,6 +480,7 @@ class CashflowLiquidationView(QWidget):
         }.items():
             self.table.setColumnWidth(column, width)
         self.table.setColumnHidden(_COL_COST, True)
+        self.table.setSortingEnabled(True)
         apply_unified_table_style(self.table, with_thumbnails=True)
         self.table.cellChanged.connect(self._on_cell_changed)
         return self.table
@@ -510,7 +512,8 @@ class CashflowLiquidationView(QWidget):
         self.band_table.setIconSize(QSize(48, 48))
         header = self.band_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(False)
+        header.setStretchLastSection(True)
+        self.band_table.setSortingEnabled(True)
         for column, width in {
             0: 42,
             1: 105,

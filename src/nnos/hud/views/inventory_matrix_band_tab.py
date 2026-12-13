@@ -168,7 +168,8 @@ class BandSessionTabMixin:
         daily_horizontal_header.setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive
         )
-        daily_horizontal_header.setStretchLastSection(False)
+        daily_horizontal_header.setStretchLastSection(True)
+        self.band_daily_table.setSortingEnabled(True)
         for column, width in {
             0: 100,
             1: 90,
@@ -248,7 +249,8 @@ class BandSessionTabMixin:
         vertical_header.setVisible(False)
         vertical_header.setDefaultSectionSize(30)
         horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        horizontal_header.setStretchLastSection(False)
+        horizontal_header.setStretchLastSection(True)
+        self.band_sold_table.setSortingEnabled(True)
         for column, width in {
             0: 46,
             1: 78,

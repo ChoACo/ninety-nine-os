@@ -446,6 +446,8 @@ class MissionControlWindow(QMainWindow):
         self.optimization.proposals_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
+        self.studio.open_bunjang_studio_requested.connect(self._open_bunjang_studio_for_sku)
+        self.studio.open_band_studio_requested.connect(self._open_band_studio_for_sku)
         self.cashflow.band_workspace_requested.connect(
             lambda: self._open_workspace_tab(4, 2)
         )
@@ -626,7 +628,7 @@ class MissionControlWindow(QMainWindow):
         self.channel_status_label.setStyleSheet("font-size: 11px; color: #9CA3AF;")
         layout.addWidget(self.channel_status_label)
         self.health_signals: list[HealthSignal] = []
-        for _ in range(3):
+        for _ in range(2):
             signal = HealthSignal(MUTED)
             self.health_signals.append(signal)
             layout.addWidget(signal)
@@ -813,6 +815,16 @@ class MissionControlWindow(QMainWindow):
             return self.band_workspace.currentIndex()
         return None
 
+    def _open_bunjang_studio_for_sku(self, sku_id: str) -> None:
+        self._open_workspace_tab(3, 0)
+        if sku_id:
+            self.bunjang_studio.select_sku_by_id(sku_id)
+
+    def _open_band_studio_for_sku(self, sku_id: str) -> None:
+        self._open_workspace_tab(4, 0)
+        if sku_id:
+            self.band_studio.select_sku_by_id(sku_id)
+
     def _on_bunjang_workspace_tab_changed(self, tab_index: int) -> None:
         if self.stack.currentWidget() is not self.bunjang_workspace:
             return
@@ -990,7 +1002,10 @@ class MissionControlWindow(QMainWindow):
             "fruits": "후루츠",
             "band": "밴드",
         }
-        for signal, state in zip(self.health_signals, snapshot.channel_health, strict=False):
+        active_channel_health = [
+            state for state in snapshot.channel_health if state.channel_code != "fruits"
+        ]
+        for signal, state in zip(self.health_signals, active_channel_health, strict=False):
             signal.set_color(health_colors.get(state.status, MUTED))
             status_text = {
                 "success": "정상 동기화",
@@ -1012,7 +1027,7 @@ class MissionControlWindow(QMainWindow):
         channel_status = " · ".join(
             f"{channel_names.get(state.channel_code, state.channel_code)}: "
             f"{channel_status_labels.get(state.status, '상태 미확인')}"
-            for state in snapshot.channel_health
+            for state in active_channel_health
         )
         self.channel_status_label.setToolTip(channel_status or "연결된 채널 없음")
         self._set_exception_count(len(snapshot.exceptions))

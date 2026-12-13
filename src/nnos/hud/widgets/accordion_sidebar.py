@@ -52,6 +52,7 @@ class AccordionNavGroup(QWidget):
         self.sub_container.setObjectName("accordionSubContainer")
         self.sub_container.setMinimumHeight(0)
         self.sub_container.setMaximumHeight(0)
+        self.sub_container.setVisible(False)
         self.sub_container.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
@@ -66,6 +67,7 @@ class AccordionNavGroup(QWidget):
         )
         self.animation.setDuration(180)
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.valueChanged.connect(self._on_animation_value_changed)
         self.animation.finished.connect(self._on_animation_finished)
         self._refresh_header()
 
@@ -163,7 +165,13 @@ class AccordionNavGroup(QWidget):
         self.set_active_subcategory(index)
         self._sub_callbacks[index]()
 
+    def _on_animation_value_changed(self, value: object) -> None:
+        if not self._expanded and isinstance(value, (int, float)) and value <= 2:
+            self.sub_container.setVisible(False)
+
     def _on_animation_finished(self) -> None:
+        if not self._expanded:
+            self.sub_container.setMaximumHeight(0)
         self.sub_container.setVisible(self._expanded)
 
     def _refresh_header(self) -> None:

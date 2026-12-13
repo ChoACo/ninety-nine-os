@@ -214,12 +214,30 @@ class BunjangStudioView(QWidget):
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(7)
 
+        top_summary = QHBoxLayout()
+        top_summary.setContentsMargins(0, 0, 0, 0)
+        top_summary.setSpacing(10)
+        self.preview_thumb_label = QLabel("사진 없음")
+        self.preview_thumb_label.setFixedSize(88, 88)
+        self.preview_thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_thumb_label.setStyleSheet(
+            "background: #14171F; border: 1px solid #2A2F3A; border-radius: 8px; "
+            "color: #7C8494; font-size: 11px;"
+        )
+        top_summary.addWidget(self.preview_thumb_label)
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(0, 0, 0, 0)
+        meta_col.setSpacing(4)
         self.selection_label = style_metric_value(QLabel("상품을 선택하세요"))
-        outer.addWidget(self.selection_label)
+        meta_col.addWidget(self.selection_label)
+        self.meta_summary_label = style_caption(QLabel("카테고리 · 사이즈 · 상태"))
+        meta_col.addWidget(self.meta_summary_label)
         self.recommendation_badge = QLabel("채널 추천 · 상품 선택 필요")
         self.recommendation_badge.setWordWrap(True)
         self.recommendation_badge.setProperty("role", "badge")
-        outer.addWidget(self.recommendation_badge)
+        meta_col.addWidget(self.recommendation_badge)
+        top_summary.addLayout(meta_col, 1)
+        outer.addLayout(top_summary)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -411,6 +429,9 @@ class BunjangStudioView(QWidget):
 
     def _clear_editor(self) -> None:
         self.selection_label.setText("상품을 선택하세요")
+        self.meta_summary_label.setText("카테고리 · 사이즈 · 상태")
+        self.preview_thumb_label.clear()
+        self.preview_thumb_label.setText("사진 없음")
         self.recommendation_badge.setText("채널 추천 · 상품 선택 필요")
         self.recommendation_badge.setToolTip("")
         self.title_input.clear()
@@ -437,6 +458,19 @@ class BunjangStudioView(QWidget):
         )
 
     # ------------------------------------------------------------- binding
+    def select_sku_by_id(self, sku_id: str) -> bool:
+        target = str(sku_id or "").strip()
+        if not target:
+            return False
+        if not self._initial_load_done or not self._skus:
+            self.refresh()
+        for row in range(self.sku_list.count()):
+            item = self.sku_list.item(row)
+            if item is not None and str(item.data(Qt.ItemDataRole.UserRole)) == target:
+                self.sku_list.setCurrentRow(row)
+                return True
+        return False
+
     def _select_sku(
         self, current: QListWidgetItem | None, _previous: object = None
     ) -> None:
@@ -451,6 +485,20 @@ class BunjangStudioView(QWidget):
         self.selection_label.setText(
             f"{sku.sku_code} · {sku.brand} {sku.title}".strip()
         )
+        meta_parts = [
+            p for p in (sku.category, sku.size, sku.condition_grade) if str(p or "").strip()
+        ]
+        self.meta_summary_label.setText(
+            " · ".join(meta_parts) if meta_parts else "카테고리 · 사이즈 미지정"
+        )
+        media = self._sku_repository.list_media(sku.sku_id)
+        pixmap = load_sku_thumbnail(media, size=84)
+        if pixmap is not None and not pixmap.isNull():
+            self.preview_thumb_label.setText("")
+            self.preview_thumb_label.setPixmap(pixmap)
+        else:
+            self.preview_thumb_label.clear()
+            self.preview_thumb_label.setText("사진 없음")
         recommendation = self._recommendation(sku)
         self.recommendation_badge.setText(recommendation.badge_text)
         self.recommendation_badge.setToolTip(
