@@ -65,6 +65,7 @@ from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
+from nnos.hud.widgets.accordion_sidebar import AccordionNavGroup
 from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
 from nnos.hud.widgets.mini_hud_overlay import MiniHudOverlay
 from nnos.ledger.backup_service import LedgerBackupResult
@@ -374,6 +375,13 @@ class MissionControlWindow(QMainWindow):
                 else None
             ),
         )
+        for tab_widget in (
+            self.dashboard_hub,
+            self.inventory_matrix.session_tabs,
+            self.bunjang_workspace,
+            self.band_workspace,
+        ):
+            tab_widget.tabBar().hide()
         self.stack.addWidget(self.dashboard_hub)
         self.stack.addWidget(self.studio)
         self.stack.addWidget(self.inventory_matrix)
@@ -423,6 +431,18 @@ class MissionControlWindow(QMainWindow):
             self._on_bunjang_workspace_tab_changed
         )
         self.band_workspace.currentChanged.connect(self._on_band_workspace_tab_changed)
+        self.dashboard_hub.currentChanged.connect(
+            lambda index: self._on_nested_tab_changed(0, index)
+        )
+        self.inventory_matrix.session_tabs.currentChanged.connect(
+            lambda index: self._on_nested_tab_changed(2, index)
+        )
+        self.bunjang_workspace.currentChanged.connect(
+            lambda index: self._on_nested_tab_changed(3, index)
+        )
+        self.band_workspace.currentChanged.connect(
+            lambda index: self._on_nested_tab_changed(4, index)
+        )
         self.dashboard.market_harvest_requested.connect(self._run_market_harvest)
         for task_view in (self.studio, self.inventory_matrix, self.optimization, self.cashflow):
             task_view.task_progress.connect(self._update_mini_hud_progress)
@@ -591,50 +611,177 @@ class MissionControlWindow(QMainWindow):
 
     def _build_sidebar(self) -> QWidget:
         sidebar = QFrame()
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(224)
         sidebar.setStyleSheet("background: #111318; border-right: 1px solid #262A34;")
         self.sidebar_layout = QVBoxLayout(sidebar)
         self.sidebar_layout.setContentsMargins(8, 14, 8, 12)
         self.sidebar_layout.setSpacing(5)
         self.nav_buttons: list[QPushButton] = []
         self.nav_stack_indices = (0, 1, 2, 3, 4, 5)
-        sections = (
-            ("OS 코어", ("📊 관제 대시보드", "🎨 상품 작업실", "📦 통합 관리")),
-            ("판매 채널", ("⚡ 번개장터", "🟢 네이버밴드")),
-            ("시스템", ("⚙ 설정 · 로그인",)),
+        self.nav_groups: list[AccordionNavGroup] = []
+        band_subcategories = (
+            ("30일 게시 · 판매확정", 0),
+            ("예약 · 로테이션", 1),
         )
-        for section, labels in sections:
+        if self.store_profile_id == "damine":
+            band_subcategories += (("9시 마감 · 권한", 2),)
+        sections: tuple[
+            tuple[str, tuple[tuple[str, int, tuple[tuple[str, int], ...]], ...]], ...
+        ] = (
+            (
+                "OS 코어",
+                (
+                    (
+                        "📊 관제 대시보드",
+                        0,
+                        (("운영 개요", 0), ("⚠ 예외 승인함 (0)", 1)),
+                    ),
+                    ("🎨 상품 작업실", 1, ()),
+                    (
+                        "📦 통합 관리",
+                        2,
+                        (("전체 재고", 0), ("판매완료 · 숨김 대조", 1)),
+                    ),
+                ),
+            ),
+            (
+                "판매 채널",
+                (
+                    (
+                        "⚡ 번개장터",
+                        3,
+                        (
+                            ("상품 · 동기화", 0),
+                            ("가격 · 노출 최적화", 1),
+                            ("번장 급매 · 복구", 2),
+                        ),
+                    ),
+                    (
+                        "🟢 네이버밴드",
+                        4,
+                        band_subcategories,
+                    ),
+                ),
+            ),
+            ("시스템", (("⚙ 설정 · 로그인", 5, ()),)),
+        )
+        for section, entries in sections:
             section_label = QLabel(section)
             section_label.setStyleSheet("color: #7C8494; font-size: 10px; font-weight: 700;")
             self.sidebar_layout.addWidget(section_label)
-            for text in labels:
-                menu_index = len(self.nav_buttons)
-                button = QPushButton(text)
-                button.setFixedHeight(42)
-                button.setProperty("variant", "subtle")
-                button.clicked.connect(
-                    lambda _checked=False, i=menu_index: self._select_menu(i)
+            for title, stack_index, subcategories in entries:
+                group = AccordionNavGroup(
+                    title,
+                    sidebar,
+                    expandable=bool(subcategories),
                 )
-                self.nav_buttons.append(button)
-                self.sidebar_layout.addWidget(button)
+                self.nav_groups.append(group)
+                self.nav_buttons.append(group.header_button)
+                self.sidebar_layout.addWidget(group)
+                if subcategories:
+                    for sub_title, tab_index in subcategories:
+                        group.add_subcategory(
+                            sub_title,
+                            lambda target_stack=stack_index, target_tab=tab_index: (
+                                self._open_workspace_tab(target_stack, target_tab)
+                            ),
+                        )
+                    group.headerClicked.connect(
+                        lambda selected, expanded, target_stack=stack_index: (
+                            self._on_sidebar_group_header_clicked(
+                                selected, target_stack, expanded
+                            )
+                        )
+                    )
+                    group.expansionRequested.connect(
+                        self._on_sidebar_group_expansion_requested
+                    )
+                else:
+                    group.headerClicked.connect(
+                        lambda _selected, _expanded, target_stack=stack_index: (
+                            self._select_view(target_stack)
+                        )
+                    )
         self.sidebar_layout.addStretch(1)
         return sidebar
 
     def _select_menu(self, menu_index: int) -> None:
+        if not 0 <= menu_index < len(self.nav_stack_indices):
+            return
         stack_index = self.nav_stack_indices[menu_index]
-        if stack_index == 0:
-            self.dashboard_hub.setCurrentIndex(0)
-        elif stack_index == 3:
-            self.bunjang_workspace.setCurrentIndex(0)
-        elif stack_index == 4:
-            self.band_workspace.setCurrentIndex(0)
-        self._select_view(stack_index)
+        group = self.nav_groups[menu_index]
+        if group.has_subcategories:
+            self._open_workspace_tab(stack_index, 0)
+        else:
+            self._select_view(stack_index)
+
+    def _on_sidebar_group_header_clicked(
+        self,
+        group: AccordionNavGroup,
+        stack_index: int,
+        expanded: bool,
+    ) -> None:
+        if expanded:
+            self._open_workspace_tab(stack_index, 0)
+
+    def _on_sidebar_group_expansion_requested(
+        self, expanded_group: AccordionNavGroup
+    ) -> None:
+        for group in self.nav_groups:
+            if group is not expanded_group:
+                group.set_expanded(False)
 
     def _open_workspace_tab(self, stack_index: int, tab_index: int) -> None:
-        self._select_view(stack_index)
-        workspace = self.stack.widget(stack_index)
-        if isinstance(workspace, QTabWidget):
+        if stack_index == 2:
+            workspace: QWidget = self.inventory_matrix.session_tabs
+        else:
+            workspace = self.stack.widget(stack_index)
+        if isinstance(workspace, QTabWidget) and 0 <= tab_index < workspace.count():
             workspace.setCurrentIndex(tab_index)
+        self._select_view(stack_index)
+
+    def _on_nested_tab_changed(self, stack_index: int, _tab_index: int) -> None:
+        if self.stack.currentIndex() == stack_index:
+            self._sync_sidebar_selection(stack_index)
+
+    def _sync_sidebar_selection(self, stack_index: int) -> None:
+        if stack_index == 6:
+            active_menu = 0
+        else:
+            active_menu = next(
+                (
+                    menu_index
+                    for menu_index, target_index in enumerate(self.nav_stack_indices)
+                    if target_index == stack_index
+                ),
+                -1,
+            )
+        for group_index, group in enumerate(self.nav_groups):
+            active = group_index == active_menu
+            group.set_active(active)
+            if not active:
+                group.set_active_subcategory(None)
+                continue
+            if not group.has_subcategories:
+                group.set_active_subcategory(None)
+                continue
+            tab_index = self._current_nested_tab_index(stack_index)
+            group.set_expanded(True)
+            if tab_index is None or tab_index >= len(group.sub_buttons):
+                group.set_active_subcategory(None)
+            else:
+                group.set_active_subcategory(tab_index)
+
+    def _current_nested_tab_index(self, stack_index: int) -> int | None:
+        if stack_index == 0:
+            return self.dashboard_hub.currentIndex()
+        if stack_index == 2:
+            return self.inventory_matrix.session_tabs.currentIndex()
+        if stack_index == 3:
+            return self.bunjang_workspace.currentIndex()
+        if stack_index == 4:
+            return self.band_workspace.currentIndex()
+        return None
 
     def _on_bunjang_workspace_tab_changed(self, tab_index: int) -> None:
         if self.stack.currentWidget() is not self.bunjang_workspace:
@@ -683,10 +830,13 @@ class MissionControlWindow(QMainWindow):
     def _set_exception_count(self, count: int) -> None:
         safe_count = max(0, count)
         self.dashboard_hub.set_exception_count(safe_count)
-        self.nav_buttons[0].setText(
+        self.nav_groups[0].set_header_label(
             f"📊 관제 대시보드 (⚠{safe_count})"
             if safe_count > 0
             else "📊 관제 대시보드"
+        )
+        self.nav_groups[0].set_subcategory_label(
+            1, f"⚠ 예외 승인함 ({safe_count})"
         )
 
     def _prepare_channel_listing(self, sku_id: str, channel: str) -> None:
@@ -713,17 +863,7 @@ class MissionControlWindow(QMainWindow):
             )
         elif index == 4:
             self._on_band_workspace_tab_changed(self.band_workspace.currentIndex())
-        active_menu = next(
-            (menu_index for menu_index, stack_index in enumerate(self.nav_stack_indices)
-             if stack_index == index),
-            0 if index == 6 else -1,
-        )
-        for button_index, button in enumerate(self.nav_buttons):
-            button.setProperty("navActive", button_index == active_menu)
-            style = button.style()
-            if style is not None:
-                style.unpolish(button)
-                style.polish(button)
+        self._sync_sidebar_selection(index)
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""

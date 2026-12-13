@@ -28,11 +28,11 @@ def test_six_menu_sidebar_routes_to_three_tier_hubs(
     window = MissionControlWindow(ledger_db)  # type: ignore[arg-type]
     try:
         assert [button.text() for button in window.nav_buttons] == [
-            "📊 관제 대시보드",
+            "📊 관제 대시보드 ▾",
             "🎨 상품 작업실",
-            "📦 통합 관리",
-            "⚡ 번개장터",
-            "🟢 네이버밴드",
+            "📦 통합 관리 ▸",
+            "⚡ 번개장터 ▸",
+            "🟢 네이버밴드 ▸",
             "⚙ 설정 · 로그인",
         ]
         expected = (
@@ -63,12 +63,13 @@ def test_dashboard_hub_exception_count_and_tab_entry(
     try:
         window._set_exception_count(3)
         assert window.dashboard_hub.tabText(1) == "⚠ 예외 승인함 (3)"
-        assert window.nav_buttons[0].text() == "📊 관제 대시보드 (⚠3)"
+        assert window.nav_buttons[0].text() == "📊 관제 대시보드 (⚠3) ▾"
+        assert window.nav_groups[0].sub_buttons[1].text() == "⚠ 예외 승인함 (3)"
         window.dashboard_hub.open_exceptions_tab()
         assert window.dashboard_hub.currentWidget() is window.exceptions
         window._set_exception_count(0)
         assert window.dashboard_hub.tabText(1) == "⚠ 예외 승인함 (0)"
-        assert window.nav_buttons[0].text() == "📊 관제 대시보드"
+        assert window.nav_buttons[0].text() == "📊 관제 대시보드 ▾"
     finally:
         window.close()
     _ = qapp

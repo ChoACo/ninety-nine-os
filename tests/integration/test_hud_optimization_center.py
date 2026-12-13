@@ -28,11 +28,11 @@ def test_mission_control_uses_workflow_navigation_and_inventory_matrix(
     monkeypatch.setattr(window.inventory_matrix, "reload", lambda *_args: None)  # type: ignore[attr-defined]
     monkeypatch.setattr(window.optimization, "refresh", lambda *_args: None)  # type: ignore[attr-defined]
 
-    assert window.nav_buttons[0].text() == "📊 관제 대시보드"
+    assert window.nav_buttons[0].text() == "📊 관제 대시보드 ▾"
     assert window.nav_buttons[1].text() == "🎨 상품 작업실"
-    assert window.nav_buttons[2].text() == "📦 통합 관리"
-    assert window.nav_buttons[3].text() == "⚡ 번개장터"
-    assert window.nav_buttons[4].text() == "🟢 네이버밴드"
+    assert window.nav_buttons[2].text() == "📦 통합 관리 ▸"
+    assert window.nav_buttons[3].text() == "⚡ 번개장터 ▸"
+    assert window.nav_buttons[4].text() == "🟢 네이버밴드 ▸"
     assert window.nav_buttons[5].text() == "⚙ 설정 · 로그인"
     assert window.stack.widget(0) is window.dashboard_hub
     assert window.stack.widget(1) is window.studio
@@ -52,7 +52,7 @@ def test_mission_control_uses_workflow_navigation_and_inventory_matrix(
         assert window.stack.currentWidget() is expected_view
     assert window.optimization.force_diagnose_button.text() == "⚡ 강제 진단 (수정일 무시)"
     window._open_workspace_tab(3, 1)
-    assert window.optimization.subtabs.count() == 1
+    assert window.optimization.subtabs.count() == 2
     assert window.optimization.subtabs.tabText(0) == "📊 번개 가격 · 노출 제안"
     window.close()
     _ = qapp

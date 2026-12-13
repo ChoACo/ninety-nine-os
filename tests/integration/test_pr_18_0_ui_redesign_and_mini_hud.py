@@ -16,11 +16,11 @@ def test_workflow_sidebar_order_and_navigation(
     monkeypatch.setattr(window.optimization, "refresh", lambda *_args: None)  # type: ignore[attr-defined]
     try:
         assert [button.text() for button in window.nav_buttons] == [
-            "📊 관제 대시보드",
+            "📊 관제 대시보드 ▾",
             "🎨 상품 작업실",
-            "📦 통합 관리",
-            "⚡ 번개장터",
-            "🟢 네이버밴드",
+            "📦 통합 관리 ▸",
+            "⚡ 번개장터 ▸",
+            "🟢 네이버밴드 ▸",
             "⚙ 설정 · 로그인",
         ]
         expected = (
