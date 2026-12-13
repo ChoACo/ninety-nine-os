@@ -1799,7 +1799,28 @@ class CashflowLiquidationView(QWidget):
         if isinstance(result, dict):
             failed_count = int(result.get("failed_count", 0) or 0)
             if failed_count > 0:
-                error_text = str(result.get("failed", ()))
+                raw_failed = result.get("failed", ())
+                unique_reasons: list[str] = []
+                if isinstance(raw_failed, (list, tuple)):
+                    for entry in raw_failed:
+                        reason = (
+                            str(entry.get("error") or entry.get("reason") or "").strip()
+                            if isinstance(entry, dict)
+                            else str(entry).strip()
+                        )
+                        if reason and reason not in unique_reasons:
+                            unique_reasons.append(reason)
+                        if len(unique_reasons) >= 3:
+                            break
+                for msg in result.get("messages", ()) or ():
+                    text = str(msg or "").strip()
+                    if text and text not in unique_reasons and len(unique_reasons) < 4:
+                        unique_reasons.append(text)
+                error_text = (
+                    " / ".join(unique_reasons)
+                    if unique_reasons
+                    else f"실패 {failed_count}건"
+                )
                 if self._runtime is not None:
                     prompt_open_failed_session(
                         self,
@@ -1808,8 +1829,10 @@ class CashflowLiquidationView(QWidget):
                         account=(
                             "slot2" if "slot2" in error_text.casefold() else "default"
                         ),
-                        title="밴드 예약 일부 실패",
-                        error_text=error_text or f"실패 {failed_count}건",
+                        title="밴드 예약 실패"
+                        if int(result.get("queued_count", 0) or 0) == 0
+                        else "밴드 예약 일부 실패",
+                        error_text=error_text,
                     )
             else:
                 queued = result.get("queued", ())

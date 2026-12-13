@@ -2376,25 +2376,14 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         except (ImportError, AttributeError, TypeError, OSError):
             account_ids = set()
             bridge = None
-        if not direct_shell or bridge is None or account_ids != {"default", "slot2"}:
-            return CashflowService(self.db).enqueue_band_channeling_reservations(
-                items,
-                mode=mode,
-                allow_below_floor=allow_below_floor,
-                policy=policy,
-                direct_shell=False,
-                progress_callback=progress_callback,
-                allow_excluded=allow_excluded,
-            )
+        use_shell = bool(direct_shell and bridge is not None and account_ids)
         result = CashflowService(self.db).enqueue_band_channeling_reservations(
-            items,
-            mode=mode,
-            allow_below_floor=allow_below_floor,
-            policy=policy,
-            direct_shell=True,
-            progress_callback=progress_callback,
+            items, mode=mode, allow_below_floor=allow_below_floor, policy=policy,
+            direct_shell=use_shell, progress_callback=progress_callback,
             allow_excluded=allow_excluded,
         )
+        if not use_shell:
+            return result
         shell_result = bridge.publish_cashflow_reservations(
             result.get("queued", ()),
             progress_callback=progress_callback,
@@ -2407,8 +2396,18 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                     marker("band", str(account))
                 except Exception:
                     pass
-        result["shell_band"] = shell_result
-        result["shell_band_direct"] = True
+        ok_ids = set(shell_result.get("succeeded_sku_ids", ()))
+        result.update(
+            planned_count=int(result.get("queued_count", 0)),
+            queued_count=int(shell_result.get("queued_count", 0)),
+            queued=[
+                x for x in result.get("queued", ())
+                if isinstance(x, dict) and str(x.get("sku_id") or "") in ok_ids
+            ],
+            messages=list(shell_result.get("messages", ())),
+            shell_band=shell_result,
+            shell_band_direct=True,
+        )
         result["failed_count"] += int(shell_result.get("failed_count", 0))
         result["failed"].extend(shell_result.get("failed", ()))
         return result

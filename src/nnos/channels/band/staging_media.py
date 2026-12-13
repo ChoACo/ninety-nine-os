@@ -7,6 +7,7 @@ import io
 import logging
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -106,12 +107,25 @@ class BandStagingMedia:
             raise RuntimeError(
                 f"번개장터 상품 사진이 {_MIN_PHOTOS}장 미만입니다: {len(images)}장"
             )
-        paths: list[Path] = []
-        for index, candidates in enumerate(images[:_MAX_PHOTOS], start=1):
-            target = folder / f"{index:02d}.jpg"
-            if not target.is_file():
+        targets = [
+            (candidates, folder / f"{index:02d}.jpg")
+            for index, candidates in enumerate(images[:_MAX_PHOTOS], start=1)
+        ]
+        pending_downloads = [
+            (candidates, target) for candidates, target in targets if not target.is_file()
+        ]
+        if len(pending_downloads) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(pending_downloads))) as pool:
+                futures = [
+                    pool.submit(_download_image, candidates, target, detail_url)
+                    for candidates, target in pending_downloads
+                ]
+                for future in futures:
+                    future.result()
+        else:
+            for candidates, target in pending_downloads:
                 _download_image(candidates, target, detail_url)
-            paths.append(target)
+        paths = [target for _, target in targets]
         if len(paths) < _MIN_PHOTOS or any(not path.is_file() for path in paths):
             raise RuntimeError("밴드 임시 사진 다운로드 검증에 실패했습니다.")
         return folder, tuple(paths)
@@ -195,7 +209,7 @@ def _download_image(candidates: list[str], target: Path, referer: str) -> None:
             },
         )
         try:
-            with urlopen(request, timeout=45) as response:
+            with urlopen(request, timeout=20) as response:
                 payload = response.read(_MAX_IMAGE_BYTES + 1)
             if len(payload) > _MAX_IMAGE_BYTES:
                 raise ValueError("이미지 응답이 60MiB 제한을 초과했습니다.")

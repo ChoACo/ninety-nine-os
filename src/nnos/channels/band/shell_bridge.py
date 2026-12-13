@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -29,6 +30,7 @@ from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore, default_secure_store_path
 from nnos.domain.entities import KST
 from nnos.domain.enums import BandRotationStatus, ChannelCode, ListingStatus
+from nnos.domain.media_order import effective_media
 from nnos.intelligence.band_disposal_selector import BandDisposalSelector
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.connection import LedgerDatabase
@@ -121,15 +123,23 @@ class ShellBandBridge:
         staged_paths: list[Path] = []
         failed: list[dict[str, str]] = []
         succeeded_accounts: set[str] = set()
-        for item in selected:
+        total_selected = len(selected)
+        for index, item in enumerate(selected, start=1):
             sku_id = str(item.get("sku_id") or "")
+            if progress_callback is not None:
+                title_hint = str(item.get("title") or sku_id)[:24]
+                progress_callback(
+                    index,
+                    total_selected,
+                    f"밴드 사진 준비 중 ({index}/{total_selected}) · {title_hint}",
+                )
             try:
                 sku = skus.get_sku(sku_id)
                 listing_id = str(item.get("listing_id") or "")
                 if sku is None or not listing_id:
                     raise ValueError("예약된 SKU 또는 밴드 원장 행을 찾을 수 없습니다.")
                 photos, folder = self._photos_for_sku(
-                    sku_id, sku.attributes, listings, staging
+                    sku_id, sku.attributes, listings, staging, skus=skus
                 )
                 staged_paths.extend(photos)
                 job = BandJob(
@@ -160,9 +170,9 @@ class ShellBandBridge:
             if account.enabled and account.id in {"default", "slot2"}
         ]
         accounts.sort(key=lambda account: 0 if account.id == "default" else 1)
-        if {account.id for account in accounts} != {"default", "slot2"}:
+        if not accounts:
             self._cleanup_staging(staging, staged_paths)
-            message = "ShellBandBridge에는 default·slot2 활성 계정이 모두 필요합니다."
+            message = "활성화된 네이버밴드 계정(계정1/계정2)이 없습니다."
             failed.extend(
                 {"sku_id": str(job.catalog_data.get("nnos_sku_id") or ""), "error": message}
                 for job in jobs
@@ -267,15 +277,38 @@ class ShellBandBridge:
                 publisher=LedgerPublisher, inventory_store=inventory,
             )
 
+            total_jobs = len(jobs)
+            expected_sku_ids = [
+                str(job.catalog_data.get("nnos_sku_id") or "")
+                for job in jobs
+                if str(job.catalog_data.get("nnos_sku_id") or "")
+            ]
+            if progress_callback is not None:
+                progress_callback(
+                    0,
+                    total_jobs,
+                    f"밴드 전용 크롬 연결 및 예약 시작 ({total_jobs}건)...",
+                )
+
             def batch_progress(percent: int) -> None:
                 if progress_callback is not None:
-                    current = min(len(jobs), percent * len(jobs) // 100)
-                    progress_callback(current, len(jobs), "밴드 Shell 예약 발행 중...")
+                    current = min(total_jobs, percent * total_jobs // 100)
+                    progress_callback(
+                        current,
+                        total_jobs,
+                        f"밴드 예약 발행 중 ({current}/{total_jobs})...",
+                    )
+
+            def batch_log(message: str) -> None:
+                text = str(message or "").strip()
+                if text and progress_callback is not None:
+                    progress_callback(len(succeeded), total_jobs, text)
 
             batch_result = batch.run(
                 jobs,
                 submit=True,
                 progress_callback=batch_progress if progress_callback is not None else None,
+                log_callback=batch_log if progress_callback is not None else None,
                 background=(
                     bool(getattr(self, "_background_mode", False))
                     if background is None
@@ -284,12 +317,34 @@ class ShellBandBridge:
             )
             messages.extend(str(item) for item in batch_result.get("messages", ()))
             result_jobs = batch_result.get("jobs", jobs)
+            succeeded_set = set(succeeded)
+            failed_sku_ids = {str(item.get("sku_id") or "") for item in failed}
+            fallback_reason = (
+                " / ".join(messages[:2])
+                if messages
+                else "밴드 예약이 완료되지 않았습니다. 전용 크롬 로그인·예약 한도를 확인해 주세요."
+            )
             for job in result_jobs if isinstance(result_jobs, list) else jobs:
-                if job.status in {"실패", "확인 필요"}:
+                job_sku_id = str(job.catalog_data.get("nnos_sku_id") or "")
+                if job.status == "완료" or job_sku_id in succeeded_set:
+                    continue
+                if job_sku_id not in failed_sku_ids:
                     failed.append({
-                        "sku_id": str(job.catalog_data.get("nnos_sku_id") or ""),
-                        "error": job.detail or job.status,
+                        "sku_id": job_sku_id,
+                        "error": job.detail or fallback_reason,
                     })
+                    if job_sku_id:
+                        failed_sku_ids.add(job_sku_id)
+            for expected_sku_id in expected_sku_ids:
+                if (
+                    expected_sku_id not in succeeded_set
+                    and expected_sku_id not in failed_sku_ids
+                ):
+                    failed.append({
+                        "sku_id": expected_sku_id,
+                        "error": fallback_reason,
+                    })
+                    failed_sku_ids.add(expected_sku_id)
         finally:
             self._cleanup_staging(staging, staged_paths)
         return {
@@ -672,6 +727,8 @@ class ShellBandBridge:
         attributes: Mapping[str, object],
         listings: ListingRepository,
         staging: BandStagingMedia | None,
+        *,
+        skus: SkuRepository | None = None,
     ) -> tuple[tuple[Path, ...], Path | None]:
         stage_root = (self.storage.app_root / ".band_staging").resolve(strict=False)
         listing_rows = listings.list_for_sku(sku_id)
@@ -699,8 +756,16 @@ class ShellBandBridge:
                     self._assert_staged_paths(existing)
                     return existing, existing_folder
 
+        local_staged = self._stage_local_sku_media(
+            sku_id, stage_root, skus=skus
+        )
+        if local_staged is not None:
+            return local_staged
+
         if staging is None:
-            raise ValueError("밴드 사진 준비를 위한 번개장터 채널 연결이 없습니다.")
+            raise ValueError(
+                "밴드 사진 준비를 위한 로컬 사진(3장 이상) 또는 번개장터 채널 연결이 없습니다."
+            )
         if not pid.isdigit():
             raise ValueError("번개장터 원격 상품 PID를 찾을 수 없습니다.")
         generated_folder = (stage_root / pid).resolve(strict=False)
@@ -723,6 +788,56 @@ class ShellBandBridge:
             raise ValueError("밴드 예약 사진은 3~10장이 필요합니다.")
         return resolved, folder
 
+    def _stage_local_sku_media(
+        self,
+        sku_id: str,
+        stage_root: Path,
+        *,
+        skus: SkuRepository | None = None,
+    ) -> tuple[tuple[Path, ...], Path] | None:
+        """Copy 3..10 local OS SKU photos into isolated ``.band_staging/{sku_id}``."""
+        if not sku_id or any(char in sku_id for char in "\\/:\x00"):
+            return None
+        repo = skus or SkuRepository(self.db)
+        try:
+            media_rows = effective_media(repo.list_media(sku_id))
+        except Exception:
+            return None
+        local_sources: list[Path] = []
+        seen_paths: set[Path] = set()
+        for media in media_rows:
+            for raw in (media.studio_path, media.original_path):
+                if not raw:
+                    continue
+                candidate = Path(raw).expanduser().resolve(strict=False)
+                if (
+                    candidate in seen_paths
+                    or not candidate.is_file()
+                    or candidate.suffix.casefold() not in _PHOTO_SUFFIXES
+                ):
+                    continue
+                seen_paths.add(candidate)
+                local_sources.append(candidate)
+                break
+            if len(local_sources) >= 10:
+                break
+        if len(local_sources) < 3:
+            return None
+        target_folder = (stage_root / sku_id).resolve(strict=False)
+        if target_folder.parent != stage_root or not _is_within(target_folder, stage_root):
+            return None
+        target_folder.mkdir(parents=True, exist_ok=True)
+        copied: list[Path] = []
+        for idx, source in enumerate(local_sources[:10], start=1):
+            suffix = source.suffix.casefold()
+            dest = (target_folder / f"{idx:02d}{suffix}").resolve(strict=False)
+            if not dest.is_file():
+                shutil.copy2(source, dest)
+            copied.append(dest)
+        resolved = tuple(copied)
+        self._assert_staged_paths(resolved)
+        return resolved, target_folder
+
     def _assert_staged_paths(self, paths: Sequence[Path]) -> None:
         root = (self.storage.app_root / ".band_staging").resolve(strict=False)
         for raw_path in paths:
@@ -732,18 +847,34 @@ class ShellBandBridge:
             if not path.is_file() or path.suffix.casefold() not in _PHOTO_SUFFIXES:
                 raise ValueError(f"밴드 예약 사진을 찾을 수 없거나 지원하지 않습니다: {path.name}")
 
-    @staticmethod
-    def _cleanup_staging(staging: BandStagingMedia | None, paths: Sequence[Path]) -> None:
-        if staging is None or not paths:
+    def _cleanup_staging(
+        self, staging: BandStagingMedia | None, paths: Sequence[Path]
+    ) -> None:
+        if not paths:
             return
         folders: dict[Path, list[Path]] = {}
         for photo in paths:
             folders.setdefault(photo.parent, []).append(photo)
-        for folder_paths in folders.values():
-            try:
-                cleanup_staging_for_paths(staging, tuple(folder_paths))
-            except Exception:
-                logger.warning("BAND staging cleanup was refused", exc_info=True)
+        if staging is not None:
+            for folder_paths in folders.values():
+                try:
+                    cleanup_staging_for_paths(staging, tuple(folder_paths))
+                except Exception:
+                    logger.warning("BAND staging cleanup was refused", exc_info=True)
+            return
+        root = (self.storage.app_root / ".band_staging").resolve(strict=False)
+        for folder in folders:
+            target = Path(folder).expanduser().resolve(strict=False)
+            if (
+                target != root
+                and target.parent == root
+                and _is_within(target, root)
+                and target.exists()
+            ):
+                try:
+                    shutil.rmtree(target)
+                except Exception:
+                    logger.warning("Local BAND staging cleanup failed", exc_info=True)
 
     @staticmethod
     def _list_stage_photos(folder: Path) -> tuple[Path, ...]:

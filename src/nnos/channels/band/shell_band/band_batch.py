@@ -125,6 +125,8 @@ class BandBatch:
                 job.validate()
             session = self.store.session(account)
             try:
+                if log_callback:
+                    log_callback(f"{account.name}: 밴드 전용 크롬 연결 중 ({len(pending)}건)...")
                 session.open(background=background)
                 # Publisher accepts only <=30 pending jobs, while its journal retains all overflow.
                 active = {job.id for job in pending}
@@ -146,6 +148,8 @@ class BandBatch:
                         progress_callback(completed * 100 // total)
                 for job in pending:
                     job.account_id = account.id
+                if log_callback:
+                    log_callback(f"{account.name}: 밴드 예약 업로드 진행 중 ({len(pending)}건)...")
                 result = self.publisher(session).run(jobs, submit=submit, journal=self.journal,
                     cancel_token=cancel_token, on_completed=finished)
                 account.logged_in = True

@@ -35,7 +35,7 @@ class BandPublisher:
             context = browser.contexts[0]
             page = acquire_band_page(context, DEFAULT_BAND_URL)
             page.set_default_timeout(15000)
-            page.goto(DEFAULT_BAND_URL)
+            page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
             page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
             completed = 0
             capacity_full = False
@@ -50,7 +50,7 @@ class BandPublisher:
                     try:
                         job.validate()
                         # Count server-side pending posts before composing another.
-                        page.goto(DEFAULT_BAND_URL)
+                        page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
                         page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
                         reserved = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
                         previous_count = 0
@@ -71,7 +71,7 @@ class BandPublisher:
                             if previous_count > 0:
                                 rows.first.wait_for(timeout=15000)
                             previous_rows = [self._row_key(row) for row in rows.all()]
-                            page.goto(DEFAULT_BAND_URL)
+                            page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
                         record(job, "작성 중")
                         remaining = max(0, 30-previous_count)
                         page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).click()
@@ -174,7 +174,7 @@ class BandPublisher:
                             break
                         if attempt < 2:
                             try:
-                                page.goto(DEFAULT_BAND_URL)
+                                page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
                             except Exception as reset_exc:
                                 record(job, "실패", str(reset_exc))
                                 break
