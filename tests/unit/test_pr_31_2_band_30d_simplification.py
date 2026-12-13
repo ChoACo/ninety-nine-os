@@ -111,11 +111,16 @@ def test_band_workspace_tabs_are_profile_scoped_and_have_no_disposal_duplicate(
         assert [
             ninety_nine.band_workspace.tabText(index)
             for index in range(ninety_nine.band_workspace.count())
-        ] == ["📋 30일 게시 · 판매확정", "📅 예약 · 로테이션"]
+        ] == [
+            "🎨 밴드 작업실",
+            "📋 30일 게시 · 판매확정",
+            "📅 예약 · 로테이션",
+        ]
         assert [
             damine.band_workspace.tabText(index)
             for index in range(damine.band_workspace.count())
         ] == [
+            "🎨 밴드 작업실",
             "📋 30일 게시 · 판매확정",
             "📅 예약 · 로테이션",
             "🕘 9시 마감 · 권한",
@@ -144,7 +149,7 @@ def test_legacy_band_learning_buttons_are_hidden_from_reservation_flow(
             window.cashflow.band_daily_button,
         )
         assert all(button.isHidden() for button in legacy_buttons)
-        assert window.band_workspace.widget(1) is window.cashflow.band_reservation_tab
+        assert window.band_workspace.widget(2) is window.cashflow.band_reservation_tab
     finally:
         window.close()
     _ = qapp

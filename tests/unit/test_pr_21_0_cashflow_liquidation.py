@@ -1838,8 +1838,8 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         window.nav_buttons[3].click()
         qapp.processEvents()  # type: ignore[attr-defined]
         assert window.stack.currentWidget() is window.bunjang_workspace
-        window.bunjang_workspace.setCurrentIndex(2)
-        assert window.bunjang_workspace.currentIndex() == 2
+        window.bunjang_workspace.setCurrentIndex(3)
+        assert window.bunjang_workspace.currentIndex() == 3
         window.cashflow.reload(sync=True)
         assert window.cashflow.table.rowCount() == 1
         assert window.cashflow.table.columnCount() == 14

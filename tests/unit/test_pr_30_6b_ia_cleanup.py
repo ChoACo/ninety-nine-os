@@ -30,7 +30,7 @@ def test_bunjang_workspace_has_no_band_liquidation_or_optimization_tabs(
         assert cashflow_tabs.count() == 1
         assert cashflow_tabs.tabText(0) == "⚡ 번개장터 급매"
         assert cashflow_tabs.tabBar().isHidden()
-        assert window.bunjang_workspace.tabText(2) == "🔥 번장 급매 · 복구"
+        assert window.bunjang_workspace.tabText(3) == "🔥 번장 급매 · 복구"
 
         optimization_tabs = window.optimization.subtabs
         assert optimization_tabs.count() == 2
@@ -46,7 +46,7 @@ def test_band_workspace_has_no_duplicate_disposal_recommendation_tab(
 ) -> None:
     window = MissionControlWindow(ledger_db)
     try:
-        assert window.band_workspace.count() == 2
+        assert window.band_workspace.count() == 3
         assert window.band_workspace.indexOf(window.optimization.band_tab) == -1
         assert all(
             "저가 처분 추천" not in window.band_workspace.tabText(index)
@@ -64,7 +64,7 @@ def test_inventory_matrix_action_bars_do_not_offer_remote_delete(
     try:
         pages = (
             window.inventory_matrix.session_tabs.widget(0),
-            window.bunjang_workspace.widget(0),
+            window.bunjang_workspace.widget(1),
         )
         for page in pages:
             assert page is not None

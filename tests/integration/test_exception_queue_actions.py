@@ -34,7 +34,7 @@ def test_intake_screen_is_not_in_default_sidebar(qapp: object, ledger_db: object
         assert len(window.nav_buttons) == 6
         assert [button.text() for button in window.nav_buttons] == [
             "📊 관제 대시보드 ▾",
-            "🎨 상품 작업실",
+            "🎨 원장 작업실",
             "📦 통합 관리 ▸",
             "⚡ 번개장터 ▸",
             "🟢 네이버밴드 ▸",

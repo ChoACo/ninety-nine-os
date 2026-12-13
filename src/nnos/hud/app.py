@@ -54,7 +54,9 @@ from nnos.hud.viewmodels.mission_control_vm import (
     MissionControlSnapshot,
     MissionControlViewModel,
 )
+from nnos.hud.views.band_studio_view import BandStudioView
 from nnos.hud.views.band_workspace_view import BandWorkspaceView
+from nnos.hud.views.bunjang_studio_view import BunjangStudioView
 from nnos.hud.views.bunjang_workspace_view import BunjangWorkspaceView
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
 from nnos.hud.views.dashboard_hub_view import DashboardHubView
@@ -354,12 +356,15 @@ class MissionControlWindow(QMainWindow):
         bunjang_inventory_panel = self.inventory_matrix.take_bunjang_session_tab()
         band_sales_scan = self.inventory_matrix.take_band_session_tab()
         band_reservation_panel = self.cashflow.take_band_reservation_tab()
+        self.bunjang_studio = BunjangStudioView(db, runtime, store_profile_id)
+        self.band_studio = BandStudioView(db, runtime, store_profile_id)
         self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
         self.bunjang_workspace = BunjangWorkspaceView(
             self.dashboard.take_bunjang_operations_panel(),
             bunjang_inventory_panel,
             self.optimization,
             self.cashflow,
+            studio_view=self.bunjang_studio,
         )
         self.band_workspace = BandWorkspaceView(
             band_sales_scan,
@@ -374,6 +379,7 @@ class MissionControlWindow(QMainWindow):
                 if runtime is not None
                 else None
             ),
+            studio_view=self.band_studio,
         )
         for tab_widget in (
             self.dashboard_hub,
@@ -405,17 +411,21 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.bunjang_diagnose_requested.connect(self._run_bunjang_diagnosis)
         self.dashboard.bunjang_apply_dirty_requested.connect(self._run_bunjang_apply_dirty)
         self.dashboard.optimization_requested.connect(
-            lambda: self._open_workspace_tab(3, 1)
+            lambda: self._open_workspace_tab(3, 2)
         )
         self.dashboard.sku_open_requested.connect(self._open_registered_product)
         self.dashboard.studio_requested.connect(lambda: self._select_view(1))
         self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
         self.inventory_matrix.optimization_requested.connect(
-            lambda: self._open_workspace_tab(3, 1)
+            lambda: self._open_workspace_tab(3, 2)
         )
         self.inventory_matrix.skus_changed.connect(self._refresh_skus_incrementally)
         self.inventory_matrix.status_message.connect(self._show_error)
         self.studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.bunjang_studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.band_studio.skus_changed.connect(self._refresh_skus_incrementally)
+        self.bunjang_studio.status_message.connect(self._show_error)
+        self.band_studio.status_message.connect(self._show_error)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
         self.studio.status_message.connect(self._show_error)
@@ -425,7 +435,7 @@ class MissionControlWindow(QMainWindow):
         self.cashflow.status_message.connect(self._show_error)
         self.cashflow.skus_changed.connect(self._refresh_skus_incrementally)
         self.cashflow.band_workspace_requested.connect(
-            lambda: self._open_workspace_tab(4, 1)
+            lambda: self._open_workspace_tab(4, 2)
         )
         self.bunjang_workspace.currentChanged.connect(
             self._on_bunjang_workspace_tab_changed
@@ -620,11 +630,12 @@ class MissionControlWindow(QMainWindow):
         self.nav_stack_indices = (0, 1, 2, 3, 4, 5)
         self.nav_groups: list[AccordionNavGroup] = []
         band_subcategories = (
-            ("30일 게시 · 판매확정", 0),
-            ("예약 · 로테이션", 1),
+            ("밴드 작업실", 0),
+            ("30일 게시 · 판매확정", 1),
+            ("예약 · 로테이션", 2),
         )
         if self.store_profile_id == "damine":
-            band_subcategories += (("9시 마감 · 권한", 2),)
+            band_subcategories += (("9시 마감 · 권한", 3),)
         sections: tuple[
             tuple[str, tuple[tuple[str, int, tuple[tuple[str, int], ...]], ...]], ...
         ] = (
@@ -636,7 +647,7 @@ class MissionControlWindow(QMainWindow):
                         0,
                         (("운영 개요", 0), ("⚠ 예외 승인함 (0)", 1)),
                     ),
-                    ("🎨 상품 작업실", 1, ()),
+                    ("🎨 원장 작업실", 1, ()),
                     (
                         "📦 통합 관리",
                         2,
@@ -651,9 +662,10 @@ class MissionControlWindow(QMainWindow):
                         "⚡ 번개장터",
                         3,
                         (
-                            ("상품 · 동기화", 0),
-                            ("가격 · 노출 최적화", 1),
-                            ("번장 급매 · 복구", 2),
+                            ("번장 작업실", 0),
+                            ("상품 · 동기화", 1),
+                            ("가격 · 노출 최적화", 2),
+                            ("번장 급매 · 복구", 3),
                         ),
                     ),
                     (
@@ -787,18 +799,22 @@ class MissionControlWindow(QMainWindow):
         if self.stack.currentWidget() is not self.bunjang_workspace:
             return
         if tab_index == 0:
-            self.inventory_matrix._reload_bunjang_session()
+            self.bunjang_studio.refresh()
         elif tab_index == 1:
-            self.optimization.refresh()
+            self.inventory_matrix._reload_bunjang_session()
         elif tab_index == 2:
+            self.optimization.refresh()
+        elif tab_index == 3:
             self.cashflow.reload()
 
     def _on_band_workspace_tab_changed(self, tab_index: int) -> None:
         if self.stack.currentWidget() is not self.band_workspace:
             return
         if tab_index == 0:
-            self.inventory_matrix._refresh_band_sold_table()
+            self.band_studio.refresh()
         elif tab_index == 1:
+            self.inventory_matrix._refresh_band_sold_table()
+        elif tab_index == 2:
             self.cashflow._refresh_band_candidates()
 
     def _toggle_mini_hud(self) -> None:
@@ -824,7 +840,7 @@ class MissionControlWindow(QMainWindow):
     def _set_optimization_pending_count(self, count: int) -> None:
         if hasattr(self, "bunjang_workspace"):
             self.bunjang_workspace.setTabText(
-                1, f"📈 가격 · 노출 최적화 ({max(0, count)})"
+                2, f"📈 가격 · 노출 최적화 ({max(0, count)})"
             )
 
     def _set_exception_count(self, count: int) -> None:

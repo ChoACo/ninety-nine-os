@@ -1059,6 +1059,7 @@ class StudioWorkspace(QWidget):
         copy_row.addWidget(self.platform_copy_combo, 1)
         self.copy_platform_text_button = QPushButton("문구 복사")
         self.copy_platform_text_button.clicked.connect(self._copy_platform_text)
+        self.platform_copy_button = self.copy_platform_text_button
         copy_row.addWidget(self.copy_platform_text_button)
         root.addLayout(copy_row)
         self.platform_copy_preview = QTextEdit()
@@ -1067,6 +1068,11 @@ class StudioWorkspace(QWidget):
         self.platform_copy_preview.setMaximumHeight(72)
         self.platform_copy_preview.setPlaceholderText("상품을 선택하면 플랫폼 문구가 표시됩니다.")
         root.addWidget(self.platform_copy_preview)
+        # Publishing moved to the dedicated channel studios; keep the widgets
+        # and their handlers for API compatibility but hide them from the core.
+        self.platform_copy_combo.hide()
+        self.platform_copy_button.hide()
+        self.platform_copy_preview.hide()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1230,6 +1236,9 @@ class StudioWorkspace(QWidget):
         self.band_solo_publish_button.clicked.connect(self._publish_band_solo_selected)
         self._job_buttons.append(self.band_solo_publish_button)
         actions.addWidget(self.band_solo_publish_button, 2, 0, 1, 2)
+        self.bunjang_selected_button.hide()
+        self.bunjang_all_button.hide()
+        self.band_solo_publish_button.hide()
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel

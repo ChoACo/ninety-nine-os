@@ -140,9 +140,13 @@ class BandWorkspaceView(QTabWidget):
         *,
         winner_rows_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         post_winner_mentions_command: Callable[..., object] | None = None,
+        studio_view: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.store_profile_id = store_profile_id
+        self.studio_view = studio_view
+        if studio_view is not None:
+            self.addTab(studio_view, "🎨 밴드 작업실")
         self.sales_scan_view = sales_scan_view
         self.reservation_view = reservation_view
         self.addTab(sales_scan_view, "📋 30일 게시 · 판매확정")

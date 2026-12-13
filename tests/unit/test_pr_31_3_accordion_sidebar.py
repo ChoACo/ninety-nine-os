@@ -81,19 +81,19 @@ def test_sidebar_subcategories_route_to_stack_and_internal_tabs(
         assert window.stack.currentWidget() is window.inventory_matrix
         assert window.inventory_matrix.session_tabs.currentIndex() == 1
 
-        window.nav_groups[3].sub_buttons[2].click()
+        window.nav_groups[3].sub_buttons[3].click()
         assert window.stack.currentWidget() is window.bunjang_workspace
-        assert window.bunjang_workspace.currentIndex() == 2
+        assert window.bunjang_workspace.currentIndex() == 3
 
-        window.nav_groups[4].sub_buttons[1].click()
+        window.nav_groups[4].sub_buttons[2].click()
         assert window.stack.currentWidget() is window.band_workspace
-        assert window.band_workspace.currentIndex() == 1
+        assert window.band_workspace.currentIndex() == 2
         assert window.nav_groups[3].is_expanded is False
         assert window.nav_groups[4].is_expanded is True
 
         window.nav_buttons[1].click()
         assert window.stack.currentWidget() is window.studio
-        assert window.nav_buttons[1].text() == "🎨 상품 작업실"
+        assert window.nav_buttons[1].text() == "🎨 원장 작업실"
     finally:
         window.close()
     _ = qapp
@@ -126,10 +126,12 @@ def test_band_sidebar_permission_subcategory_is_damine_only(
     damine = MissionControlWindow(damine_db, store_profile_id="damine")
     try:
         assert [button.text() for button in ninety_nine.nav_groups[4].sub_buttons] == [
+            "밴드 작업실",
             "30일 게시 · 판매확정",
             "예약 · 로테이션",
         ]
         assert [button.text() for button in damine.nav_groups[4].sub_buttons] == [
+            "밴드 작업실",
             "30일 게시 · 판매확정",
             "예약 · 로테이션",
             "9시 마감 · 권한",

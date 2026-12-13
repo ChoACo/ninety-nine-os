@@ -29,7 +29,7 @@ def test_six_menu_sidebar_routes_to_three_tier_hubs(
     try:
         assert [button.text() for button in window.nav_buttons] == [
             "📊 관제 대시보드 ▾",
-            "🎨 상품 작업실",
+            "🎨 원장 작업실",
             "📦 통합 관리 ▸",
             "⚡ 번개장터 ▸",
             "🟢 네이버밴드 ▸",
@@ -80,24 +80,26 @@ def test_channel_workspaces_keep_three_tabs_and_guard_band_permissions(
 ) -> None:
     window = MissionControlWindow(ledger_db, store_profile_id="ninety_nine")  # type: ignore[arg-type]
     try:
-        assert [window.bunjang_workspace.tabText(i) for i in range(3)] == [
+        assert [window.bunjang_workspace.tabText(i) for i in range(4)] == [
+            "🎨 번장 작업실",
             "⚡ 번장 상품 · 동기화",
             "📈 가격 · 노출 최적화 (0)",
             "🔥 번장 급매 · 복구",
         ]
-        assert [window.band_workspace.tabText(i) for i in range(2)] == [
+        assert [window.band_workspace.tabText(i) for i in range(3)] == [
+            "🎨 밴드 작업실",
             "📋 30일 게시 · 판매확정",
             "📅 예약 · 로테이션",
         ]
-        assert window.band_workspace.count() == 2
+        assert window.band_workspace.count() == 3
         assert all(
             "저가 처분" not in window.band_workspace.tabText(i)
             for i in range(window.band_workspace.count())
         )
-        assert window.bunjang_workspace.widget(0).layout().itemAt(0).widget() is not None
-        assert window.band_workspace.widget(0) is window.band_workspace.sales_scan_view
-        assert window.band_workspace.widget(1) is window.cashflow.band_reservation_tab
-        assert window.band_workspace.count() == 2
+        assert window.bunjang_workspace.widget(1).layout().itemAt(0).widget() is not None
+        assert window.band_workspace.widget(1) is window.band_workspace.sales_scan_view
+        assert window.band_workspace.widget(2) is window.cashflow.band_reservation_tab
+        assert window.band_workspace.count() == 3
         assert window.band_workspace.indexOf(window.optimization.band_tab) == -1
         assert window.inventory_matrix.band_comment_close_button.isHidden()
         assert not window.inventory_matrix.band_comment_close_button.isEnabled()
@@ -108,12 +110,13 @@ def test_channel_workspaces_keep_three_tabs_and_guard_band_permissions(
     damine = MissionControlWindow(damine_db, store_profile_id="damine")
     try:
         QTest.qWait(100)
-        assert [damine.band_workspace.tabText(i) for i in range(3)] == [
+        assert [damine.band_workspace.tabText(i) for i in range(4)] == [
+            "🎨 밴드 작업실",
             "📋 30일 게시 · 판매확정",
             "📅 예약 · 로테이션",
             "🕘 9시 마감 · 권한",
         ]
-        guard = damine.band_workspace.widget(2).findChild(
+        guard = damine.band_workspace.widget(3).findChild(
             QLabel, "bandPermissionGuard"
         )
         assert guard is not None
