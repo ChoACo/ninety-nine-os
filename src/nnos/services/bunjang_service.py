@@ -1249,11 +1249,58 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "skipped_sku_ids": skipped,
         }
 
+    def _find_sold_protected_sku_ids(self, sku_ids: Sequence[str]) -> set[str]:
+        """Return SKU IDs that must NEVER be unhidden because a Bunjang/Band/OS sale exists."""
+        cleaned = [str(sku_id).strip() for sku_id in sku_ids if str(sku_id).strip()]
+        if not cleaned:
+            return set()
+        placeholders = ",".join("?" for _ in cleaned)
+        protected: set[str] = set()
+        with self.db.read_connection() as conn:
+            for row in conn.execute(
+                f"SELECT sku_id FROM skus WHERE sku_id IN ({placeholders}) "
+                "AND state IN ('SOLD', 'LIQUIDATED');",
+                tuple(cleaned),
+            ).fetchall():
+                protected.add(str(row[0]))
+            for row in conn.execute(
+                f"SELECT sku_id FROM sale_outcomes WHERE sku_id IN ({placeholders});",
+                tuple(cleaned),
+            ).fetchall():
+                protected.add(str(row[0]))
+            for row in conn.execute(
+                f"SELECT DISTINCT sku_id FROM channel_listings "
+                f"WHERE sku_id IN ({placeholders}) "
+                "AND channel_code = 'bunjang' AND listing_status = 'SOLD';",
+                tuple(cleaned),
+            ).fetchall():
+                protected.add(str(row[0]))
+            has_band_ledger = conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'band_ledger_posts' LIMIT 1;"
+            ).fetchone()
+            if has_band_ledger is not None:
+                for row in conn.execute(
+                    f"""
+                    SELECT DISTINCT cl.sku_id
+                    FROM cross_channel_links AS cl
+                    JOIN band_ledger_posts AS bp ON bp.band_pid = cl.remote_pid
+                    WHERE cl.sku_id IN ({placeholders})
+                      AND LOWER(cl.channel_code) = 'band'
+                      AND cl.match_status != 'UNLINKED'
+                      AND bp.post_status = 'SOLD';
+                    """,
+                    tuple(cleaned),
+                ).fetchall():
+                    protected.add(str(row[0]))
+        return protected
+
     def set_bunjang_hidden_batch(
         self,
         sku_ids: list[str],
         *,
         hidden: bool,
+        allow_sold_override: bool = False,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Hide/unhide selected remote listings in page batches and commit each page."""
@@ -1264,10 +1311,26 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         failed: list[dict[str, str]] = []
         skipped: list[str] = []
         skipped_details: list[dict[str, str]] = []
+        sold_protected_ids: list[str] = []
+        if not hidden and not allow_sold_override:
+            protected_set = self._find_sold_protected_sku_ids(selected)
+            if protected_set:
+                sold_protected_ids = [s for s in selected if s in protected_set]
+                for s in sold_protected_ids:
+                    skipped.append(s)
+                    skipped_details.append(
+                        {
+                            "sku_id": s,
+                            "reason": "판매완료 보호(번장/밴드 판매기록 존재 — 숨김·판매완료 유지)",
+                        }
+                    )
+        else:
+            protected_set = set()
+        eligible_selected = [s for s in selected if s not in protected_set]
         desired_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
         target_listings = [
             listing
-            for sku_id in selected
+            for sku_id in eligible_selected
             for listing in listings.list_for_sku(sku_id)
             if listing.channel_code == ChannelCode.BUNJANG
             and listing.remote_listing_id
@@ -1278,7 +1341,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             by_sku.setdefault(listing.sku_id, []).append(listing)
         outcomes: dict[str, MutationOutcome] = {}
         adapter_batches: list[tuple[BunjangAdapter, list[Any]]] = []
-        for sku_id in selected:
+        for sku_id in eligible_selected:
             sku = skus.get_sku(sku_id)
             targets = by_sku.get(sku_id, [])
             if sku is None or not targets:
@@ -1404,6 +1467,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "changed_count": len(changed),
             "failed_count": len(failed),
             "skipped_count": len(skipped),
+            "sold_protected_count": len(sold_protected_ids),
+            "sold_protected_sku_ids": sold_protected_ids,
             "changed_sku_ids": changed,
             "failed": failed,
             "skipped_sku_ids": skipped,

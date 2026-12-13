@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -158,10 +159,35 @@ class SoldReconcileTabMixin:
         )
         action_bar.addWidget(self.sold_reconcile_hide_button)
         self.sold_reconcile_unhide_button = QPushButton("👁 선택 번장 숨김 해제")
+        self.sold_reconcile_unhide_button.setToolTip(
+            "선택한 항목의 번개장터 숨김을 해제합니다. "
+            "판매완료 상품은 자동 보호되어 숨김·판매완료 상태가 유지됩니다."
+        )
         self.sold_reconcile_unhide_button.clicked.connect(
             lambda: self._run_hidden(self._selected_sold_reconcile_ids(), False)
         )
         action_bar.addWidget(self.sold_reconcile_unhide_button)
+        self.sold_reconcile_safe_unhide_all_button = QPushButton(
+            "🔓 미판매 숨김 일괄 해제 (판매완료 보호)"
+        )
+        self.sold_reconcile_safe_unhide_all_button.setToolTip(
+            "번장·밴드·OS 판매완료 상품은 숨김·판매완료 상태를 100% 유지한 채, "
+            "판매기록이 없는 숨김 상품만 번개장터에 일괄 재노출합니다."
+        )
+        self.sold_reconcile_safe_unhide_all_button.clicked.connect(
+            self._run_safe_unhide_unsold_hidden
+        )
+        action_bar.addWidget(self.sold_reconcile_safe_unhide_all_button)
+        self.sold_reconcile_import_bj_sold_button = QPushButton(
+            "📥 번장 판매완료 불러오기"
+        )
+        self.sold_reconcile_import_bj_sold_button.setToolTip(
+            "번개장터 최근 90일 판매완료 주문을 원장에 먼저 반영합니다."
+        )
+        self.sold_reconcile_import_bj_sold_button.clicked.connect(
+            self._run_bunjang_import_sold
+        )
+        action_bar.addWidget(self.sold_reconcile_import_bj_sold_button)
         self.sold_reconcile_sale_button = QPushButton("💰 선택 판매 확정")
         self.sold_reconcile_sale_button.clicked.connect(
             lambda: self._run_sale(self._selected_sold_reconcile_ids())
@@ -378,6 +404,41 @@ class SoldReconcileTabMixin:
             checkbox.setCheckState(
                 Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
             )
+
+    def _run_safe_unhide_unsold_hidden(self) -> None:
+        unsold_hidden_ids = tuple(
+            dict.fromkeys(
+                str(row["sku_id"])
+                for row in self._sold_reconcile_all_rows
+                if row.get("reconcile_code") == "BJ_HIDDEN_UNSOLD"
+                and not row.get("is_sold")
+                and str(row.get("sku_id") or "").strip()
+            )
+        )
+        protected_sold_count = sum(
+            1 for row in self._sold_reconcile_all_rows if row.get("is_sold")
+        )
+        if not unsold_hidden_ids:
+            QMessageBox.information(
+                self,
+                "미판매 숨김 없음",
+                "해제할 '판매기록 없는 숨김' 상품이 없습니다.\n"
+                f"(판매완료 보호 중: {protected_sold_count:,}건)",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "미판매 숨김 일괄 해제 (판매완료 보호)",
+            f"판매완료 상품 {protected_sold_count:,}건은 숨김·판매완료 상태를 그대로 유지하고,\n"
+            f"판매기록이 없는 숨김 상품 {len(unsold_hidden_ids):,}건만 "
+            "번개장터 숨김 해제할까요?\n\n"
+            "(실행 직전 OS·번장·밴드 판매기록을 한 번 더 대조해 판매완료 상품은 자동 제외합니다.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._run_hidden(unsold_hidden_ids, False)
 
     def _run_bunjang_sold_band_reconcile(self) -> None:
         selected = self._selected_sold_reconcile_ids()

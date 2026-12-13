@@ -925,6 +925,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "band_refresh_button",
             "sold_reconcile_cross_channel_button",
             "sold_reconcile_recover_button",
+            "sold_reconcile_safe_unhide_all_button",
+            "sold_reconcile_import_bj_sold_button",
             "three_core_sync_button",
         ):
             button = getattr(self, name, None)
@@ -1011,9 +1013,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     "(번장 수정대기 등록)."
                 )
             if dialog.selected_for_reanalysis:
-                target_ids = set(dialog.selected_for_reanalysis)
-                self.model.set_checked_sku_ids(target_ids)
-                self._sync_header_check_state()
+                target_ids = tuple(dict.fromkeys(dialog.selected_for_reanalysis))
+                if self.model.checked_sku_ids:
+                    self.model.set_checked_sku_ids(
+                        tuple(self.model.checked_sku_ids), checked=False
+                    )
+                self.model.set_checked_sku_ids(target_ids, checked=True)
+                self._sync_select_all_checkbox()
                 self._update_action_buttons()
                 self.status_message.emit(
                     f"이상 항목 {len(target_ids)}건을 선택했습니다. "
@@ -1351,7 +1357,10 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                             changed = max(changed, len(value))
                 failed = result.get("failed_count", 0)
                 skipped = result.get("skipped_count", 0)
+                protected = int(result.get("sold_protected_count", 0) or 0)
                 summary = f"완료 {changed}건 · 실패 {failed}건 · 건너뜀 {skipped}건"
+                if protected > 0:
+                    summary += f" · 판매완료 보호(숨김 유지) {protected}건"
             details = result.get("skipped_details", ())
             if isinstance(details, (tuple, list)) and details:
                 reasons = list(

@@ -288,6 +288,17 @@ class InventoryAuditDialog(QDialog):
             self.table.setItem(idx, 7, QTableWidgetItem(finding.message))
 
         self.table.setSortingEnabled(True)
+        self._sync_apply_price_button()
+
+    def _sync_apply_price_button(self) -> None:
+        visible = self._visible_findings()
+        applicable_visible = sum(
+            1 for f in visible if f.suggested_price_krw is not None
+        )
+        self.apply_price_button.setText(
+            f"💰 선택 제안가 일괄 적용 ({applicable_visible}건)"
+        )
+        self.apply_price_button.setEnabled(applicable_visible > 0)
 
     def _toggle_select_all(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked

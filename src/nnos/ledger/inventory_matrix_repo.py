@@ -802,17 +802,51 @@ class InventoryMatrixRepository:
                 ORDER BY posted_at DESC, post_url ASC;
                 """
             ).fetchall()
+            has_band_ledger = conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'band_ledger_posts' LIMIT 1;"
+            ).fetchone()
+            band_ledger_sold_rows = (
+                conn.execute(
+                    """
+                    SELECT bp.band_pid, bp.post_url, bp.title, bp.brand,
+                           bp.list_price_krw, bp.sold_price_krw, bp.posted_at,
+                           bp.thumbnail_path, cl.sku_id AS linked_sku_id
+                    FROM band_ledger_posts AS bp
+                    LEFT JOIN cross_channel_links AS cl
+                      ON cl.remote_pid = bp.band_pid
+                     AND LOWER(cl.channel_code) = 'band'
+                     AND cl.match_status != 'UNLINKED'
+                    WHERE bp.post_status = 'SOLD'
+                    ORDER BY bp.posted_at DESC, bp.band_pid DESC;
+                    """
+                ).fetchall()
+                if has_band_ledger is not None
+                else []
+            )
 
         latest_listing: dict[str, Any] = {}
         for listing in listing_rows:
             latest_listing.setdefault(str(listing["sku_id"]), listing)
+
+        band_sold_by_sku: dict[str, Any] = {}
+        band_ledger_unlinked_sold: list[Any] = []
+        for brow in band_ledger_sold_rows:
+            linked_id = str(brow["linked_sku_id"] or "").strip()
+            if linked_id:
+                band_sold_by_sku.setdefault(linked_id, brow)
+            else:
+                band_ledger_unlinked_sold.append(brow)
 
         result: list[dict[str, Any]] = []
         for row in sku_rows:
             sku_id = str(row["sku_id"] or "")
             state = str(row["state"] or "")
             sold_channel = str(row["sold_channel"] or "").casefold()
-            is_sold = state in {"SOLD", "LIQUIDATED"}
+            band_sold_row = band_sold_by_sku.get(sku_id)
+            is_sold = state in {"SOLD", "LIQUIDATED"} or band_sold_row is not None
+            if band_sold_row is not None and not sold_channel:
+                sold_channel = "band"
             listing = latest_listing.get(sku_id)
             listing_status = str(listing["listing_status"] or "") if listing else ""
             remote_listing_id = str(listing["remote_listing_id"] or "") if listing else ""
@@ -868,8 +902,20 @@ class InventoryMatrixRepository:
                     "sold_channel": sold_channel,
                     "sales_platform_key": sales_platform_key,
                     "sales_platform": sales_platform,
-                    "final_sold_price": row["final_sold_price"],
-                    "sold_at": str(row["sold_at"] or ""),
+                    "final_sold_price": (
+                        row["final_sold_price"]
+                        if row["final_sold_price"] is not None
+                        else (
+                            band_sold_row["sold_price_krw"] or band_sold_row["list_price_krw"]
+                            if band_sold_row is not None
+                            else None
+                        )
+                    ),
+                    "sold_at": str(
+                        row["sold_at"]
+                        or (band_sold_row["posted_at"] if band_sold_row is not None else "")
+                        or ""
+                    ),
                     "bunjang_pid": bunjang_pid,
                     "bunjang_status": listing_status,
                     "bunjang_listed_price_krw": listed_price,
@@ -879,7 +925,9 @@ class InventoryMatrixRepository:
                     "reconcile_label": reconcile_label,
                 }
             )
+        seen_band_urls: set[str] = set()
         for row in band_only_rows:
+            seen_band_urls.add(str(row["post_url"] or "").strip())
             body_text = str(row["body_text"] or "")
             title = next(
                 (line.strip() for line in body_text.splitlines() if line.strip()),
@@ -907,6 +955,36 @@ class InventoryMatrixRepository:
                     "reconcile_code": "OK_BAND_ONLY",
                     "reconcile_label": "정상 (밴드 단독)",
                     "post_url": str(row["post_url"] or ""),
+                }
+            )
+        for brow in band_ledger_unlinked_sold:
+            url = str(brow["post_url"] or "").strip()
+            if url and url in seen_band_urls:
+                continue
+            if url:
+                seen_band_urls.add(url)
+            price = brow["sold_price_krw"] or brow["list_price_krw"]
+            result.append(
+                {
+                    "sku_id": "",
+                    "title": str(brow["title"] or ""),
+                    "brand": str(brow["brand"] or ""),
+                    "thumbnail_path": str(brow["thumbnail_path"] or ""),
+                    "state": "SOLD",
+                    "is_sold": True,
+                    "sold_channel": "band",
+                    "sales_platform_key": "band",
+                    "sales_platform": "네이버밴드",
+                    "final_sold_price": int(price) if price else None,
+                    "sold_at": str(brow["posted_at"] or ""),
+                    "bunjang_pid": "",
+                    "bunjang_status": "미등록",
+                    "bunjang_listed_price_krw": None,
+                    "bunjang_hidden": False,
+                    "double_sale_warning": False,
+                    "reconcile_code": "OK_BAND_ONLY",
+                    "reconcile_label": "정상 (밴드 단독 판매)",
+                    "post_url": url,
                 }
             )
         return result
