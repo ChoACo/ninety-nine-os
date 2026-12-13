@@ -8,6 +8,7 @@ violating safety invariants (no Bunjang remote-delete, fail-closed Band cleanup)
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,8 @@ from nnos.ledger.band_ledger_repo import BandLedgerRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.services.inventory_audit_service import audit_active_inventory
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +102,9 @@ class CoreSyncOrchestrator:
         sku_cat = str(sku.category or "").strip()
         sku_size = str(sku.size or "").strip()
         sku_gender = getattr(sku.gender_target, "value", str(sku.gender_target or "UNISEX"))
-        sku_season = str(sku.attributes.get("garment_season") or "").strip()
-        sku_tier = str(sku.attributes.get("market_tier") or "").strip()
+        attrs = sku.attributes if isinstance(sku.attributes, dict) else {}
+        sku_season = str(attrs.get("garment_season") or "").strip().upper()
+        sku_tier = str(attrs.get("market_tier") or "").strip().upper()
 
         for row in links:
             band_pid = str(row["remote_pid"] or "").strip()
@@ -129,8 +133,16 @@ class CoreSyncOrchestrator:
                     patch["sold_price_krw"] = int(sku.final_sold_price)
 
             if patch:
-                self._band.update_post_metadata(band_pid, **patch)
-                updated += 1
+                try:
+                    self._band.update_post_metadata(band_pid, **patch)
+                    updated += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to propagate OS SKU %s to Band post %s: %s",
+                        sku_id,
+                        band_pid,
+                        exc,
+                    )
         return updated
 
     def propagate_band_post_to_os(
@@ -177,11 +189,20 @@ class CoreSyncOrchestrator:
             attrs["bunjang_sync_dirty"] = True
         updates["attributes"] = attrs
 
-        self._skus.update_sku(
-            sku.sku_id,
-            expected_lock_version=sku.lock_version,
-            **updates,
-        )
+        try:
+            self._skus.update_sku(
+                sku.sku_id,
+                expected_lock_version=sku.lock_version,
+                **updates,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to propagate Band post %s to OS SKU %s: %s",
+                band_pid,
+                sku.sku_id,
+                exc,
+            )
+            return False
         return True
 
     def compute_three_core_consistency(self, *, days: int = 30) -> ThreeCoreConsistencySnapshot:
@@ -298,10 +319,17 @@ class CoreSyncOrchestrator:
                   AND match_status != 'UNLINKED';
                 """
             ).fetchall()
+        sync_errors = 0
         for pair in pre_pairs:
             band_pid = str(pair["remote_pid"] or "").strip()
-            if band_pid and self.propagate_band_post_to_os(band_pid, mark_bunjang_dirty=True):
-                pre_band_to_os += 1
+            if not band_pid:
+                continue
+            try:
+                if self.propagate_band_post_to_os(band_pid, mark_bunjang_dirty=True):
+                    pre_band_to_os += 1
+            except Exception as exc:
+                sync_errors += 1
+                logger.warning("Pre-reconcile Band->OS failed for %s: %s", band_pid, exc)
         repaired_band = self._band.repair_all_metadata(days=max(days, 90))
         link_result = ChannelCrossLinker(self._db).reconcile_band_to_skus(days=days)
 
@@ -320,10 +348,19 @@ class CoreSyncOrchestrator:
         for pair in linked_pairs:
             sku_id = str(pair["sku_id"] or "").strip()
             band_pid = str(pair["remote_pid"] or "").strip()
-            if band_pid and self.propagate_band_post_to_os(band_pid, mark_bunjang_dirty=True):
-                band_to_os_synced += 1
+            if band_pid:
+                try:
+                    if self.propagate_band_post_to_os(band_pid, mark_bunjang_dirty=True):
+                        band_to_os_synced += 1
+                except Exception as exc:
+                    sync_errors += 1
+                    logger.warning("Reconcile Band->OS failed for %s: %s", band_pid, exc)
             if sku_id:
-                os_to_band_synced += self.propagate_os_sku_to_band(sku_id)
+                try:
+                    os_to_band_synced += self.propagate_os_sku_to_band(sku_id)
+                except Exception as exc:
+                    sync_errors += 1
+                    logger.warning("Reconcile OS->Band failed for %s: %s", sku_id, exc)
 
         snapshot = self.compute_three_core_consistency(days=days)
         return {
@@ -333,5 +370,6 @@ class CoreSyncOrchestrator:
             "band_only": int(link_result.get("band_only", 0)),
             "os_to_band_synced": os_to_band_synced,
             "band_to_os_synced": band_to_os_synced,
+            "sync_errors": sync_errors,
             "consistency": snapshot.as_dict(),
         }

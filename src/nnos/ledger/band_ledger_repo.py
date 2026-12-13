@@ -496,6 +496,8 @@ class BandLedgerRepository:
         category: str | None = None,
         gender_target: str | None = None,
         size: str | None = None,
+        garment_season: str | None = None,
+        market_tier: str | None = None,
         list_price_krw: int | None = None,
         sold_price_krw: int | None = None,
         post_status: str | None = None,
@@ -515,6 +517,16 @@ class BandLedgerRepository:
             else str(gender_target).strip().upper() or "UNISEX"
         )
         new_size = existing.size if size is None else str(size).strip() or "Free"
+        new_season = (
+            existing.garment_season
+            if garment_season is None
+            else str(garment_season).strip().upper() or existing.garment_season
+        )
+        new_tier = (
+            existing.market_tier
+            if market_tier is None
+            else str(market_tier).strip().upper() or existing.market_tier
+        )
         new_list_price = (
             existing.list_price_krw
             if list_price_krw is None
@@ -540,6 +552,7 @@ class BandLedgerRepository:
                 """
                 UPDATE band_ledger_posts
                 SET title = ?, brand = ?, category = ?, gender_target = ?, size = ?,
+                    garment_season = ?, market_tier = ?,
                     list_price_krw = ?, sold_price_krw = ?, post_status = ?,
                     thumbnail_path = ?, updated_at = ?
                 WHERE band_pid = ?;
@@ -550,6 +563,8 @@ class BandLedgerRepository:
                     new_cat,
                     new_gender,
                     new_size,
+                    new_season,
+                    new_tier,
                     new_list_price,
                     new_sold_price,
                     new_status,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,8 @@ from nnos.ledger.band_ledger_repo import (
     BandLedgerRepository,
     format_short_band_pid,
 )
+
+logger = logging.getLogger(__name__)
 
 _GENDER_OPTIONS = (
     ("남성", "MEN"),
@@ -366,9 +369,13 @@ class BandProductDialog(QDialog):
             self._populate(updated)
             from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
-            os_enriched = CoreSyncOrchestrator(self._db).propagate_band_post_to_os(
-                self._post.band_pid, mark_bunjang_dirty=True
-            )
+            os_enriched = False
+            try:
+                os_enriched = CoreSyncOrchestrator(self._db).propagate_band_post_to_os(
+                    self._post.band_pid, mark_bunjang_dirty=True
+                )
+            except Exception as exc:
+                logger.warning("Band->OS propagation failed on save: %s", exc)
             self.feedback_label.setText(
                 "밴드 원장 저장 완료 · 연결된 OS 원장 빈 메타도 자동 보강했습니다."
                 if os_enriched
@@ -390,11 +397,15 @@ class BandProductDialog(QDialog):
             self._populate(refreshed)
             from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
-            orchestrator = CoreSyncOrchestrator(self._db)
-            os_enriched = orchestrator.propagate_band_post_to_os(
-                self._post.band_pid, mark_bunjang_dirty=True
-            )
-            orchestrator.propagate_os_sku_to_band(sku_id)
+            os_enriched = False
+            try:
+                orchestrator = CoreSyncOrchestrator(self._db)
+                os_enriched = orchestrator.propagate_band_post_to_os(
+                    self._post.band_pid, mark_bunjang_dirty=True
+                )
+                orchestrator.propagate_os_sku_to_band(sku_id)
+            except Exception as exc:
+                logger.warning("3-core propagation failed on manual link: %s", exc)
             self.feedback_label.setText(
                 "수동 1:1 연결 저장 · OS↔밴드 양방향 메타를 동기화했습니다."
                 if os_enriched

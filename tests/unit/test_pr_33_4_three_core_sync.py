@@ -228,3 +228,94 @@ def test_three_core_ui_sync_button_and_band_dialog_propagation(
     assert res["consistency"]["drift_metadata_mismatch"] == 0
     view.close()
     db.close()
+
+
+def test_pr_33_5_season_and_tier_propagation_no_crash_and_ui_error_guard(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for PR-33.5: SKUs with garment_season/market_tier must sync cleanly."""
+    assert qapp is not None
+    db = LedgerDatabase(tmp_path / "ledger_33_5.sqlite3")
+    db.migrate()
+    now_iso = kst_now_iso()
+
+    skus = SkuRepository(db)
+    band = BandLedgerRepository(db)
+    sku = skus.create_sku(
+        sku_code="SEASON-TIER-1",
+        content_uid="uid-season-tier-1",
+        title="[XL] 스톤아일랜드 패딩 점퍼",
+        brand="스톤아일랜드",
+        category="패딩",
+        size="XL",
+        gender_target=GenderTarget.MEN,
+        base_list_price_krw=315_000,
+        state=SkuState.LISTED,
+        attributes={
+            "garment_season": "WINTER",
+            "market_tier": "HIGH_END",
+        },
+    )
+    band.upsert_posts(
+        [
+            BandLedgerPost(
+                band_pid="7237_9901",
+                post_uid="own:7237_9901",
+                post_url="https://band.us/band/7237/post/9901",
+                account_id="default",
+                title="[XL] 스톤아일랜드 패딩 점퍼",
+                brand="",
+                category="기타",
+                gender_target="UNISEX",
+                size="Free",
+                garment_season="SPRING_FALL",
+                market_tier="MAINSTREAM",
+                list_price_krw=90_000,
+                post_status="ACTIVE",
+                posted_at=now_iso,
+            )
+        ]
+    )
+    band.upsert_cross_link(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BAND.value,
+        remote_pid="7237_9901",
+        remote_url="https://band.us/band/7237/post/9901",
+        match_status="MANUAL",
+        confidence=1.0,
+    )
+
+    orch = CoreSyncOrchestrator(db)
+    result = orch.run_three_core_reconcile(days=30)
+    assert result["sync_errors"] == 0
+    assert result["os_to_band_synced"] == 1
+
+    post_after = band.get_post("7237_9901")
+    assert post_after is not None
+    assert post_after.brand == "스톤아일랜드"
+    assert post_after.category == "패딩"
+    assert post_after.size == "XL"
+    assert post_after.gender_target == "MEN"
+    assert post_after.garment_season == "WINTER"
+    assert post_after.market_tier == "HIGH_END"
+
+    # UI slot must gracefully catch unexpected exceptions instead of aborting Qt
+    view = InventoryMatrixView(db)
+    for _ in range(50):
+        qapp.processEvents()
+        if view._task is None:
+            break
+    captured_status: list[str] = []
+    view.status_message.connect(captured_status.append)
+
+    def _boom(self: CoreSyncOrchestrator, *, days: int = 30) -> dict[str, object]:
+        raise RuntimeError("simulated DB failure")
+
+    monkeypatch.setattr(CoreSyncOrchestrator, "run_three_core_reconcile", _boom)
+    err_res = view._run_three_core_reconcile()
+    assert "error" in err_res
+    assert err_res["sync_errors"] == 1
+    assert any("simulated DB failure" in msg for msg in captured_status)
+    assert view.three_core_sync_button.isEnabled()
+    view.close()
+    db.close()

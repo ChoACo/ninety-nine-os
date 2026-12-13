@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from PyQt6.QtCore import QModelIndex, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -55,6 +57,8 @@ from nnos.ledger.inventory_matrix_repo import (
     InventoryMatrixRepository,
     SortDirection,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
@@ -921,6 +925,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "band_refresh_button",
             "sold_reconcile_cross_channel_button",
             "sold_reconcile_recover_button",
+            "three_core_sync_button",
         ):
             button = getattr(self, name, None)
             if button is not None:
@@ -942,52 +947,84 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if source_index.isValid():
             self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
 
-    def _run_three_core_reconcile(self) -> dict[str, object]:
+    def _run_three_core_reconcile(self, _checked: bool = False) -> dict[str, object]:
         from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
-        orchestrator = CoreSyncOrchestrator(
-            self._db, store_profile_id=self.store_profile_id
-        )
-        result = orchestrator.run_three_core_reconcile(days=30)
-        cons = result["consistency"]
-        self.reload()
-        self._reload_bunjang_session()
-        self._refresh_band_sold_table()
-        self.skus_changed.emit(())
-        summary = (
-            f"3코어 통합 동기화 완료 · 1:1 연결 {result['linked_1to1']}건 · "
-            f"양방향 전파 OS→밴드 {result['os_to_band_synced']}건 / "
-            f"밴드→OS {result['band_to_os_synced']}건 · "
-            f"잔여 불일치 {cons['total_drift']}건 · "
-            f"가격/메타 치명 경고 {cons['audit_critical_count']}건"
-        )
-        self.status_message.emit(summary)
-        return result
+        button = getattr(self, "three_core_sync_button", None)
+        if button is not None:
+            button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            orchestrator = CoreSyncOrchestrator(
+                self._db, store_profile_id=self.store_profile_id
+            )
+            result = orchestrator.run_three_core_reconcile(days=30)
+            cons = result["consistency"]
+            self.reload()
+            self._reload_bunjang_session()
+            self._refresh_band_sold_table()
+            self.skus_changed.emit(())
+            err_count = int(result.get("sync_errors", 0))
+            err_suffix = f" · 부분 오류 {err_count}건" if err_count else ""
+            summary = (
+                f"3코어 통합 동기화 완료 · 1:1 연결 {result['linked_1to1']}건 · "
+                f"양방향 전파 OS→밴드 {result['os_to_band_synced']}건 / "
+                f"밴드→OS {result['band_to_os_synced']}건 · "
+                f"잔여 불일치 {cons['total_drift']}건 · "
+                f"가격/메타 치명 경고 {cons['audit_critical_count']}건{err_suffix}"
+            )
+            self.status_message.emit(summary)
+            return result
+        except Exception as exc:
+            logger.exception("3-core unified reconcile failed")
+            err_msg = f"3코어 통합 동기화 중 오류가 발생했습니다: {exc}"
+            self.status_message.emit(err_msg)
+            if self.isVisible():
+                QMessageBox.warning(self, "3코어 통합 동기화 오류", err_msg)
+            return {
+                "error": str(exc),
+                "linked_1to1": 0,
+                "os_to_band_synced": 0,
+                "band_to_os_synced": 0,
+                "sync_errors": 1,
+                "consistency": {},
+            }
+        finally:
+            QApplication.restoreOverrideCursor()
+            if button is not None:
+                button.setEnabled(self._task is None)
 
-    def _open_inventory_audit_dialog(self) -> None:
+    def _open_inventory_audit_dialog(self, _checked: bool = False) -> None:
         from nnos.hud.widgets.inventory_audit_dialog import InventoryAuditDialog
 
-        dialog = InventoryAuditDialog(
-            self._db,
-            store_profile_id=self.store_profile_id,
-            parent=self,
-        )
-        dialog.exec()
-        if dialog.applied_price_count > 0:
-            self.reload()
-            self.status_message.emit(
-                f"가격 검증 제안가 {dialog.applied_price_count}건을 반영했습니다 "
-                "(번장 수정대기 등록)."
+        try:
+            dialog = InventoryAuditDialog(
+                self._db,
+                store_profile_id=self.store_profile_id,
+                parent=self,
             )
-        if dialog.selected_for_reanalysis:
-            target_ids = set(dialog.selected_for_reanalysis)
-            self.model.set_checked_sku_ids(target_ids)
-            self._sync_header_check_state()
-            self._update_action_buttons()
-            self.status_message.emit(
-                f"이상 항목 {len(target_ids)}건을 선택했습니다. "
-                "'✨ 선택 AI 재분석' 또는 '🧹 메타 일괄 보정'을 실행하세요."
-            )
+            dialog.exec()
+            if dialog.applied_price_count > 0:
+                self.reload()
+                self.status_message.emit(
+                    f"가격 검증 제안가 {dialog.applied_price_count}건을 반영했습니다 "
+                    "(번장 수정대기 등록)."
+                )
+            if dialog.selected_for_reanalysis:
+                target_ids = set(dialog.selected_for_reanalysis)
+                self.model.set_checked_sku_ids(target_ids)
+                self._sync_header_check_state()
+                self._update_action_buttons()
+                self.status_message.emit(
+                    f"이상 항목 {len(target_ids)}건을 선택했습니다. "
+                    "'✨ 선택 AI 재분석' 또는 '🧹 메타 일괄 보정'을 실행하세요."
+                )
+        except Exception as exc:
+            logger.exception("Inventory audit dialog failed")
+            err_msg = f"전체 가격·메타 검증 실행 중 오류가 발생했습니다: {exc}"
+            self.status_message.emit(err_msg)
+            if self.isVisible():
+                QMessageBox.warning(self, "전체 가격·메타 검증 오류", err_msg)
 
     def _run_repair_metadata(self, ids: tuple[str, ...]) -> None:
         command = self._command("repair_inventory_metadata")
