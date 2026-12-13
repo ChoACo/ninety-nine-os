@@ -277,6 +277,9 @@ class MissionControlWindow(QMainWindow):
             regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
             channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
             bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
+            bunjang_instant_command=(
+                runtime.publish_bunjang_instant if runtime is not None else None
+            ),
             hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
             push_bunjang_updates_command=(
                 runtime.push_bunjang_updates if runtime is not None else None
@@ -676,7 +679,7 @@ class MissionControlWindow(QMainWindow):
                         0,
                         (("운영 개요", 0), ("⚠ 예외 승인함 (0)", 1)),
                     ),
-                    ("🎨 원장 작업실", 1, ()),
+                    ("🎨 플랫폼 작업실", 1, ()),
                     (
                         "📦 통합 관리",
                         2,
@@ -692,9 +695,10 @@ class MissionControlWindow(QMainWindow):
                         3,
                         (
                             ("번장 작업실", 0),
-                            ("상품 · 동기화", 1),
-                            ("가격 · 노출 최적화", 2),
-                            ("번장 급매 · 복구", 3),
+                            ("⏳ 등록 대기열", 1),
+                            ("상품 · 동기화", 2),
+                            ("가격 · 노출 최적화", 3),
+                            ("번장 급매 · 복구", 4),
                         ),
                     ),
                     (

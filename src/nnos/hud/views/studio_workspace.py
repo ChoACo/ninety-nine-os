@@ -731,6 +731,7 @@ class StudioWorkspace(QWidget):
         regroup_command: RegroupCommand | None = None,
         channel_command: ChannelCommand | None = None,
         bunjang_batch_command: BatchBunjangCommand | None = None,
+        bunjang_instant_command: BatchBunjangCommand | None = None,
         hide_bunjang_command: HideBunjangCommand | None = None,
         push_bunjang_updates_command: PushBunjangUpdatesCommand | None = None,
         set_bunjang_hidden_batch_command: SetBunjangHiddenBatchCommand | None = None,
@@ -759,6 +760,7 @@ class StudioWorkspace(QWidget):
         self._regroup_command = regroup_command
         self._channel_command = channel_command
         self._bunjang_batch_command = bunjang_batch_command
+        self._bunjang_instant_command = bunjang_instant_command
         self._hide_bunjang_command = hide_bunjang_command
         self._push_bunjang_updates_command = push_bunjang_updates_command
         self._set_bunjang_hidden_batch_command = set_bunjang_hidden_batch_command
@@ -801,7 +803,12 @@ class StudioWorkspace(QWidget):
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(SECTION_SPACING)
         self._job_buttons: list[QWidget] = []
-        root.addWidget(make_page_header("원장 작업실"))
+        root.addWidget(
+            make_page_header(
+                "🎨 플랫폼 작업실",
+                "촬영 · AI 분석 · 누끼 · 번장 즉시/일괄 등록 · 밴드 단독 예약 원스톱",
+            )
+        )
         root.addWidget(self._build_toolbar())
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -1246,10 +1253,37 @@ class StudioWorkspace(QWidget):
         actions.setColumnStretch(0, 1)
         actions.setColumnStretch(1, 1)
         actions.addWidget(self.save_button, 0, 0)
-        self.open_bunjang_studio_button = QPushButton("⚡ 번장 작업실로")
+        self.bunjang_instant_button = QPushButton("🚀 번장 즉시 올리기 (단건)")
+        self.bunjang_instant_button.setToolTip(
+            "일괄등록 대기열 없이 m.bunjang.co.kr/products/new 에서 선택 상품을 바로 등록합니다."
+        )
+        self.bunjang_instant_button.setProperty("variant", "primary")
+        self.bunjang_instant_button.clicked.connect(self._publish_bunjang_instant_selected)
+        self._job_buttons.append(self.bunjang_instant_button)
+        actions.addWidget(self.bunjang_instant_button, 0, 1)
+
+        self.bunjang_selected_button = QPushButton("⚡ 번장 선택 일괄등록")
+        self.bunjang_selected_button.setProperty("variant", "primary")
+        self.bunjang_selected_button.clicked.connect(self._publish_bunjang_selected)
+        self._job_buttons.append(self.bunjang_selected_button)
+        actions.addWidget(self.bunjang_selected_button, 1, 0)
+
+        self.bunjang_all_button = QPushButton("⚡ 번장 전체 일괄등록")
+        self.bunjang_all_button.setProperty("variant", "subtle")
+        self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
+        self._job_buttons.append(self.bunjang_all_button)
+        actions.addWidget(self.bunjang_all_button, 1, 1)
+
+        self.band_solo_publish_button = QPushButton("🟢 밴드 단독 예약")
+        self.band_solo_publish_button.setProperty("variant", "primary")
+        self.band_solo_publish_button.clicked.connect(self._publish_band_solo_selected)
+        self._job_buttons.append(self.band_solo_publish_button)
+        actions.addWidget(self.band_solo_publish_button, 2, 0)
+
+        self.open_bunjang_studio_button = QPushButton("번장 상세")
         self.open_bunjang_studio_button.setProperty("variant", "subtle")
         self.open_bunjang_studio_button.clicked.connect(self._request_open_bunjang_studio)
-        self.open_band_studio_button = QPushButton("🟢 밴드 작업실로")
+        self.open_band_studio_button = QPushButton("밴드 상세")
         self.open_band_studio_button.setProperty("variant", "subtle")
         self.open_band_studio_button.clicked.connect(self._request_open_band_studio)
         handoff_row = QHBoxLayout()
@@ -1259,30 +1293,12 @@ class StudioWorkspace(QWidget):
         handoff_row.addWidget(self.open_band_studio_button, 1)
         handoff_widget = QWidget()
         handoff_widget.setLayout(handoff_row)
-        actions.addWidget(handoff_widget, 0, 1)
+        actions.addWidget(handoff_widget, 2, 1)
+
         self.reconcile_widget = QWidget()
         self.reconcile_widget.setLayout(reconcile_row)
         self.reconcile_widget.setVisible(False)
-        actions.addWidget(self.reconcile_widget, 1, 0, 1, 2)
-
-        self.bunjang_selected_button = QPushButton("⚡ 번개 선택 등록")
-        self.bunjang_selected_button.setProperty("variant", "primary")
-        self.bunjang_selected_button.clicked.connect(self._publish_bunjang_selected)
-        self._job_buttons.append(self.bunjang_selected_button)
-        actions.addWidget(self.bunjang_selected_button, 1, 0)
-        self.bunjang_all_button = QPushButton("⚡ 번개 전체 등록")
-        self.bunjang_all_button.setProperty("variant", "primary")
-        self.bunjang_all_button.clicked.connect(self._publish_bunjang_all)
-        self._job_buttons.append(self.bunjang_all_button)
-        actions.addWidget(self.bunjang_all_button, 1, 1)
-        self.band_solo_publish_button = QPushButton("🟢 밴드 단독 예약")
-        self.band_solo_publish_button.setProperty("variant", "primary")
-        self.band_solo_publish_button.clicked.connect(self._publish_band_solo_selected)
-        self._job_buttons.append(self.band_solo_publish_button)
-        actions.addWidget(self.band_solo_publish_button, 2, 0, 1, 2)
-        self.bunjang_selected_button.hide()
-        self.bunjang_all_button.hide()
-        self.band_solo_publish_button.hide()
+        actions.addWidget(self.reconcile_widget, 3, 0, 1, 2)
         root.addWidget(actions_widget)
         self.review_scroll = scroll
         return panel
@@ -2666,6 +2682,53 @@ class StudioWorkspace(QWidget):
 
     def _publish_bunjang_selected(self) -> None:
         self._publish_bunjang(self._selected_sku_ids(), all_items=False)
+
+    def _publish_bunjang_instant_selected(self) -> None:
+        sku_ids = tuple(self._selected_sku_ids())
+        if not sku_ids:
+            self.status_message.emit("번장 즉시 올릴 상품을 선택하세요.")
+            return
+        command = self._bunjang_instant_command
+        if command is None:
+            self.status_message.emit("번개장터 단건 즉시 올리기 서비스가 연결되지 않았습니다.")
+            return
+
+        def operation(progress: ProgressReporter) -> object:
+            for sku_id in sku_ids:
+                self._emit_sku_progress(sku_id, "번장 단건 즉시 올리기 중...")
+            try:
+                return command(
+                    list(sku_ids),
+                    submit=True,
+                    progress_callback=progress,
+                )
+            finally:
+                for sku_id in sku_ids:
+                    self._emit_sku_progress(sku_id, "")
+
+        def finish(result: object) -> None:
+            self.refresh()
+            self.skus_changed.emit(sku_ids)
+            summary = (
+                result.strip()
+                if isinstance(result, str) and result.strip()
+                else f"번개장터 즉시 올리기 완료 · {len(sku_ids)}벌"
+            )
+            self.status_message.emit(summary)
+            if self.isVisible():
+                has_failure = "실패/미준비 0벌" not in summary and (
+                    "실패" in summary or "오류" in summary or "Error" in summary
+                )
+                if has_failure:
+                    QMessageBox.warning(self, "번개장터 즉시 올리기 결과", summary)
+                else:
+                    QMessageBox.information(self, "번개장터 즉시 올리기 완료", summary)
+
+        self._start_background_task(
+            f"선택 상품 {len(sku_ids)}벌 번장 즉시 올리기 중...",
+            operation,
+            finish,
+        )
 
     def _publish_bunjang_all(self) -> None:
         self._publish_bunjang(self._unlisted_sku_ids(), all_items=True)
