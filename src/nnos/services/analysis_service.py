@@ -10,7 +10,7 @@ from uuid import uuid4
 from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
 from nnos.domain.enums import ChannelCode
 from nnos.domain.normalization import enforce_audience_guardrail, normalize_gbt_adult_size
-from nnos.gpu.tag_ocr import LocalTagOcrEngine
+from nnos.gpu.tag_ocr import LocalTagOcrEngine, parse_tag_ocr
 from nnos.intelligence.comparable_judge import (
     ComparableJudge,
     lookup_web_market_anchor_if_needed,
@@ -852,6 +852,18 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Analyze one SKU through the same learned-pricing path as the studio batch."""
         return self.analyze_studio_skus((sku_id,), force_refresh=force_refresh)
 
+    def _get_local_tag_ocr_engine(self) -> LocalTagOcrEngine:
+        """Return a process-wide reusable LocalTagOcrEngine (load ONNX models once)."""
+        engine = getattr(self, "local_tag_ocr_engine", None)
+        if engine is not None:
+            return engine
+        with _LOCAL_AI_LOCK:
+            engine = getattr(self, "local_tag_ocr_engine", None)
+            if engine is None:
+                engine = LocalTagOcrEngine()
+                self.local_tag_ocr_engine = engine
+            return engine
+
     def analyze_studio_skus(
         self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
     ) -> tuple[str, ...]:
@@ -868,7 +880,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if force_refresh:
                 VisionCacheRepository(self.db).invalidate_for_sku(sku_id)
                 AiPricingCacheRepository(self.db).invalidate_for_sku(sku_id)
-            raw_locked_fields = sku.attributes.get("manual_locked_fields", [])
+            raw_locked_fields = (
+                [] if force_refresh else sku.attributes.get("manual_locked_fields", [])
+            )
             locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
             locked_fields = {
                 str(item)
@@ -936,16 +950,26 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             if not originals:
                 raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
             paths = [Path(item.original_path) for item in originals]
-            tag_ocr = getattr(self, "local_tag_ocr_engine", None) or LocalTagOcrEngine()
-            try:
-                tag_facts = _run_local_ai(
-                    tag_ocr.scan,
-                    [item.original_path for item in originals],
-                    shot_types={item.original_path: item.shot_type.value for item in originals},
-                )
-            except Exception as exc:
-                logger.info("High-resolution local tag OCR skipped safely: %s", exc)
-                tag_facts = LocalTagOcrEngine().scan(())
+            stored_ocr_chunks = [
+                str(item.local_ocr_text or "").strip()
+                for item in originals
+                if str(item.local_ocr_text or "").strip()
+            ]
+            if not force_refresh and stored_ocr_chunks:
+                tag_facts = parse_tag_ocr("\n".join(stored_ocr_chunks))
+            else:
+                tag_ocr = self._get_local_tag_ocr_engine()
+                try:
+                    tag_facts = _run_local_ai(
+                        tag_ocr.scan,
+                        [item.original_path for item in originals],
+                        shot_types={
+                            item.original_path: item.shot_type.value for item in originals
+                        },
+                    )
+                except Exception as exc:
+                    logger.info("High-resolution local tag OCR skipped safely: %s", exc)
+                    tag_facts = parse_tag_ocr("")
             ocr_summary = tag_facts.summary
             local_results: tuple[LocalPerceptionResult, ...] = ()
             result_by_path: dict[str, LocalPerceptionResult] = {}
@@ -1111,7 +1135,10 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         for index in selected_indices
                     ]
                 facts = [
-                    {"shot_type": item.shot_type.value, "ocr": item.local_ocr_text}
+                    {
+                        "shot_type": item.shot_type.value,
+                        "ocr": "" if force_refresh else item.local_ocr_text,
+                    }
                     for item in originals
                 ]
 
@@ -1194,9 +1221,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data["style_code"] = tag_facts.style_code
             if "model_line" not in locked_fields and not str(data.get("model_line") or ""):
                 data["model_line"] = extract_model_line(
-                    sku.title,
-                    brand=str(data.get("brand") or sku.brand),
-                    category=str(data.get("category") or sku.category),
+                    str(data.get("title") or "") if force_refresh else sku.title,
+                    brand=str(data.get("brand") or ("" if force_refresh else sku.brand)),
+                    category=str(data.get("category") or ("" if force_refresh else sku.category)),
                 ) or next(
                     (
                         token
@@ -1233,7 +1260,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 continue
             # Apply the lock again after parsing: model output must never replace a
             # user-confirmed catalog identity, even if it ignored the prompt.
-            raw_locked_fields = current.attributes.get("manual_locked_fields", [])
+            raw_locked_fields = (
+                [] if force_refresh else current.attributes.get("manual_locked_fields", [])
+            )
             locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
             locked_fields = {
                 str(item)
@@ -1297,7 +1326,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         "user_value": corrected_value,
                     }
                 )
-            locked_category = str(data.get("category") or current.category)
+            locked_category = str(
+                data.get("category") or ("기타" if force_refresh else current.category)
+            )
             evidence = [
                 *facts,
                 *[
@@ -1305,17 +1336,18 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     for value in (
                         ocr_summary,
                         label_ocr_text,
-                        current.title,
+                        "" if force_refresh else current.title,
                         data.get("size"),
                         response_data.get("size"),
                     )
                 ],
             ]
             guarded_gender, guarded_category = enforce_audience_guardrail(
-                data.get("gender_target") or current.gender_target,
+                data.get("gender_target")
+                or ("UNISEX" if force_refresh else current.gender_target),
                 locked_category,
-                brand=data.get("brand") or current.brand,
-                size=data.get("size") or current.size,
+                brand=data.get("brand") or ("" if force_refresh else current.brand),
+                size=data.get("size") or ("Free" if force_refresh else current.size),
                 evidence=evidence,
                 manual_locked_fields=locked_fields,
             )
@@ -1340,12 +1372,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             brand = (
                 current.brand
                 if "brand" in locked_fields
-                else learned_brand or canonical_brand(str(data.get("brand") or current.brand))
+                else learned_brand
+                or canonical_brand(
+                    str(data.get("brand") or ("" if force_refresh else current.brand))
+                )
             )
             category = (
                 current.category
                 if "category" in locked_fields
-                else str(data.get("category") or current.category)
+                else str(data.get("category") or ("기타" if force_refresh else current.category))
             )
             size = (
                 current.size
@@ -1374,29 +1409,40 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 title = current.title
                 seo_title = current.seo_title or current.title
             vintage_tier = str(
-                data.get("vintage_tier") or current.attributes.get("vintage_tier") or "standard"
+                data.get("vintage_tier")
+                or ("" if force_refresh else current.attributes.get("vintage_tier"))
+                or "standard"
             )
-            raw_signals = data.get("vintage_signals", current.attributes.get("vintage_signals", []))
+            raw_signals = data.get(
+                "vintage_signals",
+                [] if force_refresh else current.attributes.get("vintage_signals", []),
+            )
             vintage_signals = list(raw_signals) if isinstance(raw_signals, list) else []
             rarity_class = resolve_rarity_class(
                 brand=brand,
                 rarity_class=(
-                    data.get("rarity_class") or current.attributes.get("rarity_class") or "STANDARD"
+                    data.get("rarity_class")
+                    or ("" if force_refresh else current.attributes.get("rarity_class"))
+                    or "STANDARD"
                 ),
                 vintage_signals=vintage_signals,
             )
             condition = (
                 current.condition_grade
                 if "condition" in locked_fields
-                else str(data.get("condition") or current.condition_grade)
+                else str(
+                    data.get("condition")
+                    or ("사용감 적음" if force_refresh else current.condition_grade)
+                )
             )
             visual_grade = str(
                 data.get("visual_condition_grade")
-                or current.attributes.get("visual_condition_grade")
+                or ("" if force_refresh else current.attributes.get("visual_condition_grade"))
                 or "A"
             )
             raw_condition_signals = data.get(
-                "condition_signals", current.attributes.get("condition_signals", [])
+                "condition_signals",
+                [] if force_refresh else current.attributes.get("condition_signals", []),
             )
             condition_signals = (
                 [str(item) for item in raw_condition_signals[:3]]
@@ -1405,11 +1451,13 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             )
             garment_season = str(
                 data.get("garment_season")
-                or current.attributes.get("garment_season")
+                or ("" if force_refresh else current.attributes.get("garment_season"))
                 or "ALL_SEASON"
             )
             ai_market_tier = str(
-                data.get("market_tier") or current.attributes.get("market_tier") or "MAINSTREAM"
+                data.get("market_tier")
+                or ("" if force_refresh else current.attributes.get("market_tier"))
+                or "MAINSTREAM"
             )
             material = (
                 current.material
@@ -1419,7 +1467,7 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
             llm_price = (
                 price
                 if isinstance(price, int) and not isinstance(price, bool) and price >= 0
-                else current.attributes.get("ai_suggested_price_krw")
+                else (0 if force_refresh else current.attributes.get("ai_suggested_price_krw"))
             )
             llm_price_krw = (
                 llm_price if isinstance(llm_price, int) and not isinstance(llm_price, bool) else 0
@@ -1472,9 +1520,15 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 )
             if reference_image_path is None and front_media is not None:
                 reference_image_path = front_media.original_path
-            style_code = str(data.get("style_code") or current.attributes.get("style_code") or "")
+            style_code = str(
+                data.get("style_code")
+                or ("" if force_refresh else current.attributes.get("style_code"))
+                or ""
+            )
             model_line = str(
-                data.get("model_line") or current.attributes.get("model_line") or ""
+                data.get("model_line")
+                or ("" if force_refresh else current.attributes.get("model_line"))
+                or ""
             ) or extract_model_line(title, brand=brand, category=category)
             if locked_fields.intersection(
                 {"brand", "category", "gender_target", "size", "model_line", "style_code"}
