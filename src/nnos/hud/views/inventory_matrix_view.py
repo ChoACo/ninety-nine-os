@@ -1369,15 +1369,19 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             self.status_message.emit("삭제할 문구를 1개 이상 입력해 주세요.")
             return
         target_ids = list(ids) if ids else None
-        push_command = self._command("push_bunjang_updates") if push_now_cb.isChecked() else None
+        clean_os = bool(clean_os_cb.isChecked())
+        clean_bunjang = bool(clean_bj_cb.isChecked())
+        clean_band = bool(clean_band_cb.isChecked())
+        push_now = bool(push_now_cb.isChecked())
+        push_command = self._command("push_bunjang_updates") if push_now else None
 
         def operation(report: Callable[[int, int, str], None]) -> object:
             result = command(
                 target_ids,
                 phrases,
-                clean_os=clean_os_cb.isChecked(),
-                clean_bunjang=clean_bj_cb.isChecked(),
-                clean_band=clean_band_cb.isChecked(),
+                clean_os=clean_os,
+                clean_bunjang=clean_bunjang,
+                clean_band=clean_band,
                 mark_bunjang_dirty=True,
                 progress_callback=report,
             )
@@ -1610,13 +1614,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             )
             return
 
+        adjustment: dict[str, int | float] = (
+            {"amount_krw": int(amount.value())}
+            if amount_mode.isChecked()
+            else {"percent": float(percent.value())}
+        )
+        target_ids = list(ids)
+
         def operation(_report: Callable[[int, int, str], None]) -> object:
-            adjustment: dict[str, int | float] = (
-                {"amount_krw": amount.value()}
-                if amount_mode.isChecked()
-                else {"percent": percent.value()}
-            )
-            return command(list(ids), progress_callback=_report, **adjustment)
+            return command(target_ids, progress_callback=_report, **adjustment)
 
         self._launch("가격 변경 원장 반영 중…", operation)
 
