@@ -884,9 +884,58 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         except Exception:
             return None
 
+    @staticmethod
+    def _apply_recent_date_filter(page: Any, *, lookback_days: int = 2) -> bool:
+        """Narrow Proshop query to the last ``lookback_days`` to avoid full-catalog scans."""
+        if lookback_days <= 0:
+            return False
+        evaluate = getattr(page, "evaluate", None)
+        if not callable(evaluate):
+            return False
+        from datetime import timedelta
+
+        from nnos.domain.entities import kst_now
+
+        today = kst_now().date()
+        start_date = (today - timedelta(days=max(1, lookback_days) - 1)).isoformat()
+        end_date = today.isoformat()
+        js = """({ startDate, endDate }) => {
+            const sel = 'input[type="date"], input[placeholder*="YYYY"], input[name*="date" i]';
+            const inputs = Array.from(document.querySelectorAll(sel));
+            if (inputs.length >= 2) {
+                const proto = window.HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                const setVal = (el, val) => {
+                    if (setter) setter.call(el, val); else el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                };
+                setVal(inputs[0], startDate);
+                setVal(inputs[1], endDate);
+                const searchBtn = Array.from(document.querySelectorAll('button')).find(
+                    b => /^(검색|조회)$/.test((b.innerText || '').trim())
+                );
+                if (searchBtn) searchBtn.click();
+                return true;
+            }
+            return false;
+        }"""
+        try:
+            applied = evaluate(js, {"startDate": start_date, "endDate": end_date})
+            if applied and callable(getattr(page, "wait_for_timeout", None)):
+                page.wait_for_timeout(400)
+            return bool(applied)
+        except Exception:
+            return False
+
     @classmethod
     def _managed_product_rows(
-        cls, page: Any, *, wait_for_rows: bool = False, max_rows: int | None = None
+        cls,
+        page: Any,
+        *,
+        wait_for_rows: bool = False,
+        max_rows: int | None = None,
+        lookback_days: int | None = None,
     ) -> list[tuple[str, str, int]] | None:
         """Read exact seller IDs/title/prices; ``None`` only for minimal test doubles."""
         if max_rows is not None and max_rows < 0:
@@ -898,6 +947,8 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         if max_rows == 0:
             return []
         page.goto(BUNJANG_MANAGE_URL)
+        if lookback_days is not None and lookback_days > 0:
+            cls._apply_recent_date_filter(page, lookback_days=lookback_days)
         table = page.locator(MANAGE_TABLE_SELECTOR)
         table_wait = getattr(table, "wait_for", None)
         if callable(table_wait):

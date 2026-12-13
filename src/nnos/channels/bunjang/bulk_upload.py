@@ -238,56 +238,95 @@ class BulkUploadMixin(ProshopCommonMixin):
                     ):
                         candidate.close()
                 published_at = kst_now_iso()
-                remote_ids: tuple[str, ...] | None = None
-                if effective_submit:
-                    # Product IDs are read only after the bulk queue has been
-                    # submitted and confirmed empty. This intentionally fails
-                    # closed if a pre-existing identical listing makes matching
-                    # ambiguous; never leave the upload screen before submit.
+                queue_snapshot = self.read_registration_queue_snapshot(page)
+                queued_body_folded = str(queue_snapshot.get("body_folded") or "")
+                queued_indices: set[int] = set()
+                if int(queue_snapshot.get("total_scheduled") or 0) > 0:
+                    for idx, (title, _price) in enumerate(expected_products):
+                        norm_title = " ".join(title.split()).casefold()
+                        if norm_title and norm_title in queued_body_folded:
+                            queued_indices.add(idx)
+
+                instant_indices = [
+                    idx for idx in range(len(expected_products)) if idx not in queued_indices
+                ]
+                resolved_by_index: dict[int, str] = {}
+                if instant_indices:
+                    instant_expected = [expected_products[idx] for idx in instant_indices]
                     reconcile_deadline = time.monotonic() + 30.0
                     while True:
                         after_managed = self._managed_product_rows(
-                            page, wait_for_rows=True, max_rows=len(requests)
+                            page,
+                            wait_for_rows=True,
+                            max_rows=max(len(instant_expected), 10),
+                            lookback_days=2,
                         )
                         if after_managed is None:
                             raise RuntimeError(
                                 "번개장터 등록 결과의 상품번호를 확인하지 못했습니다."
                             )
                         try:
-                            remote_ids = self._match_new_product_ids(
-                                expected_products,
+                            matched_ids = self._match_new_product_ids(
+                                instant_expected,
                                 (),
                                 after_managed,
                             )
+                            for idx, remote_id in zip(instant_indices, matched_ids, strict=True):
+                                resolved_by_index[idx] = remote_id
                             break
                         except RuntimeError as exc:
-                            # The seller may expose a registered row just after
-                            # its queue empties. Retry only missing newest-prefix
-                            # candidates; ambiguity remains fail-closed.
                             if (
                                 "후보 []" not in str(exc)
                                 or time.monotonic() >= reconcile_deadline
                             ):
+                                # If the queue has active scheduled items, treat
+                                # unexposed items as queued rather than failing.
+                                if int(queue_snapshot.get("total_scheduled") or 0) > 0:
+                                    for idx in instant_indices:
+                                        queued_indices.add(idx)
+                                    break
                                 raise
                             page.wait_for_timeout(500)
-                if remote_ids is None:
-                    raise RuntimeError(
-                        "번개장터 등록은 제출됐지만 상품번호를 확인하지 못했습니다."
-                    )
-                return tuple(
-                    PublishOutcome.verified_active(
-                        remote_listing_id=remote_id,
-                        remote_url=f"https://m.bunjang.co.kr/products/{remote_id}",
-                        published_at=published_at,
-                        channel_payload={
-                            "batch_id": bundle.batch_id,
-                            "excel_path": str(bundle.excel_path),
-                            "preview_path": str(preview_path),
-                            "remote_listing_id": remote_id,
-                        },
-                    )
-                    for remote_id in remote_ids
-                )
+
+                outcomes: list[PublishOutcome] = []
+                for idx in range(len(expected_products)):
+                    remote_id = resolved_by_index.get(idx)
+                    if remote_id:
+                        outcomes.append(
+                            PublishOutcome.verified_active(
+                                remote_listing_id=remote_id,
+                                remote_url=f"https://m.bunjang.co.kr/products/{remote_id}",
+                                published_at=published_at,
+                                channel_payload={
+                                    "batch_id": bundle.batch_id,
+                                    "excel_path": str(bundle.excel_path),
+                                    "preview_path": str(preview_path),
+                                    "remote_listing_id": remote_id,
+                                    "bunjang_queue_status": "PUBLISHED",
+                                },
+                            )
+                        )
+                    elif idx in queued_indices:
+                        outcomes.append(
+                            PublishOutcome(
+                                succeeded=True,
+                                verified=True,
+                                listing_status=ListingStatus.DRAFT,
+                                published_at=published_at,
+                                channel_payload={
+                                    "batch_id": bundle.batch_id,
+                                    "excel_path": str(bundle.excel_path),
+                                    "preview_path": str(preview_path),
+                                    "bunjang_queue_status": "QUEUED",
+                                    "bunjang_queued_at": published_at,
+                                },
+                            )
+                        )
+                    else:
+                        raise RuntimeError(
+                            "번개장터 등록은 제출됐지만 대기열·상품관리에서 확인하지 못했습니다."
+                        )
+                return tuple(outcomes)
         except Exception as exc:
             try:
                 forensic = self.transport.capture_forensics("bunjang_publish_failed")
@@ -533,6 +572,39 @@ class BulkUploadMixin(ProshopCommonMixin):
             page.wait_for_timeout(self._poll_interval_ms)
         return False
 
+    @staticmethod
+    def read_registration_queue_snapshot(page: Any) -> dict[str, Any]:
+        """Read Bunjang Proshop '등록 대기 목록' counters and visible queued titles."""
+        queue_path = urlsplit(BULK_UPLOAD_QUEUE_URL).path.rstrip("/")
+        current_path = urlsplit(str(getattr(page, "url", ""))).path.rstrip("/")
+        if current_path != queue_path and callable(getattr(page, "goto", None)):
+            page.goto(BULK_UPLOAD_QUEUE_URL)
+            wait_fn = getattr(page, "wait_for_timeout", None)
+            if callable(wait_fn):
+                wait_fn(300)
+        body = ""
+        try:
+            body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
+        except Exception:
+            body = ""
+
+        def _extract_int(pattern: str) -> int | None:
+            match = re.search(pattern, body)
+            return int(match.group(1).replace(",", "")) if match else None
+
+        today_pair = re.search(r"오늘\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)
+        month_pair = re.search(r"이번달\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)
+        return {
+            "total_scheduled": _extract_int(r"전체\s*등록\s*예정\s*([\d,]+)"),
+            "today_scheduled": _extract_int(r"오늘\s*등록\s*예정\s*([\d,]+)"),
+            "month_scheduled": _extract_int(r"이번달\s*등록\s*예정\s*([\d,]+)"),
+            "today_completed": int(today_pair.group(1).replace(",", "")) if today_pair else None,
+            "today_limit": int(today_pair.group(2).replace(",", "")) if today_pair else None,
+            "month_completed": int(month_pair.group(1).replace(",", "")) if month_pair else None,
+            "month_limit": int(month_pair.group(2).replace(",", "")) if month_pair else None,
+            "body_folded": body.casefold(),
+        }
+
     def _confirm_bulk_queue_submission(
         self, page: Any, expected_products: Sequence[tuple[str, int]]
     ) -> bool:
@@ -557,7 +629,7 @@ class BulkUploadMixin(ProshopCommonMixin):
             if current == queue_path:
                 body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
                 folded_body = body.casefold()
-                titles_present = all(title.casefold() in folded_body for title in expected_titles)
+                titles_present = any(title.casefold() in folded_body for title in expected_titles)
                 has_submission_state = bool(
                     re.search(r"대기|완료|접수|진행|성공", body)
                 )

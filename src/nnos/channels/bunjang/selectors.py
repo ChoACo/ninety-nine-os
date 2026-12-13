@@ -8,6 +8,13 @@ BULK_UPLOAD_QUEUE_URL = "https://seller.bunjang.co.kr/proshop/feature/mass-uploa
 DEFAULT_BUNJANG_URL = BULK_UPLOAD_URL
 BUNJANG_MANAGE_URL = "https://seller.bunjang.co.kr/proshop/feature/products"
 BUNJANG_ORDERING_URL = "https://seller.bunjang.co.kr/proshop/feature/ordering"
+BUNJANG_INSTANT_UPLOAD_URL = "https://m.bunjang.co.kr/products/new"
+BUNJANG_ROLE_URLS: dict[str, str] = {
+    "sync": BUNJANG_ORDERING_URL,
+    "bulk": BULK_UPLOAD_QUEUE_URL,
+    "manage": BUNJANG_MANAGE_URL,
+    "instant": BUNJANG_INSTANT_UPLOAD_URL,
+}
 BUNJANG_ORDERING_API_ORIGIN = "https://api.bunjang.co.kr"
 BUNJANG_ORDERING_API_PATH = "/api/order/v1/proshop/sales-orders"
 BUNJANG_ORDERING_API_SORT = "orderDoneDate,desc"
@@ -111,8 +118,10 @@ PROSHOP_TITLE_SEARCH_MAX_ITEMS = 15
 
 __all__ = [
     "ADD_PHOTOS_LABEL",
+    "BUNJANG_INSTANT_UPLOAD_URL",
     "BUNJANG_MANAGE_URL",
     "BUNJANG_ORDERING_URL",
+    "BUNJANG_ROLE_URLS",
     "BUNJANG_ORDERING_API_ORIGIN",
     "BUNJANG_ORDERING_API_PATH",
     "BUNJANG_ORDERING_API_SORT",

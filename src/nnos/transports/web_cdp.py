@@ -575,6 +575,8 @@ class WebCDPTransport:
         self._close_settle_sec = max(0.0, float(close_settle_sec))
 
         self._active_handle: CdpBrowserHandle | None = None
+        self._role_urls: dict[str, str] = {}
+        self._role_pages: dict[str, CdpPageHandle] = {}
         self._active_page: CdpPageHandle | None = None
         self._active_thread_id: int | None = None
         self._handle_lock = threading.RLock()
@@ -805,10 +807,31 @@ class WebCDPTransport:
                     or page_targets[0]
                 )
 
+                role_prefixes = tuple(
+                    normalize_url_without_fragment(url)
+                    for url in self._role_urls.values()
+                    if url
+                )
+                kept_role_prefixes: set[str] = set()
                 for candidate in page_targets:
                     if candidate is keep:
                         continue
                     candidate_url = str(candidate.get("url", ""))
+                    norm_cand = normalize_url_without_fragment(candidate_url)
+                    matched_role_prefix = next(
+                        (
+                            prefix
+                            for prefix in role_prefixes
+                            if norm_cand == prefix or norm_cand.startswith(prefix + "/")
+                        ),
+                        None,
+                    )
+                    if (
+                        matched_role_prefix is not None
+                        and matched_role_prefix not in kept_role_prefixes
+                    ):
+                        kept_role_prefixes.add(matched_role_prefix)
+                        continue
                     if self.is_owned_page_url(candidate_url) or is_blank_or_newtab_url(
                         candidate_url
                     ):
@@ -885,8 +908,11 @@ class WebCDPTransport:
             or next((p for p in open_pages if is_blank_or_newtab_url(p.url)), None)
             or open_pages[0]
         )
+        tracked_role_pages = {
+            id(p) for p in self._role_pages.values() if p is not None and not p.is_closed()
+        }
         for other in open_pages:
-            if other is primary:
+            if other is primary or id(other) in tracked_role_pages:
                 continue
             if self.is_owned_page_url(other.url) or is_blank_or_newtab_url(other.url):
                 try:
@@ -894,6 +920,106 @@ class WebCDPTransport:
                 except Exception:
                     pass
         return primary
+
+    def register_role_tabs(self, role_urls: Mapping[str, str]) -> None:
+        """Declare named role tabs (e.g. sync, bulk, manage, instant) for this session."""
+        with self._handle_lock:
+            for role, url in role_urls.items():
+                clean_role = str(role or "").strip()
+                clean_url = str(url or "").strip()
+                if clean_role and clean_url:
+                    self._role_urls[clean_role] = clean_url
+
+    def acquire_role_page(
+        self,
+        role: str,
+        target_url: str | None = None,
+        *,
+        navigate: bool = False,
+    ) -> CdpPageHandle:
+        """Acquire or open a dedicated tab bound to ``role`` without closing sibling role tabs."""
+        clean_role = str(role or "").strip() or "primary"
+        desired_url = str(target_url or self._role_urls.get(clean_role) or self._target_url).strip()
+        if desired_url:
+            self._role_urls[clean_role] = desired_url
+        desired_norm = normalize_url_without_fragment(desired_url) if desired_url else ""
+
+        with self._handle_lock:
+            handle = self.connect_handle()
+            open_pages = [p for p in handle.pages() if not p.is_closed()]
+
+            existing = self._role_pages.get(clean_role)
+            if existing is not None and not existing.is_closed() and existing in open_pages:
+                page = existing
+            else:
+                assigned_ids = {
+                    id(p)
+                    for r, p in self._role_pages.items()
+                    if r != clean_role and p is not None and not p.is_closed()
+                }
+                page = (
+                    next(
+                        (
+                            p
+                            for p in open_pages
+                            if id(p) not in assigned_ids
+                            and desired_norm
+                            and (
+                                normalize_url_without_fragment(p.url) == desired_norm
+                                or normalize_url_without_fragment(p.url).startswith(
+                                    desired_norm + "/"
+                                )
+                            )
+                        ),
+                        None,
+                    )
+                    or next(
+                        (
+                            p
+                            for p in open_pages
+                            if id(p) not in assigned_ids and is_blank_or_newtab_url(p.url)
+                        ),
+                        None,
+                    )
+                )
+                if page is None:
+                    page = handle.new_page()
+                self._role_pages[clean_role] = page
+
+            if navigate and desired_url:
+                cur_norm = normalize_url_without_fragment(page.url)
+                if cur_norm != desired_norm and not cur_norm.startswith(desired_norm + "/"):
+                    goto = getattr(page, "goto", None)
+                    if callable(goto):
+                        goto(desired_url)
+            return page
+
+    def warm_role_tabs(
+        self,
+        role_urls: Mapping[str, str],
+        *,
+        stagger_sec: float = 0.5,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, str]:
+        """Sequentially pre-warm role tabs with gentle pacing to avoid startup bottlenecks."""
+        self.register_role_tabs(role_urls)
+        items = [
+            (str(k), str(v))
+            for k, v in role_urls.items()
+            if str(k).strip() and str(v).strip()
+        ]
+        results: dict[str, str] = {}
+        total = len(items)
+        for index, (role, url) in enumerate(items, start=1):
+            if progress_callback is not None:
+                progress_callback(index - 1, total, f"탭 예열 중 · {role}")
+            page = self.acquire_role_page(role, url, navigate=True)
+            results[role] = str(getattr(page, "url", url) or url)
+            if progress_callback is not None:
+                progress_callback(index, total, f"탭 예열 완료 · {role}")
+            if index < total and stagger_sec > 0:
+                time.sleep(stagger_sec)
+        return results
 
     def acquire_primary_page(self) -> CdpPageHandle:
         """Return a single clean channel tab on the active CDP handle, creating one if empty."""

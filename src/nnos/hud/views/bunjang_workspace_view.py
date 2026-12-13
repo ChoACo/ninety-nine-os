@@ -17,11 +17,15 @@ class BunjangWorkspaceView(QTabWidget):
         parent: QWidget | None = None,
         *,
         studio_view: QWidget | None = None,
+        queue_view: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.studio_view = studio_view
+        self.queue_view = queue_view
         if studio_view is not None:
             self.addTab(studio_view, "🎨 번장 작업실")
+        if queue_view is not None:
+            self.addTab(queue_view, "⏳ 번장 등록 대기열")
         listing_page = QWidget()
         layout = QVBoxLayout(listing_page)
         layout.setContentsMargins(8, 8, 8, 8)

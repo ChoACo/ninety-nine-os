@@ -1,0 +1,307 @@
+"""Bunjang bulk-registration queue monitor and 2-day fast reconciliation view."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nnos.domain.entities import Sku
+from nnos.domain.enums import SkuState
+from nnos.hud.widgets.design_system import (
+    PAGE_MARGINS,
+    SECTION_SPACING,
+    apply_progress_state,
+    apply_unified_table_style,
+    make_page_header,
+    set_button_variant,
+    style_caption,
+    style_progress_bar,
+    style_surface_card,
+)
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.sku_repo import SkuRepository
+
+
+class _QueueTask(QThread):
+    progress = pyqtSignal(int, int, str)
+    completed = pyqtSignal(bool, object)
+
+    def __init__(
+        self,
+        operation: Callable[[Callable[[int, int, str], None]], object],
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._operation = operation
+
+    def run(self) -> None:
+        try:
+            result = self._operation(self.progress.emit)
+        except Exception as exc:
+            self.completed.emit(False, f"{type(exc).__name__}: {exc}")
+        else:
+            self.completed.emit(True, result)
+
+
+class BunjangQueueView(QWidget):
+    """Dedicated panel showing SKUs waiting in Bunjang's registration queue."""
+
+    status_message = pyqtSignal(str, arguments=())
+    skus_changed = pyqtSignal(object, arguments=())
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        runtime: object | None = None,
+        parent: QWidget | None = None,
+        *,
+        defer_initial_load: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self._db = db
+        self._runtime = runtime
+        self._repo = SkuRepository(db)
+        self._task: _QueueTask | None = None
+        self._queued_skus: list[Sku] = []
+        self._build_ui()
+        if not defer_initial_load:
+            self.refresh()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(SECTION_SPACING)
+
+        header = make_page_header(
+            "⏳ 번장 등록 대기열",
+            "일괄등록 예약 대기 상품 확인 · 즉시등록분(1~5건) 최근 2일 단축 대조",
+        )
+        root.addWidget(header)
+
+        toolbar_card = QFrame()
+        toolbar_card.setObjectName("card")
+        style_surface_card(toolbar_card, "toolbarCard")
+        bar = QHBoxLayout(toolbar_card)
+        bar.setContentsMargins(12, 8, 12, 8)
+        bar.setSpacing(8)
+
+        self.quota_label = QLabel("대기열 상태: 조회 전 (로컬 대기 0벌)")
+        self.quota_label.setStyleSheet("font-weight: 600; font-size: 12px;")
+        bar.addWidget(self.quota_label, 1)
+
+        self.refresh_button = QPushButton("🔄 목록 새로고침")
+        set_button_variant(self.refresh_button, "subtle")
+        self.refresh_button.clicked.connect(self.refresh)
+        bar.addWidget(self.refresh_button)
+
+        self.warm_tabs_button = QPushButton("⚡ 번장 멀티탭 예열")
+        self.warm_tabs_button.setToolTip(
+            "동기화·일괄등록·상품관리·즉시등록 전용 탭을 순차 예열합니다."
+        )
+        set_button_variant(self.warm_tabs_button, "subtle")
+        self.warm_tabs_button.clicked.connect(self._warm_role_tabs)
+        bar.addWidget(self.warm_tabs_button)
+
+        self.sync_queue_button = QPushButton("🔍 대기열 · 최근 2일 확인")
+        self.sync_queue_button.setToolTip(
+            "프로상점 등록 대기 목록을 먼저 확인하고, 즉시 등록된 상품은 "
+            "최근 2일 기간 필터로 빠르게 대조해 판매중으로 전환합니다."
+        )
+        set_button_variant(self.sync_queue_button, "primary")
+        self.sync_queue_button.clicked.connect(self._sync_queue)
+        bar.addWidget(self.sync_queue_button)
+        root.addWidget(toolbar_card)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["SKU 코드", "상품명", "브랜드", "번장 가격", "대기 상태", "예약 접수 시각"]
+        )
+        apply_unified_table_style(self.table)
+        h_header = self.table.horizontalHeader()
+        if h_header is not None:
+            h_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            h_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            h_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            h_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            h_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            h_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        root.addWidget(self.table, 1)
+
+        prog_row = QHBoxLayout()
+        prog_row.setContentsMargins(0, 0, 0, 0)
+        prog_row.setSpacing(10)
+        self.progress_label = style_caption(QLabel("대기 중"))
+        self.progress_label.setMinimumWidth(240)
+        prog_row.addWidget(self.progress_label, 1)
+        self.progress_bar = style_progress_bar(QProgressBar(), min_width=240)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        prog_row.addWidget(self.progress_bar)
+        root.addLayout(prog_row)
+
+    def refresh(self, *_args: object) -> None:
+        """Reload locally queued Bunjang SKUs from the SQLite ledger."""
+        queued: list[Sku] = []
+        for state in SkuState:
+            if state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                continue
+            for sku in self._repo.list_by_state(state):
+                status = str(sku.attributes.get("bunjang_queue_status") or "").upper()
+                if status == "QUEUED":
+                    queued.append(sku)
+        queued.sort(
+            key=lambda item: str(item.attributes.get("bunjang_queued_at") or ""),
+            reverse=True,
+        )
+        self._queued_skus = queued
+        self.table.setRowCount(len(queued))
+        for row, sku in enumerate(queued):
+            queued_at = str(sku.attributes.get("bunjang_queued_at") or "-")[:19].replace("T", " ")
+            cells = (
+                sku.sku_code,
+                sku.title or sku.sku_code,
+                sku.brand or "-",
+                f"{sku.base_list_price_krw:,}원",
+                "⏳ 등록 대기(예약)",
+                queued_at,
+            )
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if col == 3:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row, col, item)
+        self.quota_label.setText(f"로컬 번장 등록 대기열: {len(queued):,}벌")
+
+    def _set_busy(self, busy: bool, title: str = "") -> None:
+        for btn in (self.refresh_button, self.warm_tabs_button, self.sync_queue_button):
+            btn.setEnabled(not busy)
+        self.progress_bar.setVisible(busy)
+        if busy:
+            apply_progress_state(
+                self.progress_bar,
+                0,
+                0,
+                title or "작업 진행 중",
+                status_label=self.progress_label,
+                indeterminate=True,
+            )
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+
+    def _start_task(
+        self,
+        title: str,
+        operation: Callable[[Callable[[int, int, str], None]], object],
+    ) -> None:
+        if self._task is not None:
+            self.status_message.emit("이미 번장 대기열 작업이 진행 중입니다.")
+            return
+        self._set_busy(True, title)
+        task = _QueueTask(operation, self)
+        task.progress.connect(self._on_progress)
+        task.completed.connect(self._on_completed)
+        task.finished.connect(self._on_finished)
+        self._task = task
+        task.start()
+
+    def _on_progress(self, current: int, total: int, label: str) -> None:
+        apply_progress_state(
+            self.progress_bar,
+            current,
+            total,
+            label,
+            status_label=self.progress_label,
+        )
+
+    def _on_completed(self, succeeded: bool, result: object) -> None:
+        if not succeeded:
+            msg = f"작업 실패: {result}"
+            self.progress_label.setText(msg)
+            self.status_message.emit(msg)
+            if self.isVisible():
+                QMessageBox.warning(self, "번장 대기열 오류", msg)
+            return
+        self.refresh()
+        if isinstance(result, Mapping):
+            if "roles" in result:
+                roles = result["roles"]
+                summary = f"번장 역할별 멀티탭 예열 완료 · {len(roles)}개 탭 준비"
+            else:
+                promoted = int(result.get("promoted_count", 0) or 0)
+                still_queued = int(result.get("still_queued_count", 0) or 0)
+                snap: Mapping[str, Any] = (
+                    result.get("queue_snapshot", {})
+                    if isinstance(result.get("queue_snapshot"), Mapping)
+                    else {}
+                )
+                today_done = snap.get("today_completed")
+                today_lim = snap.get("today_limit")
+                month_done = snap.get("month_completed")
+                month_lim = snap.get("month_limit")
+                quota_parts = [f"로컬 대기 {still_queued:,}벌", f"신규 노출 확인 {promoted:,}벌"]
+                if today_done is not None and today_lim is not None:
+                    quota_parts.append(f"오늘 {today_done}/{today_lim}")
+                if month_done is not None and month_lim is not None:
+                    quota_parts.append(f"이번달 {month_done}/{month_lim}")
+                self.quota_label.setText(" · ".join(quota_parts))
+                summary = "대기열 대조 완료 · " + " · ".join(quota_parts)
+                changed = tuple(result.get("promoted_sku_ids", ()))
+                if changed:
+                    self.skus_changed.emit(changed)
+        else:
+            summary = f"완료: {result}"
+        self.progress_label.setText(summary)
+        self.status_message.emit(summary)
+
+    def _on_finished(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.deleteLater()
+        self._set_busy(False)
+
+    def _sync_queue(self) -> None:
+        cmd = getattr(self._runtime, "sync_bunjang_registration_queue", None)
+        if not callable(cmd):
+            self.status_message.emit("번장 등록 대기열 대조 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "번장 등록 대기열 · 최근 2일 대조 중…",
+            lambda report: cmd(lookback_days=2, progress_callback=report),
+        )
+
+    def _warm_role_tabs(self) -> None:
+        cmd = getattr(self._runtime, "warm_bunjang_role_tabs", None)
+        if not callable(cmd):
+            self.status_message.emit("번장 멀티탭 예열 서비스가 연결되지 않았습니다.")
+            return
+        self._start_task(
+            "번장 역할별 멀티탭 예열 중…",
+            lambda report: {"roles": cmd(progress_callback=report)},
+        )
+
+    def has_running_task(self) -> bool:
+        return self._task is not None
+
+
+__all__ = ["BunjangQueueView"]

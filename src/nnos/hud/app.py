@@ -56,6 +56,7 @@ from nnos.hud.viewmodels.mission_control_vm import (
 )
 from nnos.hud.views.band_studio_view import BandStudioView
 from nnos.hud.views.band_workspace_view import BandWorkspaceView
+from nnos.hud.views.bunjang_queue_view import BunjangQueueView
 from nnos.hud.views.bunjang_studio_view import BunjangStudioView
 from nnos.hud.views.bunjang_workspace_view import BunjangWorkspaceView
 from nnos.hud.views.cashflow_liquidation_view import CashflowLiquidationView
@@ -368,6 +369,9 @@ class MissionControlWindow(QMainWindow):
         self.bunjang_studio = BunjangStudioView(
             db, runtime, store_profile_id, defer_initial_load=True
         )
+        self.bunjang_queue = BunjangQueueView(
+            db, runtime, defer_initial_load=True
+        )
         self.band_studio = BandStudioView(
             db, runtime, store_profile_id, defer_initial_load=True
         )
@@ -378,6 +382,7 @@ class MissionControlWindow(QMainWindow):
             self.optimization,
             self.cashflow,
             studio_view=self.bunjang_studio,
+            queue_view=self.bunjang_queue,
         )
         self.band_workspace = BandWorkspaceView(
             band_sales_scan,

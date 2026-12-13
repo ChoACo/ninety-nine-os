@@ -951,6 +951,32 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     outcome.succeeded
                     and outcome.verified
                     and not outcome.reconcile_required
+                    and isinstance(outcome.channel_payload, Mapping)
+                    and outcome.channel_payload.get("bunjang_queue_status") == "QUEUED"
+                ):
+                    try:
+                        with self.db.write_transaction():
+                            current = repository.get_sku(sku_id)
+                            if current is not None:
+                                attrs = dict(current.attributes)
+                                attrs["bunjang_queue_status"] = "QUEUED"
+                                attrs["bunjang_queued_at"] = str(
+                                    outcome.channel_payload.get("bunjang_queued_at")
+                                    or kst_now().isoformat()
+                                )
+                                repository.update_sku(
+                                    sku_id,
+                                    expected_lock_version=current.lock_version,
+                                    attributes=attrs,
+                                )
+                        succeeded += 1
+                    except Exception as exc:
+                        failures.append((request.sku.sku_code, f"대기열 기록 실패: {exc}"))
+                    continue
+                if (
+                    outcome.succeeded
+                    and outcome.verified
+                    and not outcome.reconcile_required
                     and outcome.listing_status == ListingStatus.ACTIVE
                     and outcome.remote_listing_id
                     and outcome.remote_listing_id.strip()
@@ -3608,4 +3634,173 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "skipped_count": skipped_count,
             "changed_sku_ids": updated_ids,
             "bunjang_ready_sku_ids": bunjang_ready_ids,
+        }
+
+    def warm_bunjang_role_tabs(
+        self,
+        *,
+        stagger_sec: float = 0.5,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, str]:
+        """Pre-warm Bunjang role tabs (sync, bulk, manage, instant) without bottlenecking."""
+        from nnos.channels.bunjang.selectors import BUNJANG_ROLE_URLS
+
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter)
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 어댑터가 연결되지 않았습니다.")
+        transport = adapters[0].transport
+        with transport.acquire_session("bunjang_warmup"):
+            return transport.warm_role_tabs(
+                BUNJANG_ROLE_URLS,
+                stagger_sec=stagger_sec,
+                progress_callback=progress_callback,
+            )
+
+    def sync_bunjang_registration_queue(
+        self,
+        *,
+        lookback_days: int = 2,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Check Bunjang registration queue first, then 2-day recent listings for promoted SKUs."""
+        from nnos.channels.bunjang.selectors import (
+            BULK_UPLOAD_QUEUE_URL,
+            BUNJANG_MANAGE_URL,
+            BUNJANG_ROLE_URLS,
+        )
+
+        repository = SkuRepository(self.db)
+        listings = ListingRepository(self.db)
+        queued_skus = [
+            sku
+            for state in SkuState
+            if state not in {SkuState.SOLD, SkuState.LIQUIDATED}
+            for sku in repository.list_by_state(state)
+            if str(sku.attributes.get("bunjang_queue_status") or "").upper() == "QUEUED"
+        ]
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter)
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 어댑터가 연결되지 않았습니다.")
+        adapter = adapters[0]
+        transport = adapter.transport
+        transport.register_role_tabs(BUNJANG_ROLE_URLS)
+
+        if progress_callback is not None:
+            progress_callback(0, max(1, len(queued_skus) + 1), "번장 등록 대기 목록 확인 중…")
+
+        promoted_ids: list[str] = []
+        still_queued_ids: list[str] = []
+        with transport.acquire_session("bunjang_queue_sync"):
+            bulk_page = transport.acquire_role_page(
+                "bulk", BULK_UPLOAD_QUEUE_URL, navigate=True
+            )
+            queue_snapshot = adapter.read_registration_queue_snapshot(bulk_page)
+            body_folded = str(queue_snapshot.get("body_folded") or "")
+
+            missing_from_queue: list[Sku] = []
+            for sku in queued_skus:
+                norm_title = " ".join((sku.title or "").split()).casefold()
+                if norm_title and norm_title in body_folded:
+                    still_queued_ids.append(sku.sku_id)
+                else:
+                    missing_from_queue.append(sku)
+
+            if missing_from_queue:
+                if progress_callback is not None:
+                    progress_callback(
+                        1,
+                        len(queued_skus) + 1,
+                        f"즉시 등록분 최근 {lookback_days}일 상품관리 대조 중…",
+                    )
+                manage_page = transport.acquire_role_page(
+                    "manage", BUNJANG_MANAGE_URL, navigate=True
+                )
+                recent_rows = (
+                    adapter._managed_product_rows(
+                        manage_page,
+                        wait_for_rows=False,
+                        max_rows=max(20, len(missing_from_queue) * 2),
+                        lookback_days=lookback_days,
+                    )
+                    or []
+                )
+                by_title_price: dict[tuple[str, int], str] = {}
+                by_title: dict[str, str] = {}
+                for remote_id, title, price in recent_rows:
+                    norm = " ".join(title.split()).casefold()
+                    by_title_price.setdefault((norm, price), remote_id)
+                    by_title.setdefault(norm, remote_id)
+
+                for idx, sku in enumerate(missing_from_queue, start=1):
+                    norm = " ".join((sku.title or "").split()).casefold()
+                    remote_id = by_title_price.get(
+                        (norm, sku.base_list_price_krw)
+                    ) or by_title.get(norm)
+                    if not remote_id:
+                        still_queued_ids.append(sku.sku_id)
+                        continue
+                    with self.db.write_transaction():
+                        current = repository.get_sku(sku.sku_id)
+                        if current is not None:
+                            attrs = dict(current.attributes)
+                            attrs["bunjang_pid"] = remote_id
+                            attrs["bunjang_queue_status"] = "PUBLISHED"
+                            repository.update_sku(
+                                current.sku_id,
+                                expected_lock_version=current.lock_version,
+                                attributes=attrs,
+                            )
+                            sku_listings = [
+                                item
+                                for item in listings.list_for_sku(current.sku_id)
+                                if item.channel_code == ChannelCode.BUNJANG
+                            ]
+                            if sku_listings:
+                                listings.transition_listing(
+                                    sku_listings[0].listing_id,
+                                    ListingStatus.ACTIVE,
+                                    expected_from=sku_listings[0].listing_status,
+                                    remote_listing_id=remote_id,
+                                    remote_url=f"https://m.bunjang.co.kr/products/{remote_id}",
+                                    error_detail="",
+                                )
+                            if current.state in {SkuState.PHOTOGRAPHED, SkuState.ANALYZED}:
+                                self.unit_of_work.transition_sku_state(
+                                    current.sku_id,
+                                    SkuState.LISTED,
+                                    event_type="SKU_LISTED",
+                                    actor="bunjang_queue_sync",
+                                    payload={"remote_listing_id": remote_id},
+                                )
+                    promoted_ids.append(sku.sku_id)
+                    if progress_callback is not None:
+                        progress_callback(
+                            idx + 1,
+                            len(queued_skus) + 1,
+                            f"노출 확인 완료 · {sku.title[:22]}",
+                        )
+
+        if progress_callback is not None:
+            progress_callback(
+                max(1, len(queued_skus) + 1),
+                max(1, len(queued_skus) + 1),
+                "번장 등록 대기열 대조 완료",
+            )
+        return {
+            "checked_count": len(queued_skus),
+            "promoted_count": len(promoted_ids),
+            "still_queued_count": len(still_queued_ids),
+            "promoted_sku_ids": promoted_ids,
+            "still_queued_sku_ids": still_queued_ids,
+            "queue_snapshot": {
+                k: v for k, v in queue_snapshot.items() if k != "body_folded"
+            },
         }
