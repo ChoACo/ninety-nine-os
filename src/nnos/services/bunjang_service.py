@@ -2014,6 +2014,19 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     Path(item.studio_path or item.original_path)
                     for item in effective_media(source_media)[:IMAGE_LIMIT_PER_PRODUCT]
                 ]
+            from nnos.domain.bunjang_validator import validate_bunjang_listing
+
+            validation = validate_bunjang_listing(
+                title=sku.title,
+                price_krw=sku.base_list_price_krw,
+                tags=sku.attributes.get("hashtags", ()),
+                media_paths=media_paths,
+                update_images="images" in dirty_fields,
+            )
+            if not validation.ok:
+                fail(sku_id, f"사전 규격 검증 실패: {validation.summary_text}")
+                report_done(sku_id)
+                continue
             item = BunjangEditItem(
                 listing=listing,
                 sku=sku,
@@ -2067,9 +2080,31 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                                 actual_hidden = outcome.metadata.get("actual_hidden")
                                 if isinstance(actual_hidden, bool):
                                     attributes["bunjang_hidden"] = actual_hidden
+                                latest_sku = skus.get_sku(item.sku.sku_id)
+                                effective_lock = (
+                                    latest_sku.lock_version
+                                    if latest_sku is not None
+                                    else item.sku.lock_version
+                                )
+                                if latest_sku is not None:
+                                    merged_attrs = dict(latest_sku.attributes)
+                                    merged_attrs.update(
+                                        {
+                                            "bunjang_sync_dirty": False,
+                                            "bunjang_dirty_fields": [],
+                                            "bunjang_remote_title": item.sku.title,
+                                            "price_review_required": False,
+                                            "price_review_reason": "",
+                                        }
+                                    )
+                                    if outcome.mutated_at:
+                                        merged_attrs["bunjang_modified_at"] = outcome.mutated_at
+                                    if isinstance(actual_hidden, bool):
+                                        merged_attrs["bunjang_hidden"] = actual_hidden
+                                    attributes = merged_attrs
                                 skus.update_sku(
                                     item.sku.sku_id,
-                                    expected_lock_version=item.sku.lock_version,
+                                    expected_lock_version=effective_lock,
                                     attributes=attributes,
                                 )
                                 listings.update_listing(
@@ -2618,6 +2653,8 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         self,
         *,
         backup_root: Path | None = None,
+        include_sold: bool = False,
+        sold_days: int = 90,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, object]:
         """Crawl live Bunjang Proshop listings, build a fresh backup folder, and populate ledger."""
@@ -2668,19 +2705,38 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             for item in products
             if str(item.get("remote_listing_id") or "").strip() not in existing_pids
         ]
+        existing_products = [
+            item
+            for item in products
+            if str(item.get("remote_listing_id") or "").strip() in existing_pids
+        ]
+        refreshed_existing = self._refresh_existing_bunjang_metrics(
+            existing_products, account_id=adapter.account_id
+        )
         skipped_existing = len(products) - len(missing_products)
         if not missing_products:
-            return {
+            sold_import = (
+                self.import_bunjang_sold_orders(
+                    days=sold_days, progress_callback=progress_callback
+                )
+                if include_sold
+                else None
+            )
+            payload_res: dict[str, object] = {
                 "imported_count": 0,
                 "visible_count": 0,
                 "hidden_count": 0,
                 "skipped_existing": skipped_existing,
+                "refreshed_existing": refreshed_existing,
                 "failed_count": 0,
                 "backup_dir": "",
                 "sku_ids": (),
                 "total_photos": 0,
                 "empty_photo_count": 0,
             }
+            if sold_import is not None:
+                payload_res["sold_import"] = sold_import
+            return payload_res
 
         missing_pids = [
             str(item["remote_listing_id"]).strip() for item in missing_products
@@ -2750,13 +2806,9 @@ class BunjangServiceMixin(RuntimeServiceMixin):
 
             folder = target_backup_dir / self._sanitize_backup_folder_name(pid, title)
             folder.mkdir(parents=True, exist_ok=True)
-            downloaded_images: list[Path] = []
-            for candidates in image_candidates:
-                dest = folder / f"{len(downloaded_images) + 1:02d}.jpg"
-                for url in candidates:
-                    if self._download_bunjang_image(url, dest):
-                        downloaded_images.append(dest)
-                        break
+            downloaded_images = self._download_bunjang_images_parallel(
+                folder, image_candidates
+            )
             total_photos += len(downloaded_images)
             if not downloaded_images:
                 empty_photo_count += 1
@@ -2854,16 +2906,353 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                 else:
                     visible_count += 1
 
-        return {
+        sold_import = (
+            self.import_bunjang_sold_orders(
+                days=sold_days, progress_callback=progress_callback
+            )
+            if include_sold
+            else None
+        )
+        summary_out: dict[str, object] = {
             "imported_count": len(imported_ids),
             "visible_count": visible_count,
             "hidden_count": hidden_count,
             "skipped_existing": skipped_existing,
+            "refreshed_existing": refreshed_existing,
             "failed_count": failed_count,
             "backup_dir": str(target_backup_dir),
             "sku_ids": tuple(imported_ids),
             "total_photos": total_photos,
             "empty_photo_count": empty_photo_count,
+        }
+        if sold_import is not None:
+            summary_out["sold_import"] = sold_import
+        return summary_out
+
+    def _download_bunjang_images_parallel(
+        self,
+        folder: Path,
+        image_candidates: Sequence[Sequence[str]],
+        *,
+        max_workers: int = 4,
+    ) -> list[Path]:
+        """Download product images concurrently while preserving 01.jpg..NN.jpg order."""
+        if not image_candidates:
+            return []
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_one(index_and_urls: tuple[int, Sequence[str]]) -> tuple[int, Path | None]:
+            idx, urls = index_and_urls
+            dest = folder / f"{idx:02d}.jpg"
+            for url in urls:
+                if self._download_bunjang_image(url, dest):
+                    return idx, dest
+            return idx, None
+
+        indexed = list(enumerate(image_candidates, start=1))
+        if len(indexed) == 1:
+            _, path_out = _fetch_one(indexed[0])
+            return [path_out] if path_out is not None else []
+        results: list[tuple[int, Path | None]] = []
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(indexed))) as pool:
+            results = list(pool.map(_fetch_one, indexed))
+        ordered: list[Path] = []
+        for _idx, path_out in sorted(results, key=lambda pair: pair[0]):
+            if path_out is not None:
+                ordered.append(path_out)
+        return ordered
+
+    def _refresh_existing_bunjang_metrics(
+        self,
+        existing_products: Sequence[Mapping[str, Any]],
+        *,
+        account_id: str = "default",
+    ) -> int:
+        """Refresh live views/likes/hidden/remote_price for already-imported PIDs."""
+        if not existing_products:
+            return 0
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        now_iso = kst_now().isoformat(timespec="seconds")
+        refreshed = 0
+        for raw in existing_products:
+            pid = str(raw.get("remote_listing_id") or "").strip()
+            if not pid:
+                continue
+            listing = listings.find_by_remote_listing(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=account_id,
+                remote_listing_id=pid,
+            )
+            if listing is None:
+                continue
+            sku = skus.get_sku(listing.sku_id)
+            if sku is None:
+                continue
+            hidden = bool(raw.get("bunjang_hidden", False))
+            views = int(raw.get("bunjang_views") or 0)
+            likes = raw.get("bunjang_likes")
+            remote_price = raw.get("bunjang_remote_price_krw")
+            attrs = dict(sku.attributes)
+            attrs["bunjang_views"] = views
+            attrs["bunjang_hidden"] = hidden
+            if isinstance(likes, int) and not isinstance(likes, bool):
+                attrs["bunjang_likes"] = likes
+            if (
+                isinstance(remote_price, int)
+                and not isinstance(remote_price, bool)
+                and remote_price > 0
+            ):
+                attrs["bunjang_remote_price_krw"] = remote_price
+            if raw.get("bunjang_modified_at"):
+                attrs["bunjang_modified_at"] = str(raw["bunjang_modified_at"])
+            payload = dict(listing.channel_payload)
+            payload["bunjang_views"] = views
+            payload["bunjang_hidden"] = hidden
+            if isinstance(likes, int) and not isinstance(likes, bool):
+                payload["bunjang_likes"] = likes
+            if (
+                isinstance(remote_price, int)
+                and not isinstance(remote_price, bool)
+                and remote_price > 0
+            ):
+                payload["bunjang_remote_price_krw"] = remote_price
+            try:
+                skus.update_sku(
+                    sku.sku_id,
+                    expected_lock_version=sku.lock_version,
+                    attributes=attrs,
+                )
+                listings.update_listing(
+                    listing.listing_id,
+                    last_synced_at=now_iso,
+                    channel_payload=payload,
+                )
+                refreshed += 1
+            except Exception:
+                continue
+        return refreshed
+
+    def import_bunjang_sold_orders(
+        self,
+        *,
+        days: int = 90,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Import Bunjang sold orders (both ledger-known & historical) into the OS ledger."""
+        from nnos.domain.metadata_repair import infer_sku_metadata
+
+        listings = ListingRepository(self.db)
+        skus = SkuRepository(self.db)
+        outcomes = SaleOutcomeRepository(self.db)
+        adapters = [
+            adapter
+            for adapter in self.channel_registry.list_by_channel(ChannelCode.BUNJANG)
+            if isinstance(adapter, BunjangAdapter) and adapter.account_id == "default"
+        ]
+        if not adapters:
+            raise RuntimeError("번개장터 기본 계정 어댑터가 연결되지 않았습니다.")
+        adapter = adapters[0]
+
+        if progress_callback is not None:
+            progress_callback(0, 0, f"번개장터 최근 {days}일 판매완료 주문 수집 중…")
+        sold_orders = adapter.fetch_sold_orders(days=days)
+        updated_existing = 0
+        imported_new = 0
+        skipped_already_sold = 0
+        failed_count = 0
+        newly_sold_sku_ids: list[str] = []
+        total = len(sold_orders)
+
+        for idx, order in enumerate(sold_orders, start=1):
+            pid = str(order.get("remote_listing_id") or "").strip()
+            title = str(order.get("title") or "").strip() or f"번개 판매상품 {pid}"
+            price_krw = int(order.get("price_krw") or 0)
+            sold_at = str(order.get("sold_at") or kst_now().isoformat(timespec="seconds"))
+            remote_url = str(
+                order.get("remote_url") or f"https://m.bunjang.co.kr/products/{pid}"
+            )
+            if progress_callback is not None:
+                progress_callback(idx, total, f"번장 판매완료 반영 ({idx}/{total}) · {title[:20]}")
+            if not pid or price_krw <= 0:
+                failed_count += 1
+                continue
+
+            existing_listing = listings.find_by_remote_listing(
+                channel_code=ChannelCode.BUNJANG,
+                account_id=adapter.account_id,
+                remote_listing_id=pid,
+            )
+            if existing_listing is not None:
+                existing_sku = skus.get_sku(existing_listing.sku_id)
+                if existing_sku is None:
+                    failed_count += 1
+                    continue
+                if existing_sku.state == SkuState.SOLD:
+                    skipped_already_sold += 1
+                    continue
+                try:
+                    skus.update_sku(
+                        existing_sku.sku_id,
+                        expected_lock_version=existing_sku.lock_version,
+                        state=SkuState.SOLD,
+                        sold_channel=ChannelCode.BUNJANG,
+                        sold_account_id=adapter.account_id,
+                        sold_reference_url=remote_url,
+                        final_sold_price=price_krw,
+                        sold_at=sold_at,
+                    )
+                    if existing_listing.listing_status != ListingStatus.SOLD_HERE:
+                        try:
+                            listings.transition_listing(
+                                existing_listing.listing_id,
+                                ListingStatus.SOLD_HERE,
+                                expected_from=existing_listing.listing_status,
+                                now=sold_at,
+                            )
+                        except Exception:
+                            pass
+                    if outcomes.get_for_sku(existing_sku.sku_id) is None and price_krw > 0:
+                        existing_gender = getattr(
+                            existing_sku.gender_target,
+                            "value",
+                            str(existing_sku.gender_target or ""),
+                        )
+                        existing_tier = str(
+                            existing_sku.attributes.get("market_tier") or "MAINSTREAM"
+                        )
+                        existing_season = str(
+                            existing_sku.attributes.get("garment_season") or "ALL_SEASON"
+                        )
+                        outcomes.upsert_sale_outcome(
+                            sku_id=existing_sku.sku_id,
+                            channel_code=ChannelCode.BUNJANG.value,
+                            final_sold_price_krw=price_krw,
+                            initial_list_price_krw=existing_sku.base_list_price_krw or price_krw,
+                            brand=existing_sku.brand,
+                            category=existing_sku.category,
+                            size=existing_sku.size,
+                            gender_target=existing_gender,
+                            market_tier=existing_tier,
+                            garment_season=existing_season,
+                            sold_at=sold_at,
+                            source="BUNJANG_SYNC",
+                        )
+                    updated_existing += 1
+                    newly_sold_sku_ids.append(existing_sku.sku_id)
+                except Exception:
+                    failed_count += 1
+                continue
+
+            # Historical / post-reset sold order not yet in OS ledger -> import as SOLD SKU
+            try:
+                title_brand, title_size = self._parse_title_brand_and_size(title)
+                inferred = infer_sku_metadata(
+                    title=title,
+                    current_brand=title_brand,
+                    current_size=title_size,
+                    price_krw=price_krw,
+                )
+                sku_id = skus.import_bunjang_recovery_sku(
+                    pid=pid,
+                    title=title,
+                    price_krw=price_krw,
+                    description="",
+                    images=(),
+                    account_id=adapter.account_id,
+                    bunjang_hidden=True,
+                    brand=inferred.brand,
+                    size=inferred.size,
+                    category=inferred.category,
+                    gender_target=inferred.gender_target,
+                    garment_season=inferred.garment_season,
+                    market_tier=inferred.market_tier,
+                    synced_now=True,
+                    allow_empty_images=True,
+                )
+                if sku_id is None:
+                    skipped_already_sold += 1
+                    continue
+                created_sku = skus.get_sku(sku_id)
+                if created_sku is not None:
+                    skus.update_sku(
+                        created_sku.sku_id,
+                        expected_lock_version=created_sku.lock_version,
+                        state=SkuState.SOLD,
+                        sold_channel=ChannelCode.BUNJANG,
+                        sold_account_id=adapter.account_id,
+                        sold_reference_url=remote_url,
+                        final_sold_price=price_krw,
+                        sold_at=sold_at,
+                    )
+                created_listing = listings.find_by_remote_listing(
+                    channel_code=ChannelCode.BUNJANG,
+                    account_id=adapter.account_id,
+                    remote_listing_id=pid,
+                )
+                if (
+                    created_listing is not None
+                    and created_listing.listing_status != ListingStatus.SOLD_HERE
+                ):
+                    try:
+                        listings.transition_listing(
+                            created_listing.listing_id,
+                            ListingStatus.SOLD_HERE,
+                            expected_from=created_listing.listing_status,
+                            now=sold_at,
+                        )
+                    except Exception:
+                        pass
+                if outcomes.get_for_sku(sku_id) is None and price_krw > 0:
+                    inferred_gender = getattr(
+                        inferred.gender_target,
+                        "value",
+                        str(inferred.gender_target or ""),
+                    )
+                    inferred_tier = getattr(
+                        inferred.market_tier,
+                        "value",
+                        str(inferred.market_tier or "MAINSTREAM"),
+                    )
+                    inferred_season = getattr(
+                        inferred.garment_season,
+                        "value",
+                        str(inferred.garment_season or "ALL_SEASON"),
+                    )
+                    outcomes.upsert_sale_outcome(
+                        sku_id=sku_id,
+                        channel_code=ChannelCode.BUNJANG.value,
+                        final_sold_price_krw=price_krw,
+                        initial_list_price_krw=price_krw,
+                        brand=inferred.brand,
+                        category=inferred.category,
+                        size=inferred.size,
+                        gender_target=inferred_gender,
+                        market_tier=inferred_tier,
+                        garment_season=inferred_season,
+                        sold_at=sold_at,
+                        source="BUNJANG_SYNC",
+                    )
+                imported_new += 1
+                newly_sold_sku_ids.append(sku_id)
+            except Exception as exc:
+                logger.warning("Failed to import Bunjang sold order %s: %s", pid, exc)
+                failed_count += 1
+
+        band_cleanup = None
+        if newly_sold_sku_ids and getattr(self, "storage", None) is not None:
+            try:
+                band_cleanup = self._dispatch_band_sale_cleanup(newly_sold_sku_ids)
+            except Exception:
+                band_cleanup = None
+
+        return {
+            "scanned_orders": total,
+            "updated_existing_sold": updated_existing,
+            "imported_new_sold": imported_new,
+            "skipped_already_sold": skipped_already_sold,
+            "failed_count": failed_count,
+            "band_cleanup": band_cleanup,
         }
 
     def repair_inventory_metadata(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from nnos.domain.entities import KST, kst_now
@@ -670,7 +670,11 @@ class InventoryMatrixRepository:
                                      json_extract(s.attributes_json, '$.bunjang_dirty_fields')
                                  ), 0
                              ) > 0
-                             THEN 1 ELSE 0 END) AS dirty
+                             THEN 1 ELSE 0 END) AS dirty,
+                    SUM(CASE WHEN length(trim(COALESCE(s.title, ''))) > 40
+                             OR COALESCE(s.base_list_price_krw, 0) < 1000
+                             OR (COALESCE(s.base_list_price_krw, 0) % 100) != 0
+                             THEN 1 ELSE 0 END) AS validation_warnings
                 FROM skus AS s
                 JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
                 WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
@@ -678,13 +682,42 @@ class InventoryMatrixRepository:
                        OR l.listing_status IN ('ACTIVE', 'DELISTED'));
                 """
             ).fetchone()
-        if row is None:
-            return {"total": 0, "visible": 0, "hidden": 0, "dirty": 0}
+            cutoff = (datetime.now(KST).date() - timedelta(days=30)).isoformat()
+            sold_row = conn.execute(
+                """
+                SELECT COUNT(*) AS sold_30d,
+                       COALESCE(SUM(COALESCE(final_sold_price, base_list_price_krw, 0)), 0) AS rev
+                FROM skus
+                WHERE state = 'SOLD'
+                  AND sold_channel = 'bunjang'
+                  AND COALESCE(substr(sold_at, 1, 10), substr(updated_at, 1, 10)) >= ?;
+                """,
+                (cutoff,),
+            ).fetchone()
+            try:
+                link_row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT cl.sku_id) AS linked
+                    FROM cross_channel_links AS cl
+                    JOIN channel_listings AS b
+                      ON b.sku_id = cl.sku_id AND b.channel_code = 'bunjang'
+                    WHERE cl.channel_code = 'band'
+                      AND cl.match_status != 'UNLINKED'
+                      AND COALESCE(cl.sku_id, '') != '';
+                    """
+                ).fetchone()
+                band_linked = int(link_row["linked"] or 0) if link_row else 0
+            except Exception:
+                band_linked = 0
         return {
-            "total": int(row["total"] or 0),
-            "visible": int(row["visible"] or 0),
-            "hidden": int(row["hidden"] or 0),
-            "dirty": int(row["dirty"] or 0),
+            "total": int(row["total"] or 0) if row else 0,
+            "visible": int(row["visible"] or 0) if row else 0,
+            "hidden": int(row["hidden"] or 0) if row else 0,
+            "dirty": int(row["dirty"] or 0) if row else 0,
+            "validation_warnings": int(row["validation_warnings"] or 0) if row else 0,
+            "sold_30d": int(sold_row["sold_30d"] or 0) if sold_row else 0,
+            "sold_30d_revenue_krw": int(sold_row["rev"] or 0) if sold_row else 0,
+            "band_linked_1to1": band_linked,
         }
 
     def get_band_daily_last_succeeded_at(self) -> str:

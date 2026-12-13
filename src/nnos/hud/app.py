@@ -283,9 +283,7 @@ class MissionControlWindow(QMainWindow):
             set_bunjang_hidden_batch_command=(
                 runtime.set_bunjang_hidden_batch if runtime is not None else None
             ),
-            delete_bunjang_remote_command=(
-                runtime.delete_bunjang_remote_and_ledger if runtime is not None else None
-            ),
+            delete_bunjang_remote_command=None,
             record_sale_outcome_command=(
                 runtime.record_manual_sale_outcome if runtime is not None else None
             ),

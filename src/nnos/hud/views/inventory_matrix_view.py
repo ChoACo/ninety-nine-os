@@ -366,6 +366,11 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         guide.setStyleSheet("color: #94a3b8; font-size: 12px;")
         card_layout.addWidget(guide)
 
+        self.bunjang_hub_detail_label = QLabel("")
+        self.bunjang_hub_detail_label.setWordWrap(True)
+        self.bunjang_hub_detail_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        card_layout.addWidget(self.bunjang_hub_detail_label)
+
         btn_row = QHBoxLayout()
         self.open_bunjang_unified_button = QPushButton("📦 통합 재고에서 번장 상품 보기")
         self.open_bunjang_unified_button.setProperty("variant", "primary")
@@ -373,6 +378,33 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             lambda: self.open_unified_channel_requested.emit("BUNJANG")
         )
         btn_row.addWidget(self.open_bunjang_unified_button)
+
+        self.bunjang_hub_sync_button = QPushButton("🔄 번장 실시간 동기화")
+        self.bunjang_hub_sync_button.setToolTip(
+            "번개장터 프로샵의 현재 판매중·숨김 상품 목록과 조회수·찜을 최신화합니다."
+        )
+        self.bunjang_hub_sync_button.clicked.connect(self._run_bunjang_live_sync)
+        btn_row.addWidget(self.bunjang_hub_sync_button)
+
+        self.bunjang_hub_import_sold_button = QPushButton(
+            "🧾 번장 판매완료 불러오기 (90일)"
+        )
+        self.bunjang_hub_import_sold_button.setToolTip(
+            "번개장터 주문 API에서 최근 90일 판매완료 주문을 원장에 반영합니다."
+        )
+        self.bunjang_hub_import_sold_button.clicked.connect(
+            self._run_bunjang_import_sold
+        )
+        btn_row.addWidget(self.bunjang_hub_import_sold_button)
+
+        self.bunjang_hub_push_dirty_button = QPushButton("📤 수정 미반영 일괄 반영 (0건)")
+        self.bunjang_hub_push_dirty_button.setToolTip(
+            "수정 미반영 상태인 번개장터 상품을 사전 규격 검증 후 일괄 반영합니다."
+        )
+        self.bunjang_hub_push_dirty_button.clicked.connect(
+            self._run_bunjang_push_all_dirty
+        )
+        btn_row.addWidget(self.bunjang_hub_push_dirty_button)
 
         refresh_btn = QPushButton("🔄 현황 새로고침")
         refresh_btn.clicked.connect(self._reload_bunjang_session)
@@ -400,11 +432,70 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         except Exception as exc:
             self.bunjang_hub_summary_label.setText(f"번개장터 현황 조회 실패: {exc}")
             return
+        dirty = int(summary.get("dirty", 0))
+        warn = int(summary.get("validation_warnings", 0))
+        sold_30d = int(summary.get("sold_30d", 0))
+        sold_rev = int(summary.get("sold_30d_revenue_krw", 0))
+        band_1to1 = int(summary.get("band_linked_1to1", 0))
         self.bunjang_hub_summary_label.setText(
             f"운영 연동 {summary['total']:,}벌 · "
             f"판매중 {summary['visible']:,}벌 · "
             f"숨김 {summary['hidden']:,}벌 · "
-            f"수정 미반영 {summary['dirty']:,}벌"
+            f"수정 미반영 {dirty:,}벌"
+        )
+        if hasattr(self, "bunjang_hub_detail_label"):
+            self.bunjang_hub_detail_label.setText(
+                f"최근 30일 번장 판매완료 {sold_30d:,}건 (₩{sold_rev:,}) · "
+                f"번장↔밴드 1:1 연결 {band_1to1:,}건 · "
+                f"규격 경고(40자 초과/가격 오류) {warn:,}건"
+            )
+        if hasattr(self, "bunjang_hub_push_dirty_button"):
+            self.bunjang_hub_push_dirty_button.setText(
+                f"📤 수정 미반영 일괄 반영 ({dirty:,}건)"
+            )
+            self.bunjang_hub_push_dirty_button.setEnabled(dirty > 0)
+
+    def _run_bunjang_live_sync(self) -> None:
+        command = self._command("sync_bunjang_live_listings")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "번개장터 실시간 동기화 서비스가 연결되지 않았습니다."
+            )
+            return
+        self._launch(
+            "번개장터 실시간 목록 동기화 중…",
+            lambda report: command(progress_callback=report),
+            session_context=("bunjang", "default"),
+        )
+
+    def _run_bunjang_import_sold(self) -> None:
+        command = self._command("import_bunjang_sold_orders")
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "번개장터 판매완료 주문 불러오기 서비스가 연결되지 않았습니다.",
+            )
+            return
+        self._launch(
+            "번개장터 최근 90일 판매완료 주문 불러오는 중…",
+            lambda report: command(days=90, progress_callback=report),
+            session_context=("bunjang", "default"),
+        )
+
+    def _run_bunjang_push_all_dirty(self) -> None:
+        command = self._command("push_all_dirty_bunjang_updates")
+        if command is None:
+            QMessageBox.warning(
+                self,
+                "서비스 미연결",
+                "번개장터 수정 일괄 반영 서비스가 연결되지 않았습니다.",
+            )
+            return
+        self._launch(
+            "번개장터 수정 미반영 상품 일괄 반영 중…",
+            lambda report: command(progress_callback=report),
+            session_context=("bunjang", "default"),
         )
 
     def _refresh_band_session_after_task(self) -> None:

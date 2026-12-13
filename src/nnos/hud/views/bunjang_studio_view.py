@@ -247,11 +247,20 @@ class BunjangStudioView(QWidget):
         form.setContentsMargins(2, 2, 2, 2)
         form.setSpacing(7)
 
+        self.validation_badge = QLabel("번장 규격: 상품 선택 필요")
+        self.validation_badge.setWordWrap(True)
+        self.validation_badge.setProperty("role", "caption")
+        form.addWidget(self.validation_badge)
+
         title_row = QHBoxLayout()
         title_row.addWidget(QLabel("번장 제목"), 1)
         self.title_counter_label = QLabel("0 / 40자")
         self.title_counter_label.setObjectName("bunjangTitleCounter")
         title_row.addWidget(self.title_counter_label)
+        self.auto_trim_title_button = QPushButton("✂ 40자 자동 정리")
+        self.auto_trim_title_button.setEnabled(False)
+        self.auto_trim_title_button.clicked.connect(self._auto_trim_title)
+        title_row.addWidget(self.auto_trim_title_button)
         form.addLayout(title_row)
         self.title_input = QLineEdit()
         self.title_input.setPlaceholderText("번개장터에 노출할 제목")
@@ -304,9 +313,14 @@ class BunjangStudioView(QWidget):
         self.ai_price_label.setProperty("role", "caption")
         form.addWidget(self.ai_price_label)
 
-        form.addWidget(QLabel("번장 검색 태그"))
+        tags_header = QHBoxLayout()
+        tags_header.addWidget(QLabel("번장 검색 태그"), 1)
+        self.tags_counter_label = QLabel("0 / 5개")
+        self.tags_counter_label.setProperty("role", "caption")
+        tags_header.addWidget(self.tags_counter_label)
+        form.addLayout(tags_header)
         self.tags_input = QLineEdit()
-        self.tags_input.setPlaceholderText("예: 빈티지, 자켓, 오버핏")
+        self.tags_input.setPlaceholderText("예: 빈티지, 자켓, 오버핏 (최대 5개)")
         self.tags_input.textChanged.connect(self._update_preview)
         form.addWidget(self.tags_input)
 
@@ -491,8 +505,7 @@ class BunjangStudioView(QWidget):
         self.meta_summary_label.setText(
             " · ".join(meta_parts) if meta_parts else "카테고리 · 사이즈 미지정"
         )
-        media = self._sku_repository.list_media(sku.sku_id)
-        pixmap = load_sku_thumbnail(media, size=84)
+        pixmap = load_sku_thumbnail(self._sku_repository, sku.sku_id, size=84)
         if pixmap is not None and not pixmap.isNull():
             self.preview_thumb_label.setText("")
             self.preview_thumb_label.setPixmap(pixmap)
@@ -588,10 +601,18 @@ class BunjangStudioView(QWidget):
             else f"color: {MUTED}; font-size: 11px;"
         )
         self.title_input.setProperty("overLimit", over_limit)
+        if hasattr(self, "auto_trim_title_button"):
+            self.auto_trim_title_button.setEnabled(over_limit)
         style = self.title_input.style()
         if style is not None:
             style.unpolish(self.title_input)
             style.polish(self.title_input)
+
+    def _auto_trim_title(self) -> None:
+        from nnos.domain.bunjang_validator import trim_bunjang_title
+
+        trimmed = trim_bunjang_title(self.title_input.text())
+        self.title_input.setText(trimmed)
 
     def _on_price_changed(self, *_args: object) -> None:
         self._update_preview()
@@ -608,9 +629,47 @@ class BunjangStudioView(QWidget):
         self.status_message.emit(f"AI 추천가 {recommended:,}원을 적용했습니다.")
 
     def _update_preview(self, *_args: object) -> None:
+        from nnos.domain.bunjang_validator import (
+            BUNJANG_MAX_TAGS,
+            validate_bunjang_listing,
+        )
+
         title = self.title_input.text().strip()
         body = self.body_edit.toPlainText().strip()
         price = self.price_input.value()
+        tags = self._parse_tags()
+        if hasattr(self, "tags_counter_label"):
+            self.tags_counter_label.setText(f"{len(tags)} / {BUNJANG_MAX_TAGS}개")
+            self.tags_counter_label.setStyleSheet(
+                f"color: {WARNING}; font-weight: 700;"
+                if len(tags) > BUNJANG_MAX_TAGS
+                else f"color: {MUTED}; font-size: 11px;"
+            )
+        if hasattr(self, "validation_badge"):
+            if self._current_sku is None:
+                self.validation_badge.setText("번장 규격: 상품 선택 필요")
+                self.validation_badge.setStyleSheet(f"color: {MUTED};")
+            else:
+                result = validate_bunjang_listing(
+                    title=title,
+                    price_krw=price,
+                    tags=tags,
+                    plain_description=(self.store_profile_id == "damine"),
+                    description=body,
+                )
+                if not result.ok:
+                    self.validation_badge.setText(f"⚠️ 규격 오류: {result.summary_text}")
+                    self.validation_badge.setStyleSheet(
+                        f"color: {WARNING}; font-weight: 700;"
+                    )
+                elif result.warnings:
+                    self.validation_badge.setText(f"ℹ️ 확인 권장: {result.summary_text}")
+                    self.validation_badge.setStyleSheet(f"color: {WARNING};")
+                else:
+                    self.validation_badge.setText(f"✅ {result.summary_text}")
+                    self.validation_badge.setStyleSheet(
+                        f"color: {SUCCESS}; font-weight: 600;"
+                    )
         self.copy_preview.setPlainText(
             f"{title}\n\n{body}\n\n가격: {price:,}원"
         )
