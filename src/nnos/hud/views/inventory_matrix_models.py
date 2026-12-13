@@ -75,7 +75,7 @@ class InventoryTableModel(QAbstractTableModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[InventoryMatrixRow] = []
-        self._checked: set[str] = set()
+        self._checked: dict[str, None] = {}
         self._thumbnails: OrderedDict[str, QPixmap] = OrderedDict()
         self._thumbnail_limit = 1_000
         self._pending_thumbnails: set[str] = set()
@@ -90,26 +90,51 @@ class InventoryTableModel(QAbstractTableModel):
 
     @property
     def checked_sku_ids(self) -> tuple[str, ...]:
-        return tuple(row.sku_id for row in self._rows if row.sku_id in self._checked)
+        """Return all checked SKU IDs across all pages (current page first)."""
+        visible_checked = [row.sku_id for row in self._rows if row.sku_id in self._checked]
+        visible_set = set(visible_checked)
+        other_pages = [sku_id for sku_id in self._checked if sku_id not in visible_set]
+        return tuple(visible_checked + other_pages)
 
-    def set_rows(self, rows: list[InventoryMatrixRow]) -> None:
+    def set_rows(
+        self, rows: list[InventoryMatrixRow], *, preserve_selection: bool = True
+    ) -> None:
         self.beginResetModel()
         self._rows = rows
-        available = {row.sku_id for row in rows}
-        self._checked.intersection_update(available)
+        if not preserve_selection:
+            available = {row.sku_id for row in rows}
+            for sku_id in list(self._checked):
+                if sku_id not in available:
+                    self._checked.pop(sku_id, None)
         self.endResetModel()
 
-    def set_checked_sku_ids(self, sku_ids: Sequence[str], *, checked: bool) -> None:
-        """Select or deselect a batch of rows without rebuilding the whole model."""
-        requested = {str(sku_id) for sku_id in sku_ids if str(sku_id)}
-        if not requested:
+    def clear_checked_sku_ids(self) -> None:
+        """Clear all selected SKU IDs across every page."""
+        if not self._checked:
             return
+        self._checked.clear()
+        if not self._rows:
+            return
+        top = self.index(0, 0)
+        bottom = self.index(len(self._rows) - 1, 0)
+        self.dataChanged.emit(top, bottom, [Qt.ItemDataRole.CheckStateRole])
+
+    def set_checked_sku_ids(self, sku_ids: Sequence[str], *, checked: bool) -> None:
+        """Select or deselect a batch of rows across all pages without rebuilding."""
+        ordered_req = [str(sku_id) for sku_id in sku_ids if str(sku_id)]
+        if not ordered_req:
+            return
+        changed = False
         if checked:
-            changed = requested - self._checked
-            self._checked.update(requested)
+            for sku_id in ordered_req:
+                if sku_id not in self._checked:
+                    self._checked[sku_id] = None
+                    changed = True
         else:
-            changed = requested & self._checked
-            self._checked.difference_update(requested)
+            for sku_id in ordered_req:
+                if sku_id in self._checked:
+                    self._checked.pop(sku_id, None)
+                    changed = True
         if not changed or not self._rows:
             return
         top = self.index(0, 0)
@@ -263,9 +288,9 @@ class InventoryTableModel(QAbstractTableModel):
             return False
         sku_id = self._rows[index.row()].sku_id
         if value == Qt.CheckState.Checked.value or value == Qt.CheckState.Checked:
-            self._checked.add(sku_id)
+            self._checked[sku_id] = None
         else:
-            self._checked.discard(sku_id)
+            self._checked.pop(sku_id, None)
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
         return True
 

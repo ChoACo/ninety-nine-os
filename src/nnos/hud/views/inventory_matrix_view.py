@@ -223,6 +223,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
         self.select_all_checkbox.clicked.connect(self._toggle_select_all_visible)
         second_bar.addWidget(self.select_all_checkbox)
+        self.clear_selection_button = QPushButton("✖ 선택 해제")
+        self.clear_selection_button.setToolTip(
+            "모든 페이지에 걸쳐 선택된 상품을 한 번에 해제합니다."
+        )
+        self.clear_selection_button.setEnabled(False)
+        self.clear_selection_button.clicked.connect(self._clear_all_selections)
+        second_bar.addWidget(self.clear_selection_button)
         second_bar.addStretch(1)
         self.count_label = QLabel("총 0건 / 선택 0건")
         second_bar.addWidget(self.count_label)
@@ -899,11 +906,27 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.last_page_button.setEnabled(self._page < pages and self._total_rows > 0)
 
     def _update_count(self, *_args: object) -> None:
-        self.count_label.setText(
-            f"총 {self._total_rows:,}벌 / 선택 {len(self.model.checked_sku_ids):,}벌"
-        )
+        all_checked = self.model.checked_sku_ids
+        visible_ids = set(self._visible_sku_ids())
+        visible_checked = sum(1 for sku_id in all_checked if sku_id in visible_ids)
+        if len(all_checked) > visible_checked:
+            self.count_label.setText(
+                f"총 {self._total_rows:,}벌 / 선택 {len(all_checked):,}벌 "
+                f"(현재 페이지 {visible_checked:,}벌)"
+            )
+        else:
+            self.count_label.setText(
+                f"총 {self._total_rows:,}벌 / 선택 {len(all_checked):,}벌"
+            )
+        clear_btn = getattr(self, "clear_selection_button", None)
+        if clear_btn is not None:
+            clear_btn.setEnabled(bool(all_checked))
         self._sync_select_all_checkbox()
         self._update_action_buttons()
+
+    def _clear_all_selections(self) -> None:
+        self.model.clear_checked_sku_ids()
+        self._update_count()
 
     def _visible_sku_ids(self) -> tuple[str, ...]:
         sku_ids: list[str] = []
@@ -1059,15 +1082,11 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                 )
             if dialog.selected_for_reanalysis:
                 target_ids = tuple(dict.fromkeys(dialog.selected_for_reanalysis))
-                if self.model.checked_sku_ids:
-                    self.model.set_checked_sku_ids(
-                        tuple(self.model.checked_sku_ids), checked=False
-                    )
+                self.model.clear_checked_sku_ids()
                 self.model.set_checked_sku_ids(target_ids, checked=True)
-                self._sync_select_all_checkbox()
-                self._update_action_buttons()
+                self._update_count()
                 self.status_message.emit(
-                    f"이상 항목 {len(target_ids)}건을 선택했습니다. "
+                    f"이상 항목 {len(target_ids):,}건을 전체 페이지 기준으로 선택했습니다. "
                     "'✨ 선택 AI 재분석' 또는 '🧹 메타 일괄 보정'을 실행하세요."
                 )
         except Exception as exc:

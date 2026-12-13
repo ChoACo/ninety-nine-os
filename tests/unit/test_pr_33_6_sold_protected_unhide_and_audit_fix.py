@@ -286,3 +286,84 @@ def test_audit_dialog_selection_passes_checked_kwarg_and_disables_zero_price_app
     assert hasattr(view, "sold_reconcile_import_bj_sold_button")
     view.close()
     db.close()
+
+
+def test_pr_33_9_cross_page_selection_persists_across_pages_and_audit_transfer(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert qapp is not None
+    db = LedgerDatabase(tmp_path / "ledger_cross_page.sqlite3")
+    db.migrate()
+    skus = SkuRepository(db)
+    listings = ListingRepository(db)
+
+    created_ids: list[str] = []
+    for idx in range(60):
+        sku = skus.create_sku(
+            sku_code=f"PAGE-SKU-{idx:03d}",
+            content_uid=f"uid-page-{idx:03d}",
+            title=f"[L] 테스트 상품 {idx:03d}",
+            brand="나이키",
+            category="맨투맨",
+            size="L",
+            gender_target=GenderTarget.MEN,
+            base_list_price_krw=20_000 + idx * 100,
+            state=SkuState.LISTED,
+        )
+        listings.create_listing(
+            sku_id=sku.sku_id,
+            channel_code=ChannelCode.BUNJANG,
+            remote_listing_id=f"60000{idx:04d}",
+            remote_url=f"https://m.bunjang.co.kr/products/60000{idx:04d}",
+            listed_price_krw=20_000 + idx * 100,
+            listing_status=ListingStatus.ACTIVE,
+        )
+        created_ids.append(sku.sku_id)
+
+    view = InventoryMatrixView(db)
+    for _ in range(100):
+        qapp.processEvents()
+        if view._task is None and len(view.model.rows) == 50:
+            break
+        time.sleep(0.01)
+
+    assert len(view.model.rows) == 50
+
+    # Transfer ALL 60 SKUs from InventoryAuditDialog (50 on page 1 + 10 on page 2)
+    class _FakeAuditAll60:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.applied_price_count = 0
+            self.selected_for_reanalysis = list(created_ids)
+
+        def exec(self) -> int:
+            return 1
+
+    monkeypatch.setattr(
+        "nnos.hud.widgets.inventory_audit_dialog.InventoryAuditDialog",
+        _FakeAuditAll60,
+    )
+    view._open_inventory_audit_dialog()
+    assert len(view.model.checked_sku_ids) == 60
+    assert "선택 60벌 (현재 페이지 50벌)" in view.count_label.text()
+    assert view.clear_selection_button.isEnabled()
+
+    # Turn to page 2 -> all 60 selections MUST remain intact, and page 2's 10 rows are checked!
+    view._go_to_page(2)
+    for _ in range(100):
+        qapp.processEvents()
+        if view._task is None and len(view.model.rows) == 10:
+            break
+        time.sleep(0.01)
+
+    assert len(view.model.rows) == 10
+    assert len(view.model.checked_sku_ids) == 60
+    assert "선택 60벌 (현재 페이지 10벌)" in view.count_label.text()
+
+    # Clicking '✖ 선택 해제' clears all 60 selections across all pages
+    view.clear_selection_button.click()
+    assert view.model.checked_sku_ids == ()
+    assert "선택 0벌" in view.count_label.text()
+    assert not view.clear_selection_button.isEnabled()
+
+    view.close()
+    db.close()
