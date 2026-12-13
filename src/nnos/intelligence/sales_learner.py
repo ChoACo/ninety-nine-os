@@ -173,13 +173,9 @@ class SalesPricingLearner:
                     self._historical.list_records(brand=brand, category=category),
                 )
             )
-        if normalized_brand:
-            historical_candidates.append(
-                (
-                    "historical_brand",
-                    self._historical.list_records(brand=brand),
-                )
-            )
+        # Do NOT fall back to category-agnostic ``historical_brand``: comparing a
+        # winter puffer jacket against a brand's overall median (mixed with tees/pants)
+        # systematically underprices outerwear.
         chosen_historical_basis = "none"
         chosen_records: list[HistoricalSaleRecord] = []
         for historical_basis, historical_bucket in historical_candidates:

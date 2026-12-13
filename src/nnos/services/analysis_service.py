@@ -15,7 +15,10 @@ from nnos.intelligence.comparable_judge import (
     ComparableJudge,
     lookup_web_market_anchor_if_needed,
 )
-from nnos.intelligence.deterministic_query import extract_model_line
+from nnos.intelligence.deterministic_query import (
+    extract_model_line,
+    sanitize_style_code,
+)
 from nnos.intelligence.grouping import (
     DERIVED_IMAGE_SUFFIXES,
     IGNORED_FOLDER_NAMES,
@@ -1535,10 +1538,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 )
             if reference_image_path is None and front_media is not None:
                 reference_image_path = front_media.original_path
-            style_code = str(
+            style_code = sanitize_style_code(
                 data.get("style_code")
                 or ("" if force_refresh else current.attributes.get("style_code"))
-                or ""
+                or "",
+                brand=brand,
             )
             model_line = str(
                 data.get("model_line")
@@ -1663,7 +1667,24 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 for source in anchor_sources_value
             )
             anchor_is_trusted = anchor_confidence in {"HIGH", "MEDIUM"} and anchor_has_sources
-            if retail_price is None and anchor_is_trusted:
+            _c2c_domains = (
+                "bunjang.co.kr",
+                "daangn.com",
+                "joongna.com",
+                "hellomarket.com",
+                "fruitsfamily.com",
+                "secondwear.co.kr",
+            )
+            anchor_has_non_c2c_source = isinstance(anchor_sources_value, list | tuple) and any(
+                isinstance(source, dict)
+                and str(source.get("url") or "").startswith(("http://", "https://"))
+                and not any(
+                    domain in str(source.get("url") or "").casefold()
+                    for domain in _c2c_domains
+                )
+                for source in anchor_sources_value
+            )
+            if retail_price is None and anchor_is_trusted and anchor_has_non_c2c_source:
                 for retail_key in ("retail_price_krw", "resale_new_krw"):
                     candidate_price = (web_anchor or {}).get(retail_key)
                     if (

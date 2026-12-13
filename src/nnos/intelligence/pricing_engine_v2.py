@@ -297,7 +297,7 @@ def size_liquidity_factor(
     numeric = re.fullmatch(r"(\d+)(?:이하|이상)?", normalized)
     if numeric:
         value = int(numeric.group(1))
-        if female and (value >= 88 or normalized.endswith("이상")):
+        if female and (value == 88 or value >= 110 or normalized.endswith("이상")):
             return 0.92
         upper_or_unspecified = not category_key or not bottoms and not footwear
         if upper_or_unspecified:
@@ -815,7 +815,7 @@ class PublicWebRetailPriceClient:
             return None
         html = unescape(html)
         marked_prices = re.findall(
-            r"(?:정가|소비자가|공식몰|신품가|판매가)[^0-9]{0,40}"
+            r"(?:정가|소비자가|출고가|공식몰|신품가)[^0-9]{0,40}"
             r"([0-9][0-9,]{3,})\s*원",
             html,
             flags=re.IGNORECASE,

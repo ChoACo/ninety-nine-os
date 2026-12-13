@@ -988,16 +988,38 @@ def _absolute_thumbnail_url(value: str, platform: str) -> str:
 def _deduplicate_listings(
     listings: Iterable[MarketListing],
 ) -> list[MarketListing]:
-    unique: dict[tuple[str, int], MarketListing] = {}
+    """Deduplicate by URL+price AND by normalized title+price across spam re-uploads & platforms."""
+    by_url: dict[tuple[str, int], MarketListing] = {}
+    by_title: dict[tuple[str, int], MarketListing] = {}
+    ordered_keys: list[tuple[str, int]] = []
+
+    def _prefer(candidate: MarketListing, existing: MarketListing) -> bool:
+        if candidate.status == ListingStatus.SOLD and existing.status != ListingStatus.SOLD:
+            return True
+        if existing.status == ListingStatus.SOLD and candidate.status != ListingStatus.SOLD:
+            return False
+        cand_vis = candidate.visual_similarity if candidate.visual_similarity is not None else -1.0
+        curr_vis = existing.visual_similarity if existing.visual_similarity is not None else -1.0
+        return cand_vis > curr_vis
+
     for listing in listings:
-        identity = listing.url.strip() or _compact_text(listing.title).casefold()
-        key = (identity, int(listing.price))
-        current = unique.get(key)
-        if current is None or (
-            listing.status == ListingStatus.SOLD and current.status != ListingStatus.SOLD
-        ):
-            unique[key] = listing
-    return list(unique.values())
+        price = int(listing.price)
+        url_id = listing.url.strip()
+        if url_id:
+            url_key = (url_id, price)
+            prev_url = by_url.get(url_key)
+            if prev_url is not None and not _prefer(listing, prev_url):
+                continue
+            by_url[url_key] = listing
+        title_norm = re.sub(r"[^0-9a-z가-힣]", "", listing.title.casefold())
+        title_key = (title_norm or url_id or _compact_text(listing.title).casefold(), price)
+        prev_title = by_title.get(title_key)
+        if prev_title is None:
+            by_title[title_key] = listing
+            ordered_keys.append(title_key)
+        elif _prefer(listing, prev_title):
+            by_title[title_key] = listing
+    return [by_title[key] for key in ordered_keys]
 
 
 def clean_prices(prices: Iterable[int | float]) -> list[int]:
@@ -1265,22 +1287,29 @@ def _calculate_statistics(
         (price, is_sold, weight) for _item, price, is_sold, weight in valid_listing_samples
     ]
 
-    if len(valid_samples) < MIN_MARKET_SAMPLE_COUNT:
-        effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
-        effective_weighted_samples = [(price, weight) for price, _is_sold, weight in valid_samples]
-        total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
-        clean_average = round(
-            sum(price * weight for price, _is_sold, weight in valid_samples) / (total_weight or 1.0)
-        )
-    else:
-        cluster = _density_peak_cluster(
+    full_total_weight = sum(weight for _price, _is_sold, weight in valid_samples)
+    use_cluster: list[tuple[int, float, bool]] | None = None
+    if len(valid_samples) >= 8:
+        candidate_cluster = _density_peak_cluster(
             [(price, weight, is_sold) for price, is_sold, weight in valid_samples]
         )
-        effective_prices = sorted(price for price, _weight, _is_sold in cluster)
-        effective_weighted_samples = [(price, weight) for price, weight, _sold in cluster]
-        total_weight = sum(weight for _price, weight, _sold in cluster)
+        cluster_weight = sum(weight for _price, weight, _sold in candidate_cluster)
+        if full_total_weight > 0 and cluster_weight >= full_total_weight * 0.60:
+            use_cluster = candidate_cluster
+    if use_cluster is None:
+        effective_prices = sorted(price for price, _is_sold, _weight in valid_samples)
+        effective_weighted_samples = [(price, weight) for price, _is_sold, weight in valid_samples]
         clean_average = round(
-            sum(price * weight for price, weight, _sold in cluster) / (total_weight or 1.0)
+            sum(price * weight for price, _is_sold, weight in valid_samples)
+            / (full_total_weight or 1.0)
+        )
+    else:
+        effective_prices = sorted(price for price, _weight, _is_sold in use_cluster)
+        effective_weighted_samples = [(price, weight) for price, weight, _sold in use_cluster]
+        cluster_total_weight = sum(weight for _price, weight, _sold in use_cluster)
+        clean_average = round(
+            sum(price * weight for price, weight, _sold in use_cluster)
+            / (cluster_total_weight or 1.0)
         )
 
     effective_counter = Counter(effective_prices)

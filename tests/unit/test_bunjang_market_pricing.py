@@ -150,8 +150,8 @@ def test_live_estimate_filters_ads_and_outliers_and_rounds_recommendation() -> N
     assert estimate.median_krw == 30_000
     assert estimate.recommended_krw == 27_000
     assert estimate.recommended_krw % 1_000 == 0
-    assert estimate.min_krw == 20_000
-    assert estimate.max_krw == 40_000
+    assert estimate.min_krw == 10_000
+    assert estimate.max_krw == 50_000
     assert estimate.sold_count == 1
     assert estimate.outlier_count == 1
     assert len(estimate.sample_listings) == 5

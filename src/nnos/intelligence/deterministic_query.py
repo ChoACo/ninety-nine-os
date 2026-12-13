@@ -9,6 +9,39 @@ from nnos.domain.enums import GenderTarget
 from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE, normalize_brand_key
 
 _BRAND_ALIASES = BRAND_ALIAS_TABLE
+_INVALID_STYLE_CODE_TOKENS = frozenset({
+    "N/A",
+    "NA",
+    "NONE",
+    "NULL",
+    "UNKNOWN",
+    "TBD",
+    "FREE",
+    "없음",
+    "미상",
+    "미확인",
+    "확인필요",
+    "확인 필요",
+})
+_SYNTHETIC_STYLE_CODE_RE = re.compile(r"^[A-Z]{2,12}-[A-Z]{2,4}-0{2,3}[1-9]$")
+
+
+def sanitize_style_code(style_code: object, *, brand: str = "") -> str:
+    """Return a real alphanumeric style code, or '' for placeholders like N/A."""
+    raw = re.sub(r"\s+", " ", str(style_code or "")).strip()
+    if not raw:
+        return ""
+    compact = raw.replace(" ", "").upper()
+    if raw.upper() in _INVALID_STYLE_CODE_TOKENS or compact in _INVALID_STYLE_CODE_TOKENS:
+        return ""
+    if len(compact) < 4 or not re.search(r"[0-9]", compact):
+        return ""
+    if _SYNTHETIC_STYLE_CODE_RE.fullmatch(compact):
+        brand_key = re.sub(r"[^A-Z]", "", str(brand or "").upper())
+        prefix = compact.split("-", 1)[0]
+        if not brand_key or prefix == brand_key or prefix in brand_key:
+            return ""
+    return raw
 _MODEL_STOPWORDS = frozenset(
     "남성 여성 키즈 주니어 공용 신발 스니커즈 운동화 자켓 재킷 코트 패딩 다운 "
     "셔츠 티셔츠 바지 팬츠 가방 모자 브랜드 상품 정품 새상품 상태 사이즈 mm cm "
@@ -126,30 +159,31 @@ class DeterministicQueryBuilder:
             GenderTarget.KIDS.value: "키즈",
             GenderTarget.WOMEN.value: "여성",
         }.get(target_value, "")
-        size_value = cls._clean(size)
+        del size  # Never inject exact size strings into search queries; it destroys recall.
         korean_query = " ".join(
-            part for part in (korean_brand, gender_prefix, category, size_value) if part
+            part for part in (korean_brand, gender_prefix, category) if part
         )
         english_query = " ".join(
-            part for part in (english_brand, gender_prefix, category, size_value) if part
+            part for part in (english_brand, gender_prefix, category) if part
         )
-        code = cls._clean(style_code)
-        style_query = " ".join(part for part in (korean_brand or english_brand, code) if part)
-        if not re.search(r"[A-Za-z0-9]", code):
-            style_query = ""
+        code = sanitize_style_code(style_code, brand=canonical_brand)
+        style_query = (
+            " ".join(part for part in (korean_brand or english_brand, code) if part)
+            if code
+            else ""
+        )
         if english_query.casefold() == korean_query.casefold():
             english_query = ""
         model = cls._clean(model_line) or extract_model_line(
             title, brand=canonical_brand, category=core_category
         )
-        model_query = " ".join(part for part in (model, size_value) if part)
         model_korean_query = (
-            " ".join(part for part in (korean_brand, gender_prefix, model_query, category) if part)
+            " ".join(part for part in (korean_brand, gender_prefix, model, category) if part)
             if model
             else ""
         )
         model_english_query = (
-            " ".join(part for part in (english_brand, gender_prefix, model_query, category) if part)
+            " ".join(part for part in (english_brand, gender_prefix, model, category) if part)
             if model and english_brand
             else ""
         )
@@ -162,4 +196,9 @@ class DeterministicQueryBuilder:
         )
 
 
-__all__ = ["DeterministicQueryBuilder", "DeterministicQuerySet", "extract_model_line"]
+__all__ = [
+    "DeterministicQueryBuilder",
+    "DeterministicQuerySet",
+    "extract_model_line",
+    "sanitize_style_code",
+]
