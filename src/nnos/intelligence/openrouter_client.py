@@ -1313,6 +1313,12 @@ class OpenRouterClient:
     def _is_endpoint_unavailable(exc: BaseException) -> bool:
         if isinstance(exc, OpenRouterHttpError) and exc.status_code in {404, 429, 502, 503, 504}:
             return True
+        if (
+            isinstance(exc, OpenRouterHttpError)
+            and exc.status_code == 403
+            and "blocked" in str(exc).casefold()
+        ):
+            return True
         text = str(exc).casefold()
         return any(
             token in text

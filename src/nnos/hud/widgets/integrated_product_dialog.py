@@ -207,9 +207,19 @@ class IntegratedProductDialog(QDialog):
         self.sale_button.clicked.connect(self._record_sale)
         self.reanalyze_button = QPushButton("✨ AI 재분석 · 메타 보강")
         self.reanalyze_button.setToolTip(
-            "사진과 상품 정보를 다시 AI로 분석해 브랜드·카테고리·성별·설명·시세를 보강합니다."
+            "사진과 기존 확정 정보를 유지하며 AI로 메타·설명·시세를 보강합니다."
         )
-        self.reanalyze_button.clicked.connect(self._reanalyze_ai)
+        self.reanalyze_button.clicked.connect(
+            lambda _checked=False: self._reanalyze_ai(force_refresh=False)
+        )
+        self.clean_reanalyze_button = QPushButton("🔄 캐시 무시 재분석 (처음부터)")
+        self.clean_reanalyze_button.setToolTip(
+            "기존 DB·잠금·캐시를 모두 무시하고 사진만으로 "
+            "처음 보는 상품처럼 처음부터 다시 분석합니다."
+        )
+        self.clean_reanalyze_button.clicked.connect(
+            lambda _checked=False: self._reanalyze_ai(force_refresh=True)
+        )
         self._reanalyze_worker: _ReanalyzeWorker | None = None
         self.action_buttons = (
             self.save_button,
@@ -218,13 +228,27 @@ class IntegratedProductDialog(QDialog):
             self.unhide_button,
             self.sale_button,
             self.reanalyze_button,
+            self.clean_reanalyze_button,
         )
-        for index, button in enumerate(self.action_buttons):
+        grid_buttons = (
+            self.save_button,
+            self.push_button,
+            self.hide_button,
+            self.unhide_button,
+            self.sale_button,
+            self.reanalyze_button,
+        )
+        for index, button in enumerate(grid_buttons):
             if button is self.push_button:
                 push_controls = QVBoxLayout()
                 push_controls.addWidget(button)
                 push_controls.addWidget(self.include_photos_checkbox)
                 actions.addLayout(push_controls, index // 3, index % 3)
+            elif button is self.reanalyze_button:
+                ai_controls = QVBoxLayout()
+                ai_controls.addWidget(button)
+                ai_controls.addWidget(self.clean_reanalyze_button)
+                actions.addLayout(ai_controls, index // 3, index % 3)
             else:
                 actions.addWidget(button, index // 3, index % 3)
         root.addLayout(actions)
@@ -237,7 +261,9 @@ class IntegratedProductDialog(QDialog):
         self.include_photos_checkbox.setEnabled(bool(listing and listing.remote_listing_id))
         self.hide_button.setEnabled(bool(listing and listing.remote_listing_id))
         self.unhide_button.setEnabled(bool(listing and listing.remote_listing_id))
-        self.reanalyze_button.setEnabled(self._resolve_reanalyze_runner() is not None)
+        has_ai = self._resolve_reanalyze_runner() is not None
+        self.reanalyze_button.setEnabled(has_ai)
+        self.clean_reanalyze_button.setEnabled(has_ai)
 
     def _bind_status(self) -> None:
         listing = self._listing
@@ -496,17 +522,17 @@ class IntegratedProductDialog(QDialog):
             "",
         )
 
-    def _resolve_reanalyze_runner(self):
+    def _resolve_reanalyze_runner(self, *, force_refresh: bool = False):
         runtime = self._runtime
         if runtime is None:
             return None
         analyze_studio = getattr(runtime, "analyze_studio_skus", None)
         if callable(analyze_studio):
-            return lambda sid: analyze_studio((sid,), force_refresh=True)
+            return lambda sid: analyze_studio((sid,), force_refresh=force_refresh)
         analysis_service = getattr(runtime, "analysis_service", None)
         analyze_sku = getattr(analysis_service, "analyze_sku", None)
         if callable(analyze_sku):
-            return lambda sid: analyze_sku(sid, force_refresh=True)
+            return lambda sid: analyze_sku(sid, force_refresh=force_refresh)
         return None
 
     def _reload_form_from_sku(self) -> None:
@@ -531,8 +557,8 @@ class IntegratedProductDialog(QDialog):
         self.description_input.setPlainText(sku.description)
         self._bind_status()
 
-    def _reanalyze_ai(self) -> None:
-        runner = self._resolve_reanalyze_runner()
+    def _reanalyze_ai(self, *, force_refresh: bool = False) -> None:
+        runner = self._resolve_reanalyze_runner(force_refresh=force_refresh)
         if runner is None:
             QMessageBox.warning(
                 self,
@@ -540,14 +566,24 @@ class IntegratedProductDialog(QDialog):
                 "AI 분석 서비스가 연결되지 않았습니다.",
             )
             return
-        if not self._confirmed(
-            "AI 재분석 · 메타 보강",
-            "이 상품의 사진과 정보를 AI로 다시 분석해 브랜드·카테고리·성별·설명·시세를 보강할까요?",
-        ):
+        title = (
+            "캐시 무시 재분석 (처음부터)" if force_refresh else "AI 재분석 · 메타 보강"
+        )
+        prompt = (
+            "기존 DB·잠금·캐시를 모두 무시하고 사진만으로 처음 보는 상품처럼 "
+            "처음부터 다시 AI 분석할까요?"
+            if force_refresh
+            else "이 상품의 사진과 정보를 AI로 다시 분석해 "
+            "브랜드·카테고리·성별·설명·시세를 보강할까요?"
+        )
+        if not self._confirmed(title, prompt):
             return
         for button in self.action_buttons:
             button.setEnabled(False)
-        self.reanalyze_button.setText("✨ AI 재분석 중…")
+        if force_refresh:
+            self.clean_reanalyze_button.setText("🔄 캐시 무시 재분석 중…")
+        else:
+            self.reanalyze_button.setText("✨ AI 재분석 중…")
         worker = _ReanalyzeWorker(runner, self._sku_id, self)
         self._reanalyze_worker = worker
         worker.finished_ok.connect(self._on_reanalyze_done)
@@ -556,6 +592,7 @@ class IntegratedProductDialog(QDialog):
 
     def _restore_action_buttons(self) -> None:
         self.reanalyze_button.setText("✨ AI 재분석 · 메타 보강")
+        self.clean_reanalyze_button.setText("🔄 캐시 무시 재분석 (처음부터)")
         has_pid = bool(self._listing and self._listing.remote_listing_id)
         self.save_button.setEnabled(True)
         self.sale_button.setEnabled(True)
@@ -563,7 +600,9 @@ class IntegratedProductDialog(QDialog):
         self.include_photos_checkbox.setEnabled(has_pid)
         self.hide_button.setEnabled(has_pid)
         self.unhide_button.setEnabled(has_pid)
-        self.reanalyze_button.setEnabled(self._resolve_reanalyze_runner() is not None)
+        has_ai = self._resolve_reanalyze_runner() is not None
+        self.reanalyze_button.setEnabled(has_ai)
+        self.clean_reanalyze_button.setEnabled(has_ai)
 
     def _on_reanalyze_done(self) -> None:
         self._reanalyze_worker = None
