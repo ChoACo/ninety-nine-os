@@ -128,7 +128,7 @@ class ProshopEditMixin(ProshopCommonMixin):
         try:
             with self.transport.acquire_session("bunjang_update_price_proshop"):
                 self.transport.ensure_single_tab()
-                page = self._acquire_page()
+                page = self._acquire_role_page("manage", BUNJANG_MANAGE_URL)
                 columns = self._open_proshop_edit_mode(page, ALL_HIDDEN_STATUS_LABEL)
                 if columns is None:
                     raise RuntimeError("숨김상태 전체 프로상점 목록이 비어 있습니다.")
@@ -778,7 +778,7 @@ class ProshopEditMixin(ProshopCommonMixin):
         try:
             with self.transport.acquire_session("bunjang_update_proshop_edit_mode"):
                 self.transport.ensure_single_tab()
-                page = self._acquire_page()
+                page = self._acquire_role_page("manage", BUNJANG_MANAGE_URL)
                 pass_specs = (("all", ALL_HIDDEN_STATUS_LABEL),)
                 for pass_name, status_label in pass_specs:
                     pending = pending_by_pass[pass_name]

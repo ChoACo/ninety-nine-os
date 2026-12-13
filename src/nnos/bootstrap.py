@@ -586,10 +586,16 @@ def build_runtime(
         }
         for channel, url in urls.items():
             for account_id in ("default", "slot2"):
+                owned_hosts = (
+                    ("seller.bunjang.co.kr", "m.bunjang.co.kr")
+                    if channel == ChannelCode.BUNJANG
+                    else ()
+                )
                 transport = WebCDPTransport(
                     channel_name=channel.value,
                     account_id=account_id,
                     target_url=url,
+                    owned_hosts=owned_hosts,
                     profile_root=(
                         storage.app_root / "band" / account_id
                         if channel == ChannelCode.BAND
@@ -597,6 +603,10 @@ def build_runtime(
                     ),
                     forensics_root=storage.forensics_root,
                 )
+                if channel == ChannelCode.BUNJANG:
+                    from nnos.channels.bunjang.selectors import BUNJANG_ROLE_URLS
+
+                    transport.register_role_tabs(BUNJANG_ROLE_URLS)
                 adapter: ChannelAdapter[Any]
                 if channel == ChannelCode.BUNJANG:
                     adapter = BunjangAdapter(

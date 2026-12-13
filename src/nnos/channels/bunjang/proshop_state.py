@@ -265,7 +265,7 @@ class ProshopStateMixin(ProshopCommonMixin):
         try:
             with self.transport.acquire_session("bunjang_manage_batch_mutation"):
                 self.transport.ensure_single_tab()
-                page = self._acquire_page()
+                page = self._acquire_role_page("manage", BUNJANG_MANAGE_URL)
                 if reload_manage_page or not self._is_manage_url(str(page.url)):
                     # Drop any stale edit-mode/filter/page state from the
                     # previous batch before reading the live rows.

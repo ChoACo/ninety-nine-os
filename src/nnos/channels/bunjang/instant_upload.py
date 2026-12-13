@@ -173,13 +173,6 @@ class InstantUploadMixin(ProshopCommonMixin):
             };
 
             res.condition = clickByText([conditionLabel, '사용감 적음']);
-            if (categoryTokens && categoryTokens.length > 0) {
-                for (const tok of categoryTokens) {
-                    if (clickByText([tok])) {
-                        res.category = true;
-                    }
-                }
-            }
             res.shipping = clickByText(
                 freeShipping ? ['배송비 포함', '무료배송'] : ['배송비 별도']
             );
@@ -213,7 +206,25 @@ class InstantUploadMixin(ProshopCommonMixin):
                 "freeShipping": bool(free_shipping),
             },
         )
-        return dict(result) if isinstance(result, Mapping) else {}
+        out = dict(result) if isinstance(result, Mapping) else {}
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        cat_clicked = False
+        click_js = """(tok) => {
+            const els = Array.from(document.querySelectorAll('button, label, li, span'));
+            const hit = els.find(el => (el.innerText || '').trim() === tok);
+            if (hit) { hit.click(); return true; }
+            return false;
+        }"""
+        for tok in category_tokens:
+            try:
+                if evaluate(click_js, tok):
+                    cat_clicked = True
+                    if callable(wait_fn):
+                        wait_fn(200)
+            except Exception:
+                continue
+        out["category"] = cat_clicked
+        return out
 
     def publish_instant(
         self,

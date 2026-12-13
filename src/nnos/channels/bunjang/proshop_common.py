@@ -918,6 +918,19 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
                 if (searchBtn) searchBtn.click();
                 return true;
             }
+            const presets = ['오늘', '3일', '1주일', '1주'];
+            const btns = Array.from(document.querySelectorAll('button, [role="option"]'));
+            for (const label of presets) {
+                const hit = btns.find(b => (b.innerText || '').trim() === label);
+                if (hit) {
+                    hit.click();
+                    const searchBtn = btns.find(
+                        b => /^(검색|조회)$/.test((b.innerText || '').trim())
+                    );
+                    if (searchBtn) searchBtn.click();
+                    return true;
+                }
+            }
             return false;
         }"""
         try:
@@ -1097,8 +1110,7 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
             raise TypeError("CDP 페이지가 검증된 Playwright locator API를 제공하지 않습니다.")
         return raw
 
-    def _acquire_page(self) -> Any:
-        handle = self.transport.acquire_primary_page()
+    def _prepare_page(self, handle: Any) -> Any:
         page = self._raw_page(handle)
         if hasattr(page, "set_default_timeout"):
             page.set_default_timeout(20_000)
@@ -1110,6 +1122,23 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
                 lambda frame: self._handle_blocked_page_url(str(getattr(frame, "url", ""))),
             )
         return page
+
+    def _acquire_page(self) -> Any:
+        handle = self.transport.acquire_primary_page()
+        return self._prepare_page(handle)
+
+    def _acquire_role_page(
+        self,
+        role: str,
+        target_url: str | None = None,
+        *,
+        navigate: bool = False,
+    ) -> Any:
+        acquire_role = getattr(self.transport, "acquire_role_page", None)
+        if callable(acquire_role):
+            handle = acquire_role(role, target_url, navigate=navigate)
+            return self._prepare_page(handle)
+        return self._acquire_page()
 
     def _handle_blocked_page_url(self, url: str) -> None:
         """Surface login redirects and foreign screens instead of retrying blindly."""

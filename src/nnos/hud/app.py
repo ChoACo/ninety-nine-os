@@ -278,7 +278,7 @@ class MissionControlWindow(QMainWindow):
             channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
             bunjang_batch_command=(runtime.publish_bunjang_batch if runtime is not None else None),
             bunjang_instant_command=(
-                runtime.publish_bunjang_instant if runtime is not None else None
+                getattr(runtime, "publish_bunjang_instant", None) if runtime is not None else None
             ),
             hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
             push_bunjang_updates_command=(

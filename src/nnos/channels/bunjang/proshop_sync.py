@@ -175,7 +175,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
         """Read all live rows and metrics from Proshop's current list once."""
         with self.transport.acquire_session("bunjang_sync_proshop_listings"):
             self.transport.ensure_single_tab()
-            page = self._acquire_page()
+            page = self._acquire_role_page("sync", BUNJANG_ORDERING_URL)
             page.goto(BUNJANG_MANAGE_URL)
             self._wait_for_hidden_status_filter(page)
             date_range_all = page.locator(PROSHOP_ALL_DATE_RANGE_SELECTOR)
@@ -325,7 +325,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
             raise ValueError("days는 1 이상의 정수여야 합니다.")
         with self.transport.acquire_session("bunjang_fetch_recent_sold_pids"):
             self.transport.ensure_single_tab()
-            page = self._acquire_page()
+            page = self._acquire_role_page("sync", BUNJANG_ORDERING_URL)
             page.goto(BUNJANG_MANAGE_URL)
             self._wait_for_hidden_status_filter(page)
             self._select_recent_sold_filters(page, days=days)
@@ -392,7 +392,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
 
         with self.transport.acquire_session("bunjang_sync_sold"):
             self.transport.ensure_single_tab()
-            page = self._acquire_page()
+            page = self._acquire_role_page("sync", BUNJANG_ORDERING_URL)
             response_box: list[Any] = []
 
             def capture_orders_response(response: Any) -> None:
@@ -632,7 +632,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
         self._last_sync_sold_stats = {"scanned_pages": 0, "scanned_rows": 0}
         with self.transport.acquire_session("bunjang_fetch_sold_orders"):
             self.transport.ensure_single_tab()
-            page = self._acquire_page()
+            page = self._acquire_role_page("sync", BUNJANG_ORDERING_URL)
             response_box: list[Any] = []
 
             def capture_orders_response(response: Any) -> None:
@@ -912,7 +912,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
         details: dict[str, dict[str, Any]] = {}
         with self.transport.acquire_session("bunjang_fetch_details"):
             self.transport.ensure_single_tab()
-            page = self._acquire_page()
+            page = self._acquire_role_page("sync", BUNJANG_ORDERING_URL)
             page.goto(BUNJANG_MANAGE_URL, wait_until="domcontentloaded")
             total = len(clean_pids)
             for idx, pid in enumerate(clean_pids, start=1):

@@ -2834,9 +2834,22 @@ class StudioWorkspace(QWidget):
             if submit:
                 self.skus_changed.emit(ids)
                 completed = self._studio_repository.count_active_bunjang_listings(ids)
-                self.status_message.emit(
-                    f"{completed}벌 번개 등록 완료 → [상품 통합 관리]로 이동됨"
+                summary = (
+                    result.strip()
+                    if isinstance(result, str) and result.strip()
+                    else f"{completed}벌 번개 등록 완료 → [상품 통합 관리]로 이동됨"
                 )
+                self.status_message.emit(summary)
+                if self.isVisible():
+                    has_failure = "실패/미준비 0벌" not in summary and (
+                        "실패" in summary or "오류" in summary or "Error" in summary
+                    )
+                    if has_failure:
+                        QMessageBox.warning(
+                            self, "번개장터 일괄 등록 결과 (일부 확인 필요)", summary
+                        )
+                    else:
+                        QMessageBox.information(self, "번개장터 일괄 등록 완료", summary)
             else:
                 self.status_message.emit(str(result))
 

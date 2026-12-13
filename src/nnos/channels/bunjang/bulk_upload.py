@@ -150,7 +150,7 @@ class BulkUploadMixin(ProshopCommonMixin):
         try:
             with self.transport.acquire_session("bunjang_publish"):
                 self.transport.ensure_single_tab()
-                page = self._acquire_page()
+                page = self._acquire_role_page("bulk", DEFAULT_BUNJANG_URL)
                 submit_phase = {"value": False}
                 dialog_handler: Any | None = None
                 if hasattr(page, "on"):
