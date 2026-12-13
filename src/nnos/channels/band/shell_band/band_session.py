@@ -53,9 +53,39 @@ class BandSession:
         self.profile = self.root / "chrome-profile"
         self._opener = build_opener(ProxyHandler({}))
         self._profile_key = str(self.profile.resolve(strict=False))
+        self._mode_marker = self.profile / ".nnos_chrome_mode"
         self._last_background: bool | None = _LAST_BACKGROUND_BY_PROFILE.get(
             self._profile_key
         )
+        if self._last_background is None:
+            self._last_background = self._read_persisted_mode()
+
+    def _read_persisted_mode(self) -> bool | None:
+        try:
+            raw = self._mode_marker.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            return None
+        if raw == "background":
+            return True
+        if raw == "foreground":
+            return False
+        return None
+
+    def _write_persisted_mode(self, background: bool) -> None:
+        try:
+            self.profile.mkdir(parents=True, exist_ok=True)
+            self._mode_marker.write_text(
+                "background" if background else "foreground",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _clear_persisted_mode(self) -> None:
+        try:
+            self._mode_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _read(self, port: int, route: str):
         with self._opener.open(f"http://127.0.0.1:{port}{route}", timeout=1) as response:
@@ -118,6 +148,7 @@ class BandSession:
         if not current["connected"]:
             self._last_background = None
             _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
+            self._clear_persisted_mode()
             return
         from playwright.sync_api import sync_playwright
         try:
@@ -140,16 +171,22 @@ class BandSession:
                 time.sleep(0.6)
                 self._last_background = None
                 _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
+                self._clear_persisted_mode()
                 return
             time.sleep(0.1)
         raise RuntimeError("전용 크롬 종료를 확인하지 못했습니다.")
 
     def open(self, *, background: bool = False) -> dict:
         current = self.status()
+        running_background = (
+            self._last_background
+            if self._last_background is not None
+            else self._read_persisted_mode()
+        )
         if (
             current["connected"]
-            and self._last_background is not None
-            and self._last_background != background
+            and running_background is not None
+            and running_background != bool(background)
         ):
             self.close()
             current = self.status()
@@ -172,6 +209,7 @@ class BandSession:
             if result["connected"]:
                 self._last_background = bool(background)
                 _LAST_BACKGROUND_BY_PROFILE[self._profile_key] = bool(background)
+                self._write_persisted_mode(bool(background))
                 return result
             time.sleep(0.2)
         raise RuntimeError("전용 크롬 연결을 확인하지 못했습니다. 밴드 전용 창을 닫고 다시 시도해 주세요.")

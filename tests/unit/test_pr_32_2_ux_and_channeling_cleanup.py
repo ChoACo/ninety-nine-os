@@ -148,8 +148,7 @@ def test_hud_deduplication_sorting_channel_dots_and_studio_handoff(
             b.text() for b in window.inventory_matrix.bunjang_session_tab.findChildren(QPushButton)
         ]
         assert "🔄 번개 리스트 동기화" not in bj_tab_buttons
-        assert "⏮ 처음" in bj_tab_buttons
-        assert "다음 ▶" in bj_tab_buttons
+        assert "📦 통합 재고에서 번장 상품 보기" in bj_tab_buttons
 
         # 4. 가격 · 노출 최적화 has no stale Band tab
         assert window.optimization.subtabs.count() == 1

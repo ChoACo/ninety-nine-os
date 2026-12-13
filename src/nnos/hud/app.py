@@ -333,6 +333,9 @@ class MissionControlWindow(QMainWindow):
         self.settings.bunjang_live_crawl_requested.connect(
             self._run_bunjang_live_crawl
         )
+        self.settings.band_ledger_import_requested.connect(
+            self._run_band_ledger_import
+        )
         self.optimization = OptimizationCenter(
             db,
             diagnose_command=(
@@ -428,6 +431,9 @@ class MissionControlWindow(QMainWindow):
         self.dashboard.sku_open_requested.connect(self._open_registered_product)
         self.dashboard.studio_requested.connect(lambda: self._select_view(1))
         self.inventory_matrix.open_integrated_requested.connect(self._open_registered_product)
+        self.inventory_matrix.open_unified_channel_requested.connect(
+            self._open_unified_inventory_channel
+        )
         self.inventory_matrix.optimization_requested.connect(
             lambda: self._open_workspace_tab(3, 2)
         )
@@ -1234,6 +1240,7 @@ class MissionControlWindow(QMainWindow):
             button.setEnabled(True)
         self.settings.bunjang_recovery_button.setEnabled(True)
         self.settings.bunjang_live_crawl_button.setEnabled(True)
+        self.settings.band_ledger_import_button.setEnabled(True)
         if not succeeded:
             self._bunjang_task_handler = None
             self._bunjang_task_label = ""
@@ -1519,6 +1526,51 @@ class MissionControlWindow(QMainWindow):
             message += f"\n\n새 백업 폴더:\n{backup_dir}"
         QMessageBox.information(self, "번장 프로샵 전체 원장 긁어오기", message)
 
+    def _run_band_ledger_import(self) -> None:
+        runtime = self._runtime
+        if runtime is None or not callable(getattr(runtime, "import_band_30d_ledger", None)):
+            self._show_error("네이버밴드 원장 불러오기 서비스가 연결되지 않았습니다.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "네이버밴드 30일 원장 불러오기",
+            "최근 30일간 네이버밴드 내 게시글·댓글·낙찰 내역을 수집해\n"
+            "OS 원장 상품과 1급 채널 연결을 구축합니다.\n"
+            "(읽기 전용 수집이며 밴드 게시글을 삭제하거나 수정하지 않습니다.)\n\n"
+            "진행할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.settings.band_ledger_import_button.setEnabled(False)
+        self._start_bunjang_task(
+            "네이버밴드 30일 원장 수집 및 연결 중...",
+            runtime.import_band_30d_ledger,
+            self._show_band_ledger_import_result,
+            progress_operation=lambda report: runtime.import_band_30d_ledger(
+                days=30,
+                progress_callback=report,
+            ),
+        )
+
+    def _show_band_ledger_import_result(self, payload: object) -> None:
+        self.settings.band_ledger_import_button.setEnabled(True)
+        result = payload if isinstance(payload, dict) else {}
+        total_posts = int(result.get("total_posts", 0))
+        matched_skus = int(result.get("matched_skus", 0))
+        linked_listings = int(result.get("linked_listings", 0))
+        confirmed_sold = int(result.get("confirmed_sold", 0))
+        bid_candidates = int(result.get("bid_candidates", 0))
+        QMessageBox.information(
+            self,
+            "네이버밴드 30일 원장 불러오기 완료",
+            f"최근 30일 밴드 게시글 {total_posts:,}건을 스캔했습니다.\n"
+            f"• OS 원장 매칭 상품: {matched_skus:,}벌\n"
+            f"• 신규 1급 채널 연결: {linked_listings:,}건\n"
+            f"• 낙찰 확정 감지: {confirmed_sold:,}건 · 입찰 후보: {bid_candidates:,}건",
+        )
+
     def _show_bunjang_list_sync_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
         QMessageBox.information(
@@ -1615,6 +1667,10 @@ class MissionControlWindow(QMainWindow):
             f"우리 상점 브랜드 시세 DB 보강 완료 · "
             f"{int(payload.get('observed_count', 0)):,}건 수집"
         )
+
+    def _open_unified_inventory_channel(self, channel: str) -> None:
+        self._open_workspace_tab(2, 0)
+        self.inventory_matrix.set_channel_filter(channel)
 
     def _open_registered_product(self, sku_id: str) -> None:
         """Navigate to platform management and open the focused product dialog."""

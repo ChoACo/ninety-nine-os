@@ -2793,8 +2793,18 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                         (str(vault_paths[p]), digest)
                         for p, digest in zip(downloaded_images, digests, strict=True)
                     )
+                from nnos.domain.metadata_repair import infer_sku_metadata
+
                 title_brand, title_size = self._parse_title_brand_and_size(title)
-                brand = str(detail.get("brand_name") or "").strip() or title_brand
+                raw_brand = str(detail.get("brand_name") or "").strip() or title_brand
+                inferred = infer_sku_metadata(
+                    title=title,
+                    description=description,
+                    current_brand=raw_brand,
+                    current_size=title_size,
+                    bunjang_category_id=str(detail.get("category_id") or ""),
+                    price_krw=price_krw,
+                )
                 sku_id = repository.import_bunjang_recovery_sku(
                     pid=pid,
                     title=title,
@@ -2803,8 +2813,12 @@ class BunjangServiceMixin(RuntimeServiceMixin):
                     images=image_data,
                     account_id=adapter.account_id,
                     bunjang_hidden=hidden,
-                    brand=brand,
-                    size=title_size,
+                    brand=inferred.brand,
+                    size=inferred.size,
+                    category=inferred.category,
+                    gender_target=inferred.gender_target,
+                    garment_season=inferred.garment_season,
+                    market_tier=inferred.market_tier,
                     bunjang_category_id=str(detail.get("category_id") or ""),
                     bunjang_views=int(raw.get("bunjang_views") or 0),
                     bunjang_likes=(
@@ -2850,4 +2864,90 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "sku_ids": tuple(imported_ids),
             "total_photos": total_photos,
             "empty_photo_count": empty_photo_count,
+        }
+
+    def repair_inventory_metadata(
+        self,
+        sku_ids: Sequence[str] | None = None,
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, int]:
+        """Deterministically repair brand, category, gender, size, season, and 3-tier."""
+        from nnos.domain.metadata_repair import infer_sku_metadata
+
+        repository = SkuRepository(self.db)
+        if sku_ids:
+            targets = [
+                sku
+                for sid in dict.fromkeys(str(s) for s in sku_ids if str(s))
+                if (sku := repository.get_sku(sid)) is not None
+            ]
+        else:
+            targets = [
+                sku
+                for state in SkuState
+                if state != SkuState.LIQUIDATED
+                for sku in repository.list_by_state(state)
+            ]
+
+        total = len(targets)
+        updated = 0
+        skipped_locked = 0
+        for index, sku in enumerate(targets, start=1):
+            if progress_callback is not None:
+                progress_callback(
+                    index, total, f"메타 보정 중 ({index}/{total}) · {sku.title[:22]}"
+                )
+            attrs = dict(sku.attributes or {})
+            raw_locked = attrs.get("manual_locked_fields", [])
+            locked = {
+                str(item)
+                for item in (raw_locked if isinstance(raw_locked, list) else [])
+            }
+            inferred = infer_sku_metadata(
+                title=sku.title,
+                description=sku.description,
+                current_brand=sku.brand,
+                current_category=sku.category,
+                current_gender=sku.gender_target,
+                current_size=sku.size,
+                bunjang_category_id=str(attrs.get("bunjang_category_id") or ""),
+                price_krw=sku.base_list_price_krw,
+                attributes=attrs,
+            )
+            changes: dict[str, object] = {}
+            if "brand" not in locked and inferred.brand != sku.brand:
+                changes["brand"] = inferred.brand
+            if "category" not in locked and inferred.category != sku.category:
+                changes["category"] = inferred.category
+            if "gender_target" not in locked and inferred.gender_target != sku.gender_target:
+                changes["gender_target"] = inferred.gender_target
+            if "size" not in locked and inferred.size != sku.size:
+                changes["size"] = inferred.size
+
+            attr_changed = False
+            if str(attrs.get("garment_season") or "").upper() != inferred.garment_season:
+                attrs["garment_season"] = inferred.garment_season
+                attr_changed = True
+            if str(attrs.get("market_tier") or "").upper() != inferred.market_tier:
+                attrs["market_tier"] = inferred.market_tier
+                attr_changed = True
+            if attr_changed:
+                changes["attributes"] = attrs
+
+            if not changes:
+                if locked:
+                    skipped_locked += 1
+                continue
+            repository.update_sku(
+                sku.sku_id,
+                expected_lock_version=sku.lock_version,
+                **changes,
+            )
+            updated += 1
+
+        return {
+            "scanned": total,
+            "updated": updated,
+            "skipped_locked": skipped_locked,
         }

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -34,6 +34,25 @@ from nnos.hud.widgets.image_canvas import load_image_pixmap
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+
+
+class _ReanalyzeWorker(QThread):
+    finished_ok = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    def __init__(self, runner: object, sku_id: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._runner = runner
+        self._sku_id = sku_id
+
+    def run(self) -> None:
+        try:
+            if callable(self._runner):
+                self._runner(self._sku_id)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            return
+        self.finished_ok.emit()
 
 
 class IntegratedProductDialog(QDialog):
@@ -186,16 +205,19 @@ class IntegratedProductDialog(QDialog):
         self.unhide_button.clicked.connect(lambda: self._set_hidden(False))
         self.sale_button = QPushButton("💰 판매 확정 · 실거래가 기록")
         self.sale_button.clicked.connect(self._record_sale)
-        self.delete_button = QPushButton("🗑 번개 원격 삭제")
-        self.delete_button.setProperty("variant", "danger")
-        self.delete_button.clicked.connect(self._delete_remote)
+        self.reanalyze_button = QPushButton("✨ AI 재분석 · 메타 보강")
+        self.reanalyze_button.setToolTip(
+            "사진과 상품 정보를 다시 AI로 분석해 브랜드·카테고리·성별·설명·시세를 보강합니다."
+        )
+        self.reanalyze_button.clicked.connect(self._reanalyze_ai)
+        self._reanalyze_worker: _ReanalyzeWorker | None = None
         self.action_buttons = (
             self.save_button,
             self.push_button,
             self.hide_button,
             self.unhide_button,
             self.sale_button,
-            self.delete_button,
+            self.reanalyze_button,
         )
         for index, button in enumerate(self.action_buttons):
             if button is self.push_button:
@@ -215,7 +237,7 @@ class IntegratedProductDialog(QDialog):
         self.include_photos_checkbox.setEnabled(bool(listing and listing.remote_listing_id))
         self.hide_button.setEnabled(bool(listing and listing.remote_listing_id))
         self.unhide_button.setEnabled(bool(listing and listing.remote_listing_id))
-        self.delete_button.setEnabled(bool(listing and listing.remote_listing_id))
+        self.reanalyze_button.setEnabled(self._resolve_reanalyze_runner() is not None)
 
     def _bind_status(self) -> None:
         listing = self._listing
@@ -474,12 +496,90 @@ class IntegratedProductDialog(QDialog):
             "",
         )
 
-    def _delete_remote(self) -> None:
-        if self._confirmed(
-            "번개 원격 삭제",
-            "원격 상품을 삭제하고 확인된 경우 원장 연결도 정리할까요?",
+    def _resolve_reanalyze_runner(self):
+        runtime = self._runtime
+        if runtime is None:
+            return None
+        analyze_studio = getattr(runtime, "analyze_studio_skus", None)
+        if callable(analyze_studio):
+            return lambda sid: analyze_studio((sid,), force_refresh=True)
+        analysis_service = getattr(runtime, "analysis_service", None)
+        analyze_sku = getattr(analysis_service, "analyze_sku", None)
+        if callable(analyze_sku):
+            return lambda sid: analyze_sku(sid, force_refresh=True)
+        return None
+
+    def _reload_form_from_sku(self) -> None:
+        sku = self._repository.get_sku(self._sku_id)
+        if sku is None:
+            return
+        self._sku = sku
+        self.price_input.setValue(sku.base_list_price_krw)
+        self.title_input.setText(sku.title)
+        self.brand_input.setText(sku.brand)
+        self.model_line_input.setText(str(sku.attributes.get("model_line") or ""))
+        self.style_code_input.setText(str(sku.attributes.get("style_code") or ""))
+        self.category_input.setText(sku.category)
+        gender_index = self.gender_input.findData(sku.gender_target.value)
+        self.gender_input.setCurrentIndex(max(0, gender_index))
+        self.size_input.setText(sku.size)
+        self.condition_input.setText(
+            str(sku.attributes.get("condition") or sku.condition_grade)
+        )
+        self.color_input.setText(sku.color)
+        self.material_input.setText(sku.material)
+        self.description_input.setPlainText(sku.description)
+        self._bind_status()
+
+    def _reanalyze_ai(self) -> None:
+        runner = self._resolve_reanalyze_runner()
+        if runner is None:
+            QMessageBox.warning(
+                self,
+                "AI 재분석 불가",
+                "AI 분석 서비스가 연결되지 않았습니다.",
+            )
+            return
+        if not self._confirmed(
+            "AI 재분석 · 메타 보강",
+            "이 상품의 사진과 정보를 AI로 다시 분석해 브랜드·카테고리·성별·설명·시세를 보강할까요?",
         ):
-            self._run_action("delete_bunjang_remote_and_ledger", [self._sku_id])
+            return
+        for button in self.action_buttons:
+            button.setEnabled(False)
+        self.reanalyze_button.setText("✨ AI 재분석 중…")
+        worker = _ReanalyzeWorker(runner, self._sku_id, self)
+        self._reanalyze_worker = worker
+        worker.finished_ok.connect(self._on_reanalyze_done)
+        worker.failed.connect(self._on_reanalyze_failed)
+        worker.start()
+
+    def _restore_action_buttons(self) -> None:
+        self.reanalyze_button.setText("✨ AI 재분석 · 메타 보강")
+        has_pid = bool(self._listing and self._listing.remote_listing_id)
+        self.save_button.setEnabled(True)
+        self.sale_button.setEnabled(True)
+        self.push_button.setEnabled(has_pid)
+        self.include_photos_checkbox.setEnabled(has_pid)
+        self.hide_button.setEnabled(has_pid)
+        self.unhide_button.setEnabled(has_pid)
+        self.reanalyze_button.setEnabled(self._resolve_reanalyze_runner() is not None)
+
+    def _on_reanalyze_done(self) -> None:
+        self._reanalyze_worker = None
+        self._restore_action_buttons()
+        self._reload_form_from_sku()
+        QMessageBox.information(
+            self,
+            "AI 재분석 완료",
+            "AI 재분석 및 메타데이터 보강이 완료되었습니다.\n"
+            "필요 시 내용을 확인한 뒤 '번개 수정 반영'을 눌러 원격에도 적용하세요.",
+        )
+
+    def _on_reanalyze_failed(self, detail: str) -> None:
+        self._reanalyze_worker = None
+        self._restore_action_buttons()
+        QMessageBox.warning(self, "AI 재분석 실패", detail)
 
 
 __all__ = ["IntegratedProductDialog"]

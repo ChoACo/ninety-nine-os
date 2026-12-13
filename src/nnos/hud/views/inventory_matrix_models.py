@@ -43,7 +43,7 @@ _HEADERS = (
     "동기화",
     "등록일/경과",
     "조회/일평균 · 찜",
-    "채널 추천",
+    "채널 연동",
 )
 
 _SORT_BY_COLUMN = {
@@ -217,9 +217,21 @@ class InventoryTableModel(QAbstractTableModel):
             f"{row.registered_at or '미등록'} "
             f"({row.age_days if row.age_days is not None else '—'}일)",
             self._views_text(row),
-            row.channel_recommendation,
+            self._channel_badge_text(row),
         )
         return values[column]
+
+    @staticmethod
+    def _channel_badge_text(row: InventoryMatrixRow) -> str:
+        badges: list[str] = []
+        if row.bunjang_linked or row.pid:
+            badges.append("⚡번장")
+        if row.band_linked or row.band_only:
+            badges.append("🟢밴드")
+        base = " · ".join(badges) if badges else "미등록"
+        if row.channel_recommendation:
+            return f"{base} ({row.channel_recommendation})"
+        return base
 
     @staticmethod
     def _ai_price_text(row: InventoryMatrixRow) -> str:

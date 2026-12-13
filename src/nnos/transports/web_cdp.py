@@ -984,14 +984,45 @@ class WebCDPTransport:
             self._set_active_handle(handle)
             return handle
 
+    def _chrome_mode_marker(self) -> Path:
+        return self._profile_dir / ".nnos_chrome_mode"
+
+    def _read_persisted_chrome_mode(self) -> bool | None:
+        try:
+            raw = self._chrome_mode_marker().read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            return None
+        if raw == "background":
+            return True
+        if raw == "foreground":
+            return False
+        return None
+
+    def _write_persisted_chrome_mode(self, background: bool) -> None:
+        try:
+            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            self._chrome_mode_marker().write_text(
+                "background" if background else "foreground",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _clear_persisted_chrome_mode(self) -> None:
+        try:
+            self._chrome_mode_marker().unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def open(self, *, background: bool | None = None) -> TransportHealth:
         """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
         use_background = self._background if background is None else bool(background)
         verified = self._probe_verified_endpoint()
+        persisted_mode = self._read_persisted_chrome_mode()
         running_background = (
             self._running_background
             if self._running_background is not None
-            else self._background
+            else (persisted_mode if persisted_mode is not None else self._background)
         )
         if verified is not None and use_background != running_background:
             self.close()
@@ -1034,6 +1065,7 @@ class WebCDPTransport:
         self._last_launch_arguments = tuple(arguments)
         self._chrome_pid = self._launcher.spawn(arguments)
         self._running_background = use_background
+        self._write_persisted_chrome_mode(use_background)
 
         for _ in range(self._open_poll_attempts):
             verified = self._probe_verified_endpoint()
@@ -1230,6 +1262,7 @@ class WebCDPTransport:
         """Flush cookies, send ``Browser.close`` absorbing socket errors, and await lock release."""
         if not self.has_live_or_stale_session():
             self._running_background = None
+            self._clear_persisted_chrome_mode()
             return
         verified = self._probe_verified_endpoint()
         if (
@@ -1239,6 +1272,7 @@ class WebCDPTransport:
             and not self._chrome_process_is_running()
         ):
             self._running_background = None
+            self._clear_persisted_chrome_mode()
             return
 
         handle = self._active_handle
@@ -1285,6 +1319,7 @@ class WebCDPTransport:
                     self._sleep_fn(self._close_settle_sec)
                 self._chrome_pid = None
                 self._running_background = None
+                self._clear_persisted_chrome_mode()
                 return
             self._sleep_fn(self._close_poll_interval_sec)
 
@@ -1305,6 +1340,7 @@ class WebCDPTransport:
                 ):
                     self._chrome_pid = None
                     self._running_background = None
+                    self._clear_persisted_chrome_mode()
                     return
                 self._sleep_fn(self._close_poll_interval_sec)
         if self._chrome_pid is not None and callable(kill):
@@ -1320,6 +1356,7 @@ class WebCDPTransport:
                 ):
                     self._chrome_pid = None
                     self._running_background = None
+                    self._clear_persisted_chrome_mode()
                     return
                 self._sleep_fn(0.1)
 

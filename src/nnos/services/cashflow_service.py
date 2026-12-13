@@ -1907,6 +1907,7 @@ class CashflowServiceMixin(RuntimeServiceMixin):
         for candidate in candidates:
             by_post.setdefault(candidate.post_uid, candidate)
         rows: list[dict[str, Any]] = []
+        matched_post_links: list[tuple[str, str]] = []
         for post in posts:
             signal = evaluate_band_sale_signal(
                 post.comments_summary,
@@ -1914,6 +1915,8 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                 list_price_krw=post.list_price_krw,
             )
             candidate = by_post.get(post.post_uid)
+            if candidate is not None and candidate.sku_id and post.post_uid:
+                matched_post_links.append((candidate.sku_id, post.post_uid))
             rows.append(
                 {
                     "account_id": post.account_id or "default",
@@ -1934,6 +1937,16 @@ class CashflowServiceMixin(RuntimeServiceMixin):
                     "candidate": candidate,
                 }
             )
+        if matched_post_links:
+            try:
+                with self.db.write_transaction() as conn:
+                    conn.executemany(
+                        "UPDATE band_market_posts SET sku_id = ? "
+                        "WHERE post_uid = ? AND COALESCE(sku_id, '') = '';",
+                        matched_post_links,
+                    )
+            except Exception:
+                pass
         order = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
         rows.sort(
             key=lambda row: (
@@ -1962,6 +1975,75 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             "candidates": sum(
                 1 for row in rows if row["status_label"] == "입찰 후보"
             ),
+        }
+
+    def import_band_30d_ledger(
+        self,
+        *,
+        days: int = 30,
+        background: bool | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Import 30-day own Band posts as 1st-class ledger links into channel_listings."""
+        scan = self.scan_band_own_posts_with_matches(
+            days=days,
+            background=background,
+            progress_callback=progress_callback,
+        )
+        rows = scan.get("rows", []) if isinstance(scan, dict) else []
+        listings_repo = ListingRepository(self.db)
+        linked_listings = 0
+        matched_skus: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sku_id = str(row.get("matched_sku_id") or "").strip()
+            post_url = str(row.get("post_url") or "").strip()
+            if not sku_id or not post_url:
+                continue
+            matched_skus.add(sku_id)
+            account_id = str(row.get("account_id") or "default").strip() or "default"
+            existing = [
+                item
+                for item in listings_repo.list_for_sku(sku_id)
+                if item.channel_code == ChannelCode.BAND
+                and (item.remote_url or "").rstrip("/") == post_url.rstrip("/")
+            ]
+            if existing:
+                continue
+            status_label = str(row.get("status_label") or "")
+            list_price = int(row.get("sold_price_krw") or row.get("list_price_krw") or 0)
+            target_status = (
+                ListingStatus.SOLD_HERE
+                if status_label == "낙찰 확정"
+                else ListingStatus.ACTIVE
+            )
+            try:
+                listings_repo.create_listing(
+                    sku_id=sku_id,
+                    channel_code=ChannelCode.BAND,
+                    account_id=account_id,
+                    remote_listing_id=post_url.rsplit("/", 1)[-1] or post_url,
+                    remote_url=post_url,
+                    listed_price_krw=max(0, list_price),
+                    listing_status=target_status,
+                    channel_payload={
+                        "band_status_label": status_label,
+                        "band_posted_at": str(row.get("posted_at") or ""),
+                        "band_comment_count": int(row.get("comment_count") or 0),
+                    },
+                    published_at=str(row.get("posted_at") or "") or None,
+                )
+                linked_listings += 1
+            except Exception:
+                continue
+
+        return {
+            "total_posts": int(scan.get("total", len(rows))),
+            "matched_skus": len(matched_skus),
+            "linked_listings": linked_listings,
+            "confirmed_sold": int(scan.get("confirmed", 0)),
+            "bid_candidates": int(scan.get("candidates", 0)),
         }
 
     def confirm_band_sold_match_candidates(
@@ -2012,6 +2094,18 @@ class CashflowServiceMixin(RuntimeServiceMixin):
             )
             marked.append(sku_id)
             post_url = str(getattr(candidate, "post_url", "") or "")
+            if post_url:
+                try:
+                    with self.db.write_transaction() as conn:
+                        conn.execute(
+                            "UPDATE band_market_posts "
+                            "SET sku_id = ?, is_sold = 1, "
+                            "sold_price_krw = COALESCE(sold_price_krw, ?) "
+                            "WHERE post_url = ?;",
+                            (sku_id, confirmed_price, post_url),
+                        )
+                except Exception:
+                    pass
             for listing in listings.list_for_sku(sku_id):
                 if (listing.channel_code == ChannelCode.BAND
                         and listing.remote_url == post_url

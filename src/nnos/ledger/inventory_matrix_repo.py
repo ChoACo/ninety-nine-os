@@ -41,6 +41,8 @@ class InventoryMatrixRow:
     tags: tuple[str, ...]
     lock_version: int
     band_only: bool = False
+    bunjang_linked: bool = False
+    band_linked: bool = False
     channel_recommendation: str = ""
     channel_recommendation_reason: str = ""
 
@@ -103,6 +105,7 @@ class InventoryMatrixFilters:
     category: str = "ALL"
     age: str = "ALL"
     operating_status: str = "ALL"
+    channel: str = "ALL"
 
 
 PAGE_SIZE = 50
@@ -295,12 +298,21 @@ class InventoryMatrixRepository:
         if captured.tzinfo is None:
             captured = captured.replace(tzinfo=KST)
         today = captured.astimezone(KST).date()
-        clauses = [
-            "l.channel_code = 'bunjang'",
-            "(COALESCE(l.remote_listing_id, '') != '' "
+        bunjang_linked_expr = (
+            "(l.channel_code = 'bunjang' AND ("
+            "COALESCE(l.remote_listing_id, '') != '' "
             "OR l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE') "
-            "OR (s.state = 'SOLD' AND l.listing_id IS NOT NULL))",
-        ]
+            "OR (s.state = 'SOLD' AND l.listing_id IS NOT NULL)))"
+        )
+        channel_mode = str(options.channel or "ALL").upper()
+        if channel_mode == "BUNJANG":
+            clauses = [bunjang_linked_expr]
+        elif channel_mode == "BAND":
+            clauses = ["b.sku_id IS NOT NULL"]
+        elif channel_mode == "UNLINKED":
+            clauses = ["l.listing_id IS NULL", "b.sku_id IS NULL"]
+        else:
+            clauses = [f"({bunjang_linked_expr} OR b.sku_id IS NOT NULL)"]
         if not include_terminal:
             clauses.append("s.state != 'LIQUIDATED'")
         search = options.search.strip()
@@ -451,6 +463,14 @@ class InventoryMatrixRepository:
                        ) AS row_number
                 FROM channel_listings AS l
                 WHERE l.channel_code = 'bunjang'
+            ), band_links AS (
+                SELECT DISTINCT sku_id
+                FROM channel_listings
+                WHERE channel_code = 'band' AND COALESCE(sku_id, '') != ''
+                UNION
+                SELECT DISTINCT sku_id
+                FROM band_market_posts
+                WHERE COALESCE(sku_id, '') != ''
             ), ranked_media AS (
                 SELECT m.sku_id,
                        COALESCE(m.studio_path, m.original_path) AS thumbnail_path,
@@ -464,11 +484,14 @@ class InventoryMatrixRepository:
             SELECT s.sku_id, s.title, s.brand, s.category, s.gender_target, s.size,
                    s.state, s.base_list_price_krw, s.lock_version, s.attributes_json,
                    s.first_listed_at, s.sourced_at,
+                   l.listing_id AS bunjang_listing_id,
                    l.remote_listing_id, l.listed_price_krw, l.listing_status,
                    l.last_synced_at, l.error_detail, l.channel_payload_json, l.published_at,
+                   CASE WHEN b.sku_id IS NOT NULL THEN 1 ELSE 0 END AS has_band_link,
                    m.thumbnail_path
             FROM skus AS s
              LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+             LEFT JOIN band_links AS b ON b.sku_id = s.sku_id
              LEFT JOIN ranked_media AS m ON m.sku_id = s.sku_id AND m.row_number = 1
              WHERE {" AND ".join(clauses)}
               ORDER BY {ordering}
@@ -486,10 +509,19 @@ class InventoryMatrixRepository:
                                  l.updated_at DESC, l.listing_id
                     ) AS row_number
                     FROM channel_listings AS l WHERE l.channel_code = 'bunjang'
+                ), band_links AS (
+                    SELECT DISTINCT sku_id
+                    FROM channel_listings
+                    WHERE channel_code = 'band' AND COALESCE(sku_id, '') != ''
+                    UNION
+                    SELECT DISTINCT sku_id
+                    FROM band_market_posts
+                    WHERE COALESCE(sku_id, '') != ''
                 )
                 SELECT COUNT(*) AS total
                 FROM skus AS s
-                JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+                LEFT JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+                LEFT JOIN band_links AS b ON b.sku_id = s.sku_id
                 WHERE {" AND ".join(clauses)};
             """
             try:
@@ -584,9 +616,68 @@ class InventoryMatrixRepository:
                     tags=tags,
                     lock_version=int(row["lock_version"]),
                     band_only=attributes.get("band_only") is True,
+                    bunjang_linked=bool(row["bunjang_listing_id"] or row["remote_listing_id"]),
+                    band_linked=bool(row["has_band_link"]),
                 )
             )
         return result, total
+
+
+    def summarize_bunjang_hub(self) -> dict[str, int]:
+        """Return live Bunjang channel summary counts for the operations hub."""
+        with self._db.read_connection() as conn:
+            row = conn.execute(
+                """
+                WITH ranked_listing AS (
+                    SELECT l.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY l.sku_id
+                               ORDER BY CASE l.listing_status WHEN 'ACTIVE' THEN 0 ELSE 1 END,
+                                        l.updated_at DESC, l.listing_id
+                           ) AS row_number
+                    FROM channel_listings AS l
+                    WHERE l.channel_code = 'bunjang'
+                )
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN l.listing_status = 'ACTIVE'
+                             AND COALESCE(
+                                 json_extract(s.attributes_json, '$.bunjang_hidden'),
+                                 json_extract(l.channel_payload_json, '$.bunjang_hidden'),
+                                 0
+                             ) = 0
+                             THEN 1 ELSE 0 END) AS visible,
+                    SUM(CASE WHEN l.listing_status = 'DELISTED'
+                             OR COALESCE(
+                                 json_extract(s.attributes_json, '$.bunjang_hidden'),
+                                 json_extract(l.channel_payload_json, '$.bunjang_hidden'),
+                                 0
+                             ) = 1
+                             THEN 1 ELSE 0 END) AS hidden,
+                    SUM(CASE WHEN COALESCE(
+                                 json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0
+                             ) = 1
+                             OR COALESCE(
+                                 json_array_length(
+                                     json_extract(s.attributes_json, '$.bunjang_dirty_fields')
+                                 ), 0
+                             ) > 0
+                             THEN 1 ELSE 0 END) AS dirty
+                FROM skus AS s
+                JOIN ranked_listing AS l ON l.sku_id = s.sku_id AND l.row_number = 1
+                WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
+                  AND (COALESCE(l.remote_listing_id, '') != ''
+                       OR l.listing_status IN ('ACTIVE', 'DELISTED'));
+                """
+            ).fetchone()
+        if row is None:
+            return {"total": 0, "visible": 0, "hidden": 0, "dirty": 0}
+        return {
+            "total": int(row["total"] or 0),
+            "visible": int(row["visible"] or 0),
+            "hidden": int(row["hidden"] or 0),
+            "dirty": int(row["dirty"] or 0),
+        }
 
     def get_band_daily_last_succeeded_at(self) -> str:
         """Return the cashflow HUD's last Band daily-sync success timestamp."""

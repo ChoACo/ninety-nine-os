@@ -61,6 +61,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
     """Inventory matrix screen with debounced filters and worker-backed actions."""
 
     open_integrated_requested = pyqtSignal(str, arguments=())
+    open_unified_channel_requested = pyqtSignal(str, arguments=())
     optimization_requested = pyqtSignal(arguments=())
     skus_changed = pyqtSignal(object, arguments=())
     status_message = pyqtSignal(str, arguments=())
@@ -95,6 +96,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._sort_by = "listed_at"
         self._sort_dir: SortDirection = "DESC"
         self._filter_widgets: dict[str, QComboBox] = {}
+        self._channel_filter = "ALL"
+        self._channel_chip_buttons: dict[str, QPushButton] = {}
         self._damine_only_buttons: list[QPushButton] = []
         self._band_scan_rows: list[dict[str, Any]] = []
         self._band_all_rows: list[dict[str, Any]] = []
@@ -154,6 +157,26 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         root = QVBoxLayout(tab)
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(8)
+
+        channel_bar = QHBoxLayout()
+        channel_bar.setSpacing(6)
+        for code, label in (
+            ("ALL", "전체 채널"),
+            ("BUNJANG", "⚡ 번개장터"),
+            ("BAND", "🟢 네이버밴드"),
+            ("UNLINKED", "미등록"),
+        ):
+            chip = QPushButton(label)
+            chip.setCheckable(True)
+            chip.setChecked(code == "ALL")
+            chip.setProperty("variant", "primary" if code == "ALL" else "subtle")
+            chip.clicked.connect(
+                lambda _checked=False, target=code: self.set_channel_filter(target)
+            )
+            self._channel_chip_buttons[code] = chip
+            channel_bar.addWidget(chip)
+        channel_bar.addStretch(1)
+        root.addLayout(channel_bar)
 
         first_bar = QHBoxLayout()
         self.search = QComboBox()
@@ -280,6 +303,23 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
         self._add_action(actions, "💰 판매 확정", self._run_sale)
+        self.repair_metadata_button = QPushButton("🧹 메타 일괄 보정")
+        self.repair_metadata_button.setToolTip(
+            "브랜드·카테고리·성별·사이즈·시즌·3-Tier를 제목과 상세 정보 기준으로 즉시 보정합니다."
+        )
+        self.repair_metadata_button.clicked.connect(
+            lambda: self._run_repair_metadata(self.model.checked_sku_ids)
+        )
+        actions.addWidget(self.repair_metadata_button)
+        self.ai_reanalyze_button = QPushButton("✨ 선택 AI 재분석")
+        self.ai_reanalyze_button.setToolTip(
+            "선택한 상품의 사진과 정보를 AI로 다시 분석해 메타데이터와 시세를 보강합니다."
+        )
+        self.ai_reanalyze_button.clicked.connect(
+            lambda: self._run_ai_reanalyze(self.model.checked_sku_ids)
+        )
+        self._action_buttons.append(self.ai_reanalyze_button)
+        actions.addWidget(self.ai_reanalyze_button)
         optimization_button = QPushButton("📊 가격·노출 관리")
         optimization_button.clicked.connect(self.optimization_requested.emit)
         actions.addWidget(optimization_button)
@@ -288,121 +328,58 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         return tab
 
     def _build_bunjang_session_tab(self) -> QWidget:
-        """Bunjang-only session that reuses the shared matrix read model."""
+        """Lightweight Bunjang operations summary hub pointing to the single unified inventory."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(4, 8, 4, 4)
-        layout.setSpacing(8)
+        layout.setSpacing(10)
 
-        header_bar = QHBoxLayout()
-        self.bunjang_session_search = QComboBox()
-        self.bunjang_session_search.setEditable(True)
-        self.bunjang_session_search.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.bunjang_session_search.setPlaceholderText(
-            "번개장터 상품명 · 브랜드 · PID 검색"
+        card = QWidget(tab)
+        card.setObjectName("bunjangHubCard")
+        card.setStyleSheet(
+            "#bunjangHubCard { background: #1d1e24; "
+            "border: 1px solid #2f313b; border-radius: 10px; }"
         )
-        search_line = self.bunjang_session_search.lineEdit()
-        if search_line is not None:
-            search_line.setPlaceholderText("번개장터 상품명 · 브랜드 · PID 검색")
-        self._bunjang_session_debounce = QTimer(self)
-        self._bunjang_session_debounce.setSingleShot(True)
-        self._bunjang_session_debounce.setInterval(200)
-        self._bunjang_session_debounce.timeout.connect(self._reload_bunjang_session)
-        if search_line is not None:
-            search_line.textChanged.connect(self._bunjang_session_debounce.start)
-        header_bar.addWidget(self.bunjang_session_search, 1)
-        self.bunjang_session_count_label = QLabel("번개장터 연동 0벌")
-        header_bar.addWidget(self.bunjang_session_count_label)
-        layout.addLayout(header_bar)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(10)
 
-        self.bunjang_session_model = InventoryTableModel(self)
-        self.bunjang_session_proxy = InventorySortProxyModel(self)
-        self.bunjang_session_proxy.setSourceModel(self.bunjang_session_model)
-        self.bunjang_session_proxy.setSortRole(Qt.ItemDataRole.UserRole)
-        self.bunjang_session_table = QTableView()
-        self.bunjang_session_table.setModel(self.bunjang_session_proxy)
-        apply_unified_table_style(self.bunjang_session_table, with_thumbnails=True)
-        self.bunjang_session_table.setSortingEnabled(False)
-        self.bunjang_session_table.setAlternatingRowColors(True)
-        self.bunjang_session_table.setSelectionBehavior(
-            QTableView.SelectionBehavior.SelectRows
-        )
-        self.bunjang_session_table.setSelectionMode(
-            QTableView.SelectionMode.ExtendedSelection
-        )
-        self.bunjang_session_table.doubleClicked.connect(
-            self._open_bunjang_session_dialog
-        )
-        vertical_header = self.bunjang_session_table.verticalHeader()
-        horizontal_header = self.bunjang_session_table.horizontalHeader()
-        if vertical_header is None or horizontal_header is None:
-            raise RuntimeError("번개장터 세션 테이블 헤더를 만들지 못했습니다.")
-        vertical_header.setVisible(False)
-        vertical_header.setDefaultSectionSize(40)
-        horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        horizontal_header.setStretchLastSection(True)
-        horizontal_header.setSectionsClickable(True)
-        horizontal_header.setSortIndicatorShown(True)
-        horizontal_header.setSortIndicator(14, Qt.SortOrder.DescendingOrder)
-        horizontal_header.sectionClicked.connect(self._bunjang_header_section_clicked)
-        for column, width in {
-            0: 42,
-            1: 54,
-            3: 270,
-            7: 136,
-            10: 90,
-            14: 170,
-            15: 180,
-        }.items():
-            self.bunjang_session_table.setColumnWidth(column, width)
-        layout.addWidget(self.bunjang_session_table, 1)
+        title = QLabel("⚡ 번개장터 채널 연동 현황")
+        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f3f4f6;")
+        card_layout.addWidget(title)
 
-        bj_pagination = QHBoxLayout()
-        self.bunjang_first_page_button = QPushButton("⏮ 처음")
-        self.bunjang_first_page_button.clicked.connect(lambda: self._go_to_bunjang_page(1))
-        self.bunjang_prev_page_button = QPushButton("◀ 이전")
-        self.bunjang_prev_page_button.clicked.connect(
-            lambda: self._go_to_bunjang_page(self._bunjang_page - 1)
+        self.bunjang_hub_summary_label = QLabel(
+            "번개장터 운영 요약 불러오는 중…"
         )
-        self.bunjang_page_label = QLabel("0 / 0 페이지 (총 0벌 중 0~0)")
-        self.bunjang_page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.bunjang_next_page_button = QPushButton("다음 ▶")
-        self.bunjang_next_page_button.clicked.connect(
-            lambda: self._go_to_bunjang_page(self._bunjang_page + 1)
-        )
-        self.bunjang_last_page_button = QPushButton("끝 ⏭")
-        self.bunjang_last_page_button.clicked.connect(
-            lambda: self._go_to_bunjang_page(self._bunjang_page_count())
-        )
-        for ctrl in (
-            self.bunjang_first_page_button,
-            self.bunjang_prev_page_button,
-            self.bunjang_page_label,
-            self.bunjang_next_page_button,
-            self.bunjang_last_page_button,
-        ):
-            bj_pagination.addWidget(ctrl, 1 if ctrl is self.bunjang_page_label else 0)
-        layout.addLayout(bj_pagination)
+        self.bunjang_hub_summary_label.setWordWrap(True)
+        self.bunjang_hub_summary_label.setStyleSheet("color: #cbd5e1; font-size: 13px;")
+        card_layout.addWidget(self.bunjang_hub_summary_label)
 
-        actions = QHBoxLayout()
-        for text, callback in (
-            ("📤 선택 번개 수정 반영", self._run_push),
-            ("👁 선택 숨김", lambda ids: self._run_hidden(ids, True)),
-            ("👁‍🗨 선택 숨김 해제", lambda ids: self._run_hidden(ids, False)),
-        ):
-            button = QPushButton(text)
-            button.setProperty(
-                "variant",
-                "danger" if "삭제" in text else "primary" if "반영" in text else "subtle",
-            )
-            button.clicked.connect(
-                lambda _checked=False, action=callback: action(
-                    self.bunjang_session_model.checked_sku_ids
-                )
-            )
-            actions.addWidget(button)
-        actions.addStretch(1)
-        layout.addLayout(actions)
+        guide = QLabel(
+            "모든 채널(번개장터 · 네이버밴드 · 향후 신규 채널)의 재고 목록은 "
+            "'📦 통합 관리 > 전체 재고' 한 곳에서 채널 필터로 통합 관리합니다."
+        )
+        guide.setWordWrap(True)
+        guide.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        card_layout.addWidget(guide)
+
+        btn_row = QHBoxLayout()
+        self.open_bunjang_unified_button = QPushButton("📦 통합 재고에서 번장 상품 보기")
+        self.open_bunjang_unified_button.setProperty("variant", "primary")
+        self.open_bunjang_unified_button.clicked.connect(
+            lambda: self.open_unified_channel_requested.emit("BUNJANG")
+        )
+        btn_row.addWidget(self.open_bunjang_unified_button)
+
+        refresh_btn = QPushButton("🔄 현황 새로고침")
+        refresh_btn.clicked.connect(self._reload_bunjang_session)
+        btn_row.addWidget(refresh_btn)
+        btn_row.addStretch(1)
+        card_layout.addLayout(btn_row)
+
+        layout.addWidget(card)
+        layout.addStretch(1)
+        self._reload_bunjang_session()
         return tab
 
     def _on_session_tab_changed(self, index: int) -> None:
@@ -414,77 +391,17 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         elif current is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
 
-    def _bunjang_page_count(self) -> int:
-        return max(1, (self._bunjang_total_rows + PAGE_SIZE - 1) // PAGE_SIZE)
-
-    def _go_to_bunjang_page(self, page: int) -> None:
-        target = min(max(1, page), self._bunjang_page_count())
-        if target == self._bunjang_page:
-            return
-        self._bunjang_page = target
-        self._reload_bunjang_session()
-
-    def _update_bunjang_pagination(self) -> None:
-        pages = self._bunjang_page_count()
-        total = self._bunjang_total_rows
-        start = (self._bunjang_page - 1) * PAGE_SIZE + 1 if total else 0
-        end = min(self._bunjang_page * PAGE_SIZE, total)
-        self.bunjang_page_label.setText(
-            f"{self._bunjang_page if total else 0} / {pages if total else 0} 페이지 "
-            f"(총 {total:,}벌 중 {start:,}~{end:,})"
-        )
-        self.bunjang_first_page_button.setEnabled(self._bunjang_page > 1 and total > 0)
-        self.bunjang_prev_page_button.setEnabled(self._bunjang_page > 1 and total > 0)
-        self.bunjang_next_page_button.setEnabled(self._bunjang_page < pages and total > 0)
-        self.bunjang_last_page_button.setEnabled(self._bunjang_page < pages and total > 0)
-
-    def _bunjang_header_section_clicked(self, section: int) -> None:
-        sort_by = _SORT_BY_COLUMN.get(section)
-        if sort_by is None:
-            return
-        if sort_by == self._bunjang_sort_by:
-            self._bunjang_sort_dir = "ASC" if self._bunjang_sort_dir == "DESC" else "DESC"
-        else:
-            self._bunjang_sort_by = sort_by
-            self._bunjang_sort_dir = "ASC"
-        self._bunjang_page = 1
-        header = self.bunjang_session_table.horizontalHeader()
-        if header is not None:
-            header.setSortIndicator(
-                section,
-                Qt.SortOrder.AscendingOrder
-                if self._bunjang_sort_dir == "ASC"
-                else Qt.SortOrder.DescendingOrder,
-            )
-        self._reload_bunjang_session()
-
     def _reload_bunjang_session(self) -> None:
-        filters = InventoryMatrixFilters(
-            search=self.bunjang_session_search.currentText().strip(),
-            operating_status="ACTIVE_ONLY",
-        )
         try:
-            rows, total = self._repo.list_page(
-                filters,
-                page=self._bunjang_page,
-                page_size=PAGE_SIZE,
-                sort_by=self._bunjang_sort_by,
-                sort_dir=self._bunjang_sort_dir,
-            )
+            summary = self._repo.summarize_bunjang_hub()
         except Exception as exc:
-            self._bunjang_total_rows = 0
-            self.bunjang_session_model.set_rows([])
-            self._update_bunjang_pagination()
-            self.bunjang_session_count_label.setText(f"번개장터 조회 실패: {exc}")
+            self.bunjang_hub_summary_label.setText(f"번개장터 현황 조회 실패: {exc}")
             return
-        self._bunjang_total_rows = total
-        pages = self._bunjang_page_count()
-        if self._bunjang_page > pages:
-            self._bunjang_page = pages
-        self.bunjang_session_model.set_rows(rows)
-        self._update_bunjang_pagination()
-        self.bunjang_session_count_label.setText(
-            f"번개장터 운영 {total:,}벌 · 현재 페이지 {len(rows):,}벌"
+        self.bunjang_hub_summary_label.setText(
+            f"운영 연동 {summary['total']:,}벌 · "
+            f"판매중 {summary['visible']:,}벌 · "
+            f"숨김 {summary['hidden']:,}벌 · "
+            f"수정 미반영 {summary['dirty']:,}벌"
         )
 
     def _refresh_band_session_after_task(self) -> None:
@@ -553,7 +470,24 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             key: str(widget.currentData() or "ALL") for key, widget in self._filter_widgets.items()
         }
         values["search"] = self.search.currentText().strip()
+        values["channel"] = self._channel_filter
         return InventoryMatrixFilters(**values)
+
+    def set_channel_filter(self, channel: str) -> None:
+        normalized = str(channel or "ALL").upper()
+        if normalized not in self._channel_chip_buttons:
+            normalized = "ALL"
+        self._channel_filter = normalized
+        for code, chip in self._channel_chip_buttons.items():
+            active = code == normalized
+            chip.setChecked(active)
+            chip.setProperty("variant", "primary" if active else "subtle")
+            style = chip.style()
+            if style is not None:
+                style.unpolish(chip)
+                style.polish(chip)
+        self._page = 1
+        self.reload()
 
     def reload(self, *_args: object) -> None:
         self._initial_load_done = True
@@ -562,6 +496,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             return
         if self.session_tabs.currentWidget() is self.sold_reconcile_tab:
             self._reload_sold_reconcile_tab()
+        self._reload_bunjang_session()
         filters = self._filters()
 
         def load_rows(
@@ -776,7 +711,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.search.setCurrentText("")
         for combo in self._filter_widgets.values():
             combo.setCurrentIndex(0)
-        self.reload()
+        self.set_channel_filter("ALL")
 
     def _filters_changed(self, *_args: object) -> None:
         self._page = 1
@@ -899,12 +834,70 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if source_index.isValid():
             self.open_integrated_requested.emit(self.model.rows[source_index.row()].sku_id)
 
-    def _open_bunjang_session_dialog(self, proxy_index: QModelIndex) -> None:
-        source_index = self.bunjang_session_proxy.mapToSource(proxy_index)
-        if source_index.isValid():
-            self.open_integrated_requested.emit(
-                self.bunjang_session_model.rows[source_index.row()].sku_id
+    def _run_repair_metadata(self, ids: tuple[str, ...]) -> None:
+        command = self._command("repair_inventory_metadata")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "메타 일괄 보정 서비스가 연결되지 않았습니다."
             )
+            return
+        scope_label = f"선택한 {len(ids):,}벌" if ids else "전체 재고"
+        answer = QMessageBox.question(
+            self,
+            "메타 일괄 보정",
+            f"{scope_label}의 브랜드·카테고리·성별·사이즈·시즌·3-Tier를\n"
+            "상품명과 상세 정보 기준으로 즉시 보정할까요?\n"
+            "(수동으로 수정 잠금된 항목은 덮어쓰지 않습니다.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        target_ids = list(ids) if ids else None
+        self._launch(
+            f"{scope_label} 메타 보정 중…",
+            lambda report: command(target_ids, progress_callback=report),
+        )
+
+    def _run_ai_reanalyze(self, ids: tuple[str, ...]) -> None:
+        if not self._selected(ids):
+            return
+        command = self._command("analyze_studio_skus")
+        if command is None:
+            QMessageBox.warning(
+                self, "서비스 미연결", "AI 재분석 서비스가 연결되지 않았습니다."
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "선택 상품 AI 재분석",
+            f"선택한 {len(ids):,}벌의 사진과 정보를 AI로 다시 분석해\n"
+            "브랜드·카테고리·성별·설명·시세를 보강할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
+            applied: list[str] = []
+            failed: list[dict[str, str]] = []
+            for index, sku_id in enumerate(ids, start=1):
+                try:
+                    command((sku_id,), force_refresh=True)
+                    applied.append(sku_id)
+                except Exception as exc:
+                    failed.append({"sku_id": sku_id, "error": str(exc)})
+                report(index, len(ids), f"AI 재분석 ({index}/{len(ids)})")
+            return {
+                "applied_count": len(applied),
+                "failed_count": len(failed),
+                "skipped_count": 0,
+                "changed_sku_ids": applied,
+                "failed": failed,
+            }
+
+        self._launch(f"선택 {len(ids):,}벌 AI 재분석 중…", operation)
 
     def _sync_bunjang_list(self) -> None:
         command = self._command("sync_bunjang_live_listings")
@@ -1199,14 +1192,12 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         task = self._task
         if task is None:
             self.model.close()
-            self.bunjang_session_model.close()
             return True
         if not task.isRunning():
             task.completed.disconnect(self._finish_task)
             self._task = None
             self._task_action = ""
             self.model.close()
-            self.bunjang_session_model.close()
             return True
         if self._task_action != "load":
             return False
@@ -1215,7 +1206,6 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self._task = None
         self._task_action = ""
         self.model.close()
-        self.bunjang_session_model.close()
         return True
 
     def has_running_task(self) -> bool:

@@ -54,6 +54,7 @@ class SettingsView(QWidget):
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
     bunjang_live_crawl_requested = pyqtSignal()
+    band_ledger_import_requested = pyqtSignal()
     studio_settings_saved = pyqtSignal(object, arguments=())
     chrome_background_changed = pyqtSignal(bool)
     db_backup_requested = pyqtSignal(bool)
@@ -312,6 +313,17 @@ class SettingsView(QWidget):
             self.bunjang_live_crawl_requested.emit
         )
         data_layout.addWidget(self.bunjang_live_crawl_button)
+        self.band_ledger_import_button = QPushButton(
+            "🟢 네이버밴드 30일 원장 불러오기 (1급 연결)"
+        )
+        self.band_ledger_import_button.setToolTip(
+            "최근 30일간 내 네이버밴드 게시글과 댓글·낙찰 내역을 읽어와 "
+            "OS 원장과 1:1 채널 연결을 구축합니다."
+        )
+        self.band_ledger_import_button.clicked.connect(
+            self.band_ledger_import_requested.emit
+        )
+        data_layout.addWidget(self.band_ledger_import_button)
         self.bunjang_recovery_button = QPushButton("📥 번개 원장 1:1 불러오기 (로컬 폴더)")
         self.bunjang_recovery_button.setToolTip("기존 번개 사진 복구 폴더를 원장에 1회 연결합니다.")
         self.bunjang_recovery_button.clicked.connect(self._choose_bunjang_recovery_folder)

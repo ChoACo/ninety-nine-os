@@ -232,6 +232,9 @@ class SkuRepository:
         brand: str = "",
         size: str = "Free",
         category: str = "기타",
+        gender_target: GenderTarget = GenderTarget.UNISEX,
+        garment_season: str = "SPRING_FALL",
+        market_tier: str = "MAINSTREAM",
         bunjang_category_id: str = "",
         bunjang_views: int = 0,
         bunjang_likes: int | None = None,
@@ -272,6 +275,8 @@ class SkuRepository:
                 "bunjang_dirty_fields": [],
                 "imported_from_bunjang": True,
                 "bunjang_views": max(0, int(bunjang_views)),
+                "garment_season": str(garment_season or "SPRING_FALL").upper(),
+                "market_tier": str(market_tier or "MAINSTREAM").upper(),
             }
             if bunjang_category_id:
                 attrs["bunjang_category_id"] = str(bunjang_category_id)
@@ -290,6 +295,7 @@ class SkuRepository:
                 brand=brand,
                 size=size or "Free",
                 category=category or "기타",
+                gender_target=gender_target,
                 description=description,
                 base_list_price_krw=price_krw,
                 band_list_price_krw=price_krw,
