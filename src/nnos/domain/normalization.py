@@ -20,6 +20,41 @@ _UNKNOWN_SIZE_VALUES = {
     "one size",
     "onesize",
 }
+_INVALID_BARE_SIZE_TOKENS: frozenset[str] = frozenset({
+    "Y",
+    "YR",
+    "YRS",
+    "YEAR",
+    "YEARS",
+    "MO",
+    "MOS",
+    "MONTH",
+    "MONTHS",
+    "CM",
+    "MM",
+    "INCH",
+    "INCHES",
+    "SIZE",
+    "TAG",
+    "KIDS",
+    "KID",
+    "BOYS",
+    "BOY",
+    "GIRLS",
+    "GIRL",
+    "YOUTH",
+    "JUNIOR",
+    "BABY",
+    "ADULT",
+    "MEN",
+    "WOMEN",
+    "UNISEX",
+    "N/A",
+    "NA",
+    "NONE",
+    "NULL",
+    "UNKNOWN",
+})
 _AUDIENCE_PREFIX_RE = re.compile(
     r"^(?:여주니어|남주니어|주니어|베이비|여아|남아|키즈|아동|유아)\s*", re.I
 )
@@ -600,6 +635,8 @@ def normalize_size(
     raw = re.sub(r"\s+", " ", str(value or "").strip())
     evidence = list(evidence)
     bare_raw = raw.strip("[](){} ").casefold()
+    if bare_raw.upper() in _INVALID_BARE_SIZE_TOKENS:
+        return "Free" if is_size_exempt_category(category) else "확인 필요"
     if is_size_exempt_category(category) and (
         raw.casefold() in _UNKNOWN_SIZE_VALUES or bare_raw in _UNKNOWN_SIZE_VALUES
     ):
@@ -745,6 +782,9 @@ def enforce_size_measurement_evidence(data: Mapping[str, Any]) -> dict[str, Any]
 
     size_source = guarded.get("size_source")
     if not isinstance(size_source, str) or size_source not in size_sources:
+        size_source = "none"
+    raw_size_token = str(guarded.get("size") or "").strip().strip("[](){} ").upper()
+    if raw_size_token in _INVALID_BARE_SIZE_TOKENS:
         size_source = "none"
     guarded["size_source"] = size_source
     if size_source == "none":

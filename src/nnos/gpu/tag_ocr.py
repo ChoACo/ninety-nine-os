@@ -133,7 +133,9 @@ class LocalTagOcrEngine:
             )
         texts: list[str] = []
         try:
-            backend = self._backend or _RapidOcrBackend()
+            if self._backend is None:
+                self._backend = _RapidOcrBackend()
+            backend = self._backend
         except Exception as exc:
             logger.info("RapidOCR runtime unavailable: %s", exc)
             return parse_tag_ocr("")

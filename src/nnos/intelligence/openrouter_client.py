@@ -689,10 +689,13 @@ def _untyped_vision_indices(total: int, limit: int) -> list[int]:
     chosen = {0, middle, total - 1}
     late_start = max(middle + 1, total // 2)
     late_slots = limit - len(chosen)
-    if late_slots > 0 and late_start < total - 1:
-        span = total - 1 - late_start
-        for step in range(1, late_slots + 1):
-            chosen.add(late_start + round(step * span / (late_slots + 1)))
+    late_candidates = list(range(late_start, total - 1))
+    if late_slots > 0 and late_candidates:
+        if len(late_candidates) <= late_slots:
+            chosen.update(late_candidates)
+        else:
+            for idx in _evenly_spaced_indices(len(late_candidates), late_slots):
+                chosen.add(late_candidates[idx])
     for index in _evenly_spaced_indices(total, limit):
         if len(chosen) >= limit:
             break
@@ -1430,6 +1433,7 @@ class OpenRouterClient:
         extra_cache_context: Mapping[str, Any] | str | None = None,
         response_schema: Mapping[str, Any] | None = None,
         force_refresh: bool = False,
+        model_override: str | None = None,
     ) -> OpenRouterCallResult:
         """Execute a role call enforcing ``cache -> acquire_lease -> HTTP -> settle/release``."""
         validated_role = validate_role(role)
@@ -1460,6 +1464,8 @@ class OpenRouterClient:
             combined_extra["caller_context"] = extra_cache_context
         if response_schema is not None:
             combined_extra["response_schema"] = schema
+        if model_override:
+            combined_extra["model_override"] = model_override
 
         cache_key = compute_cache_key(
             role=validated_role,
@@ -1558,6 +1564,8 @@ class OpenRouterClient:
             )
             if use_fallback_model:
                 selected_model = resolve_fallback_model(lease.mode)
+            elif model_override and lease.mode != BudgetMode.DEGRADED_80:
+                selected_model = model_override
             else:
                 selected_model = lease.effective_model
 

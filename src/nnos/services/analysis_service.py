@@ -109,6 +109,10 @@ def _run_local_ai(
         time.sleep(0.01)
 
 
+STUDIO_VISION_MAX_IMAGE_COUNT = 6
+CLEAN_REANALYZE_VISION_MODEL = "google/gemini-2.5-flash"
+
+
 class AnalysisServiceMixin(RuntimeServiceMixin):
     bunjang_price_client: BunjangMarketPriceClient | None
     retail_price_provider: RetailPriceProvider | None
@@ -1031,7 +1035,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     for item in originals
                 ]
                 payloads: list[ImagePayload] = []
-                for index in select_vision_image_indices(shot_types):
+                for index in select_vision_image_indices(
+                    shot_types, limit=STUDIO_VISION_MAX_IMAGE_COUNT
+                ):
                     item = originals[index]
                     local = result_by_path.get(str(Path(item.original_path)))
                     payloads.append(
@@ -1111,7 +1117,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         originals = ordered_originals
 
                 shot_types = [item.shot_type.value for item in originals]
-                selected_indices = select_vision_image_indices(shot_types)
+                selected_indices = select_vision_image_indices(
+                    shot_types, limit=STUDIO_VISION_MAX_IMAGE_COUNT
+                )
                 if len(selected_indices) >= 3:
                     from concurrent.futures import ThreadPoolExecutor
 
@@ -1119,7 +1127,9 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         (Path(originals[idx].original_path), originals[idx].shot_type.value)
                         for idx in selected_indices
                     ]
-                    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+                    with ThreadPoolExecutor(
+                        max_workers=min(STUDIO_VISION_MAX_IMAGE_COUNT, len(targets))
+                    ) as pool:
                         payloads = list(
                             pool.map(
                                 lambda pair: ImagePayload.from_file(pair[0], shot_type=pair[1]),
@@ -1143,7 +1153,11 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 ]
 
             vision_cache = VisionCacheRepository(self.db)
-            model_name = NORMAL_ROLE_MODELS["writing"]
+            model_name = (
+                CLEAN_REANALYZE_VISION_MODEL
+                if force_refresh
+                else NORMAL_ROLE_MODELS["writing"]
+            )
             locked_cache_values = {name: locked_values[name] for name in sorted(locked_fields)}
             image_hashes = [payload.sha256_hex for payload in payloads]
             vision_cache_key = vision_cache.make_cache_key(
@@ -1161,21 +1175,20 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                         else ""
                     )
                     + (
-                        " 목택 브랜드를 케어택 제조사/판매원보다 우선하고, "
-                        "목택에 실제 인쇄된 영문/한글 브랜드 글자를 "
-                        "체크 패턴 등 외관보다 절대 우선하세요. "
-                        "목택에 YRS, YR, 13-15Y, 10-12Y, 158-170CM, 140호, 150호, "
-                        "160호, BOYS, GIRLS, "
-                        "YOUTH, JUNIOR, KIDS 등 명확한 아동/주니어 표기가 확인되면 "
-                        "XL/L 같은 성인 문자 표기가 "
-                        "함께 있어도 반드시 gender_target을 KIDS로 판정하세요. "
-                        "155/80A, 160/84A, 165/88A, 170/92A, 175/96A, 180/100A처럼 "
-                        "슬래시가 있는 GB/T 신장/둘레 표기는 성인 사이즈이므로 "
-                        "절대 KIDS로 분류하지 마세요. "
-                        "목택이 찢어지거나 훼손되어 브랜드 글자를 판독할 수 없으면 "
-                        "유명 브랜드를 추측하지 말고 brand를 노브랜드(또는 빈티지)로 반환하세요. "
+                        " 사진에 실제로 보이는 목택·케어택 글자와 의류 실루엣만 근거로 판독하고, "
+                        "프롬프트의 규칙 단어나 사진에 없는 패턴·사이즈·브랜드 문구를 "
+                        "절대 출력에 복사하거나 지어내지 마세요. "
+                        "목택에 실제 인쇄된 영문·한글 브랜드 글자를 케어택 제조사·판매원이나 "
+                        "의류 외관보다 최우선으로 읽으세요. "
+                        "목택·케어택에 연령 숫자나 아동·주니어 전용 표기가 실제로 찍혀 있을 때만 "
+                        "gender_target을 KIDS로 판정하고, 성인 신장/둘레 슬래시(예: 165/88A)나 "
+                        "성인·프리 표기(F, F1, Free, 55, 66 등)는 절대 KIDS로 분류하지 마세요. "
+                        "사이즈(size)는 목택·케어택에 실제 인쇄된 값만 그대로 기록하고, "
+                        "숫자 없는 단위 문자열만 단독 반환하지 마세요. "
+                        "목택이 없거나 훼손되어 브랜드 글자를 전혀 읽을 수 없을 때만 "
+                        "brand를 노브랜드로 반환하세요. "
                         "작은 목택 보조 사이즈를 확인하세요. "
-                        "상품명은 의류 '[사이즈] 브랜드 핵심 디테일/패턴 아이템' 순서로 작성하고 "
+                        "상품명은 의류 '[사이즈] 브랜드 핵심 디테일 아이템' 순서로 작성하고 "
                         "색상은 쓰지 마세요. "
                         "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
                         "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
@@ -1193,10 +1206,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     + str(facts),
                     bucket=analysis_bucket,
                     images=payloads,
+                    max_images=STUDIO_VISION_MAX_IMAGE_COUNT,
                     max_tokens=1_200,
                     sku_id=sku_id,
                     extra_cache_context={"studio_review": True},
                     force_refresh=force_refresh,
+                    model_override=CLEAN_REANALYZE_VISION_MODEL if force_refresh else None,
                 )
                 response_data = response.data
                 usage_id = response.usage_id
