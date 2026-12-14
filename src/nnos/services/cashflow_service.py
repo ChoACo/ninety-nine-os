@@ -1850,6 +1850,24 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
     def update_cashflow_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
 
+    def warm_band_sessions(
+        self,
+        *,
+        accounts: Sequence[str] = ("default",),
+        background: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Pre-warm Naver Band headless Chrome CDP session(s) for this store."""
+        from nnos.channels.band.shell_band.band_session import BandSession
+
+        storage = getattr(self, "storage", None)
+        app_root = getattr(storage, "app_root", None) if storage is not None else None
+        results: dict[str, dict[str, Any]] = {}
+        for account_id in accounts:
+            acc = str(account_id or "default").strip() or "default"
+            session = BandSession(account_id=acc, root=app_root)
+            results[acc] = session.open(background=background)
+        return results
+
     def set_band_comment_permission(
         self, target_label: str, *, background: bool | None = None
     ) -> dict[str, Any]:
@@ -1998,6 +2016,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                 post.comments_summary,
                 comment_count=post.comment_count,
                 list_price_krw=post.list_price_krw,
+                posted_at=str(post.posted_at or ""),
             )
             candidate = by_post.get(post.post_uid)
             if candidate is not None and candidate.sku_id and post.post_uid:
@@ -2032,7 +2051,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                     )
             except Exception:
                 pass
-        order = {"낙찰 확정": 0, "입찰 후보": 1, "진행중": 2}
+        order = {"낙찰 확정": 0, "입찰 후보": 1, "입찰중 (마감전)": 2, "진행중": 3}
         rows.sort(
             key=lambda row: (
                 order.get(str(row["status_label"]), 9),

@@ -97,7 +97,7 @@ def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
 
 
 class _SessionPrewarmTask(QThread):
-    """Open the default Bunjang session and role tabs without blocking HUD startup."""
+    """Open Bunjang role tabs and Naver Band sessions without blocking HUD startup."""
 
     completed = pyqtSignal(bool, str, arguments=())
 
@@ -107,20 +107,55 @@ class _SessionPrewarmTask(QThread):
         parent: QWidget,
         *,
         warm_role_tabs: Callable[[], object] | None = None,
+        warm_band_sessions: Callable[[], object] | None = None,
+        store_label: str = "",
     ) -> None:
         super().__init__(parent)
         self._transport = transport
         self._warm_role_tabs = warm_role_tabs
+        self._warm_band_sessions = warm_band_sessions
+        self._store_label = store_label
 
     def run(self) -> None:
+        prefix = f"[{self._store_label}] " if self._store_label else ""
+        bunjang_ok = False
+        band_ok = False
+        errors: list[str] = []
         try:
             self._transport.open()  # type: ignore[attr-defined]
             if callable(self._warm_role_tabs):
                 self._warm_role_tabs()
+            bunjang_ok = True
         except Exception as exc:
-            self.completed.emit(False, f"번개장터 백그라운드 멀티탭 예열 보류: {exc}")
+            errors.append(f"번개장터: {exc}")
+        if callable(self._warm_band_sessions):
+            try:
+                self._warm_band_sessions()
+                band_ok = True
+            except Exception as exc:
+                errors.append(f"네이버밴드: {exc}")
+        if bunjang_ok and (band_ok or not callable(self._warm_band_sessions)):
+            if callable(self._warm_band_sessions):
+                self.completed.emit(
+                    True,
+                    f"{prefix}번개장터 멀티탭 · 네이버밴드 백그라운드 세션 예열 완료",
+                )
+            else:
+                self.completed.emit(
+                    True,
+                    f"{prefix}번개장터 병렬 멀티탭 백그라운드 예열 완료",
+                )
+        elif bunjang_ok or band_ok:
+            done = "번개장터" if bunjang_ok else "네이버밴드"
+            self.completed.emit(
+                True,
+                f"{prefix}{done} 예열 완료 (일부 보류: {'; '.join(errors)})",
+            )
         else:
-            self.completed.emit(True, "번개장터 병렬 멀티탭 백그라운드 예열 완료")
+            self.completed.emit(
+                False,
+                f"{prefix}백그라운드 세션 예열 보류: {'; '.join(errors)}",
+            )
 
 
 class _RuntimeTask(QThread):
@@ -204,8 +239,12 @@ class MissionControlWindow(QMainWindow):
         prewarm_cdp: bool = False,
         shared_secrets_path: Path | None = None,
         store_profile_id: str = "ninety_nine",
+        window_flags: Qt.WindowType | None = None,
     ) -> None:
-        super().__init__(parent)
+        if window_flags is not None:
+            super().__init__(parent, window_flags)
+        else:
+            super().__init__(parent)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
         self.setMinimumHeight(640)
         self.resize(1440, 820)
@@ -608,7 +647,9 @@ class MissionControlWindow(QMainWindow):
                 if prewarm_cdp:
                     self._prewarm_delay_timer = QTimer(self)
                     self._prewarm_delay_timer.setSingleShot(True)
-                    self._prewarm_delay_timer.setInterval(4_000)
+                    # Stagger Damine prewarm by 5s to avoid startup CPU/disk contention.
+                    delay_ms = 9_000 if self.store_profile_id == "damine" else 4_000
+                    self._prewarm_delay_timer.setInterval(delay_ms)
                     self._prewarm_delay_timer.timeout.connect(
                         lambda t=transport, rt=runtime: self._start_background_bunjang_prewarm(
                             t, rt
@@ -929,10 +970,14 @@ class MissionControlWindow(QMainWindow):
         if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
             return
         warm_cmd = getattr(runtime, "warm_bunjang_role_tabs", None)
+        warm_band_cmd = getattr(runtime, "warm_band_sessions", None)
+        store_label = "다미네옷가게" if self.store_profile_id == "damine" else "나인티나인"
         self._prewarm_thread = _SessionPrewarmTask(
             transport,
             self,
             warm_role_tabs=warm_cmd if callable(warm_cmd) else None,
+            warm_band_sessions=warm_band_cmd if callable(warm_band_cmd) else None,
+            store_label=store_label,
         )
         self._prewarm_thread.completed.connect(self._on_prewarm_completed)
         self._prewarm_thread.start()
@@ -2154,6 +2199,7 @@ class MultiStoreShellWindow(QMainWindow):
         runtime_factory: Callable[..., NnosRuntime] | None = None,
         master_runtime: NnosRuntime | None = None,
         prewarm_cdp: bool = False,
+        eager_init_damine: bool = False,
     ) -> None:
         super().__init__(parent)
         self.master_storage = master_storage or StorageConfig.load()
@@ -2188,6 +2234,11 @@ class MultiStoreShellWindow(QMainWindow):
             "ninety_nine", self.master_storage
         )
         self._mount_store("ninety_nine", ninety_nine_runtime, self.master_storage)
+        if eager_init_damine:
+            try:
+                self._initialize_store("damine")
+            except Exception as exc:
+                logger.warning("다미네옷가게 백그라운드 세션 초기화 보류: %s", exc)
         self.switch_store("ninety_nine")
 
     def _build_store_bar(self) -> QWidget:
@@ -2269,8 +2320,8 @@ class MultiStoreShellWindow(QMainWindow):
             shared_secrets_path=profile.shared_secrets_path,
             prewarm_cdp=self._prewarm_cdp,
             store_profile_id=profile_id,
+            window_flags=Qt.WindowType.Widget,
         )
-        window.setWindowFlags(Qt.WindowType.Widget)
         window.setWindowTitle(_STORE_TITLES[profile_id])
         self.store_stack.addWidget(window)
         self.store_windows[profile_id] = window
@@ -2307,7 +2358,6 @@ class MultiStoreShellWindow(QMainWindow):
             self._initialize_store(profile_id)
         window = self.store_windows[profile_id]
         self.store_stack.setCurrentWidget(window)
-        window.show()
         self._active_profile_id = profile_id
         for pid, button in self.store_buttons.items():
             button.setChecked(pid == profile_id)
@@ -2395,6 +2445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     window = MultiStoreShellWindow(
         master_storage=storage,
         prewarm_cdp=not args.smoke_test,
+        eager_init_damine=not args.smoke_test,
     )
     window.show()
     if args.smoke_test:

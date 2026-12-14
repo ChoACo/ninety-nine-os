@@ -609,12 +609,14 @@ _BAND_UNKNOWN_DATE = "날짜 미상"
 
 def _band_row_is_sale(row: Mapping[str, Any]) -> bool:
     """Return whether a Band row counts as a sale for daily settlement."""
+    if "is_sold" in row and row.get("is_sold") is not None:
+        sold = row.get("is_sold")
+        if isinstance(sold, str):
+            return sold.strip().casefold() in {"1", "true", "yes", "on"}
+        return sold is True or sold == 1
     if str(row.get("status_label") or "") in _BAND_SALE_STATUSES:
         return True
-    sold = row.get("is_sold")
-    if isinstance(sold, str):
-        return sold.strip().casefold() in {"1", "true", "yes", "on"}
-    return sold is True or sold == 1
+    return False
 
 
 def _band_row_date(row: Mapping[str, Any]) -> str:

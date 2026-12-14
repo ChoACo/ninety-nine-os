@@ -82,6 +82,8 @@ class BandLedgerServiceMixin:
             post_status = (
                 "SOLD"
                 if status_label == "낙찰 확정"
+                else "BIDDING"
+                if status_label == "입찰중 (마감전)"
                 else "BID_CANDIDATE"
                 if status_label == "입찰 후보"
                 else "ACTIVE"

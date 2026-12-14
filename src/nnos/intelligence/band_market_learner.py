@@ -243,6 +243,36 @@ def _has_sold_keyword(text: str) -> bool:
     return _contains_any(cleaned, _SOLD_KEYWORDS)
 
 
+BAND_AUCTION_CLOSE_HOUR_KST = 21
+
+
+def is_band_post_before_auction_close(
+    posted_at: str | None,
+    *,
+    now_kst: datetime | None = None,
+    close_hour: int = BAND_AUCTION_CLOSE_HOUR_KST,
+) -> bool:
+    """Return True when ``posted_at`` is today (KST) and before the 21:00 auction close."""
+    raw = str(posted_at or "").strip()
+    if len(raw) < 10:
+        return False
+    posted_date = raw[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", posted_date):
+        return False
+    if now_kst is None:
+        current = datetime.now(KST)
+    elif now_kst.tzinfo is None:
+        current = now_kst.replace(tzinfo=KST)
+    else:
+        current = now_kst.astimezone(KST)
+    today = current.date().isoformat()
+    if posted_date > today:
+        return True
+    if posted_date < today:
+        return False
+    return current.hour < max(0, min(23, int(close_hour)))
+
+
 @dataclass(frozen=True, slots=True)
 class BandSaleSignal:
     """Deterministic bid/winner verdict derived only from BAND comments."""
@@ -259,12 +289,18 @@ def evaluate_band_sale_signal(
     *,
     comment_count: int = 0,
     list_price_krw: int = 0,
+    posted_at: str = "",
+    now_kst: datetime | None = None,
 ) -> BandSaleSignal:
-    """Apply the owner's rule: ``@nick 11`` wins, any comment is a bid.
+    """Apply the owner's rule with 21:00 KST auction-close protection.
 
-    Comment zero always means the post is still running, even when the body
-    contains sold language.  This keeps the two-account own-post scan
-    conservative enough for a human to confirm the final row.
+    * ``@nick 11`` always confirms a winner (``낙찰 확정``, ``is_sold=True``).
+    * Non-mention bid comments on today's post **before 21:00 KST** stay
+      ``입찰중 (마감전)`` with ``is_sold=False`` so live bids never prematurely
+      flip into confirmed sales or daily settlement totals.
+    * Non-mention bid comments after 21:00 KST (or on prior days) become
+      ``입찰 후보`` for owner review.
+    * Comment zero always means the post is still running.
     """
     if isinstance(comments, str):
         cleaned = clean_band_comment_text(comments)
@@ -297,6 +333,14 @@ def evaluate_band_sale_signal(
             else (int(list_price_krw) if int(list_price_krw or 0) > 0 else None)
         )
         last_comment = items[-1] if items else joined[:120]
+        if is_band_post_before_auction_close(posted_at, now_kst=now_kst):
+            return BandSaleSignal(
+                status_label="입찰중 (마감전)",
+                is_sold=False,
+                sold_price_krw=amount,
+                winning_or_last_comment=last_comment,
+                rationale="21:00 마감 전 입찰 진행중 · 마감 후 확정",
+            )
         return BandSaleSignal(
             status_label="입찰 후보",
             is_sold=True,
@@ -765,6 +809,7 @@ def parse_band_posts_html(
             residual = re.sub(r"[\s\W_]+", "", residual)
             if len(residual) <= 6:
                 continue
+        posted_at = _extract_posted_at(card, now=anchor) or _iso(anchor)
         comments = _extract_comments(card)
         comment_text = "\n".join(comments)
         comment_count = _extract_comment_count(card)
@@ -774,6 +819,8 @@ def parse_band_posts_html(
                 comments,
                 comment_count=comment_count,
                 list_price_krw=list_price,
+                posted_at=posted_at,
+                now_kst=anchor,
             )
             sold_price = signal.sold_price_krw
             is_sold = signal.is_sold
@@ -802,7 +849,6 @@ def parse_band_posts_html(
         author_name = _extract_author(card)
         photo_urls = _extract_photo_urls(card)
         feature_tags = _band_feature_tags(body_text)
-        posted_at = _extract_posted_at(card, now=anchor) or _iso(anchor)
         posts.append(
             BandMarketPost(
                 post_uid=post_url,
@@ -1807,7 +1853,9 @@ __all__ = [
     "detect_gender",
     "detect_size",
     "diagnose_unsold_posts",
+    "BAND_AUCTION_CLOSE_HOUR_KST",
     "evaluate_band_sale_signal",
+    "is_band_post_before_auction_close",
     "normalize_size",
     "parse_band_posts_html",
     "parse_posted_at",

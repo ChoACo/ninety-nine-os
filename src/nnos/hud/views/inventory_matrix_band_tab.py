@@ -70,8 +70,10 @@ _BAND_DAILY_HEADERS = (
 
 
 _BAND_STATUS_ORDER = {
-    "게시중": 0,
-    "판매확정": 1,
+    "입찰 후보": 0,
+    "입찰중 (마감전)": 1,
+    "게시중": 2,
+    "판매확정": 3,
 }
 
 class BandSessionTabMixin:
@@ -421,8 +423,33 @@ class BandSessionTabMixin:
             if post.band_pid in seen_pids:
                 continue
             seen_pids.add(post.band_pid)
-            is_sold = post.post_status == "SOLD"
-            status_label = "판매확정" if is_sold else "게시중"
+            raw_status = str(post.post_status or "ACTIVE").strip().upper()
+            is_sold = raw_status == "SOLD"
+            if is_sold:
+                from nnos.intelligence.band_market_learner import (
+                    is_band_post_before_auction_close,
+                )
+
+                has_mention = "@" in str(post.winning_comment or "")
+                has_buyer = bool(str(post.buyer_name or "").strip())
+                url_key = self._band_post_url_key(post.post_url)
+                has_os_sold = url_key in confirmed_sales
+                if (
+                    is_band_post_before_auction_close(post.posted_at)
+                    and not has_mention
+                    and not has_buyer
+                    and not has_os_sold
+                ):
+                    is_sold = False
+                    raw_status = "BIDDING" if int(post.comment_count or 0) > 0 else "ACTIVE"
+            if is_sold:
+                status_label = "판매확정"
+            elif raw_status == "BIDDING":
+                status_label = "입찰중 (마감전)"
+            elif raw_status == "BID_CANDIDATE":
+                status_label = "입찰 후보"
+            else:
+                status_label = "게시중"
             display_price = (
                 post.sold_price_krw
                 if post.sold_price_krw is not None
@@ -495,7 +522,15 @@ class BandSessionTabMixin:
             normalized = self._apply_confirmed_band_sale(row, mappings)
             confirmed = self._is_band_sale_confirmed(normalized)
             normalized["is_sold"] = confirmed
-            normalized["status_label"] = "판매확정" if confirmed else "게시중"
+            if confirmed:
+                normalized["status_label"] = "판매확정"
+            else:
+                existing_label = str(normalized.get("status_label") or "").strip()
+                normalized["status_label"] = (
+                    existing_label
+                    if existing_label in {"입찰중 (마감전)", "입찰 후보", "게시중"}
+                    else "게시중"
+                )
             recent_rows.append(normalized)
         self._band_all_rows = recent_rows
         self._refresh_band_daily_table(self._band_all_rows)
@@ -521,8 +556,16 @@ class BandSessionTabMixin:
         try:
             self.band_sold_table.setRowCount(len(ordered))
             for row_index, row in enumerate(ordered):
-                status = "판매확정" if self._is_band_sale_confirmed(row) else "게시중"
-                permanently_confirmed = status == "판매확정"
+                permanently_confirmed = self._is_band_sale_confirmed(row)
+                if permanently_confirmed:
+                    status = "판매확정"
+                else:
+                    raw_label = str(row.get("status_label") or "").strip()
+                    status = (
+                        raw_label
+                        if raw_label in {"입찰중 (마감전)", "입찰 후보", "게시중"}
+                        else "게시중"
+                    )
                 matched_sku_id = str(row.get("matched_sku_id") or "")
                 matched_sku_title = str(row.get("matched_sku_title") or "")
                 rationale = str(

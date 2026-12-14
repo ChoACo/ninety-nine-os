@@ -222,16 +222,35 @@ class BandLedgerRepository:
                     continue
                 band_pid = post.band_pid or extract_band_pid(url, post.post_uid)
                 existing = conn.execute(
-                    "SELECT post_status, sold_price_krw FROM band_ledger_posts "
+                    "SELECT post_status, sold_price_krw, winning_comment, buyer_name "
+                    "FROM band_ledger_posts "
                     "WHERE band_pid = ? OR post_url = ? LIMIT 1;",
                     (band_pid, url),
                 ).fetchone()
                 status = post.post_status
                 sold_price = post.sold_price_krw
                 if existing is not None and str(existing["post_status"]) == "SOLD":
-                    status = "SOLD"
-                    if sold_price is None and existing["sold_price_krw"] is not None:
-                        sold_price = int(existing["sold_price_krw"])
+                    existing_comment = str(existing["winning_comment"] or "")
+                    existing_buyer = str(existing["buyer_name"] or "").strip()
+                    has_confirmed_sku = bool(
+                        conn.execute(
+                            "SELECT 1 FROM skus WHERE state = 'SOLD' "
+                            "AND (sold_reference_url = ? OR sold_reference_url = ?) LIMIT 1;",
+                            (url, post.post_url),
+                        ).fetchone()
+                    )
+                    # Self-heal premature pre-21:00 BIDDING rows that were previously
+                    # misclassified as SOLD without a @mention or explicit OS SOLD confirmation.
+                    is_premature_unconfirmed = (
+                        status == "BIDDING"
+                        and "@" not in existing_comment
+                        and not existing_buyer
+                        and not has_confirmed_sku
+                    )
+                    if not is_premature_unconfirmed:
+                        status = "SOLD"
+                        if sold_price is None and existing["sold_price_krw"] is not None:
+                            sold_price = int(existing["sold_price_krw"])
                 conn.execute(
                     """
                     INSERT INTO band_ledger_posts (
@@ -373,20 +392,24 @@ class BandLedgerRepository:
             )
             comment_count = max(0, int(row["comment_count"] or 0))
             comments_summary = str(row["comments_summary"] or "")
+            posted_at = str(row["posted_at"] or "")
             signal = evaluate_band_sale_signal(
                 comments_summary,
                 comment_count=comment_count,
                 list_price_krw=list_price,
+                posted_at=posted_at,
             )
-            is_confirmed = str(row["unsold_reason"] or "") == "CONFIRMED_BAND_ONLY" or bool(
-                row["is_sold"]
+            explicit_confirmed = (
+                str(row["unsold_reason"] or "") == "CONFIRMED_BAND_ONLY"
             )
-            if is_confirmed:
+            if explicit_confirmed or signal.status_label == "낙찰 확정":
                 post_status = "SOLD"
-            elif signal.status_label == "낙찰 확정":
-                post_status = "SOLD"
+            elif signal.status_label == "입찰중 (마감전)":
+                post_status = "BIDDING"
             elif signal.status_label == "입찰 후보":
                 post_status = "BID_CANDIDATE"
+            elif bool(row["is_sold"]) and comment_count <= 0:
+                post_status = "SOLD"
             else:
                 post_status = "ACTIVE"
             sold_price = (
