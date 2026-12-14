@@ -101,7 +101,9 @@ class BandLedgerServiceMixin:
         )
         rows = scan.get("rows", []) if isinstance(scan, dict) else []
         band_repo = BandLedgerRepository(self.db)
-        band_repo.backfill_from_band_market_posts(days=max(days, 90))
+        incremental = days <= 7
+        if not incremental:
+            band_repo.backfill_from_band_market_posts(days=max(days, 90))
 
         standalone_posts: list[BandLedgerPost] = []
         for row in rows:
@@ -152,13 +154,18 @@ class BandLedgerServiceMixin:
             )
         if standalone_posts:
             band_repo.upsert_posts(standalone_posts)
-        repaired_meta = band_repo.repair_all_metadata(days=max(days, 90))
+        repaired_meta = (
+            0 if incremental else band_repo.repair_all_metadata(days=max(days, 90))
+        )
 
         backed_up_photos = 0
         storage = getattr(self, "storage", None)
         app_root = getattr(storage, "app_root", None) if storage is not None else None
         if app_root is not None:
-            for post in band_repo.list_posts(days=days):
+            photo_targets = (
+                standalone_posts if incremental else band_repo.list_posts(days=days)
+            )
+            for post in photo_targets:
                 try:
                     saved = band_repo.backup_post_photos(app_root, post)
                     if saved:
@@ -167,6 +174,11 @@ class BandLedgerServiceMixin:
                     continue
 
         link_result = ChannelCrossLinker(self.db).reconcile_band_to_skus(days=days)
+        from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+        band_sold_synced = CoreSyncOrchestrator(self.db).reconcile_band_sold_to_os(
+            grace_days=3
+        )
         return {
             "total_posts": int(scan.get("total", len(rows))),
             "matched_skus": int(link_result.get("linked_1to1", 0)),
@@ -177,7 +189,23 @@ class BandLedgerServiceMixin:
             "backed_up_photos": backed_up_photos,
             "confirmed_sold": int(scan.get("confirmed", 0)),
             "bid_candidates": int(scan.get("candidates", 0)),
+            "band_sold_synced": band_sold_synced,
+            "days": days,
         }
+
+    def import_band_incremental_ledger(
+        self,
+        *,
+        days: int = 3,
+        background: bool | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fast incremental Band ledger sync (default 3 days) with 1:1 cross-link and SOLD sync."""
+        return self.import_band_30d_ledger(
+            days=max(1, int(days)),
+            background=background,
+            progress_callback=progress_callback,
+        )
 
     def confirm_band_sold_match_candidates(
         self,

@@ -50,10 +50,25 @@ def normalized_brand_evidence(brand: object, title: object) -> set[str]:
     return found
 
 
+_SIZE_EQUIVALENCE: dict[str, str] = {
+    "XXXXL": "4XL",
+    "XXXL": "3XL",
+    "XXL": "2XL",
+    "ONESIZE": "FREE",
+    "프리": "FREE",
+    "프리사이즈": "FREE",
+}
+
+
+def canonical_size_token(token: str) -> str:
+    compact = "".join(str(token or "").upper().split())
+    return _SIZE_EQUIVALENCE.get(compact, compact)
+
+
 def _size_evidence(size: object, title: object) -> set[str]:
     values = f"{size or ''} {title or ''}"
     return {
-        "".join(match.group(0).upper().split())
+        canonical_size_token(match.group(0))
         for match in _SIZE_TOKEN_RE.finditer(values)
     }
 

@@ -156,6 +156,29 @@ def score_band_to_sku(post: BandLedgerPost, sku: Sku) -> CrossLinkCandidate | No
             rationale="판매확정 URL 1:1 일치",
         )
 
+    norm_post_title = normalize_exact_match_title(_SAME_DAY_RE.sub(" ", post.title))
+    norm_sku_title = normalize_exact_match_title(_SAME_DAY_RE.sub(" ", sku.title))
+    if not norm_post_title or not norm_sku_title:
+        return None
+
+    # Exact normalized title match (>= 6 chars) takes precedence over inferred metadata
+    # differences (e.g., XXXL vs 3XL or inferred gender/category drift).
+    if len(norm_post_title) >= 6 and norm_post_title == norm_sku_title:
+        post_brands_exact = normalized_brand_evidence(post.brand, post.title)
+        sku_brands_exact = normalized_brand_evidence(sku.brand, sku.title)
+        if not (
+            post_brands_exact
+            and sku_brands_exact
+            and not post_brands_exact.intersection(sku_brands_exact)
+        ):
+            return CrossLinkCandidate(
+                band_pid=post.band_pid,
+                sku_id=sku.sku_id,
+                confidence=0.99,
+                match_status="AUTO_HIGH",
+                rationale="제목 완전 일치 (1:1 교차검증)",
+            )
+
     # Hard conflict guards: category group & gender must never conflict
     post_group = _category_group(post.category, post.title)
     sku_group = _category_group(sku.category, sku.title)
@@ -180,20 +203,6 @@ def score_band_to_sku(post: BandLedgerPost, sku: Sku) -> CrossLinkCandidate | No
         effective_sku_size,
     ):
         return None
-
-    norm_post_title = normalize_exact_match_title(_SAME_DAY_RE.sub(" ", post.title))
-    norm_sku_title = normalize_exact_match_title(_SAME_DAY_RE.sub(" ", sku.title))
-    if not norm_post_title or not norm_sku_title:
-        return None
-
-    if norm_post_title == norm_sku_title:
-        return CrossLinkCandidate(
-            band_pid=post.band_pid,
-            sku_id=sku.sku_id,
-            confidence=0.98,
-            match_status="AUTO_HIGH",
-            rationale="제목 완전 일치 (1:1 교차검증)",
-        )
 
     post_brands = normalized_brand_evidence(post.brand, post.title)
     sku_brands = normalized_brand_evidence(sku.brand, sku.title)

@@ -4057,6 +4057,22 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             summary += " | " + " / ".join(details)
         return summary
 
+    @staticmethod
+    def _parse_band_sold_datetime(raw: str, fallback: datetime) -> datetime:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            return fallback
+        normalized = cleaned.replace(".", "-").replace("/", "-").replace("Z", "+00:00")
+        for candidate in (normalized, normalized[:19], normalized[:10]):
+            try:
+                parsed = datetime.fromisoformat(candidate)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=fallback.tzinfo)
+                return parsed
+            except ValueError:
+                continue
+        return fallback
+
     def list_band_sold_bunjang_cleanup_targets(
         self,
         *,
@@ -4064,9 +4080,39 @@ class BunjangServiceMixin(RuntimeServiceMixin):
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """List Band-sold SKUs still on Bunjang and flag those past the 3-day grace window."""
+        from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+        try:
+            CoreSyncOrchestrator(self.db).reconcile_band_sold_to_os(
+                grace_days=grace_days
+            )
+        except Exception:
+            pass
+
         current_now = now or kst_now()
         repository = SkuRepository(self.db)
         listings = ListingRepository(self.db)
+        band_posted_by_sku: dict[str, str] = {}
+        try:
+            with self.db.read_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT x.sku_id, bp.posted_at
+                    FROM cross_channel_links AS x
+                    JOIN band_ledger_posts AS bp ON bp.band_pid = x.remote_pid
+                    WHERE LOWER(x.channel_code) = 'band'
+                      AND x.match_status != 'UNLINKED'
+                      AND COALESCE(bp.posted_at, '') != '';
+                    """
+                ).fetchall()
+            for row in rows:
+                sid = str(row["sku_id"] or "").strip()
+                pat = str(row["posted_at"] or "").strip()
+                if sid and pat and sid not in band_posted_by_sku:
+                    band_posted_by_sku[sid] = pat
+        except Exception:
+            pass
+
         targets: list[dict[str, Any]] = []
         for sku in repository.list_by_state(SkuState.SOLD):
             if sku.sold_channel != ChannelCode.BAND:
@@ -4083,14 +4129,12 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             if not bj_listings:
                 continue
             sold_raw = str(
-                sku.attributes.get("band_sold_at") or sku.sold_at or ""
+                sku.attributes.get("band_sold_at")
+                or band_posted_by_sku.get(sku.sku_id)
+                or sku.sold_at
+                or ""
             ).strip()
-            try:
-                sold_dt = datetime.fromisoformat(sold_raw)
-                if sold_dt.tzinfo is None:
-                    sold_dt = sold_dt.replace(tzinfo=current_now.tzinfo)
-            except ValueError:
-                sold_dt = current_now
+            sold_dt = self._parse_band_sold_datetime(sold_raw, current_now)
             days_elapsed = max(0.0, (current_now - sold_dt).total_seconds() / 86400.0)
             targets.append(
                 {

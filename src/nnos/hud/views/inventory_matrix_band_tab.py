@@ -1125,7 +1125,7 @@ class BandSessionTabMixin:
         self._start_task(
             _MatrixTask(
                 lambda report: command(
-                    days=30, background=background, progress_callback=report
+                    days=3, background=background, progress_callback=report
                 ),
                 self,
             ),
