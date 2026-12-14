@@ -12,7 +12,8 @@ from typing import Any
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from nnos.ledger.hub_sync_repo import apply_sync_delta
+from nnos.domain.entities import kst_now
+from nnos.ledger.hub_sync_repo import apply_sync_delta, read_local_outbound_changes
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,23 @@ class RemoteHubSyncClient:
 
     def health(self) -> dict[str, Any]:
         return self._request_json("GET", "/health")
+
+    def list_stores(self) -> list[str]:
+        res = self._request_json("GET", "/api/stores")
+        stores = res.get("stores")
+        return [str(s) for s in stores] if isinstance(stores, list) else []
+
+    def rotate_remote_token(self, new_token: str = "") -> dict[str, Any]:
+        """Rotate the 24/7 Hub Bearer token remotely and adopt it immediately."""
+        body: dict[str, Any] = {}
+        cleaned = str(new_token or "").strip()
+        if cleaned:
+            body["new_token"] = cleaned
+        res = self._request_json("POST", "/api/hub/token/rotate", body=body)
+        rotated = str(res.get("token") or "").strip()
+        if rotated:
+            self.api_token = rotated
+        return res
 
     def push_sku(self, store_id: str, sku_payload: dict[str, Any]) -> dict[str, Any]:
         enc_store = quote(store_id, safe="")
@@ -246,7 +264,236 @@ class RemoteHubSseBridge:
                 pass
 
 
+
+
+class WorkstationSyncCoordinator:
+    """Zero-Qt bidirectional real-time sync coordinator for Main PC <-> 24/7 Laptop Hub (PR-95).
+
+    - Pull path: initial delta sync on connect + real-time SSE bridge (``RemoteHubSseBridge``).
+    - Push path: lightweight periodic scanner that pushes locally edited SKUs and newly created
+      media files to the 24/7 Hub without echoing remotely pulled updates back.
+    """
+
+    def __init__(
+        self,
+        client: RemoteHubSyncClient,
+        *,
+        store_dbs: dict[str, Any] | None = None,
+        push_interval_sec: float = 2.5,
+        on_remote_change: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_status_change: Callable[[bool, str], None] | None = None,
+    ) -> None:
+        self._client = client
+        self._lock = threading.RLock()
+        self._store_dbs: dict[str, Any] = dict(store_dbs or {})
+        now_iso = kst_now().isoformat()
+        self._push_cursors: dict[str, str] = {sid: now_iso for sid in self._store_dbs}
+        self._pull_cursors: dict[str, str] = {sid: "" for sid in self._store_dbs}
+        self._pulled_sku_stamps: dict[tuple[str, str], str] = {}
+        self._pushed_media_ids: set[str] = set()
+        self._push_interval_sec = max(0.5, float(push_interval_sec))
+        self._on_remote_change = on_remote_change
+        self._on_status_change = on_status_change
+        self._sse_bridge: RemoteHubSseBridge | None = None
+        self._stop = threading.Event()
+        self._push_thread: threading.Thread | None = None
+
+    @property
+    def client(self) -> RemoteHubSyncClient:
+        return self._client
+
+    @property
+    def is_running(self) -> bool:
+        return self._push_thread is not None and self._push_thread.is_alive()
+
+    def register_store(self, store_id: str, db: Any) -> None:
+        with self._lock:
+            self._store_dbs[store_id] = db
+            self._push_cursors.setdefault(store_id, kst_now().isoformat())
+            self._pull_cursors.setdefault(store_id, "")
+            if self._sse_bridge is not None:
+                self._sse_bridge._store_dbs[store_id] = db
+                self._sse_bridge._cursors.setdefault(store_id, "")
+
+    def update_token(self, new_token: str) -> None:
+        cleaned = str(new_token or "").strip()
+        if not cleaned:
+            return
+        self._client.api_token = cleaned
+        if self._sse_bridge is not None:
+            self._sse_bridge.stop()
+            self._start_sse_bridge()
+
+    def _emit_status(self, connected: bool, detail: str) -> None:
+        if callable(self._on_status_change):
+            try:
+                self._on_status_change(connected, detail)
+            except Exception:
+                pass
+
+    def _start_sse_bridge(self) -> None:
+        with self._lock:
+            dbs_copy = dict(self._store_dbs)
+        bridge = RemoteHubSseBridge(
+            self._client,
+            store_dbs=dbs_copy,
+            on_event=self._handle_sse_event,
+        )
+        self._sse_bridge = bridge
+        bridge.start()
+
+    def _handle_sse_event(self, event_type: str, store_id: str, payload: dict[str, Any]) -> None:
+        if event_type in _SYNC_TRIGGER_EVENTS and store_id:
+            try:
+                self.pull_store_once(store_id)
+            except Exception as exc:
+                logger.debug("Coordinator pull failed (%s): %s", store_id, exc)
+        if callable(self._on_remote_change):
+            try:
+                self._on_remote_change(store_id, event_type, payload)
+            except Exception:
+                pass
+
+    def start(self, *, initial_pull: bool = True) -> None:
+        if self.is_running:
+            return
+        self._stop.clear()
+        self._start_sse_bridge()
+        self._push_thread = threading.Thread(
+            target=self._run_push_loop,
+            kwargs={"initial_pull": initial_pull},
+            name="nnos-workstation-sync",
+            daemon=True,
+        )
+        self._push_thread.start()
+
+    def stop(self, *, timeout_sec: float = 2.0) -> None:
+        self._stop.set()
+        if self._sse_bridge is not None:
+            self._sse_bridge.stop(timeout_sec=timeout_sec)
+            self._sse_bridge = None
+        if self._push_thread is not None and self._push_thread.is_alive():
+            self._push_thread.join(timeout=timeout_sec)
+        self._push_thread = None
+
+    def pull_store_once(self, store_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            db = self._store_dbs.get(store_id)
+            since = self._pull_cursors.get(store_id, "")
+        if db is None:
+            return None
+        delta = self._client.pull_delta(store_id, since=since)
+        applied = apply_sync_delta(db, delta)
+        with self._lock:
+            for sku in delta.get("skus") or ():
+                if isinstance(sku, dict) and sku.get("sku_id") and sku.get("updated_at"):
+                    self._pulled_sku_stamps[(store_id, str(sku["sku_id"]))] = str(
+                        sku["updated_at"]
+                    )
+            server_time = str(delta.get("server_time") or "")
+            if server_time:
+                self._pull_cursors[store_id] = server_time
+        return {
+            "store_id": store_id,
+            "server_time": delta.get("server_time", ""),
+            "applied": applied,
+        }
+
+    def push_store_once(self, store_id: str) -> dict[str, int]:
+        with self._lock:
+            db = self._store_dbs.get(store_id)
+            since = self._push_cursors.get(store_id, "")
+        if db is None:
+            return {"skus": 0, "media": 0}
+
+        changes = read_local_outbound_changes(db, since_iso=since)
+        pushed_skus = 0
+        pushed_media = 0
+        max_ts = since
+
+        for sku in changes.get("skus") or ():
+            sku_id = str(sku.get("sku_id") or "")
+            updated_at = str(sku.get("updated_at") or "")
+            if updated_at > max_ts:
+                max_ts = updated_at
+            with self._lock:
+                pulled_stamp = self._pulled_sku_stamps.get((store_id, sku_id))
+            if pulled_stamp and pulled_stamp == updated_at:
+                continue
+            self._client.push_sku(store_id, sku)
+            pushed_skus += 1
+
+        for media in changes.get("media") or ():
+            media_id = str(media.get("media_id") or "")
+            created_at = str(media.get("created_at") or "")
+            if created_at > max_ts:
+                max_ts = created_at
+            if media_id and media_id in self._pushed_media_ids:
+                continue
+            candidate_path = str(media.get("studio_path") or media.get("original_path") or "")
+            file_path = Path(candidate_path) if candidate_path else None
+            if file_path is None or not file_path.is_file():
+                continue
+            self._client.push_media_file(
+                store_id,
+                sku_id=str(media.get("sku_id") or ""),
+                file_path=file_path,
+                sort_order=int(media.get("sort_order") or 0),
+                shot_type=str(media.get("shot_type") or "FRONT"),
+                media_role=str(media.get("media_role") or "STUDIO_SHADOW"),
+                is_primary=bool(media.get("is_primary", True)),
+                media_id=media_id,
+            )
+            if media_id:
+                self._pushed_media_ids.add(media_id)
+            pushed_media += 1
+
+        if max_ts and max_ts != since:
+            with self._lock:
+                self._push_cursors[store_id] = max_ts
+        return {"skus": pushed_skus, "media": pushed_media}
+
+    def sync_all_now(self) -> dict[str, dict[str, Any]]:
+        """Run one immediate bidirectional Pull + Push pass for every registered store."""
+        with self._lock:
+            store_ids = tuple(self._store_dbs.keys())
+        summary: dict[str, dict[str, Any]] = {}
+        for sid in store_ids:
+            pull_res = self.pull_store_once(sid) or {}
+            push_res = self.push_store_once(sid)
+            summary[sid] = {
+                "pulled": pull_res.get("applied", {}),
+                "pushed": push_res,
+            }
+        self._emit_status(True, "실시간 동기화 중")
+        return summary
+
+    def _run_push_loop(self, *, initial_pull: bool = True) -> None:
+        if initial_pull and not self._stop.is_set():
+            try:
+                self.sync_all_now()
+            except Exception as exc:
+                logger.debug("Initial workstation sync failed: %s", exc)
+                self._emit_status(False, f"연결 대기 ({type(exc).__name__})")
+        while not self._stop.is_set():
+            with self._lock:
+                store_ids = tuple(self._store_dbs.keys())
+            had_error = False
+            for sid in store_ids:
+                if self._stop.is_set():
+                    break
+                try:
+                    self.push_store_once(sid)
+                except Exception as exc:
+                    had_error = True
+                    logger.debug("Outbound push failed for %s: %s", sid, exc)
+            if not had_error:
+                self._emit_status(True, "실시간 동기화 중")
+            self._stop.wait(self._push_interval_sec)
+
+
 __all__ = [
     "RemoteHubSseBridge",
     "RemoteHubSyncClient",
+    "WorkstationSyncCoordinator",
 ]

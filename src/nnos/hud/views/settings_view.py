@@ -34,6 +34,7 @@ from nnos.config.secure_store import SecureStore
 from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
 from nnos.hub.api_server import detect_lan_ipv4
 from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT
+from nnos.hub.sync_client import RemoteHubSyncClient
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
@@ -63,6 +64,8 @@ class SettingsView(QWidget):
 
     status_message = pyqtSignal(str, arguments=())
     api_key_saved = pyqtSignal(str, arguments=())
+    remote_hub_config_changed = pyqtSignal()
+    remote_hub_sync_requested = pyqtSignal()
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
@@ -306,6 +309,67 @@ class SettingsView(QWidget):
         qr_row.addWidget(qr_hint, 1)
         mobile_layout.addLayout(qr_row)
         root.addWidget(mobile_card)
+
+        remote_card = QFrame()
+        remote_card.setObjectName("card")
+        style_surface_card(remote_card)
+        remote_layout = QVBoxLayout(remote_card)
+        remote_header = QHBoxLayout()
+        remote_header.addWidget(QLabel("24시간 원격 서버 (노트북) 실시간 양방향 동기화"), 1)
+        self.remote_hub_status_badge = QLabel("○ 미연결")
+        self.remote_hub_status_badge.setStyleSheet(
+            "color: #9CA3AF; font-weight: 700; font-size: 12px;"
+        )
+        remote_header.addWidget(self.remote_hub_status_badge)
+        remote_layout.addLayout(remote_header)
+
+        self.remote_hub_enabled_checkbox = QCheckBox(
+            "24시간 원격 서버(노트북) 실시간 양방향 동기화 사용 (메인 PC 작업 즉시 반영 + QR 연동)"
+        )
+        self.remote_hub_enabled_checkbox.setChecked(
+            self._secure_store.get("remote_hub_enabled") == "true"
+        )
+        remote_layout.addWidget(self.remote_hub_enabled_checkbox)
+
+        remote_form = QFormLayout()
+        self.remote_hub_url_input = QLineEdit()
+        self.remote_hub_url_input.setPlaceholderText(
+            "예: https://os.ninety-nine-vintage.store 또는 http://192.168.219.105:8799"
+        )
+        stored_remote_url = str(
+            self._secure_store.get("remote_hub_url")
+            or self._secure_store.get("mobile_web_public_url")
+            or ""
+        ).strip()
+        self.remote_hub_url_input.setText(stored_remote_url)
+        remote_form.addRow("원격 서버 주소", self.remote_hub_url_input)
+
+        remote_token_row = QHBoxLayout()
+        self.remote_hub_token_input = QLineEdit()
+        self.remote_hub_token_input.setPlaceholderText("노트북 서버 Mobile Pairing Token 입력")
+        self.remote_hub_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.remote_hub_token_input.setText(
+            str(self._secure_store.get("remote_hub_token") or "").strip()
+        )
+        remote_token_row.addWidget(self.remote_hub_token_input, 1)
+        self.remote_hub_toggle_token_button = QPushButton("보기")
+        self.remote_hub_toggle_token_button.clicked.connect(self._toggle_remote_hub_token)
+        remote_token_row.addWidget(self.remote_hub_toggle_token_button)
+        remote_form.addRow("원격 서버 토큰", remote_token_row)
+        remote_layout.addLayout(remote_form)
+
+        remote_btn_row = QHBoxLayout()
+        self.remote_hub_connect_button = QPushButton("저장 및 즉시 연결")
+        self.remote_hub_connect_button.clicked.connect(self._save_and_connect_remote_hub)
+        remote_btn_row.addWidget(self.remote_hub_connect_button)
+        self.remote_hub_sync_now_button = QPushButton("지금 양방향 동기화")
+        self.remote_hub_sync_now_button.clicked.connect(self._request_remote_hub_sync_now)
+        remote_btn_row.addWidget(self.remote_hub_sync_now_button)
+        self.remote_hub_rotate_token_button = QPushButton("원격 토큰 재발급 (QR 갱신)")
+        self.remote_hub_rotate_token_button.clicked.connect(self._rotate_remote_hub_token)
+        remote_btn_row.addWidget(self.remote_hub_rotate_token_button)
+        remote_layout.addLayout(remote_btn_row)
+        root.addWidget(remote_card)
         self._live_mobile_access_url: str = ""
         self.refresh_mobile_web_card()
 
@@ -813,7 +877,14 @@ class SettingsView(QWidget):
 
     def build_mobile_pairing_url(self) -> str:
         """Return the preferred mobile URL (public domain if configured, else LAN) with token."""
+        remote_on = self._secure_store.get("remote_hub_enabled") == "true"
+        remote_url = str(self._secure_store.get("remote_hub_url") or "").strip().rstrip("/")
+        remote_token = str(self._secure_store.get("remote_hub_token") or "").strip()
         public_url = str(self._secure_store.get("mobile_web_public_url") or "").strip().rstrip("/")
+        if remote_on and (public_url or remote_url):
+            base = public_url or remote_url
+            token = remote_token or str(self._secure_store.get("mobile_web_token") or "").strip()
+            return f"{base}/?token={quote(token, safe='')}" if token else base
         if public_url:
             base = public_url
         elif self._live_mobile_access_url:
@@ -928,6 +999,9 @@ class SettingsView(QWidget):
         self.status_message.emit("모바일 접속 토큰을 클립보드에 복사했습니다.")
 
     def _rotate_mobile_web_token(self) -> None:
+        if self._secure_store.get("remote_hub_enabled") == "true":
+            self._rotate_remote_hub_token()
+            return
         new_token = secrets.token_urlsafe(24)
         try:
             self._secure_store.set("mobile_web_token", new_token)
@@ -937,6 +1011,88 @@ class SettingsView(QWidget):
             )
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def set_remote_hub_status(self, connected: bool, detail: str = "") -> None:
+        if connected:
+            label = f"● {detail}" if detail else "● 실시간 동기화 중"
+            self.remote_hub_status_badge.setText(label)
+            self.remote_hub_status_badge.setStyleSheet(
+                "color: #10B981; font-weight: 700; font-size: 12px;"
+            )
+        else:
+            label = f"○ {detail}" if detail else "○ 미연결"
+            self.remote_hub_status_badge.setText(label)
+            self.remote_hub_status_badge.setStyleSheet(
+                "color: #9CA3AF; font-weight: 700; font-size: 12px;"
+            )
+
+    def _toggle_remote_hub_token(self) -> None:
+        is_hidden = self.remote_hub_token_input.echoMode() == QLineEdit.EchoMode.Password
+        self.remote_hub_token_input.setEchoMode(
+            QLineEdit.EchoMode.Normal if is_hidden else QLineEdit.EchoMode.Password
+        )
+        self.remote_hub_toggle_token_button.setText("숨김" if is_hidden else "보기")
+
+    def _save_and_connect_remote_hub(self) -> None:
+        enabled = self.remote_hub_enabled_checkbox.isChecked()
+        url = self.remote_hub_url_input.text().strip().rstrip("/")
+        token = self.remote_hub_token_input.text().strip()
+        if enabled and (not url or not url.startswith(("http://", "https://"))):
+            self.status_message.emit("원격 서버 주소는 https:// 또는 http://로 시작해야 합니다.")
+            return
+        try:
+            self._secure_store.set("remote_hub_enabled", "true" if enabled else "false")
+            self._secure_store.set("remote_hub_url", url)
+            if token:
+                self._secure_store.set("remote_hub_token", token)
+                self._secure_store.set("mobile_web_token", token)
+            self.refresh_mobile_web_card(api_token=token if enabled and token else "")
+            self.remote_hub_config_changed.emit()
+            if enabled:
+                self.status_message.emit(
+                    f"24시간 원격 서버({url}) 실시간 양방향 동기화를 시작합니다."
+                )
+            else:
+                self.set_remote_hub_status(False, "사용 안 함")
+                self.status_message.emit("24시간 원격 서버 실시간 동기화를 중지했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _request_remote_hub_sync_now(self) -> None:
+        self.remote_hub_sync_requested.emit()
+
+    def _rotate_remote_hub_token(self) -> None:
+        url = (
+            self.remote_hub_url_input.text().strip().rstrip("/")
+            or str(self._secure_store.get("remote_hub_url") or "").strip().rstrip("/")
+            or str(self._secure_store.get("mobile_web_public_url") or "").strip().rstrip("/")
+        )
+        current_token = (
+            self.remote_hub_token_input.text().strip()
+            or str(self._secure_store.get("remote_hub_token") or "").strip()
+        )
+        if not url or not url.startswith(("http://", "https://")):
+            self.status_message.emit("먼저 원격 서버 주소를 입력하고 저장하세요.")
+            return
+        if not current_token:
+            self.status_message.emit("현재 연결된 원격 서버 토큰이 필요합니다.")
+            return
+        try:
+            client = RemoteHubSyncClient(url, current_token, timeout_sec=10.0)
+            res = client.rotate_remote_token()
+            new_token = str(res.get("token") or "").strip()
+            if not new_token:
+                raise RuntimeError("원격 서버가 새 토큰을 반환하지 않았습니다.")
+            self._secure_store.set("remote_hub_token", new_token)
+            self._secure_store.set("mobile_web_token", new_token)
+            self.remote_hub_token_input.setText(new_token)
+            self.refresh_mobile_web_card(api_token=new_token)
+            self.remote_hub_config_changed.emit()
+            self.status_message.emit(
+                "노트북 원격 서버 토큰을 즉시 재발급하고 QR · 페어링 링크를 갱신했습니다."
+            )
+        except Exception as exc:
+            self.status_message.emit(f"원격 토큰 재발급 실패 ({type(exc).__name__}: {exc})")
 
     def _copy_mobile_pairing_url(self) -> None:
         url = self.build_mobile_pairing_url()

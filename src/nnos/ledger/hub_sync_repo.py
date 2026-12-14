@@ -476,8 +476,78 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
     return applied
 
 
+
+
+def read_local_outbound_changes(
+    db: Any,
+    *,
+    since_iso: str = "",
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Read locally modified SKUs (with listings) and media strictly newer than ``since_iso``."""
+    since = str(since_iso or "").strip()
+    cap = max(1, min(500, int(limit)))
+    server_time = kst_now().isoformat()
+
+    with db.read_connection() as conn:
+        sku_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM skus
+                WHERE (? = '' OR updated_at > ?)
+                ORDER BY updated_at ASC
+                LIMIT ?;
+                """,
+                (since, since, cap),
+            ).fetchall()
+        ]
+        for sku in sku_rows:
+            sid = str(sku.get("sku_id") or "")
+            if not sid:
+                sku["listings"] = []
+                continue
+            sku["listings"] = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM channel_listings
+                    WHERE sku_id = ?
+                    ORDER BY updated_at ASC;
+                    """,
+                    (sid,),
+                ).fetchall()
+            ]
+
+        try:
+            media_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT media_id, sku_id, sort_order, shot_type, media_role,
+                           original_path, studio_path, is_primary, created_at
+                    FROM sku_media
+                    WHERE (? = '' OR created_at > ?)
+                    ORDER BY created_at ASC
+                    LIMIT ?;
+                    """,
+                    (since, since, cap),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            media_rows = []
+
+    return {
+        "since": since,
+        "server_time": server_time,
+        "skus": sku_rows,
+        "media": media_rows,
+    }
+
+
 __all__ = [
     "apply_sync_delta",
+    "read_local_outbound_changes",
     "read_sync_delta",
     "register_synced_media",
     "upsert_sku_from_workstation",

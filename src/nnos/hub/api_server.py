@@ -5,12 +5,15 @@ from __future__ import annotations
 import hmac
 import json
 import queue
+import secrets
 import socket
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from nnos.domain.entities import kst_now
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
 
@@ -39,13 +42,44 @@ class HubApiServer:
         host: str = "127.0.0.1",
         port: int = 8799,
         api_token: str = "",
+        on_token_rotated: Callable[[str], None] | None = None,
     ) -> None:
         self._daemon = daemon
         self._host = host
         self._port = int(port)
+        self._token_lock = threading.RLock()
         self._api_token = api_token.strip()
+        self._on_token_rotated = on_token_rotated
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def api_token(self) -> str:
+        with self._token_lock:
+            return self._api_token
+
+    def rotate_token(self, new_token: str | None = None) -> str:
+        """Rotate the live Bearer token atomically without restarting the HTTP server."""
+        candidate = str(new_token or "").strip()
+        if candidate:
+            if len(candidate) < 16:
+                raise ValueError("new_token must be at least 16 characters long")
+            updated = candidate
+        else:
+            updated = secrets.token_urlsafe(24)
+        with self._token_lock:
+            self._api_token = updated
+        if callable(self._on_token_rotated):
+            try:
+                self._on_token_rotated(updated)
+            except Exception:
+                pass
+        self._daemon.publish_event(
+            "token_rotated",
+            "hub",
+            {"rotated_at": kst_now().isoformat()},
+        )
+        return updated
 
     @property
     def server_address(self) -> tuple[str, int]:
@@ -65,7 +99,7 @@ class HubApiServer:
             return self.server_address
 
         daemon = self._daemon
-        expected_token = self._api_token
+        server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -84,6 +118,7 @@ class HubApiServer:
                 self.wfile.write(raw)
 
             def _check_auth(self) -> bool:
+                expected_token = server_ref.api_token
                 if not expected_token:
                     return True
                 header = self.headers.get("Authorization", "")
@@ -507,6 +542,23 @@ class HubApiServer:
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/hub/token/rotate":
+                    try:
+                        updated_token = server_ref.rotate_token(
+                            str(body.get("new_token") or "").strip() or None
+                        )
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "token": updated_token,
+                                "rotated_at": kst_now().isoformat(),
+                            },
+                        )
+                    except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                     return
 

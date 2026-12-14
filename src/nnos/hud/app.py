@@ -43,6 +43,7 @@ from nnos.config.store_profiles import (
 from nnos.domain.entities import KST, kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
 from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT, EmbeddedMobileHubBridge
+from nnos.hub.sync_client import RemoteHubSyncClient, WorkstationSyncCoordinator
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
@@ -1497,6 +1498,7 @@ class MultiStoreShellWindow(QMainWindow):
         self._active_profile_id = "ninety_nine"
         self._hud_opacity_pct = DEFAULT_HUD_OPACITY_PCT
         self._mobile_hub_bridge: EmbeddedMobileHubBridge | None = None
+        self._remote_hub_coordinator: WorkstationSyncCoordinator | None = None
 
         self.setMinimumSize(640, 420)
         self.resize(1280, 800)
@@ -1637,6 +1639,16 @@ class MultiStoreShellWindow(QMainWindow):
         elif profile_id == "damine":
             self.damine_window = window
         self._register_store_with_mobile_hub(profile_id, runtime, window)
+        if hasattr(window, "settings"):
+            if hasattr(window.settings, "remote_hub_config_changed"):
+                window.settings.remote_hub_config_changed.connect(
+                    self._configure_remote_hub_sync
+                )
+            if hasattr(window.settings, "remote_hub_sync_requested"):
+                window.settings.remote_hub_sync_requested.connect(
+                    self._trigger_remote_hub_sync_now
+                )
+        self._register_store_with_remote_hub(profile_id, runtime, window)
 
     def _register_store_with_mobile_hub(
         self,
@@ -1677,6 +1689,106 @@ class MultiStoreShellWindow(QMainWindow):
                 api_token=self._mobile_hub_bridge.api_token,
                 running=self._mobile_hub_bridge.is_running,
             )
+
+    def _register_store_with_remote_hub(
+        self,
+        profile_id: str,
+        runtime: NnosRuntime,
+        window: MissionControlWindow,
+    ) -> None:
+        if not self._prewarm_cdp:
+            return
+        if self._remote_hub_coordinator is not None:
+            self._remote_hub_coordinator.register_store(profile_id, runtime.db)
+            return
+        store_secrets = getattr(window, "secure_store", None)
+        if store_secrets is not None and store_secrets.get("remote_hub_enabled") == "true":
+            self._configure_remote_hub_sync()
+
+    def _configure_remote_hub_sync(self) -> None:
+        """Start, reconfigure, or stop the 24/7 Laptop Hub bidirectional sync coordinator."""
+        if self._remote_hub_coordinator is not None:
+            self._remote_hub_coordinator.stop()
+            self._remote_hub_coordinator = None
+
+        master_win = self.ninety_nine_window or next(iter(self.store_windows.values()), None)
+        store_secrets = getattr(master_win, "secure_store", None) if master_win else None
+        if store_secrets is None or store_secrets.get("remote_hub_enabled") != "true":
+            self._broadcast_remote_hub_status(False, "사용 안 함")
+            return
+
+        url = str(
+            store_secrets.get("remote_hub_url")
+            or store_secrets.get("mobile_web_public_url")
+            or ""
+        ).strip().rstrip("/")
+        token = str(store_secrets.get("remote_hub_token") or "").strip()
+        if not url:
+            self._broadcast_remote_hub_status(False, "주소 미설정")
+            return
+
+        store_dbs = {
+            pid: win.runtime.db
+            for pid, win in self.store_windows.items()
+            if hasattr(win, "runtime") and getattr(win.runtime, "db", None) is not None
+        }
+        client = RemoteHubSyncClient(url, token, timeout_sec=15.0)
+        coordinator = WorkstationSyncCoordinator(
+            client,
+            store_dbs=store_dbs,
+            on_remote_change=self._on_remote_hub_event,
+            on_status_change=lambda ok, msg: QTimer.singleShot(
+                0, lambda: self._broadcast_remote_hub_status(ok, msg)
+            ),
+        )
+        self._remote_hub_coordinator = coordinator
+        coordinator.start(initial_pull=True)
+
+    def _on_remote_hub_event(
+        self,
+        store_id: str,
+        _event_type: str,
+        _payload: dict[str, Any],
+    ) -> None:
+        def _refresh() -> None:
+            win = self.store_windows.get(store_id)
+            if win is None:
+                return
+            refresh_fn = getattr(win, "refresh_all", None) or getattr(
+                win, "_refresh_dashboard", None
+            )
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
+
+        QTimer.singleShot(0, _refresh)
+
+    def _broadcast_remote_hub_status(self, connected: bool, detail: str) -> None:
+        for win in self.store_windows.values():
+            settings_view = getattr(win, "settings", None)
+            if settings_view is not None and hasattr(settings_view, "set_remote_hub_status"):
+                settings_view.set_remote_hub_status(connected, detail)
+
+    def _trigger_remote_hub_sync_now(self) -> None:
+        if self._remote_hub_coordinator is None:
+            self._configure_remote_hub_sync()
+        coord = self._remote_hub_coordinator
+        if coord is None:
+            return
+
+        def _worker() -> None:
+            try:
+                coord.sync_all_now()
+            except Exception as exc:
+                err_msg = f"동기화 오류 ({type(exc).__name__})"
+                QTimer.singleShot(
+                    0,
+                    lambda msg=err_msg: self._broadcast_remote_hub_status(False, msg),
+                )
+
+        threading.Thread(target=_worker, name="nnos-sync-now", daemon=True).start()
 
     def _initialize_store(self, profile_id: str) -> None:
         profile = self.store_profiles[profile_id]
@@ -1891,6 +2003,8 @@ class MultiStoreShellWindow(QMainWindow):
             self._mini_hud_sync_timer.stop()
         if self._mobile_hub_bridge is not None:
             self._mobile_hub_bridge.stop()
+        if self._remote_hub_coordinator is not None:
+            self._remote_hub_coordinator.stop()
         if hasattr(self, "shell_mini_hud"):
             self.shell_mini_hud.hide()
             self.shell_mini_hud.close()

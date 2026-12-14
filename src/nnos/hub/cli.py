@@ -116,12 +116,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     api_token = _resolve_api_token(str(args.token or ""), master_storage)
     runtimes = _build_headless_runtimes(master_storage, profiles)
 
+    def _persist_rotated_token(new_token: str) -> None:
+        try:
+            store = SecureStore(default_secure_store_path(master_storage))
+            store.set(_MOBILE_TOKEN_SECRET_KEY, new_token)
+            print("[Ninety-Nine OS Hub v2.5] Mobile Pairing Token rotated via remote API.")
+        except Exception as exc:
+            print(f"[Ninety-Nine OS Hub v2.5] Failed to persist rotated token: {exc}")
+
     daemon = HeadlessHubDaemon(runtimes=runtimes)
     server = HubApiServer(
         daemon,
         host=args.host,
         port=args.port,
         api_token=api_token,
+        on_token_rotated=_persist_rotated_token,
     )
 
     stop_event = threading.Event()
