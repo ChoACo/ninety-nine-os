@@ -634,6 +634,24 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                     duplicate_count += 1
                     if existing.state == SkuState.LIQUIDATED:
                         liquidated_duplicate_count += 1
+                    elif existing.state in {
+                        SkuState.SOURCED,
+                        SkuState.PHOTOGRAPHED,
+                        SkuState.ANALYZED,
+                    }:
+                        with self.db.write_transaction() as conn:
+                            conn.execute(
+                                """
+                                DELETE FROM channel_listings
+                                WHERE sku_id = ?
+                                  AND listing_status = 'DRAFT'
+                                  AND (
+                                    remote_listing_id IS NULL
+                                    OR remote_listing_id = ''
+                                  );
+                                """,
+                                (existing.sku_id,),
+                            )
                     continue
                 sku_code = f"NN-{uid.upper()}"
                 vault_paths = ingest_paths_to_vault_parallel(photos, self._media_vault_dir())

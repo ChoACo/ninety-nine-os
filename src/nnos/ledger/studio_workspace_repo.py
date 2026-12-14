@@ -203,26 +203,25 @@ class StudioWorkspaceRepository:
                 SELECT s.* FROM skus AS s
                 WHERE s.state IN (?, ?, ?)
                   AND NOT EXISTS (
-                    SELECT 1 FROM channel_listings AS active
-                    WHERE active.sku_id = s.sku_id
-                      AND active.listing_status = 'ACTIVE'
-                  )
-                  AND (
-                    NOT EXISTS (
-                      SELECT 1 FROM channel_listings AS l
-                      WHERE l.sku_id = s.sku_id
-                    )
-                    OR EXISTS (
-                      SELECT 1 FROM channel_listings AS l
-                      WHERE l.sku_id = s.sku_id
-                        AND l.listing_status = 'RECONCILE_REQUIRED'
-                    )
-                    OR EXISTS (
-                      SELECT 1 FROM outbox_jobs AS o
-                      WHERE o.sku_id = s.sku_id
-                        AND o.job_type = 'PUBLISH'
-                        AND o.status = 'RECONCILE_REQUIRED'
-                    )
+                    SELECT 1 FROM channel_listings AS live
+                    WHERE live.sku_id = s.sku_id
+                      AND (
+                        live.listing_status IN ('ACTIVE', 'SOLD_HERE')
+                        OR (
+                          live.listing_status = 'RESERVED'
+                          AND (
+                            (
+                              live.remote_listing_id IS NOT NULL
+                              AND live.remote_listing_id != ''
+                            )
+                            OR EXISTS (
+                              SELECT 1 FROM outbox_jobs AS o
+                              WHERE o.listing_id = live.listing_id
+                                AND o.status IN ('PENDING', 'IN_PROGRESS')
+                            )
+                          )
+                        )
+                      )
                   );
                 """,
                 draft_states,

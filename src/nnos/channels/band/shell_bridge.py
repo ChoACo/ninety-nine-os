@@ -136,8 +136,8 @@ class ShellBandBridge:
             try:
                 sku = skus.get_sku(sku_id)
                 listing_id = str(item.get("listing_id") or "")
-                if sku is None or not listing_id:
-                    raise ValueError("예약된 SKU 또는 밴드 원장 행을 찾을 수 없습니다.")
+                if sku is None:
+                    raise ValueError("예약할 SKU를 원장에서 찾을 수 없습니다.")
                 photos, folder = self._photos_for_sku(
                     sku_id, sku.attributes, listings, staging, skus=skus
                 )
@@ -154,6 +154,11 @@ class ShellBandBridge:
                     catalog_data={
                         "nnos_sku_id": sku_id,
                         "cashflow_listing_id": listing_id,
+                        "cashflow_channel_payload": (
+                            dict(item.get("channel_payload"))
+                            if isinstance(item.get("channel_payload"), dict)
+                            else {}
+                        ),
                     },
                 )
                 if folder is not None:
@@ -201,8 +206,8 @@ class ShellBandBridge:
                         return
                     sku_id = str(job.catalog_data.get("nnos_sku_id") or "")
                     listing_id = str(job.catalog_data.get("cashflow_listing_id") or "")
-                    if not sku_id or not listing_id:
-                        raise RuntimeError("밴드 예약 원장 연결 키를 찾을 수 없습니다.")
+                    if not sku_id:
+                        raise RuntimeError("밴드 예약 원장 연결 SKU 키를 찾을 수 없습니다.")
                     remote_key = str(job.post_key or "").strip()
                     parts = urlsplit(remote_key)
                     remote_url = (
@@ -211,7 +216,7 @@ class ShellBandBridge:
                         and (parts.hostname or "").casefold() in {"band.us", "www.band.us"}
                         else None
                     )
-                    current = listings.get_listing(listing_id)
+                    current = listings.get_listing(listing_id) if listing_id else None
                     if current is not None:
                         listing_fields = {
                             "account_id": job.account_id or current.account_id,
@@ -238,6 +243,26 @@ class ShellBandBridge:
                             )
                         else:
                             listings.update_listing(listing_id, **listing_fields)
+                    else:
+                        base_payload = job.catalog_data.get("cashflow_channel_payload")
+                        merged_payload = {
+                            **(base_payload if isinstance(base_payload, dict) else {}),
+                            "price_krw": int(job.price or 0),
+                            "scheduled_for_kst": str(job.scheduled_at or ""),
+                            "body": str(job.content or ""),
+                            "shell_band": True,
+                            "cashflow_sale": True,
+                        }
+                        listings.create_listing(
+                            sku_id=sku_id,
+                            channel_code=ChannelCode.BAND,
+                            account_id=str(job.account_id or "default"),
+                            listed_price_krw=int(job.price or 0),
+                            listing_status=ListingStatus.RESERVED,
+                            remote_listing_id=remote_key or None,
+                            remote_url=remote_url,
+                            channel_payload=merged_payload,
+                        )
                     posted_at = str(job.scheduled_at)
                     account_id = str(job.account_id or "default")
                     next_slot = "slot2" if account_id == "default" else "default"

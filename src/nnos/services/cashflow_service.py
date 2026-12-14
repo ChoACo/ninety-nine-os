@@ -1530,42 +1530,17 @@ class CashflowService:
                             "band_interval_minutes": interval,
                         },
                     }
-                    unpublished_listing = None
-                    if direct_shell:
-                        unpublished_listing = next(
-                            (
-                                item
-                                for item in listings.list_for_sku(sku.sku_id)
-                                if item.channel_code is ChannelCode.BAND
-                                and item.listing_status
-                                in {ListingStatus.DRAFT, ListingStatus.RESERVED}
-                                and not str(item.remote_listing_id or "").strip()
-                            ),
-                            None,
-                        )
-                    if unpublished_listing is not None:
-                        listing = listings.update_listing(
-                            unpublished_listing.listing_id,
-                            account_id=account_id,
-                            listed_price_krw=price,
-                            remote_listing_id=None,
-                            remote_url=None,
-                            channel_payload=payload,
-                        )
-                    else:
+                    listing_id = ""
+                    if not direct_shell:
                         listing = listings.create_listing(
                             sku_id=sku.sku_id,
                             channel_code=ChannelCode.BAND,
                             account_id=account_id,
                             listed_price_krw=price,
-                            listing_status=(
-                                ListingStatus.DRAFT
-                                if direct_shell
-                                else ListingStatus.RESERVED
-                            ),
+                            listing_status=ListingStatus.RESERVED,
                             channel_payload=payload,
                         )
-                    if not direct_shell:
+                        listing_id = listing.listing_id
                         outbox.enqueue(
                             idempotency_key=(
                                 f"cashflow-band:{mode}:{sku.sku_id}:"
@@ -1594,10 +1569,11 @@ class CashflowService:
                         "account_id": account_id,
                         "price_krw": price,
                         "scheduled_for_kst": scheduled_text,
-                        "listing_id": listing.listing_id,
+                        "listing_id": listing_id,
                         "title": sku.title,
                         "body": body,
                         "mode": str(mode or "SHELL").upper(),
+                        "channel_payload": payload,
                     }
                 )
                 schedule_index += 1
