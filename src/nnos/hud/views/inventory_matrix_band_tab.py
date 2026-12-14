@@ -405,7 +405,11 @@ class BandSessionTabMixin:
                 continue
             seen_pids.add(post.band_pid)
             raw_status = str(post.post_status or "ACTIVE").strip().upper()
-            is_sold = raw_status == "SOLD"
+            sold_on_bunjang = (
+                str(getattr(post, "linked_sku_sold_channel", "") or "").strip().lower()
+                == "bunjang"
+            )
+            is_sold = (raw_status == "SOLD") and not sold_on_bunjang
             if is_sold:
                 from nnos.intelligence.band_market_learner import (
                     is_band_post_before_auction_close,
@@ -423,7 +427,9 @@ class BandSessionTabMixin:
                 ):
                     is_sold = False
                     raw_status = "BIDDING" if int(post.comment_count or 0) > 0 else "ACTIVE"
-            if is_sold:
+            if sold_on_bunjang:
+                status_label = "번장 판매완료"
+            elif is_sold:
                 status_label = "판매확정"
             elif raw_status == "BIDDING":
                 status_label = "입찰중 (마감전)"

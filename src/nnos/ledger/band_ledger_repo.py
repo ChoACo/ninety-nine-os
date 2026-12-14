@@ -95,6 +95,7 @@ class BandLedgerPost:
     linked_sku_id: str = ""
     linked_sku_title: str = ""
     linked_sku_thumbnail: str = ""
+    linked_sku_sold_channel: str = ""
     linked_bunjang_pid: str = ""
     link_status: str = ""
     link_confidence: float = 0.0
@@ -141,6 +142,7 @@ WITH primary_media AS (
 SELECT p.*,
        COALESCE(cl.sku_id, '') AS linked_sku_id,
        COALESCE(s.title, '') AS linked_sku_title,
+       LOWER(COALESCE(s.sold_channel, '')) AS linked_sku_sold_channel,
        COALESCE(pm.thumbnail_path, '') AS linked_sku_thumbnail,
        COALESCE(bp.remote_listing_id, '') AS linked_bunjang_pid,
        COALESCE(cl.match_status, '') AS link_status,
@@ -195,6 +197,7 @@ def _row_to_post(row: Any) -> BandLedgerPost:
         updated_at=str(row["updated_at"] or ""),
         linked_sku_id=str(row["linked_sku_id"] or ""),
         linked_sku_title=str(row["linked_sku_title"] or ""),
+        linked_sku_sold_channel=str(row["linked_sku_sold_channel"] or ""),
         linked_sku_thumbnail=str(row["linked_sku_thumbnail"] or ""),
         linked_bunjang_pid=str(row["linked_bunjang_pid"] or ""),
         link_status=str(row["link_status"] or ""),

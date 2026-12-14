@@ -336,6 +336,13 @@ def read_daily_platform_sales(
             FROM band_ledger_posts
             WHERE UPPER(post_status) = 'SOLD'
               AND date(substr(COALESCE(NULLIF(posted_at, ''), updated_at), 1, 10)) >= date(?, ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM cross_channel_links AS ccl
+                  JOIN skus AS s ON s.sku_id = ccl.sku_id
+                  WHERE ccl.remote_pid = band_ledger_posts.band_pid
+                    AND UPPER(ccl.channel_code) = 'BAND'
+                    AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang'
+              )
             GROUP BY sale_date;
             """,
             (captured_date, lookback),

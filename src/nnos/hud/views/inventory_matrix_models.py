@@ -239,20 +239,26 @@ class InventoryTableModel(QAbstractTableModel):
             self._ai_price_text(row),
             "숨김" if row.hidden is True else "판매중" if row.hidden is False else "미확인",
             status_label(row.sync_status),
-            f"{row.registered_at or '미등록'} "
-            f"({row.age_days if row.age_days is not None else '—'}일)",
+            self._registered_text(row),
             self._views_text(row),
             self._channel_badge_text(row),
         )
         return values[column]
 
     @staticmethod
+    def _registered_text(row: InventoryMatrixRow) -> str:
+        raw = row.registered_at or "미등록"
+        short_date = raw[5:10] if len(raw) >= 10 and raw[4] == "-" else raw
+        age = row.age_days if row.age_days is not None else "—"
+        return f"{short_date} ({age}일)"
+
+    @staticmethod
     def _channel_badge_text(row: InventoryMatrixRow) -> str:
         badges: list[str] = []
         if row.bunjang_linked or row.pid:
-            badges.append("⚡번장")
+            badges.append("⚡")
         if row.band_linked or row.band_only:
-            badges.append("🟢밴드")
+            badges.append("🟢")
         base = " · ".join(badges) if badges else "미등록"
         if row.channel_recommendation:
             return f"{base} ({row.channel_recommendation})"

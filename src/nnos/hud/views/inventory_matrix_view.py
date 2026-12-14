@@ -15,11 +15,11 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QMessageBox,
     QProgressBar,
@@ -277,28 +277,28 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         vertical_header.setVisible(False)
         vertical_header.setDefaultSectionSize(44)
         horizontal_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        horizontal_header.setStretchLastSection(True)
+        horizontal_header.setStretchLastSection(False)
+        horizontal_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         horizontal_header.setSectionsClickable(True)
         horizontal_header.setSortIndicatorShown(True)
         horizontal_header.setSortIndicator(14, Qt.SortOrder.DescendingOrder)
         for column, width in {
-            0: 42,
+            0: 36,
             1: 54,
-            2: 90,
-            3: 220,
-            4: 96,
-            5: 104,
-            6: 86,
-            7: 108,
-            8: 78,
-            9: 72,
-            10: 88,
-            11: 102,
-            12: 68,
-            13: 86,
-            14: 112,
-            15: 168,
-            16: 120,
+            2: 80,
+            4: 82,
+            5: 88,
+            6: 74,
+            7: 82,
+            8: 60,
+            9: 54,
+            10: 74,
+            11: 92,
+            12: 54,
+            13: 70,
+            14: 88,
+            15: 132,
+            16: 62,
         }.items():
             self.table.setColumnWidth(column, width)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -1518,36 +1518,50 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
     def _run_sale(self, ids: tuple[str, ...]) -> None:
         if not self._selected(ids):
             return
-        price, accepted = QInputDialog.getInt(
+        from nnos.hud.widgets.sale_confirm_dialog import ManualSaleConfirmDialog
+
+        dialog = ManualSaleConfirmDialog(
             self,
-            "판매 확정 · 실거래가 기록",
-            f"선택한 {len(ids)}벌에 적용할 최종 실거래가",
-            1_000,
-            1,
-            100_000_000,
-            1_000,
+            default_price_krw=10_000,
+            subtitle=f"선택한 {len(ids)}벌에 적용할 판매 플랫폼과 최종 실거래가",
+            default_channel="KARROT",
         )
-        if not accepted:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        price = dialog.selected_price_krw
+        channel = dialog.selected_channel
+        hide_bunjang = dialog.should_hide_bunjang
+
         command = self._command("record_manual_sale_outcome")
         if command is None:
             QMessageBox.warning(self, "서비스 미연결", "판매 확정 서비스가 연결되지 않았습니다.")
             return
+        hide_command = self._command("set_bunjang_hidden_batch")
 
         display_labels = self._sku_display_labels(ids)
 
         def operation(report: Callable[[int, int, str], None]) -> dict[str, object]:
             applied: list[str] = []
             failed: list[dict[str, str]] = []
-            report(0, len(ids), f"선택 {len(ids):,}벌 판매 확정 시작")
+            report(0, len(ids), f"선택 {len(ids):,}벌 판매 확정 시작 ({channel})")
             for index, sku_id in enumerate(ids, start=1):
                 try:
-                    command(sku_id, price, "BUNJANG", "")
+                    command(sku_id, price, channel, "")
                     applied.append(sku_id)
                 except Exception as exc:
                     failed.append({"sku_id": sku_id, "error": str(exc)})
                 label = display_labels.get(sku_id, f"상품 #{index}")
                 report(index, len(ids), f"판매 확정 · {label}")
+            if hide_bunjang and applied and callable(hide_command):
+                try:
+                    report(
+                        len(ids),
+                        len(ids),
+                        f"번개장터 자동 숨김 처리 중 ({len(applied)}벌)…",
+                    )
+                    hide_command(applied, hidden=True)
+                except Exception as exc:
+                    failed.append({"sku_id": "bunjang_hide", "error": str(exc)})
             return {
                 "applied_count": len(applied),
                 "failed_count": len(failed),

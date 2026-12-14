@@ -88,6 +88,7 @@ from nnos.orchestrator.clockwork_engine import (
     ClockworkGear,
     ClockworkRunResult,
 )
+from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
 from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
@@ -740,6 +741,7 @@ class MissionControlWindow(QMainWindow):
             )
             self._damine_comment_timer.start()
 
+        self._session_coordinator = ChannelSessionCoordinator()
         self._clockwork_engine: AutonomousClockworkEngine | None = None
         self._clockwork_worker: _ClockworkWorker | None = None
         self._clockwork_timer: QTimer | None = None
@@ -751,6 +753,7 @@ class MissionControlWindow(QMainWindow):
                 runtime,
                 store_profile_id=self.store_profile_id,
                 startup_grace_sec=grace_sec,
+                session_coordinator=self._session_coordinator,
             )
             self._clockwork_timer = QTimer(self)
             self._clockwork_timer.setInterval(5_000)
@@ -2215,14 +2218,16 @@ class MissionControlWindow(QMainWindow):
                 self._broadcast_ledger_change(self._clockwork_status_text)
         self._sync_clockwork_dashboard_gauge()
 
-    def _has_any_running_task(self) -> bool:
+    def _has_any_running_task(self, *, include_clockwork: bool = True) -> bool:
         bunjang_running = self._bunjang_task is not None and self._bunjang_task.isRunning()
         band_perm_running = (
             self._band_permission_task is not None
             and self._band_permission_task.isRunning()
         )
         clockwork_running = (
-            self._clockwork_worker is not None and self._clockwork_worker.isRunning()
+            include_clockwork
+            and self._clockwork_worker is not None
+            and self._clockwork_worker.isRunning()
         )
         if bunjang_running or band_perm_running or clockwork_running:
             return True
@@ -2244,7 +2249,11 @@ class MissionControlWindow(QMainWindow):
         button = getattr(self, "force_stop_button", None)
         if button is None:
             return
-        active = bool(force_enabled) if force_enabled is not None else self._has_any_running_task()
+        active = (
+            bool(force_enabled)
+            if force_enabled is not None
+            else self._has_any_running_task(include_clockwork=False)
+        )
         button.setEnabled(active)
 
     def _force_stop_active_tasks(self) -> None:

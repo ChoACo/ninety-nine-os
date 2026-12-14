@@ -13,6 +13,7 @@ from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class ClockworkGear:
     interval_sec: int
     priority: int
     uses_band_cdp: bool = False
+    channel_scope: str = "bunjang"
     error_backoff_sec: int = 300
 
 
@@ -68,6 +70,7 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         interval_sec=600,
         priority=3,
         uses_band_cdp=True,
+        channel_scope="band",
     ),
     ClockworkGear(
         gear_id="bunjang_sold_sync",
@@ -75,6 +78,7 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         interval_sec=900,
         priority=4,
         uses_band_cdp=False,
+        channel_scope="both",
     ),
     ClockworkGear(
         gear_id="band_7d_grace_cleanup",
@@ -113,9 +117,11 @@ class AutonomousClockworkEngine:
         gears: tuple[ClockworkGear, ...] = DEFAULT_CLOCKWORK_GEARS,
         startup_grace_sec: int = 90,
         now_provider: Callable[[], datetime] = kst_now,
+        session_coordinator: ChannelSessionCoordinator | None = None,
     ) -> None:
         self._db = db
         self._runtime = runtime
+        self.session_coordinator = session_coordinator or ChannelSessionCoordinator()
         self.store_profile_id = str(store_profile_id or "ninety_nine")
         self._gears = tuple(sorted(gears, key=lambda g: g.priority))
         self._now_provider = now_provider
@@ -239,7 +245,21 @@ class AutonomousClockworkEngine:
             return result
 
         try:
-            status, summary, mutated = self._dispatch_gear(gear.gear_id)
+            with self.session_coordinator.try_acquire_autonomous(
+                gear.channel_scope
+            ) as acquired:
+                if not acquired:
+                    result = ClockworkRunResult(
+                        gear_id=gear.gear_id,
+                        label=gear.label,
+                        status="SKIPPED_BUSY",
+                        summary="사용자 채널 작업 우선 양보",
+                        mutated=False,
+                        finished_at=current.isoformat(timespec="seconds"),
+                    )
+                    self.last_result = result
+                    return result
+                status, summary, mutated = self._dispatch_gear(gear.gear_id)
             self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
             # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
             if gear.gear_id == "band_incremental_sync" and mutated:
@@ -279,7 +299,7 @@ class AutonomousClockworkEngine:
         listing_repo = ListingRepository(self._db)
         pending: list[str] = []
         for sku in sku_repo.list_by_state(SkuState.SOLD):
-            if sku.sold_channel != ChannelCode.BAND:
+            if sku.sold_channel in {None, ChannelCode.BUNJANG}:
                 continue
             if bool(sku.attributes.get("bunjang_deleted_after_3d")):
                 continue

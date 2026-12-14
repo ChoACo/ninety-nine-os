@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -503,24 +502,28 @@ class IntegratedProductDialog(QDialog):
             self._run_action("set_bunjang_hidden_batch", [self._sku_id], hidden=hidden)
 
     def _record_sale(self) -> None:
-        price, accepted = QInputDialog.getInt(
+        from nnos.hud.widgets.sale_confirm_dialog import ManualSaleConfirmDialog
+
+        dialog = ManualSaleConfirmDialog(
             self,
-            "판매 확정 · 실거래가 기록",
-            "최종 실거래가",
-            max(1, self._sku.base_list_price_krw),
-            1,
-            100_000_000,
-            1_000,
+            default_price_krw=max(1, self._sku.base_list_price_krw),
+            subtitle=f"{self._sku.title}",
+            default_channel="KARROT",
         )
-        if not accepted:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        price = dialog.selected_price_krw
+        channel = dialog.selected_channel
+        hide_bunjang = dialog.should_hide_bunjang
         self._run_action(
             "record_manual_sale_outcome",
             self._sku_id,
             price,
-            "BUNJANG",
+            channel,
             "",
         )
+        if hide_bunjang:
+            self._run_action("set_bunjang_hidden_batch", [self._sku_id], hidden=True)
 
     def _resolve_reanalyze_runner(self, *, force_refresh: bool = False):
         runtime = self._runtime
