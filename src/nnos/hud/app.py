@@ -69,7 +69,10 @@ from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.accordion_sidebar import AccordionNavGroup
 from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
-from nnos.hud.widgets.mini_hud_overlay import MiniHudOverlay
+from nnos.hud.widgets.mini_hud_overlay import (
+    MiniHudOverlay,
+    ShellMiniHudOverlay,
+)
 from nnos.ledger.backup_service import LedgerBackupResult
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
@@ -311,12 +314,13 @@ class MissionControlWindow(QMainWindow):
         store_profile_id: str = "ninety_nine",
         window_flags: Qt.WindowType | None = None,
     ) -> None:
+        super().__init__(parent)
         if window_flags is not None:
-            super().__init__(parent, window_flags)
-        else:
-            super().__init__(parent)
+            # QMainWindow.__init__ forces Qt.WindowType.Window even when flags are passed;
+            # apply Widget flag immediately before any child widget/show() to keep it embedded.
+            self.setWindowFlags(window_flags)
         self.setWindowTitle("Ninety-Nine OS · Mission Control")
-        self.setMinimumHeight(640)
+        self.setMinimumSize(580, 380)
         self.resize(1440, 820)
         self._runtime = runtime
         self._db = db
@@ -2320,8 +2324,8 @@ class MultiStoreShellWindow(QMainWindow):
         self._prewarm_cdp = prewarm_cdp
         self._active_profile_id = "ninety_nine"
 
-        self.setMinimumSize(1100, 700)
-        self.resize(1500, 900)
+        self.setMinimumSize(640, 420)
+        self.resize(1280, 800)
 
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -2343,6 +2347,16 @@ class MultiStoreShellWindow(QMainWindow):
             except Exception as exc:
                 logger.warning("다미네옷가게 백그라운드 세션 초기화 보류: %s", exc)
         self.switch_store("ninety_nine")
+
+        self.shell_mini_hud = ShellMiniHudOverlay()
+        self.shell_mini_hud.open_maximized_requested.connect(self.show_maximized_store)
+        self.shell_mini_hud.stop_tasks_requested.connect(self._force_stop_all_stores)
+        self.shell_mini_hud.quit_requested.connect(self._quit_from_mini_hud)
+        self._mini_hud_sync_timer = QTimer(self)
+        self._mini_hud_sync_timer.setInterval(2_000)
+        self._mini_hud_sync_timer.timeout.connect(self._sync_shell_mini_hud)
+        self._mini_hud_sync_timer.start()
+        self._sync_shell_mini_hud()
 
     def _build_store_bar(self) -> QWidget:
         bar = QFrame()
@@ -2374,6 +2388,14 @@ class MultiStoreShellWindow(QMainWindow):
         self.store_badge.setObjectName("storeBadge")
         self.store_badge.setFixedHeight(28)
         layout.addWidget(self.store_badge)
+
+        self.collapse_to_hud_button = QPushButton("📌 미니 HUD")
+        self.collapse_to_hud_button.setFixedHeight(28)
+        self.collapse_to_hud_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapse_to_hud_button.setProperty("storeTab", True)
+        self.collapse_to_hud_button.setToolTip("메인 창을 접고 반투명 미니 HUD로 전환")
+        self.collapse_to_hud_button.clicked.connect(self.show_mini_hud)
+        layout.addWidget(self.collapse_to_hud_button)
         return bar
 
     def _on_store_tab_clicked(self, profile_id: str, checked: bool) -> None:
@@ -2510,7 +2532,87 @@ class MultiStoreShellWindow(QMainWindow):
     def is_store_initialized(self, profile_id: str) -> bool:
         return profile_id in self.store_windows
 
+    def show_mini_hud(self) -> None:
+        """Hide the main shell window and show the compact translucent floating HUD."""
+        self._sync_shell_mini_hud()
+        self.hide()
+        self.shell_mini_hud.show()
+        self.shell_mini_hud.raise_()
+
+    def show_maximized_store(self, profile_id: str | None = None) -> None:
+        """Hide the mini HUD, switch to ``profile_id``, and open the OS maximized."""
+        target = profile_id if profile_id in self.store_profiles else self._active_profile_id
+        if target in self.store_profiles:
+            self.switch_store(target)
+        self.shell_mini_hud.hide()
+        self.showMaximized()
+        self.raise_()
+        self.activateWindow()
+
+    def _force_stop_all_stores(self) -> None:
+        for window in tuple(self.store_windows.values()):
+            stop_fn = getattr(window, "_force_stop_active_tasks", None)
+            if callable(stop_fn):
+                stop_fn()
+        self._sync_shell_mini_hud()
+
+    def _quit_from_mini_hud(self) -> None:
+        self.shell_mini_hud.hide()
+        if self.close():
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def _sync_shell_mini_hud(self) -> None:
+        if not hasattr(self, "shell_mini_hud"):
+            return
+        gpu_pct = 0
+        total_sales = 0
+        active_task = False
+        status_text = "대기 중"
+        detail_text = "나인티나인 · 다미네 듀얼 세션 백그라운드 가동 중"
+        damine_schedule_text = "다미네 21:00 정각 마감 대기"
+
+        for pid, win in self.store_windows.items():
+            snap = getattr(win, "_latest_snapshot", None)
+            if snap is not None:
+                gpu_pct = max(gpu_pct, int(getattr(snap, "gpu_util_pct", 0) or 0))
+                total_sales += int(getattr(snap, "daily_sales_krw", 0) or 0)
+            has_task_fn = getattr(win, "_has_any_running_task", None)
+            if callable(has_task_fn) and has_task_fn():
+                active_task = True
+                store_name = "다미네" if pid == "damine" else "나인티나인"
+                label = str(getattr(win, "_bunjang_task_label", "") or "").strip()
+                status_text = label or f"{store_name} 작업 중"
+                detail_text = f"[{store_name}] {status_text}"
+            if pid == "damine":
+                perm_label = getattr(
+                    getattr(win, "inventory_matrix", None),
+                    "band_permission_status_label",
+                    None,
+                )
+                if perm_label is not None and perm_label.text().strip():
+                    damine_schedule_text = perm_label.text().strip()
+                    if getattr(win, "_band_permission_task", None) is not None:
+                        active_task = True
+                        status_text = "21:00 마감 장전 중"
+                        detail_text = damine_schedule_text
+
+        self.shell_mini_hud.update_state(
+            active_store_id=self._active_profile_id,
+            gpu_util_pct=gpu_pct,
+            status_text=status_text,
+            detail_text=detail_text,
+            damine_schedule_text=damine_schedule_text,
+            daily_sales_krw=total_sales,
+            has_active_task=active_task,
+        )
+
     def closeEvent(self, event: object) -> None:
+        if hasattr(self, "_mini_hud_sync_timer"):
+            self._mini_hud_sync_timer.stop()
+        if hasattr(self, "shell_mini_hud"):
+            self.shell_mini_hud.close()
         for window in tuple(self.store_windows.values()):
             if not window.close():
                 event.ignore()  # type: ignore[attr-defined]
@@ -2550,7 +2652,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         prewarm_cdp=not args.smoke_test,
         eager_init_damine=not args.smoke_test,
     )
-    window.show()
+    if args.smoke_test:
+        window.show()
+    else:
+        window.show_mini_hud()
     if args.smoke_test:
         application.processEvents()
         window.close()
