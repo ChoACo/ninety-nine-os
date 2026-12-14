@@ -61,6 +61,10 @@ from nnos.ledger.optimization_repo import (
 )
 from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 
 ResultHandler = Callable[[object], None]
 ProgressReporter = Callable[[int, int, str], None]
@@ -101,15 +105,29 @@ class _OptimizationTask(QThread):
     progress_updated = pyqtSignal(int, int, str, arguments=())
     completed = pyqtSignal(bool, object, arguments=())
 
-    def __init__(self, operation: ProgressOperation, parent: QWidget, label: str) -> None:
+    def __init__(
+        self,
+        operation: ProgressOperation,
+        parent: QWidget,
+        label: str,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = "bunjang",
+    ) -> None:
         super().__init__(parent)
         self._operation = operation
         self._label = label
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def run(self) -> None:
         try:
             self.progress_updated.emit(0, 0, self._label)
-            result = self._operation(self.progress_updated.emit)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.progress_updated.emit),
+            )
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -991,7 +1009,13 @@ class OptimizationCenter(QWidget):
                 status_label=label_widget,
                 indeterminate=True,
             )
-        task = _OptimizationTask(operation, self, progress_label or label)
+        task = _OptimizationTask(
+            operation,
+            self,
+            progress_label or label,
+            session_coordinator=getattr(self._runtime, "session_coordinator", None),
+            channel_scope="bunjang",
+        )
         self._active_task = task
         self._task_handler = handler
         task.progress_updated.connect(self._update_progress)

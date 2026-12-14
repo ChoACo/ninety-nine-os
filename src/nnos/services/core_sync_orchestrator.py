@@ -362,7 +362,7 @@ class CoreSyncOrchestrator:
                     sync_errors += 1
                     logger.warning("Reconcile OS->Band failed for %s: %s", sku_id, exc)
 
-        band_sold_synced = self.reconcile_band_sold_to_os(grace_days=3)
+        band_sold_synced = self.reconcile_band_sold_to_os(grace_days=7)
         snapshot = self.compute_three_core_consistency(days=days)
         return {
             "backfilled_band_posts": backfilled,
@@ -376,8 +376,8 @@ class CoreSyncOrchestrator:
             "consistency": snapshot.as_dict(),
         }
 
-    def reconcile_band_sold_to_os(self, *, grace_days: int = 3) -> int:
-        """Propagate sold Band posts to linked OS SKUs as SOLD with 3-day Bunjang grace."""
+    def reconcile_band_sold_to_os(self, *, grace_days: int = 7) -> int:
+        """Propagate sold Band posts to linked OS SKUs as SOLD with 7-day Bunjang grace."""
         from datetime import datetime, timedelta
 
         from nnos.domain.entities import kst_now

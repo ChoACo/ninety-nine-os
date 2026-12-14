@@ -56,7 +56,7 @@ class SoldReconcileTabMixin:
         )
         filter_labels = {
             "SOLD": "전체 판매완료",
-            "BAND_SOLD_BJ_ACTIVE": "⚠️ 밴드판매 · 번장 노출중",
+            "BAND_SOLD_BJ_ACTIVE": "⚠️ 타채널판매 · 번장 노출중",
             "BJ_HIDDEN_UNSOLD": "⚠️ 번장숨김 · 판매기록 없음",
             "DOUBLE_SALE_WARNING": "⚠️ 경고: 이중판매",
             "ALL": "전체 대조",
@@ -80,7 +80,8 @@ class SoldReconcileTabMixin:
             ("전체 플랫폼", "ALL"),
             ("네이버밴드", "band"),
             ("번개장터", "bunjang"),
-            ("기타·미판매", "other"),
+            ("🥕 당근마켓", "karrot"),
+            ("직거래·기타", "other"),
         ):
             self.sold_platform_combo.addItem(label, value)
         self.sold_platform_combo.currentIndexChanged.connect(
@@ -238,7 +239,8 @@ class SoldReconcileTabMixin:
         sold_rows = [row for row in rows if row["is_sold"]]
         bj_sold = sum(row["sold_channel"] == "bunjang" for row in sold_rows)
         band_sold = sum(row["sold_channel"] == "band" for row in sold_rows)
-        other_sold = len(sold_rows) - bj_sold - band_sold
+        karrot_sold = sum(row["sold_channel"] == "karrot" for row in sold_rows)
+        other_sold = len(sold_rows) - bj_sold - band_sold - karrot_sold
         total_revenue = sum(
             int(row["final_sold_price"] or 0) for row in sold_rows
         )
@@ -251,7 +253,8 @@ class SoldReconcileTabMixin:
         )
         self.sold_reconcile_summary_label.setText(
             f"판매완료 {len(sold_rows):,}건 "
-            f"(번개장터 {bj_sold:,} · 네이버밴드 {band_sold:,} · 기타 {other_sold:,}) "
+            f"(번개장터 {bj_sold:,} · 네이버밴드 {band_sold:,} · "
+            f"당근 {karrot_sold:,} · 기타 {other_sold:,}) "
             f"· 총 매출 ₩{total_revenue:,} | 번장 숨김 {bj_hidden_total:,}건 · "
             f"불일치: 번장숨김필요 {need_hide:,}건 · "
             f"판매기록없는숨김 {hidden_unsold:,}건"

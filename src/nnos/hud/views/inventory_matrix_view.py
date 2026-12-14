@@ -719,6 +719,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         *,
         session_context: tuple[str, str] | None = None,
     ) -> None:
+        coordinator = getattr(self._runtime, "session_coordinator", None)
+        if (
+            coordinator is not None
+            and session_context is not None
+            and task._session_coordinator is None
+        ):
+            task._session_coordinator = coordinator
+            task._channel_scope = str(session_context[0] or "").strip().lower() or None
         self._task = task
         self._task_action = action
         self._task_session_context = session_context
@@ -1187,14 +1195,14 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             QMessageBox.warning(
                 self,
                 "서비스 미연결",
-                "밴드 판매 3일 경과 번장 정리 서비스가 연결되지 않았습니다.",
+                "판매완료 7일 경과 번장 정리 서비스가 연결되지 않았습니다.",
             )
             return
         eligible_count = 0
         waiting_count = 0
         if callable(list_cmd):
             try:
-                preview = list_cmd(grace_days=3)
+                preview = list_cmd(grace_days=7)
                 if isinstance(preview, Mapping):
                     eligible_count = int(preview.get("eligible_count", 0) or 0)
                     waiting_count = int(preview.get("waiting_grace_count", 0) or 0)
@@ -1211,23 +1219,23 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
                     )
             except Exception as exc:
                 QMessageBox.warning(
-                    self, "3일 경과 정리 대상 조회 실패", str(exc)
+                    self, "7일 경과 정리 대상 조회 실패", str(exc)
                 )
                 return
         if callable(list_cmd) and eligible_count == 0:
             QMessageBox.information(
                 self,
-                "밴드 판매 3일 경과 번장 정리",
-                f"현재 3일이 지나 번개장터에서 정리할 상품이 없습니다.\n"
-                f"· 3일 숨김 보관 대기 중: {waiting_count:,}건",
+                "판매완료 7일 경과 번장 정리",
+                f"현재 7일이 지나 번개장터에서 정리할 상품이 없습니다.\n"
+                f"· 7일 숨김 보관 대기 중: {waiting_count:,}건",
             )
             return
         answer = QMessageBox.question(
             self,
-            "밴드 판매 3일 경과 번장 정리",
-            f"밴드에서 판매완료(낙찰)된 뒤 3일이 지난 번개장터 상품 "
+            "판매완료 7일 경과 번장 정리",
+            f"밴드에서 판매완료(낙찰)된 뒤 7일이 지난 번개장터 상품 "
             f"{eligible_count:,}건을 번개장터에서 정리할까요?\n"
-            f"· 3일 미만 숨김 보관 유지: {waiting_count:,}건\n"
+            f"· 7일 미만 숨김 보관 유지: {waiting_count:,}건\n"
             f"· OS 판매완료 원장과 밴드 판매 이력은 그대로 보존됩니다.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
@@ -1235,8 +1243,8 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._launch(
-            f"밴드 판매 3일 경과 번장 정리 중 ({eligible_count:,}건)…",
-            lambda report: cleanup_cmd(grace_days=3, progress_callback=report),
+            f"판매완료 7일 경과 번장 정리 중 ({eligible_count:,}건)…",
+            lambda report: cleanup_cmd(grace_days=7, progress_callback=report),
             session_context=("bunjang", "default"),
         )
 

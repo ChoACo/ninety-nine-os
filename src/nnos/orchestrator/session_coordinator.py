@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 
@@ -130,4 +130,21 @@ class ChannelSessionCoordinator:
             self.clear_user_yield(channel_scope)
 
 
-__all__ = ["ChannelSessionCoordinator"]
+
+
+def run_with_user_session[T](
+    coordinator: ChannelSessionCoordinator | None,
+    channel_scope: str | None,
+    operation: Callable[[], T],
+    *,
+    timeout_sec: float = 15.0,
+) -> T:
+    """Execute ``operation`` under a user-priority channel lock when configured."""
+    scope = str(channel_scope or "").strip().lower()
+    if coordinator is None or not scope:
+        return operation()
+    with coordinator.acquire_user(scope, timeout_sec=timeout_sec):
+        return operation()
+
+
+__all__ = ["ChannelSessionCoordinator", "run_with_user_session"]

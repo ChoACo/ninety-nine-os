@@ -221,6 +221,9 @@ class NnosRuntime(
     retail_price_provider: RetailPriceProvider | None = None
     market_warehouse_repository: MarketWarehouseRepository | None = None
     market_warehouse_harvester: MarketWarehouseHarvester | None = None
+    session_coordinator: ChannelSessionCoordinator = field(
+        default_factory=ChannelSessionCoordinator
+    )
 
     def open_channel_login(self, channel: str, account: str) -> str:
         """Open or inspect the dedicated Chrome profile for a marketplace account."""

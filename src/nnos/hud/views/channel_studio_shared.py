@@ -24,6 +24,10 @@ from nnos.hud.theme import BORDER, ELEVATED, FOREGROUND, MUTED, SUCCESS, SURFACE
 from nnos.hud.widgets.design_system import format_progress_text
 from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 
 ProgressLabel = Callable[[str], None]
 StudioOperation = Callable[[ProgressLabel], object]
@@ -80,10 +84,17 @@ class ChannelStudioTask(QThread):
     failed = pyqtSignal(str)
 
     def __init__(
-        self, operation: StudioOperation, parent: QWidget
+        self,
+        operation: StudioOperation,
+        parent: QWidget,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def emit_progress(self, *args: object) -> None:
         """Accept either (text,) or (current, total, label) progress reports."""
@@ -98,7 +109,11 @@ class ChannelStudioTask(QThread):
 
     def run(self) -> None:
         try:
-            result = self._operation(self.emit_progress)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.emit_progress),
+            )
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         else:

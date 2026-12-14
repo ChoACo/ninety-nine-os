@@ -4076,10 +4076,10 @@ class BunjangServiceMixin(RuntimeServiceMixin):
     def list_band_sold_bunjang_cleanup_targets(
         self,
         *,
-        grace_days: int = 3,
+        grace_days: int = 7,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """List Band-sold SKUs still on Bunjang and flag those past the 3-day grace window."""
+        """List non-Bunjang sold SKUs still on Bunjang past the 7-day grace window."""
         from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
         try:
@@ -4115,7 +4115,7 @@ class BunjangServiceMixin(RuntimeServiceMixin):
 
         targets: list[dict[str, Any]] = []
         for sku in repository.list_by_state(SkuState.SOLD):
-            if sku.sold_channel != ChannelCode.BAND:
+            if sku.sold_channel in {None, ChannelCode.BUNJANG}:
                 continue
             if bool(sku.attributes.get("bunjang_deleted_after_3d")):
                 continue
@@ -4155,12 +4155,12 @@ class BunjangServiceMixin(RuntimeServiceMixin):
     def cleanup_band_sold_bunjang_after_grace(
         self,
         *,
-        grace_days: int = 3,
+        grace_days: int = 7,
         dry_run: bool = False,
         now: datetime | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Remove Bunjang listings for Band-sold SKUs past 3-day hidden grace, keeping OS SOLD."""
+        """Remove Bunjang listings for non-Bunjang sold SKUs past 7-day grace, keeping OS SOLD."""
         current_now = now or kst_now()
         now_iso = current_now.isoformat(timespec="seconds")
         targets = self.list_band_sold_bunjang_cleanup_targets(

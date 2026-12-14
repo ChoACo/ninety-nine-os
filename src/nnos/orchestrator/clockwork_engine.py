@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -132,6 +133,43 @@ class AutonomousClockworkEngine:
             for gear in self._gears
         }
         self.last_result: ClockworkRunResult | None = None
+        self._activity_log: deque[ClockworkRunResult] = deque(maxlen=25)
+
+    def _record_result(self, result: ClockworkRunResult) -> None:
+        self.last_result = result
+        if result.status != "NOOP" or result.mutated:
+            self._activity_log.appendleft(result)
+
+    def recent_activity(self, limit: int = 10) -> list[dict[str, object]]:
+        """Return newest-first autonomous execution history entries."""
+        items = list(self._activity_log)[: max(1, int(limit))]
+        return [
+            {
+                "gear_id": item.gear_id,
+                "label": item.label,
+                "status": item.status,
+                "summary": item.summary,
+                "mutated": item.mutated,
+                "finished_at": item.finished_at,
+            }
+            for item in items
+        ]
+
+    def count_double_sale_warnings(self) -> int:
+        """Count SOLD SKUs currently flagged with a Band/Bunjang double-sale warning."""
+        try:
+            with self._db.read_connection() as conn:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM skus
+                    WHERE state IN ('SOLD', 'LIQUIDATED')
+                      AND json_extract(attributes_json, '$.double_sale_warning') = 1;
+                    """
+                ).fetchone()
+            return int(row["cnt"] or 0) if row is not None else 0
+        except Exception:
+            return 0
 
     def telemetry_status(
         self,
@@ -153,6 +191,8 @@ class AutonomousClockworkEngine:
                 "last_summary": last_summary,
                 "last_finished_at": last_finished,
                 "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
             }
 
         elapsed_since_start = max(0.0, (current - self._started_at).total_seconds())
@@ -168,6 +208,8 @@ class AutonomousClockworkEngine:
                 "last_summary": last_summary,
                 "last_finished_at": last_finished,
                 "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
             }
 
         band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
@@ -192,6 +234,8 @@ class AutonomousClockworkEngine:
                 "last_summary": last_summary,
                 "last_finished_at": last_finished,
                 "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
             }
 
         rem_int = int(soonest_sec or 0)
@@ -206,6 +250,8 @@ class AutonomousClockworkEngine:
             "last_summary": last_summary,
             "last_finished_at": last_finished,
             "gear_count": len(self._gears),
+            "recent_activity": self.recent_activity(limit=8),
+            "double_sale_warning_count": self.count_double_sale_warnings(),
         }
 
     def pick_next_due_gear(self, now: datetime | None = None) -> ClockworkGear | None:
@@ -241,7 +287,7 @@ class AutonomousClockworkEngine:
                 mutated=False,
                 finished_at=current.isoformat(timespec="seconds"),
             )
-            self.last_result = result
+            self._record_result(result)
             return result
 
         try:
@@ -291,7 +337,7 @@ class AutonomousClockworkEngine:
                 mutated=False,
                 finished_at=self._now_provider().isoformat(timespec="seconds"),
             )
-        self.last_result = result
+        self._record_result(result)
         return result
 
     def _find_band_sold_unhidden_bunjang_skus(self) -> list[str]:
@@ -348,7 +394,7 @@ class AutonomousClockworkEngine:
             if not callable(hide_fn):
                 return "NOOP", "번장 숨김 서비스 미연결", False
             hide_fn(sku_ids)
-            return "OK", f"밴드 판매분 번장 자동 숨김 {len(sku_ids)}건", True
+            return "OK", f"타채널 판매분 번장 자동 숨김 {len(sku_ids)}건", True
 
         if gear_id == "bunjang_dirty_push":
             dirty_ids = self._find_dirty_bunjang_skus()

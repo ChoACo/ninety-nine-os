@@ -36,6 +36,10 @@ from nnos.hud.widgets.design_system import (
 )
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.sku_repo import SkuRepository
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 
 
 class _QueueTask(QThread):
@@ -46,13 +50,22 @@ class _QueueTask(QThread):
         self,
         operation: Callable[[Callable[[int, int, str], None]], object],
         parent: QWidget,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = "bunjang",
     ) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def run(self) -> None:
         try:
-            result = self._operation(self.progress.emit)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.progress.emit),
+            )
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -217,7 +230,12 @@ class BunjangQueueView(QWidget):
             self.status_message.emit("이미 번장 대기열 작업이 진행 중입니다.")
             return
         self._set_busy(True, title)
-        task = _QueueTask(operation, self)
+        task = _QueueTask(
+            operation,
+            self,
+            session_coordinator=getattr(self._runtime, "session_coordinator", None),
+            channel_scope="bunjang",
+        )
         task.progress.connect(self._on_progress)
         task.completed.connect(self._on_completed)
         task.finished.connect(self._on_finished)

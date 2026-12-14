@@ -10,10 +10,12 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -126,6 +128,7 @@ class DashboardView(QWidget):
         super().__init__(parent)  # type: ignore[arg-type]
         self._manual_progress_active = False
         self._running_pulse_step = 0
+        self._clockwork_recent_activity: list[dict[str, object]] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -159,6 +162,10 @@ class DashboardView(QWidget):
         engine_header.addStretch(1)
         self.command_status_label = style_caption(QLabel("⚙ 자율 동기화 가동 중"))
         engine_header.addWidget(self.command_status_label)
+        self.clockwork_log_button = QPushButton("📋 자율 로그")
+        self.clockwork_log_button.setFixedHeight(24)
+        self.clockwork_log_button.clicked.connect(self._open_clockwork_activity_dialog)
+        engine_header.addWidget(self.clockwork_log_button)
         self.clockwork_state_badge = StatusBadge("IDLE")
         engine_header.addWidget(self.clockwork_state_badge)
         engine_layout.addLayout(engine_header)
@@ -505,6 +512,15 @@ class DashboardView(QWidget):
         seconds_until = int(telemetry.get("seconds_until_next") or 0)
         progress_pct = int(telemetry.get("progress_pct") or 0)
         last_summary = str(telemetry.get("last_summary") or "").strip()
+        raw_activity = telemetry.get("recent_activity")
+        if isinstance(raw_activity, list):
+            self._clockwork_recent_activity = [
+                item for item in raw_activity if isinstance(item, dict)
+            ]
+            cnt = len(self._clockwork_recent_activity)
+            self.clockwork_log_button.setText(
+                f"📋 자율 로그 ({cnt})" if cnt > 0 else "📋 자율 로그"
+            )
 
         if state == "RUNNING":
             self.clockwork_state_badge.set_status("RUNNING")
@@ -549,6 +565,37 @@ class DashboardView(QWidget):
             )
         else:
             self.autonomous_progress_bar.setFormat("자율 가동 중 · 대기 (%p%)")
+
+    def _open_clockwork_activity_dialog(self) -> None:
+        """Show the recent autonomous clockwork engine activity timeline."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("자율 시계태엽 엔진 · 최근 실행 이력")
+        dialog.resize(640, 380)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+        layout.addWidget(
+            style_caption(
+                QLabel("최근 자율 동기화 · 번장 자동 숨김 · 7일 삭제 · 이중판매 경고 이력 (최신순)")
+            )
+        )
+        viewer = QPlainTextEdit(dialog)
+        viewer.setReadOnly(True)
+        lines: list[str] = []
+        for entry in self._clockwork_recent_activity:
+            ts = str(entry.get("finished_at") or "")[11:19] or "--:--:--"
+            status = str(entry.get("status") or "OK")
+            label = str(entry.get("label") or entry.get("gear_id") or "")
+            summary = str(entry.get("summary") or "")
+            lines.append(f"[{ts}] [{status}] {label} — {summary}")
+        viewer.setPlainText(
+            "\n".join(lines) if lines else "아직 기록된 자율 엔진 실행 이력이 없습니다."
+        )
+        layout.addWidget(viewer, 1)
+        close_btn = QPushButton("닫기", dialog)
+        close_btn.clicked.connect(dialog.accept)
+        layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
 
     def _action_list(self, _title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
         frame = QFrame()

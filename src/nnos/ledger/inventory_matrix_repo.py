@@ -861,13 +861,26 @@ class InventoryMatrixRepository:
             attributes = _as_object(row["attributes_json"])
             bunjang_pid = remote_listing_id or str(attributes.get("bunjang_pid") or "")
 
+            non_bj_channel_labels = {
+                "band": "밴드",
+                "karrot": "당근",
+                "direct_chat": "직거래",
+                "fruits": "후르츠",
+                "other": "기타",
+            }
             if is_sold:
-                if sold_channel == "band" and listing_status == "ACTIVE":
+                if sold_channel in non_bj_channel_labels and listing_status == "ACTIVE":
                     reconcile_code = "BAND_SOLD_BJ_ACTIVE"
-                    reconcile_label = "⚠️ 번장 숨김 필요"
-                elif sold_channel == "band" and listing_status == "DELISTED":
+                    short = non_bj_channel_labels[sold_channel]
+                    reconcile_label = (
+                        "⚠️ 번장 숨김 필요"
+                        if sold_channel == "band"
+                        else f"⚠️ 번장 숨김 필요 ({short}판매)"
+                    )
+                elif sold_channel in non_bj_channel_labels and listing_status == "DELISTED":
                     reconcile_code = "OK_BAND_HIDDEN"
-                    reconcile_label = "정상 (밴드판매·번장숨김)"
+                    short = non_bj_channel_labels[sold_channel]
+                    reconcile_label = f"정상 ({short}판매·번장숨김)"
                 elif sold_channel == "bunjang":
                     reconcile_code = "OK_BJ_SOLD"
                     reconcile_label = "정상 (번장 판매)"
@@ -894,6 +907,12 @@ class InventoryMatrixRepository:
             elif sold_channel == "bunjang":
                 sales_platform_key = "bunjang"
                 sales_platform = "번개장터"
+            elif sold_channel == "karrot":
+                sales_platform_key = "karrot"
+                sales_platform = "🥕 당근마켓"
+            elif sold_channel == "direct_chat":
+                sales_platform_key = "other"
+                sales_platform = "직거래·기타"
             else:
                 sales_platform_key = "other"
                 sales_platform = "기타·미판매"

@@ -88,7 +88,10 @@ from nnos.orchestrator.clockwork_engine import (
     ClockworkGear,
     ClockworkRunResult,
 )
-from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
@@ -180,15 +183,24 @@ class _RuntimeTask(QThread):
         operation: Callable[[ProgressReporter], object],
         parent: QWidget,
         label: str,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._operation = operation
         self._label = label
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def run(self) -> None:
         try:
             self.progress.emit(0, 0, self._label)
-            result = self._operation(self.progress.emit)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.progress.emit),
+            )
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -741,7 +753,17 @@ class MissionControlWindow(QMainWindow):
             )
             self._damine_comment_timer.start()
 
-        self._session_coordinator = ChannelSessionCoordinator()
+        existing_coord = getattr(runtime, 'session_coordinator', None)
+        self._session_coordinator = (
+            existing_coord
+            if isinstance(existing_coord, ChannelSessionCoordinator)
+            else ChannelSessionCoordinator()
+        )
+        if runtime is not None and getattr(runtime, 'session_coordinator', None) is None:
+            try:
+                runtime.session_coordinator = self._session_coordinator
+            except Exception:
+                pass
         self._clockwork_engine: AutonomousClockworkEngine | None = None
         self._clockwork_worker: _ClockworkWorker | None = None
         self._clockwork_timer: QTimer | None = None
@@ -1355,7 +1377,12 @@ class MissionControlWindow(QMainWindow):
             for state in active_channel_health
         )
         self.channel_status_label.setToolTip(channel_status or "연결된 채널 없음")
-        self._set_exception_count(len(snapshot.exceptions))
+        double_sale_warns = (
+            self._clockwork_engine.count_double_sale_warnings()
+            if self._clockwork_engine is not None
+            else 0
+        )
+        self._set_exception_count(len(snapshot.exceptions) + double_sale_warns)
         self._set_optimization_pending_count(
             snapshot.business.optimization_pending_count
         )
@@ -1536,7 +1563,16 @@ class MissionControlWindow(QMainWindow):
                 return progress_operation(report)
             return operation()
 
-        task = _RuntimeTask(execute, self, label)
+        scope = "both" if ("밴드" in label and "번장" in label) else (
+            "band" if "밴드" in label else "bunjang"
+        )
+        task = _RuntimeTask(
+            execute,
+            self,
+            label,
+            session_coordinator=self._session_coordinator,
+            channel_scope=scope,
+        )
         self._bunjang_task = task
         self._bunjang_task_handler = handler
         self._bunjang_task_label = label
@@ -1656,6 +1692,8 @@ class MissionControlWindow(QMainWindow):
             ),
             self,
             task_label,
+            session_coordinator=self._session_coordinator,
+            channel_scope="band",
         )
         self._band_permission_task = task
         task.progress.connect(self._on_damine_band_comment_progress)
@@ -1697,6 +1735,8 @@ class MissionControlWindow(QMainWindow):
             lambda _report: command(selected_rows, account_id="default"),
             self,
             "다미네 밴드 낙찰자 댓글 등록 중...",
+            session_coordinator=self._session_coordinator,
+            channel_scope="band",
         )
         self._band_winner_mention_task = task
         task.completed.connect(self._finish_band_winner_mentions)
@@ -1999,7 +2039,13 @@ class MissionControlWindow(QMainWindow):
         def operation(report: ProgressReporter) -> object:
             return harvester.harvest(progress_callback=report)
 
-        task = _RuntimeTask(operation, self, "우리 상점 브랜드 시세 DB 보강 중...")
+        task = _RuntimeTask(
+            operation,
+            self,
+            "우리 상점 브랜드 시세 DB 보강 중...",
+            session_coordinator=self._session_coordinator,
+            channel_scope="bunjang",
+        )
         self._bunjang_task = task
         task.progress.connect(self.dashboard.show_market_harvest_progress)
         task.completed.connect(self._finish_market_harvest)

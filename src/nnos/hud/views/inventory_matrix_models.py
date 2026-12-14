@@ -25,6 +25,10 @@ from PyQt6.QtWidgets import QWidget
 from nnos.domain.entities import KST
 from nnos.hud.theme import SUCCESS, WARNING, status_color, status_label
 from nnos.ledger.inventory_matrix_repo import InventoryMatrixRow
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 
 _HEADERS = (
     "선택",
@@ -415,13 +419,22 @@ class _MatrixTask(QThread):
         self,
         operation: Callable[[Callable[[int, int, str], None]], object],
         parent: QWidget,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def run(self) -> None:
         try:
-            result = self._operation(self.progress.emit)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.progress.emit),
+            )
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:

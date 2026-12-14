@@ -50,6 +50,10 @@ from nnos.hud.widgets.design_system import (
 )
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
+from nnos.orchestrator.session_coordinator import (
+    ChannelSessionCoordinator,
+    run_with_user_session,
+)
 from nnos.services.cashflow_service import (
     CashflowCandidate,
     CashflowPolicy,
@@ -108,13 +112,26 @@ class _CashflowTask(QThread):
     progress = pyqtSignal(int, int, str, arguments=())
     completed = pyqtSignal(bool, object, arguments=())
 
-    def __init__(self, operation: ProgressOperation, parent: QWidget) -> None:
+    def __init__(
+        self,
+        operation: ProgressOperation,
+        parent: QWidget,
+        *,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+        channel_scope: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self._operation = operation
+        self._session_coordinator = session_coordinator
+        self._channel_scope = channel_scope
 
     def run(self) -> None:
         try:
-            result = self._operation(self.progress.emit)
+            result = run_with_user_session(
+                self._session_coordinator,
+                self._channel_scope,
+                lambda: self._operation(self.progress.emit),
+            )
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
@@ -1681,7 +1698,13 @@ class CashflowLiquidationView(QWidget):
                 indeterminate=True,
             )
         self._set_actions_enabled(False)
-        task = _CashflowTask(operation, self)
+        scope = str(session_context[0]).strip().lower() if session_context else 'band'
+        task = _CashflowTask(
+            operation,
+            self,
+            session_coordinator=getattr(self._runtime, "session_coordinator", None),
+            channel_scope=scope,
+        )
         task.progress.connect(self._on_task_progress)
         task.completed.connect(self._on_task_completed)
         task.finished.connect(self._on_task_closed)

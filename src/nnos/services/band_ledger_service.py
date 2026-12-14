@@ -177,7 +177,7 @@ class BandLedgerServiceMixin:
         from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
         band_sold_synced = CoreSyncOrchestrator(self.db).reconcile_band_sold_to_os(
-            grace_days=3
+            grace_days=7
         )
         return {
             "total_posts": int(scan.get("total", len(rows))),
