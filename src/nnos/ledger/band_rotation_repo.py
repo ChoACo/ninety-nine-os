@@ -139,16 +139,42 @@ class BandRotationRepository:
             ).fetchall()
         return [row_to_band_rotation(row) for row in rows]
 
+    def purge_stale_scheduled_rotations(self) -> int:
+        """Reset ghost SCHEDULED rows that have no live RESERVED Band listing."""
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE band_rotation_state
+                SET rotation_status = 'ELIGIBLE'
+                WHERE rotation_status = 'SCHEDULED'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM channel_listings AS cl
+                      WHERE cl.sku_id = band_rotation_state.sku_id
+                        AND LOWER(cl.channel_code) = 'band'
+                        AND cl.listing_status = 'RESERVED'
+                  );
+                """
+            )
+            return int(cursor.rowcount or 0)
+
     def list_scheduled_rotations(self, *, limit: int = 200) -> list[BandRotation]:
-        """Return Band rotations currently queued/scheduled for posting."""
+        """Return Band rotations backed by an actual live RESERVED Band listing."""
         if limit <= 0:
             raise ValueError("limit must be > 0")
         with self.db.read_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM band_rotation_state
-                WHERE rotation_status = 'SCHEDULED'
-                ORDER BY updated_at DESC, sku_id ASC
+                SELECT br.* FROM band_rotation_state AS br
+                WHERE br.rotation_status = 'SCHEDULED'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM channel_listings AS cl
+                      WHERE cl.sku_id = br.sku_id
+                        AND LOWER(cl.channel_code) = 'band'
+                        AND cl.listing_status = 'RESERVED'
+                  )
+                ORDER BY br.updated_at DESC, br.sku_id ASC
                 LIMIT ?;
                 """,
                 (limit,),

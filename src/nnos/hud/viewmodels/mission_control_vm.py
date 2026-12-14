@@ -719,16 +719,39 @@ class MissionControlViewModel(QObject):
             """
         ).fetchall()
         grouped = {str(row["channel_code"]).casefold(): row for row in rows}
+        band_ledger_count = 0
+        try:
+            band_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM band_ledger_posts;"
+            ).fetchone()
+            if band_row is not None:
+                band_ledger_count = int(band_row["cnt"] or 0)
+        except sqlite3.OperationalError:
+            band_ledger_count = 0
+
         snapshots: list[ChannelHealthSnapshot] = []
         for code in ("bunjang", "fruits", "band"):
             row = grouped.get(code)
             if row is None:
+                if code == "band" and band_ledger_count > 0:
+                    snapshots.append(
+                        ChannelHealthSnapshot(
+                            channel_code="band",
+                            status="success",
+                            active_count=band_ledger_count,
+                            synced_count=band_ledger_count,
+                        )
+                    )
+                    continue
                 snapshots.append(ChannelHealthSnapshot(channel_code=code, status="idle"))
                 continue
             active_count = int(row["active_count"] or 0)
             synced_count = int(row["synced_count"] or 0)
             pending_count = int(row["pending_count"] or 0)
             error_count = int(row["error_count"] or 0)
+            if code == "band" and band_ledger_count > 0:
+                active_count = max(active_count, band_ledger_count)
+                synced_count = max(synced_count, band_ledger_count)
             status = (
                 "error"
                 if error_count

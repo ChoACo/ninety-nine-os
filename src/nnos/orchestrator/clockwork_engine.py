@@ -77,8 +77,8 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         uses_band_cdp=False,
     ),
     ClockworkGear(
-        gear_id="band_3d_grace_cleanup",
-        label="밴드 판매 3일 경과 번장 자동 정리",
+        gear_id="band_7d_grace_cleanup",
+        label="밴드 판매 7일 경과 번장 자동 삭제",
         interval_sec=3600,
         priority=5,
         uses_band_cdp=False,
@@ -271,6 +271,12 @@ class AutonomousClockworkEngine:
                 inc_fn = getattr(self._runtime, "import_band_30d_ledger", None)
             if not callable(inc_fn):
                 return "NOOP", "밴드 증분 서비스 미연결", False
+            from nnos.ledger.band_rotation_repo import BandRotationRepository
+
+            try:
+                BandRotationRepository(self._db).purge_stale_scheduled_rotations()
+            except Exception:
+                pass
             result = inc_fn(days=3, background=True)
             data = result if isinstance(result, dict) else {}
             sold_synced = int(data.get("band_sold_synced", 0) or 0)
@@ -288,9 +294,28 @@ class AutonomousClockworkEngine:
             if not callable(sold_fn):
                 return "NOOP", "번장 판매동기화 미연결", False
             sold_fn()
-            return "OK", "번장 판매완료 증분 동기화 완료", True
+            # Bidirectional loop: propagate Bunjang SOLD -> cancel/delete Band posts
+            band_cleanup_note = ""
+            if not is_in_damine_band_lockout(self.store_profile_id):
+                reconcile_fn = getattr(
+                    self._runtime, "reconcile_bunjang_sold_against_band", None
+                )
+                if callable(reconcile_fn):
+                    try:
+                        rec = reconcile_fn()
+                        if isinstance(rec, dict):
+                            deleted = int(rec.get("deleted_zero_comment_post_count", 0) or 0)
+                            cancelled = int(rec.get("cancelled_queue_count", 0) or 0)
+                            warned = int(rec.get("flagged_double_sale_warning_count", 0) or 0)
+                            if deleted or cancelled or warned:
+                                band_cleanup_note = (
+                                    f" · 밴드 정리(삭제 {deleted}/취소 {cancelled}/경고 {warned})"
+                                )
+                    except Exception as exc:
+                        logger.warning("번장 판매→밴드 양방향 정리 보류: %s", exc)
+            return "OK", f"번장 판매완료 증분 동기화 완료{band_cleanup_note}", True
 
-        if gear_id == "band_3d_grace_cleanup":
+        if gear_id in {"band_7d_grace_cleanup", "band_3d_grace_cleanup"}:
             list_fn = getattr(
                 self._runtime, "list_band_sold_bunjang_cleanup_targets", None
             )
@@ -298,13 +323,13 @@ class AutonomousClockworkEngine:
                 self._runtime, "cleanup_band_sold_bunjang_after_grace", None
             )
             if not callable(list_fn) or not callable(cleanup_fn):
-                return "NOOP", "3일 경과 정리 서비스 미연결", False
-            targets = list_fn(grace_days=3)
+                return "NOOP", "7일 경과 정리 서비스 미연결", False
+            targets = list_fn(grace_days=7)
             eligible = [item for item in targets if isinstance(item, dict) and item.get("eligible")]
             if not eligible:
-                return "NOOP", "3일 경과 정리 대상 없음", False
-            res = cleanup_fn(grace_days=3)
+                return "NOOP", "7일 경과 삭제 대상 없음", False
+            res = cleanup_fn(grace_days=7)
             deleted = int(res.get("deleted_count", 0) or 0) if isinstance(res, dict) else 0
-            return "OK", f"3일 경과 번장 자동 정리 {deleted}건", deleted > 0
+            return "OK", f"7일 경과 번장 자동 삭제 {deleted}건", deleted > 0
 
         return "NOOP", f"알 수 없는 기어: {gear_id}", False

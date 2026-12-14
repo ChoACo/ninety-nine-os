@@ -266,7 +266,11 @@ class BandNativeInventoryPanel(QWidget):
                 )
             )
 
-        # 2) Scheduled Band reservations (예약)
+        # 2) Scheduled Band reservations (예약) — auto-purge ghost rows without RESERVED listings
+        try:
+            rotation_repo.purge_stale_scheduled_rotations()
+        except Exception:
+            pass
         for rotation in rotation_repo.list_scheduled_rotations(limit=200):
             if rotation.sku_id in seen_sku_ids:
                 continue

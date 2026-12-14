@@ -248,7 +248,8 @@ def is_external_gpu_busy(
         return False
     external_vram_mb = max(0, snapshot.vram_used_mb - max(0, int(os_allocated_mb)))
     return (
-        external_vram_mb >= 2_500
+        (external_vram_mb >= 5_000 and snapshot.util_pct >= 25)
+        or external_vram_mb >= 7_000
         or snapshot.vram_free_mb < 3_500
         or (os_allocated_mb == 0 and snapshot.util_pct >= 50)
     )
