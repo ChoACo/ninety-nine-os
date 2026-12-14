@@ -179,7 +179,11 @@ def test_clockwork_auto_hides_band_sold_pushes_dirty_and_handles_backoff(
 
 def test_app_wires_clockwork_engine_staggered_for_dual_stores() -> None:
     """MissionControlWindow mounts AutonomousClockworkEngine with staggered startup grace."""
-    app_src = Path("src/nnos/hud/app.py").read_text(encoding="utf-8")
+    app_src = (
+        Path("src/nnos/hud/app.py").read_text(encoding="utf-8")
+        + "\n"
+        + Path("src/nnos/hud/app_workers.py").read_text(encoding="utf-8")
+    )
     ast.parse(app_src)
     assert "class _ClockworkWorker(QThread):" in app_src
     assert "grace_sec = 135 if self.store_profile_id == \"damine\" else 90" in app_src

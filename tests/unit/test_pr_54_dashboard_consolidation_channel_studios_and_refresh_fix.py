@@ -92,7 +92,11 @@ def test_row_hidden_action_preserves_hidden_visible_and_unknown_error(
 
 
 def test_sidebar_removes_platform_studio_and_wires_channel_studios() -> None:
-    app_src = (REPO_ROOT / "src/nnos/hud/app.py").read_text(encoding="utf-8")
+    app_src = (
+        (REPO_ROOT / "src/nnos/hud/app.py").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "src/nnos/hud/app_navigation_mixin.py").read_text(encoding="utf-8")
+    )
     ast.parse(app_src)
     assert "🎨 플랫폼 작업실" not in app_src
     assert "self.nav_stack_indices = (0, 2, 3, 4, 5)" in app_src

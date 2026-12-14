@@ -230,9 +230,19 @@ def test_analyze_band_studio_skus_skips_market_pricing_and_description(
 
 
 def test_band_studio_renewal_and_global_force_stop_wiring() -> None:
-    app_src = (REPO_ROOT / "src/nnos/hud/app.py").read_text(encoding="utf-8")
-    studio_src = (REPO_ROOT / "src/nnos/hud/views/studio_workspace.py").read_text(
-        encoding="utf-8"
+    app_src = (
+        (REPO_ROOT / "src/nnos/hud/app.py").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "src/nnos/hud/app_navigation_mixin.py").read_text(encoding="utf-8")
+    )
+    studio_src = (
+        (REPO_ROOT / "src/nnos/hud/views/studio_workspace.py").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "src/nnos/hud/views/studio/panel_builders_mixin.py").read_text(
+            encoding="utf-8"
+        )
+        + "\n"
+        + (REPO_ROOT / "src/nnos/hud/views/studio/review_mixin.py").read_text(encoding="utf-8")
     )
     inv_src = (REPO_ROOT / "src/nnos/hud/views/inventory_matrix_view.py").read_text(
         encoding="utf-8"

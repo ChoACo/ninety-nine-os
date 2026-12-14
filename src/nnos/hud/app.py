@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
@@ -25,7 +25,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QStackedWidget,
     QTabWidget,
@@ -41,7 +40,7 @@ from nnos.config.store_profiles import (
     get_store_profiles,
     initialize_store_profile,
 )
-from nnos.domain.entities import KST, SoldTransitionCommand, kst_now
+from nnos.domain.entities import KST, kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
@@ -50,7 +49,6 @@ from nnos.hud.theme import (
     MUTED,
     SUCCESS,
     WARNING,
-    HealthSignal,
 )
 from nnos.hud.viewmodels.mission_control_vm import (
     ExceptionItem,
@@ -70,8 +68,6 @@ from nnos.hud.views.inventory_matrix_view import InventoryMatrixView
 from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
-from nnos.hud.widgets.accordion_sidebar import AccordionNavGroup
-from nnos.hud.widgets.integrated_product_dialog import IntegratedProductDialog
 from nnos.hud.widgets.mini_hud_overlay import (
     MiniHudOverlay,
     ShellMiniHudOverlay,
@@ -79,21 +75,25 @@ from nnos.hud.widgets.mini_hud_overlay import (
 from nnos.ledger.backup_service import LedgerBackupResult
 from nnos.ledger.checkpoint_repo import CheckpointRepository
 from nnos.ledger.connection import LedgerDatabase
-from nnos.ledger.errors import InventoryAlreadyLockedError
-from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
-from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
 from nnos.orchestrator.clockwork_engine import (
     AutonomousClockworkEngine,
-    ClockworkGear,
     ClockworkRunResult,
 )
 from nnos.orchestrator.session_coordinator import (
     ChannelSessionCoordinator,
-    run_with_user_session,
 )
 from nnos.transports.sleep_guard import PowerEvent
+
+from .app_navigation_mixin import MissionControlNavigationMixin
+from .app_tasks_mixin import MissionControlTasksMixin
+from .app_workers import (
+    _ClockworkWorker,
+    _RuntimeTask,
+    _SessionPrewarmTask,
+    format_gpu_label,
+)
 
 CatchupCommand = Callable[[], object]
 IntakeCommand = Callable[[dict[str, Any]], object]
@@ -101,129 +101,12 @@ ProgressReporter = Callable[[int, int, str], None]
 logger = logging.getLogger(__name__)
 
 
-def format_gpu_label(snapshot: MissionControlSnapshot) -> str:
-    """Format the live system GPU values shown in the master bar."""
-    gpu_name = snapshot.gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-    label = (
-        f"{gpu_name} · GPU {snapshot.gpu_util_pct}% · "
-        f"{snapshot.gpu_allocated_mb:,}/{snapshot.gpu_total_mb:,} MB"
-    )
-    return label
 
 
-class _SessionPrewarmTask(QThread):
-    """Open Bunjang role tabs and Naver Band sessions without blocking HUD startup."""
-
-    completed = pyqtSignal(bool, str, arguments=())
-
-    def __init__(
-        self,
-        transport: object,
-        parent: QWidget,
-        *,
-        warm_role_tabs: Callable[[], object] | None = None,
-        warm_band_sessions: Callable[[], object] | None = None,
-        store_label: str = "",
-    ) -> None:
-        super().__init__(parent)
-        self._transport = transport
-        self._warm_role_tabs = warm_role_tabs
-        self._warm_band_sessions = warm_band_sessions
-        self._store_label = store_label
-
-    def run(self) -> None:
-        prefix = f"[{self._store_label}] " if self._store_label else ""
-        bunjang_ok = False
-        band_ok = False
-        errors: list[str] = []
-        try:
-            self._transport.open()  # type: ignore[attr-defined]
-            if callable(self._warm_role_tabs):
-                self._warm_role_tabs()
-            bunjang_ok = True
-        except Exception as exc:
-            errors.append(f"번개장터: {exc}")
-        if callable(self._warm_band_sessions):
-            try:
-                self._warm_band_sessions()
-                band_ok = True
-            except Exception as exc:
-                errors.append(f"네이버밴드: {exc}")
-        if bunjang_ok and (band_ok or not callable(self._warm_band_sessions)):
-            if callable(self._warm_band_sessions):
-                self.completed.emit(
-                    True,
-                    f"{prefix}번개장터 멀티탭 · 네이버밴드 백그라운드 세션 예열 완료",
-                )
-            else:
-                self.completed.emit(
-                    True,
-                    f"{prefix}번개장터 병렬 멀티탭 백그라운드 예열 완료",
-                )
-        elif bunjang_ok or band_ok:
-            done = "번개장터" if bunjang_ok else "네이버밴드"
-            self.completed.emit(
-                True,
-                f"{prefix}{done} 예열 완료 (일부 보류: {'; '.join(errors)})",
-            )
-        else:
-            self.completed.emit(
-                False,
-                f"{prefix}백그라운드 세션 예열 보류: {'; '.join(errors)}",
-            )
 
 
-class _RuntimeTask(QThread):
-    """Run a Bunjang runtime operation without blocking the HUD thread."""
-
-    progress = pyqtSignal(int, int, str, arguments=())
-    completed = pyqtSignal(bool, object, arguments=())
-
-    def __init__(
-        self,
-        operation: Callable[[ProgressReporter], object],
-        parent: QWidget,
-        label: str,
-        *,
-        session_coordinator: ChannelSessionCoordinator | None = None,
-        channel_scope: str | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._operation = operation
-        self._label = label
-        self._session_coordinator = session_coordinator
-        self._channel_scope = channel_scope
-
-    def run(self) -> None:
-        try:
-            self.progress.emit(0, 0, self._label)
-            result = run_with_user_session(
-                self._session_coordinator,
-                self._channel_scope,
-                lambda: self._operation(self.progress.emit),
-            )
-        except Exception as exc:
-            self.completed.emit(False, f"{type(exc).__name__}: {exc}")
-        else:
-            self.completed.emit(True, result)
 
 
-class _ClockworkWorker(QThread):
-    finished_result = pyqtSignal(object)
-
-    def __init__(
-        self,
-        engine: AutonomousClockworkEngine,
-        gear: ClockworkGear,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._engine = engine
-        self._gear = gear
-
-    def run(self) -> None:
-        result = self._engine.run_gear(self._gear)
-        self.finished_result.emit(result)
 
 
 DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
@@ -330,7 +213,11 @@ def damine_band_lockout_reason(
     return None
 
 
-class MissionControlWindow(QMainWindow):
+class MissionControlWindow(
+    MissionControlNavigationMixin,
+    MissionControlTasksMixin,
+    QMainWindow,
+):
     """Slim master bar and three focused mission-control screens."""
 
     session_attention = pyqtSignal(str, arguments=())
@@ -873,251 +760,6 @@ class MissionControlWindow(QMainWindow):
         if force:
             self._show_error(message.replace("\n", " · "))
 
-    def _build_master_bar(self) -> QWidget:
-        bar = QFrame()
-        bar.setFixedHeight(44)
-        bar.setStyleSheet("background: #15171C; border-bottom: 1px solid #262A34;")
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 2, 12, 2)
-        layout.setSpacing(7)
-
-        brand = QLabel("99 OS")
-        brand.setStyleSheet("font-size: 15px; font-weight: 800; color: #10B981;")
-        layout.addWidget(brand)
-        layout.addSpacing(6)
-
-        self.budget_labels: dict[str, QLabel] = {}
-        self.budget_bars: dict[str, QProgressBar] = {}
-        for bucket, title in (("intake", "IN"), ("ops", "OPS")):
-            label = QLabel(f"{title} $0/$5")
-            label.setMinimumWidth(68)
-            label.setStyleSheet("font-size: 10px; color: #9CA3AF;")
-            gauge = QProgressBar()
-            gauge.setRange(0, 100)
-            gauge.setValue(0)
-            gauge.setTextVisible(False)
-            gauge.setFixedWidth(58)
-            gauge.setFixedHeight(6)
-            self.budget_labels[bucket] = label
-            self.budget_bars[bucket] = gauge
-            layout.addWidget(label)
-            layout.addWidget(gauge)
-        layout.addSpacing(8)
-        self.gpu_label = QLabel("RTX 5060 Ti · GPU 0% · 0/16,384 MB")
-        self.gpu_label.setStyleSheet("font-size: 11px;")
-        layout.addWidget(self.gpu_label)
-        self.game_yield_label = QLabel("🎮 게임 양보중")
-        self.game_yield_label.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: 700;")
-        self.game_yield_label.setVisible(False)
-        layout.addWidget(self.game_yield_label)
-        layout.addSpacing(5)
-        self.channel_status_label = QLabel("CH")
-        self.channel_status_label.setStyleSheet("font-size: 11px; color: #9CA3AF;")
-        layout.addWidget(self.channel_status_label)
-        self.health_signals: list[HealthSignal] = []
-        for _ in range(2):
-            signal = HealthSignal(MUTED)
-            self.health_signals.append(signal)
-            layout.addWidget(signal)
-        layout.addStretch(1)
-        self.force_stop_button = QPushButton("⏹ 작업 중지")
-        self.force_stop_button.setFixedHeight(30)
-        self.force_stop_button.setToolTip("현재 실행 중인 모든 백그라운드 작업을 강제 중지합니다.")
-        self.force_stop_button.setStyleSheet(
-            "QPushButton {"
-            " background: #7F1D1D; color: #FEE2E2; border: 1px solid #DC2626;"
-            " border-radius: 6px; padding: 0 12px; font-weight: 700; font-size: 12px;"
-            "}"
-            "QPushButton:hover { background: #B91C1C; }"
-            "QPushButton:disabled {"
-            " background: #1F2430; color: #6B7280; border: 1px solid #2D3342;"
-            "}"
-        )
-        self.force_stop_button.setEnabled(False)
-        self.force_stop_button.clicked.connect(self._force_stop_active_tasks)
-        layout.addWidget(self.force_stop_button)
-        self.mini_hud_toggle = QPushButton("📌 미니 HUD")
-        self.mini_hud_toggle.setFixedHeight(30)
-        self.mini_hud_toggle.setProperty("variant", "subtle")
-        layout.addWidget(self.mini_hud_toggle)
-        return bar
-
-    def _build_sidebar(self) -> QWidget:
-        sidebar = QFrame()
-        sidebar.setFixedWidth(224)
-        sidebar.setStyleSheet("background: #111318; border-right: 1px solid #262A34;")
-        self.sidebar_layout = QVBoxLayout(sidebar)
-        self.sidebar_layout.setContentsMargins(8, 14, 8, 12)
-        self.sidebar_layout.setSpacing(5)
-        self.nav_buttons: list[QPushButton] = []
-        self.nav_stack_indices = (0, 2, 3, 4, 5)
-        self.nav_groups: list[AccordionNavGroup] = []
-        band_subcategories = (
-            ("밴드 작업실", 0),
-            ("30일 게시 · 판매확정", 1),
-            ("예약 · 로테이션", 2),
-        )
-        if self.store_profile_id == "damine":
-            band_subcategories += (("9시 마감 · 권한", 3),)
-        sections: tuple[
-            tuple[str, tuple[tuple[str, int, tuple[tuple[str, int], ...]], ...]], ...
-        ] = (
-            (
-                "OS 코어",
-                (
-                    (
-                        "📊 관제 대시보드",
-                        0,
-                        (("운영 개요", 0), ("⚠ 예외 승인함 (0)", 1)),
-                    ),
-                    (
-                        "📦 통합 관리",
-                        2,
-                        (("전체 재고", 0), ("판매완료 · 숨김 대조", 1)),
-                    ),
-                ),
-            ),
-            (
-                "판매 채널",
-                (
-                    (
-                        "⚡ 번개장터",
-                        3,
-                        (
-                            ("번장 작업실", 0),
-                            ("⏳ 등록 대기열", 1),
-                            ("상품 · 동기화", 2),
-                            ("가격 · 노출 최적화", 3),
-                            ("번장 급매 · 복구", 4),
-                        ),
-                    ),
-                    (
-                        "🟢 네이버밴드",
-                        4,
-                        band_subcategories,
-                    ),
-                ),
-            ),
-            ("시스템", (("⚙ 설정 · 로그인", 5, ()),)),
-        )
-        for section, entries in sections:
-            section_label = QLabel(section)
-            section_label.setStyleSheet("color: #7C8494; font-size: 10px; font-weight: 700;")
-            self.sidebar_layout.addWidget(section_label)
-            for title, stack_index, subcategories in entries:
-                group = AccordionNavGroup(
-                    title,
-                    sidebar,
-                    expandable=bool(subcategories),
-                )
-                self.nav_groups.append(group)
-                self.nav_buttons.append(group.header_button)
-                self.sidebar_layout.addWidget(group)
-                if subcategories:
-                    for sub_title, tab_index in subcategories:
-                        group.add_subcategory(
-                            sub_title,
-                            lambda target_stack=stack_index, target_tab=tab_index: (
-                                self._open_workspace_tab(target_stack, target_tab)
-                            ),
-                        )
-                    group.headerClicked.connect(
-                        lambda selected, expanded, target_stack=stack_index: (
-                            self._on_sidebar_group_header_clicked(
-                                selected, target_stack, expanded
-                            )
-                        )
-                    )
-                    group.expansionRequested.connect(
-                        self._on_sidebar_group_expansion_requested
-                    )
-                else:
-                    group.headerClicked.connect(
-                        lambda _selected, _expanded, target_stack=stack_index: (
-                            self._select_view(target_stack)
-                        )
-                    )
-        self.sidebar_layout.addStretch(1)
-        return sidebar
-
-    def _select_menu(self, menu_index: int) -> None:
-        if not 0 <= menu_index < len(self.nav_stack_indices):
-            return
-        stack_index = self.nav_stack_indices[menu_index]
-        group = self.nav_groups[menu_index]
-        if group.has_subcategories:
-            self._open_workspace_tab(stack_index, 0)
-        else:
-            self._select_view(stack_index)
-
-    def _on_sidebar_group_header_clicked(
-        self,
-        group: AccordionNavGroup,
-        stack_index: int,
-        expanded: bool,
-    ) -> None:
-        if expanded:
-            self._open_workspace_tab(stack_index, 0)
-
-    def _on_sidebar_group_expansion_requested(
-        self, expanded_group: AccordionNavGroup
-    ) -> None:
-        for group in self.nav_groups:
-            if group is not expanded_group:
-                group.set_expanded(False)
-
-    def _open_workspace_tab(self, stack_index: int, tab_index: int) -> None:
-        if stack_index == 2:
-            workspace: QWidget = self.inventory_matrix.session_tabs
-        else:
-            workspace = self.stack.widget(stack_index)
-        if isinstance(workspace, QTabWidget) and 0 <= tab_index < workspace.count():
-            workspace.setCurrentIndex(tab_index)
-        self._select_view(stack_index)
-
-    def _on_nested_tab_changed(self, stack_index: int, _tab_index: int) -> None:
-        if self.stack.currentIndex() == stack_index:
-            self._sync_sidebar_selection(stack_index)
-
-    def _sync_sidebar_selection(self, stack_index: int) -> None:
-        if stack_index == 6:
-            active_menu = 0
-        else:
-            active_menu = next(
-                (
-                    menu_index
-                    for menu_index, target_index in enumerate(self.nav_stack_indices)
-                    if target_index == stack_index
-                ),
-                -1,
-            )
-        for group_index, group in enumerate(self.nav_groups):
-            active = group_index == active_menu
-            group.set_active(active)
-            if not active:
-                group.set_active_subcategory(None)
-                continue
-            if not group.has_subcategories:
-                group.set_active_subcategory(None)
-                continue
-            tab_index = self._current_nested_tab_index(stack_index)
-            group.set_expanded(True)
-            if tab_index is None or tab_index >= len(group.sub_buttons):
-                group.set_active_subcategory(None)
-            else:
-                group.set_active_subcategory(tab_index)
-
-    def _current_nested_tab_index(self, stack_index: int) -> int | None:
-        if stack_index == 0:
-            return self.dashboard_hub.currentIndex()
-        if stack_index == 2:
-            return self.inventory_matrix.session_tabs.currentIndex()
-        if stack_index == 3:
-            return self.bunjang_workspace.currentIndex()
-        if stack_index == 4:
-            return self.band_workspace.currentIndex()
-        return None
-
     def _start_background_bunjang_prewarm(
         self, transport: object, runtime: object
     ) -> None:
@@ -1156,48 +798,6 @@ class MissionControlWindow(QMainWindow):
         if hasattr(self.dashboard, "command_status_label"):
             self.dashboard.command_status_label.setText(msg)
         self._show_error(msg)
-
-    def _on_bunjang_studio_subtab_changed(self, subtab_index: int) -> None:
-        if subtab_index == 0:
-            self.bunjang_intake_studio.refresh()
-        elif subtab_index == 1:
-            self.bunjang_studio.refresh()
-
-    def _open_bunjang_studio_for_sku(self, sku_id: str) -> None:
-        self._open_workspace_tab(3, 0)
-        self.bunjang_studio_tabs.setCurrentIndex(1)
-        if sku_id:
-            self.bunjang_studio.select_sku_by_id(sku_id)
-
-    def _open_band_studio_for_sku(self, sku_id: str) -> None:
-        self._open_workspace_tab(4, 0)
-        self.band_intake_studio.refresh()
-
-    def _on_bunjang_workspace_tab_changed(self, tab_index: int) -> None:
-        if self.stack.currentWidget() is not self.bunjang_workspace:
-            return
-        if tab_index == 0:
-            self._on_bunjang_studio_subtab_changed(
-                self.bunjang_studio_tabs.currentIndex()
-            )
-        elif tab_index == 1:
-            self.bunjang_queue.refresh()
-        elif tab_index == 2:
-            self.inventory_matrix._reload_bunjang_session()
-        elif tab_index == 3:
-            self.optimization.refresh()
-        elif tab_index == 4:
-            self.cashflow.reload()
-
-    def _on_band_workspace_tab_changed(self, tab_index: int) -> None:
-        if self.stack.currentWidget() is not self.band_workspace:
-            return
-        if tab_index == 0:
-            self.band_intake_studio.refresh()
-        elif tab_index == 1:
-            self.inventory_matrix._refresh_band_sold_table()
-        elif tab_index == 2:
-            self.cashflow._refresh_band_candidates()
 
     def _toggle_mini_hud(self) -> None:
         if self.mini_hud.isVisible():
@@ -1247,28 +847,6 @@ class MissionControlWindow(QMainWindow):
             self._show_error(self._runtime.prepare_channel_listing(sku_id, channel))
         except Exception as exc:
             self._show_error(f"{type(exc).__name__}: {exc}")
-
-    def _select_view(self, index: int) -> None:
-        if index == 1:
-            self._open_workspace_tab(3, 0)
-            return
-        self.stack.setCurrentIndex(index)
-        snapshot = self._latest_snapshot
-        if snapshot is not None and not self._bulk_work_running():
-            if index == 0:
-                self._bind_dashboard_snapshot(snapshot)
-            self._bind_exception_snapshot(snapshot.exceptions)
-        elif index == 2 and not self.inventory_matrix.has_running_task():
-            self.inventory_matrix.reload()
-        elif index == 3:
-            self._on_bunjang_workspace_tab_changed(
-                self.bunjang_workspace.currentIndex()
-            )
-        elif index == 4:
-            self._on_band_workspace_tab_changed(self.band_workspace.currentIndex())
-        elif index == 5 and not getattr(self.settings, "_login_status_loaded", True):
-            self._refresh_settings_login_statuses_async()
-        self._sync_sidebar_selection(index)
 
     def _refresh_settings_login_statuses_async(self) -> None:
         if self._login_status_task is not None and self._login_status_task.isRunning():
@@ -1418,246 +996,6 @@ class MissionControlWindow(QMainWindow):
         self.exceptions.bind(entries)
         self._bound_exceptions = entries
         self._exception_items = {item.item_id: item for item in entries}
-
-    def _handle_exception_action(self, item_id: str, action: str, payload: object) -> None:
-        if action == "release_all_unlisted":
-            released = 0
-            failures: list[str] = []
-            bulk_entries = tuple(self._exception_items.values())
-            # Process outbox jobs first: releasing one can also remove its
-            # reconciled channel listing. Remaining independent listings follow.
-            ordered_entries = sorted(
-                bulk_entries,
-                key=lambda item: 0 if item.kind == "outbox" else 1,
-            )
-            for bulk_entry in ordered_entries:
-                if (
-                    not bulk_entry.reconcile_required
-                    or bulk_entry.kind not in {"listing", "outbox"}
-                    or bulk_entry.channel_code is None
-                ):
-                    continue
-                if bulk_entry.kind == "outbox" and bulk_entry.job_id is None:
-                    continue
-                if bulk_entry.kind == "listing" and bulk_entry.listing_id is None:
-                    continue
-                if (
-                    bulk_entry.kind == "listing"
-                    and ListingRepository(self._db).get_listing(bulk_entry.listing_id or "") is None
-                ):
-                    continue
-                try:
-                    SkuRepository(self._db).release_unlisted_reconcile(
-                        bulk_entry.sku_id,
-                        ChannelCode(bulk_entry.channel_code),
-                        listing_id=(
-                            bulk_entry.listing_id if bulk_entry.kind == "listing" else None
-                        ),
-                        job_id=(bulk_entry.job_id if bulk_entry.kind == "outbox" else None),
-                        actor="mission_control_hud_bulk_release",
-                    )
-                    released += 1
-                except ValueError as exc:
-                    failures.append(str(exc))
-            self.studio.refresh()
-            suffix = f" · 미처리 {len(failures)}건" if failures else ""
-            self._show_error(f"미등록 출고 보류 전체 해제 · {released}건{suffix}")
-            self._refresh_after_command()
-            return
-        entry = self._exception_items.get(item_id)
-        if entry is None:
-            self._refresh_after_command()
-            return
-        try:
-            if action in {"confirm_sold", "confirm_bid"}:
-                price: int | None
-                if action == "confirm_bid":
-                    if isinstance(payload, bool) or not isinstance(payload, int):
-                        raise ValueError("낙찰가는 정수 KRW여야 합니다.")
-                    price = payload
-                else:
-                    price = entry.price_krw
-                if price is None:
-                    raise ValueError("확정 가능한 판매가가 없습니다.")
-                channel = ChannelCode(entry.channel_code or "band")
-                self._uow.record_sold_and_lock_channels(
-                    SoldTransitionCommand(
-                        sku_id=entry.sku_id,
-                        sold_channel=channel,
-                        final_sold_price=price,
-                        actor="mission_control_hud",
-                        sold_account_id="default",
-                        winning_listing_id=entry.listing_id,
-                        sold_reference_url=(
-                            next(
-                                (
-                                    part
-                                    for part in entry.evidence.splitlines()
-                                    if part.startswith("http")
-                                ),
-                                None,
-                            )
-                        ),
-                        price_source="HUD_MANUAL_CONFIRMATION",
-                        winning_bidder_name=(
-                            entry.evidence.splitlines()[0]
-                            if entry.kind == "bid" and entry.evidence
-                            else ""
-                        ),
-                        winning_comment_text=(
-                            entry.evidence.splitlines()[1]
-                            if entry.kind == "bid" and len(entry.evidence.splitlines()) > 1
-                            else ""
-                        ),
-                    )
-                )
-            elif action == "requeue":
-                if entry.job_id is None:
-                    raise ValueError("복구할 outbox job이 없습니다.")
-                self._outbox.requeue_for_reconcile(entry.job_id)
-            elif action == "release_unlisted":
-                if not entry.reconcile_required or entry.channel_code is None:
-                    raise ValueError("미등록 확인이 가능한 출고 보류 항목이 아닙니다.")
-                SkuRepository(self._db).release_unlisted_reconcile(
-                    entry.sku_id,
-                    ChannelCode(entry.channel_code),
-                    listing_id=entry.listing_id,
-                    job_id=entry.job_id,
-                    actor="mission_control_hud",
-                )
-                self.studio.refresh()
-            else:
-                raise ValueError(f"지원하지 않는 명령: {action}")
-        except (ValueError, InventoryAlreadyLockedError, RuntimeError) as exc:
-            self._show_error(f"{type(exc).__name__}: {exc}")
-        finally:
-            self._refresh_after_command()
-
-    def _run_catchup(self) -> None:
-        if self._catchup_command is None:
-            self._show_error("Catch-up orchestrator가 연결되지 않았습니다.")
-            return
-        try:
-            self._catchup_command()
-        except Exception as exc:
-            self._show_error(f"{type(exc).__name__}: {exc}")
-        finally:
-            self._refresh_after_command()
-
-    def _start_bunjang_task(
-        self,
-        label: str,
-        operation: Callable[[], object],
-        handler: Callable[[object], None],
-        *,
-        progress_operation: Callable[[ProgressReporter], object] | None = None,
-    ) -> None:
-        if self._bunjang_task is not None:
-            QMessageBox.information(
-                self,
-                "작업 진행 중",
-                "현재 번개장터 작업이 끝난 뒤 다시 시도해 주세요.",
-            )
-            return
-        if self._runtime is None:
-            QMessageBox.warning(
-                self,
-                "서비스 미연결",
-                "번개장터 운영 서비스가 연결되지 않았습니다.",
-            )
-            return
-        for button in self.dashboard.operation_buttons:
-            button.setEnabled(False)
-        self._show_error(label)
-        def execute(report: ProgressReporter) -> object:
-            if progress_operation is not None:
-                return progress_operation(report)
-            return operation()
-
-        scope = "both" if ("밴드" in label and "번장" in label) else (
-            "band" if "밴드" in label else "bunjang"
-        )
-        task = _RuntimeTask(
-            execute,
-            self,
-            label,
-            session_coordinator=self._session_coordinator,
-            channel_scope=scope,
-        )
-        self._bunjang_task = task
-        self._bunjang_task_handler = handler
-        self._bunjang_task_label = label
-        task.progress.connect(self.dashboard.show_command_progress)
-        task.progress.connect(self._update_mini_hud_progress)
-        task.completed.connect(self._finish_bunjang_task)
-        task.finished.connect(task.deleteLater)
-        self._sync_force_stop_button(force_enabled=True)
-        task.start()
-
-    def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
-        self._bunjang_task = None
-        self.dashboard.clear_command_progress()
-        self.mini_hud.update_state(
-            progress_label="대기 중",
-            task_detail="실행 중인 백그라운드 작업이 없습니다.",
-            progress_value=0,
-            progress_total=0,
-        )
-        for button in self.dashboard.operation_buttons:
-            button.setEnabled(True)
-        self.settings.bunjang_recovery_button.setEnabled(True)
-        self.settings.bunjang_live_crawl_button.setEnabled(True)
-        self.settings.band_ledger_import_button.setEnabled(True)
-        if not succeeded:
-            self._bunjang_task_handler = None
-            self._bunjang_task_label = ""
-            prompt_open_failed_session(
-                self,
-                self._runtime,
-                channel="bunjang",
-                title="번개 운영 작업 실패",
-                error_text=str(result),
-            )
-            return
-        handler = self._bunjang_task_handler
-        self._bunjang_task_handler = None
-        payload = result if isinstance(result, dict) else {}
-        failed_count = int(payload.get("failed_count", 0) or 0)
-        if failed_count > 0:
-            prompt_open_failed_session(
-                self,
-                self._runtime,
-                channel="bunjang",
-                title="번개 운영 작업 일부 실패",
-                error_text=f"실패 {failed_count}건",
-            )
-        elif any(
-            token in self._bunjang_task_label
-            for token in ("동기화", "미반영", "반영")
-        ):
-            self._mark_session_verified("bunjang", "default")
-        self._bunjang_task_label = ""
-        if handler is not None:
-            try:
-                handler(result)
-            except Exception as exc:
-                self._show_error(f"{type(exc).__name__}: {exc}")
-        self._refresh_after_command()
-
-    def _refresh_skus_incrementally(self, payload: object) -> None:
-        """Propagate local ledger changes cleanly across all 3 core views."""
-        requested = _sku_ids_from_payload(payload)
-        if requested:
-            self.inventory_matrix.refresh_sku_ids(requested)
-            self.optimization.refresh_for_skus(requested)
-        self.inventory_matrix._reload_bunjang_session()
-        self.inventory_matrix._refresh_band_sold_table()
-        if getattr(self.bunjang_studio, "_initial_load_done", False):
-            self.bunjang_studio.refresh()
-        if getattr(self.band_intake_studio, "_initial_load_done", False):
-            self.band_intake_studio.refresh()
-        self.view_model.refresh()
-        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
 
     def _band_comment_completed_dates(self) -> dict[str, str]:
         """Read today's checkpoint dates for the Damine comment schedule."""
@@ -1843,373 +1181,6 @@ class MissionControlWindow(QMainWindow):
         )
         self.inventory_matrix.band_permission_status_label.setText(message)
         self._show_error(message)
-
-    def _run_bunjang_sync_sold(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_task(
-            "번개장터 전체 페이지 판매 동기화 중...",
-            runtime.run_bunjang_sync_sold,
-            self._show_bunjang_sync_result,
-            progress_operation=lambda report: runtime.run_bunjang_sync_sold(
-                progress_callback=report
-            ),
-        )
-
-    def _run_bunjang_sync_list(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_task(
-            "번개장터 전체 리스트 동기화 중...",
-            runtime.sync_bunjang_live_listings,
-            self._show_bunjang_list_sync_result,
-            progress_operation=lambda report: runtime.sync_bunjang_live_listings(
-                progress_callback=report
-            ),
-        )
-
-    def _run_bunjang_recovery_import(self, folder: str) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 원장 인입 서비스가 연결되지 않았습니다.")
-            return
-        self.settings.bunjang_recovery_button.setEnabled(False)
-        self._start_bunjang_task(
-            "번개장터 복구 원장 인입 중...",
-            lambda: runtime.import_bunjang_recovery_folder(Path(folder)),
-            self._show_bunjang_recovery_result,
-        )
-
-    def _run_bunjang_live_crawl(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 원장 수집 서비스가 연결되지 않았습니다.")
-            return
-        answer = QMessageBox.question(
-            self,
-            "번장 프로샵 전체 원장 새로 긁어오기",
-            "현재 번개장터 프로샵(판매중·숨김)의 전체 상품 정보와 이미지를 수집해\n"
-            "새 백업 폴더를 만들고 OS 원장에 1:1 등록합니다.\n"
-            "(이미 연결된 PID는 건너뛰므로 중단 후 재실행해도 안전합니다.)\n\n"
-            "진행할까요?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.settings.bunjang_live_crawl_button.setEnabled(False)
-        self._start_bunjang_task(
-            "번장 프로샵 전체 원장 수집 및 백업 중...",
-            runtime.crawl_and_rebuild_bunjang_ledger,
-            self._show_bunjang_live_crawl_result,
-            progress_operation=lambda report: runtime.crawl_and_rebuild_bunjang_ledger(
-                progress_callback=report
-            ),
-        )
-
-    def _show_bunjang_live_crawl_result(self, payload: object) -> None:
-        self.settings.bunjang_live_crawl_button.setEnabled(True)
-        result = payload if isinstance(payload, dict) else {}
-        imported = int(result.get("imported_count", 0))
-        visible = int(result.get("visible_count", 0))
-        hidden = int(result.get("hidden_count", 0))
-        skipped = int(result.get("skipped_existing", 0))
-        failed = int(result.get("failed_count", 0))
-        total_photos = int(result.get("total_photos", 0))
-        empty_photo_count = int(result.get("empty_photo_count", 0))
-        backup_dir = str(result.get("backup_dir") or "")
-        message = (
-            f"번장 프로샵 원장 재구축 완료\n"
-            f"신규 등록 {imported:,}벌 (판매중 {visible:,} · 숨김 {hidden:,})\n"
-            f"사진 {total_photos:,}장 저장"
-            + (f" · 사진 0장 상품 {empty_photo_count:,}개" if empty_photo_count else "")
-            + "\n"
-            f"기존 중복 건너뜀 {skipped:,}벌 · 실패 {failed:,}건"
-        )
-        if backup_dir:
-            message += f"\n\n새 백업 폴더:\n{backup_dir}"
-        QMessageBox.information(self, "번장 프로샵 전체 원장 긁어오기", message)
-
-    def _run_band_ledger_import(self) -> None:
-        runtime = self._runtime
-        if runtime is None or not callable(getattr(runtime, "import_band_30d_ledger", None)):
-            self._show_error("네이버밴드 원장 불러오기 서비스가 연결되지 않았습니다.")
-            return
-        answer = QMessageBox.question(
-            self,
-            "네이버밴드 30일 원장 불러오기",
-            "최근 30일간 네이버밴드 내 게시글·댓글·낙찰 내역을 수집해\n"
-            "OS 원장 상품과 1급 채널 연결을 구축합니다.\n"
-            "(읽기 전용 수집이며 밴드 게시글을 삭제하거나 수정하지 않습니다.)\n\n"
-            "진행할까요?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.settings.band_ledger_import_button.setEnabled(False)
-        self._start_bunjang_task(
-            "네이버밴드 30일 원장 수집 및 연결 중...",
-            runtime.import_band_30d_ledger,
-            self._show_band_ledger_import_result,
-            progress_operation=lambda report: runtime.import_band_30d_ledger(
-                days=30,
-                progress_callback=report,
-            ),
-        )
-
-    def _show_band_ledger_import_result(self, payload: object) -> None:
-        self.settings.band_ledger_import_button.setEnabled(True)
-        result = payload if isinstance(payload, dict) else {}
-        total_posts = int(result.get("total_posts", 0))
-        matched_skus = int(result.get("matched_skus", 0))
-        linked_listings = int(result.get("linked_listings", 0))
-        confirmed_sold = int(result.get("confirmed_sold", 0))
-        bid_candidates = int(result.get("bid_candidates", 0))
-        QMessageBox.information(
-            self,
-            "네이버밴드 30일 원장 불러오기 완료",
-            f"최근 30일 밴드 게시글 {total_posts:,}건을 스캔했습니다.\n"
-            f"• OS 원장 매칭 상품: {matched_skus:,}벌\n"
-            f"• 신규 1급 채널 연결: {linked_listings:,}건\n"
-            f"• 낙찰 확정 감지: {confirmed_sold:,}건 · 입찰 후보: {bid_candidates:,}건",
-        )
-
-    def _show_bunjang_list_sync_result(self, payload: object) -> None:
-        result = payload if isinstance(payload, dict) else {}
-        QMessageBox.information(
-            self,
-            "번개 리스트 동기화",
-            "전체 리스트 동기화 완료\n"
-            f"확인 {result.get('matched_count', 0)}건 · "
-            f"신규 자동 연결 {result.get('auto_linked_count', 0)}건 · "
-            f"노출 {result.get('visible_count', 0)}건 · "
-            f"숨김 {result.get('hidden_count', 0)}건 · "
-            f"미등록 PID {result.get('unregistered_count', 0)}건 · "
-            f"미확인 {result.get('unconfirmed_count', 0)}건 · "
-            f"계정 오류 {result.get('failed_count', 0)}건",
-        )
-
-    def _run_bunjang_diagnosis(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_task(
-            "전체 상품 가격·노출 진단 중...",
-            runtime.diagnose_bunjang_optimizations,
-            self._show_bunjang_diagnosis_result,
-            progress_operation=lambda report: runtime.diagnose_bunjang_optimizations(
-                progress_callback=report
-            ),
-        )
-
-    def _show_bunjang_diagnosis_result(self, payload: object) -> None:
-        count = len(payload) if isinstance(payload, (list, tuple)) else 0
-        QMessageBox.information(
-            self,
-            "가격·노출 진단",
-            f"진단 완료 · 신규/갱신 제안 {count:,}건\n가격 · 노출 관리 화면에서 확인해 주세요.",
-        )
-        self.optimization.refresh()
-        self._set_optimization_pending_count(self.optimization.optimization_pending_count)
-
-    def _run_bunjang_apply_dirty(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            self._show_error("번개장터 운영 서비스가 연결되지 않았습니다.")
-            return
-        self._start_bunjang_task(
-            "미반영 번개 상품 확인 및 반영 중...",
-            runtime.push_all_dirty_bunjang_updates,
-            self._show_bunjang_apply_dirty_result,
-            progress_operation=lambda report: runtime.push_all_dirty_bunjang_updates(
-                progress_callback=report
-            ),
-        )
-
-    def _run_market_harvest(self) -> None:
-        runtime = self._runtime
-        harvester = (
-            getattr(runtime, "market_warehouse_harvester", None)
-            if runtime is not None
-            else None
-        )
-        if harvester is None:
-            self._show_error("시세 웨어하우스 수집 서비스가 연결되지 않았습니다.")
-            return
-        if self._bunjang_task is not None:
-            self._show_error("다른 백그라운드 마켓 작업이 끝난 뒤 다시 시도해 주세요.")
-            return
-        self.dashboard.market_harvest_button.setEnabled(False)
-        self.dashboard.show_market_harvest_progress(0, 0, "대상 시세 버킷 확인 중")
-
-        def operation(report: ProgressReporter) -> object:
-            return harvester.harvest(progress_callback=report)
-
-        task = _RuntimeTask(
-            operation,
-            self,
-            "우리 상점 브랜드 시세 DB 보강 중...",
-            session_coordinator=self._session_coordinator,
-            channel_scope="bunjang",
-        )
-        self._bunjang_task = task
-        task.progress.connect(self.dashboard.show_market_harvest_progress)
-        task.completed.connect(self._finish_market_harvest)
-        task.finished.connect(task.deleteLater)
-        self._sync_force_stop_button(force_enabled=True)
-        task.start()
-
-    def _finish_market_harvest(self, succeeded: bool, result: object) -> None:
-        self._bunjang_task = None
-        self._clear_mini_hud_task()
-        self.dashboard.market_harvest_button.setEnabled(True)
-        self.dashboard.clear_market_harvest_progress()
-        if not succeeded:
-            self._show_error(f"시세 DB 보강 실패: {result}")
-            return
-        payload = result if isinstance(result, dict) else {}
-        self.dashboard.set_market_warehouse_summary(
-            int(payload.get("warehouse_count", 0)),
-            int(payload.get("sold_count", 0)),
-        )
-        self._show_error(
-            f"우리 상점 브랜드 시세 DB 보강 완료 · "
-            f"{int(payload.get('observed_count', 0)):,}건 수집"
-        )
-
-    def _open_unified_inventory_channel(self, channel: str) -> None:
-        self._open_workspace_tab(2, 0)
-        self.inventory_matrix.set_channel_filter(channel)
-
-    def _open_registered_product(self, sku_id: str) -> None:
-        """Navigate to platform management and open the focused product dialog."""
-        if not sku_id:
-            return
-        self._select_view(2)
-        dialog = IntegratedProductDialog(
-            self._db,
-            sku_id,
-            self._runtime,
-            self,
-        )
-        dialog.exec()
-        self.inventory_matrix.reload()
-        self.studio.refresh()
-        self.view_model.refresh()
-        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
-
-    def _show_bunjang_sync_result(self, payload: object) -> None:
-        result = payload if isinstance(payload, dict) else {}
-        titles = result.get("newly_sold_titles", [])
-        title_text = "\n".join(f"• {title}" for title in titles[:8])
-        if len(titles) > 8:
-            title_text += f"\n외 {len(titles) - 8}건"
-        message = (
-            f"전체 페이지 판매 동기화 완료\n"
-            f"스캔 페이지 {result.get('scanned_pages', 0)}개 · "
-            f"스캔 행 {result.get('scanned_rows', 0)}개 · "
-            f"신규 판매 {result.get('newly_sold_count', 0)}건 · "
-            f"계정 오류 {result.get('failed_count', 0)}건"
-        )
-        if title_text:
-            message += f"\n\n{title_text}"
-        QMessageBox.information(self, "번개 판매 동기화", message)
-
-    def _show_bunjang_recovery_result(self, payload: object) -> None:
-        result = payload if isinstance(payload, dict) else {}
-        imported = int(result.get("imported_count", 0))
-        skipped_existing = int(result.get("skipped_existing", 0))
-        skipped_invalid = int(result.get("skipped_invalid", 0))
-        message = (
-            f"번개 원장 인입 완료 · 신규 연결 {imported}벌 / "
-            f"기존 중복 {skipped_existing}벌"
-        )
-        if skipped_invalid:
-            message += f" · 유효하지 않아 건너뜀 {skipped_invalid}벌"
-        QMessageBox.information(self, "번개 원장 1:1 불러오기", message)
-
-    def _show_bunjang_apply_dirty_result(self, payload: object) -> None:
-        result = payload if isinstance(payload, dict) else {}
-        message = (
-            "수정 반영 작업 완료 · "
-            f"적용 {result.get('applied_count', 0)}건 · "
-            f"확인 필요 {result.get('failed_count', 0)}건 · "
-            f"건너뜀 {result.get('skipped_count', 0)}건"
-        )
-        details = result.get("skipped_details", ())
-        if isinstance(details, (list, tuple)) and details:
-            reasons = [
-                str(item.get("reason", ""))
-                for item in details[:10]
-                if isinstance(item, dict) and item.get("reason")
-            ]
-            if reasons:
-                message += "\n\n" + "\n".join(dict.fromkeys(reasons))
-        QMessageBox.information(
-            self,
-            "미반영 상품 번개 반영 결과",
-            message,
-        )
-
-    def _run_intake(self, payload: object) -> None:
-        if not isinstance(payload, dict):
-            return
-        if self._intake_command is None:
-            self.intake.status_label.setText("Intake orchestrator 미연결")
-            return
-        self.intake.run_button.setEnabled(False)
-        try:
-            result = self._intake_command(payload)
-            if isinstance(result, dict):
-                intake_result = result.get("intake")
-                reports = result.get("dispatch_reports", ())
-                created = len(getattr(intake_result, "created_sku_ids", ()))
-                completed = sum(len(getattr(report, "completed", ())) for report in reports)
-                quarantined = sum(len(getattr(report, "quarantined", ())) for report in reports)
-                self.intake.status_label.setText(
-                    f"사입 {created}벌 · 채널 출고 {completed}건 · 확인 필요 {quarantined}건"
-                )
-            else:
-                self.intake.status_label.setText("완료")
-        except Exception as exc:
-            self.intake.status_label.setText(f"{type(exc).__name__}: {exc}")
-        finally:
-            self.intake.run_button.setEnabled(True)
-            self._refresh_after_command()
-
-    def _refresh_after_command(self) -> None:
-        self.view_model.refresh()
-        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
-        self._refresh_matrix_if_idle()
-        if not self.inventory_matrix.has_running_task():
-            self.inventory_matrix._reload_bunjang_session()
-
-    def _refresh_after_ledger_reset(self, _counts: object) -> None:
-        self.bunjang_intake_studio.refresh()
-        self.band_intake_studio.refresh()
-        self.view_model.refresh()
-        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
-        if not self.inventory_matrix.has_running_task():
-            self.inventory_matrix._reload_bunjang_session()
-
-    def _show_error(self, message: str) -> None:
-        status_bar = self.statusBar()
-        if status_bar is not None:
-            status_bar.showMessage(message, 8_000)
-
-    def _mark_session_verified(self, channel: str, account: str) -> None:
-        marker = getattr(self._runtime, "mark_channel_session_verified", None)
-        if callable(marker):
-            try:
-                marker(channel, account)
-            except Exception as exc:
-                self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
 
     def _sync_clockwork_dashboard_gauge(self, *, active_gear_label: str = "") -> None:
         if self._clockwork_engine is None:
@@ -2464,6 +1435,7 @@ class MissionControlWindow(QMainWindow):
         else:
             self._db.close()
         super().closeEvent(event)  # type: ignore[arg-type]
+
 
 
 _STORE_ACCENTS: dict[str, tuple[str, str, str]] = {
@@ -2829,12 +1801,6 @@ class MultiStoreShellWindow(QMainWindow):
             app.quit()
 
 
-def _sku_ids_from_payload(payload: object) -> tuple[str, ...]:
-    if isinstance(payload, str):
-        return (payload,) if payload else ()
-    if isinstance(payload, (list, tuple, set, frozenset)):
-        return tuple(dict.fromkeys(str(item) for item in payload if str(item)))
-    return ()
 
 
 def _single_instance_server_name(app_root: Path) -> str:

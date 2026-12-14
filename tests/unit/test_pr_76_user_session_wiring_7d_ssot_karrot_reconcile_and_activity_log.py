@@ -226,7 +226,7 @@ def test_clockwork_activity_log_and_double_sale_warning_counter(tmp_path: Path) 
 
 def test_hud_workers_and_dashboard_activity_log_wiring_ast() -> None:
     worker_files = (
-        "src/nnos/hud/app.py",
+        "src/nnos/hud/app_workers.py",
         "src/nnos/hud/views/inventory_matrix_models.py",
         "src/nnos/hud/views/optimization_center.py",
         "src/nnos/hud/views/bunjang_queue_view.py",
