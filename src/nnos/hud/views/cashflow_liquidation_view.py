@@ -1325,6 +1325,22 @@ class CashflowLiquidationView(QWidget):
     def has_running_task(self) -> bool:
         return self._task is not None and self._task.isRunning()
 
+    def cancel_running_task(self) -> bool:
+        task = self._task
+        if task is None or not task.isRunning():
+            return False
+        try:
+            task.requestInterruption()
+            if not task.wait(300):
+                task.terminate()
+                task.wait(1_000)
+        except Exception:
+            pass
+        self._on_task_closed()
+        self.status_label.setText("중지됨")
+        self.status_message.emit("⏹ 진행 중인 예약/급매 작업을 강제 중지했습니다.")
+        return True
+
     def _band_mode(self) -> str:
         return "SHELL"
 

@@ -1863,6 +1863,32 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         """Return whether a matrix load or bulk action is still executing."""
         return self._task is not None
 
+    def cancel_running_task(self) -> bool:
+        """Force-stop an active inventory matrix background task and restore UI controls."""
+        task = self._task
+        if task is None:
+            return False
+        self._task = None
+        self._task_action = ""
+        self._task_session_context = None
+        try:
+            task.completed.disconnect(self._finish_task)
+        except Exception:
+            pass
+        try:
+            task.progress.disconnect(self._show_progress)
+        except Exception:
+            pass
+        if task.isRunning():
+            task.requestInterruption()
+            task.terminate()
+            task.wait(1_500)
+        self._set_progress_active(False)
+        self._update_action_buttons()
+        self.status_message.emit("진행 중이던 통합/플랫폼 작업을 강제 중지했습니다.")
+        self.task_finished.emit()
+        return True
+
     def closeEvent(self, event: QCloseEvent | None) -> None:
         if not self.prepare_shutdown():
             if event is not None:

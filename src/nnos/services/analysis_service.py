@@ -859,6 +859,14 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
         """Analyze one SKU through the same learned-pricing path as the studio batch."""
         return self.analyze_studio_skus((sku_id,), force_refresh=force_refresh)
 
+    def analyze_band_studio_skus(
+        self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
+    ) -> tuple[str, ...]:
+        """Run the independent ultra-lightweight Naver Band Studio AI pipeline."""
+        from nnos.services.band_studio_ai import analyze_band_studio_skus
+
+        return analyze_band_studio_skus(self, sku_ids, force_refresh=force_refresh)
+
     def _get_local_tag_ocr_engine(self) -> LocalTagOcrEngine:
         """Return a process-wide reusable LocalTagOcrEngine (load ONNX models once)."""
         engine = getattr(self, "local_tag_ocr_engine", None)

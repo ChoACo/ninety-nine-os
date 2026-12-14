@@ -99,7 +99,7 @@ def test_sidebar_removes_platform_studio_and_wires_channel_studios() -> None:
     assert 'self.bunjang_intake_studio = _make_channel_studio("BUNJANG")' in app_src
     assert 'self.band_intake_studio = _make_channel_studio("BAND")' in app_src
     assert "self.bunjang_studio_tabs" in app_src
-    assert "self.band_studio_tabs" in app_src
+    assert "studio_view=self.band_intake_studio" in app_src
     assert "take_bunjang_operations_panel" not in app_src
     assert "prewarm_cdp=not args.smoke_test" in app_src
     assert "_start_background_bunjang_prewarm" in app_src

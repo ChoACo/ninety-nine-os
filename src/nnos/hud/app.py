@@ -54,7 +54,6 @@ from nnos.hud.viewmodels.mission_control_vm import (
     MissionControlSnapshot,
     MissionControlViewModel,
 )
-from nnos.hud.views.band_studio_view import BandStudioView
 from nnos.hud.views.band_workspace_view import BandWorkspaceView
 from nnos.hud.views.bunjang_queue_view import BunjangQueueView
 from nnos.hud.views.bunjang_studio_view import BunjangStudioView
@@ -270,16 +269,36 @@ class MissionControlWindow(QMainWindow):
         )
 
         def _make_channel_studio(channel_mode: str) -> StudioWorkspace:
+            is_band = channel_mode.strip().upper() == "BAND"
+            band_analyze = (
+                getattr(runtime, "analyze_band_studio_skus", runtime.analyze_studio_skus)
+                if runtime is not None
+                else None
+            )
             return StudioWorkspace(
                 db,
                 store_profile_id=store_profile_id,
                 channel_mode=channel_mode,
                 folder_import=runtime.import_studio_folder if runtime is not None else None,
-                analyze_command=runtime.analyze_studio_skus if runtime is not None else None,
+                analyze_command=(
+                    band_analyze
+                    if is_band
+                    else (runtime.analyze_studio_skus if runtime is not None else None)
+                ),
                 studio_command=runtime.render_studio_sku if runtime is not None else None,
-                tryon_command=runtime.render_premium_tryon if runtime is not None else None,
+                tryon_command=(
+                    None
+                    if is_band
+                    else (runtime.render_premium_tryon if runtime is not None else None)
+                ),
                 lookbook_command=(
-                    runtime.render_openrouter_lookbook if runtime is not None else None
+                    None
+                    if is_band
+                    else (
+                        runtime.render_openrouter_lookbook
+                        if runtime is not None
+                        else None
+                    )
                 ),
                 studio_background_command=(
                     runtime.render_studio_with_background if runtime is not None else None
@@ -401,9 +420,6 @@ class MissionControlWindow(QMainWindow):
         self.bunjang_queue = BunjangQueueView(
             db, runtime, defer_initial_load=True
         )
-        self.band_studio = BandStudioView(
-            db, runtime, store_profile_id, defer_initial_load=True
-        )
         self.dashboard_hub = DashboardHubView(self.dashboard, self.exceptions)
         self.bunjang_studio_tabs = QTabWidget()
         self.bunjang_studio_tabs.addTab(
@@ -414,16 +430,6 @@ class MissionControlWindow(QMainWindow):
         )
         self.bunjang_studio_tabs.currentChanged.connect(
             self._on_bunjang_studio_subtab_changed
-        )
-        self.band_studio_tabs = QTabWidget()
-        self.band_studio_tabs.addTab(
-            self.band_intake_studio, "📸 촬영 · AI · 누끼 · 밴드 등록"
-        )
-        self.band_studio_tabs.addTab(
-            self.band_studio, "🟢 밴드 시작가 · 문구 · 예약 상세"
-        )
-        self.band_studio_tabs.currentChanged.connect(
-            self._on_band_studio_subtab_changed
         )
         self.bunjang_workspace = BunjangWorkspaceView(
             None,
@@ -446,7 +452,7 @@ class MissionControlWindow(QMainWindow):
                 if runtime is not None
                 else None
             ),
-            studio_view=self.band_studio_tabs,
+            studio_view=self.band_intake_studio,
         )
         for tab_widget in (
             self.dashboard_hub,
@@ -504,10 +510,8 @@ class MissionControlWindow(QMainWindow):
         self.bunjang_intake_studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.band_intake_studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.bunjang_studio.skus_changed.connect(self._refresh_skus_incrementally)
-        self.band_studio.skus_changed.connect(self._refresh_skus_incrementally)
         self.bunjang_queue.skus_changed.connect(self._refresh_skus_incrementally)
         self.bunjang_studio.status_message.connect(self._show_error)
-        self.band_studio.status_message.connect(self._show_error)
         self.bunjang_queue.status_message.connect(self._show_error)
         self.exceptions.action_requested.connect(self._handle_exception_action)
         self.intake.intake_requested.connect(self._run_intake)
@@ -721,6 +725,22 @@ class MissionControlWindow(QMainWindow):
             self.health_signals.append(signal)
             layout.addWidget(signal)
         layout.addStretch(1)
+        self.force_stop_button = QPushButton("⏹ 작업 중지")
+        self.force_stop_button.setFixedHeight(30)
+        self.force_stop_button.setToolTip("현재 실행 중인 모든 백그라운드 작업을 강제 중지합니다.")
+        self.force_stop_button.setStyleSheet(
+            "QPushButton {"
+            " background: #7F1D1D; color: #FEE2E2; border: 1px solid #DC2626;"
+            " border-radius: 6px; padding: 0 12px; font-weight: 700; font-size: 12px;"
+            "}"
+            "QPushButton:hover { background: #B91C1C; }"
+            "QPushButton:disabled {"
+            " background: #1F2430; color: #6B7280; border: 1px solid #2D3342;"
+            "}"
+        )
+        self.force_stop_button.setEnabled(False)
+        self.force_stop_button.clicked.connect(self._force_stop_active_tasks)
+        layout.addWidget(self.force_stop_button)
         self.mini_hud_toggle = QPushButton("📌 미니 HUD")
         self.mini_hud_toggle.setFixedHeight(30)
         self.mini_hud_toggle.setProperty("variant", "subtle")
@@ -928,14 +948,8 @@ class MissionControlWindow(QMainWindow):
             self.bunjang_intake_studio.refresh()
         if getattr(self.band_intake_studio, "_initial_load_done", False):
             self.band_intake_studio.refresh()
-        if getattr(self.bunjang_intake_studio, "_initial_load_done", False):
-            self.bunjang_intake_studio.refresh()
-        if getattr(self.band_intake_studio, "_initial_load_done", False):
-            self.band_intake_studio.refresh()
         if getattr(self.bunjang_studio, "_initial_load_done", False):
             self.bunjang_studio.refresh()
-        if getattr(self.band_studio, "_initial_load_done", False):
-            self.band_studio.refresh()
         self.bunjang_queue.refresh()
         ts = kst_now().strftime("%H:%M:%S")
         msg = f"전체 현황 새로고침 완료 ({ts})"
@@ -949,12 +963,6 @@ class MissionControlWindow(QMainWindow):
         elif subtab_index == 1:
             self.bunjang_studio.refresh()
 
-    def _on_band_studio_subtab_changed(self, subtab_index: int) -> None:
-        if subtab_index == 0:
-            self.band_intake_studio.refresh()
-        elif subtab_index == 1:
-            self.band_studio.refresh()
-
     def _open_bunjang_studio_for_sku(self, sku_id: str) -> None:
         self._open_workspace_tab(3, 0)
         self.bunjang_studio_tabs.setCurrentIndex(1)
@@ -963,9 +971,7 @@ class MissionControlWindow(QMainWindow):
 
     def _open_band_studio_for_sku(self, sku_id: str) -> None:
         self._open_workspace_tab(4, 0)
-        self.band_studio_tabs.setCurrentIndex(1)
-        if sku_id:
-            self.band_studio.select_sku_by_id(sku_id)
+        self.band_intake_studio.refresh()
 
     def _on_bunjang_workspace_tab_changed(self, tab_index: int) -> None:
         if self.stack.currentWidget() is not self.bunjang_workspace:
@@ -987,9 +993,7 @@ class MissionControlWindow(QMainWindow):
         if self.stack.currentWidget() is not self.band_workspace:
             return
         if tab_index == 0:
-            self._on_band_studio_subtab_changed(
-                self.band_studio_tabs.currentIndex()
-            )
+            self.band_intake_studio.refresh()
         elif tab_index == 1:
             self.inventory_matrix._refresh_band_sold_table()
         elif tab_index == 2:
@@ -1086,6 +1090,7 @@ class MissionControlWindow(QMainWindow):
 
     def _refresh_telemetry(self) -> None:
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
+        self._sync_force_stop_button()
         self.view_model.refresh()
 
     def _bulk_work_running(self) -> bool:
@@ -1371,6 +1376,7 @@ class MissionControlWindow(QMainWindow):
         task.progress.connect(self._update_mini_hud_progress)
         task.completed.connect(self._finish_bunjang_task)
         task.finished.connect(task.deleteLater)
+        self._sync_force_stop_button(force_enabled=True)
         task.start()
 
     def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
@@ -1433,8 +1439,8 @@ class MissionControlWindow(QMainWindow):
         self.inventory_matrix._refresh_band_sold_table()
         if getattr(self.bunjang_studio, "_initial_load_done", False):
             self.bunjang_studio.refresh()
-        if getattr(self.band_studio, "_initial_load_done", False):
-            self.band_studio.refresh()
+        if getattr(self.band_intake_studio, "_initial_load_done", False):
+            self.band_intake_studio.refresh()
         self.view_model.refresh()
 
     def _band_comment_completed_dates(self) -> dict[str, str]:
@@ -1798,6 +1804,7 @@ class MissionControlWindow(QMainWindow):
         task.progress.connect(self.dashboard.show_market_harvest_progress)
         task.completed.connect(self._finish_market_harvest)
         task.finished.connect(task.deleteLater)
+        self._sync_force_stop_button(force_enabled=True)
         task.start()
 
     def _finish_market_harvest(self, succeeded: bool, result: object) -> None:
@@ -1943,7 +1950,112 @@ class MissionControlWindow(QMainWindow):
             except Exception as exc:
                 self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
 
+    def _has_any_running_task(self) -> bool:
+        bunjang_running = self._bunjang_task is not None and self._bunjang_task.isRunning()
+        band_perm_running = (
+            self._band_permission_task is not None
+            and self._band_permission_task.isRunning()
+        )
+        if bunjang_running or band_perm_running:
+            return True
+        for view in (
+            self.bunjang_intake_studio,
+            self.band_intake_studio,
+            self.inventory_matrix,
+            self.cashflow,
+            self.optimization,
+            self.bunjang_studio,
+            self.bunjang_queue,
+        ):
+            checker = getattr(view, "has_running_task", None)
+            if callable(checker) and checker():
+                return True
+        return False
+
+    def _sync_force_stop_button(self, *, force_enabled: bool | None = None) -> None:
+        button = getattr(self, "force_stop_button", None)
+        if button is None:
+            return
+        active = bool(force_enabled) if force_enabled is not None else self._has_any_running_task()
+        button.setEnabled(active)
+
+    def _force_stop_active_tasks(self) -> None:
+        """Force-stop whichever OS background task is currently executing."""
+        stopped: list[str] = []
+        if self._bunjang_task is not None:
+            task = self._bunjang_task
+            self._bunjang_task = None
+            self._bunjang_task_handler = None
+            self._bunjang_task_label = ""
+            for sig_handler in (
+                (task.completed, self._finish_bunjang_task),
+                (task.completed, self._finish_market_harvest),
+                (task.progress, self.dashboard.show_command_progress),
+                (task.progress, self.dashboard.show_market_harvest_progress),
+                (task.progress, self._update_mini_hud_progress),
+            ):
+                try:
+                    sig_handler[0].disconnect(sig_handler[1])
+                except Exception:
+                    pass
+            if task.isRunning():
+                task.requestInterruption()
+                task.terminate()
+                task.wait(1_500)
+            self.dashboard.clear_command_progress()
+            self.dashboard.clear_market_harvest_progress()
+            for button in self.dashboard.operation_buttons:
+                button.setEnabled(True)
+            self.dashboard.market_harvest_button.setEnabled(True)
+            self.settings.bunjang_recovery_button.setEnabled(True)
+            self.settings.bunjang_live_crawl_button.setEnabled(True)
+            self.settings.band_ledger_import_button.setEnabled(True)
+            stopped.append("대시보드/마켓 작업")
+
+        if self._band_permission_task is not None:
+            perm_task = self._band_permission_task
+            self._band_permission_task = None
+            if perm_task.isRunning():
+                perm_task.requestInterruption()
+                perm_task.terminate()
+                perm_task.wait(1_500)
+            stopped.append("밴드 댓글 권한 작업")
+
+        for label, view in (
+            ("번장 작업실", self.bunjang_intake_studio),
+            ("밴드 작업실", self.band_intake_studio),
+            ("통합/플랫폼 관리", self.inventory_matrix),
+            ("예약·로테이션/현금흐름", self.cashflow),
+        ):
+            canceller = getattr(view, "cancel_running_task", None)
+            if callable(canceller) and canceller():
+                stopped.append(label)
+
+        for label, view in (
+            ("최적화 센터", self.optimization),
+            ("번장 상세 스튜디오", self.bunjang_studio),
+            ("번장 대기열", self.bunjang_queue),
+        ):
+            checker = getattr(view, "has_running_task", None)
+            if callable(checker) and checker():
+                task = getattr(view, "_task", None)
+                if task is not None:
+                    view._task = None
+                    if task.isRunning():
+                        task.requestInterruption()
+                        task.terminate()
+                        task.wait(1_500)
+                    stopped.append(label)
+
+        self._clear_mini_hud_task()
+        self._sync_force_stop_button(force_enabled=False)
+        if stopped:
+            self._show_error(f"현재 작업 강제 중지 완료: {', '.join(stopped)}")
+        else:
+            self._show_error("현재 실행 중인 작업이 없습니다.")
+
     def _update_mini_hud_progress(self, completed: int, total: int, label: str) -> None:
+        self._sync_force_stop_button(force_enabled=True)
         self.mini_hud.update_state(
             progress_label=label,
             task_detail=label,
@@ -1952,6 +2064,7 @@ class MissionControlWindow(QMainWindow):
         )
 
     def _clear_mini_hud_task(self) -> None:
+        self._sync_force_stop_button()
         self.mini_hud.update_state(
             progress_label="대기 중",
             task_detail="실행 중인 백그라운드 작업이 없습니다.",

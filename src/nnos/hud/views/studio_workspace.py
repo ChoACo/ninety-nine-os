@@ -60,6 +60,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from nnos.channels.band.post_content import (
+    clean_band_title,
+    strip_no_brand_from_band_title,
+)
 from nnos.channels.bunjang.exporter import IMAGE_LIMIT_PER_PRODUCT
 from nnos.channels.fruits.mapper import map_sku_to_fruits
 from nnos.domain.categories import (
@@ -107,6 +111,7 @@ from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.studio_workspace_repo import StudioWorkspaceRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.services.band_studio_ai import compute_band_fixed_price_krw
 
 FolderImport = Callable[[Path], object]
 AnalyzeCommand = Callable[..., object]
@@ -812,8 +817,10 @@ class StudioWorkspace(QWidget):
             header_title = "🎨 번장 작업실 · 촬영 · AI · 누끼"
             header_subtitle = "촬영 폴더 불러오기 · AI 분석 · 누끼 · 번개장터 즉시/일괄 등록"
         elif self.channel_mode == "BAND":
-            header_title = "🎨 밴드 작업실 · 촬영 · AI · 누끼"
-            header_subtitle = "촬영 폴더 불러오기 · AI 분석 · 누끼 · 네이버밴드 단독 예약"
+            header_title = "🎨 밴드 작업실 · 초경량 AI · 누끼 · 고정가 예약"
+            header_subtitle = (
+                "촬영 폴더 불러오기 · OCR/초경량 AI(제목·고정가) · 누끼 · 네이버밴드 단독 예약"
+            )
         else:
             header_title = "🎨 작업실"
             header_subtitle = "촬영 · AI 분석 · 누끼 · 채널 등록 원스톱"
@@ -908,7 +915,10 @@ class StudioWorkspace(QWidget):
         self.lookbook_button = QPushButton("✨ 고가 착샷 생성 (OpenRouter)")
         self.lookbook_button.setProperty("variant", "ai")
         self.lookbook_button.clicked.connect(self._request_openrouter_lookbook)
-        self._job_buttons.append(self.lookbook_button)
+        if self.channel_mode == "BAND":
+            self.lookbook_button.setVisible(False)
+        else:
+            self._job_buttons.append(self.lookbook_button)
         toolbar.addWidget(self.lookbook_button)
         self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
         self.vton_button.setProperty("variant", "ai")
@@ -1308,6 +1318,53 @@ class StudioWorkspace(QWidget):
         handoff_widget = QWidget()
         handoff_widget.setLayout(handoff_row)
         actions.addWidget(handoff_widget, 2, 1)
+        self.band_post_preview = QTextEdit()
+        self.band_post_preview.setObjectName("bandPostPreview")
+        self.band_post_preview.setReadOnly(True)
+        self.band_post_preview.setMaximumHeight(68)
+        self.band_post_preview.setPlaceholderText("밴드 게시 미리보기 (제목 + 가격)")
+        self.band_post_preview.setVisible(self.channel_mode == "BAND")
+        self._band_preset_widget = QWidget()
+        band_preset_row = QHBoxLayout(self._band_preset_widget)
+        band_preset_row.setContentsMargins(0, 0, 0, 0)
+        band_preset_row.setSpacing(4)
+        for preset_price, preset_label in (
+            (5_000, "5천 (일반)"),
+            (10_000, "1만 (패딩·코트)"),
+            (15_000, "1.5만"),
+            (20_000, "2만"),
+        ):
+            btn = QPushButton(preset_label)
+            btn.clicked.connect(
+                lambda _checked=False, p=preset_price: self.price_input.setValue(p)
+            )
+            band_preset_row.addWidget(btn, 1)
+        self._band_preset_widget.setVisible(self.channel_mode == "BAND")
+        if self.channel_mode == "BAND":
+            form.addRow("고정가 프리셋", self._band_preset_widget)
+            form.addRow("밴드 미리보기", self.band_post_preview)
+            self.title_input.textChanged.connect(self._update_band_post_preview)
+            self.price_input.valueChanged.connect(self._update_band_post_preview)
+            for widget in (
+                self.bunjang_sync_label,
+                self.bunjang_readiness_label,
+                self.channel_recommendation_badge,
+                self.ai_price_button,
+                self.price_evidence_button,
+            ):
+                widget.setVisible(False)
+            for field_widget in (
+                model_code_widget,
+                self.condition_input,
+                self.color_input,
+                self.description_input,
+                self.tags_label,
+            ):
+                field_widget.setVisible(False)
+                label_widget = form.labelForField(field_widget)
+                if label_widget is not None:
+                    label_widget.setVisible(False)
+
         if self.channel_mode == "BUNJANG":
             self.band_solo_publish_button.setVisible(False)
             self.open_band_studio_button.setVisible(False)
@@ -1316,6 +1373,7 @@ class StudioWorkspace(QWidget):
             self.bunjang_selected_button.setVisible(False)
             self.bunjang_all_button.setVisible(False)
             self.open_bunjang_studio_button.setVisible(False)
+            self.open_band_studio_button.setVisible(False)
 
         self.reconcile_widget = QWidget()
         self.reconcile_widget.setLayout(reconcile_row)
@@ -3046,6 +3104,30 @@ class StudioWorkspace(QWidget):
         """Return whether a background studio/channel operation is still active."""
         return self._active_task is not None
 
+    def cancel_running_task(self) -> bool:
+        """Force-stop any active background studio worker and restore controls."""
+        task = self._active_task
+        if task is None:
+            return False
+        try:
+            task.requestInterruption()
+            if not task.wait(300):
+                task.terminate()
+                task.wait(1_000)
+        except Exception:
+            pass
+        self._active_task = None
+        self._task_outcome = None
+        self._task_success_handler = None
+        self._clear_all_sku_progress()
+        self.progress_bar.setVisible(False)
+        self.progress_label.setText("⏹ 작업이 강제 중지되었습니다.")
+        for button in self._job_buttons:
+            button.setEnabled(True)
+        self.task_finished.emit()
+        self.status_message.emit("⏹ 작업실 현재 작업을 강제 중지했습니다.")
+        return True
+
     @pyqtSlot(str, str)
     def _apply_sku_progress(self, sku_id: str, stage_label: str) -> None:
         """Show the inline gauge only on the SKU currently being processed."""
@@ -3247,7 +3329,19 @@ class StudioWorkspace(QWidget):
         else:
             self.bunjang_sync_label.setText("번개 연결 정보 없음")
             self.bunjang_sync_label.setVisible(False)
-        self.price_input.setValue(sku.base_list_price_krw)
+        if self.channel_mode == "BAND":
+            fixed_price, fixed_rationale = compute_band_fixed_price_krw(sku)
+            band_display_price = (
+                sku.band_list_price_krw
+                if sku.band_list_price_krw and sku.band_list_price_krw > 0
+                else fixed_price
+            )
+            self.price_input.setValue(band_display_price)
+            self.price_evidence_label.setText(
+                f"밴드 고정가 기준: {fixed_rationale} (시세검색 생략 · 제목+가격 전용)"
+            )
+        else:
+            self.price_input.setValue(sku.base_list_price_krw)
         evidence = sku.attributes.get("bunjang_price_evidence")
         recommended = _non_negative_int(sku.attributes.get("ai_recommended_price_krw"))
         if recommended is None:
@@ -3255,7 +3349,8 @@ class StudioWorkspace(QWidget):
         if recommended is None and isinstance(evidence, Mapping):
             recommended = _non_negative_int(evidence.get("recommended_krw"))
         self._ai_recommended_price = recommended
-        self.price_evidence_label.setText(self._price_evidence_text(evidence))
+        if self.channel_mode != "BAND":
+            self.price_evidence_label.setText(self._price_evidence_text(evidence))
         self.price_evidence_label.setToolTip(
             str(evidence.get("query") or "") if isinstance(evidence, Mapping) else ""
         )
@@ -3271,7 +3366,10 @@ class StudioWorkspace(QWidget):
         self.ai_price_button.setText(
             "AI 추천가 적용" if self._ai_recommended_price is not None else "AI 추천가"
         )
-        self.title_input.setText(sku.title)
+        if self.channel_mode == "BAND":
+            self.title_input.setText(clean_band_title(sku.title, sku.attributes))
+        else:
+            self.title_input.setText(sku.title)
         self.brand_input.setText(sku.brand)
         self.model_line_input.setText(str(sku.attributes.get("model_line") or ""))
         self.style_code_input.setText(str(sku.attributes.get("style_code") or ""))
@@ -3297,6 +3395,7 @@ class StudioWorkspace(QWidget):
         self._update_readiness_badges(sku)
         self._update_channel_recommendation(sku)
         self._update_platform_copy_preview()
+        self._update_band_post_preview()
         self._refresh_reconcile_controls(sku.sku_id)
 
     def _update_channel_recommendation(self, sku: Sku) -> None:
@@ -3327,6 +3426,17 @@ class StudioWorkspace(QWidget):
         self.channel_recommendation_badge.setText(recommendation.badge_text)
         self.channel_recommendation_badge.setToolTip(
             f"{recommendation.reason}\n신뢰도 {recommendation.confidence:.0%}"
+        )
+
+    def _update_band_post_preview(self, *_args: object) -> None:
+        if not hasattr(self, "band_post_preview"):
+            return
+        if self.channel_mode != "BAND":
+            return
+        title = strip_no_brand_from_band_title(self.title_input.text().strip())
+        price = int(self.price_input.value() or 0)
+        self.band_post_preview.setPlainText(
+            f"{title}\n{price:,}" if title else ""
         )
 
     def _update_platform_copy_preview(self, *_args: object) -> None:
@@ -3678,8 +3788,26 @@ class StudioWorkspace(QWidget):
             self.status_message.emit("상품 저장 서비스가 연결되지 않았습니다.")
             return
         try:
+            raw_title = self.title_input.text().strip()
+            saved_title = (
+                strip_no_brand_from_band_title(raw_title)
+                if self.channel_mode == "BAND"
+                else raw_title
+            )
+            saved_description = (
+                ""
+                if self.channel_mode == "BAND"
+                else self.description_input.toPlainText().strip()
+            )
+            saved_attrs: dict[str, object] = {
+                **sku.attributes,
+                "model_line": self.model_line_input.text().strip(),
+                "style_code": self.style_code_input.text().strip(),
+            }
+            if self.channel_mode == "BAND":
+                saved_attrs["band_only"] = True
             fields: dict[str, object] = {
-                "title": self.title_input.text().strip(),
+                "title": saved_title,
                 "brand": self.brand_input.text().strip(),
                 "category": self.category_input.text().strip(),
                 "size": self.size_custom_input.text().strip() or "Free",
@@ -3688,14 +3816,10 @@ class StudioWorkspace(QWidget):
                 ),
                 "condition_grade": self.condition_input.selected_value or "사용감 없음",
                 "color": self.color_input.text().strip(),
-                "description": self.description_input.toPlainText().strip(),
+                "description": saved_description,
                 "base_list_price_krw": self.price_input.value(),
                 "band_list_price_krw": self.price_input.value(),
-                "attributes": {
-                    **sku.attributes,
-                    "model_line": self.model_line_input.text().strip(),
-                    "style_code": self.style_code_input.text().strip(),
-                },
+                "attributes": saved_attrs,
             }
             updated = self._save_command(
                 sku.sku_id,
