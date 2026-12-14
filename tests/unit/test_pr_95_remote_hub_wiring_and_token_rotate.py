@@ -259,7 +259,7 @@ def test_workstation_sync_coordinator_push_pull_and_loop_prevention(tmp_path: Pa
                 "updated_at": kst_now().isoformat(),
             },
         )
-        set_pickup_mark(hub_rt.db, channel="band", item_key="sku-pc-001", picked_up=True)
+        set_pickup_mark(hub_rt.db, channel_code="band", item_key="sku-pc-001", picked_up=True)
 
         # Pull Hub -> Main PC
         pulled = coord.pull_store_once("ninety_nine")
