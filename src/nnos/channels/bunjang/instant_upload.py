@@ -272,7 +272,7 @@ class InstantUploadMixin(ProshopCommonMixin):
 
         self.transport.register_role_tabs(BUNJANG_ROLE_URLS)
         with self.transport.acquire_session("bunjang_instant_upload"):
-            page = self.transport.acquire_role_page(
+            page = self._acquire_role_page(
                 "instant", BUNJANG_INSTANT_UPLOAD_URL, navigate=False
             )
             goto = getattr(page, "goto", None)
@@ -330,7 +330,7 @@ class InstantUploadMixin(ProshopCommonMixin):
                     wait_fn(400)
 
             if not pid:
-                manage_page = self.transport.acquire_role_page(
+                manage_page = self._acquire_role_page(
                     "manage", BUNJANG_MANAGE_URL, navigate=True
                 )
                 recent_rows = (

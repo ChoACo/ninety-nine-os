@@ -176,9 +176,18 @@ class BulkUploadMixin(ProshopCommonMixin):
                 total = self._queue_total(page)
                 rows = self._row_count(page)
                 if total not in (None, 0) or rows > 0:
-                    raise RuntimeError(
-                        f"기존 등록 대기 행이 남아 있어 차단했습니다 (총={total!r}, 행={rows})."
-                    )
+                    if effective_submit and self._clear_stale_upload_queue(page, submit_phase):
+                        logger.info(
+                            "이전 미완료 등록 대기 행 자동 정리 완료 (총=%r, 행=%d) · 새 배치 진행",
+                            total,
+                            rows,
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"기존 등록 대기 행이 남아 있어 차단했습니다 "
+                            f"(총={total!r}, 행={rows}). "
+                            "프로상점 일괄등록 화면에서 기존 행을 삭제한 뒤 다시 시도해 주세요."
+                        )
                 phase = "엑셀 파일 업로드"
                 logger.info("공식 엑셀 업로드 시작 · %d개", len(requests))
                 page.locator(EXCEL_UPLOAD_INPUT_SELECTOR).set_input_files(
@@ -573,36 +582,195 @@ class BulkUploadMixin(ProshopCommonMixin):
         return False
 
     @staticmethod
-    def read_registration_queue_snapshot(page: Any) -> dict[str, Any]:
-        """Read Bunjang Proshop '등록 대기 목록' counters and visible queued titles."""
+    def read_registration_queue_snapshot(
+        page: Any,
+        *,
+        hydration_timeout_s: float = 12.0,
+    ) -> dict[str, Any]:
+        """Read Bunjang Proshop '등록 대기 목록' counters and all queued titles (SPA-safe)."""
+        page = getattr(page, "raw_page", page)
+        if not callable(getattr(page, "locator", None)):
+            raise RuntimeError(
+                "번개장터 대기열 페이지 핸들이 올바르지 않습니다 (raw Playwright Page 필요)."
+            )
         queue_path = urlsplit(BULK_UPLOAD_QUEUE_URL).path.rstrip("/")
         current_path = urlsplit(str(getattr(page, "url", ""))).path.rstrip("/")
         if current_path != queue_path and callable(getattr(page, "goto", None)):
             page.goto(BULK_UPLOAD_QUEUE_URL)
-            wait_fn = getattr(page, "wait_for_timeout", None)
-            if callable(wait_fn):
-                wait_fn(300)
-        body = ""
-        try:
-            body = re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
-        except Exception:
-            body = ""
+        wait_load = getattr(page, "wait_for_load_state", None)
+        if callable(wait_load):
+            try:
+                wait_load("domcontentloaded", timeout=10_000)
+            except Exception:
+                pass
 
-        def _extract_int(pattern: str) -> int | None:
-            match = re.search(pattern, body)
+        wait_fn = getattr(page, "wait_for_timeout", None)
+
+        def _read_body() -> str:
+            try:
+                return re.sub(r"\s+", " ", str(page.locator("body").inner_text())).strip()
+            except Exception:
+                return ""
+
+        def _extract_int(text: str, pattern: str) -> int | None:
+            match = re.search(pattern, text)
             return int(match.group(1).replace(",", "")) if match else None
+
+        body = _read_body()
+        # Wait for React SPA to hydrate '전체 등록 예정' / '오늘 등록 완료' counters.
+        has_counters = bool(
+            re.search(r"(?:전체\s*등록\s*예정|오늘\s*등록\s*완료)", body)
+        )
+        if not has_counters and callable(wait_fn):
+            deadline = time.monotonic() + max(0.5, float(hydration_timeout_s))
+            clicked_tab = False
+            while time.monotonic() < deadline:
+                wait_fn(350)
+                body = _read_body()
+                if re.search(r"(?:전체\s*등록\s*예정|오늘\s*등록\s*완료)", body):
+                    has_counters = True
+                    break
+                if not clicked_tab and "등록 대기 목록" in body:
+                    try:
+                        tab = page.get_by_text("등록 대기 목록", exact=True)
+                        if tab.count() > 0 and tab.first.is_visible():
+                            tab.first.click(timeout=2_000)
+                            clicked_tab = True
+                    except Exception:
+                        clicked_tab = True
+
+        total_scheduled = _extract_int(body, r"전체\s*등록\s*예정\s*([\d,]+)")
+        extra_chunks: list[str] = []
+        live_rows: list[dict[str, str]] = []
+        seen_row_keys: set[tuple[str, str]] = set()
+
+        def _ingest_rows(raw_items: Any) -> None:
+            if not isinstance(raw_items, list):
+                return
+            for item in raw_items:
+                if isinstance(item, dict):
+                    title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+                    sched = re.sub(r"\s+", " ", str(item.get("scheduled_date") or "")).strip()
+                    cat = re.sub(r"\s+", " ", str(item.get("category") or "")).strip()
+                    details = re.sub(r"\s+", " ", str(item.get("details") or "")).strip()
+                    raw_text = re.sub(r"\s+", " ", str(item.get("raw_text") or "")).strip()
+                    if raw_text:
+                        extra_chunks.append(raw_text)
+                    if title:
+                        extra_chunks.append(title)
+                        key = (sched, title.casefold())
+                        if key not in seen_row_keys:
+                            seen_row_keys.add(key)
+                            live_rows.append(
+                                {
+                                    "scheduled_date": sched,
+                                    "title": title,
+                                    "category": cat,
+                                    "details": details,
+                                    "raw_text": raw_text or title,
+                                }
+                            )
+                elif item:
+                    extra_chunks.append(str(item))
+
+        # Wait for table rows and collect structured rows across scrolled containers.
+        if (total_scheduled or 0) > 0 and callable(wait_fn):
+            row_deadline = time.monotonic() + 4.0
+            while time.monotonic() < row_deadline:
+                try:
+                    row_cnt = int(page.locator("table tbody tr").count())
+                except Exception:
+                    row_cnt = 0
+                if row_cnt > 0:
+                    break
+                wait_fn(250)
+            body = _read_body() or body
+
+        eval_fn = getattr(page, "evaluate", None)
+        if callable(eval_fn) and ((total_scheduled or 0) > 0 or not has_counters):
+            try:
+                collected = eval_fn(
+                    r"""async () => {
+                        const byKey = new Map();
+                        const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+                        const findColIdx = (headers, patterns, fallback) => {
+                            for (let i = 0; i < headers.length; i++) {
+                                if (patterns.some((p) => headers[i].includes(p))) return i;
+                            }
+                            return fallback;
+                        };
+                        const grab = () => {
+                            const ths = Array.from(
+                                document.querySelectorAll('table thead th')
+                            ).map((th) => clean(th.innerText));
+                            const dateIdx = findColIdx(ths, ['등록 날짜', '날짜'], 1);
+                            const titleIdx = findColIdx(ths, ['상품명'], 3);
+                            const catIdx = findColIdx(ths, ['카테고리'], 4);
+                            const detIdx = findColIdx(ths, ['상세정보'], 5);
+                            const rows = document.querySelectorAll('table tbody tr');
+                            rows.forEach((r) => {
+                                const cells = Array.from(r.querySelectorAll('td'))
+                                    .map((td) => clean(td.innerText));
+                                const raw = clean(r.innerText);
+                                if (!raw) return;
+                                let title = cells[titleIdx] || '';
+                                if (!title && cells.length >= 2) {
+                                    title = cells.find(
+                                        (c) => c.length > 2 && !/^\d{4}[.\-]\d{2}/.test(c)
+                                    ) || '';
+                                }
+                                const sched = cells[dateIdx] || '';
+                                const cat = cells[catIdx] || '';
+                                const details = cells[detIdx] || '';
+                                const key = `${sched}||${title || raw}`;
+                                if (!byKey.has(key)) {
+                                    byKey.set(key, {
+                                        scheduled_date: sched,
+                                        title: title || raw,
+                                        category: cat,
+                                        details: details,
+                                        raw_text: raw,
+                                    });
+                                }
+                            });
+                        };
+                        grab();
+                        const nodes = Array.from(
+                            document.querySelectorAll('div, section, main')
+                        );
+                        const scrollers = nodes.filter(
+                            (el) => el.scrollHeight > el.clientHeight + 40
+                                && el.querySelector('table')
+                        );
+                        for (const sc of scrollers) {
+                            const step = Math.max(240, Math.floor(sc.clientHeight * 0.7));
+                            for (let y = 0; y <= sc.scrollHeight; y += step) {
+                                sc.scrollTop = y;
+                                await new Promise((r) => setTimeout(r, 80));
+                                grab();
+                            }
+                            sc.scrollTop = 0;
+                        }
+                        return Array.from(byKey.values());
+                    }"""
+                )
+                _ingest_rows(collected)
+            except Exception:
+                pass
 
         today_pair = re.search(r"오늘\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)
         month_pair = re.search(r"이번달\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)
+        combined = " ".join([body, *extra_chunks]).strip()
         return {
-            "total_scheduled": _extract_int(r"전체\s*등록\s*예정\s*([\d,]+)"),
-            "today_scheduled": _extract_int(r"오늘\s*등록\s*예정\s*([\d,]+)"),
-            "month_scheduled": _extract_int(r"이번달\s*등록\s*예정\s*([\d,]+)"),
+            "total_scheduled": total_scheduled,
+            "today_scheduled": _extract_int(body, r"오늘\s*등록\s*예정\s*([\d,]+)"),
+            "month_scheduled": _extract_int(body, r"이번달\s*등록\s*예정\s*([\d,]+)"),
             "today_completed": int(today_pair.group(1).replace(",", "")) if today_pair else None,
             "today_limit": int(today_pair.group(2).replace(",", "")) if today_pair else None,
             "month_completed": int(month_pair.group(1).replace(",", "")) if month_pair else None,
             "month_limit": int(month_pair.group(2).replace(",", "")) if month_pair else None,
-            "body_folded": body.casefold(),
+            "rows": live_rows,
+            "body_folded": combined.casefold(),
         }
 
     def _confirm_bulk_queue_submission(
@@ -687,7 +855,15 @@ class BulkUploadMixin(ProshopCommonMixin):
                 collected += 1
                 titles.append(title)
                 if status != POSSIBLE_LABEL or error_class or unmatched:
-                    failures.append(title or f"현재 페이지 {index + 1}행")
+                    reasons: list[str] = []
+                    if status and status != POSSIBLE_LABEL:
+                        reasons.append(f"상태={status}")
+                    if unmatched:
+                        reasons.append("이미지 미매칭")
+                    if error_class:
+                        reasons.append("입력값 오류")
+                    suffix = f" ({', '.join(reasons)})" if reasons else ""
+                    failures.append(f"{title or f'현재 페이지 {index + 1}행'}{suffix}")
             page_key = tuple(titles)
             if page_key in seen:
                 raise RuntimeError("등록 검수 페이지가 반복되어 검수를 중단했습니다.")
@@ -722,3 +898,82 @@ class BulkUploadMixin(ProshopCommonMixin):
             popup = popup_info.value
         self._wait_for_visible_heading(popup, IMAGE_UPLOAD_HEADING)
         return popup
+
+    def _clear_stale_upload_queue(
+        self,
+        page: Any,
+        submit_phase: dict[str, bool],
+    ) -> bool:
+        """Attempt to clear leftover draft rows on Bunjang's mass-upload page."""
+        prev_submit = submit_phase["value"]
+        submit_phase["value"] = True
+        try:
+            def _is_empty() -> bool:
+                return self._queue_total(page) in (None, 0) and self._row_count(page) == 0
+
+            def _click_confirm_modal() -> None:
+                for confirm_label in ("확인", "삭제", "삭제하기"):
+                    try:
+                        btn = page.get_by_role("button", name=confirm_label, exact=True)
+                        if btn.count() > 0 and btn.last.is_visible() and btn.last.is_enabled():
+                            btn.last.click(timeout=3_000)
+                            page.wait_for_timeout(300)
+                            return
+                    except Exception:
+                        continue
+
+            def _wait_until_empty(timeout_s: float = 8.0) -> bool:
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    if _is_empty():
+                        return True
+                    page.wait_for_timeout(min(300, max(50, self._poll_interval_ms)))
+                return _is_empty()
+
+            # Strategy A: Direct full-clear button ("전체 삭제" / "일괄 삭제" / "초기화")
+            for clear_label in ("전체 삭제", "전체삭제", "일괄 삭제", "목록 초기화", "초기화"):
+                try:
+                    btn = page.get_by_role("button", name=clear_label)
+                    if btn.count() > 0 and btn.first.is_visible() and btn.first.is_enabled():
+                        btn.first.click(timeout=5_000)
+                        page.wait_for_timeout(300)
+                        _click_confirm_modal()
+                        if _wait_until_empty(6.0):
+                            return True
+                except Exception:
+                    continue
+
+            # Strategy B: Select-all checkbox + "선택 삭제" / "삭제" button
+            for cb_selector in (
+                'thead input[type="checkbox"]',
+                '.ht_clone_top input[type="checkbox"]',
+                'input[type="checkbox"][aria-label*="전체"]',
+                'input[type="checkbox"]',
+            ):
+                try:
+                    cb = page.locator(cb_selector)
+                    if cb.count() > 0 and cb.first.is_visible():
+                        cb.first.click(timeout=3_000)
+                        page.wait_for_timeout(200)
+                        break
+                except Exception:
+                    continue
+
+            for del_label in ("선택 삭제", "선택삭제", "행 삭제", "삭제"):
+                try:
+                    btn = page.get_by_role("button", name=del_label)
+                    if btn.count() > 0 and btn.first.is_visible() and btn.first.is_enabled():
+                        btn.first.click(timeout=5_000)
+                        page.wait_for_timeout(300)
+                        _click_confirm_modal()
+                        if _wait_until_empty(6.0):
+                            return True
+                except Exception:
+                    continue
+
+            return _is_empty()
+        except Exception as exc:
+            logger.warning("번개장터 기존 등록 대기 행 자동 정리 실패: %s", exc)
+            return False
+        finally:
+            submit_phase["value"] = prev_submit

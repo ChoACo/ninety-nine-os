@@ -92,6 +92,7 @@ class BunjangQueueView(QWidget):
         self._repo = SkuRepository(db)
         self._task: _QueueTask | None = None
         self._queued_skus: list[Sku] = []
+        self._live_rows: list[dict[str, Any]] = []
         self._build_ui()
         if not defer_initial_load:
             self.refresh()
@@ -103,7 +104,7 @@ class BunjangQueueView(QWidget):
 
         header = make_page_header(
             "⏳ 번장 등록 대기열",
-            "일괄등록 예약 대기 상품 확인 · 즉시등록분(1~5건) 최근 2일 단축 대조",
+            "번개장터 프로상점 실제 등록 대기 목록 직접 연동 · 원장 자동 승계",
         )
         root.addWidget(header)
 
@@ -114,16 +115,16 @@ class BunjangQueueView(QWidget):
         bar.setContentsMargins(12, 8, 12, 8)
         bar.setSpacing(8)
 
-        self.quota_label = QLabel("대기열 상태: 조회 전 (로컬 대기 0벌)")
+        self.quota_label = QLabel("번장 실제 대기열: 동기화 전 (원장 연동 대기 0벌)")
         self.quota_label.setStyleSheet("font-weight: 600; font-size: 12px;")
         bar.addWidget(self.quota_label, 1)
 
-        self.refresh_button = QPushButton("🔄 목록 새로고침")
+        self.refresh_button = QPushButton("🔄 장부 새로고침")
         set_button_variant(self.refresh_button, "subtle")
         self.refresh_button.clicked.connect(self._on_refresh_clicked)
         bar.addWidget(self.refresh_button)
 
-        self.sync_queue_button = QPushButton("🔍 대기열 · 최근 2일 확인")
+        self.sync_queue_button = QPushButton("🔍 번장 실제 대기열 동기화")
         self.sync_queue_button.setToolTip(
             "프로상점 등록 대기 목록을 먼저 확인하고, 즉시 등록된 상품은 "
             "최근 2일 기간 필터로 빠르게 대조해 판매중으로 전환합니다."
@@ -135,7 +136,14 @@ class BunjangQueueView(QWidget):
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["SKU 코드", "상품명", "브랜드", "번장 가격", "대기 상태", "예약 접수 시각"]
+            [
+                "SKU 코드",
+                "상품명",
+                "브랜드 · 카테고리",
+                "번장 가격",
+                "원장 연동 상태",
+                "등록 예정일",
+            ]
         )
         apply_unified_table_style(self.table)
         h_header = self.table.horizontalHeader()
@@ -176,6 +184,9 @@ class BunjangQueueView(QWidget):
             reverse=True,
         )
         self._queued_skus = queued
+        if self._live_rows:
+            self._render_live_rows(self._live_rows)
+            return
         self.table.setRowCount(len(queued))
         for row, sku in enumerate(queued):
             queued_at = str(sku.attributes.get("bunjang_queued_at") or "-")[:19].replace("T", " ")
@@ -184,7 +195,7 @@ class BunjangQueueView(QWidget):
                 sku.title or sku.sku_code,
                 sku.brand or "-",
                 f"{sku.base_list_price_krw:,}원",
-                "⏳ 등록 대기(예약)",
+                "✅ 원장 연동 · 등록 대기",
                 queued_at,
             )
             for col, text in enumerate(cells):
@@ -195,7 +206,36 @@ class BunjangQueueView(QWidget):
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                     )
                 self.table.setItem(row, col, item)
-        self.quota_label.setText(f"로컬 번장 등록 대기열: {len(queued):,}벌")
+        self.quota_label.setText(
+            f"번장 실제 대기열: 동기화 전 (원장 연동 대기 {len(queued):,}벌)"
+        )
+
+    def _render_live_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Render live Bunjang Proshop queue rows directly with ledger link status."""
+        self.table.setRowCount(len(rows))
+        for row_idx, row in enumerate(rows):
+            is_linked = str(row.get("match_status") or "").upper() == "LINKED"
+            price_val = row.get("price_krw")
+            price_text = f"{int(price_val):,}원" if price_val is not None else "-"
+            status_text = (
+                "✅ 원장 연동 · 등록 대기" if is_linked else "⚠️ 번장 단독 (미연동)"
+            )
+            cells = (
+                str(row.get("sku_code") or "미연동"),
+                str(row.get("title") or "-"),
+                str(row.get("brand") or row.get("category") or "-"),
+                price_text,
+                status_text,
+                str(row.get("scheduled_date") or "-"),
+            )
+            for col, cell_text in enumerate(cells):
+                item = QTableWidgetItem(cell_text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if col == 3:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                self.table.setItem(row_idx, col, item)
 
     def _on_refresh_clicked(self, *_args: object) -> None:
         self.refresh()
@@ -267,23 +307,43 @@ class BunjangQueueView(QWidget):
             else:
                 promoted = int(result.get("promoted_count", 0) or 0)
                 still_queued = int(result.get("still_queued_count", 0) or 0)
+                raw_live = result.get("live_queue_rows")
+                if isinstance(raw_live, list):
+                    self._live_rows = [dict(r) for r in raw_live if isinstance(r, Mapping)]
+                    self._render_live_rows(self._live_rows)
+                live_count = int(
+                    result.get("live_queue_count", len(self._live_rows)) or 0
+                )
                 snap: Mapping[str, Any] = (
                     result.get("queue_snapshot", {})
                     if isinstance(result.get("queue_snapshot"), Mapping)
                     else {}
                 )
+                total_sched = snap.get("total_scheduled")
+                display_live = int(total_sched) if total_sched is not None else live_count
                 today_done = snap.get("today_completed")
                 today_lim = snap.get("today_limit")
                 month_done = snap.get("month_completed")
                 month_lim = snap.get("month_limit")
-                quota_parts = [f"로컬 대기 {still_queued:,}벌", f"신규 노출 확인 {promoted:,}벌"]
+                quota_parts = [
+                    f"번장 실제 대기열 {display_live:,}벌",
+                    f"원장 연동 {still_queued:,}벌",
+                    f"신규 노출 {promoted:,}벌",
+                ]
                 if today_done is not None and today_lim is not None:
                     quota_parts.append(f"오늘 {today_done}/{today_lim}")
                 if month_done is not None and month_lim is not None:
                     quota_parts.append(f"이번달 {month_done}/{month_lim}")
                 self.quota_label.setText(" · ".join(quota_parts))
-                summary = "대기열 대조 완료 · " + " · ".join(quota_parts)
-                changed = tuple(result.get("promoted_sku_ids", ()))
+                summary = "번장 실제 대기열 동기화 완료 · " + " · ".join(quota_parts)
+                changed = tuple(
+                    dict.fromkeys(
+                        (
+                            *tuple(result.get("promoted_sku_ids", ())),
+                            *tuple(result.get("adopted_sku_ids", ())),
+                        )
+                    )
+                )
                 if changed:
                     self.skus_changed.emit(changed)
         else:

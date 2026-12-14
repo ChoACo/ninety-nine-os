@@ -210,6 +210,10 @@ class StudioWorkspaceRepository:
                 """
                 SELECT s.* FROM skus AS s
                 WHERE s.state IN (?, ?, ?)
+                  AND COALESCE(
+                    UPPER(json_extract(s.attributes_json, '$.bunjang_queue_status')),
+                    ''
+                  ) != 'QUEUED'
                   AND NOT EXISTS (
                     SELECT 1 FROM channel_listings AS active
                     WHERE active.sku_id = s.sku_id

@@ -104,6 +104,21 @@ def default_template_path() -> Path:
     return root / "assets" / "catalogs" / "bunjang_template.xlsx"
 
 
+_BUNJANG_MIDDLE_DOT_RE = re.compile(r"[·ㆍ•∙・‧∙⋅]+")
+_BUNJANG_DISALLOWED_TITLE_CHARS_RE = re.compile(
+    r"[^0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ\s\[\]\(\)\-_\.,\+/&!%']+"
+)
+
+
+def sanitize_bunjang_title(value: object, *, max_length: int = 40) -> str:
+    """Replace Bunjang-disallowed Unicode punctuation (e.g. '·' in 'M·U') cleanly."""
+    text = _ILLEGAL_EXCEL_CHARS_RE.sub("", str(value or ""))
+    text = _BUNJANG_MIDDLE_DOT_RE.sub(" ", text)
+    text = _BUNJANG_DISALLOWED_TITLE_CHARS_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_length].strip()
+
+
 def _safe_text(value: object, *, max_length: int | None = None) -> str:
     text = _ILLEGAL_EXCEL_CHARS_RE.sub("", str(value or "")).strip()
     dangerous = text.startswith(("=", "+", "-", "@"))
@@ -264,11 +279,14 @@ def _official_row(
     ):
         label = "사이즈" if actual_size == "기타" else "표기 사이즈"
         description = f"{label}: {actual_size}\n{description}"
-    title = fold_latin_diacritics(
-        normalize_product_title(
-            title_override if title_override is not None else sku.title,
-            max_length=40,
-        )
+    title = sanitize_bunjang_title(
+        fold_latin_diacritics(
+            normalize_product_title(
+                title_override if title_override is not None else sku.title,
+                max_length=40,
+            )
+        ),
+        max_length=40,
     )
     if not clothing_category:
         title = re.sub(r"^\[\s*(?:기타|Free|FREE)\s*\]\s*", "", title, flags=re.I)

@@ -208,6 +208,46 @@ class DefaultChromeProcessLauncher:
         elif proc is not None and proc.poll() is None:
             proc.kill()
 
+    def kill_profile_processes(self, profile_dir: Path) -> int:
+        """Terminate orphan Windows Chrome processes still holding ``profile_dir``."""
+        if os.name != "nt":
+            return 0
+        norm_dir = str(profile_dir.resolve()).replace("'", "''")
+        ps_cmd = (
+            "$target = '" + norm_dir + "'; "
+            '$procs = Get-CimInstance Win32_Process -Filter "Name=\'chrome.exe\'" '
+            "| Where-Object { $_.CommandLine -and $_.CommandLine.Contains($target) }; "
+            "foreach ($p in $procs) { Write-Output $p.ProcessId }"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+                **self._win_no_window_kwargs(),
+            )
+        except Exception:
+            return 0
+        killed = 0
+        for line in (res.stdout or "").splitlines():
+            pid_str = line.strip()
+            if not pid_str.isdigit():
+                continue
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", pid_str, "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                    **self._win_no_window_kwargs(),
+                )
+                killed += 1
+            except Exception:
+                pass
+        return killed
+
 
 @runtime_checkable
 class CdpPageHandle(Protocol):
@@ -988,7 +1028,7 @@ class WebCDPTransport:
 
             if navigate and desired_url:
                 cur_norm = normalize_url_without_fragment(page.url)
-                if cur_norm != desired_norm and not cur_norm.startswith(desired_norm + "/"):
+                if cur_norm != desired_norm:
                     goto = getattr(page, "goto", None)
                     if callable(goto):
                         goto(desired_url)
@@ -1181,6 +1221,16 @@ class WebCDPTransport:
                     )
                 )
             return self.check_transport()
+
+        # If an orphan Chrome from a previous OS run still locks this profile without CDP,
+        # terminate only processes bound to this exact profile_dir before spawning fresh Chrome.
+        if self._has_profile_lock_files():
+            kill_prof = getattr(self._launcher, "kill_profile_processes", None)
+            if callable(kill_prof) and kill_prof(self._profile_dir) > 0:
+                for _ in range(15):
+                    if not self._has_profile_lock_files():
+                        break
+                    self._sleep_fn(0.2)
 
         # Remove stale DevToolsActivePort marker if a prior Chrome died while preserving cookies!
         stale_marker = self._profile_dir / "DevToolsActivePort"
@@ -1479,6 +1529,18 @@ class WebCDPTransport:
                     self._clear_persisted_chrome_mode()
                     return
                 self._sleep_fn(self._close_poll_interval_sec)
+        if self._chrome_pid is None and self._has_profile_lock_files():
+            kill_prof = getattr(self._launcher, "kill_profile_processes", None)
+            if callable(kill_prof) and kill_prof(self._profile_dir) > 0:
+                for _ in range(15):
+                    if (
+                        self._probe_verified_endpoint() is None
+                        and not self._has_profile_lock_files()
+                    ):
+                        self._running_background = None
+                        self._clear_persisted_chrome_mode()
+                        return
+                    self._sleep_fn(self._close_poll_interval_sec)
         if self._chrome_pid is not None and callable(kill):
             try:
                 kill(self._chrome_pid)

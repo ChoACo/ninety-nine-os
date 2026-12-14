@@ -53,6 +53,7 @@ class LedgerDatabase:
         self._registry_lock = threading.Lock()
         self._local = threading.local()
         self._open_connections: set[sqlite3.Connection] = set()
+        self._conn_locks: dict[sqlite3.Connection, threading.RLock] = {}
         self._closed = False
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +91,7 @@ class LedgerDatabase:
         conn.execute("PRAGMA temp_store = MEMORY;")
         with self._registry_lock:
             self._open_connections.add(conn)
+            self._conn_locks[conn] = threading.RLock()
         return conn
 
     def _get_thread_connection(self) -> sqlite3.Connection:
@@ -103,7 +105,24 @@ class LedgerDatabase:
     def read_connection(self) -> Iterator[sqlite3.Connection]:
         """Yield the current thread's WAL-enabled connection for lock-free reads."""
         conn = self._get_thread_connection()
-        yield conn
+        with self._registry_lock:
+            conn_lock = self._conn_locks.get(conn)
+        if conn_lock is None:
+            yield conn
+            return
+        with conn_lock:
+            if self._closed:
+                raise RuntimeError("LedgerDatabase is already closed")
+            try:
+                yield conn
+            finally:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    if getattr(self._local, "conn", None) is conn:
+                        delattr(self._local, "conn")
 
     def has_active_transaction(self) -> bool:
         """Return True if the current thread's connection has an uncommitted transaction."""
@@ -310,21 +329,35 @@ class LedgerDatabase:
             return int(row[0]), int(row[1]), int(row[2])
 
     def close(self) -> None:
-        """Close all tracked SQLite connections across threads cleanly."""
+        """Close all tracked SQLite connections safely without mid-query native crashes."""
         with self._write_lock:
             with self._registry_lock:
                 self._closed = True
-                conns = list(self._open_connections)
+                entries = [
+                    (conn, self._conn_locks.pop(conn, None))
+                    for conn in list(self._open_connections)
+                ]
                 self._open_connections.clear()
-            for conn in conns:
+            for conn, conn_lock in entries:
+                acquired = True
+                if conn_lock is not None:
+                    acquired = conn_lock.acquire(timeout=2.0)
+                if not acquired:
+                    # Worker thread is still finishing a read; its read_connection()
+                    # finally block will close this connection safely on its own thread.
+                    continue
                 try:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                finally:
+                    if conn_lock is not None:
+                        conn_lock.release()
             if hasattr(self._local, "conn"):
                 delattr(self._local, "conn")

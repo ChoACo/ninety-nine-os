@@ -50,6 +50,7 @@ from nnos.hud.widgets.design_system import (
     style_progress_bar,
 )
 from nnos.hud.widgets.price_evidence_dialog import PriceEvidenceDialog
+from nnos.hud.widgets.thumbnails import load_thumbnail_pixmap as load_thumbnail_pixmap
 from nnos.intelligence.band_channel_recommender import BandChannelRecommender
 from nnos.ledger.inventory_matrix_repo import InventoryMatrixRepository
 from nnos.ledger.listing_repo import ListingRepository

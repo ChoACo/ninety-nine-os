@@ -445,7 +445,7 @@ class MissionControlWindow(
             ),
             reject_command=(runtime.reject_optimization_proposal if runtime is not None else None),
             ai_rewrite_command=(
-                runtime.rewrite_optimization_proposal_with_ai
+                getattr(runtime, "rewrite_optimization_proposal_with_ai", None)
                 if runtime is not None
                 else None
             ),
