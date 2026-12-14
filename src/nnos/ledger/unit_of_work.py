@@ -945,7 +945,14 @@ class LedgerUnitOfWork:
                 )
             listing_count = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM channel_listings WHERE sku_id = ?;",
+                    """
+                    SELECT COUNT(*) FROM channel_listings
+                    WHERE sku_id = ?
+                      AND NOT (
+                        listing_status = 'DRAFT'
+                        AND (remote_listing_id IS NULL OR remote_listing_id = '')
+                      );
+                    """,
                     (sku_id,),
                 ).fetchone()[0]
             )
@@ -954,6 +961,15 @@ class LedgerUnitOfWork:
                 SkuState.PHOTOGRAPHED,
                 SkuState.ANALYZED,
             } and listing_count == 0:
+                conn.execute(
+                    """
+                    DELETE FROM channel_listings
+                    WHERE sku_id = ?
+                      AND listing_status = 'DRAFT'
+                      AND (remote_listing_id IS NULL OR remote_listing_id = '');
+                    """,
+                    (sku_id,),
+                )
                 from nnos.ledger.sku_repo import SkuRepository
 
                 if SkuRepository(self.db).purge_unlisted_sku(sku_id):

@@ -466,6 +466,7 @@ class _InventoryCard(QFrame):
         bunjang_hidden: bool | None = None,
         bunjang_registered_at: str | None = None,
         bunjang_views: int | None = None,
+        display_price_krw: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -501,7 +502,10 @@ class _InventoryCard(QFrame):
         meta = QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(7)
-        self.price_label = QLabel(f"{sku.base_list_price_krw:,}원")
+        display_price = (
+            display_price_krw if display_price_krw is not None else sku.base_list_price_krw
+        )
+        self.price_label = QLabel(f"{display_price:,}원")
         self.price_label.setObjectName("inventoryPrice")
         meta.addWidget(self.price_label)
         separator = QLabel("·")
@@ -1459,6 +1463,14 @@ class StudioWorkspace(QWidget):
                 if isinstance(views_value, int) and not isinstance(views_value, bool)
                 else None
             )
+            card_display_price = sku.base_list_price_krw
+            if self.channel_mode == "BAND":
+                fixed_price, _ = compute_band_fixed_price_krw(sku)
+                card_display_price = (
+                    sku.band_list_price_krw
+                    if sku.band_list_price_krw and sku.band_list_price_krw > 0
+                    else fixed_price
+                )
             card = _InventoryCard(
                 sku,
                 len(visible_media),
@@ -1471,6 +1483,7 @@ class StudioWorkspace(QWidget):
                 bunjang_hidden=bunjang_hidden,
                 bunjang_registered_at=bunjang_registered_at,
                 bunjang_views=bunjang_views,
+                display_price_krw=card_display_price,
             )
             busy_label = self._busy_skus.get(sku.sku_id)
             if busy_label:

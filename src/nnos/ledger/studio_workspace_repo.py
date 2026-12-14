@@ -121,10 +121,18 @@ class StudioWorkspaceRepository:
         return frozenset(str(row["sku_id"]) for row in rows)
 
     def sku_has_listing(self, sku_id: str) -> bool:
-        """Return True when the SKU has ever had a channel listing row."""
+        """Return True when the SKU has ever had a real (non-DRAFT) channel listing."""
         with self.db.read_connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM channel_listings WHERE sku_id = ? LIMIT 1;",
+                """
+                SELECT 1 FROM channel_listings
+                WHERE sku_id = ?
+                  AND NOT (
+                    listing_status = 'DRAFT'
+                    AND (remote_listing_id IS NULL OR remote_listing_id = '')
+                  )
+                LIMIT 1;
+                """,
                 (sku_id,),
             ).fetchone()
         return row is not None
@@ -203,25 +211,33 @@ class StudioWorkspaceRepository:
                 SELECT s.* FROM skus AS s
                 WHERE s.state IN (?, ?, ?)
                   AND NOT EXISTS (
-                    SELECT 1 FROM channel_listings AS live
-                    WHERE live.sku_id = s.sku_id
-                      AND (
-                        live.listing_status IN ('ACTIVE', 'SOLD_HERE')
-                        OR (
-                          live.listing_status = 'RESERVED'
+                    SELECT 1 FROM channel_listings AS active
+                    WHERE active.sku_id = s.sku_id
+                      AND active.listing_status = 'ACTIVE'
+                  )
+                  AND (
+                    NOT EXISTS (
+                      SELECT 1 FROM channel_listings AS l
+                      WHERE l.sku_id = s.sku_id
+                        AND NOT (
+                          l.listing_status = 'DRAFT'
                           AND (
-                            (
-                              live.remote_listing_id IS NOT NULL
-                              AND live.remote_listing_id != ''
-                            )
-                            OR EXISTS (
-                              SELECT 1 FROM outbox_jobs AS o
-                              WHERE o.listing_id = live.listing_id
-                                AND o.status IN ('PENDING', 'IN_PROGRESS')
-                            )
+                            l.remote_listing_id IS NULL
+                            OR l.remote_listing_id = ''
                           )
                         )
-                      )
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM channel_listings AS l
+                      WHERE l.sku_id = s.sku_id
+                        AND l.listing_status = 'RECONCILE_REQUIRED'
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM outbox_jobs AS o
+                      WHERE o.sku_id = s.sku_id
+                        AND o.job_type = 'PUBLISH'
+                        AND o.status = 'RECONCILE_REQUIRED'
+                    )
                   );
                 """,
                 draft_states,

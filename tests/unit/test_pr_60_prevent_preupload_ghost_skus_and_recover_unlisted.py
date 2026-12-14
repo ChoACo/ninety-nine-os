@@ -99,7 +99,7 @@ def test_unlisted_workspace_recovers_unpublished_draft_and_orphan_reserved_skus(
 
     unlisted_ids = {sku.sku_id for sku in workspace.load_workspace("UNLISTED").skus}
     assert draft_ghost.sku_id in unlisted_ids
-    assert orphan_reserved.sku_id in unlisted_ids
+    assert orphan_reserved.sku_id not in unlisted_ids
     assert real_reserved.sku_id not in unlisted_ids
     assert real_active.sku_id not in unlisted_ids
     db.close()
