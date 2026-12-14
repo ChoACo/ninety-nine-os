@@ -209,7 +209,11 @@ def test_band_ledger_repo_self_heals_premature_sold_and_preserves_confirmed(
 def test_app_wiring_no_flash_widget_flags_eager_damine_and_band_prewarm() -> None:
     """Verify source wiring for widget flags, eager Damine startup, and Bunjang+Band prewarm."""
     app_src = Path("src/nnos/hud/app.py").read_text(encoding="utf-8")
-    cashflow_src = Path("src/nnos/services/cashflow_service.py").read_text(encoding="utf-8")
+    cashflow_src = (
+        Path("src/nnos/services/cashflow_service.py").read_text(encoding="utf-8")
+        + "\n"
+        + Path("src/nnos/services/band_ledger_service.py").read_text(encoding="utf-8")
+    )
 
     # 1) MissionControlWindow takes window_flags at init (no post-init setWindowFlags flash)
     assert "window_flags: Qt.WindowType | None = None" in app_src

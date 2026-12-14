@@ -388,6 +388,8 @@ class ShellBandBridge:
         *,
         account_id: str = "default",
         background: bool | None = None,
+        execute_at_kst: datetime | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Change one account's band-wide comment-writing permission."""
         account = next(
@@ -404,6 +406,8 @@ class ShellBandBridge:
                 if background is None
                 else bool(background)
             ),
+            execute_at_kst=execute_at_kst,
+            progress_callback=progress_callback,
         )
 
     def post_winner_mentions(

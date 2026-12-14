@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.request import ProxyHandler, Request, build_opener
+
+from nnos.domain.entities import KST
 
 from .band_session import BandSession, acquire_band_page
 
@@ -165,18 +172,123 @@ def _wait_for_row_permission(page: Any, target_label: str) -> None:
     )
 
 
+def measure_band_server_clock_offset_sec(
+    *,
+    url: str = "https://www.band.us/",
+    timeout: float = 2.0,
+) -> float:
+    """Measure ``server_utc - local_utc`` seconds using BAND's HTTP Date header.
+
+    Returns ``0.0`` when offline or when the delta exceeds a safe +/-30s sanity bound.
+    """
+    try:
+        opener = build_opener(ProxyHandler({}))
+        req = Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        before = time.monotonic()
+        with opener.open(req, timeout=timeout) as resp:
+            rtt = max(0.0, time.monotonic() - before)
+            raw_date = resp.headers.get("Date")
+        if not raw_date:
+            return 0.0
+        server_dt = parsedate_to_datetime(raw_date)
+        if server_dt.tzinfo is None:
+            server_dt = server_dt.replace(tzinfo=timezone.utc)
+        else:
+            server_dt = server_dt.astimezone(timezone.utc)
+        local_utc = datetime.now(timezone.utc)
+        # HTTP Date has 1-second resolution (midpoint ~ +0.5s); compensate half RTT.
+        offset = (server_dt - local_utc).total_seconds() + 0.5 - (rtt / 2.0)
+        if abs(offset) > 30.0:
+            return 0.0
+        return offset
+    except Exception:
+        return 0.0
+
+
+def _wait_until_exact_kst(
+    execute_at_kst: datetime,
+    *,
+    clock_offset_sec: float = 0.0,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    target_label: str = LEADER_ONLY_PERMISSION,
+) -> None:
+    """High-precision monotonic countdown until ``execute_at_kst`` (0.000s)."""
+    target_kst = (
+        execute_at_kst.replace(tzinfo=KST)
+        if execute_at_kst.tzinfo is None
+        else execute_at_kst.astimezone(KST)
+    )
+    now_kst = datetime.now(KST)
+    remaining = (target_kst - now_kst).total_seconds() - float(clock_offset_sec)
+    if remaining <= 0.0:
+        return
+    deadline = time.monotonic() + remaining
+    last_reported_sec = -1
+    target_hhmmss = target_kst.strftime("%H:%M:%S")
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            return
+        if progress_callback is not None:
+            sec_int = max(0, int(left))
+            if sec_int != last_reported_sec:
+                last_reported_sec = sec_int
+                mins, secs = divmod(sec_int, 60)
+                progress_callback(
+                    0,
+                    0,
+                    f"🔒 {target_hhmmss} 정각 장전 완료 ({target_label}) · "
+                    f"{mins:02d}:{secs:02d} 후 자동 클릭",
+                )
+        if left > 0.25:
+            time.sleep(min(0.2, left - 0.2))
+        elif left > 0.015:
+            time.sleep(0.005)
+        else:
+            # Final 15ms busy-wait for exact 00.000s firing precision.
+            while time.monotonic() < deadline:
+                pass
+            return
+
+
+def _arm_permission_modal(page: Any, target_label: str) -> tuple[Any, Any, bool]:
+    """Navigate to permission page, open modal, and pre-select ``target_label``.
+
+    Returns ``(confirm_button, cancel_button, confirm_enabled)``.
+    """
+    page.goto(MEMBER_PERMISSION_URL, wait_until="domcontentloaded")
+    page.get_by_text(_COMMENT_LABEL, exact=True).first.wait_for(
+        state="visible", timeout=15_000
+    )
+    row = _comment_permission_row(page)
+    change = _action_control(row, _CHANGE_LABEL)
+    change.scroll_into_view_if_needed()
+    change.click()
+    dialog = _permission_dialog(page)
+    confirm = _text_button(dialog, _CONFIRM_LABEL)
+    cancel = _text_button(dialog, _CANCEL_LABEL)
+    option = _permission_option(dialog, target_label)
+    if not _is_selected(option):
+        _select_option(dialog, option, target_label)
+    enabled = _wait_for_confirm_enabled(page, confirm)
+    return confirm, cancel, enabled
+
+
 def set_band_comment_permission(
     session: BandSession,
     target_label: str,
     *,
     background: bool = False,
+    execute_at_kst: datetime | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Change account 1's band-wide ``댓글 쓰기`` permission.
 
-    ``target_label`` must be ``리더와 공동리더`` or ``모든 멤버``.  When the
-    requested option is already active the modal's ``확인`` button is disabled;
-    the dialog is cancelled and ``already_set`` is reported instead of forcing
-    a no-op save.
+    ``target_label`` must be ``리더와 공동리더`` or ``모든 멤버``.
+    When ``execute_at_kst`` is in the future, this runs in **Pre-Arm & Fire**
+    mode: the dedicated pinned permission tab is opened and armed with the
+    option pre-selected well ahead of time, then ``확인`` is clicked at the
+    exact ``execute_at_kst`` timestamp (e.g. ``21:00:00.000 KST``).
     """
     if target_label not in ALLOWED_COMMENT_PERMISSIONS:
         raise ValueError(
@@ -192,35 +304,58 @@ def set_band_comment_permission(
         context = browser.contexts[0]
         page = acquire_band_page(context, MEMBER_PERMISSION_URL)
         page.set_default_timeout(15_000)
-        page.goto(MEMBER_PERMISSION_URL, wait_until="domcontentloaded")
-        page.get_by_text(_COMMENT_LABEL, exact=True).first.wait_for(
-            state="visible", timeout=15_000
-        )
-        row = _comment_permission_row(page)
-        change = _action_control(row, _CHANGE_LABEL)
-        change.scroll_into_view_if_needed()
-        change.click()
-        dialog = _permission_dialog(page)
-        confirm = _text_button(dialog, _CONFIRM_LABEL)
-        cancel = _text_button(dialog, _CANCEL_LABEL)
-        option = _permission_option(dialog, target_label)
-        if not _is_selected(option):
-            _select_option(dialog, option, target_label)
-        if not _wait_for_confirm_enabled(page, confirm):
+        if progress_callback is not None and execute_at_kst is not None:
+            progress_callback(0, 0, f"밴드 권한 설정 탭 장전 중… ({target_label})")
+        confirm, cancel, enabled = _arm_permission_modal(page, target_label)
+        if not enabled:
             cancel.click()
             confirm.wait_for(state="hidden", timeout=10_000)
             return {
                 "changed": False,
                 "already_set": True,
                 "permission": target_label,
+                "armed": execute_at_kst is not None,
             }
-        confirm.click()
+
+        clock_offset_sec = 0.0
+        if execute_at_kst is not None:
+            clock_offset_sec = measure_band_server_clock_offset_sec()
+            _wait_until_exact_kst(
+                execute_at_kst,
+                clock_offset_sec=clock_offset_sec,
+                progress_callback=progress_callback,
+                target_label=target_label,
+            )
+
+        fired_at = datetime.now(KST)
+        try:
+            confirm.click(timeout=5_000)
+        except Exception:
+            # Safety fallback if the modal was closed during the pre-arm wait.
+            confirm, cancel, enabled = _arm_permission_modal(page, target_label)
+            if not enabled:
+                cancel.click()
+                confirm.wait_for(state="hidden", timeout=10_000)
+                return {
+                    "changed": False,
+                    "already_set": True,
+                    "permission": target_label,
+                    "armed": execute_at_kst is not None,
+                }
+            fired_at = datetime.now(KST)
+            confirm.click(timeout=10_000)
+
         confirm.wait_for(state="hidden", timeout=10_000)
         _wait_for_row_permission(page, target_label)
+        verified_at = datetime.now(KST)
         return {
             "changed": True,
             "already_set": False,
             "permission": target_label,
+            "armed": execute_at_kst is not None,
+            "fired_at_kst": fired_at.isoformat(timespec="milliseconds"),
+            "verified_at_kst": verified_at.isoformat(timespec="milliseconds"),
+            "clock_offset_ms": int(round(clock_offset_sec * 1_000)),
         }
 
 
@@ -229,5 +364,6 @@ __all__ = [
     "ALL_MEMBERS_PERMISSION",
     "LEADER_ONLY_PERMISSION",
     "MEMBER_PERMISSION_URL",
+    "measure_band_server_clock_offset_sec",
     "set_band_comment_permission",
 ]

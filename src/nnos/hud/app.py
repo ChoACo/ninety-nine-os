@@ -188,6 +188,11 @@ DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
 DAMINE_BAND_COMMENT_OPEN_KEY = "damine_band_comment_open_2130"
 BAND_PERMISSION_LEADERS = "리더와 공동리더"
 BAND_PERMISSION_ALL_MEMBERS = "모든 멤버"
+# Pre-arm dedicated permission tab at 20:57:30 (2m30s early) for exact 21:00:00.000 click.
+DAMINE_PREARM_CLOSE_TIME = time(20, 57, 30)
+DAMINE_LOCKOUT_CLOSE_TIME = time(20, 58, 0)
+DAMINE_PREARM_OPEN_TIME = time(21, 27, 30)
+DAMINE_LOCKOUT_OPEN_TIME = time(21, 28, 0)
 
 
 def damine_band_comment_slot(
@@ -215,6 +220,71 @@ def damine_band_comment_slot(
         if str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") != today:
             return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS
         return None
+    return None
+
+
+def damine_band_comment_plan(
+    now_kst: datetime,
+    completed_dates: Mapping[str, str],
+) -> tuple[str, str, datetime | None] | None:
+    """Return ``(checkpoint_key, target_label, execute_at_kst)`` for Pre-Arm & Fire.
+
+    * 20:57:30 ~ 20:59:59 -> pre-arm and fire at exact ``21:00:00.000 KST``.
+    * 21:00:00 ~ 21:29:59 -> immediate close fallback (``execute_at_kst=None``).
+    * 21:27:30 ~ 21:29:59 (once close is done) -> pre-arm and fire at ``21:30:00.000 KST``.
+    * 21:30:00 ~ 23:59:59 -> immediate reopen fallback (``execute_at_kst=None``).
+    """
+    now = (
+        now_kst.replace(tzinfo=KST)
+        if now_kst.tzinfo is None
+        else now_kst.astimezone(KST)
+    )
+    today = now.date().isoformat()
+    current = now.time()
+    close_done = str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
+    open_done = str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
+
+    if not close_done:
+        if DAMINE_PREARM_CLOSE_TIME <= current < time(21, 0):
+            target_dt = now.replace(hour=21, minute=0, second=0, microsecond=0)
+            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, target_dt
+        if time(21, 0) <= current < time(21, 30):
+            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, None
+
+    if not open_done:
+        if close_done and DAMINE_PREARM_OPEN_TIME <= current < time(21, 30):
+            target_dt = now.replace(hour=21, minute=30, second=0, microsecond=0)
+            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, target_dt
+        if current >= time(21, 30):
+            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, None
+    return None
+
+
+def damine_band_lockout_reason(
+    now_kst: datetime,
+    completed_dates: Mapping[str, str],
+) -> str | None:
+    """Return a user-facing lockout message during Damine's 20:58~21:00 / 21:28~21:30 window."""
+    now = (
+        now_kst.replace(tzinfo=KST)
+        if now_kst.tzinfo is None
+        else now_kst.astimezone(KST)
+    )
+    today = now.date().isoformat()
+    current = now.time()
+    close_done = str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
+    open_done = str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
+
+    if not close_done and DAMINE_LOCKOUT_CLOSE_TIME <= current <= time(21, 0, 15):
+        return (
+            "다미네 9시 마감 보호 구간(20:58~21:00)입니다. "
+            "21:00:00 정각 댓글 마감 완료 후 일반 밴드 작업을 실행해 주세요."
+        )
+    if not open_done and DAMINE_LOCKOUT_OPEN_TIME <= current <= time(21, 30, 15):
+        return (
+            "다미네 9시 30분 댓글 열기 보호 구간(21:28~21:30)입니다. "
+            "21:30:00 정각 댓글 열기 완료 후 일반 밴드 작업을 실행해 주세요."
+        )
     return None
 
 
@@ -630,9 +700,10 @@ class MissionControlWindow(QMainWindow):
         self._matrix_refresh_timer.timeout.connect(self._refresh_matrix_if_idle)
         self._matrix_refresh_timer.start()
         self._damine_comment_timer: QTimer | None = None
+        self._damine_comment_retry_after: float = 0.0
         if self.store_profile_id == "damine":
             self._damine_comment_timer = QTimer(self)
-            self._damine_comment_timer.setInterval(30_000)
+            self._damine_comment_timer.setInterval(2_000)
             self._damine_comment_timer.timeout.connect(
                 self._run_damine_band_comment_schedule
             )
@@ -1499,38 +1570,43 @@ class MissionControlWindow(QMainWindow):
         return completed
 
     def _run_damine_band_comment_schedule(self) -> None:
-        """Run the 21:00 close / 21:30 reopen once per KST day."""
+        """Pre-arm at 20:57:30/21:27:30 and fire at exact 21:00:00.000 / 21:30:00.000."""
         if self.store_profile_id != "damine" or self._runtime is None:
             return
         if self._band_permission_task is not None:
             return
-        cashflow = getattr(self, "cashflow", None)
-        if (
-            self._bunjang_task is not None
-            or self.inventory_matrix.has_running_task()
-            or (cashflow is not None and cashflow.has_running_task())
-        ):
+        import time as _time
+
+        if _time.monotonic() < getattr(self, "_damine_comment_retry_after", 0.0):
             return
-        due = damine_band_comment_slot(
+        # Never let Bunjang tasks block Damine's top-priority 21:00 Band close.
+        plan = damine_band_comment_plan(
             kst_now(), self._band_comment_completed_dates()
         )
-        if due is None:
+        if plan is None:
             return
-        checkpoint_key, target_label = due
+        checkpoint_key, target_label, execute_at_kst = plan
         command = getattr(self._runtime, "set_band_comment_permission", None)
         if not callable(command):
             return
+        bg_mode = bool(getattr(self._runtime, "chrome_background_mode", False))
+        task_label = (
+            f"밴드 {execute_at_kst.strftime('%H:%M:%S')} 정각 장전 · {target_label}"
+            if execute_at_kst is not None
+            else f"밴드 댓글 권한 자동 변경 · {target_label}"
+        )
         task = _RuntimeTask(
-            lambda _report: command(
+            lambda report: command(
                 target_label,
-                background=bool(
-                    getattr(self._runtime, "chrome_background_mode", False)
-                ),
+                background=bg_mode,
+                execute_at_kst=execute_at_kst,
+                progress_callback=report,
             ),
             self,
-            f"밴드 댓글 권한 자동 변경 · {target_label}",
+            task_label,
         )
         self._band_permission_task = task
+        task.progress.connect(self._on_damine_band_comment_progress)
         task.completed.connect(
             partial(
                 self._finish_damine_band_comment_task,
@@ -1540,6 +1616,16 @@ class MissionControlWindow(QMainWindow):
         )
         task.finished.connect(task.deleteLater)
         task.start()
+
+    def _on_damine_band_comment_progress(
+        self, _done: int, _total: int, message: str
+    ) -> None:
+        if not message:
+            return
+        label = getattr(self.inventory_matrix, "band_permission_status_label", None)
+        if label is not None:
+            label.setText(message)
+        self.statusBar().showMessage(message, 3_000)
 
     def _start_band_winner_mentions(
         self, rows: Sequence[Mapping[str, Any]]
@@ -1596,11 +1682,22 @@ class MissionControlWindow(QMainWindow):
         self._band_permission_task = None
         now = kst_now()
         detail: dict[str, Any] = {"permission": target_label}
+        import time as _time
+
         if succeeded and isinstance(result, dict):
             detail["changed"] = bool(result.get("changed"))
             detail["already_set"] = bool(result.get("already_set"))
+            if result.get("fired_at_kst"):
+                detail["fired_at_kst"] = str(result["fired_at_kst"])
+            if result.get("verified_at_kst"):
+                detail["verified_at_kst"] = str(result["verified_at_kst"])
+            if "clock_offset_ms" in result:
+                detail["clock_offset_ms"] = int(result["clock_offset_ms"])
+            self._damine_comment_retry_after = 0.0
         elif not succeeded:
             detail["error"] = str(result)
+            # Retry automatically after 10s without locking today's checkpoint date.
+            self._damine_comment_retry_after = _time.monotonic() + 10.0
         try:
             CheckpointRepository(self._db).upsert_checkpoint(
                 checkpoint_key,
@@ -1609,7 +1706,7 @@ class MissionControlWindow(QMainWindow):
                     if succeeded
                     else SchedulerTaskStatus.FAILED
                 ),
-                last_planned_for_date=now.date().isoformat(),
+                last_planned_for_date=now.date().isoformat() if succeeded else "",
                 last_started_at=now.isoformat(timespec="seconds"),
                 last_succeeded_at=(
                     now.isoformat(timespec="seconds") if succeeded else None
@@ -1629,10 +1726,16 @@ class MissionControlWindow(QMainWindow):
             return
         self._mark_session_verified("band", "default")
         already_set = isinstance(result, dict) and bool(result.get("already_set"))
+        fired_at = (
+            str(result.get("fired_at_kst") or "")[11:23]
+            if isinstance(result, dict) and result.get("fired_at_kst")
+            else ""
+        )
+        fired_suffix = f" ({fired_at} 클릭)" if fired_at else ""
         message = (
             f"밴드 댓글 권한 이미 {target_label} · 변경 없음"
             if already_set
-            else f"밴드 댓글 권한 자동 변경 완료 · {target_label}"
+            else f"밴드 댓글 권한 자동 변경 완료 · {target_label}{fired_suffix}"
         )
         self.inventory_matrix.band_permission_status_label.setText(message)
         self._show_error(message)

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from nnos.domain.entities import kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
@@ -19,6 +20,46 @@ class BandLedgerServiceMixin:
     """Standalone Naver Band 30-day ledger import, 1:1 cross-linking, and sale confirmation."""
 
     db: Any
+
+    def _assert_not_in_damine_band_lockout(self) -> None:
+        """Block non-permission Band tasks during Damine's 20:58~21:00 / 21:28~21:30 window."""
+        if str(getattr(self, "store_id", "") or "") != "damine":
+            return
+        from nnos.hud.app import (
+            DAMINE_BAND_COMMENT_CLOSE_KEY,
+            DAMINE_BAND_COMMENT_OPEN_KEY,
+            damine_band_lockout_reason,
+        )
+        from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+        repo = CheckpointRepository(self.db)
+        completed: dict[str, str] = {}
+        for key in (DAMINE_BAND_COMMENT_CLOSE_KEY, DAMINE_BAND_COMMENT_OPEN_KEY):
+            cp = repo.get_checkpoint(key)
+            if cp is not None and cp.last_planned_for_date:
+                completed[key] = str(cp.last_planned_for_date)
+        reason = damine_band_lockout_reason(kst_now(), completed)
+        if reason:
+            raise RuntimeError(reason)
+
+    def warm_band_sessions(
+        self,
+        *,
+        accounts: Sequence[str] = ("default",),
+        background: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Pre-warm Naver Band headless Chrome CDP session(s) for this store."""
+        from nnos.channels.band.shell_band.band_session import BandSession
+
+        storage = getattr(self, "storage", None)
+        app_root = getattr(storage, "app_root", None) if storage is not None else None
+        results: dict[str, dict[str, Any]] = {}
+        for account_id in accounts:
+            acc = str(account_id or "default").strip() or "default"
+            session_root = (app_root / "band" / acc) if app_root is not None else None
+            session = BandSession(root=session_root)
+            results[acc] = session.open(background=background)
+        return results
 
     def reconcile_band_cross_links(self, *, days: int = 30) -> dict[str, int]:
         """Backfill standalone Band ledger posts and run strict 1:1 cross-channel linking."""

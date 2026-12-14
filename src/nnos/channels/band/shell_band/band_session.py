@@ -12,6 +12,7 @@ from urllib.request import ProxyHandler, build_opener
 from ._profile_bridge import app_data_root
 
 DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
+BAND_PERMISSION_PATH_MARKER = "/setting/member-permission"
 _LAST_BACKGROUND_BY_PROFILE: dict[str, bool] = {}
 
 
@@ -20,23 +21,48 @@ def is_band_page_url(url: str) -> bool:
     return host in {"band.us", "www.band.us"}
 
 
+def is_band_permission_page_url(url: str) -> bool:
+    """Return True when ``url`` is the pinned 21:00 comment-permission tab."""
+    return is_band_page_url(url) and BAND_PERMISSION_PATH_MARKER in str(url or "").lower()
+
+
 def _is_blank_page_url(url: str) -> bool:
     raw = str(url or "").strip().lower()
     return not raw or raw.startswith(("about:blank", "chrome://newtab", "chrome://new-tab-page"))
 
 
 def acquire_band_page(context, target_url: str = DEFAULT_BAND_URL):
-    """Reuse an open BAND tab and close duplicate BAND/blank tabs."""
+    """Acquire a BAND tab while keeping the 21:00 permission tab strictly isolated."""
     normalized_target = target_url.split("#", 1)[0].rstrip("/")
     pages = [p for p in getattr(context, "pages", []) if not p.is_closed()]
+    if is_band_permission_page_url(target_url):
+        # Dedicated pinned tab for 21:00 close / 21:30 reopen: never steal or close sibling tabs.
+        primary = next(
+            (p for p in pages if is_band_permission_page_url(getattr(p, "url", ""))),
+            None,
+        )
+        if primary is None:
+            primary = context.new_page()
+        return primary
+
+    non_permission_pages = [
+        p for p in pages if not is_band_permission_page_url(getattr(p, "url", ""))
+    ]
     primary = (
-        next((p for p in pages if p.url.split("#", 1)[0].rstrip("/") == normalized_target), None)
-        or next((p for p in pages if is_band_page_url(p.url)), None)
-        or next((p for p in pages if _is_blank_page_url(p.url)), None)
+        next(
+            (
+                p
+                for p in non_permission_pages
+                if p.url.split("#", 1)[0].rstrip("/") == normalized_target
+            ),
+            None,
+        )
+        or next((p for p in non_permission_pages if is_band_page_url(p.url)), None)
+        or next((p for p in non_permission_pages if _is_blank_page_url(p.url)), None)
     )
     if primary is None:
         primary = context.new_page()
-    for other in pages:
+    for other in non_permission_pages:
         if other is primary:
             continue
         if is_band_page_url(other.url) or _is_blank_page_url(other.url):
@@ -115,7 +141,13 @@ class BandSession:
 
     def _prune_extra_http_tabs(self, port: int, pages: list[dict]) -> None:
         page_targets = [p for p in pages if p.get("type") == "page"]
-        band_targets = [p for p in page_targets if is_band_page_url(p.get("url", ""))]
+        # Never prune the pinned 21:00 comment-permission tab.
+        band_targets = [
+            p
+            for p in page_targets
+            if is_band_page_url(p.get("url", ""))
+            and not is_band_permission_page_url(p.get("url", ""))
+        ]
         if len(band_targets) <= 1:
             return
         keep = next(
@@ -124,7 +156,7 @@ class BandSession:
             band_targets[0],
         )
         for target in page_targets:
-            if target is keep:
+            if target is keep or is_band_permission_page_url(target.get("url", "")):
                 continue
             if target in band_targets or _is_blank_page_url(target.get("url", "")):
                 target_id = target.get("id")

@@ -1850,26 +1850,13 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
     def update_cashflow_sourcing_cost(self, sku_id: str, cost_krw: int) -> None:
         CashflowService(self.db).update_sourcing_cost(sku_id, cost_krw)
 
-    def warm_band_sessions(
-        self,
-        *,
-        accounts: Sequence[str] = ("default",),
-        background: bool = True,
-    ) -> dict[str, dict[str, Any]]:
-        """Pre-warm Naver Band headless Chrome CDP session(s) for this store."""
-        from nnos.channels.band.shell_band.band_session import BandSession
-
-        storage = getattr(self, "storage", None)
-        app_root = getattr(storage, "app_root", None) if storage is not None else None
-        results: dict[str, dict[str, Any]] = {}
-        for account_id in accounts:
-            acc = str(account_id or "default").strip() or "default"
-            session = BandSession(account_id=acc, root=app_root)
-            results[acc] = session.open(background=background)
-        return results
-
     def set_band_comment_permission(
-        self, target_label: str, *, background: bool | None = None
+        self,
+        target_label: str,
+        *,
+        background: bool | None = None,
+        execute_at_kst: datetime | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Change Damine account 1's band-wide comment permission."""
         from nnos.channels.band.shell_bridge import ShellBandBridge
@@ -1881,7 +1868,11 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
             background_mode=bool(getattr(self, "chrome_background_mode", False)),
         )
         result = bridge.set_comment_permission(
-            target_label, account_id="default", background=background
+            target_label,
+            account_id="default",
+            background=background,
+            execute_at_kst=execute_at_kst,
+            progress_callback=progress_callback,
         )
         marker = getattr(self, "mark_channel_session_verified", None)
         if callable(marker):
@@ -1963,6 +1954,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         then ``입찰 후보``, then ``진행중`` so the HUD can present a human
         confirmation queue without hiding unmatched posts.
         """
+        self._assert_not_in_damine_band_lockout()
         from nnos.intelligence.band_market_learner import (
             BandHistoryCollector,
             evaluate_band_sale_signal,
@@ -2354,6 +2346,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         progress_callback: Callable[[int, int, str], None] | None = None,
         allow_excluded: bool = False,
     ) -> dict[str, Any]:
+        self._assert_not_in_damine_band_lockout()
         try:
             from nnos.channels.band.shell_bridge import ShellBandBridge
 
@@ -2416,6 +2409,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Prepare ledger SKUs for BAND-only publishing, then use the shared pipeline."""
+        self._assert_not_in_damine_band_lockout()
         service = CashflowService(self.db)
         candidates, skipped, preparation_failures = service._prepare_band_solo_candidates(
             sku_ids,
