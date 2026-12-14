@@ -1282,10 +1282,12 @@ class AnalysisServiceMixin(RuntimeServiceMixin):
                 data["material"] = tag_facts.material
             if (
                 "size" not in locked_fields
-                and not str(data.get("size") or "")
+                and str(data.get("size") or "").strip() in {"", "확인 필요"}
                 and tag_facts.ocr_sizes
             ):
                 data["size"] = tag_facts.ocr_sizes[0]
+                if str(data.get("size_source") or "none") == "none":
+                    data["size_source"] = "care_tag"
             origin_signals = list(tag_facts.ocr_origin_signals)
             if origin_signals:
                 existing_signals = data.get("vintage_signals")

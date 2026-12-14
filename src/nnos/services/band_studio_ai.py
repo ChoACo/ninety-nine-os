@@ -30,6 +30,11 @@ from nnos.domain.gender_taxonomy import (
     is_unambiguous_kids_size,
 )
 from nnos.domain.media_order import sort_media_standard
+from nnos.domain.normalization import (
+    enforce_size_measurement_evidence,
+    normalize_gbt_adult_size,
+    normalize_size,
+)
 from nnos.gpu.tag_ocr import parse_tag_ocr
 from nnos.intelligence.openrouter_client import (
     KOREAN_COPY_REQUIREMENT,
@@ -43,7 +48,7 @@ from nnos.services.cashflow_models import _is_band_padding_or_coat
 
 logger = logging.getLogger(__name__)
 
-BAND_STUDIO_VISION_MAX_IMAGES = 4
+BAND_STUDIO_VISION_MAX_IMAGES = 6
 CLEAN_REANALYZE_VISION_MODEL = "google/gemini-2.5-flash"
 BAND_FIXED_PADDING_COAT_KRW = 10_000
 BAND_FIXED_GENERAL_KRW = 5_000
@@ -53,16 +58,24 @@ _BAND_LITE_PROMPT = (
     "시세 검색, 가격 추정, 긴 상세설명, 모델명/품번 추론은 모두 생략하고 "
     "오직 사진과 택 OCR 근거만으로 아래 핵심 항목만 간결하게 JSON으로 반환하세요.\n"
     "필수 집중 항목: brand(브랜드), category(카테고리), gender_target(MEN/WOMEN/KIDS/UNISEX), "
-    "size(택 실표기 사이즈), features(핵심 디자인·소재·핏 특징 1~3어절), title(밴드용 간결 제목).\n"
+    "size(목택·케어택에 실제 인쇄된 원문 사이즈), "
+    "size_source('neck_tag'|'care_tag'|'garment_print'|'none'), "
+    "features(핵심 디자인·소재·핏 특징 1~3어절), title(밴드용 간결 제목).\n"
     "규칙:\n"
-    "1. 목택·케어택에 실제 인쇄된 영문/한글 브랜드를 최우선으로 읽으세요.\n"
-    "2. 브랜드가 없거나 판독 불가한 경우 brand는 빈 문자열(\"\")로 두고, "
+    "1. 목택·케어택·보조 사이즈택에 실제 인쇄된 영문/한글 브랜드와 사이즈를 최우선으로 읽으세요.\n"
+    "2. 사이즈는 절대 옷 외관이나 핏으로 추정하지 마세요! "
+    "목택/케어택/인쇄에서 실제 사이즈 표기를 읽은 경우에만 size와 "
+    "size_source('neck_tag'/'care_tag'/'garment_print')를 적고, "
+    "사진에서 사이즈 표기가 보이지 않으면 반드시 "
+    "size='확인 필요', size_source='none'으로 반환하세요.\n"
+    "3. 혼용률(면 100%), 세탁온도(30℃), 제조연도(2023), 품번 숫자를 사이즈로 착각하지 마세요.\n"
+    "4. 브랜드가 없거나 판독 불가한 경우 brand는 빈 문자열(\"\")로 두고, "
     "title에는 '노브랜드', 'NO BRAND', '무브랜드' 같은 문구를 절대 넣지 마세요.\n"
-    "3. 유아·아동 전문 브랜드(베베드피노·블루독·밍크뮤 등)나 바디수트·우주복·롬퍼, "
+    "5. 유아·아동 전문 브랜드(베베드피노·블루독·밍크뮤 등)나 바디수트·우주복·롬퍼, "
     "또는 아동 연령/신장 표기가 확인되면 반드시 gender_target을 KIDS로 판정하세요.\n"
-    "4. title은 '[사이즈] 브랜드 특징 품목' 순서로 간결하게 작성하되 "
+    "6. title은 '[사이즈] 브랜드 특징 품목' 순서로 간결하게 작성하되 "
     "(브랜드가 없으면 '[사이즈] 성별/특징 품목'), 색상은 꼭 필요할 때만 넣고 과장하지 마세요.\n"
-    "5. description은 빈 문자열(\"\")로 반환하세요.\n"
+    "7. description은 빈 문자열(\"\")로 반환하세요.\n"
 )
 
 
@@ -178,29 +191,7 @@ def analyze_band_studio_skus(
         if not originals:
             raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
 
-        # 1. Keep high-resolution local tag OCR (helps read neck/care tags)
-        stored_ocr_chunks = [
-            str(item.local_ocr_text or "").strip()
-            for item in originals
-            if str(item.local_ocr_text or "").strip()
-        ]
-        if not force_refresh and stored_ocr_chunks:
-            tag_facts = parse_tag_ocr("\n".join(stored_ocr_chunks))
-        else:
-            try:
-                tag_ocr = runtime._get_local_tag_ocr_engine()
-                tag_facts = tag_ocr.scan(
-                    [item.original_path for item in originals],
-                    shot_types={
-                        item.original_path: item.shot_type.value for item in originals
-                    },
-                )
-            except Exception as exc:
-                logger.info("Band Studio tag OCR skipped safely: %s", exc)
-                tag_facts = parse_tag_ocr("")
-        ocr_summary = tag_facts.summary
-
-        # 2. Classify missing shots once so FRONT/NECK/CARE shots are prioritized
+        # 1. Classify missing shots FIRST so tag OCR and vision both target TAG/CARE_LABEL
         unclassified = [item for item in originals if item.shot_type == ShotType.UNKNOWN]
         classify_fn = getattr(runtime, "_classify_studio_shots", None)
         if unclassified and callable(classify_fn):
@@ -232,6 +223,28 @@ def analyze_band_studio_skus(
                     )
                 originals = ordered
 
+        # 2. High-resolution local tag OCR (now targeting classified TAG/CARE_LABEL shots!)
+        stored_ocr_chunks = [
+            str(item.local_ocr_text or "").strip()
+            for item in originals
+            if str(item.local_ocr_text or "").strip()
+        ]
+        if not force_refresh and stored_ocr_chunks:
+            tag_facts = parse_tag_ocr("\n".join(stored_ocr_chunks))
+        else:
+            try:
+                tag_ocr = runtime._get_local_tag_ocr_engine()
+                tag_facts = tag_ocr.scan(
+                    [item.original_path for item in originals],
+                    shot_types={
+                        item.original_path: item.shot_type.value for item in originals
+                    },
+                )
+            except Exception as exc:
+                logger.info("Band Studio tag OCR skipped safely: %s", exc)
+                tag_facts = parse_tag_ocr("")
+        ocr_summary = tag_facts.summary
+
         # 3. Select up to 4 most informative photos (FRONT + NECK + CARE + DETAIL)
         shot_types = [item.shot_type.value for item in originals]
         selected_indices = select_vision_image_indices(
@@ -256,7 +269,7 @@ def analyze_band_studio_skus(
         model_name = (
             CLEAN_REANALYZE_VISION_MODEL if force_refresh else NORMAL_ROLE_MODELS["writing"]
         )
-        cache_model_tag = f"band_lite:{model_name}"
+        cache_model_tag = f"band_lite_v2:{model_name}"
         image_hashes = [payload.sha256_hex for payload in payloads]
         cache_key = vision_cache.make_cache_key(cache_model_tag, image_hashes, {})
         cached = None if force_refresh else vision_cache.get_analysis(cache_key)
@@ -290,28 +303,38 @@ def analyze_band_studio_skus(
         else:
             response_data = cached
 
-        data = ensure_korean_catalog_copy(response_data)
+        data = enforce_size_measurement_evidence(ensure_korean_catalog_copy(response_data))
         raw_brand = str(data.get("brand") or "").strip()
         brand = "" if is_no_brand(raw_brand) else raw_brand
-        size = str(data.get("size") or "").strip()
-        if not size and tag_facts.ocr_sizes:
-            size = str(tag_facts.ocr_sizes[0]).strip()
-        size = size or sku.size or "Free"
         raw_category = str(data.get("category") or sku.category or "의류").strip()
         features = str(
             data.get("features") or data.get("design_features") or ""
         ).strip()
         raw_title = str(data.get("title") or "").strip()
 
+        raw_size = str(data.get("size") or "").strip()
+        if raw_size in {"", "확인 필요"} and tag_facts.ocr_sizes:
+            raw_size = str(tag_facts.ocr_sizes[0]).strip()
         gender_target = resolve_band_gender(
             data.get("gender_target"),
             brand=brand,
             category=raw_category,
             title=raw_title,
-            size=size,
+            size=raw_size,
             ocr_summary=ocr_summary,
         )
         category = heal_corrupted_category(raw_category, gender_target.value) or raw_category
+        gbt_size = normalize_gbt_adult_size(
+            raw_size,
+            gender_target.value,
+            evidence=(ocr_summary, category, raw_title),
+        )
+        size = normalize_size(
+            gbt_size or raw_size,
+            evidence=(ocr_summary, raw_title, str(response_data.get("size") or "")),
+            current="" if force_refresh else sku.size,
+            category=category,
+        )
         title = build_band_studio_title(
             raw_title=raw_title,
             size=size,

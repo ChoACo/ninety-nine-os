@@ -654,15 +654,17 @@ class ImagePayload:
 _VISION_SHOT_PRIORITY: Mapping[str, int] = SHOT_TYPE_PRIORITY
 
 # Exactly one photo from each group is reserved before lower-priority filler shots.
+# NECK_TAG and CARE_LABEL MUST immediately follow FRONT so size/brand tags are
+# never truncated even under compact image budgets (limit=4..6).
 _VISION_KEY_SHOT_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"FRONT"}),
-    frozenset({"BACK"}),
-    frozenset({"UPPER"}),
-    frozenset({"DETAIL"}),
     frozenset({"NECK_TAG", "TAG"}),
     frozenset({"CARE_TAG", "CARE_LABEL"}),
-    frozenset({"ETC"}),
+    frozenset({"BACK"}),
+    frozenset({"DETAIL"}),
+    frozenset({"UPPER"}),
     frozenset({"DEFECT"}),
+    frozenset({"ETC"}),
 )
 _VISION_KEY_SHOT_TYPES: frozenset[str] = frozenset().union(*_VISION_KEY_SHOT_GROUPS)
 
@@ -775,6 +777,17 @@ def select_vision_image_indices(
 
     for group in _VISION_KEY_SHOT_GROUPS:
         add_first_in_group(group)
+
+    # Reserve secondary neck/care tag photos before filler shots (garments often
+    # have separate brand neck tags and size/care labels).
+    for index, shot_type in enumerate(shot_types):
+        if _normalize_shot_type(shot_type) in {
+            "NECK_TAG",
+            "TAG",
+            "CARE_TAG",
+            "CARE_LABEL",
+        }:
+            add(index)
 
     # Fill missing key roles with non-key shots first so one FRONT/BACK is not
     # duplicated before a useful ETC/UPPER frame is considered.
