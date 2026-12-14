@@ -68,6 +68,7 @@ class SettingsView(QWidget):
     remote_hub_config_changed = pyqtSignal()
     remote_hub_sync_requested = pyqtSignal()
     _remote_update_done = pyqtSignal(str)
+    _remote_connect_done = pyqtSignal(bool, str)
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
@@ -371,6 +372,7 @@ class SettingsView(QWidget):
         self.remote_hub_rotate_token_button.clicked.connect(self._rotate_remote_hub_token)
         remote_btn_row.addWidget(self.remote_hub_rotate_token_button)
         self._remote_update_done.connect(self._on_remote_update_done)
+        self._remote_connect_done.connect(self._on_remote_connect_done)
         self.remote_hub_update_button = QPushButton("노트북 원격 업데이트")
         self.remote_hub_update_button.clicked.connect(self._trigger_remote_hub_update)
         remote_btn_row.addWidget(self.remote_hub_update_button)
@@ -378,6 +380,14 @@ class SettingsView(QWidget):
         root.addWidget(remote_card)
         self._live_mobile_access_url: str = ""
         self.refresh_mobile_web_card()
+        if (
+            self._secure_store.get("remote_hub_enabled") == "true"
+            and stored_remote_url
+        ):
+            self._probe_remote_hub_connection(
+                stored_remote_url,
+                str(self._secure_store.get("remote_hub_token") or "").strip(),
+            )
 
         config_card = QFrame()
         config_card.setObjectName("card")
@@ -1058,6 +1068,7 @@ class SettingsView(QWidget):
                 self.status_message.emit(
                     f"24시간 원격 서버({url}) 실시간 양방향 동기화를 시작합니다."
                 )
+                self._probe_remote_hub_connection(url, token)
             else:
                 self.set_remote_hub_status(False, "사용 안 함")
                 self.status_message.emit("24시간 원격 서버 실시간 동기화를 중지했습니다.")
@@ -1139,6 +1150,23 @@ class SettingsView(QWidget):
             self._remote_update_done.emit(msg)
 
         threading.Thread(target=_worker, name="nnos-remote-update", daemon=True).start()
+
+    def _probe_remote_hub_connection(self, url: str, token: str) -> None:
+        def _probe() -> None:
+            try:
+                client = RemoteHubSyncClient(url, token, timeout_sec=8.0)
+                stores = client.list_stores()
+                self._remote_connect_done.emit(
+                    True, f"실시간 동기화 중 ({len(stores)}개 매장)"
+                )
+            except Exception as exc:
+                self._remote_connect_done.emit(False, f"연결 실패 ({exc})")
+
+        threading.Thread(target=_probe, name="nnos-remote-probe", daemon=True).start()
+
+    def _on_remote_connect_done(self, ok: bool, detail: str) -> None:
+        self.set_remote_hub_status(ok, detail)
+        self.status_message.emit(detail)
 
     def _on_remote_update_done(self, msg: str) -> None:
         self.remote_hub_update_button.setEnabled(True)

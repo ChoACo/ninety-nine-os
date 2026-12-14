@@ -25,7 +25,7 @@ class BandLedgerServiceMixin:
         """Block non-permission Band tasks during Damine's 20:58~21:00 / 21:28~21:30 window."""
         if str(getattr(self, "store_id", "") or "") != "damine":
             return
-        from nnos.hud.app import (
+        from nnos.domain.damine_lockout import (
             DAMINE_BAND_COMMENT_CLOSE_KEY,
             DAMINE_BAND_COMMENT_OPEN_KEY,
             damine_band_lockout_reason,
