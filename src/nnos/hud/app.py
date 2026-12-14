@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -591,6 +593,8 @@ class MissionControlWindow(QMainWindow):
             lambda: self.mini_hud_toggle.setText("📌 미니 HUD")
         )
         self.mini_hud_toggle.clicked.connect(self._toggle_mini_hud)
+        if window_flags == Qt.WindowType.Widget:
+            self.mini_hud_toggle.setVisible(False)
         self.dashboard.catchup_requested.connect(self._run_catchup)
         self.dashboard.bunjang_sync_list_requested.connect(self._run_bunjang_sync_list)
         self.dashboard.bunjang_sync_sold_requested.connect(self._run_bunjang_sync_sold)
@@ -2552,6 +2556,10 @@ class MultiStoreShellWindow(QMainWindow):
         if target in self.store_profiles:
             self.switch_store(target)
         self.shell_mini_hud.hide()
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowMaximized
+        )
         self.showMaximized()
         self.raise_()
         self.activateWindow()
@@ -2638,6 +2646,56 @@ def _sku_ids_from_payload(payload: object) -> tuple[str, ...]:
     return ()
 
 
+def _single_instance_server_name(app_root: Path) -> str:
+    digest = hashlib.sha1(str(app_root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return f"nnos-hud-{digest}"
+
+
+def _try_activate_existing_instance(
+    server_name: str,
+    *,
+    payload: bytes = b"SHOW_MAXIMIZED\n",
+    timeout_ms: int = 400,
+) -> bool:
+    socket = QLocalSocket()
+    socket.connectToServer(server_name)
+    if not socket.waitForConnected(timeout_ms):
+        socket.abort()
+        return False
+    socket.write(payload)
+    socket.flush()
+    socket.waitForBytesWritten(timeout_ms)
+    socket.disconnectFromServer()
+    return True
+
+
+def _start_single_instance_server(
+    server_name: str,
+    on_activate: Callable[[], None],
+    parent: QApplication,
+) -> QLocalServer | None:
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer(parent)
+    if not server.listen(server_name):
+        logger.warning("단일 인스턴스 소켓 바인딩 실패 (%s): %s", server_name, server.errorString())
+        return None
+
+    def _handle_new_connection() -> None:
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is None:
+                continue
+            conn.waitForReadyRead(100)
+            _ = bytes(conn.readAll())
+            conn.close()
+            conn.deleteLater()
+        on_activate()
+
+    server.newConnection.connect(_handle_new_connection)
+    parent.aboutToQuit.connect(server.close)
+    return server
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Launch the HUD, or perform a clean offscreen creation smoke test."""
     parser = argparse.ArgumentParser(prog="python -m nnos.hud.app")
@@ -2656,6 +2714,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         temporary = None
 
     application: QApplication = QApplication.instance() or QApplication(list(sys.argv[:1]))
+    server_name: str | None = None
+    if not args.smoke_test:
+        server_name = _single_instance_server_name(storage.app_root)
+        if _try_activate_existing_instance(server_name):
+            logger.info("이미 실행 중인 Ninety-Nine OS 창을 활성화하고 종료합니다.")
+            return 0
     application.setStyleSheet(DARK_MONOCHROME_QSS)
     if not args.smoke_test:
         # Keep the event loop alive while main shell is hidden behind Mini HUD.
@@ -2669,6 +2733,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.smoke_test:
             window.show()
         else:
+            if server_name is not None:
+                instance_server = _start_single_instance_server(
+                    server_name,
+                    window.show_maximized_store,
+                    application,
+                )
+                application.setProperty("_nnos_instance_server", instance_server)
             window.show_mini_hud()
     except Exception as exc:
         import traceback
