@@ -1,4 +1,4 @@
-"""Executive operating dashboard and one-click Bunjang command center."""
+"""PR-73: Executive Autonomous Command Center (Dashboard v3)."""
 
 from __future__ import annotations
 
@@ -7,19 +7,25 @@ from datetime import datetime
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QMouseEvent, QPainter
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from nnos.hud.theme import BLUE, GOLD, MUTED, StatusBadge
+from nnos.hud.viewmodels.dashboard_telemetry import DailyPlatformSalesRow
 from nnos.hud.viewmodels.mission_control_vm import (
     CHECKPOINT_KEYS,
     ActionSkuSnapshot,
@@ -100,7 +106,7 @@ _TIER_LABELS = {
 
 
 class DashboardView(QWidget):
-    """KPI-first dashboard with direct navigation and asynchronous commands."""
+    """Dashboard v3: Autonomous clockwork gauge, dual platform panels, and daily sales."""
 
     catchup_requested = pyqtSignal(arguments=())
     bunjang_sync_list_requested = pyqtSignal(arguments=())
@@ -119,25 +125,164 @@ class DashboardView(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
-        root = QVBoxLayout(self)
+        self._manual_progress_active = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget()
+        root = QVBoxLayout(container)
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(SECTION_SPACING)
-        root.addWidget(make_page_header("관제 대시보드 v2 · 운영 현황"))
+        scroll.setWidget(container)
+        outer.addWidget(scroll)
 
+        root.addWidget(make_page_header("관제 대시보드 v3 · 자율 운영 커맨드 센터"))
+
+        # ── 1. Always-Visible Autonomous Engine Telemetry & Live Progress Gauge ──
+        self.autonomous_engine_card = QFrame()
+        self.autonomous_engine_card.setObjectName("card")
+        style_surface_card(self.autonomous_engine_card, "toolbarCard")
+        engine_layout = QVBoxLayout(self.autonomous_engine_card)
+        engine_layout.setContentsMargins(14, 10, 14, 10)
+        engine_layout.setSpacing(6)
+
+        engine_header = QHBoxLayout()
+        self.autonomous_engine_title = style_section_title(
+            QLabel("⚙ 자율 시계태엽 엔진 · 실시간 양방향 운영 현황")
+        )
+        engine_header.addWidget(self.autonomous_engine_title)
+        engine_header.addStretch(1)
+        self.command_status_label = style_caption(QLabel("⚙ 자율 동기화 가동 중"))
+        engine_header.addWidget(self.command_status_label)
+        self.clockwork_state_badge = StatusBadge("IDLE")
+        engine_header.addWidget(self.clockwork_state_badge)
+        engine_layout.addLayout(engine_header)
+
+        self.autonomous_progress_bar = style_progress_bar(QProgressBar())
+        self.autonomous_progress_bar.setFixedHeight(16)
+        self.autonomous_progress_bar.setTextVisible(True)
+        self.autonomous_progress_bar.setRange(0, 100)
+        self.autonomous_progress_bar.setValue(10)
+        self.autonomous_progress_bar.setFormat("자율 엔진 대기 중 · 다음 동기화 대기")
+        engine_layout.addWidget(self.autonomous_progress_bar)
+        # Keep command_progress aliased to the always-visible live gauge bar.
+        self.command_progress = self.autonomous_progress_bar
+        root.addWidget(self.autonomous_engine_card)
+
+        # ── 2. Dual Platform Status Panels (번개장터 현황판 | 네이버밴드 현황판) ──
+        platform_row = QHBoxLayout()
+        platform_row.setSpacing(10)
+
+        self.bunjang_status_card = QFrame()
+        self.bunjang_status_card.setObjectName("card")
+        style_surface_card(self.bunjang_status_card, "kpiCard")
+        bj_layout = QVBoxLayout(self.bunjang_status_card)
+        bj_layout.setContentsMargins(14, 10, 14, 10)
+        bj_layout.setSpacing(6)
+        bj_header = QHBoxLayout()
+        bj_header.addWidget(style_section_title(QLabel("⚡ 번개장터 현황판")))
+        bj_header.addStretch(1)
+        self.bunjang_auto_badge = style_caption(QLabel("⚙ 자율 갱신 15분 주기"))
+        bj_header.addWidget(self.bunjang_auto_badge)
+        bj_layout.addLayout(bj_header)
+        self.bunjang_inventory_summary = QLabel("재고: 판매중 0벌 · 숨김 0벌 · 미반영 0건")
+        self.bunjang_inventory_summary.setWordWrap(True)
+        bj_layout.addWidget(self.bunjang_inventory_summary)
+        self.bunjang_sold_summary = style_caption(QLabel("최근 30일 판매완료: 0건 · 실매출 ₩0"))
+        self.bunjang_sold_summary.setWordWrap(True)
+        bj_layout.addWidget(self.bunjang_sold_summary)
+        self.bunjang_sync_sold_button = QPushButton("🧾 번장 판매완료 즉시 갱신")
+        self.bunjang_sync_sold_button.setProperty("variant", "primary")
+        self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
+        bj_layout.addWidget(self.bunjang_sync_sold_button)
+        platform_row.addWidget(self.bunjang_status_card, 1)
+
+        self.band_status_card = QFrame()
+        self.band_status_card.setObjectName("card")
+        style_surface_card(self.band_status_card, "kpiCard")
+        bd_layout = QVBoxLayout(self.band_status_card)
+        bd_layout.setContentsMargins(14, 10, 14, 10)
+        bd_layout.setSpacing(6)
+        bd_header = QHBoxLayout()
+        bd_header.addWidget(style_section_title(QLabel("🟢 네이버밴드 현황판")))
+        bd_header.addStretch(1)
+        self.band_auto_badge = style_caption(QLabel("⚙ 자율 갱신 10분 주기"))
+        bd_header.addWidget(self.band_auto_badge)
+        bd_layout.addLayout(bd_header)
+        self.band_inventory_summary = QLabel("재고: 게시중(30일) 0건 · 예약대기 0건 · OS연결 0건")
+        self.band_inventory_summary.setWordWrap(True)
+        bd_layout.addWidget(self.band_inventory_summary)
+        self.band_sold_summary = style_caption(QLabel("최근 30일 판매완료: 0건 · 실매출 ₩0"))
+        self.band_sold_summary.setWordWrap(True)
+        bd_layout.addWidget(self.band_sold_summary)
+        self.band_sync_ledger_button = QPushButton("🟢 밴드 판매완료 즉시 갱신")
+        self.band_sync_ledger_button.setToolTip("🟢 밴드 최신화 (최근 3일) 및 판매완료 즉시 갱신")
+        self.band_sync_ledger_button.setProperty("variant", "primary")
+        self.band_sync_ledger_button.clicked.connect(self.band_sync_ledger_requested.emit)
+        bd_layout.addWidget(self.band_sync_ledger_button)
+        platform_row.addWidget(self.band_status_card, 1)
+
+        root.addLayout(platform_row)
+
+        # ── 3. Daily Per-Platform Sales & Actual Revenue Board (최근 14일) ──
+        self.daily_sales_card = QFrame()
+        self.daily_sales_card.setObjectName("card")
+        style_surface_card(self.daily_sales_card)
+        daily_layout = QVBoxLayout(self.daily_sales_card)
+        daily_layout.setContentsMargins(14, 10, 14, 10)
+        daily_layout.setSpacing(6)
+        daily_header = QHBoxLayout()
+        daily_header.addWidget(
+            style_section_title(QLabel("📅 날짜별 플랫폼별 판매 현황 · 실매출 (최근 14일)"))
+        )
+        daily_header.addStretch(1)
+        self.daily_sales_summary = style_caption(QLabel("최근 14일 합계 0건 · ₩0"))
+        daily_header.addWidget(self.daily_sales_summary)
+        daily_layout.addLayout(daily_header)
+
+        self.daily_sales_table = QTableWidget(0, 5)
+        self.daily_sales_table.setHorizontalHeaderLabels(
+            [
+                "날짜",
+                "번개장터 (건 / 실매출)",
+                "네이버밴드 (건 / 실매출)",
+                "합계 건수",
+                "일일 실매출",
+            ]
+        )
+        self.daily_sales_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.daily_sales_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.daily_sales_table.setAlternatingRowColors(True)
+        self.daily_sales_table.verticalHeader().setVisible(False)
+        self.daily_sales_table.setMinimumHeight(180)
+        self.daily_sales_table.setMaximumHeight(260)
+        header = self.daily_sales_table.horizontalHeader()
+        if header is not None:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        daily_layout.addWidget(self.daily_sales_table)
+        root.addWidget(self.daily_sales_card)
+
+        # ── 4. Compact Core Executive KPI Strip (4 Primary Cards) ──
         cards = QGridLayout()
         cards.setSpacing(8)
         self.kpi_values: dict[str, QLabel] = {}
         self.kpi_supporting_values: dict[str, QLabel] = {}
-        kpi_names = (
+        primary_kpis = (
             ("inventory", "플랫폼 통합 운영 중"),
-            ("workshop", "신규 작업실 대기"),
             ("sales", "최근 30일 실매출"),
-            ("learning", "누적 판매 학습"),
-            ("sync", "번개 동기화"),
+            ("workshop", "신규 작업실 대기"),
             ("optimization", "가격·노출 대기"),
-            ("season", "제철 · 역시즌"),
         )
-        for index, (key, title) in enumerate(kpi_names):
+        for index, (key, title) in enumerate(primary_kpis):
             card = QFrame()
             card.setObjectName("card")
             style_surface_card(card, "kpiCard")
@@ -158,8 +303,17 @@ class DashboardView(QWidget):
             layout.addWidget(supporting)
             self.kpi_values[key] = value
             self.kpi_supporting_values[key] = supporting
-            cards.addWidget(card, index // 4, index % 4)
+            cards.addWidget(card, 0, index)
+        # Compatibility-only hidden labels for retired secondary KPI cards.
+        for key in ("learning", "sync", "season"):
+            hidden_val = QLabel("—")
+            hidden_val.setVisible(False)
+            hidden_sup = QLabel("—")
+            hidden_sup.setVisible(False)
+            self.kpi_values[key] = hidden_val
+            self.kpi_supporting_values[key] = hidden_sup
         root.addLayout(cards)
+
         self.kpi_values["optimization"].setToolTip("클릭하면 가격·노출 관리 화면으로 이동")
         optimization_label = self.kpi_values["optimization"]
         if isinstance(optimization_label, _ClickableLabel):
@@ -170,6 +324,7 @@ class DashboardView(QWidget):
             workshop_label.clicked.connect(self.studio_requested.emit)
             workshop_label.setCursor(Qt.CursorShape.PointingHandCursor)
 
+        # ── 5. Market Warehouse & 3-Tier Portfolio ──
         warehouse_card = QFrame()
         warehouse_card.setObjectName("card")
         style_surface_card(warehouse_card, "toolbarCard")
@@ -205,6 +360,7 @@ class DashboardView(QWidget):
         portfolio_layout.addWidget(self.portfolio_label)
         root.addWidget(self.portfolio_frame)
 
+        # ── 6. Actionable Inventory TOP 5 ──
         action_lists = QHBoxLayout()
         self.stale_frame, self.stale_layout, self.stale_buttons = self._action_list(
             "장기 정체 재고 TOP 5"
@@ -220,6 +376,7 @@ class DashboardView(QWidget):
         action_lists.addWidget(self.dirty_frame, 1)
         root.addLayout(action_lists)
 
+        # ── 7. Hidden Compatibility Containers (Checkpoints & Retired Manual Buttons) ──
         self.checkpoint_frame = QFrame()
         self.checkpoint_frame.setObjectName("card")
         style_surface_card(self.checkpoint_frame)
@@ -249,100 +406,57 @@ class DashboardView(QWidget):
         self.checkpoint_frame.setVisible(False)
         root.addWidget(self.checkpoint_frame)
 
+        # Retired legacy manual command buttons kept hidden for API/test compatibility.
         operations = QFrame()
         self.bunjang_operations_panel = operations
-        operations.setObjectName("card")
-        style_surface_card(operations)
+        operations.setVisible(False)
         operations_layout = QVBoxLayout(operations)
-        operations_layout.setContentsMargins(12, 8, 12, 8)
-        ops_header = QHBoxLayout()
-        ops_header.addWidget(
-            style_section_title(QLabel("플랫폼 통합 원클릭 운영 커맨드 (번개장터 · 네이버밴드)"))
-        )
-        ops_header.addStretch(1)
-        self.command_status_label = style_caption(QLabel("⚙ 자율 동기화 가동 중"))
-        ops_header.addWidget(self.command_status_label)
-        operations_layout.addLayout(ops_header)
-
-        buttons = QHBoxLayout()
         self.bunjang_sync_list_button = QPushButton("🔄 번장 재고 동기화")
-        self.bunjang_sync_sold_button = QPushButton("🧾 번장 판매완료 동기화")
         self.bunjang_apply_dirty_button = QPushButton("🚀 번장 미반영 전체 반영")
-        self.bunjang_apply_dirty_button.setProperty("variant", "primary")
         self.bunjang_diagnose_button = QPushButton("🔍 번장 가격·노출 진단")
-        self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
-        self.bunjang_sync_sold_button.clicked.connect(self.bunjang_sync_sold_requested.emit)
-        self.bunjang_apply_dirty_button.clicked.connect(self.bunjang_apply_dirty_requested.emit)
-        self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
-        for button in (
-            self.bunjang_sync_list_button,
-            self.bunjang_sync_sold_button,
-            self.bunjang_apply_dirty_button,
-            self.bunjang_diagnose_button,
-        ):
-            buttons.addWidget(button)
-        operations_layout.addLayout(buttons)
-
-        band_buttons = QHBoxLayout()
-        self.band_sync_ledger_button = QPushButton("🟢 밴드 최신화 (최근 3일)")
-        self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리")
+        self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 7일 경과 번장 정리")
         self.band_cleanup_3d_button.setVisible(False)
         self.bunjang_queue_sync_button = QPushButton("⏳ 번장 등록 대기열 대조")
         self.dashboard_refresh_button = QPushButton("🔄 전체 새로고침")
         self.dashboard_refresh_button.setVisible(False)
-        self.band_sync_ledger_button.clicked.connect(self.band_sync_ledger_requested.emit)
+        self.bunjang_sync_list_button.clicked.connect(self.bunjang_sync_list_requested.emit)
+        self.bunjang_apply_dirty_button.clicked.connect(self.bunjang_apply_dirty_requested.emit)
+        self.bunjang_diagnose_button.clicked.connect(self.bunjang_diagnose_requested.emit)
         self.bunjang_queue_sync_button.clicked.connect(self.bunjang_queue_sync_requested.emit)
-        for button in (
-            self.band_sync_ledger_button,
-            self.bunjang_queue_sync_button,
-        ):
-            band_buttons.addWidget(button)
-        operations_layout.addLayout(band_buttons)
-
-        self.operation_buttons = (
+        for retired_btn in (
             self.bunjang_sync_list_button,
-            self.bunjang_sync_sold_button,
             self.bunjang_apply_dirty_button,
             self.bunjang_diagnose_button,
+            self.band_cleanup_3d_button,
+            self.bunjang_queue_sync_button,
+            self.dashboard_refresh_button,
+        ):
+            retired_btn.setVisible(False)
+            operations_layout.addWidget(retired_btn)
+
+        self.operation_buttons = (
+            self.bunjang_sync_sold_button,
             self.band_sync_ledger_button,
+            self.bunjang_sync_list_button,
+            self.bunjang_apply_dirty_button,
+            self.bunjang_diagnose_button,
             self.band_cleanup_3d_button,
             self.bunjang_queue_sync_button,
         )
-        auto_sync_row = QHBoxLayout()
-        self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화 (꺼짐)")
+        self.auto_sync_toggle = QCheckBox("⏱ 자동 동기화")
         self.auto_sync_toggle.setChecked(False)
-        self.auto_sync_toggle.setToolTip(
-            "기본은 수동 전용입니다. 체크하면 선택한 주기마다 번개 판매·리스트를 "
-            "백그라운드에서 자동 동기화합니다."
-        )
-        auto_sync_row.addWidget(self.auto_sync_toggle)
-        self.auto_sync_interval = QComboBox()
-        for interval_label, interval_minutes in (
-            ("15분", 15),
-            ("30분", 30),
-            ("60분", 60),
-            ("사용 안 함", 0),
-        ):
-            self.auto_sync_interval.addItem(interval_label, interval_minutes)
-        self.auto_sync_interval.setCurrentIndex(1)
-        self.auto_sync_interval.setEnabled(False)
-        auto_sync_row.addWidget(self.auto_sync_interval)
-        self.auto_sync_status = style_caption(
-            QLabel("마지막 자동 동기화 — · 다음 예정 —")
-        )
-        auto_sync_row.addWidget(self.auto_sync_status, 1)
-        operations_layout.addLayout(auto_sync_row)
-        # Compatibility-only controls: synchronization is manual-only.
         self.auto_sync_toggle.setVisible(False)
+        self.auto_sync_interval = QComboBox()
         self.auto_sync_interval.setVisible(False)
+        self.auto_sync_status = style_caption(QLabel("자율 시계태엽 엔진 가동 중"))
         self.auto_sync_status.setVisible(False)
-        self.command_progress = style_progress_bar(QProgressBar())
-        self.command_progress.setVisible(False)
-        operations_layout.addWidget(self.command_progress)
+        operations_layout.addWidget(self.auto_sync_toggle)
+        operations_layout.addWidget(self.auto_sync_interval)
+        operations_layout.addWidget(self.auto_sync_status)
         root.addWidget(operations)
 
     def take_bunjang_operations_panel(self) -> QWidget:
-        """Move Bunjang-only controls into the Bunjang channel workspace."""
+        """Retained for legacy compatibility with older integration tests."""
         layout = self.layout()
         if layout is not None:
             layout.removeWidget(self.bunjang_operations_panel)
@@ -370,6 +484,57 @@ class DashboardView(QWidget):
             f"마지막 자동 동기화 {last_text} · 다음 예정 {next_text}{suffix}"
         )
 
+    def update_clockwork_telemetry(self, telemetry: dict[str, object]) -> None:
+        """Update the always-visible autonomous clockwork progress gauge bar."""
+        if self._manual_progress_active:
+            return
+        state = str(telemetry.get("state") or "IDLE").upper()
+        active_label = str(telemetry.get("active_label") or "자율 대기 중")
+        next_label = str(telemetry.get("next_gear_label") or "")
+        seconds_until = int(telemetry.get("seconds_until_next") or 0)
+        progress_pct = int(telemetry.get("progress_pct") or 0)
+        last_summary = str(telemetry.get("last_summary") or "").strip()
+
+        if state == "RUNNING":
+            self.clockwork_state_badge.set_status("RUNNING")
+            self.command_status_label.setText(f"⚡ 자율 실행 중: {active_label}")
+            self.autonomous_progress_bar.setRange(0, 0)
+            self.autonomous_progress_bar.setFormat(f"⚡ 실행 중 · {active_label}")
+            return
+
+        if state == "LOCKOUT":
+            self.clockwork_state_badge.set_status("WARNING")
+            self.command_status_label.setText("🔒 다미네 21:00 마감 락아웃 보호 중")
+            self.autonomous_progress_bar.setRange(0, 100)
+            self.autonomous_progress_bar.setValue(100)
+            self.autonomous_progress_bar.setFormat("🔒 마감 락아웃 보호 · 밴드 자동 작업 일시 대기")
+            return
+
+        if state == "WARMUP":
+            self.clockwork_state_badge.set_status("IDLE")
+            self.command_status_label.setText(f"⚙ {active_label}")
+            self.autonomous_progress_bar.setRange(0, 100)
+            self.autonomous_progress_bar.setValue(max(0, min(100, progress_pct)))
+            self.autonomous_progress_bar.setFormat(f"엔진 안정화 · {seconds_until}초 후 자율 시작")
+            return
+
+        self.clockwork_state_badge.set_status("SUCCEEDED")
+        if last_summary:
+            self.command_status_label.setText(f"⚙ 최근 완료: {last_summary}")
+        else:
+            self.command_status_label.setText("⚙ 자율 시계태엽 엔진 정상 가동 중")
+
+        mins, secs = divmod(max(0, seconds_until), 60)
+        eta = f"{mins}분 {secs:02d}초" if mins > 0 else f"{secs}초"
+        self.autonomous_progress_bar.setRange(0, 100)
+        self.autonomous_progress_bar.setValue(max(0, min(100, progress_pct)))
+        if next_label:
+            self.autonomous_progress_bar.setFormat(
+                f"자율 가동 중 · 다음 작업 [{next_label}] {eta} 후 (%p%)"
+            )
+        else:
+            self.autonomous_progress_bar.setFormat("자율 가동 중 · 대기 (%p%)")
+
     def _action_list(self, title: str) -> tuple[QFrame, QVBoxLayout, list[QPushButton]]:
         frame = QFrame()
         frame.setObjectName("card")
@@ -394,9 +559,72 @@ class DashboardView(QWidget):
             buttons.append(button)
         return frame, layout, buttons
 
+    def _bind_daily_sales_table(self, rows: tuple[DailyPlatformSalesRow, ...]) -> None:
+        self.daily_sales_table.setRowCount(len(rows))
+        total_cnt = 0
+        total_rev = 0
+        total_bj_rev = 0
+        total_bd_rev = 0
+        for row_idx, item in enumerate(rows):
+            total_cnt += item.total_count
+            total_rev += item.total_revenue_krw
+            total_bj_rev += item.bunjang_revenue_krw
+            total_bd_rev += item.band_revenue_krw
+
+            bj_text = (
+                f"{item.bunjang_count:,}건 · ₩{item.bunjang_revenue_krw:,}"
+                if item.bunjang_count > 0
+                else "—"
+            )
+            bd_text = (
+                f"{item.band_count:,}건 · ₩{item.band_revenue_krw:,}"
+                if item.band_count > 0
+                else "—"
+            )
+            cells = (
+                (item.sale_date, Qt.AlignmentFlag.AlignCenter),
+                (bj_text, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                (bd_text, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                (f"{item.total_count:,}건", Qt.AlignmentFlag.AlignCenter),
+                (
+                    f"₩{item.total_revenue_krw:,}",
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ),
+            )
+            for col_idx, (text, align) in enumerate(cells):
+                cell = QTableWidgetItem(text)
+                cell.setTextAlignment(align)
+                self.daily_sales_table.setItem(row_idx, col_idx, cell)
+        self.daily_sales_summary.setText(
+            f"최근 14일 합계 {total_cnt:,}건 · ₩{total_rev:,} "
+            f"(번장 ₩{total_bj_rev:,} · 밴드 ₩{total_bd_rev:,})"
+        )
+
     def bind(self, snapshot: MissionControlSnapshot) -> None:
-        """Render all executive KPIs and actionable inventory links."""
+        """Render platform status boards, daily sales, and executive KPIs."""
         business = snapshot.business
+        bj = snapshot.bunjang_status
+        bd = snapshot.band_status
+
+        self.bunjang_inventory_summary.setText(
+            f"재고: 판매중 {bj.active_count:,}벌 · 숨김 {bj.hidden_or_reserved_count:,}벌 · "
+            f"미반영 {bj.dirty_or_linked_count:,}건 · 평가액 ₩{bj.inventory_value_krw:,}"
+        )
+        self.bunjang_sold_summary.setText(
+            f"최근 30일 판매완료: {bj.sold_30d_count:,}건 · 실매출 ₩{bj.sold_30d_revenue_krw:,}"
+        )
+
+        self.band_inventory_summary.setText(
+            f"재고: 게시중(30일) {bd.active_count:,}건 · "
+            f"예약대기 {bd.hidden_or_reserved_count:,}건 · "
+            f"OS 1:1 연결 {bd.dirty_or_linked_count:,}건"
+        )
+        self.band_sold_summary.setText(
+            f"최근 30일 판매완료: {bd.sold_30d_count:,}건 · 실매출 ₩{bd.sold_30d_revenue_krw:,}"
+        )
+
+        self._bind_daily_sales_table(snapshot.daily_platform_sales)
+
         self.kpi_values["inventory"].setText(f"₩{business.inventory_value_krw:,}")
         self.kpi_supporting_values["inventory"].setText(
             f"운영 {business.platform_count:,}벌 · 판매중 {business.platform_selling_count:,} · "
@@ -434,7 +662,9 @@ class DashboardView(QWidget):
         self.kpi_supporting_values["season"].setText(
             f"제철 비율 {seasonal_percent:.0f}% · 역시즌 {business.off_season_count:,}벌"
         )
+
         portfolio = {item.market_tier: item for item in snapshot.portfolio}
+
         def share(tier: str) -> float:
             item = portfolio.get(tier)
             return item.value_share_percent if item is not None else 0.0
@@ -511,14 +741,20 @@ class DashboardView(QWidget):
             button.setEnabled(True)
 
     def show_command_progress(self, completed: int, total: int, label: str) -> None:
-        """Render worker progress without moving work onto the GUI thread."""
-        self.command_progress.setVisible(True)
-        apply_progress_state(self.command_progress, completed, total, label)
+        """Render manual or background command progress on the always-visible gauge."""
+        self._manual_progress_active = True
+        self.clockwork_state_badge.set_status("RUNNING")
+        self.autonomous_progress_bar.setVisible(True)
+        apply_progress_state(self.autonomous_progress_bar, completed, total, label)
 
     def clear_command_progress(self) -> None:
-        self.command_progress.setVisible(False)
-        self.command_progress.setRange(0, 100)
-        self.command_progress.setValue(0)
+        """Return the always-visible gauge to idle autonomous standby (never hides it)."""
+        self._manual_progress_active = False
+        self.clockwork_state_badge.set_status("SUCCEEDED")
+        self.autonomous_progress_bar.setVisible(True)
+        self.autonomous_progress_bar.setRange(0, 100)
+        self.autonomous_progress_bar.setValue(100)
+        self.autonomous_progress_bar.setFormat("자율 시계태엽 엔진 대기 중 · 완료")
 
     def set_market_warehouse_summary(self, total: int, sold: int) -> None:
         """Render accumulated market listing and sold-observation totals."""

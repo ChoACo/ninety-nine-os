@@ -19,6 +19,12 @@ from nnos.gpu.telemetry import (
     is_external_gpu_busy,
     read_system_gpu_metrics,
 )
+from nnos.hud.viewmodels.dashboard_telemetry import (
+    DailyPlatformSalesRow,
+    PlatformStatusSnapshot,
+    read_daily_platform_sales,
+    read_platform_status_snapshots,
+)
 from nnos.ledger.connection import LedgerDatabase
 
 CHECKPOINT_KEYS: tuple[str, ...] = (
@@ -173,6 +179,9 @@ class MissionControlSnapshot:
     dirty_inventory: tuple[ActionSkuSnapshot, ...] = ()
     market_warehouse_total: int = 0
     market_warehouse_sold: int = 0
+    bunjang_status: PlatformStatusSnapshot = PlatformStatusSnapshot(channel_code="bunjang")
+    band_status: PlatformStatusSnapshot = PlatformStatusSnapshot(channel_code="band")
+    daily_platform_sales: tuple[DailyPlatformSalesRow, ...] = ()
 
     def budget(self, bucket: BudgetBucket | str) -> BudgetBucketSnapshot:
         name = bucket.value if isinstance(bucket, BudgetBucket) else bucket
@@ -322,6 +331,8 @@ class MissionControlViewModel(QObject):
                 "SELECT COUNT(*) AS total, SUM(status = 'SOLD') AS sold "
                 "FROM market_warehouse_listings;"
             ).fetchone()
+            bunjang_status, band_status = read_platform_status_snapshots(conn, captured_at)
+            daily_platform_sales = read_daily_platform_sales(conn, captured_at, days=14)
 
         gpu_tier, os_allocated_mb, fallback_total_mb = (
             self._gpu_snapshot_provider()
@@ -370,6 +381,9 @@ class MissionControlViewModel(QObject):
             dirty_inventory=dirty_inventory,
             market_warehouse_total=int(warehouse["total"] or 0),
             market_warehouse_sold=int(warehouse["sold"] or 0),
+            bunjang_status=bunjang_status,
+            band_status=band_status,
+            daily_platform_sales=daily_platform_sales,
         )
 
     @staticmethod

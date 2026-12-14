@@ -127,6 +127,81 @@ class AutonomousClockworkEngine:
         }
         self.last_result: ClockworkRunResult | None = None
 
+    def telemetry_status(
+        self,
+        now: datetime | None = None,
+        *,
+        active_gear_label: str = "",
+    ) -> dict[str, object]:
+        """Return live gauge-bar telemetry for Dashboard v3 without side effects."""
+        current = now or self._now_provider()
+        last_summary = self.last_result.summary if self.last_result is not None else ""
+        last_finished = self.last_result.finished_at if self.last_result is not None else ""
+        if active_gear_label:
+            return {
+                "state": "RUNNING",
+                "active_label": active_gear_label,
+                "next_gear_label": active_gear_label,
+                "seconds_until_next": 0,
+                "progress_pct": -1,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+            }
+
+        elapsed_since_start = max(0.0, (current - self._started_at).total_seconds())
+        if self._startup_grace_sec > 0 and elapsed_since_start < self._startup_grace_sec:
+            remaining = int(max(0.0, self._startup_grace_sec - elapsed_since_start))
+            pct = int(min(99, max(5, round(elapsed_since_start * 100.0 / self._startup_grace_sec))))
+            return {
+                "state": "WARMUP",
+                "active_label": f"엔진 초기 안정화 ({remaining}초 후 자율 가동)",
+                "next_gear_label": self._gears[0].label if self._gears else "",
+                "seconds_until_next": remaining,
+                "progress_pct": pct,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+            }
+
+        band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
+        soonest_gear: ClockworkGear | None = None
+        soonest_sec: float | None = None
+        for gear in self._gears:
+            if gear.uses_band_cdp and band_locked:
+                continue
+            due_at = self._next_due.get(gear.gear_id, current)
+            rem = max(0.0, (due_at - current).total_seconds())
+            if soonest_sec is None or rem < soonest_sec:
+                soonest_sec = rem
+                soonest_gear = gear
+
+        if soonest_gear is None:
+            return {
+                "state": "LOCKOUT" if band_locked else "IDLE",
+                "active_label": "다미네 21:00 마감 락아웃 보호" if band_locked else "자율 대기 중",
+                "next_gear_label": "",
+                "seconds_until_next": 0,
+                "progress_pct": 100,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+            }
+
+        rem_int = int(soonest_sec or 0)
+        interval = max(1, soonest_gear.interval_sec)
+        pct = int(min(100, max(5, round((1.0 - min(rem_int, interval) / interval) * 100.0))))
+        return {
+            "state": "LOCKOUT" if band_locked else "IDLE",
+            "active_label": soonest_gear.label,
+            "next_gear_label": soonest_gear.label,
+            "seconds_until_next": rem_int,
+            "progress_pct": pct,
+            "last_summary": last_summary,
+            "last_finished_at": last_finished,
+            "gear_count": len(self._gears),
+        }
+
     def pick_next_due_gear(self, now: datetime | None = None) -> ClockworkGear | None:
         """Pick the highest-priority due gear respecting Damine Band lockout."""
         current = now or self._now_provider()

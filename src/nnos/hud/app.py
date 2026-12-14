@@ -753,9 +753,10 @@ class MissionControlWindow(QMainWindow):
                 startup_grace_sec=grace_sec,
             )
             self._clockwork_timer = QTimer(self)
-            self._clockwork_timer.setInterval(30_000)
+            self._clockwork_timer.setInterval(5_000)
             self._clockwork_timer.timeout.connect(self._tick_clockwork_engine)
             self._clockwork_timer.start()
+            self._sync_clockwork_dashboard_gauge()
         self.view_model.refresh()
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
@@ -2146,11 +2147,23 @@ class MissionControlWindow(QMainWindow):
             except Exception as exc:
                 self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
 
+    def _sync_clockwork_dashboard_gauge(self, *, active_gear_label: str = "") -> None:
+        if self._clockwork_engine is None:
+            return
+        updater = getattr(self.dashboard, "update_clockwork_telemetry", None)
+        if callable(updater):
+            updater(
+                self._clockwork_engine.telemetry_status(
+                    active_gear_label=active_gear_label,
+                )
+            )
+
     def _tick_clockwork_engine(self) -> None:
         if self._clockwork_engine is None:
             return
         if self._clockwork_worker is not None and self._clockwork_worker.isRunning():
             return
+        self._sync_clockwork_dashboard_gauge()
         if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
             return
         if self._has_any_running_task():
@@ -2159,6 +2172,7 @@ class MissionControlWindow(QMainWindow):
         if gear is None:
             return
         self._clockwork_status_text = f"자율 실행: {gear.label}"
+        self._sync_clockwork_dashboard_gauge(active_gear_label=gear.label)
         worker = _ClockworkWorker(self._clockwork_engine, gear, self)
         worker.finished_result.connect(self._on_clockwork_finished)
         worker.finished.connect(worker.deleteLater)
@@ -2199,6 +2213,7 @@ class MissionControlWindow(QMainWindow):
                 self._clockwork_status_text = f"{payload.summary} ({ts})"
             if payload.mutated:
                 self._broadcast_ledger_change(self._clockwork_status_text)
+        self._sync_clockwork_dashboard_gauge()
 
     def _has_any_running_task(self) -> bool:
         bunjang_running = self._bunjang_task is not None and self._bunjang_task.isRunning()
