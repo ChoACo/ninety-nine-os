@@ -2341,12 +2341,10 @@ class MultiStoreShellWindow(QMainWindow):
             "ninety_nine", self.master_storage
         )
         self._mount_store("ninety_nine", ninety_nine_runtime, self.master_storage)
-        if eager_init_damine:
-            try:
-                self._initialize_store("damine")
-            except Exception as exc:
-                logger.warning("다미네옷가게 백그라운드 세션 초기화 보류: %s", exc)
         self.switch_store("ninety_nine")
+        if eager_init_damine:
+            # Defer Damine mount until event loop starts so Mini HUD appears immediately.
+            QTimer.singleShot(250, self._ensure_damine_initialized_background)
 
         self.shell_mini_hud = ShellMiniHudOverlay()
         self.shell_mini_hud.open_maximized_requested.connect(self.show_maximized_store)
@@ -2529,6 +2527,15 @@ class MultiStoreShellWindow(QMainWindow):
             return f"{profile.display_name} · 격리 세션 (무워터마크 · 무헤더 · 공용 API키)"
         return f"{profile.display_name} · {self.master_storage.app_root}"
 
+    def _ensure_damine_initialized_background(self) -> None:
+        if "damine" in self.store_windows:
+            return
+        try:
+            self._initialize_store("damine")
+            self._sync_shell_mini_hud()
+        except Exception as exc:
+            logger.warning("다미네옷가게 백그라운드 세션 초기화 보류: %s", exc)
+
     def is_store_initialized(self, profile_id: str) -> bool:
         return profile_id in self.store_windows
 
@@ -2618,6 +2625,9 @@ class MultiStoreShellWindow(QMainWindow):
                 event.ignore()  # type: ignore[attr-defined]
                 return
         super().closeEvent(event)  # type: ignore[arg-type]
+        app = QApplication.instance()
+        if app is not None and not app.quitOnLastWindowClosed():
+            app.quit()
 
 
 def _sku_ids_from_payload(payload: object) -> tuple[str, ...]:
@@ -2647,15 +2657,38 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     application: QApplication = QApplication.instance() or QApplication(list(sys.argv[:1]))
     application.setStyleSheet(DARK_MONOCHROME_QSS)
-    window = MultiStoreShellWindow(
-        master_storage=storage,
-        prewarm_cdp=not args.smoke_test,
-        eager_init_damine=not args.smoke_test,
-    )
-    if args.smoke_test:
-        window.show()
-    else:
-        window.show_mini_hud()
+    if not args.smoke_test:
+        # Keep the event loop alive while main shell is hidden behind Mini HUD.
+        application.setQuitOnLastWindowClosed(False)
+    try:
+        window = MultiStoreShellWindow(
+            master_storage=storage,
+            prewarm_cdp=not args.smoke_test,
+            eager_init_damine=not args.smoke_test,
+        )
+        if args.smoke_test:
+            window.show()
+        else:
+            window.show_mini_hud()
+    except Exception as exc:
+        import traceback
+
+        trace_text = traceback.format_exc()
+        logger.exception("Ninety-Nine OS HUD 시작 실패: %s", exc)
+        try:
+            log_dir = storage.app_root / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "hud_startup_error.log").write_text(trace_text, encoding="utf-8")
+        except Exception:
+            pass
+        if not args.smoke_test:
+            QMessageBox.critical(
+                None,
+                "Ninety-Nine OS 시작 오류",
+                f"프로그램을 시작하지 못했습니다:\n{type(exc).__name__}: {exc}\n\n"
+                f"상세 로그: {storage.app_root / 'logs' / 'hud_startup_error.log'}",
+            )
+        return 1
     if args.smoke_test:
         application.processEvents()
         window.close()

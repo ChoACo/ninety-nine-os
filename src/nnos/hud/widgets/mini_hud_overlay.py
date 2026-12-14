@@ -214,11 +214,13 @@ class ShellMiniHudOverlay(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         flags = (
-            Qt.WindowType.FramelessWindowHint
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
         )
-        super().__init__(parent, flags)  # type: ignore[arg-type]
+        super().__init__(parent)  # type: ignore[arg-type]
+        self.setWindowFlags(flags)
+        self.setWindowTitle("Ninety-Nine OS · Mini HUD")
         self.setObjectName("shellMiniHud")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowOpacity(self.IDLE_OPACITY)
@@ -469,9 +471,9 @@ class ShellMiniHudOverlay(QWidget):
         if screen is None:
             return
         geo = screen.availableGeometry()
-        x = geo.right() - self.width() - 18
-        y = geo.top() + 18
-        self.move(max(geo.left(), x), max(geo.top(), y))
+        x = max(geo.left() + 12, geo.right() - self.width() - 18)
+        y = max(geo.top() + 12, geo.top() + 18)
+        self.move(x, y)
         self._positioned = True
 
     def showEvent(self, event: object) -> None:
