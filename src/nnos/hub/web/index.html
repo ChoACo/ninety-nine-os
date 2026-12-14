@@ -1605,6 +1605,62 @@
       });
     }
 
+
+    // ---- Live 1-Second KST Clock + Active Job Polling Fallback (PR-101) ----
+    let liveClockTimer = null;
+    let jobPollTimer = null;
+
+    function updateLiveKstClock() {
+      const el = $("capturedAt");
+      if (!el) return;
+      try {
+        const nowStr = new Intl.DateTimeFormat("ko-KR", {
+          timeZone: "Asia/Seoul",
+          hour12: false,
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }).format(new Date());
+        el.textContent = nowStr;
+      } catch (_e) {
+        el.textContent = new Date().toTimeString().slice(0, 8);
+      }
+    }
+
+    function startLiveClockAndJobPoller() {
+      updateLiveKstClock();
+      if (!liveClockTimer) {
+        liveClockTimer = setInterval(updateLiveKstClock, 1000);
+      }
+      if (!jobPollTimer) {
+        jobPollTimer = setInterval(async () => {
+          if (!apiToken || !currentStore) return;
+          try {
+            if (activeTab === "band") {
+              const badge = $("bandScanBadge");
+              if (badge && badge.textContent && badge.textContent.includes("스캔 중")) {
+                const job = await apiFetch(`/api/stores/${currentStore}/band/scan/status`);
+                renderBandScanJob(job);
+                if (job && String(job.status || "").toUpperCase() !== "RUNNING") {
+                  await loadBandData();
+                }
+              }
+            } else if (activeTab === "rotation") {
+              const badge = $("rotJobBadge");
+              if (badge && badge.textContent && badge.textContent.includes("발행 중")) {
+                const job = await apiFetch(`/api/stores/${currentStore}/rotation/publish/status`);
+                renderRotationJob(job);
+                if (job && String(job.status || "").toUpperCase() !== "RUNNING") {
+                  rotSelectedIds.clear();
+                  await loadRotationData();
+                }
+              }
+            }
+          } catch (_e) {}
+        }, 1500);
+      }
+    }
+
     async function bootstrap() {
       captureUrlToken();
       try {
@@ -1615,6 +1671,7 @@
         renderStoreTabs();
         await loadStoreData();
         connectSse();
+        startLiveClockAndJobPoller();
       } catch (e) {
         if (e.message !== "Unauthorized") openLogin(e.message);
       }

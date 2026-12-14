@@ -88,6 +88,7 @@ def _build_headless_runtimes(
     master_storage: StorageConfig,
     profiles: Sequence[StoreProfile],
 ) -> dict[str, Any]:
+    os.environ["NNOS_CHROME_BACKGROUND_MODE"] = "true"
     runtimes: dict[str, Any] = {}
     for profile in profiles:
         initialize_store_profile(profile, master_storage)
@@ -95,13 +96,19 @@ def _build_headless_runtimes(
             app_root=profile.app_root,
             model_cache_root=profile.model_cache_root,
         )
-        runtimes[profile.profile_id] = build_runtime(
+        rt = build_runtime(
             storage_config=profile_storage,
             plain_description=profile.plain_description,
             force_disable_watermark=profile.force_disable_watermark,
             shared_secrets_path=profile.shared_secrets_path,
             store_id=profile.profile_id,
         )
+        set_bg = getattr(rt, "set_chrome_background_mode", None)
+        if callable(set_bg):
+            set_bg(True)
+        else:
+            rt.chrome_background_mode = True
+        runtimes[profile.profile_id] = rt
     return runtimes
 
 

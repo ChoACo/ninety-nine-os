@@ -46,6 +46,30 @@ def resolve_safe_media_path(
         for root in roots:
             candidates.append(root / raw_p)
 
+    # Cross-drive / cross-machine rebase (e.g. Main PC D:\OS\data\... -> Laptop C:\OS\data\...)
+    norm_slash = cleaned.replace("\\", "/")
+    lower_slash = norm_slash.lower()
+    for anchor in (
+        "/hot_media/",
+        "/synced_media/",
+        "/cold_archive/",
+        "/media/",
+        "/data_damine/",
+        "/data/",
+    ):
+        idx = lower_slash.find(anchor)
+        if idx == -1:
+            continue
+        rel_with_anchor = norm_slash[idx + 1 :]
+        rel_after_anchor = norm_slash[idx + len(anchor) :]
+        for root in roots:
+            if rel_with_anchor:
+                candidates.append(root / rel_with_anchor)
+            if rel_after_anchor:
+                candidates.append(root / rel_after_anchor)
+                if root.name.lower() != anchor.strip("/"):
+                    candidates.append(root / anchor.strip("/") / rel_after_anchor)
+
     for cand in candidates:
         try:
             resolved = cand.resolve(strict=True)
