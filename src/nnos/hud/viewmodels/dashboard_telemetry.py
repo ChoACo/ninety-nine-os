@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+
+from nnos.domain.band_rotation_planner import parse_kst_datetime
+from nnos.domain.entities import KST
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,10 +131,39 @@ def _read_bunjang_status(
     )
 
 
+def _is_live_future_band_reservation(
+    payload_json: str,
+    remote_listing_id: str,
+    updated_at: str,
+    now_kst: datetime,
+) -> bool:
+    try:
+        payload = json.loads(payload_json or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    scheduled_dt = parse_kst_datetime(payload.get("scheduled_for_kst"))
+    if scheduled_dt is not None:
+        return scheduled_dt > now_kst
+    updated_dt = parse_kst_datetime(updated_at)
+    return bool(
+        str(remote_listing_id or "").strip()
+        and updated_dt is not None
+        and (now_kst - updated_dt) < timedelta(hours=18)
+    )
+
+
 def _read_band_status(
     conn: sqlite3.Connection,
-    captured_date: str,
+    captured_at: datetime,
 ) -> PlatformStatusSnapshot:
+    captured_date = captured_at.date().isoformat()
+    now_kst = (
+        captured_at.replace(tzinfo=KST)
+        if captured_at.tzinfo is None
+        else captured_at.astimezone(KST)
+    )
     active_count = 0
     sold_30d_count = 0
     sold_30d_revenue_krw = 0
@@ -173,22 +206,27 @@ def _read_band_status(
 
     reserved_count = 0
     try:
-        res_row = conn.execute(
+        res_rows = conn.execute(
             """
-            SELECT COUNT(*) AS cnt
-            FROM band_rotation_state AS r
-            WHERE r.rotation_status = 'SCHEDULED'
-              AND EXISTS (
-                  SELECT 1
-                  FROM channel_listings AS l
-                  WHERE l.sku_id = r.sku_id
-                    AND LOWER(l.channel_code) = 'band'
-                    AND l.listing_status = 'RESERVED'
-              );
+            SELECT l.sku_id, l.remote_listing_id, l.channel_payload_json, l.updated_at
+            FROM channel_listings AS l
+            JOIN skus AS s ON s.sku_id = l.sku_id
+            WHERE LOWER(l.channel_code) = 'band'
+              AND l.listing_status = 'RESERVED'
+              AND s.state NOT IN ('SOLD', 'LIQUIDATED');
             """
-        ).fetchone()
-        if res_row is not None:
-            reserved_count = int(res_row["cnt"] or 0)
+        ).fetchall()
+        live_reserved_skus = {
+            str(r["sku_id"])
+            for r in res_rows
+            if _is_live_future_band_reservation(
+                str(r["channel_payload_json"] or "{}"),
+                str(r["remote_listing_id"] or ""),
+                str(r["updated_at"] or ""),
+                now_kst,
+            )
+        }
+        reserved_count = len(live_reserved_skus)
     except sqlite3.OperationalError:
         pass
 
@@ -226,7 +264,7 @@ def read_platform_status_snapshots(
     captured_date = captured_at.date().isoformat()
     return (
         _read_bunjang_status(conn, captured_date),
-        _read_band_status(conn, captured_date),
+        _read_band_status(conn, captured_at),
     )
 
 

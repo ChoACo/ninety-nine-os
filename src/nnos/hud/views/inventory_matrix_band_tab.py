@@ -116,7 +116,7 @@ class BandSessionTabMixin:
             "1:1 자동 매칭 및 OS 판매확정 반영을 한 번에 실행합니다."
         )
         self.band_scan_button.clicked.connect(self._scan_band_sales)
-        controls.addWidget(self.band_scan_button)
+        self.band_scan_button.setVisible(False)
         self.band_confirm_sold_button = QPushButton(
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
         )
@@ -522,14 +522,20 @@ class BandSessionTabMixin:
         self, rows: Sequence[Mapping[str, Any]]
     ) -> None:
         """Render the standalone Band ledger table safely without Qt sort-scrambling."""
-        ordered = sorted(
+        # Sort newest posts first (posted_at DESC, band_pid DESC), then group by status.
+        newest_first = sorted(
             rows,
             key=lambda row: (
-                _BAND_STATUS_ORDER.get(str(row.get("status_label") or "게시중"), 9),
                 str(row.get("posted_at") or ""),
                 str(row.get("band_pid") or row.get("post_url") or ""),
             ),
-            reverse=False,
+            reverse=True,
+        )
+        ordered = sorted(
+            newest_first,
+            key=lambda row: _BAND_STATUS_ORDER.get(
+                str(row.get("status_label") or "게시중"), 9
+            ),
         )
         was_sorting = self.band_sold_table.isSortingEnabled()
         self.band_sold_table.setSortingEnabled(False)

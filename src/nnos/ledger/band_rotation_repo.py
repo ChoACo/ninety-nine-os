@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping
+from datetime import datetime
 from typing import cast
 
 from nnos.domain.entities import BandRotation, kst_now_iso
@@ -139,9 +140,57 @@ class BandRotationRepository:
             ).fetchall()
         return [row_to_band_rotation(row) for row in rows]
 
-    def purge_stale_scheduled_rotations(self) -> int:
-        """Reset ghost SCHEDULED rows that have no live RESERVED Band listing."""
+    def purge_stale_scheduled_rotations(self, now_kst: datetime | None = None) -> int:
+        """Expire past RESERVED Band listings and reset ghost SCHEDULED rotations."""
+        import json as _json
+        from datetime import timedelta as _td
+
+        from nnos.domain.band_rotation_planner import parse_kst_datetime
+        from nnos.domain.entities import KST, kst_now
+
+        current = now_kst or kst_now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=KST)
+        else:
+            current = current.astimezone(KST)
+
         with self.db.write_transaction() as conn:
+            # 1) Expire Band RESERVED listings whose scheduled_for_kst has already passed.
+            res_rows = conn.execute(
+                """
+                SELECT listing_id, remote_listing_id, channel_payload_json, updated_at
+                FROM channel_listings
+                WHERE LOWER(channel_code) = 'band'
+                  AND listing_status = 'RESERVED';
+                """
+            ).fetchall()
+            for r in res_rows:
+                try:
+                    payload = _json.loads(str(r["channel_payload_json"] or "{}"))
+                except (TypeError, ValueError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                scheduled_dt = parse_kst_datetime(payload.get("scheduled_for_kst"))
+                updated_dt = parse_kst_datetime(r["updated_at"])
+                has_remote = bool(str(r["remote_listing_id"] or "").strip())
+                is_live_future = (
+                    scheduled_dt > current
+                    if scheduled_dt is not None
+                    else bool(
+                        has_remote
+                        and updated_dt is not None
+                        and (current - updated_dt) < _td(hours=18)
+                    )
+                )
+                if not is_live_future:
+                    new_status = "ACTIVE" if has_remote else "DELISTED"
+                    conn.execute(
+                        "UPDATE channel_listings SET listing_status = ? WHERE listing_id = ?;",
+                        (new_status, str(r["listing_id"])),
+                    )
+
+            # 2) Reset SCHEDULED rotation rows without any live RESERVED Band listing.
             cursor = conn.execute(
                 """
                 UPDATE band_rotation_state

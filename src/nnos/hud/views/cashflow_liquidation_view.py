@@ -317,7 +317,7 @@ class CashflowLiquidationView(QWidget):
         row.addWidget(self.band_select_none_button)
         self.band_refresh_button = QPushButton("🔄 밴드 대상 갱신")
         self.band_refresh_button.clicked.connect(self._refresh_band_candidates)
-        row.addWidget(self.band_refresh_button)
+        self.band_refresh_button.setVisible(False)
         return card
 
     def _build_kpi_row(self) -> QHBoxLayout:
@@ -351,7 +351,7 @@ class CashflowLiquidationView(QWidget):
         self.refresh_button = QPushButton("🔄 새로고침")
         self.refresh_button.setFixedHeight(32)
         self.refresh_button.clicked.connect(self._on_refresh_clicked)
-        row.addWidget(self.refresh_button)
+        self.refresh_button.setVisible(False)
         return row
 
     def _build_guard_row(self) -> QHBoxLayout:
@@ -361,11 +361,11 @@ class CashflowLiquidationView(QWidget):
         self.floor_guard.setChecked(True)
         row.addWidget(self.floor_guard)
         self.same_day_tag = QCheckBox("[당일발송] 태그")
-        self.same_day_tag.setChecked(True)
-        row.addWidget(self.same_day_tag)
+        self.same_day_tag.setChecked(False)
+        self.same_day_tag.setVisible(False)
         self.bundle_notice = QCheckBox("합배송 5,000원 문구")
-        self.bundle_notice.setChecked(True)
-        row.addWidget(self.bundle_notice)
+        self.bundle_notice.setChecked(False)
+        self.bundle_notice.setVisible(False)
         row.addStretch(1)
         self.select_all_button = QPushButton("전체 선택")
         self.select_all_button.setFixedHeight(30)
@@ -501,6 +501,7 @@ class CashflowLiquidationView(QWidget):
         }.items():
             self.table.setColumnWidth(column, width)
         self.table.setColumnHidden(_COL_COST, True)
+        self.table.setColumnHidden(_COL_SKU, True)
         self.table.setSortingEnabled(True)
         apply_unified_table_style(self.table, with_thumbnails=True)
         self.table.cellChanged.connect(self._on_cell_changed)
@@ -550,6 +551,7 @@ class CashflowLiquidationView(QWidget):
             10: 155,
         }.items():
             self.band_table.setColumnWidth(column, width)
+        self.band_table.setColumnHidden(1, True)
         apply_unified_table_style(self.band_table, with_thumbnails=True)
         self.band_table.cellChanged.connect(self._on_band_cell_changed)
         return self.band_table

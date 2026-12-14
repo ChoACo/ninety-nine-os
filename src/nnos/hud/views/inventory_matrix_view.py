@@ -285,20 +285,20 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             0: 42,
             1: 54,
             2: 90,
-            3: 250,
-            4: 105,
-            5: 115,
-            6: 95,
-            7: 136,
-            8: 100,
-            9: 85,
-            10: 100,
-            11: 110,
-            12: 75,
-            13: 100,
-            14: 125,
-            15: 220,
-            16: 150,
+            3: 220,
+            4: 96,
+            5: 104,
+            6: 86,
+            7: 108,
+            8: 78,
+            9: 72,
+            10: 88,
+            11: 102,
+            12: 68,
+            13: 86,
+            14: 112,
+            15: 168,
+            16: 120,
         }.items():
             self.table.setColumnWidth(column, width)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -436,7 +436,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
             "번개장터 프로샵의 현재 판매중·숨김 상품 목록과 조회수·찜을 최신화합니다."
         )
         self.bunjang_hub_sync_button.clicked.connect(self._run_bunjang_live_sync)
-        btn_row.addWidget(self.bunjang_hub_sync_button)
+        self.bunjang_hub_sync_button.setVisible(False)
 
         self.bunjang_hub_import_sold_button = QPushButton(
             "🧾 번장 판매완료 불러오기 (90일)"
@@ -447,7 +447,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.bunjang_hub_import_sold_button.clicked.connect(
             self._run_bunjang_import_sold
         )
-        btn_row.addWidget(self.bunjang_hub_import_sold_button)
+        self.bunjang_hub_import_sold_button.setVisible(False)
 
         self.bunjang_hub_push_dirty_button = QPushButton("📤 수정 미반영 일괄 반영 (0건)")
         self.bunjang_hub_push_dirty_button.setToolTip(
@@ -456,7 +456,13 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         self.bunjang_hub_push_dirty_button.clicked.connect(
             self._run_bunjang_push_all_dirty
         )
-        btn_row.addWidget(self.bunjang_hub_push_dirty_button)
+        self.bunjang_hub_push_dirty_button.setVisible(False)
+
+        auto_note = QLabel(
+            "⚙ 번개장터 재고·판매완료·수정 미반영은 자율 시계태엽 엔진이 자동 관리합니다."
+        )
+        auto_note.setStyleSheet("color: #34d399; font-size: 12px;")
+        btn_row.addWidget(auto_note)
 
         # PR-69: Retired manual Bunjang status refresh button (auto-refreshed via events).
         btn_row.addStretch(1)

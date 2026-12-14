@@ -609,6 +609,14 @@ class SettingsView(QWidget):
             if label is not None:
                 label.setText(text)
 
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        if any(lbl.text() == "확인 대기 중" for lbl in self.login_status.values()):
+            try:
+                self.apply_login_statuses(self.collect_login_statuses())
+            except Exception:
+                pass
+
     def _refresh_login_statuses(self, *_args: object) -> None:
         self.refresh_login_status_button.setEnabled(False)
         try:

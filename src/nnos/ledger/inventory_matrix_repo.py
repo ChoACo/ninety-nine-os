@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Literal
 
 from nnos.domain.entities import KST, kst_now
@@ -682,17 +682,24 @@ class InventoryMatrixRepository:
                        OR l.listing_status IN ('ACTIVE', 'DELISTED'));
                 """
             ).fetchone()
-            cutoff = (datetime.now(KST).date() - timedelta(days=30)).isoformat()
+            today_iso = datetime.now(KST).date().isoformat()
             sold_row = conn.execute(
                 """
-                SELECT COUNT(*) AS sold_30d,
-                       COALESCE(SUM(COALESCE(final_sold_price, base_list_price_krw, 0)), 0) AS rev
-                FROM skus
-                WHERE state = 'SOLD'
-                  AND sold_channel = 'bunjang'
-                  AND COALESCE(substr(sold_at, 1, 10), substr(updated_at, 1, 10)) >= ?;
+                WITH bunjang_sales AS (
+                    SELECT final_sold_price_krw AS price_krw, sold_at
+                    FROM sale_outcomes
+                    WHERE UPPER(channel_code) = 'BUNJANG'
+                      AND date(sold_at) >= date(?, '-30 day')
+                    UNION ALL
+                    SELECT sold_price_krw AS price_krw, sold_at
+                    FROM historical_sale_records
+                    WHERE UPPER(channel_code) = 'BUNJANG'
+                      AND date(sold_at) >= date(?, '-30 day')
+                )
+                SELECT COUNT(*) AS sold_30d, COALESCE(SUM(price_krw), 0) AS rev
+                FROM bunjang_sales;
                 """,
-                (cutoff,),
+                (today_iso, today_iso),
             ).fetchone()
             try:
                 link_row = conn.execute(

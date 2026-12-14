@@ -171,6 +171,7 @@ def test_platform_status_snapshots_and_daily_sales_dedup(tmp_path: Path) -> None
         remote_listing_id="",
         listed_price_krw=10_000,
         listing_status=ListingStatus.RESERVED,
+        channel_payload={"scheduled_for_kst": "2026-12-15T10:00:00+09:00"},
     )
     rot_repo.create_rotation(
         sku_id=sku_live.sku_id,

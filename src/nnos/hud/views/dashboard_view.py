@@ -126,6 +126,7 @@ class DashboardView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._manual_progress_active = False
+        self._running_pulse_step = 0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -258,16 +259,22 @@ class DashboardView(QWidget):
         self.daily_sales_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.daily_sales_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.daily_sales_table.setAlternatingRowColors(True)
-        self.daily_sales_table.verticalHeader().setVisible(False)
-        self.daily_sales_table.setMinimumHeight(180)
-        self.daily_sales_table.setMaximumHeight(260)
+        vheader = self.daily_sales_table.verticalHeader()
+        if vheader is not None:
+            vheader.setVisible(False)
+            vheader.setDefaultSectionSize(26)
+        self.daily_sales_table.setMinimumHeight(190)
+        self.daily_sales_table.setMaximumHeight(235)
         header = self.daily_sales_table.horizontalHeader()
         if header is not None:
-            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
             header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
             header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-            header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-            header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+            header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+            self.daily_sales_table.setColumnWidth(0, 112)
+            self.daily_sales_table.setColumnWidth(3, 88)
+            self.daily_sales_table.setColumnWidth(4, 118)
         daily_layout.addWidget(self.daily_sales_table)
         root.addWidget(self.daily_sales_card)
 
@@ -277,8 +284,7 @@ class DashboardView(QWidget):
         self.kpi_values: dict[str, QLabel] = {}
         self.kpi_supporting_values: dict[str, QLabel] = {}
         primary_kpis = (
-            ("inventory", "플랫폼 통합 운영 중"),
-            ("sales", "최근 30일 실매출"),
+            ("sales", "최근 30일 통합 실매출"),
             ("workshop", "신규 작업실 대기"),
             ("optimization", "가격·노출 대기"),
         )
@@ -305,7 +311,7 @@ class DashboardView(QWidget):
             self.kpi_supporting_values[key] = supporting
             cards.addWidget(card, 0, index)
         # Compatibility-only hidden labels for retired secondary KPI cards.
-        for key in ("learning", "sync", "season"):
+        for key in ("inventory", "learning", "sync", "season"):
             hidden_val = QLabel("—")
             hidden_val.setVisible(False)
             hidden_sup = QLabel("—")
@@ -498,8 +504,12 @@ class DashboardView(QWidget):
         if state == "RUNNING":
             self.clockwork_state_badge.set_status("RUNNING")
             self.command_status_label.setText(f"⚡ 자율 실행 중: {active_label}")
-            self.autonomous_progress_bar.setRange(0, 0)
-            self.autonomous_progress_bar.setFormat(f"⚡ 실행 중 · {active_label}")
+            pulse_values = (35, 55, 75, 90)
+            val = pulse_values[self._running_pulse_step % len(pulse_values)]
+            self._running_pulse_step += 1
+            self.autonomous_progress_bar.setRange(0, 100)
+            self.autonomous_progress_bar.setValue(val)
+            self.autonomous_progress_bar.setFormat(f"⚡ 실행 중 · {active_label} (%p%)")
             return
 
         if state == "LOCKOUT":
@@ -632,10 +642,16 @@ class DashboardView(QWidget):
         )
         self.kpi_values["workshop"].setText(f"{business.unlisted_count:,}벌")
         self.kpi_supporting_values["workshop"].setText("상품화 대기 · 클릭하여 작업실 열기")
-        self.kpi_values["sales"].setText(f"₩{business.recent_revenue_krw:,}")
+        combined_30d_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw
+        combined_30d_cnt = bj.sold_30d_count + bd.sold_30d_count
+        if combined_30d_cnt == 0 and business.recent_sale_count > 0:
+            combined_30d_rev = business.recent_revenue_krw
+            combined_30d_cnt = business.recent_sale_count
+        self.kpi_values["sales"].setText(f"₩{combined_30d_rev:,}")
         self.kpi_supporting_values["sales"].setText(
-            f"최근 30일 {business.recent_sale_count:,}건 · "
-            f"평균 객단가 ₩{business.average_ticket_krw:,}"
+            f"총 {combined_30d_cnt:,}건 · "
+            f"번장 {bj.sold_30d_count:,}건(₩{bj.sold_30d_revenue_krw:,}) · "
+            f"밴드 {bd.sold_30d_count:,}건(₩{bd.sold_30d_revenue_krw:,})"
         )
         average_days = (
             f"평균 {business.average_days_to_sell:.1f}일"
