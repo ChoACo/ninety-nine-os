@@ -393,7 +393,18 @@ class AutonomousClockworkEngine:
             hide_fn = getattr(self._runtime, "hide_bunjang_skus", None)
             if not callable(hide_fn):
                 return "NOOP", "번장 숨김 서비스 미연결", False
-            hide_fn(sku_ids)
+            res = hide_fn(sku_ids)
+            if isinstance(res, dict) and any(
+                k in res for k in ("hidden_count", "changed_count", "failed_count")
+            ):
+                hidden_cnt = int(res.get("hidden_count", res.get("changed_count", 0)) or 0)
+                failed_cnt = int(res.get("failed_count", 0) or 0)
+                if hidden_cnt == 0 and failed_cnt > 0:
+                    return "ERROR", f"타채널 판매분 번장 자동 숨김 실패 {failed_cnt}건", False
+                if hidden_cnt == 0:
+                    return "NOOP", "번장 숨김 대상 이미 처리됨", False
+                note = f" (실패 {failed_cnt}건)" if failed_cnt > 0 else ""
+                return "OK", f"타채널 판매분 번장 자동 숨김 {hidden_cnt}건{note}", True
             return "OK", f"타채널 판매분 번장 자동 숨김 {len(sku_ids)}건", True
 
         if gear_id == "bunjang_dirty_push":
@@ -448,10 +459,22 @@ class AutonomousClockworkEngine:
                             deleted = int(rec.get("deleted_zero_comment_post_count", 0) or 0)
                             cancelled = int(rec.get("cancelled_queue_count", 0) or 0)
                             warned = int(rec.get("flagged_double_sale_warning_count", 0) or 0)
-                            if deleted or cancelled or warned:
-                                band_cleanup_note = (
-                                    f" · 밴드 정리(삭제 {deleted}/취소 {cancelled}/경고 {warned})"
-                                )
+                        else:
+                            deleted = int(
+                                getattr(rec, "deleted_zero_comment_post_count", None)
+                                or getattr(rec, "deleted_count", 0)
+                                or 0
+                            )
+                            cancelled = int(getattr(rec, "cancelled_queue_count", 0) or 0)
+                            warned = int(
+                                getattr(rec, "flagged_double_sale_warning_count", None)
+                                or getattr(rec, "warning_count", 0)
+                                or 0
+                            )
+                        if deleted or cancelled or warned:
+                            band_cleanup_note = (
+                                f" · 밴드 정리(삭제 {deleted}/취소 {cancelled}/경고 {warned})"
+                            )
                     except Exception as exc:
                         logger.warning("번장 판매→밴드 양방향 정리 보류: %s", exc)
             return "OK", f"번장 판매완료 증분 동기화 완료{band_cleanup_note}", True

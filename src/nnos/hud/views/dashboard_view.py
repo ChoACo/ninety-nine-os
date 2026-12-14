@@ -163,7 +163,8 @@ class DashboardView(QWidget):
         self.command_status_label = style_caption(QLabel("⚙ 자율 동기화 가동 중"))
         engine_header.addWidget(self.command_status_label)
         self.clockwork_log_button = QPushButton("📋 자율 로그")
-        self.clockwork_log_button.setFixedHeight(24)
+        self.clockwork_log_button.setMinimumHeight(30)
+        self.clockwork_log_button.setStyleSheet("padding: 2px 10px;")
         self.clockwork_log_button.clicked.connect(self._open_clockwork_activity_dialog)
         engine_header.addWidget(self.clockwork_log_button)
         self.clockwork_state_badge = StatusBadge("IDLE")
@@ -200,7 +201,7 @@ class DashboardView(QWidget):
         self.bunjang_inventory_summary = QLabel("판매중 0벌 · 숨김 0벌 · 미반영 0건")
         self.bunjang_inventory_summary.setWordWrap(True)
         bj_layout.addWidget(self.bunjang_inventory_summary)
-        self.bunjang_sold_summary = style_caption(QLabel("최근 30일 판매: 0건 · ₩0"))
+        self.bunjang_sold_summary = style_caption(QLabel("이번 달 판매: 0건 · ₩0"))
         self.bunjang_sold_summary.setWordWrap(True)
         bj_layout.addWidget(self.bunjang_sold_summary)
         bj_layout.addStretch(1)
@@ -227,7 +228,7 @@ class DashboardView(QWidget):
         self.band_inventory_summary = QLabel("게시중(30일) 0건 · 예약대기 0건 · OS연결 0건")
         self.band_inventory_summary.setWordWrap(True)
         bd_layout.addWidget(self.band_inventory_summary)
-        self.band_sold_summary = style_caption(QLabel("최근 30일 판매: 0건 · ₩0"))
+        self.band_sold_summary = style_caption(QLabel("이번 달 판매: 0건 · ₩0"))
         self.band_sold_summary.setWordWrap(True)
         bd_layout.addWidget(self.band_sold_summary)
         bd_layout.addStretch(1)
@@ -251,7 +252,8 @@ class DashboardView(QWidget):
         self.kpi_supporting_values: dict[str, QLabel] = {}
 
         sales_header = QHBoxLayout()
-        sales_header.addWidget(style_section_title(QLabel("💰 최근 30일 통합 실매출")))
+        self.monthly_sales_title_label = style_section_title(QLabel("💰 이번 달 통합 실매출"))
+        sales_header.addWidget(self.monthly_sales_title_label)
         sales_header.addStretch(1)
         self.kpi_values["sales"] = QLabel("—")
         style_metric_value(self.kpi_values["sales"])
@@ -341,7 +343,8 @@ class DashboardView(QWidget):
         if vheader is not None:
             vheader.setVisible(False)
             vheader.setDefaultSectionSize(28)
-        self.daily_sales_table.setMinimumHeight(310)
+        self.daily_sales_table.setMinimumHeight(230)
+        self.daily_sales_table.setMaximumHeight(285)
         header = self.daily_sales_table.horizontalHeader()
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -351,8 +354,36 @@ class DashboardView(QWidget):
             header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
             self.daily_sales_table.setColumnWidth(0, 96)
             self.daily_sales_table.setColumnWidth(4, 118)
-        daily_layout.addWidget(self.daily_sales_table, 1)
-        main_bento.addWidget(self.daily_sales_card, 54)
+        daily_layout.addWidget(self.daily_sales_table)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+        left_col.addWidget(self.daily_sales_card)
+
+        self.clockwork_feed_card = QFrame()
+        self.clockwork_feed_card.setObjectName("card")
+        style_surface_card(self.clockwork_feed_card)
+        feed_layout = QVBoxLayout(self.clockwork_feed_card)
+        feed_layout.setContentsMargins(12, 8, 12, 8)
+        feed_layout.setSpacing(4)
+        feed_head = QHBoxLayout()
+        feed_head.addWidget(
+            style_section_title(QLabel("⚡ 최근 자율 엔진 처리 타임라인"))
+        )
+        feed_head.addStretch(1)
+        self.clockwork_feed_caption = style_caption(QLabel("실시간 양방향 동기화 이력"))
+        feed_head.addWidget(self.clockwork_feed_caption)
+        feed_layout.addLayout(feed_head)
+        self.clockwork_feed_label = QLabel(
+            "자율 엔진 초기 안정화 대기 중 · 첫 사이클 완료 시 실시간 처리 내역이 표시됩니다."
+        )
+        self.clockwork_feed_label.setWordWrap(True)
+        self.clockwork_feed_label.setStyleSheet(
+            "color: #CBD5E1; font-size: 12px; line-height: 1.45;"
+        )
+        feed_layout.addWidget(self.clockwork_feed_label, 1)
+        left_col.addWidget(self.clockwork_feed_card, 1)
+        main_bento.addLayout(left_col, 54)
 
         # Right Column: Portfolio Bar + Compact Tabbed TOP 5 Action Center
         right_col = QVBoxLayout()
@@ -392,8 +423,33 @@ class DashboardView(QWidget):
         self.action_tabs.addTab(self.stale_frame, "⏳ 장기 정체 TOP 5")
         self.action_tabs.addTab(self.views_frame, "👀 고조회수 미판매")
         self.action_tabs.addTab(self.dirty_frame, "📝 수정 미반영")
-        tabs_layout.addWidget(self.action_tabs, 1)
-        right_col.addWidget(self.action_tabs_card, 1)
+        self.action_tabs.setMaximumHeight(295)
+        tabs_layout.addWidget(self.action_tabs)
+        right_col.addWidget(self.action_tabs_card)
+
+        self.ops_health_card = QFrame()
+        self.ops_health_card.setObjectName("card")
+        style_surface_card(self.ops_health_card)
+        ops_layout = QVBoxLayout(self.ops_health_card)
+        ops_layout.setContentsMargins(12, 8, 12, 8)
+        ops_layout.setSpacing(6)
+        ops_head = QHBoxLayout()
+        ops_head.addWidget(style_section_title(QLabel("🛡 실시간 양방향 운영 점검")))
+        ops_head.addStretch(1)
+        self.ops_health_badge = StatusBadge("SUCCEEDED")
+        ops_head.addWidget(self.ops_health_badge)
+        ops_layout.addLayout(ops_head)
+        self.ops_health_summary = QLabel(
+            "번장 숨김 필요 0건 · 7일 삭제 대기 0건 · 이중판매 경고 0건"
+        )
+        self.ops_health_summary.setWordWrap(True)
+        ops_layout.addWidget(self.ops_health_summary)
+        self.ops_health_detail = style_caption(
+            QLabel("모든 채널 정합성이 정상입니다. 자율 엔진이 5~15분 주기로 양방향 보호합니다.")
+        )
+        self.ops_health_detail.setWordWrap(True)
+        ops_layout.addWidget(self.ops_health_detail)
+        right_col.addWidget(self.ops_health_card, 1)
 
         main_bento.addLayout(right_col, 46)
         root.addLayout(main_bento, 1)
@@ -521,6 +577,16 @@ class DashboardView(QWidget):
             self.clockwork_log_button.setText(
                 f"📋 자율 로그 ({cnt})" if cnt > 0 else "📋 자율 로그"
             )
+            if self._clockwork_recent_activity:
+                feed_lines = []
+                for entry in self._clockwork_recent_activity[:5]:
+                    ts = str(entry.get("finished_at") or "")[11:19] or "--:--"
+                    st = str(entry.get("status") or "OK")
+                    icon = "✅" if st == "OK" else ("⚠" if st == "ERROR" else "⏭")
+                    lbl = str(entry.get("label") or "")
+                    sm = str(entry.get("summary") or "")
+                    feed_lines.append(f"{icon} [{ts}] {lbl} · {sm}")
+                self.clockwork_feed_label.setText("\n".join(feed_lines))
 
         if state == "RUNNING":
             self.clockwork_state_badge.set_status("RUNNING")
@@ -677,8 +743,10 @@ class DashboardView(QWidget):
             f"판매중 {bj.active_count:,}벌 · 숨김 {bj.hidden_or_reserved_count:,}벌 · "
             f"미반영 {bj.dirty_or_linked_count:,}건 · ₩{bj.inventory_value_krw:,}"
         )
+        month_num = snapshot.captured_at.month
+        self.monthly_sales_title_label.setText(f"💰 {month_num}월 통합 실매출")
         self.bunjang_sold_summary.setText(
-            f"최근 30일 판매: {bj.sold_30d_count:,}건 · 실매출 ₩{bj.sold_30d_revenue_krw:,}"
+            f"{month_num}월 판매: {bj.sold_30d_count:,}건 · 실매출 ₩{bj.sold_30d_revenue_krw:,}"
         )
 
         self.band_inventory_summary.setText(
@@ -687,7 +755,7 @@ class DashboardView(QWidget):
             f"OS 1:1 연결 {bd.dirty_or_linked_count:,}건"
         )
         self.band_sold_summary.setText(
-            f"최근 30일 판매: {bd.sold_30d_count:,}건 · 실매출 ₩{bd.sold_30d_revenue_krw:,}"
+            f"{month_num}월 판매: {bd.sold_30d_count:,}건 · 실매출 ₩{bd.sold_30d_revenue_krw:,}"
         )
 
         self._bind_daily_sales_table(snapshot.daily_platform_sales)
@@ -700,17 +768,40 @@ class DashboardView(QWidget):
         self.kpi_values["workshop"].setText(f"작업실 대기 {business.unlisted_count:,}벌")
         self.kpi_supporting_values["workshop"].setText("상품화 대기 · 클릭하여 작업실 열기")
 
-        combined_30d_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw
-        combined_30d_cnt = bj.sold_30d_count + bd.sold_30d_count
-        if combined_30d_cnt == 0 and business.recent_sale_count > 0:
-            combined_30d_rev = business.recent_revenue_krw
-            combined_30d_cnt = business.recent_sale_count
-        self.kpi_values["sales"].setText(f"₩{combined_30d_rev:,}")
+        other_cnt = int(getattr(snapshot, "other_month_sold_count", 0) or 0)
+        other_rev = int(getattr(snapshot, "other_month_revenue_krw", 0) or 0)
+        combined_month_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw + other_rev
+        combined_month_cnt = bj.sold_30d_count + bd.sold_30d_count + other_cnt
+        other_part = f" · 당근/기타 {other_cnt:,}건(₩{other_rev:,})" if other_cnt > 0 else ""
+        self.kpi_values["sales"].setText(f"₩{combined_month_rev:,}")
         self.kpi_supporting_values["sales"].setText(
-            f"총 {combined_30d_cnt:,}건 · "
+            f"{month_num}월 총 {combined_month_cnt:,}건 · "
             f"번장 {bj.sold_30d_count:,}건(₩{bj.sold_30d_revenue_krw:,}) · "
-            f"밴드 {bd.sold_30d_count:,}건(₩{bd.sold_30d_revenue_krw:,})"
+            f"밴드 {bd.sold_30d_count:,}건(₩{bd.sold_30d_revenue_krw:,}){other_part}"
         )
+        need_hide = int(getattr(snapshot, "ops_need_hide_count", 0) or 0)
+        grace_7d = int(getattr(snapshot, "ops_grace_7d_ready_count", 0) or 0)
+        double_warn = int(getattr(snapshot, "ops_double_sale_warning_count", 0) or 0)
+        self.ops_health_summary.setText(
+            f"번장 숨김 필요 {need_hide:,}건 · 7일 삭제 대기 {grace_7d:,}건 · "
+            f"이중판매 경고 {double_warn:,}건"
+        )
+        if double_warn > 0:
+            self.ops_health_badge.set_status("FAILED")
+            self.ops_health_detail.setText(
+                f"⚠ 이중판매 경고 {double_warn}건 감지 · "
+                "예외 승인함 또는 대조 탭을 확인하세요."
+            )
+        elif need_hide > 0 or grace_7d > 0:
+            self.ops_health_badge.set_status("WARNING")
+            self.ops_health_detail.setText(
+                "자율 시계태엽 엔진이 다음 사이클에서 번장 숨김·7일 정리를 자동 처리합니다."
+            )
+        else:
+            self.ops_health_badge.set_status("SUCCEEDED")
+            self.ops_health_detail.setText(
+                "전 채널 정합성 정상 · 자율 엔진이 5~15분 주기로 양방향 보호 중입니다."
+            )
         average_days = (
             f"평균 {business.average_days_to_sell:.1f}일"
             if business.average_days_to_sell is not None

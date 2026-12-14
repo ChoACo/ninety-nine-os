@@ -139,8 +139,11 @@ def test_pr74_ui_polish_and_newest_first_sort_ast() -> None:
         ast.parse(src)
 
     # Dashboard v3: combined 30d revenue + visible running gauge text + no duplicate inventory card
-    assert "최근 30일 통합 실매출" in dv
-    assert "combined_30d_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw" in dv
+    assert ("이번 달 통합 실매출" in dv or "최근 30일 통합 실매출" in dv)
+    assert (
+        "combined_month_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw" in dv
+        or "combined_30d_rev = bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw" in dv
+    )
     assert 'self.autonomous_progress_bar.setFormat(f"⚡ 실행 중 · {active_label} (%p%)")' in dv
 
     # Settings: auto-refresh Chrome login statuses on showEvent

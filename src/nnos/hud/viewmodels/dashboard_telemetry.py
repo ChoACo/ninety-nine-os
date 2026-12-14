@@ -106,12 +106,12 @@ def _read_bunjang_status(
             SELECT final_sold_price_krw AS price_krw, sold_at
             FROM sale_outcomes
             WHERE UPPER(channel_code) = 'BUNJANG'
-              AND date(sold_at) >= date(?, '-30 day')
+              AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month')
             UNION ALL
             SELECT sold_price_krw AS price_krw, sold_at
             FROM historical_sale_records
             WHERE UPPER(channel_code) = 'BUNJANG'
-              AND date(sold_at) >= date(?, '-30 day')
+              AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month')
         )
         SELECT COUNT(*) AS cnt, COALESCE(SUM(price_krw), 0) AS rev
         FROM bunjang_sales;
@@ -183,11 +183,25 @@ def _read_band_status(
                                   THEN COALESCE(list_price_krw, 0) ELSE 0 END), 0) AS inv_value,
                 COALESCE(SUM(CASE WHEN UPPER(post_status) = 'SOLD'
                                        AND date(substr(COALESCE(NULLIF(posted_at, ''), updated_at),
-                                                       1, 10)) >= date(?, '-30 day')
+                                                       1, 10)) >= date(?, 'start of month')
+                                       AND NOT EXISTS (
+                                           SELECT 1 FROM cross_channel_links AS ccl
+                                           JOIN skus AS s ON s.sku_id = ccl.sku_id
+                                           WHERE ccl.remote_pid = band_ledger_posts.band_pid
+                                             AND UPPER(ccl.channel_code) = 'BAND'
+                                             AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang'
+                                       )
                                   THEN 1 ELSE 0 END), 0) AS sold_cnt,
                 COALESCE(SUM(CASE WHEN UPPER(post_status) = 'SOLD'
                                        AND date(substr(COALESCE(NULLIF(posted_at, ''), updated_at),
-                                                       1, 10)) >= date(?, '-30 day')
+                                                       1, 10)) >= date(?, 'start of month')
+                                       AND NOT EXISTS (
+                                           SELECT 1 FROM cross_channel_links AS ccl
+                                           JOIN skus AS s ON s.sku_id = ccl.sku_id
+                                           WHERE ccl.remote_pid = band_ledger_posts.band_pid
+                                             AND UPPER(ccl.channel_code) = 'BAND'
+                                             AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang'
+                                       )
                                   THEN COALESCE(NULLIF(sold_price_krw, 0), list_price_krw, 0)
                                   ELSE 0 END), 0) AS sold_rev,
                 COALESCE(MAX(last_synced_at), '') AS last_synced_at
@@ -406,9 +420,97 @@ def read_daily_platform_sales(
     return tuple(result)
 
 
+
+
+def read_other_channel_month_sales(
+    conn: sqlite3.Connection,
+    captured_date: str,
+) -> tuple[int, int]:
+    """Return (count, revenue_krw) for this-month non-Bunjang/non-Band sales (Karrot/Direct)."""
+    try:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(final_sold_price_krw), 0) AS rev
+            FROM sale_outcomes
+            WHERE UPPER(COALESCE(channel_code, '')) NOT IN ('', 'BUNJANG', 'BAND')
+              AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month');
+            """,
+            (captured_date,),
+        ).fetchone()
+        if row is not None:
+            return int(row["cnt"] or 0), int(row["rev"] or 0)
+    except sqlite3.OperationalError:
+        pass
+    return 0, 0
+
+
+def read_ops_health_summary(
+    conn: sqlite3.Connection,
+    captured_date: str,
+) -> dict[str, int]:
+    """Return compact operational anomaly counts for Dashboard v3 right-bottom card."""
+    need_hide = 0
+    double_warn = 0
+    grace_7d = 0
+    try:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN s.state IN ('SOLD', 'LIQUIDATED')
+                                       AND LOWER(COALESCE(s.sold_channel, ''))
+                                           NOT IN ('', 'bunjang')
+                                       AND EXISTS (
+                                           SELECT 1 FROM channel_listings AS l
+                                           WHERE l.sku_id = s.sku_id
+                                             AND LOWER(l.channel_code) = 'bunjang'
+                                             AND l.listing_status = 'ACTIVE'
+                                       )
+                                  THEN 1 ELSE 0 END), 0) AS need_hide,
+                COALESCE(SUM(CASE WHEN s.state IN ('SOLD', 'LIQUIDATED')
+                                       AND json_extract(
+                                           s.attributes_json, '$.double_sale_warning') = 1
+                                  THEN 1 ELSE 0 END), 0) AS double_warn,
+                COALESCE(SUM(CASE WHEN s.state IN ('SOLD', 'LIQUIDATED')
+                                       AND LOWER(COALESCE(s.sold_channel, ''))
+                                           NOT IN ('', 'bunjang')
+                                       AND COALESCE(json_extract(
+                                           s.attributes_json,
+                                           '$.bunjang_deleted_after_3d'), 0) = 0
+                                       AND date(substr(COALESCE(
+                                           NULLIF(json_extract(
+                                               s.attributes_json, '$.band_sold_at'), ''),
+                                           s.sold_at,
+                                           ''
+                                       ), 1, 10)) <= date(?, '-7 day')
+                                       AND EXISTS (
+                                           SELECT 1 FROM channel_listings AS l
+                                           WHERE l.sku_id = s.sku_id
+                                             AND LOWER(l.channel_code) = 'bunjang'
+                                             AND l.listing_status != 'DELISTED'
+                                       )
+                                  THEN 1 ELSE 0 END), 0) AS grace_7d
+            FROM skus AS s;
+            """,
+            (captured_date,),
+        ).fetchone()
+        if row is not None:
+            need_hide = int(row["need_hide"] or 0)
+            double_warn = int(row["double_warn"] or 0)
+            grace_7d = int(row["grace_7d"] or 0)
+    except sqlite3.OperationalError:
+        pass
+    return {
+        "need_hide_count": need_hide,
+        "double_sale_warning_count": double_warn,
+        "grace_7d_ready_count": grace_7d,
+    }
+
+
 __all__ = [
     "DailyPlatformSalesRow",
     "PlatformStatusSnapshot",
     "read_daily_platform_sales",
+    "read_ops_health_summary",
+    "read_other_channel_month_sales",
     "read_platform_status_snapshots",
 ]

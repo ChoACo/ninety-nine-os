@@ -23,6 +23,8 @@ from nnos.hud.viewmodels.dashboard_telemetry import (
     DailyPlatformSalesRow,
     PlatformStatusSnapshot,
     read_daily_platform_sales,
+    read_ops_health_summary,
+    read_other_channel_month_sales,
     read_platform_status_snapshots,
 )
 from nnos.ledger.connection import LedgerDatabase
@@ -182,6 +184,11 @@ class MissionControlSnapshot:
     bunjang_status: PlatformStatusSnapshot = PlatformStatusSnapshot(channel_code="bunjang")
     band_status: PlatformStatusSnapshot = PlatformStatusSnapshot(channel_code="band")
     daily_platform_sales: tuple[DailyPlatformSalesRow, ...] = ()
+    other_month_sold_count: int = 0
+    other_month_revenue_krw: int = 0
+    ops_need_hide_count: int = 0
+    ops_grace_7d_ready_count: int = 0
+    ops_double_sale_warning_count: int = 0
 
     def budget(self, bucket: BudgetBucket | str) -> BudgetBucketSnapshot:
         name = bucket.value if isinstance(bucket, BudgetBucket) else bucket
@@ -333,6 +340,12 @@ class MissionControlViewModel(QObject):
             ).fetchone()
             bunjang_status, band_status = read_platform_status_snapshots(conn, captured_at)
             daily_platform_sales = read_daily_platform_sales(conn, captured_at, days=14)
+            other_month_cnt, other_month_rev = read_other_channel_month_sales(
+                conn, captured_at.date().isoformat()
+            )
+            ops_health = read_ops_health_summary(
+                conn, captured_at.date().isoformat()
+            )
 
         gpu_tier, os_allocated_mb, fallback_total_mb = (
             self._gpu_snapshot_provider()
@@ -384,6 +397,11 @@ class MissionControlViewModel(QObject):
             bunjang_status=bunjang_status,
             band_status=band_status,
             daily_platform_sales=daily_platform_sales,
+            other_month_sold_count=other_month_cnt,
+            other_month_revenue_krw=other_month_rev,
+            ops_need_hide_count=ops_health["need_hide_count"],
+            ops_grace_7d_ready_count=ops_health["grace_7d_ready_count"],
+            ops_double_sale_warning_count=ops_health["double_sale_warning_count"],
         )
 
     @staticmethod

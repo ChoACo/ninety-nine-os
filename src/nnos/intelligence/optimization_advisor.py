@@ -232,6 +232,7 @@ class OptimizationAdvisor:
                 tier=tier,
                 defer_price=high_end_off_season,
                 benchmark=benchmark,
+                age_days=age_days,
             )
         elif diagnosis == "LOW_EXPOSURE":
             proposal_type = self._set_search_proposal(proposed_payload, sku)
@@ -244,6 +245,7 @@ class OptimizationAdvisor:
                 tier=tier,
                 defer_price=high_end_off_season,
                 benchmark=benchmark,
+                age_days=age_days,
             )
 
         if not self._has_actionable_change(current_payload, proposed_payload):
@@ -349,15 +351,16 @@ class OptimizationAdvisor:
         tier: str,
         defer_price: bool,
         benchmark: StoreSalesBenchmark | None = None,
+        age_days: int = 14,
     ) -> None:
         if defer_price:
             return
-        if benchmark is not None and benchmark.median_sold_price_krw < sku.base_list_price_krw:
-            current = sku.base_list_price_krw
+        current = sku.base_list_price_krw
+        minimum_price = OptimizationAdvisor._minimum_price_for_sku(sku, tier)
+        minimum_for_reduction_cap = ((current * 85 + 99_999) // 100_000) * 1_000
+        if benchmark is not None and benchmark.median_sold_price_krw < current:
             midpoint = (current + benchmark.median_sold_price_krw) / 2
             rounded_midpoint = int((midpoint + 500) // 1_000) * 1_000
-            minimum_for_reduction_cap = ((current * 85 + 99_999) // 100_000) * 1_000
-            minimum_price = OptimizationAdvisor._minimum_price_for_sku(sku, tier)
             target = max(
                 minimum_price,
                 minimum_for_reduction_cap,
@@ -366,13 +369,30 @@ class OptimizationAdvisor:
             if target < current:
                 proposed["base_list_price_krw"] = target
             return
-        reduction = 3_000 if tier == "NON_MAINSTREAM" else 2_000
-        minimum_price = OptimizationAdvisor._minimum_price_for_sku(sku, tier)
+        # Check Bunjang market evidence median before falling back to age-tiered markdown.
+        evidence = sku.attributes.get("bunjang_price_evidence")
+        if isinstance(evidence, Mapping):
+            ev_median = _integer(
+                evidence.get("median_price_krw") or evidence.get("median_krw")
+            )
+            if ev_median is not None and 0 < ev_median < current:
+                midpoint = (current + ev_median) / 2
+                rounded_midpoint = int((midpoint + 500) // 1_000) * 1_000
+                target = max(minimum_price, minimum_for_reduction_cap, rounded_midpoint)
+                if target < current:
+                    proposed["base_list_price_krw"] = target
+                return
+        # Age-tiered rational percentage markdown (5% / 10% / 15%, min 2,000~3,000 KRW).
+        rate = 0.15 if age_days >= 60 else (0.10 if age_days >= 30 else 0.05)
+        base_floor = 3_000 if tier == "NON_MAINSTREAM" else 2_000
+        pct_reduction = int(((current * rate) + 500) // 1_000) * 1_000
+        reduction = max(base_floor, pct_reduction)
         target = max(
             minimum_price,
-            ((sku.base_list_price_krw - reduction + 500) // 1_000) * 1_000,
+            minimum_for_reduction_cap,
+            ((current - reduction + 500) // 1_000) * 1_000,
         )
-        if target < sku.base_list_price_krw:
+        if target < current:
             proposed["base_list_price_krw"] = target
 
     @staticmethod

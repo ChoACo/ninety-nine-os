@@ -2341,6 +2341,17 @@ class BunjangServiceMixin(RuntimeServiceMixin):
             "skipped_sku_ids": skipped,
             "skipped_details": skipped_details,
         }
+        if applied:
+            try:
+                from nnos.ledger.optimization_repo import OptimizationProposalRepository
+
+                opt_repo = OptimizationProposalRepository(self.db)
+                applied_set = {str(sid) for sid in applied}
+                for prop in opt_repo.list_proposals("APPROVED"):
+                    if prop.sku_id in applied_set:
+                        opt_repo.mark_applied(prop.proposal_id)
+            except Exception:
+                pass
         if applied and not failed:
             self._mark_bunjang_session_verified()
         return result

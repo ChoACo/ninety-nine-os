@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from inspect import Parameter, signature
@@ -780,13 +781,20 @@ class OptimizationCenter(QWidget):
         proposed_title = proposed.get("title", current_title)
         current_description = current_payload.get("description", "")
         proposed_description = proposed.get("description", current_description)
+        self.comparison_label.setTextFormat(Qt.TextFormat.RichText)
         self.comparison_label.setText(
-            "현재 → 제안\n"
-            f"가격: {_money(current_price)} → {_money(proposed_price)}\n"
-            f"제목: {current_title} → {proposed_title}\n"
-            f"태그: {_format_tags(current_payload.get('hashtags'))} → "
-            f"{_format_tags(proposed.get('hashtags', current_payload.get('hashtags')))}\n"
-            f"본문: {str(current_description)[:100]} → {str(proposed_description)[:120]}"
+            self._format_structured_diff(
+                current_price=current_price,
+                proposed_price=proposed_price,
+                current_title=str(current_title or ""),
+                proposed_title=str(proposed_title or ""),
+                current_tags=_format_tags(current_payload.get("hashtags")),
+                proposed_tags=_format_tags(
+                    proposed.get("hashtags", current_payload.get("hashtags"))
+                ),
+                current_desc=str(current_description or ""),
+                proposed_desc=str(proposed_description or ""),
+            )
         )
         self.price_input.setValue(
             _non_negative_int(
@@ -816,6 +824,57 @@ class OptimizationCenter(QWidget):
             self.description_input,
         ):
             widget.setEnabled(pending)
+
+    @staticmethod
+    def _format_structured_diff(
+        *,
+        current_price: object,
+        proposed_price: object,
+        current_title: str,
+        proposed_title: str,
+        current_tags: str,
+        proposed_tags: str,
+        current_desc: str,
+        proposed_desc: str,
+    ) -> str:
+        """Render a clear side-by-side/stacked diff highlighting only changed fields."""
+        blocks: list[str] = []
+        if current_price != proposed_price:
+            cur_i = _non_negative_int(current_price) or 0
+            new_i = _non_negative_int(proposed_price) or 0
+            delta = new_i - cur_i
+            pct = f" ({delta / cur_i * 100:+.1f}%)" if cur_i > 0 else ""
+            blocks.append(
+                f"<div><b style='color:#34D399'>💰 가격 변경</b><br>"
+                f"<span style='color:#94A3B8'>[기존] {_money(current_price)}</span> &nbsp;→&nbsp; "
+                f"<b style='color:#F8FAFC'>[제안] {_money(proposed_price)}</b>"
+                f"<span style='color:#FBBF24'>{pct}</span></div>"
+            )
+        if current_title.strip() != proposed_title.strip():
+            blocks.append(
+                f"<div style='margin-top:6px'><b style='color:#60A5FA'>🏷 제목 변경</b><br>"
+                f"<span style='color:#94A3B8'>[기존] {html.escape(current_title)}</span><br>"
+                f"<b style='color:#F8FAFC'>[제안] {html.escape(proposed_title)}</b></div>"
+            )
+        if current_tags.strip() != proposed_tags.strip():
+            blocks.append(
+                f"<div style='margin-top:6px'><b style='color:#A78BFA'># 태그 변경</b><br>"
+                f"<span style='color:#94A3B8'>[기존] {html.escape(current_tags)}</span><br>"
+                f"<b style='color:#F8FAFC'>[제안] {html.escape(proposed_tags)}</b></div>"
+            )
+        if current_desc.strip() != proposed_desc.strip():
+            added_preview = proposed_desc.splitlines()[0].strip() if proposed_desc.strip() else ""
+            if current_desc.strip() and proposed_desc.strip().endswith(current_desc.strip()):
+                prefix = proposed_desc.strip()[: -len(current_desc.strip())].strip()
+                added_preview = prefix.splitlines()[0] if prefix else added_preview
+            blocks.append(
+                f"<div style='margin-top:6px'><b style='color:#FBBF24'>📝 본문 보강</b><br>"
+                f"<span style='color:#94A3B8'>[기존] 본문 {len(current_desc):,}자 유지</span><br>"
+                f"<b style='color:#F8FAFC'>[추가] {html.escape(added_preview[:140])}</b></div>"
+            )
+        if not blocks:
+            return "<span style='color:#94A3B8'>기존 상품 정보와 제안 값이 동일합니다.</span>"
+        return "".join(blocks)
 
     def _clear_detail(self) -> None:
         self.detail_title.setText("제안을 선택하세요")

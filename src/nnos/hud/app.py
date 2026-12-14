@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, time
 from functools import partial
@@ -783,6 +784,7 @@ class MissionControlWindow(QMainWindow):
             self._clockwork_timer.start()
             self._sync_clockwork_dashboard_gauge()
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
             adapter = runtime.channel_registry.get(ChannelCode.BUNJANG, "default")
@@ -809,6 +811,13 @@ class MissionControlWindow(QMainWindow):
                     lambda: self._start_db_backup(force=False)
                 )
                 self._db_backup_delay_timer.start()
+
+    def _prewarm_inventory_matrix(self) -> None:
+        """Pre-load the inventory matrix in the background right after boot."""
+        if getattr(self.inventory_matrix, "_initial_load_done", False):
+            return
+        if not self.inventory_matrix.has_running_task():
+            self.inventory_matrix.reload()
 
     def _run_db_backup_requested(self, force: bool) -> None:
         self._start_db_backup(force=force)
@@ -1129,6 +1138,7 @@ class MissionControlWindow(QMainWindow):
 
     def _refresh_all_views_now(self, *_args: object) -> None:
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
         if not self.inventory_matrix.has_running_task():
             self.inventory_matrix._reload_bunjang_session()
             self.inventory_matrix._refresh_band_sold_table()
@@ -1282,6 +1292,7 @@ class MissionControlWindow(QMainWindow):
         """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
         self._sync_force_stop_button()
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
 
     def _bulk_work_running(self) -> bool:
         bunjang_task = self._bunjang_task
@@ -1646,6 +1657,7 @@ class MissionControlWindow(QMainWindow):
         if getattr(self.band_intake_studio, "_initial_load_done", False):
             self.band_intake_studio.refresh()
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
 
     def _band_comment_completed_dates(self) -> dict[str, str]:
         """Read today's checkpoint dates for the Damine comment schedule."""
@@ -2090,6 +2102,7 @@ class MissionControlWindow(QMainWindow):
         self.inventory_matrix.reload()
         self.studio.refresh()
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
 
     def _show_bunjang_sync_result(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
@@ -2172,6 +2185,7 @@ class MissionControlWindow(QMainWindow):
 
     def _refresh_after_command(self) -> None:
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
         self._refresh_matrix_if_idle()
         if not self.inventory_matrix.has_running_task():
             self.inventory_matrix._reload_bunjang_session()
@@ -2180,6 +2194,7 @@ class MissionControlWindow(QMainWindow):
         self.bunjang_intake_studio.refresh()
         self.band_intake_studio.refresh()
         self.view_model.refresh()
+        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
         if not self.inventory_matrix.has_running_task():
             self.inventory_matrix._reload_bunjang_session()
 
@@ -2412,46 +2427,40 @@ class MissionControlWindow(QMainWindow):
             )
             event.ignore()  # type: ignore[attr-defined]
             return
-        if self._prewarm_delay_timer is not None:
-            self._prewarm_delay_timer.stop()
-        if self._db_backup_delay_timer is not None:
-            self._db_backup_delay_timer.stop()
-        if self._login_status_task is not None and self._login_status_task.isRunning():
-            self._login_status_task.wait(1_500)
-        if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
-            self._prewarm_thread.wait()
-        if self._db_backup_task is not None and self._db_backup_task.isRunning():
-            self._db_backup_task.wait()
-        if self._session_shutdown_command is not None:
-            try:
-                self._session_shutdown_command()
-            except Exception as exc:
-                QMessageBox.warning(
-                    self,
-                    "Chrome 세션 종료 확인 필요",
-                    f"전용 Chrome 세션을 모두 종료하지 못해 프로그램을 유지합니다.\n{exc}",
-                )
-                event.ignore()  # type: ignore[attr-defined]
-                return
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
         if self._clockwork_timer is not None:
             self._clockwork_timer.stop()
         if self._damine_comment_timer is not None:
             self._damine_comment_timer.stop()
+        if self._prewarm_delay_timer is not None:
+            self._prewarm_delay_timer.stop()
+        if self._db_backup_delay_timer is not None:
+            self._db_backup_delay_timer.stop()
+
+        # Bounded non-freezing wait on background threads (never block UI thread indefinitely).
+        for bg_thread in (
+            self._login_status_task,
+            self._prewarm_thread,
+            self._db_backup_task,
+            self._clockwork_worker,
+        ):
+            if bg_thread is not None and bg_thread.isRunning():
+                bg_thread.requestInterruption()
+                bg_thread.wait(500)
+
         self.mini_hud.close()
         self.view_model.close()
+
+        def _run_bounded_cleanup(fn: Callable[[], object], timeout_sec: float = 2.5) -> None:
+            t = threading.Thread(target=fn, daemon=True)
+            t.start()
+            t.join(timeout=timeout_sec)
+
+        if self._session_shutdown_command is not None:
+            _run_bounded_cleanup(self._session_shutdown_command, timeout_sec=2.0)
         if self._shutdown_command is not None:
-            try:
-                self._shutdown_command()
-            except Exception as exc:
-                QMessageBox.warning(
-                    self,
-                    "안전 종료 확인 필요",
-                    f"프로그램 종료를 확인하지 못했습니다.\n{exc}",
-                )
-                event.ignore()  # type: ignore[attr-defined]
-                return
+            _run_bounded_cleanup(self._shutdown_command, timeout_sec=2.5)
         else:
             self._db.close()
         super().closeEvent(event)  # type: ignore[arg-type]
@@ -2803,9 +2812,15 @@ class MultiStoreShellWindow(QMainWindow):
         if hasattr(self, "_mini_hud_sync_timer"):
             self._mini_hud_sync_timer.stop()
         if hasattr(self, "shell_mini_hud"):
+            self.shell_mini_hud.hide()
             self.shell_mini_hud.close()
+        self.hide()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.processEvents()
         for window in tuple(self.store_windows.values()):
             if not window.close():
+                self.show()
                 event.ignore()  # type: ignore[attr-defined]
                 return
         super().closeEvent(event)  # type: ignore[arg-type]
