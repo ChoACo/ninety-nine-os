@@ -1,0 +1,484 @@
+"""Zero-Qt SQLite repository for bidirectional Main PC <-> Laptop Hub sync (PR-94)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from nnos.domain.entities import kst_now
+
+_SKU_COLUMNS = (
+    "sku_id",
+    "sku_code",
+    "content_uid",
+    "state",
+    "title",
+    "seo_title",
+    "brand",
+    "size",
+    "category",
+    "gender_target",
+    "color",
+    "material",
+    "condition_grade",
+    "condition_notes",
+    "description",
+    "measurements_json",
+    "attributes_json",
+    "sourcing_cost_krw",
+    "base_list_price_krw",
+    "band_list_price_krw",
+    "final_sold_price",
+    "sold_channel",
+    "sold_account_id",
+    "sold_reference_url",
+    "sourced_at",
+    "first_listed_at",
+    "sold_at",
+    "liquidated_at",
+    "updated_at",
+)
+
+
+def _json_str(val: Any, default: str = "{}") -> str:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val or default
+    return json.dumps(val, ensure_ascii=False)
+
+
+def upsert_sku_from_workstation(
+    db: Any,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Upsert a SKU (and optional channel_listings) pushed from the Main PC workstation."""
+    sku_id = str(payload.get("sku_id") or "").strip()
+    sku_code = str(payload.get("sku_code") or "").strip()
+    if not sku_id or not sku_code:
+        raise ValueError("sku_id and sku_code are required")
+
+    now_iso = kst_now().isoformat()
+    content_uid = str(payload.get("content_uid") or f"uid:{sku_id}").strip()
+    state = str(payload.get("state") or "SOURCED").strip().upper()
+    updated_at = str(payload.get("updated_at") or now_iso).strip()
+    sourced_at = str(payload.get("sourced_at") or now_iso).strip()
+
+    final_sold_price = payload.get("final_sold_price")
+    if final_sold_price is not None:
+        final_sold_price = int(final_sold_price)
+    sold_channel = payload.get("sold_channel")
+    if sold_channel is not None:
+        sold_channel = str(sold_channel).strip().lower() or None
+
+    values = (
+        sku_id,
+        sku_code,
+        content_uid,
+        state,
+        str(payload.get("title") or ""),
+        str(payload.get("seo_title") or ""),
+        str(payload.get("brand") or ""),
+        str(payload.get("size") or "Free"),
+        str(payload.get("category") or "기타"),
+        str(payload.get("gender_target") or "MEN").upper(),
+        str(payload.get("color") or ""),
+        str(payload.get("material") or ""),
+        str(payload.get("condition_grade") or "사용감 적음"),
+        str(payload.get("condition_notes") or ""),
+        str(payload.get("description") or ""),
+        _json_str(payload.get("measurements_json"), "{}"),
+        _json_str(payload.get("attributes_json"), "{}"),
+        max(0, int(payload.get("sourcing_cost_krw") or 0)),
+        max(0, int(payload.get("base_list_price_krw") or 0)),
+        max(0, int(payload.get("band_list_price_krw") or 0)),
+        final_sold_price,
+        sold_channel,
+        payload.get("sold_account_id"),
+        payload.get("sold_reference_url"),
+        sourced_at,
+        payload.get("first_listed_at"),
+        payload.get("sold_at"),
+        payload.get("liquidated_at"),
+        updated_at,
+    )
+
+    cols_sql = ", ".join(_SKU_COLUMNS)
+    placeholders = ", ".join("?" for _ in _SKU_COLUMNS)
+    update_clause = ", ".join(
+        f"{col} = excluded.{col}" for col in _SKU_COLUMNS if col != "sku_id"
+    )
+
+    listings_upserted = 0
+    raw_listings = payload.get("listings")
+    listings = raw_listings if isinstance(raw_listings, list) else []
+
+    with db.write_connection() as conn:
+        conn.execute(
+            f"""
+            INSERT INTO skus ({cols_sql})
+            VALUES ({placeholders})
+            ON CONFLICT(sku_id) DO UPDATE SET
+                {update_clause},
+                lock_version = skus.lock_version + 1;
+            """,
+            values,
+        )
+
+        for lst in listings:
+            if not isinstance(lst, dict):
+                continue
+            listing_id = str(lst.get("listing_id") or "").strip()
+            channel_code = str(lst.get("channel_code") or "").strip().lower()
+            if not listing_id or not channel_code:
+                continue
+            conn.execute(
+                """
+                INSERT INTO channel_listings (
+                    listing_id, sku_id, channel_code, account_id,
+                    remote_listing_id, remote_url, listed_price_krw,
+                    listing_status, channel_payload_json, last_synced_at,
+                    published_at, delisted_at, error_detail, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(listing_id) DO UPDATE SET
+                    remote_listing_id = excluded.remote_listing_id,
+                    remote_url = excluded.remote_url,
+                    listed_price_krw = excluded.listed_price_krw,
+                    listing_status = excluded.listing_status,
+                    channel_payload_json = excluded.channel_payload_json,
+                    last_synced_at = excluded.last_synced_at,
+                    published_at = excluded.published_at,
+                    delisted_at = excluded.delisted_at,
+                    error_detail = excluded.error_detail,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    listing_id,
+                    sku_id,
+                    channel_code,
+                    str(lst.get("account_id") or "default"),
+                    lst.get("remote_listing_id"),
+                    lst.get("remote_url"),
+                    max(0, int(lst.get("listed_price_krw") or 0)),
+                    str(lst.get("listing_status") or "DRAFT").upper(),
+                    _json_str(lst.get("channel_payload_json"), "{}"),
+                    lst.get("last_synced_at"),
+                    lst.get("published_at"),
+                    lst.get("delisted_at"),
+                    str(lst.get("error_detail") or ""),
+                    str(lst.get("updated_at") or updated_at),
+                ),
+            )
+            listings_upserted += 1
+
+    return {
+        "sku_id": sku_id,
+        "sku_code": sku_code,
+        "state": state,
+        "updated_at": updated_at,
+        "listings_upserted": listings_upserted,
+    }
+
+
+def register_synced_media(
+    db: Any,
+    *,
+    sku_id: str,
+    media_id: str,
+    file_path: str,
+    sha256_hex: str,
+    sort_order: int = 0,
+    shot_type: str = "FRONT",
+    media_role: str = "STUDIO_SHADOW",
+    is_primary: bool = True,
+) -> dict[str, Any]:
+    """Register an uploaded workstation photo in ``sku_media``."""
+    now_iso = kst_now().isoformat()
+    norm_role = str(media_role or "STUDIO_SHADOW").strip().upper()
+    if norm_role not in {"ORIGINAL", "STUDIO_SHADOW", "STUDIO_VTON"}:
+        norm_role = "STUDIO_SHADOW"
+    norm_shot = str(shot_type or "FRONT").strip().upper()
+    if norm_shot not in {
+        "FRONT",
+        "BACK",
+        "UPPER",
+        "DETAIL",
+        "DEFECT",
+        "TAG",
+        "CARE_LABEL",
+        "ETC",
+        "UNKNOWN",
+    }:
+        norm_shot = "ETC"
+
+    studio_path = file_path if norm_role != "ORIGINAL" else None
+    studio_sha = sha256_hex if norm_role != "ORIGINAL" else None
+
+    with db.write_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO sku_media (
+                media_id, sku_id, sort_order, shot_type, media_role,
+                original_path, original_sha256, studio_path, studio_sha256,
+                is_primary, storage_tier, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'HOT_SSD', ?)
+            ON CONFLICT(sku_id, media_role, original_sha256) DO UPDATE SET
+                sort_order = excluded.sort_order,
+                shot_type = excluded.shot_type,
+                original_path = excluded.original_path,
+                studio_path = excluded.studio_path,
+                studio_sha256 = excluded.studio_sha256,
+                is_primary = excluded.is_primary;
+            """,
+            (
+                media_id,
+                sku_id,
+                int(sort_order),
+                norm_shot,
+                norm_role,
+                file_path,
+                sha256_hex,
+                studio_path,
+                studio_sha,
+                1 if is_primary else 0,
+                now_iso,
+            ),
+        )
+    return {
+        "media_id": media_id,
+        "sku_id": sku_id,
+        "file_path": file_path,
+        "sha256": sha256_hex,
+        "sort_order": int(sort_order),
+        "is_primary": bool(is_primary),
+        "created_at": now_iso,
+    }
+
+
+def read_sync_delta(
+    db: Any,
+    *,
+    since_iso: str = "",
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Read incremental ledger changes since ``since_iso`` for Main PC real-time sync."""
+    since = str(since_iso or "").strip()
+    cap = max(1, min(1000, int(limit)))
+    server_time = kst_now().isoformat()
+
+    with db.read_connection() as conn:
+        sku_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM skus
+                WHERE (? = '' OR updated_at >= ?)
+                ORDER BY updated_at ASC
+                LIMIT ?;
+                """,
+                (since, since, cap),
+            ).fetchall()
+        ]
+        listing_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM channel_listings
+                WHERE (? = '' OR updated_at >= ?)
+                ORDER BY updated_at ASC
+                LIMIT ?;
+                """,
+                (since, since, cap),
+            ).fetchall()
+        ]
+        try:
+            pickup_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT channel_code, item_key, picked_up, updated_at
+                    FROM mobile_pickup_marks
+                    WHERE (? = '' OR updated_at >= ?)
+                    ORDER BY updated_at ASC
+                    LIMIT ?;
+                    """,
+                    (since, since, cap),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            pickup_rows = []
+
+        try:
+            band_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT band_pid, post_uid, post_url, account_id, title, brand, size,
+                           list_price_krw, sold_price_krw, post_status, comment_count,
+                           buyer_name, winning_comment, comments_summary,
+                           posted_at, last_synced_at, updated_at
+                    FROM band_ledger_posts
+                    WHERE (? = '' OR updated_at >= ?)
+                    ORDER BY updated_at ASC
+                    LIMIT ?;
+                    """,
+                    (since, since, cap),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            band_rows = []
+
+    return {
+        "since": since,
+        "server_time": server_time,
+        "skus": sku_rows,
+        "listings": listing_rows,
+        "pickup_marks": pickup_rows,
+        "band_posts": band_rows,
+        "counts": {
+            "skus": len(sku_rows),
+            "listings": len(listing_rows),
+            "pickup_marks": len(pickup_rows),
+            "band_posts": len(band_rows),
+        },
+    }
+
+
+def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
+    """Merge a hub sync delta into a local workstation SQLite database (last-write-wins)."""
+    applied = {"skus": 0, "listings": 0, "pickup_marks": 0, "band_posts": 0}
+
+    for sku in delta.get("skus") or ():
+        if isinstance(sku, dict) and sku.get("sku_id") and sku.get("sku_code"):
+            upsert_sku_from_workstation(db, sku)
+            applied["skus"] += 1
+
+    with db.write_connection() as conn:
+        for lst in delta.get("listings") or ():
+            if not isinstance(lst, dict) or not lst.get("listing_id") or not lst.get("sku_id"):
+                continue
+            conn.execute(
+                """
+                INSERT INTO channel_listings (
+                    listing_id, sku_id, channel_code, account_id,
+                    remote_listing_id, remote_url, listed_price_krw,
+                    listing_status, channel_payload_json, last_synced_at,
+                    published_at, delisted_at, error_detail, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(listing_id) DO UPDATE SET
+                    remote_listing_id = excluded.remote_listing_id,
+                    remote_url = excluded.remote_url,
+                    listed_price_krw = excluded.listed_price_krw,
+                    listing_status = excluded.listing_status,
+                    channel_payload_json = excluded.channel_payload_json,
+                    last_synced_at = excluded.last_synced_at,
+                    published_at = excluded.published_at,
+                    delisted_at = excluded.delisted_at,
+                    error_detail = excluded.error_detail,
+                    updated_at = excluded.updated_at
+                WHERE excluded.updated_at >= channel_listings.updated_at;
+                """,
+                (
+                    str(lst["listing_id"]),
+                    str(lst["sku_id"]),
+                    str(lst.get("channel_code") or "bunjang").lower(),
+                    str(lst.get("account_id") or "default"),
+                    lst.get("remote_listing_id"),
+                    lst.get("remote_url"),
+                    max(0, int(lst.get("listed_price_krw") or 0)),
+                    str(lst.get("listing_status") or "DRAFT").upper(),
+                    _json_str(lst.get("channel_payload_json"), "{}"),
+                    lst.get("last_synced_at"),
+                    lst.get("published_at"),
+                    lst.get("delisted_at"),
+                    str(lst.get("error_detail") or ""),
+                    str(lst.get("updated_at") or kst_now().isoformat()),
+                ),
+            )
+            applied["listings"] += 1
+
+        for mark in delta.get("pickup_marks") or ():
+            if not isinstance(mark, dict) or not mark.get("item_key"):
+                continue
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO mobile_pickup_marks (channel_code, item_key, picked_up, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(channel_code, item_key) DO UPDATE SET
+                        picked_up = excluded.picked_up,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.updated_at >= mobile_pickup_marks.updated_at;
+                    """,
+                    (
+                        str(mark.get("channel_code") or "band").lower(),
+                        str(mark["item_key"]),
+                        1 if mark.get("picked_up") else 0,
+                        str(mark.get("updated_at") or kst_now().isoformat()),
+                    ),
+                )
+                applied["pickup_marks"] += 1
+            except sqlite3.OperationalError:
+                pass
+
+        for bp in delta.get("band_posts") or ():
+            if not isinstance(bp, dict) or not bp.get("band_pid") or not bp.get("post_url"):
+                continue
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO band_ledger_posts (
+                        band_pid, post_uid, post_url, account_id, title, brand, size,
+                        list_price_krw, sold_price_krw, post_status, comment_count,
+                        buyer_name, winning_comment, comments_summary,
+                        posted_at, last_synced_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(band_pid) DO UPDATE SET
+                        title = excluded.title,
+                        brand = excluded.brand,
+                        size = excluded.size,
+                        list_price_krw = excluded.list_price_krw,
+                        sold_price_krw = excluded.sold_price_krw,
+                        post_status = excluded.post_status,
+                        comment_count = excluded.comment_count,
+                        buyer_name = excluded.buyer_name,
+                        winning_comment = excluded.winning_comment,
+                        comments_summary = excluded.comments_summary,
+                        last_synced_at = excluded.last_synced_at,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.updated_at >= band_ledger_posts.updated_at;
+                    """,
+                    (
+                        str(bp["band_pid"]),
+                        str(bp.get("post_uid") or ""),
+                        str(bp["post_url"]),
+                        str(bp.get("account_id") or "default"),
+                        str(bp.get("title") or ""),
+                        str(bp.get("brand") or ""),
+                        str(bp.get("size") or "Free"),
+                        max(0, int(bp.get("list_price_krw") or 0)),
+                        bp.get("sold_price_krw"),
+                        str(bp.get("post_status") or "ACTIVE").upper(),
+                        max(0, int(bp.get("comment_count") or 0)),
+                        str(bp.get("buyer_name") or ""),
+                        str(bp.get("winning_comment") or ""),
+                        str(bp.get("comments_summary") or ""),
+                        str(bp.get("posted_at") or ""),
+                        str(bp.get("last_synced_at") or ""),
+                        str(bp.get("updated_at") or kst_now().isoformat()),
+                    ),
+                )
+                applied["band_posts"] += 1
+            except sqlite3.OperationalError:
+                pass
+
+    return applied
+
+
+__all__ = [
+    "apply_sync_delta",
+    "read_sync_delta",
+    "register_synced_media",
+    "upsert_sku_from_workstation",
+]

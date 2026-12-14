@@ -286,6 +286,25 @@ class HubApiServer:
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "delta"]
+                ):
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    since = str((qs.get("since") or [""])[0] or "")
+                    try:
+                        limit = int((qs.get("limit") or ["200"])[0])
+                        self._send_json(
+                            200,
+                            daemon.get_sync_delta(store_id, since=since, limit=limit),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -444,6 +463,45 @@ class HubApiServer:
                             interval_minutes=int(body.get("interval_minutes") or 10),
                             start_price_krw=start_price,
                             account_mode=str(body.get("account_mode") or "both"),
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "sku-upsert"]
+                ):
+                    store_id = unquote(parts[2])
+                    try:
+                        self._send_json(200, daemon.sync_upsert_sku(store_id, body))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "media-upload"]
+                ):
+                    store_id = unquote(parts[2])
+                    try:
+                        result = daemon.sync_upload_media(
+                            store_id,
+                            sku_id=str(body.get("sku_id") or ""),
+                            filename=str(body.get("filename") or "photo.jpg"),
+                            content_b64=str(body.get("content_b64") or ""),
+                            sort_order=int(body.get("sort_order") or 0),
+                            shot_type=str(body.get("shot_type") or "FRONT"),
+                            media_role=str(body.get("media_role") or "STUDIO_SHADOW"),
+                            is_primary=bool(body.get("is_primary", True)),
+                            media_id=str(body.get("media_id") or ""),
                         )
                         self._send_json(200, result)
                     except KeyError as exc:

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
+import re
 import threading
 import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -12,12 +16,21 @@ from typing import Any
 from nnos.domain.entities import kst_now
 from nnos.domain.enums import ChannelCode
 from nnos.hub.event_bus import HubEventBus
-from nnos.hub.media_proxy import render_media_bytes, resolve_safe_media_path
+from nnos.hub.media_proxy import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    render_media_bytes,
+    resolve_safe_media_path,
+)
 from nnos.ledger.dashboard_telemetry_repo import (
     read_daily_platform_sales,
     read_ops_health_summary,
     read_other_channel_month_sales,
     read_platform_status_snapshots,
+)
+from nnos.ledger.hub_sync_repo import (
+    read_sync_delta,
+    register_synced_media,
+    upsert_sku_from_workstation,
 )
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.mission_control_repo import MissionControlReadRepository
@@ -1113,6 +1126,91 @@ class HeadlessHubDaemon:
             daemon=True,
         ).start()
         return dict(job)
+
+
+    def sync_upsert_sku(self, store_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply a SKU/listing update pushed from the Main PC workstation and broadcast SSE."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        result = upsert_sku_from_workstation(runtime.db, payload)
+        event_payload = {"store_id": store_id, **result}
+        self._event_bus.publish("sku_synced", store_id, event_payload)
+        self._event_bus.publish("ledger_changed", store_id, event_payload)
+        return event_payload
+
+    def sync_upload_media(
+        self,
+        store_id: str,
+        *,
+        sku_id: str,
+        filename: str,
+        content_b64: str,
+        sort_order: int = 0,
+        shot_type: str = "FRONT",
+        media_role: str = "STUDIO_SHADOW",
+        is_primary: bool = True,
+        media_id: str = "",
+    ) -> dict[str, Any]:
+        """Store an uploaded photo from Main PC under store root and register in sku_media."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        clean_sku = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(sku_id or "").strip())
+        if not clean_sku:
+            raise ValueError("sku_id is required")
+        orig_name = Path(str(filename or "photo.jpg")).name
+        ext = Path(orig_name).suffix.lower() or ".jpg"
+        if ext not in ALLOWED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image extension: {ext!r}")
+        raw_bytes = base64.b64decode(str(content_b64 or "").encode("ascii"), validate=True)
+        if not raw_bytes or len(raw_bytes) > 15 * 1024 * 1024:
+            raise ValueError("Image payload must be between 1 byte and 15 MB")
+
+        roots = self._resolve_media_roots(runtime)
+        if not roots:
+            raise RuntimeError("No writable store data root configured")
+        dest_dir = roots[0] / "synced_media" / clean_sku
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(orig_name).stem)[:40] or "img"
+        dest_file = dest_dir / f"{safe_stem}_{sha256_hex[:10]}{ext}"
+        dest_file.write_bytes(raw_bytes)
+
+        mid = str(media_id or "").strip() or f"sync-{uuid.uuid4().hex[:16]}"
+        reg = register_synced_media(
+            runtime.db,
+            sku_id=str(sku_id).strip(),
+            media_id=mid,
+            file_path=str(dest_file),
+            sha256_hex=sha256_hex,
+            sort_order=sort_order,
+            shot_type=shot_type,
+            media_role=media_role,
+            is_primary=is_primary,
+        )
+        event_payload = {"store_id": store_id, **reg}
+        self._event_bus.publish("media_synced", store_id, event_payload)
+        self._event_bus.publish("ledger_changed", store_id, event_payload)
+        return event_payload
+
+    def get_sync_delta(
+        self,
+        store_id: str,
+        *,
+        since: str = "",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Return incremental ledger delta since ``since`` for Main PC real-time sync."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        data = read_sync_delta(runtime.db, since_iso=since, limit=limit)
+        data["store_id"] = store_id
+        return data
 
 
 __all__ = ["HeadlessHubDaemon"]
