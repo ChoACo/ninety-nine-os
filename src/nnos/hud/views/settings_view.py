@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -67,6 +67,7 @@ class SettingsView(QWidget):
     api_key_saved = pyqtSignal(str, arguments=())
     remote_hub_config_changed = pyqtSignal()
     remote_hub_sync_requested = pyqtSignal()
+    _remote_update_done = pyqtSignal(str)
     fal_api_key_saved = pyqtSignal(str, arguments=())
     inventory_ledger_reset = pyqtSignal(object, arguments=())
     bunjang_recovery_requested = pyqtSignal(str, arguments=())
@@ -369,6 +370,7 @@ class SettingsView(QWidget):
         self.remote_hub_rotate_token_button = QPushButton("원격 토큰 재발급 (QR 갱신)")
         self.remote_hub_rotate_token_button.clicked.connect(self._rotate_remote_hub_token)
         remote_btn_row.addWidget(self.remote_hub_rotate_token_button)
+        self._remote_update_done.connect(self._on_remote_update_done)
         self.remote_hub_update_button = QPushButton("노트북 원격 업데이트")
         self.remote_hub_update_button.clicked.connect(self._trigger_remote_hub_update)
         remote_btn_row.addWidget(self.remote_hub_update_button)
@@ -1053,6 +1055,7 @@ class SettingsView(QWidget):
             self.refresh_mobile_web_card(api_token=token if enabled and token else "")
             self.remote_hub_config_changed.emit()
             if enabled:
+                self.set_remote_hub_status(False, "연결 확인 중...")
                 self.status_message.emit(
                     f"24시간 원격 서버({url}) 실시간 양방향 동기화를 시작합니다."
                 )
@@ -1133,13 +1136,13 @@ class SettingsView(QWidget):
             except Exception as exc:
                 msg = f"노트북 원격 업데이트 실패 ({type(exc).__name__}: {exc})"
 
-            def _finish(text: str = msg) -> None:
-                self.remote_hub_update_button.setEnabled(True)
-                self.status_message.emit(text)
-
-            QTimer.singleShot(0, _finish)
+            self._remote_update_done.emit(msg)
 
         threading.Thread(target=_worker, name="nnos-remote-update", daemon=True).start()
+
+    def _on_remote_update_done(self, msg: str) -> None:
+        self.remote_hub_update_button.setEnabled(True)
+        self.status_message.emit(msg)
 
     def _copy_mobile_pairing_url(self) -> None:
         url = self.build_mobile_pairing_url()
