@@ -109,6 +109,12 @@ class HubApiServer:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
+            def handle_one_request(self) -> None:
+                try:
+                    super().handle_one_request()
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    self.close_connection = True
+
             def _send_json(self, status: int, body: dict[str, Any]) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)

@@ -17,6 +17,12 @@ from nnos.ledger.hub_sync_repo import apply_sync_delta, read_local_outbound_chan
 
 logger = logging.getLogger(__name__)
 
+_HUB_CLIENT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "NinetyNineOS/2.5 Chrome/131.0.0.0 Safari/537.36"
+)
+
 _SYNC_TRIGGER_EVENTS = frozenset(
     {
         "ledger_changed",
@@ -48,7 +54,10 @@ class RemoteHubSyncClient:
         self.timeout_sec = max(1.0, float(timeout_sec))
 
     def _headers(self, *, json_body: bool = True) -> dict[str, str]:
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {
+            "User-Agent": _HUB_CLIENT_UA,
+            "Accept": "application/json",
+        }
         if json_body:
             headers["Content-Type"] = "application/json"
         if self.api_token:
@@ -236,7 +245,7 @@ class RemoteHubSseBridge:
         url = f"{self._client.hub_url}/api/events"
         if self._client.api_token:
             url += f"?token={quote(self._client.api_token, safe='')}"
-        req = Request(url, headers={"Accept": "text/event-stream"})
+        req = Request(url, headers={"Accept": "text/event-stream", "User-Agent": _HUB_CLIENT_UA})
         with urlopen(req, timeout=30.0) as resp:
             event_type = ""
             data_lines: list[str] = []
