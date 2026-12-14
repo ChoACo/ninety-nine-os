@@ -48,7 +48,7 @@ def test_gpu_yield_ignores_idle_desktop_chrome_vram_and_triggers_on_real_game() 
 
 def test_channel_health_lights_up_band_from_band_ledger_posts() -> None:
     """_read_channel_health inspects band_ledger_posts so CH Band light turns green."""
-    vm_src = Path("src/nnos/hud/viewmodels/mission_control_vm.py").read_text(encoding="utf-8")
+    vm_src = Path("src/nnos/ledger/mission_control_repo.py").read_text(encoding="utf-8")
     ast.parse(vm_src)
     assert "SELECT COUNT(*) AS cnt FROM band_ledger_posts;" in vm_src
     assert 'if code == "band" and band_ledger_count > 0:' in vm_src

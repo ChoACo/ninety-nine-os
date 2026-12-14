@@ -1,16 +1,32 @@
-"""Lightweight zero-dependency HTTP JSON + SSE API server for Mini-PC Hub (v2.5)."""
+"""Lightweight zero-dependency HTTP JSON + SSE API server for Mobile Web & Hub (PR-81 / PR-86)."""
 
 from __future__ import annotations
 
 import hmac
 import json
 import queue
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from nnos.hub.daemon import HeadlessHubDaemon
+from nnos.hub.web import load_web_asset
+
+
+def detect_lan_ipv4() -> str:
+    """Best-effort detection of this PC's LAN IPv4 address for mobile Wi-Fi access."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(("8.8.8.8", 80))
+            ip = str(sock.getsockname()[0] or "").strip()
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
 
 
 class HubApiServer:
@@ -37,6 +53,12 @@ class HubApiServer:
             addr = self._httpd.server_address
             return (str(addr[0]), int(addr[1]))
         return (self._host, self._port)
+
+    @property
+    def access_url(self) -> str:
+        host, port = self.server_address
+        display_host = detect_lan_ipv4() if host in ("0.0.0.0", "::", "") else host
+        return f"http://{display_host}:{port}"
 
     def start(self) -> tuple[str, int]:
         if self._httpd is not None:
@@ -65,10 +87,18 @@ class HubApiServer:
                 if not expected_token:
                     return True
                 header = self.headers.get("Authorization", "")
-                if not header.startswith("Bearer "):
+                provided = ""
+                if header.startswith("Bearer "):
+                    provided = header[7:].strip()
+                else:
+                    # Support ?token=... for browser EventSource (SSE) which cannot set headers.
+                    qs = parse_qs(urlparse(self.path).query)
+                    token_vals = qs.get("token")
+                    if token_vals:
+                        provided = str(token_vals[0] or "").strip()
+                if not provided:
                     self._send_json(401, {"error": "Unauthorized"})
                     return False
-                provided = header[7:].strip()
                 if not hmac.compare_digest(provided, expected_token):
                     self._send_json(401, {"error": "Invalid bearer token"})
                     return False
@@ -91,9 +121,20 @@ class HubApiServer:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
-                path = urlparse(self.path).path.rstrip("/") or "/"
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
                 if path == "/health":
                     self._send_json(200, daemon.health_snapshot())
+                    return
+                asset = load_web_asset(path)
+                if asset is not None:
+                    raw_bytes, content_type = asset
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
                     return
                 if not self._check_auth():
                     return
@@ -104,10 +145,144 @@ class HubApiServer:
                     self._stream_sse()
                     return
                 parts = [p for p in path.split("/") if p]
-                if len(parts) == 4 and parts[:2] == ["api", "stores"] and parts[3] == "summary":
+                if len(parts) == 4 and parts[:2] == ["api", "stores"]:
                     store_id = parts[2]
+                    resource = parts[3]
                     try:
-                        self._send_json(200, daemon.get_store_summary(store_id))
+                        if resource == "summary":
+                            self._send_json(200, daemon.get_store_summary(store_id))
+                            return
+                        if resource == "mission-control":
+                            self._send_json(200, daemon.get_mission_control(store_id))
+                            return
+                        if resource == "exceptions":
+                            self._send_json(200, daemon.get_exceptions(store_id))
+                            return
+                        if resource == "clockwork":
+                            qs = parse_qs(parsed.query)
+                            limit = int((qs.get("limit") or ["20"])[0])
+                            self._send_json(
+                                200,
+                                daemon.get_clockwork_status(store_id, activity_limit=limit),
+                            )
+                            return
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["pickup", "sold"]
+                ):
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    channel = str((qs.get("channel") or ["band"])[0] or "band")
+                    period = str((qs.get("period") or ["7d"])[0] or "7d")
+                    try:
+                        self._send_json(
+                            200,
+                            daemon.get_pickup_sold(store_id, channel=channel, period=period),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 7
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3] == "media"
+                ):
+                    store_id = unquote(parts[2])
+                    media_kind = unquote(parts[4])
+                    entity_id = unquote(parts[5])
+                    qs = parse_qs(parsed.query)
+                    size = str((qs.get("size") or ["thumb"])[0] or "thumb")
+                    try:
+                        idx = int(parts[6])
+                        raw_bytes, content_type = daemon.get_media_image(
+                            store_id,
+                            kind=media_kind,
+                            entity_id=entity_id,
+                            index=idx,
+                            size=size,
+                        )
+                    except (KeyError, FileNotFoundError) as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                    return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "overview"]
+                ):
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    try:
+                        limit = int((qs.get("limit") or ["40"])[0])
+                        self._send_json(200, daemon.get_band_overview(store_id, limit=limit))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "scan", "status"]
+                ):
+                    store_id = unquote(parts[2])
+                    try:
+                        self._send_json(200, daemon.get_band_scan_status(store_id))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["rotation", "candidates"]
+                ):
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    sort_by = str((qs.get("sort") or ["ai"])[0] or "ai")
+                    search = str((qs.get("q") or [""])[0] or "")
+                    try:
+                        limit = int((qs.get("limit") or ["80"])[0])
+                        self._send_json(
+                            200,
+                            daemon.get_rotation_candidates(
+                                store_id,
+                                sort_by=sort_by,
+                                limit=limit,
+                                search=search,
+                            ),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["rotation", "publish", "status"]
+                ):
+                    store_id = unquote(parts[2])
+                    try:
+                        self._send_json(200, daemon.get_rotation_publish_status(store_id))
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     return
@@ -160,6 +335,123 @@ class HubApiServer:
                         self._send_json(400, {"error": str(exc)})
                     return
 
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3] == "clockwork"
+                    and parts[4] in {"pause", "resume"}
+                ):
+                    store_id = parts[2]
+                    paused = parts[4] == "pause"
+                    try:
+                        self._send_json(
+                            200,
+                            daemon.set_clockwork_paused(store_id, paused=paused),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["exceptions", "action"]
+                ):
+                    store_id = parts[2]
+                    action = str(body.get("action") or "").strip()
+                    item_id = str(body.get("item_id") or "").strip()
+                    raw_price = body.get("price_krw")
+                    price_krw = (
+                        int(raw_price)
+                        if raw_price is not None and not isinstance(raw_price, bool)
+                        else None
+                    )
+                    try:
+                        result = daemon.handle_exception_action(
+                            store_id,
+                            item_id=item_id,
+                            action=action,
+                            price_krw=price_krw,
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["pickup", "toggle"]
+                ):
+                    store_id = unquote(parts[2])
+                    channel_code = str(body.get("channel_code") or "").strip()
+                    item_key = str(body.get("item_key") or "").strip()
+                    picked_up = bool(body.get("picked_up", False))
+                    try:
+                        result = daemon.toggle_pickup_mark(
+                            store_id,
+                            channel_code=channel_code,
+                            item_key=item_key,
+                            picked_up=picked_up,
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "scan", "start"]
+                ):
+                    store_id = unquote(parts[2])
+                    mode = str(body.get("mode") or "incremental").strip()
+                    raw_days = body.get("days", 3)
+                    try:
+                        days = int(raw_days)
+                        result = daemon.start_band_scan(store_id, mode=mode, days=days)
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["rotation", "publish", "start"]
+                ):
+                    store_id = unquote(parts[2])
+                    raw_ids = body.get("sku_ids")
+                    sku_ids = list(raw_ids) if isinstance(raw_ids, list) else []
+                    raw_price = body.get("start_price_krw")
+                    try:
+                        start_price = (
+                            int(raw_price)
+                            if raw_price is not None and str(raw_price).strip() != ""
+                            else None
+                        )
+                        result = daemon.start_rotation_publish(
+                            store_id,
+                            sku_ids=sku_ids,
+                            schedule_date=str(body.get("schedule_date") or ""),
+                            start_time=str(body.get("start_time") or "10:00"),
+                            interval_minutes=int(body.get("interval_minutes") or 10),
+                            start_price_krw=start_price,
+                            account_mode=str(body.get("account_mode") or "both"),
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
             def _stream_sse(self) -> None:
@@ -204,4 +496,4 @@ class HubApiServer:
         self._thread = None
 
 
-__all__ = ["HubApiServer"]
+__all__ = ["HubApiServer", "detect_lan_ipv4"]

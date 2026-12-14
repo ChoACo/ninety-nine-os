@@ -1,0 +1,1713 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="99 OS" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <title>Ninety-Nine OS · 모바일 관제</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131926;
+      --surface-2: #192132;
+      --border: #243047;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #f43f5e;
+      --damine: #a78bfa;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      padding-bottom: calc(82px + env(safe-area-inset-bottom));
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 15, 23, 0.94);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 15px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
+    .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.err { background: var(--err); }
+    .store-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 14px 0;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    .store-tab {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .store-tab.active {
+      color: #fff;
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.14);
+    }
+    .store-tab.active.damine {
+      border-color: var(--damine);
+      background: rgba(167, 139, 250, 0.16);
+    }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+    }
+    .card-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      gap: 8px;
+    }
+    .card-title { font-size: 13px; font-weight: 700; color: var(--muted); letter-spacing: -0.2px; }
+    .hero-val { font-size: 26px; font-weight: 800; letter-spacing: -0.5px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .metric {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .metric .lbl { font-size: 11px; color: var(--muted); }
+    .metric .val { font-size: 17px; font-weight: 800; margin-top: 2px; }
+    .metric .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.1); }
+    .badge.warn { color: var(--warn); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
+    .badge.err { color: var(--err); border-color: rgba(244,63,94,0.4); background: rgba(244,63,94,0.1); }
+    .badge.accent { color: var(--accent); border-color: rgba(56,189,248,0.4); background: rgba(56,189,248,0.12); }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      min-height: 40px;
+    }
+    .btn:active { opacity: 0.75; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { padding: 6px 10px; min-height: 32px; font-size: 12px; }
+    .btn-primary { background: rgba(56,189,248,0.16); border-color: var(--accent); color: #e0f2fe; }
+    .btn-warn { background: rgba(245,158,11,0.14); border-color: var(--warn); color: #fef3c7; }
+    .btn-ok { background: rgba(16,185,129,0.14); border-color: var(--ok); color: #d1fae5; }
+    .gear-list, .exc-list, .log-list { display: flex; flex-direction: column; gap: 8px; }
+    .gear-row, .exc-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .gear-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .exc-title { font-weight: 700; font-size: 13px; }
+    .exc-meta { font-size: 12px; color: var(--muted); margin-top: 3px; word-break: break-word; }
+    .exc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .log-row {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 6px 8px;
+      background: var(--surface-2);
+      border-radius: 8px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 7px 6px; border-bottom: 1px solid var(--border); text-align: right; }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+
+    /* Pickup Tab UI */
+    .seg-row { display: flex; gap: 6px; }
+    .seg-btn {
+      flex: 1;
+      padding: 10px 8px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      color: #fff;
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.18);
+    }
+    .pill-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .pill-btn {
+      padding: 7px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .pill-btn.active {
+      color: #fff;
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.2);
+    }
+    .pickup-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      font-size: 13px;
+    }
+    .buyer-group {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      margin-bottom: 12px;
+    }
+    .buyer-group.all-done { opacity: 0.52; }
+    .buyer-group-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 11px 14px;
+      background: rgba(56, 189, 248, 0.08);
+      border-bottom: 1px solid var(--border);
+    }
+    .buyer-name { font-size: 15px; font-weight: 800; color: #e0f2fe; }
+    .buyer-group-body { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+
+    .pickup-list { display: flex; flex-direction: column; gap: 10px; }
+    .pickup-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      display: flex;
+      gap: 12px;
+      align-items: stretch;
+      transition: opacity 0.18s ease;
+    }
+    .pickup-card.done {
+      opacity: 0.44;
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .thumb-wrap {
+      position: relative;
+      width: 118px;
+      min-width: 118px;
+      height: 138px;
+      border-radius: 11px;
+      overflow: hidden;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .thumb-empty { font-size: 11px; color: var(--muted); text-align: center; padding: 8px; }
+    .photo-cnt-badge {
+      position: absolute;
+      right: 6px;
+      bottom: 6px;
+      background: rgba(11, 15, 23, 0.82);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+    .pickup-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .pickup-title {
+      font-size: 14px;
+      font-weight: 800;
+      line-height: 1.3;
+      word-break: keep-all;
+      overflow-wrap: anywhere;
+    }
+    .pickup-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(148, 163, 184, 0.14);
+      color: #cbd5e1;
+    }
+    .tag.sku { color: #7dd3fc; background: rgba(56, 189, 248, 0.14); font-family: ui-monospace, monospace; }
+    .tag.buyer { color: #fde68a; background: rgba(245, 158, 11, 0.16); }
+    .pickup-price-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pickup-price { font-size: 16px; font-weight: 800; color: #34d399; }
+    .pickup-date { font-size: 11px; color: var(--muted); }
+    .pickup-check-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .pickup-check-btn.checked {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: var(--ok);
+      color: #a7f3d0;
+    }
+
+    /* Band Monitor UI (PR-91) */
+    .acct-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .prog-track {
+      width: 100%;
+      height: 10px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .prog-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #38bdf8, #10b981);
+      transition: width 0.25s ease;
+    }
+    .damine-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .damine-box.lockout {
+      border-color: rgba(244, 63, 94, 0.55);
+      background: rgba(244, 63, 94, 0.1);
+    }
+
+    /* Rotation Tab UI (PR-92) */
+    .rot-card.selected {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .field-lbl {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .rot-float-bar {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      bottom: calc(68px + env(safe-area-inset-bottom));
+      z-index: 35;
+      max-width: 736px;
+      margin: 0 auto;
+      background: rgba(19, 25, 38, 0.96);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--accent);
+      border-radius: 14px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      z-index: 30;
+      background: rgba(11, 15, 23, 0.96);
+      backdrop-filter: blur(14px);
+      border-top: 1px solid var(--border);
+      padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+    }
+    .nav-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 7px 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .nav-btn .ico { font-size: 17px; line-height: 1.1; }
+    .nav-btn.active {
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+    }
+
+    /* Photo Lightbox Modal */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(4, 7, 13, 0.96);
+      display: flex;
+      flex-direction: column;
+      padding: calc(12px + env(safe-area-inset-top)) 12px calc(16px + env(safe-area-inset-bottom));
+    }
+    .lightbox-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .lightbox-caption { font-size: 13px; font-weight: 700; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .lightbox-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+      touch-action: pan-y;
+    }
+    .lightbox-stage img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 10px;
+    }
+    .lightbox-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .login-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .login-box {
+      width: 100%;
+      max-width: 360px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .input {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 14px;
+    }
+    .toast {
+      position: fixed;
+      bottom: calc(74px + env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1e293b;
+      border: 1px solid var(--accent);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 90;
+      display: none;
+      max-width: 90vw;
+      text-align: center;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="loginOverlay" class="login-overlay hidden">
+    <div class="login-box">
+      <div style="font-size:18px;font-weight:800;">99 OS 모바일 관제 로그인</div>
+      <div style="font-size:12px;color:var(--muted);">메인 PC OS에 저장된 Bearer 토큰을 한 번만 입력하면 이 기기에 자동 저장됩니다.</div>
+      <input id="tokenInput" class="input" type="password" placeholder="API 토큰 입력" autocomplete="off" />
+      <div id="loginError" style="font-size:12px;color:var(--err);" class="hidden"></div>
+      <button id="loginBtn" class="btn btn-primary">연결하기</button>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span id="sseDot" class="dot"></span>
+      <span>99 OS 모바일</span>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <button id="refreshBtn" class="btn btn-sm">새로고침</button>
+      <button id="logoutBtn" class="btn btn-sm">잠금</button>
+    </div>
+  </header>
+
+  <div id="storeTabs" class="store-tabs"></div>
+
+  <!-- TAB 1: 관제 (Mission Control) -->
+  <main id="viewControl" class="wrap">
+    <section class="card">
+      <div class="card-hd">
+        <span class="card-title" id="monthLabel">이번 달 통합 매출</span>
+        <span class="badge" id="capturedAt">--:--</span>
+      </div>
+      <div class="hero-val" id="combinedRevenue">0원</div>
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="metric">
+          <div class="lbl">숨김 필요</div>
+          <div class="val" id="opsNeedHide">0</div>
+        </div>
+        <div class="metric">
+          <div class="lbl">이중판매 경고</div>
+          <div class="val" id="opsDoubleWarn">0</div>
+        </div>
+        <div class="metric">
+          <div class="lbl">7일 유예 정리</div>
+          <div class="val" id="opsGrace7d">0</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-hd"><span class="card-title">번개장터</span></div>
+        <div style="font-size:18px;font-weight:800;" id="bjRev">0원</div>
+        <div class="sub" id="bjStats" style="font-size:12px;color:var(--muted);margin-top:4px;">활성 0 · 숨김 0 · 미반영 0</div>
+      </div>
+      <div class="card">
+        <div class="card-hd"><span class="card-title">네이버밴드</span></div>
+        <div style="font-size:18px;font-weight:800;" id="bdRev">0원</div>
+        <div class="sub" id="bdStats" style="font-size:12px;color:var(--muted);margin-top:4px;">활성 0 · 예약 0 · 연결 0</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <span class="card-title">자율 톱니바퀴 원격 제어</span>
+        <span class="badge" id="cwStateBadge">대기</span>
+      </div>
+      <div id="cwSummary" style="font-size:12px;color:var(--muted);margin-bottom:10px;">상태 불러오는 중...</div>
+      <div style="display:flex;gap:8px;margin-bottom:10px;">
+        <button id="cwPauseToggleBtn" class="btn btn-warn" style="flex:1;">일시정지</button>
+        <button id="cwRunNextBtn" class="btn btn-primary" style="flex:1;">다음 기어 즉시 실행</button>
+      </div>
+      <div id="gearList" class="gear-list"></div>
+      <div style="margin-top:12px;font-size:12px;font-weight:700;color:var(--muted);">최근 자율 활동</div>
+      <div id="activityList" class="log-list" style="margin-top:6px;"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <span class="card-title">예외 승인함 (<span id="excCount">0</span>)</span>
+        <button id="releaseAllBtn" class="btn btn-sm">미등록 전체 해제</button>
+      </div>
+      <div id="excList" class="exc-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd"><span class="card-title">최근 14일 일별 매출</span></div>
+      <table>
+        <thead>
+          <tr><th>날짜</th><th>번장</th><th>밴드</th><th>합계</th></tr>
+        </thead>
+        <tbody id="dailySalesBody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <!-- TAB 2: 매장 픽업 · 판매완료 (PR-90) -->
+  <main id="viewPickup" class="wrap hidden">
+    <section class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="seg-row">
+        <button id="pickupChBand" class="seg-btn active">밴드 판매완료</button>
+        <button id="pickupChBunjang" class="seg-btn">번장 판매완료</button>
+      </div>
+      <div class="pill-row" id="pickupPeriodRow">
+        <button class="pill-btn" data-period="today">오늘</button>
+        <button class="pill-btn" data-period="3d">최근 3일</button>
+        <button class="pill-btn active" data-period="7d">최근 7일</button>
+        <button class="pill-btn" data-period="month">이번 달</button>
+        <button id="buyerGroupToggle" class="pill-btn active" style="margin-left:auto;">@낙찰자 묶기 ON</button>
+      </div>
+      <input id="pickupSearch" class="input" type="search" placeholder="상품명 · 브랜드 · SKU · @닉네임 검색" />
+      <div class="pickup-summary">
+        <div>
+          <strong id="pickupRemaining">남은 0건</strong>
+          <span style="color:var(--muted);margin-left:6px;" id="pickupDoneMeta">완료 0 / 전체 0건</span>
+        </div>
+        <strong style="color:#34d399;" id="pickupRevenue">0원</strong>
+      </div>
+    </section>
+
+    <section id="pickupContainer"></section>
+  </main>
+
+  <!-- TAB 3: 밴드 현황 관제 (PR-91) -->
+  <main id="viewBand" class="wrap hidden">
+    <section class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card-hd" style="margin-bottom:0;">
+        <span class="card-title">밴드 계정 & 마감 관제</span>
+        <span class="badge" id="bandScanBadge">대기</span>
+      </div>
+      <div id="bandAccountRow" class="acct-row"></div>
+      <div id="damineClosingBox" class="damine-box">
+        <div>
+          <div style="font-size:12px;font-weight:800;" id="damineWindowLabel">마감 상태 확인 중...</div>
+          <div style="font-size:11px;color:var(--muted);" id="damineLastResult">최근 체크포인트 없음</div>
+        </div>
+        <span class="badge" id="damineLockoutBadge">정상</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button id="bandScanQuickBtn" class="btn btn-primary" style="flex:1;">원클릭 밴드 스캔 (3일)</button>
+        <button id="bandScanReconcileBtn" class="btn btn-ok" style="flex:1;">판매확정·숨김 동기화</button>
+      </div>
+      <div id="bandProgressWrap" class="hidden">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span id="bandProgressMsg" style="color:var(--muted);">스캔 준비 중...</span>
+          <strong id="bandProgressPct">0%</strong>
+        </div>
+        <div class="prog-track"><div id="bandProgressFill" class="prog-fill"></div></div>
+      </div>
+    </section>
+
+    <section class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="seg-row">
+        <button id="bandSubActive" class="seg-btn active">게시중 (0)</button>
+        <button id="bandSubScheduled" class="seg-btn">예약 대기 (0)</button>
+        <button id="bandSubSold" class="seg-btn">판매확정 (0)</button>
+      </div>
+      <div id="bandListContainer" class="pickup-list"></div>
+    </section>
+  </main>
+
+  <!-- TAB 4: 번장 → 밴드 로테이션 (PR-92) -->
+  <main id="viewRotation" class="wrap hidden" style="padding-bottom:76px;">
+    <section class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card-hd" style="margin-bottom:0;">
+        <span class="card-title">밴드 예약 발행 설정</span>
+        <span class="badge" id="rotJobBadge">대기</span>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field-lbl" for="rotDate">예약 날짜</label>
+          <input id="rotDate" class="input" type="date" style="padding:8px 10px;" />
+        </div>
+        <div>
+          <label class="field-lbl" for="rotTime">시작 시각</label>
+          <input id="rotTime" class="input" type="time" value="10:00" style="padding:8px 10px;" />
+        </div>
+        <div>
+          <label class="field-lbl" for="rotInterval">시간 간격</label>
+          <select id="rotInterval" class="input" style="padding:8px 10px;">
+            <option value="10" selected>10분 간격</option>
+            <option value="20">20분 간격</option>
+            <option value="30">30분 간격</option>
+            <option value="60">60분 간격</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-lbl" for="rotAccount">밴드 계정</label>
+          <select id="rotAccount" class="input" style="padding:8px 10px;">
+            <option value="both" selected>계정 1+2 교차</option>
+            <option value="default">계정 1만</option>
+            <option value="slot2">계정 2만</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label class="field-lbl" for="rotStartPrice">일괄 시작가 (비워두면 상품별 AI 추천가 사용)</label>
+        <input id="rotStartPrice" class="input" type="number" step="1000" min="0" placeholder="예: 10000 (미입력 시 추천가)" style="padding:8px 10px;" />
+      </div>
+      <div id="rotProgressWrap" class="hidden">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span id="rotProgressMsg" style="color:var(--muted);">예약 발행 준비 중...</span>
+          <strong id="rotProgressPct">0%</strong>
+        </div>
+        <div class="prog-track"><div id="rotProgressFill" class="prog-fill"></div></div>
+      </div>
+    </section>
+
+    <section class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="pill-row" id="rotSortRow">
+        <button class="pill-btn active" data-sort="ai">AI 추천순</button>
+        <button class="pill-btn" data-sort="age">체류 경과일순</button>
+        <button class="pill-btn" data-sort="price_asc">낮은 가격순</button>
+        <button id="rotSelectTopBtn" class="pill-btn" style="margin-left:auto;">상위 10개 선택</button>
+        <button id="rotClearSelBtn" class="pill-btn">해제</button>
+      </div>
+      <input id="rotSearch" class="input" type="search" placeholder="번장 판매중 상품명 · 브랜드 · SKU 검색" />
+      <div class="pickup-summary">
+        <strong id="rotTotalMeta">대상 0건</strong>
+        <span style="color:var(--accent);font-weight:700;" id="rotSelectedMeta">선택 0건</span>
+      </div>
+      <div id="rotListContainer" class="pickup-list"></div>
+    </section>
+  </main>
+
+  <div id="rotFloatBar" class="rot-float-bar hidden">
+    <div>
+      <div style="font-size:13px;font-weight:800;" id="rotFloatCount">0건 선택됨</div>
+      <div style="font-size:11px;color:var(--muted);">PC/허브 Chrome CDP 예약 등록</div>
+    </div>
+    <button id="rotPublishBtn" class="btn btn-primary">밴드 예약 발행 실행</button>
+  </div>
+
+  <!-- Photo Lightbox Modal -->
+  <div id="lightbox" class="lightbox hidden">
+    <div class="lightbox-top">
+      <div id="lbCaption" class="lightbox-caption">상품 사진</div>
+      <button id="lbCloseBtn" class="btn btn-sm">닫기</button>
+    </div>
+    <div id="lbStage" class="lightbox-stage">
+      <img id="lbImg" src="" alt="원본 사진" />
+    </div>
+    <div class="lightbox-nav">
+      <button id="lbPrevBtn" class="btn btn-sm" style="min-width:80px;">◀ 이전</button>
+      <span id="lbCounter" class="badge">1 / 1</span>
+      <button id="lbNextBtn" class="btn btn-sm" style="min-width:80px;">다음 ▶</button>
+    </div>
+  </div>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="control"><span class="ico">📡</span><span>관제</span></button>
+    <button class="nav-btn" data-tab="pickup"><span class="ico">🛍️</span><span>매장 픽업</span></button>
+    <button class="nav-btn" data-tab="band"><span class="ico">📢</span><span>밴드</span></button>
+    <button class="nav-btn" data-tab="rotation"><span class="ico">🔄</span><span>로테이션</span></button>
+  </nav>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const TOKEN_KEY = "nnos_mobile_api_token";
+    const STORE_NAMES = { ninety_nine: "나인티나인", damine: "다미네옷가게" };
+    let apiToken = "";
+    let stores = [];
+    let currentStore = "ninety_nine";
+    let activeTab = "control";
+    let cwPaused = false;
+    let sseSource = null;
+
+    // Pickup tab state
+    let pickupChannel = "band";
+    let pickupPeriod = "7d";
+    let pickupGroupByBuyer = true;
+    let pickupData = null;
+
+    // Band Monitor tab state (PR-91)
+    let bandSubTab = "active";
+    let bandData = null;
+
+    // Rotation tab state (PR-92)
+    let rotSort = "ai";
+    let rotData = null;
+    let rotSelectedIds = new Set();
+
+    // Lightbox state
+    let lbPhotos = [];
+    let lbIndex = 0;
+    let lbTouchStartX = 0;
+
+    const $ = (id) => document.getElementById(id);
+    const fmtKrw = (v) => `${Number(v || 0).toLocaleString("ko-KR")}원`;
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function withTokenUrl(url) {
+      if (!url) return "";
+      if (url.startsWith("http://") || url.startsWith("https://")) return url;
+      if (!apiToken) return url;
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}token=${encodeURIComponent(apiToken)}`;
+    }
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    }
+
+    function captureUrlToken() {
+      const params = new URLSearchParams(window.location.search);
+      const t = (params.get("token") || "").trim();
+      if (t) {
+        localStorage.setItem(TOKEN_KEY, t);
+        params.delete("token");
+        const clean = params.toString();
+        history.replaceState({}, "", window.location.pathname + (clean ? `?${clean}` : ""));
+      }
+      apiToken = (localStorage.getItem(TOKEN_KEY) || "").trim();
+    }
+
+    async function apiFetch(path, options = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+      if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
+      const res = await fetch(path, Object.assign({}, options, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        openLogin("인증 토큰이 만료되었거나 올바르지 않습니다.");
+        throw new Error("Unauthorized");
+      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function openLogin(errText = "") {
+      if (sseSource) { sseSource.close(); sseSource = null; }
+      $("sseDot").className = "dot err";
+      $("loginOverlay").classList.remove("hidden");
+      if (errText) {
+        $("loginError").textContent = errText;
+        $("loginError").classList.remove("hidden");
+      } else {
+        $("loginError").classList.add("hidden");
+      }
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      ["control", "pickup", "band", "rotation"].forEach((t) => {
+        const el = $(`view${t.charAt(0).toUpperCase() + t.slice(1)}`);
+        if (el) el.classList.toggle("hidden", t !== tab);
+      });
+      document.querySelectorAll(".nav-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tab);
+      });
+      if (tab === "control") loadStoreData().catch(() => {});
+      if (tab === "pickup") loadPickupData().catch((e) => showToast(`픽업 로드 실패: ${e.message}`));
+      if (tab === "band") loadBandData().catch((e) => showToast(`밴드 현황 로드 실패: ${e.message}`));
+      if (tab === "rotation") loadRotationData().catch((e) => showToast(`로테이션 로드 실패: ${e.message}`));
+      updateRotFloatBar();
+    }
+
+    function renderStoreTabs() {
+      const box = $("storeTabs");
+      box.innerHTML = "";
+      stores.forEach((sid) => {
+        const btn = document.createElement("button");
+        btn.className = "store-tab" + (sid === currentStore ? " active" : "") + (sid === "damine" ? " damine" : "");
+        btn.textContent = STORE_NAMES[sid] || sid;
+        btn.onclick = () => {
+          currentStore = sid;
+          renderStoreTabs();
+          if (activeTab === "pickup") loadPickupData().catch(() => {});
+          else if (activeTab === "band") loadBandData().catch(() => {});
+          else if (activeTab === "rotation") { rotSelectedIds.clear(); loadRotationData().catch(() => {}); }
+          else loadStoreData().catch(() => {});
+        };
+        box.appendChild(btn);
+      });
+    }
+
+    async function loadStoreData() {
+      const [mc, exc] = await Promise.all([
+        apiFetch(`/api/stores/${currentStore}/mission-control`),
+        apiFetch(`/api/stores/${currentStore}/exceptions`),
+      ]);
+
+      $("monthLabel").textContent = `${mc.month || ""}월 통합 매출`;
+      $("capturedAt").textContent = (mc.captured_at || "").slice(11, 19) || "--:--";
+      $("combinedRevenue").textContent = fmtKrw(mc.combined_month_revenue_krw);
+
+      const ops = mc.ops_health || {};
+      $("opsNeedHide").textContent = ops.need_hide_count || 0;
+      $("opsDoubleWarn").textContent = ops.double_sale_warning_count || 0;
+      $("opsGrace7d").textContent = ops.grace_7d_ready_count || 0;
+
+      const bj = mc.bunjang || {};
+      $("bjRev").textContent = `${fmtKrw(bj.sold_30d_revenue_krw)} (${bj.sold_30d_count || 0}건)`;
+      $("bjStats").textContent = `활성 ${bj.active_count || 0} · 숨김 ${bj.hidden_or_reserved_count || 0} · 미반영 ${bj.dirty_or_linked_count || 0}`;
+
+      const bd = mc.band || {};
+      $("bdRev").textContent = `${fmtKrw(bd.sold_30d_revenue_krw)} (${bd.sold_30d_count || 0}건)`;
+      $("bdStats").textContent = `활성 ${bd.active_count || 0} · 예약 ${bd.hidden_or_reserved_count || 0} · 연결 ${bd.dirty_or_linked_count || 0}`;
+
+      const cw = mc.clockwork || {};
+      const tel = cw.telemetry || {};
+      const st = String(tel.state || "IDLE").toUpperCase();
+      cwPaused = st === "PAUSED" || Boolean(tel.paused);
+      const badge = $("cwStateBadge");
+      badge.textContent = st;
+      badge.className = "badge " + (st === "LOCKOUT" ? "err" : st === "PAUSED" ? "warn" : "ok");
+      $("cwSummary").textContent = tel.active_label || tel.last_summary || "자율 엔진 대기 중";
+      $("cwPauseToggleBtn").textContent = cwPaused ? "자율 엔진 재개" : "자율 엔진 일시정지";
+      $("cwPauseToggleBtn").className = "btn " + (cwPaused ? "btn-ok" : "btn-warn");
+
+      const gearList = $("gearList");
+      gearList.innerHTML = "";
+      (cw.gears || []).forEach((g) => {
+        const row = document.createElement("div");
+        row.className = "gear-row";
+        row.innerHTML = `<div><div style="font-weight:700;font-size:13px;">${escapeHtml(g.label)}</div><div style="font-size:11px;color:var(--muted);">${escapeHtml(g.channel_scope)} · ${Math.round((g.interval_sec || 0) / 60)}분 주기</div></div>`;
+        const b = document.createElement("button");
+        b.className = "btn btn-sm btn-primary";
+        b.textContent = "실행";
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            const r = await apiFetch(`/api/stores/${currentStore}/clockwork/run`, {
+              method: "POST",
+              body: JSON.stringify({ gear_id: g.gear_id }),
+            });
+            showToast(`${g.label}: ${r.status || "OK"}`);
+            await loadStoreData();
+          } catch (e) {
+            showToast(`실패: ${e.message}`);
+          } finally {
+            b.disabled = false;
+          }
+        };
+        row.appendChild(b);
+        gearList.appendChild(row);
+      });
+
+      const actList = $("activityList");
+      actList.innerHTML = "";
+      const acts = (cw.recent_activity || []).slice(0, 8);
+      if (!acts.length) {
+        actList.innerHTML = `<div class="log-row"><span>최근 실행 이력이 없습니다.</span></div>`;
+      } else {
+        acts.forEach((a) => {
+          const row = document.createElement("div");
+          row.className = "log-row";
+          row.innerHTML = `<span>${escapeHtml(a.label || a.gear_id || "")} · ${escapeHtml(a.summary || a.detail || a.status || "")}</span><span>${escapeHtml((a.finished_at || "").slice(11, 19))}</span>`;
+          actList.appendChild(row);
+        });
+      }
+
+      $("excCount").textContent = exc.count || 0;
+      const excList = $("excList");
+      excList.innerHTML = "";
+      const items = exc.items || [];
+      if (!items.length) {
+        excList.innerHTML = `<div style="font-size:12px;color:var(--muted);padding:6px 0;">처리할 예외 항목이 없습니다.</div>`;
+      } else {
+        items.forEach((it) => {
+          const card = document.createElement("div");
+          card.className = "exc-item";
+          card.innerHTML = `<div class="exc-title">${escapeHtml(it.title || it.sku_code)}</div><div class="exc-meta">${escapeHtml(it.error_reason || it.evidence || it.kind)}</div>`;
+          const actions = document.createElement("div");
+          actions.className = "exc-actions";
+          if (it.reconcile_required) {
+            actions.appendChild(makeExcBtn("출고 보류 해제", "btn-ok", it.item_id, "release_unlisted"));
+          }
+          if (it.job_id) {
+            actions.appendChild(makeExcBtn("재시도", "btn-primary", it.item_id, "requeue"));
+          }
+          if (it.price_krw != null && (it.kind === "bid" || it.kind === "listing")) {
+            actions.appendChild(makeExcBtn(`판매확정 (${fmtKrw(it.price_krw)})`, "btn-warn", it.item_id, "confirm_sold", it.price_krw));
+          }
+          card.appendChild(actions);
+          excList.appendChild(card);
+        });
+      }
+
+      const tbody = $("dailySalesBody");
+      tbody.innerHTML = "";
+      (mc.daily_sales_14d || []).slice(0, 14).forEach((d) => {
+        const tr = document.createElement("tr");
+        const totRev = (d.bunjang_revenue_krw || 0) + (d.band_revenue_krw || 0) + (d.other_revenue_krw || 0);
+        const totCnt = (d.bunjang_count || 0) + (d.band_count || 0) + (d.other_count || 0);
+        tr.innerHTML = `<td>${escapeHtml((d.sale_date || "").slice(5))}</td><td>${fmtKrw(d.bunjang_revenue_krw)}</td><td>${fmtKrw(d.band_revenue_krw)}</td><td><b>${fmtKrw(totRev)}</b> (${totCnt})</td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function makeExcBtn(label, cls, itemId, action, priceKrw = null) {
+      const b = document.createElement("button");
+      b.className = `btn btn-sm ${cls}`;
+      b.textContent = label;
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const body = { item_id: itemId, action };
+          if (priceKrw !== null) body.price_krw = priceKrw;
+          const r = await apiFetch(`/api/stores/${currentStore}/exceptions/action`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          showToast(r.detail || "처리 완료");
+          await loadStoreData();
+        } catch (e) {
+          showToast(`실패: ${e.message}`);
+        } finally {
+          b.disabled = false;
+        }
+      };
+      return b;
+    }
+
+    // ---- Pickup Tab Logic (PR-90) ----
+    async function loadPickupData() {
+      $("pickupChBand").classList.toggle("active", pickupChannel === "band");
+      $("pickupChBunjang").classList.toggle("active", pickupChannel === "bunjang");
+      $("buyerGroupToggle").classList.toggle("hidden", pickupChannel !== "band");
+      $("buyerGroupToggle").classList.toggle("active", pickupGroupByBuyer);
+      $("buyerGroupToggle").textContent = pickupGroupByBuyer ? "@낙찰자 묶기 ON" : "@낙찰자 묶기 OFF";
+
+      document.querySelectorAll("#pickupPeriodRow .pill-btn[data-period]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.period === pickupPeriod);
+      });
+
+      const qs = new URLSearchParams({ channel: pickupChannel, period: pickupPeriod });
+      pickupData = await apiFetch(`/api/stores/${currentStore}/pickup/sold?${qs.toString()}`);
+      renderPickupList();
+    }
+
+    function matchesSearch(item, q) {
+      if (!q) return true;
+      const hay = [item.title, item.brand, item.size, item.sku_code, item.buyer_nickname]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    }
+
+    function buildPickupCard(item) {
+      const card = document.createElement("div");
+      card.className = "pickup-card" + (item.picked_up ? " done" : "");
+
+      const thumb = document.createElement("div");
+      thumb.className = "thumb-wrap";
+      const photos = item.photos || [];
+      if (item.thumbnail_url) {
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.src = withTokenUrl(item.thumbnail_url);
+        img.alt = item.title || "상품 사진";
+        thumb.appendChild(img);
+        if (photos.length > 1) {
+          const cnt = document.createElement("span");
+          cnt.className = "photo-cnt-badge";
+          cnt.textContent = `+${photos.length - 1}`;
+          thumb.appendChild(cnt);
+        }
+        thumb.onclick = () => openLightbox(photos, `${item.sku_code ? `[${item.sku_code}] ` : ""}${item.title || ""}`);
+      } else {
+        thumb.innerHTML = `<div class="thumb-empty">사진 없음</div>`;
+      }
+
+      const info = document.createElement("div");
+      info.className = "pickup-info";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "pickup-title";
+      titleEl.textContent = item.title || "상품명 미상";
+
+      const tags = document.createElement("div");
+      tags.className = "pickup-tags";
+      if (item.brand) tags.innerHTML += `<span class="tag">${escapeHtml(item.brand)}</span>`;
+      if (item.size) tags.innerHTML += `<span class="tag">${escapeHtml(item.size)}</span>`;
+      if (item.sku_code) tags.innerHTML += `<span class="tag sku">${escapeHtml(item.sku_code)}</span>`;
+      if (item.buyer_nickname && !(pickupChannel === "band" && pickupGroupByBuyer)) {
+        tags.innerHTML += `<span class="tag buyer">@${escapeHtml(item.buyer_nickname)}</span>`;
+      }
+
+      const priceRow = document.createElement("div");
+      priceRow.className = "pickup-price-row";
+      const soldDateDisp = (item.sold_at || "").replace("T", " ").slice(0, 16);
+      priceRow.innerHTML = `<span class="pickup-price">${fmtKrw(item.sold_price_krw)}</span><span class="pickup-date">${escapeHtml(soldDateDisp)}</span>`;
+
+      const checkBtn = document.createElement("button");
+      checkBtn.className = "pickup-check-btn" + (item.picked_up ? " checked" : "");
+      checkBtn.textContent = item.picked_up ? "✓ 픽업 완료됨 (눌러서 취소)" : "☐ 찾음 / 픽업 완료";
+      checkBtn.onclick = async () => {
+        checkBtn.disabled = true;
+        try {
+          await apiFetch(`/api/stores/${currentStore}/pickup/toggle`, {
+            method: "POST",
+            body: JSON.stringify({
+              channel_code: item.channel_code,
+              item_key: item.item_key,
+              picked_up: !item.picked_up,
+            }),
+          });
+          await loadPickupData();
+        } catch (e) {
+          showToast(`체크 저장 실패: ${e.message}`);
+          checkBtn.disabled = false;
+        }
+      };
+
+      info.appendChild(titleEl);
+      info.appendChild(tags);
+      info.appendChild(priceRow);
+      info.appendChild(checkBtn);
+
+      card.appendChild(thumb);
+      card.appendChild(info);
+      return card;
+    }
+
+    function renderPickupList() {
+      const container = $("pickupContainer");
+      container.innerHTML = "";
+      if (!pickupData) return;
+
+      const q = ($("pickupSearch").value || "").trim().toLowerCase();
+      const filteredItems = (pickupData.items || []).filter((it) => matchesSearch(it, q));
+      const rem = filteredItems.filter((it) => !it.picked_up).length;
+      const done = filteredItems.length - rem;
+      const rev = filteredItems.reduce((acc, it) => acc + Number(it.sold_price_krw || 0), 0);
+
+      $("pickupRemaining").textContent = `남은 ${rem}건`;
+      $("pickupDoneMeta").textContent = `완료 ${done} / 전체 ${filteredItems.length}건`;
+      $("pickupRevenue").textContent = fmtKrw(rev);
+
+      if (!filteredItems.length) {
+        container.innerHTML = `<div class="card" style="text-align:center;color:var(--muted);padding:28px 14px;">해당 기간에 표시할 판매완료 상품이 없습니다.</div>`;
+        return;
+      }
+
+      if (pickupChannel === "band" && pickupGroupByBuyer) {
+        const groups = pickupData.buyer_groups || [];
+        let rendered = 0;
+        groups.forEach((g) => {
+          const gItems = (g.items || []).filter((it) => matchesSearch(it, q));
+          if (!gItems.length) return;
+          rendered += 1;
+          const gRem = gItems.filter((it) => !it.picked_up).length;
+          const gSub = gItems.reduce((acc, it) => acc + Number(it.sold_price_krw || 0), 0);
+
+          const box = document.createElement("div");
+          box.className = "buyer-group" + (gRem === 0 ? " all-done" : "");
+          const hd = document.createElement("div");
+          hd.className = "buyer-group-hd";
+          hd.innerHTML = `
+            <div>
+              <span class="buyer-name">@${escapeHtml(g.buyer_nickname)}</span>
+              <span class="badge ${gRem === 0 ? "ok" : "warn"}" style="margin-left:6px;">${gItems.length}건 · 남은 ${gRem}건</span>
+            </div>
+            <strong style="color:#34d399;font-size:14px;">${fmtKrw(gSub)}</strong>
+          `;
+          const body = document.createElement("div");
+          body.className = "buyer-group-body";
+          gItems.forEach((it) => body.appendChild(buildPickupCard(it)));
+          box.appendChild(hd);
+          box.appendChild(body);
+          container.appendChild(box);
+        });
+        if (!rendered) {
+          container.innerHTML = `<div class="card" style="text-align:center;color:var(--muted);padding:24px;">검색 결과가 없습니다.</div>`;
+        }
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "pickup-list";
+      filteredItems.forEach((it) => list.appendChild(buildPickupCard(it)));
+      container.appendChild(list);
+    }
+
+    // ---- Band Monitor Logic (PR-91) ----
+    function renderBandScanJob(job) {
+      const j = job || {};
+      const st = String(j.status || "IDLE").toUpperCase();
+      const badge = $("bandScanBadge");
+      badge.textContent = st === "RUNNING" ? `스캔 중 ${j.progress_pct || 0}%` : st;
+      badge.className = "badge " + (st === "RUNNING" ? "accent" : st === "COMPLETED" ? "ok" : st === "FAILED" || st === "SKIPPED_LOCKOUT" ? "err" : "");
+      const running = st === "RUNNING";
+      $("bandScanQuickBtn").disabled = running;
+      $("bandScanReconcileBtn").disabled = running;
+      const showBar = running || st === "COMPLETED" || st === "FAILED" || st === "SKIPPED_LOCKOUT";
+      $("bandProgressWrap").classList.toggle("hidden", !showBar);
+      if (showBar) {
+        const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+        $("bandProgressPct").textContent = `${pct}%`;
+        $("bandProgressFill").style.width = `${pct}%`;
+        $("bandProgressMsg").textContent = j.message || j.result_summary || j.error || "";
+      }
+    }
+
+    async function loadBandData() {
+      bandData = await apiFetch(`/api/stores/${currentStore}/band/overview`);
+      const accts = bandData.accounts || [];
+      const acctRow = $("bandAccountRow");
+      acctRow.innerHTML = "";
+      accts.forEach((a) => {
+        const b = document.createElement("span");
+        b.className = "badge " + (a.connected ? "ok" : "warn");
+        b.textContent = `${a.label}: ${a.status}`;
+        acctRow.appendChild(b);
+      });
+
+      const dm = bandData.damine_closing || {};
+      $("damineWindowLabel").textContent = dm.window_label || "마감 상태 확인";
+      $("damineLastResult").textContent = dm.last_succeeded_at
+        ? `최근 완료: ${dm.last_succeeded_at.replace("T", " ").slice(0, 16)} (${dm.last_status || "OK"})`
+        : `상태: ${dm.last_status || "IDLE"}`;
+      $("damineClosingBox").classList.toggle("lockout", Boolean(dm.lockout_active));
+      const lockBadge = $("damineLockoutBadge");
+      lockBadge.textContent = dm.lockout_active ? "락아웃 보호" : (dm.is_damine ? "정상 대기" : "상시");
+      lockBadge.className = "badge " + (dm.lockout_active ? "err" : "ok");
+
+      renderBandScanJob(bandData.scan_job);
+
+      const c = bandData.counts || {};
+      $("bandSubActive").textContent = `게시중 (${c.active || 0})`;
+      $("bandSubScheduled").textContent = `예약 대기 (${c.scheduled || 0})`;
+      $("bandSubSold").textContent = `판매확정 (${c.sold_14d || 0})`;
+      renderBandList();
+    }
+
+    function renderBandList() {
+      $("bandSubActive").classList.toggle("active", bandSubTab === "active");
+      $("bandSubScheduled").classList.toggle("active", bandSubTab === "scheduled");
+      $("bandSubSold").classList.toggle("active", bandSubTab === "sold");
+
+      const container = $("bandListContainer");
+      container.innerHTML = "";
+      if (!bandData) return;
+
+      const list = bandSubTab === "active"
+        ? (bandData.active_posts || [])
+        : bandSubTab === "scheduled"
+          ? (bandData.scheduled_queue || [])
+          : (bandData.sold_posts || []);
+
+      if (!list.length) {
+        container.innerHTML = `<div style="text-align:center;color:var(--muted);padding:20px 8px;">표시할 항목이 없습니다.</div>`;
+        return;
+      }
+
+      list.forEach((it) => {
+        const card = document.createElement("div");
+        card.className = "pickup-card";
+
+        const thumb = document.createElement("div");
+        thumb.className = "thumb-wrap";
+        const photos = it.photos || [];
+        if (it.thumbnail_url) {
+          const img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = withTokenUrl(it.thumbnail_url);
+          img.alt = it.title || "밴드 사진";
+          thumb.appendChild(img);
+          if (photos.length > 1) {
+            const cnt = document.createElement("span");
+            cnt.className = "photo-cnt-badge";
+            cnt.textContent = `+${photos.length - 1}`;
+            thumb.appendChild(cnt);
+          }
+          thumb.onclick = () => openLightbox(photos, it.title || "밴드 사진");
+        } else {
+          thumb.innerHTML = `<div class="thumb-empty">사진 없음</div>`;
+        }
+
+        const info = document.createElement("div");
+        info.className = "pickup-info";
+        const priceVal = bandSubTab === "sold"
+          ? it.sold_price_krw
+          : bandSubTab === "scheduled"
+            ? it.listed_price_krw
+            : it.list_price_krw;
+        const tsRaw = bandSubTab === "sold"
+          ? it.sold_at
+          : bandSubTab === "scheduled"
+            ? it.scheduled_at
+            : it.posted_at;
+        const tsDisp = (tsRaw || "").replace("T", " ").slice(0, 16);
+
+        let extraTags = "";
+        if (it.brand) extraTags += `<span class="tag">${escapeHtml(it.brand)}</span>`;
+        if (it.size) extraTags += `<span class="tag">${escapeHtml(it.size)}</span>`;
+        if (it.sku_code) extraTags += `<span class="tag sku">${escapeHtml(it.sku_code)}</span>`;
+        if (bandSubTab === "active") {
+          extraTags += `<span class="tag buyer">댓글 ${it.comment_count || 0}</span>`;
+          if (it.post_status && it.post_status !== "ACTIVE") {
+            extraTags += `<span class="tag">${escapeHtml(it.post_status)}</span>`;
+          }
+        } else if (bandSubTab === "scheduled") {
+          extraTags += `<span class="tag buyer">예약 ${escapeHtml(tsDisp || "대기")}</span>`;
+        } else if (it.buyer_nickname) {
+          extraTags += `<span class="tag buyer">@${escapeHtml(it.buyer_nickname)}</span>`;
+        }
+
+        const linkHtml = it.post_url
+          ? `<a href="${escapeHtml(it.post_url)}" target="_blank" rel="noopener" class="btn btn-sm" style="text-align:center;text-decoration:none;">밴드 글 열기</a>`
+          : "";
+
+        info.innerHTML = `
+          <div class="pickup-title">${escapeHtml(it.title || "상품명 미상")}</div>
+          <div class="pickup-tags">${extraTags}</div>
+          <div class="pickup-price-row">
+            <span class="pickup-price">${fmtKrw(priceVal)}</span>
+            <span class="pickup-date">${escapeHtml(tsDisp)}</span>
+          </div>
+          ${linkHtml}
+        `;
+        card.appendChild(thumb);
+        card.appendChild(info);
+        container.appendChild(card);
+      });
+    }
+
+    async function triggerBandScan(mode) {
+      try {
+        const res = await apiFetch(`/api/stores/${currentStore}/band/scan/start`, {
+          method: "POST",
+          body: JSON.stringify({ mode, days: 3 }),
+        });
+        renderBandScanJob(res);
+        showToast(res.message || "밴드 스캔 시작");
+      } catch (e) {
+        showToast(`스캔 시작 실패: ${e.message}`);
+      }
+    }
+
+    // ---- Rotation Tab Logic (PR-92) ----
+    function renderRotationJob(job) {
+      const j = job || {};
+      const st = String(j.status || "IDLE").toUpperCase();
+      const badge = $("rotJobBadge");
+      badge.textContent = st === "RUNNING" ? `발행 중 ${j.progress_pct || 0}%` : st;
+      badge.className = "badge " + (st === "RUNNING" ? "accent" : st === "COMPLETED" ? "ok" : st === "FAILED" || st === "SKIPPED_LOCKOUT" ? "err" : "");
+      const running = st === "RUNNING";
+      $("rotPublishBtn").disabled = running;
+      const showBar = running || st === "COMPLETED" || st === "FAILED" || st === "SKIPPED_LOCKOUT";
+      $("rotProgressWrap").classList.toggle("hidden", !showBar);
+      if (showBar) {
+        const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+        $("rotProgressPct").textContent = `${pct}%`;
+        $("rotProgressFill").style.width = `${pct}%`;
+        $("rotProgressMsg").textContent = j.message || j.result_summary || j.error || "";
+      }
+    }
+
+    function updateRotFloatBar() {
+      const cnt = rotSelectedIds.size;
+      $("rotSelectedMeta").textContent = `선택 ${cnt}건`;
+      $("rotFloatCount").textContent = `${cnt}건 선택됨`;
+      const visible = activeTab === "rotation" && cnt > 0;
+      $("rotFloatBar").classList.toggle("hidden", !visible);
+    }
+
+    async function loadRotationData() {
+      document.querySelectorAll("#rotSortRow .pill-btn[data-sort]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.sort === rotSort);
+      });
+      const q = ($("rotSearch").value || "").trim();
+      const qs = new URLSearchParams({ sort: rotSort, limit: "80" });
+      if (q) qs.set("q", q);
+      rotData = await apiFetch(`/api/stores/${currentStore}/rotation/candidates?${qs.toString()}`);
+      if (!$("rotDate").value && rotData.defaults && rotData.defaults.schedule_date) {
+        $("rotDate").value = rotData.defaults.schedule_date;
+      }
+      renderRotationJob(rotData.publish_job);
+      renderRotationList();
+    }
+
+    function renderRotationList() {
+      const container = $("rotListContainer");
+      container.innerHTML = "";
+      if (!rotData) return;
+      const items = rotData.items || [];
+      $("rotTotalMeta").textContent = `번장 판매중 대상 ${rotData.total_count || items.length}건`;
+      updateRotFloatBar();
+
+      if (!items.length) {
+        container.innerHTML = `<div style="text-align:center;color:var(--muted);padding:20px 8px;">밴드로 넘길 번장 판매중 상품이 없습니다.</div>`;
+        return;
+      }
+
+      items.forEach((it) => {
+        const selected = rotSelectedIds.has(it.sku_id);
+        const card = document.createElement("div");
+        card.className = "pickup-card rot-card" + (selected ? " selected" : "");
+
+        const thumb = document.createElement("div");
+        thumb.className = "thumb-wrap";
+        const photos = it.photos || [];
+        if (it.thumbnail_url) {
+          const img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = withTokenUrl(it.thumbnail_url);
+          img.alt = it.title || "상품 사진";
+          thumb.appendChild(img);
+          if (photos.length > 1) {
+            const cnt = document.createElement("span");
+            cnt.className = "photo-cnt-badge";
+            cnt.textContent = `+${photos.length - 1}`;
+            thumb.appendChild(cnt);
+          }
+          thumb.onclick = (e) => {
+            e.stopPropagation();
+            openLightbox(photos, `${it.sku_code ? `[${it.sku_code}] ` : ""}${it.title || ""}`);
+          };
+        } else {
+          thumb.innerHTML = `<div class="thumb-empty">사진 없음</div>`;
+        }
+
+        const info = document.createElement("div");
+        info.className = "pickup-info";
+        info.innerHTML = `
+          <div class="pickup-title">${escapeHtml(it.title || "상품명 미상")}</div>
+          <div class="pickup-tags">
+            ${it.brand ? `<span class="tag">${escapeHtml(it.brand)}</span>` : ""}
+            ${it.size ? `<span class="tag">${escapeHtml(it.size)}</span>` : ""}
+            ${it.sku_code ? `<span class="tag sku">${escapeHtml(it.sku_code)}</span>` : ""}
+            <span class="tag buyer">체류 ${it.age_days || 0}일 · AI ${it.ai_recommend_score || 0}점</span>
+          </div>
+          <div style="font-size:11px;color:var(--muted);">${escapeHtml(it.ai_reason || "")}</div>
+          <div class="pickup-price-row">
+            <span style="font-size:12px;color:var(--muted);">번장 ${fmtKrw(it.current_price_krw)}</span>
+            <span class="pickup-price">추천 ${fmtKrw(it.suggested_band_price_krw)}</span>
+          </div>
+        `;
+
+        const selBtn = document.createElement("button");
+        selBtn.className = "pickup-check-btn" + (selected ? " checked" : "");
+        selBtn.textContent = selected ? "✓ 로테이션 선택됨" : "☐ 밴드 넘기기 선택";
+        selBtn.onclick = () => {
+          if (rotSelectedIds.has(it.sku_id)) rotSelectedIds.delete(it.sku_id);
+          else rotSelectedIds.add(it.sku_id);
+          renderRotationList();
+        };
+        info.appendChild(selBtn);
+
+        card.appendChild(thumb);
+        card.appendChild(info);
+        container.appendChild(card);
+      });
+    }
+
+    async function triggerRotationPublish() {
+      const skuIds = Array.from(rotSelectedIds);
+      if (!skuIds.length) {
+        showToast("먼저 상품을 1개 이상 선택해 주세요.");
+        return;
+      }
+      const rawPrice = ($("rotStartPrice").value || "").trim();
+      const body = {
+        sku_ids: skuIds,
+        schedule_date: ($("rotDate").value || "").trim(),
+        start_time: ($("rotTime").value || "10:00").trim(),
+        interval_minutes: Number($("rotInterval").value || 10),
+        account_mode: ($("rotAccount").value || "both").trim(),
+      };
+      if (rawPrice) body.start_price_krw = Number(rawPrice);
+
+      try {
+        const res = await apiFetch(`/api/stores/${currentStore}/rotation/publish/start`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+        renderRotationJob(res);
+        showToast(res.message || "밴드 예약 발행 시작");
+      } catch (e) {
+        showToast(`예약 발행 실패: ${e.message}`);
+      }
+    }
+
+    // ---- Lightbox Modal ----
+    function openLightbox(photos, caption) {
+      if (!photos || !photos.length) return;
+      lbPhotos = photos;
+      lbIndex = 0;
+      $("lbCaption").textContent = caption || "원본 사진";
+      $("lightbox").classList.remove("hidden");
+      renderLightboxSlide();
+    }
+
+    function renderLightboxSlide() {
+      const cur = lbPhotos[lbIndex];
+      if (!cur) return;
+      $("lbImg").src = withTokenUrl(cur.orig_url || cur.thumb_url);
+      $("lbCounter").textContent = `${lbIndex + 1} / ${lbPhotos.length}`;
+      $("lbPrevBtn").disabled = lbPhotos.length <= 1;
+      $("lbNextBtn").disabled = lbPhotos.length <= 1;
+    }
+
+    function stepLightbox(delta) {
+      if (lbPhotos.length <= 1) return;
+      lbIndex = (lbIndex + delta + lbPhotos.length) % lbPhotos.length;
+      renderLightboxSlide();
+    }
+
+    $("lbCloseBtn").onclick = () => $("lightbox").classList.add("hidden");
+    $("lbPrevBtn").onclick = () => stepLightbox(-1);
+    $("lbNextBtn").onclick = () => stepLightbox(1);
+    $("lbStage").addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length === 1) lbTouchStartX = e.touches[0].clientX;
+    }, { passive: true });
+    $("lbStage").addEventListener("touchend", (e) => {
+      if (!e.changedTouches || !e.changedTouches.length) return;
+      const dx = e.changedTouches[0].clientX - lbTouchStartX;
+      if (Math.abs(dx) > 40) stepLightbox(dx < 0 ? 1 : -1);
+    }, { passive: true });
+
+    // ---- SSE Live Sync ----
+    function connectSse() {
+      if (sseSource) { sseSource.close(); sseSource = null; }
+      const url = apiToken ? `/api/events?token=${encodeURIComponent(apiToken)}` : "/api/events";
+      sseSource = new EventSource(url);
+      sseSource.onopen = () => { $("sseDot").className = "dot live"; };
+      sseSource.onerror = () => { $("sseDot").className = "dot err"; };
+      ["clockwork_finished", "ledger_changed", "exception_resolved", "clockwork_state_changed", "sale_confirmed"].forEach((ev) => {
+        sseSource.addEventListener(ev, () => {
+          if (activeTab === "control") loadStoreData().catch(() => {});
+          if (activeTab === "pickup") loadPickupData().catch(() => {});
+        });
+      });
+      sseSource.addEventListener("pickup_updated", () => {
+        if (activeTab === "pickup") loadPickupData().catch(() => {});
+      });
+      sseSource.addEventListener("band_scan_progress", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg.store_id === currentStore) renderBandScanJob(msg.payload || msg);
+        } catch (_e) {}
+      });
+      sseSource.addEventListener("band_scan_finished", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg.store_id === currentStore) {
+            renderBandScanJob(msg.payload || msg);
+            if (activeTab === "band") loadBandData().catch(() => {});
+            showToast((msg.payload && msg.payload.message) || "밴드 스캔 완료");
+          }
+        } catch (_e) {}
+      });
+      sseSource.addEventListener("band_rotation_progress", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg.store_id === currentStore) renderRotationJob(msg.payload || msg);
+        } catch (_e) {}
+      });
+      sseSource.addEventListener("band_rotation_finished", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg.store_id === currentStore) {
+            renderRotationJob(msg.payload || msg);
+            rotSelectedIds.clear();
+            if (activeTab === "rotation") loadRotationData().catch(() => {});
+            showToast((msg.payload && msg.payload.message) || "밴드 예약 발행 완료");
+          }
+        } catch (_e) {}
+      });
+    }
+
+    async function bootstrap() {
+      captureUrlToken();
+      try {
+        const res = await apiFetch("/api/stores");
+        stores = res.stores || ["ninety_nine"];
+        if (!stores.includes(currentStore)) currentStore = stores[0] || "ninety_nine";
+        $("loginOverlay").classList.add("hidden");
+        renderStoreTabs();
+        await loadStoreData();
+        connectSse();
+      } catch (e) {
+        if (e.message !== "Unauthorized") openLogin(e.message);
+      }
+    }
+
+    // Event bindings
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.onclick = () => switchTab(b.dataset.tab);
+    });
+    $("pickupChBand").onclick = () => { pickupChannel = "band"; loadPickupData().catch(() => {}); };
+    $("pickupChBunjang").onclick = () => { pickupChannel = "bunjang"; loadPickupData().catch(() => {}); };
+    document.querySelectorAll("#pickupPeriodRow .pill-btn[data-period]").forEach((b) => {
+      b.onclick = () => { pickupPeriod = b.dataset.period; loadPickupData().catch(() => {}); };
+    });
+    $("buyerGroupToggle").onclick = () => {
+      pickupGroupByBuyer = !pickupGroupByBuyer;
+      $("buyerGroupToggle").classList.toggle("active", pickupGroupByBuyer);
+      $("buyerGroupToggle").textContent = pickupGroupByBuyer ? "@낙찰자 묶기 ON" : "@낙찰자 묶기 OFF";
+      renderPickupList();
+    };
+    $("pickupSearch").oninput = () => renderPickupList();
+
+    $("loginBtn").onclick = async () => {
+      const val = ($("tokenInput").value || "").trim();
+      localStorage.setItem(TOKEN_KEY, val);
+      apiToken = val;
+      await bootstrap();
+    };
+    $("logoutBtn").onclick = () => {
+      localStorage.removeItem(TOKEN_KEY);
+      apiToken = "";
+      openLogin("");
+    };
+    $("bandSubActive").onclick = () => { bandSubTab = "active"; renderBandList(); };
+    $("bandSubScheduled").onclick = () => { bandSubTab = "scheduled"; renderBandList(); };
+    $("bandSubSold").onclick = () => { bandSubTab = "sold"; renderBandList(); };
+    $("bandScanQuickBtn").onclick = () => triggerBandScan("incremental");
+    $("bandScanReconcileBtn").onclick = () => triggerBandScan("reconcile");
+
+    document.querySelectorAll("#rotSortRow .pill-btn[data-sort]").forEach((b) => {
+      b.onclick = () => { rotSort = b.dataset.sort; loadRotationData().catch(() => {}); };
+    });
+    $("rotSearch").oninput = () => {
+      clearTimeout($("rotSearch")._t);
+      $("rotSearch")._t = setTimeout(() => loadRotationData().catch(() => {}), 220);
+    };
+    $("rotSelectTopBtn").onclick = () => {
+      ((rotData && rotData.items) || []).slice(0, 10).forEach((it) => rotSelectedIds.add(it.sku_id));
+      renderRotationList();
+    };
+    $("rotClearSelBtn").onclick = () => { rotSelectedIds.clear(); renderRotationList(); };
+    $("rotPublishBtn").onclick = () => triggerRotationPublish();
+
+    $("refreshBtn").onclick = async () => {
+      if (activeTab === "pickup") await loadPickupData();
+      else if (activeTab === "band") await loadBandData();
+      else if (activeTab === "rotation") await loadRotationData();
+      else await loadStoreData();
+      showToast("최신 상태로 동기화됨");
+    };
+    $("cwPauseToggleBtn").onclick = async () => {
+      const action = cwPaused ? "resume" : "pause";
+      try {
+        await apiFetch(`/api/stores/${currentStore}/clockwork/${action}`, { method: "POST", body: "{}" });
+        showToast(cwPaused ? "자율 엔진 재개됨" : "자율 엔진 일시정지됨");
+        await loadStoreData();
+      } catch (e) {
+        showToast(`실패: ${e.message}`);
+      }
+    };
+    $("cwRunNextBtn").onclick = async () => {
+      try {
+        const r = await apiFetch(`/api/stores/${currentStore}/clockwork/run`, { method: "POST", body: "{}" });
+        showToast(r.summary || r.detail || "기어 실행 완료");
+        await loadStoreData();
+      } catch (e) {
+        showToast(`실패: ${e.message}`);
+      }
+    };
+    $("releaseAllBtn").onclick = async () => {
+      try {
+        const r = await apiFetch(`/api/stores/${currentStore}/exceptions/action`, {
+          method: "POST",
+          body: JSON.stringify({ action: "release_all_unlisted" }),
+        });
+        showToast(r.detail || "미등록 전체 해제 완료");
+        await loadStoreData();
+      } catch (e) {
+        showToast(`실패: ${e.message}`);
+      }
+    };
+
+    bootstrap();
+  </script>
+</body>
+</html>

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtGui import QDesktopServices, QImage, QPixmap
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -29,6 +32,8 @@ from PyQt6.QtWidgets import (
 from nnos.config.paths import StorageConfig
 from nnos.config.secure_store import SecureStore
 from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
+from nnos.hub.api_server import detect_lan_ipv4
+from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
@@ -206,6 +211,103 @@ class SettingsView(QWidget):
         hud_hint.setStyleSheet("color: #9CA3AF; font-size: 11px;")
         hud_layout.addWidget(hud_hint)
         root.addWidget(hud_card)
+
+        mobile_card = QFrame()
+        mobile_card.setObjectName("card")
+        style_surface_card(mobile_card)
+        mobile_layout = QVBoxLayout(mobile_card)
+        mobile_header = QHBoxLayout()
+        mobile_header.addWidget(QLabel("모바일 관제 웹 (PWA) 연결"), 1)
+        self.mobile_web_status_badge = QLabel("대기")
+        self.mobile_web_status_badge.setStyleSheet(
+            "color: #10B981; font-weight: 700; font-size: 12px;"
+        )
+        mobile_header.addWidget(self.mobile_web_status_badge)
+        mobile_layout.addLayout(mobile_header)
+
+        self.mobile_web_enabled_checkbox = QCheckBox(
+            "메인 PC OS 실행 시 내장 모바일 웹 서버 자동 가동 (재시작 시 반영)"
+        )
+        self.mobile_web_enabled_checkbox.setChecked(
+            self._secure_store.get("mobile_web_enabled") != "false"
+        )
+        self.mobile_web_enabled_checkbox.toggled.connect(self._save_mobile_web_enabled)
+        mobile_layout.addWidget(self.mobile_web_enabled_checkbox)
+
+        mobile_form = QFormLayout()
+        self.mobile_web_port_input = QLineEdit()
+        self.mobile_web_port_input.setPlaceholderText(str(DEFAULT_MOBILE_WEB_PORT))
+        self.mobile_web_port_input.setMaximumWidth(120)
+        stored_port = str(self._secure_store.get("mobile_web_port") or "").strip()
+        self.mobile_web_port_input.setText(stored_port or str(DEFAULT_MOBILE_WEB_PORT))
+        mobile_form.addRow("로컬 포트", self.mobile_web_port_input)
+
+        self.mobile_web_public_url_input = QLineEdit()
+        self.mobile_web_public_url_input.setPlaceholderText(
+            "예: https://os.ninety-nine-vintage.store (Cloudflare Tunnel 사용 시)"
+        )
+        self.mobile_web_public_url_input.setText(
+            str(self._secure_store.get("mobile_web_public_url") or "").strip()
+        )
+        mobile_form.addRow("외부 도메인 (선택)", self.mobile_web_public_url_input)
+
+        self.mobile_web_lan_label = QLabel("")
+        self.mobile_web_lan_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        mobile_form.addRow("내부 Wi-Fi 주소", self.mobile_web_lan_label)
+
+        token_row = QHBoxLayout()
+        self.mobile_web_token_input = QLineEdit()
+        self.mobile_web_token_input.setReadOnly(True)
+        self.mobile_web_token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        token_row.addWidget(self.mobile_web_token_input, 1)
+        self.mobile_web_toggle_token_button = QPushButton("보기")
+        self.mobile_web_toggle_token_button.clicked.connect(self._toggle_mobile_web_token)
+        token_row.addWidget(self.mobile_web_toggle_token_button)
+        self.mobile_web_copy_token_button = QPushButton("토큰 복사")
+        self.mobile_web_copy_token_button.clicked.connect(self._copy_mobile_web_token)
+        token_row.addWidget(self.mobile_web_copy_token_button)
+        self.mobile_web_rotate_token_button = QPushButton("재발급")
+        self.mobile_web_rotate_token_button.clicked.connect(self._rotate_mobile_web_token)
+        token_row.addWidget(self.mobile_web_rotate_token_button)
+        mobile_form.addRow("접속 토큰", token_row)
+        mobile_layout.addLayout(mobile_form)
+
+        mobile_btn_row = QHBoxLayout()
+        self.mobile_web_save_button = QPushButton("포트 · 도메인 저장")
+        self.mobile_web_save_button.clicked.connect(self._save_mobile_web_config)
+        mobile_btn_row.addWidget(self.mobile_web_save_button)
+        self.mobile_web_copy_link_button = QPushButton("🔗 1클릭 페어링 링크 복사")
+        self.mobile_web_copy_link_button.clicked.connect(self._copy_mobile_pairing_url)
+        mobile_btn_row.addWidget(self.mobile_web_copy_link_button)
+        self.mobile_web_open_button = QPushButton("🌐 브라우저 열기")
+        self.mobile_web_open_button.clicked.connect(self._open_mobile_web_browser)
+        mobile_btn_row.addWidget(self.mobile_web_open_button)
+        mobile_layout.addLayout(mobile_btn_row)
+
+        qr_row = QHBoxLayout()
+        self.mobile_web_qr_label = QLabel()
+        self.mobile_web_qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mobile_web_qr_label.setMinimumSize(136, 136)
+        self.mobile_web_qr_label.setMaximumSize(156, 156)
+        self.mobile_web_qr_label.setStyleSheet(
+            "background: #111827; border: 1px solid #374151; border-radius: 10px; "
+            "color: #9CA3AF; font-size: 11px; padding: 6px;"
+        )
+        self.mobile_web_qr_label.setWordWrap(True)
+        qr_row.addWidget(self.mobile_web_qr_label)
+        qr_hint = QLabel(
+            "스마트폰 카메라로 QR을 스캔하거나 '1클릭 페어링 링크 복사'를 폰으로 보내 열면\n"
+            "토큰이 자동 입력·저장됩니다. 브라우저 메뉴에서 '홈 화면에 추가'하면 앱처럼 동작합니다."
+        )
+        qr_hint.setStyleSheet("color: #9CA3AF; font-size: 11px;")
+        qr_hint.setWordWrap(True)
+        qr_row.addWidget(qr_hint, 1)
+        mobile_layout.addLayout(qr_row)
+        root.addWidget(mobile_card)
+        self._live_mobile_access_url: str = ""
+        self.refresh_mobile_web_card()
 
         config_card = QFrame()
         config_card.setObjectName("card")
@@ -708,3 +810,140 @@ class SettingsView(QWidget):
         except Exception as exc:
             status.setText(f"{type(exc).__name__}: {exc}")
             self.status_message.emit(status.text())
+
+    def build_mobile_pairing_url(self) -> str:
+        """Return the preferred mobile URL (public domain if configured, else LAN) with token."""
+        public_url = str(self._secure_store.get("mobile_web_public_url") or "").strip().rstrip("/")
+        if public_url:
+            base = public_url
+        elif self._live_mobile_access_url:
+            base = self._live_mobile_access_url.rstrip("/")
+        else:
+            raw_port = str(self._secure_store.get("mobile_web_port") or "").strip()
+            port = int(raw_port) if raw_port.isdigit() else DEFAULT_MOBILE_WEB_PORT
+            base = f"http://{detect_lan_ipv4()}:{port}"
+        token = str(self._secure_store.get("mobile_web_token") or "").strip()
+        return f"{base}/?token={quote(token, safe='')}" if token else base
+
+    def refresh_mobile_web_card(
+        self,
+        *,
+        access_url: str = "",
+        api_token: str = "",
+        running: bool | None = None,
+    ) -> None:
+        """Sync the Mobile Web card labels, token input, and optional QR preview."""
+        if access_url:
+            self._live_mobile_access_url = access_url.rstrip("/")
+        if api_token:
+            try:
+                if not str(self._secure_store.get("mobile_web_token") or "").strip():
+                    self._secure_store.set("mobile_web_token", api_token)
+            except Exception:
+                pass
+        raw_port = str(self._secure_store.get("mobile_web_port") or "").strip()
+        port = int(raw_port) if raw_port.isdigit() else DEFAULT_MOBILE_WEB_PORT
+        lan_url = self._live_mobile_access_url or f"http://{detect_lan_ipv4()}:{port}"
+        self.mobile_web_lan_label.setText(lan_url)
+        token = api_token or str(self._secure_store.get("mobile_web_token") or "").strip()
+        self.mobile_web_token_input.setText(token)
+        if running is True:
+            self.mobile_web_status_badge.setText("● 서버 실행 중")
+            self.mobile_web_status_badge.setStyleSheet(
+                "color: #10B981; font-weight: 700; font-size: 12px;"
+            )
+        elif running is False:
+            self.mobile_web_status_badge.setText("○ 중지됨")
+            self.mobile_web_status_badge.setStyleSheet(
+                "color: #9CA3AF; font-weight: 700; font-size: 12px;"
+            )
+        self._render_mobile_qr(self.build_mobile_pairing_url())
+
+    def _render_mobile_qr(self, url: str) -> None:
+        try:
+            import qrcode  # type: ignore[import-not-found]
+        except Exception:
+            self.mobile_web_qr_label.setPixmap(QPixmap())
+            self.mobile_web_qr_label.setText(
+                "QR 표시 옵션\n(pip install qrcode)\n링크 복사로 바로 접속"
+            )
+            return
+        try:
+            img = qrcode.make(url).convert("RGB")
+            raw = img.tobytes("raw", "RGB")
+            qimg = QImage(raw, img.width, img.height, img.width * 3, QImage.Format.Format_RGB888)
+            pix = QPixmap.fromImage(qimg).scaled(
+                136,
+                136,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+            self.mobile_web_qr_label.setText("")
+            self.mobile_web_qr_label.setPixmap(pix)
+        except Exception:
+            self.mobile_web_qr_label.setPixmap(QPixmap())
+            self.mobile_web_qr_label.setText("QR 생성 실패\n링크 복사를 사용하세요")
+
+    def _save_mobile_web_enabled(self, enabled: bool) -> None:
+        try:
+            self._secure_store.set("mobile_web_enabled", "true" if enabled else "false")
+            self.status_message.emit(
+                "모바일 관제 웹 서버 설정을 저장했습니다. (다음 실행부터 반영)"
+            )
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _save_mobile_web_config(self) -> None:
+        raw_port = self.mobile_web_port_input.text().strip()
+        if not raw_port.isdigit() or not (1024 <= int(raw_port) <= 65535):
+            self.status_message.emit("포트는 1024 ~ 65535 사이 숫자여야 합니다.")
+            return
+        public_url = self.mobile_web_public_url_input.text().strip().rstrip("/")
+        if public_url and not public_url.startswith(("http://", "https://")):
+            self.status_message.emit("외부 도메인은 https:// 또는 http://로 시작해야 합니다.")
+            return
+        try:
+            self._secure_store.set("mobile_web_port", raw_port)
+            self._secure_store.set("mobile_web_public_url", public_url)
+            self.refresh_mobile_web_card()
+            self.status_message.emit("모바일 웹 포트 및 외부 도메인 설정을 저장했습니다.")
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _toggle_mobile_web_token(self) -> None:
+        is_hidden = self.mobile_web_token_input.echoMode() == QLineEdit.EchoMode.Password
+        self.mobile_web_token_input.setEchoMode(
+            QLineEdit.EchoMode.Normal if is_hidden else QLineEdit.EchoMode.Password
+        )
+        self.mobile_web_toggle_token_button.setText("숨김" if is_hidden else "보기")
+
+    def _copy_mobile_web_token(self) -> None:
+        token = self.mobile_web_token_input.text().strip()
+        if not token:
+            self.status_message.emit("복사할 모바일 접속 토큰이 아직 없습니다.")
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(token)
+        self.status_message.emit("모바일 접속 토큰을 클립보드에 복사했습니다.")
+
+    def _rotate_mobile_web_token(self) -> None:
+        new_token = secrets.token_urlsafe(24)
+        try:
+            self._secure_store.set("mobile_web_token", new_token)
+            self.refresh_mobile_web_card(api_token=new_token)
+            self.status_message.emit(
+                "새 모바일 접속 토큰을 발급했습니다. (OS 재시작 후 새 토큰 적용)"
+            )
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def _copy_mobile_pairing_url(self) -> None:
+        url = self.build_mobile_pairing_url()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+        self.status_message.emit("1클릭 모바일 페어링 링크를 복사했습니다.")
+
+    def _open_mobile_web_browser(self) -> None:
+        QDesktopServices.openUrl(QUrl(self.build_mobile_pairing_url()))

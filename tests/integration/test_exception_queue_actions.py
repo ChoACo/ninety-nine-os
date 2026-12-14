@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from conftest import create_exception_listing, create_sku
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QAbstractItemView, QListWidgetItem, QMessageBox
 
+from conftest import create_exception_listing, create_sku
 from nnos.domain.enums import ChannelCode, OutboxJobType, SkuState
 from nnos.hud.app import MissionControlWindow
 from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel

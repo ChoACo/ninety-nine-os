@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from conftest import create_sku
 from PyQt6.QtTest import QTest
 
+from conftest import create_sku
 from nnos.bootstrap import NnosRuntime
 from nnos.domain.enums import ChannelCode, ListingStatus
 from nnos.hud.views.inventory_matrix_view import InventoryMatrixView

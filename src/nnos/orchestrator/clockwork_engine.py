@@ -134,11 +134,24 @@ class AutonomousClockworkEngine:
         }
         self.last_result: ClockworkRunResult | None = None
         self._activity_log: deque[ClockworkRunResult] = deque(maxlen=25)
+        self._paused: bool = False
 
     def _record_result(self, result: ClockworkRunResult) -> None:
         self.last_result = result
         if result.status != "NOOP" or result.mutated:
             self._activity_log.appendleft(result)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def pause(self) -> None:
+        """Pause autonomous background gear selection (manual/lockout checks remain intact)."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Resume autonomous background gear selection."""
+        self._paused = False
 
     def recent_activity(self, limit: int = 10) -> list[dict[str, object]]:
         """Return newest-first autonomous execution history entries."""
@@ -213,6 +226,20 @@ class AutonomousClockworkEngine:
             }
 
         band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
+        if self._paused and not band_locked:
+            return {
+                "state": "PAUSED",
+                "paused": True,
+                "active_label": "일시정지됨 (원격 제어)",
+                "next_gear_label": "",
+                "seconds_until_next": 0,
+                "progress_pct": 0,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
+            }
         soonest_gear: ClockworkGear | None = None
         soonest_sec: float | None = None
         for gear in self._gears:
@@ -256,6 +283,8 @@ class AutonomousClockworkEngine:
 
     def pick_next_due_gear(self, now: datetime | None = None) -> ClockworkGear | None:
         """Pick the highest-priority due gear respecting Damine Band lockout."""
+        if self._paused:
+            return None
         current = now or self._now_provider()
         if (current - self._started_at).total_seconds() < self._startup_grace_sec:
             return None

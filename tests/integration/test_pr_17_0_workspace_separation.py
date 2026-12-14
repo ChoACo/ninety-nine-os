@@ -4,12 +4,12 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from conftest import create_sku
 from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QDialog, QInputDialog, QMessageBox, QPushButton
 
+from conftest import create_sku
 from nnos.bootstrap import NnosRuntime
 from nnos.domain.enums import ChannelCode, ListingStatus, MediaRole, ShotType, SkuState
 from nnos.hud.app import MissionControlWindow

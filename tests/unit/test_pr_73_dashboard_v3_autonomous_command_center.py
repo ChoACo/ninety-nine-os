@@ -248,8 +248,11 @@ def test_dashboard_v3_and_app_gauge_wiring_ast() -> None:
     vm_src = (REPO_ROOT / "src/nnos/hud/viewmodels/mission_control_vm.py").read_text(
         encoding="utf-8"
     )
+    repo_src = (REPO_ROOT / "src/nnos/ledger/mission_control_repo.py").read_text(
+        encoding="utf-8"
+    )
     app_src = (REPO_ROOT / "src/nnos/hud/app.py").read_text(encoding="utf-8")
-    for src in (dash_src, vm_src, app_src):
+    for src in (dash_src, vm_src, repo_src, app_src):
         ast.parse(src)
 
     assert "관제 대시보드 v3 · 자율 운영 커맨드 센터" in dash_src
@@ -260,7 +263,8 @@ def test_dashboard_v3_and_app_gauge_wiring_ast() -> None:
     assert "self.daily_sales_table" in dash_src
     assert "operations.setVisible(False)" in dash_src
 
-    assert "read_platform_status_snapshots" in vm_src
-    assert "read_daily_platform_sales" in vm_src
+    assert "MissionControlReadRepository" in vm_src
+    assert "read_platform_status_snapshots" in repo_src
+    assert "read_daily_platform_sales" in repo_src
     assert "_sync_clockwork_dashboard_gauge" in app_src
     assert "self._clockwork_timer.setInterval(5_000)" in app_src

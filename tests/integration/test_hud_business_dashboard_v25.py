@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 
 from conftest import create_sku
-
 from nnos.domain.entities import KST
 from nnos.domain.enums import ChannelCode, ListingStatus
 from nnos.hud.viewmodels.mission_control_vm import MissionControlViewModel

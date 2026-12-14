@@ -1,4 +1,4 @@
-"""Zero-Qt 24/7 Headless Hub Daemon for Mini-PC deployment (v2.5)."""
+"""Zero-Qt Hub Daemon shared by Headless Mini-PC and Main-PC Mobile Web Control (v2.3/v2.5)."""
 
 from __future__ import annotations
 
@@ -6,26 +6,82 @@ import logging
 import threading
 import time
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from nnos.domain.entities import kst_now
+from nnos.domain.enums import ChannelCode
 from nnos.hub.event_bus import HubEventBus
-from nnos.hud.viewmodels.dashboard_telemetry import (
+from nnos.hub.media_proxy import render_media_bytes, resolve_safe_media_path
+from nnos.ledger.dashboard_telemetry_repo import (
     read_daily_platform_sales,
     read_ops_health_summary,
     read_other_channel_month_sales,
     read_platform_status_snapshots,
 )
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.mission_control_repo import MissionControlReadRepository
+from nnos.ledger.mobile_band_repo import (
+    is_damine_lockout_now,
+    read_band_monitor_snapshot,
+)
+from nnos.ledger.mobile_pickup_repo import (
+    list_band_media_files,
+    list_sku_media_files,
+    list_sold_pickup_items,
+    set_pickup_mark,
+)
+from nnos.ledger.mobile_rotation_repo import (
+    list_bunjang_rotation_candidates,
+    update_skus_band_start_price,
+)
+from nnos.ledger.outbox_repo import OutboxRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.unit_of_work import LedgerUnitOfWork, SoldTransitionCommand
 from nnos.orchestrator.clockwork_engine import AutonomousClockworkEngine
 
 logger = logging.getLogger(__name__)
 
 
-class HeadlessHubDaemon:
-    """Runs multi-store AutonomousClockworkEngines headlessly without PyQt6.
+def _serialize_clockwork_result(result: Any, *, executed: bool | None = None) -> dict[str, Any]:
+    """Normalize both real ClockworkRunResult (.summary/.mutated) and mock results."""
+    detail = str(getattr(result, "detail", getattr(result, "summary", "")) or "")
+    if hasattr(result, "changed_count"):
+        changed_count = int(result.changed_count or 0)
+    else:
+        changed_count = 1 if bool(getattr(result, "mutated", False)) else 0
+    payload: dict[str, Any] = {
+        "gear_id": str(getattr(result, "gear_id", "") or ""),
+        "label": str(getattr(result, "label", "") or ""),
+        "status": str(getattr(result, "status", "OK") or "OK"),
+        "detail": detail,
+        "summary": detail,
+        "mutated": bool(getattr(result, "mutated", changed_count > 0)),
+        "changed_count": changed_count,
+        "finished_at": str(getattr(result, "finished_at", "") or ""),
+    }
+    if executed is not None:
+        payload["executed"] = executed
+    return payload
 
-    Designed for 24/7 operation on an N100 mini-PC (home/store Korean IP),
-    sharing the exact SQLite WAL ledger and telemetry queries used by the desktop HUD.
+
+def _normalize_activity_items(raw_items: Any) -> list[dict[str, Any]]:
+    """Support both dict entries (real ClockworkEngine) and dataclass mocks."""
+    out: list[dict[str, Any]] = []
+    for item in raw_items or ():
+        if isinstance(item, dict):
+            out.append(dict(item))
+        else:
+            out.append(asdict(item))
+    return out
+
+
+class HeadlessHubDaemon:
+    """Manages multi-store runtimes and AutonomousClockworkEngines without PyQt6.
+
+    Runs either as a standalone headless daemon (``start()``) or in embedded
+    listener-only mode attached to the desktop OS (where Qt owns the clockwork
+    timer and this daemon serves mobile web HTTP/SSE telemetry and commands).
     """
 
     def __init__(
@@ -35,9 +91,12 @@ class HeadlessHubDaemon:
         engines: dict[str, AutonomousClockworkEngine] | None = None,
         event_bus: HubEventBus | None = None,
         tick_interval_sec: float = 5.0,
+        mode: str = "headless_hub_v2_5",
     ) -> None:
         if not runtimes:
             raise ValueError("HeadlessHubDaemon requires at least one store runtime")
+        self._lock = threading.RLock()
+        self._mode = str(mode or "headless_hub_v2_5")
         self._runtimes: dict[str, Any] = dict(runtimes)
         self._engines: dict[str, AutonomousClockworkEngine] = (
             dict(engines)
@@ -57,6 +116,38 @@ class HeadlessHubDaemon:
         self._started_at = time.monotonic()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._band_scan_jobs: dict[str, dict[str, Any]] = {}
+        self._rotation_jobs: dict[str, dict[str, Any]] = {}
+
+    def register_store(
+        self,
+        store_id: str,
+        runtime: Any,
+        *,
+        engine: AutonomousClockworkEngine | None = None,
+    ) -> None:
+        """Register or update a store runtime/engine dynamically (thread-safe)."""
+        with self._lock:
+            self._runtimes[store_id] = runtime
+            if engine is not None:
+                self._engines[store_id] = engine
+            elif store_id not in self._engines:
+                self._engines[store_id] = AutonomousClockworkEngine(
+                    runtime.db,
+                    runtime,
+                    store_profile_id=store_id,
+                    startup_grace_sec=90 if store_id == "ninety_nine" else 135,
+                )
+        self._event_bus.publish("store_registered", store_id, {"store_id": store_id})
+
+    def publish_event(
+        self,
+        event_type: str,
+        store_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Broadcast an external desktop/ledger event to connected SSE clients."""
+        self._event_bus.publish(event_type, store_id, dict(payload or {}))
 
     @property
     def event_bus(self) -> HubEventBus:
@@ -64,11 +155,16 @@ class HeadlessHubDaemon:
 
     @property
     def store_ids(self) -> tuple[str, ...]:
-        return tuple(self._runtimes.keys())
+        with self._lock:
+            return tuple(self._runtimes.keys())
 
     @property
     def uptime_sec(self) -> float:
         return round(max(0.0, time.monotonic() - self._started_at), 1)
+
+    @property
+    def is_loop_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -96,27 +192,23 @@ class HeadlessHubDaemon:
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
-        engine = self._engines.get(store_id)
+        with self._lock:
+            engine = self._engines.get(store_id)
         if engine is None:
             return None
         gear = engine.pick_next_due_gear()
         if gear is None:
             return None
         result = engine.run_gear(gear)
-        payload = {
-            "gear_id": result.gear_id,
-            "label": result.label,
-            "status": result.status,
-            "detail": result.detail,
-            "changed_count": result.changed_count,
-        }
+        payload = _serialize_clockwork_result(result)
         self._event_bus.publish("clockwork_finished", store_id, payload)
-        if result.changed_count > 0:
+        if payload["changed_count"] > 0 or payload["mutated"]:
             self._event_bus.publish("ledger_changed", store_id, payload)
         return payload
 
     def trigger_gear(self, store_id: str, gear_id: str | None = None) -> dict[str, Any]:
-        engine = self._engines.get(store_id)
+        with self._lock:
+            engine = self._engines.get(store_id)
         if engine is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         gear = None
@@ -133,32 +225,135 @@ class HeadlessHubDaemon:
         if gear is None:
             return {"executed": False, "detail": "No gear available"}
         result = engine.run_gear(gear)
-        payload = {
-            "executed": True,
-            "gear_id": result.gear_id,
-            "label": result.label,
-            "status": result.status,
-            "detail": result.detail,
-            "changed_count": result.changed_count,
-        }
+        payload = _serialize_clockwork_result(result, executed=True)
         self._event_bus.publish("clockwork_finished", store_id, payload)
+        if payload["changed_count"] > 0 or payload["mutated"]:
+            self._event_bus.publish("ledger_changed", store_id, payload)
         return payload
 
     def health_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            engines_copy = dict(self._engines)
         stores_info: dict[str, Any] = {}
-        for store_id, engine in self._engines.items():
+        for store_id, engine in engines_copy.items():
             stores_info[store_id] = dict(engine.telemetry_status())
         return {
             "ok": True,
-            "mode": "headless_hub_v2_5",
+            "mode": self._mode,
             "uptime_sec": self.uptime_sec,
             "subscribers": self._event_bus.subscriber_count,
             "stores": stores_info,
         }
 
+    def get_clockwork_status(self, store_id: str, *, activity_limit: int = 20) -> dict[str, Any]:
+        """Return autonomous clockwork telemetry, registered gears, and recent activity."""
+        with self._lock:
+            engine = self._engines.get(store_id)
+        if engine is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        status = dict(engine.telemetry_status())
+        gears = [
+            {
+                "gear_id": str(g.gear_id),
+                "label": str(g.label),
+                "interval_sec": int(g.interval_sec),
+                "priority": int(g.priority),
+                "channel_scope": str(g.channel_scope),
+                "uses_band_cdp": bool(g.uses_band_cdp),
+            }
+            for g in tuple(getattr(engine, "_gears", ()))
+        ]
+        limit = max(1, int(activity_limit))
+        recent = _normalize_activity_items(engine.recent_activity(limit=limit))
+        return {
+            "store_id": store_id,
+            "telemetry": status,
+            "gears": gears,
+            "recent_activity": recent,
+        }
+
+    def get_exceptions(self, store_id: str) -> dict[str, Any]:
+        """Return actionable exception items for mobile approval/triage."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        now = kst_now()
+        ledger_data = MissionControlReadRepository(runtime.db).read_ledger_data(now)
+        items = [asdict(item) for item in ledger_data.exceptions]
+        return {
+            "store_id": store_id,
+            "captured_at": ledger_data.captured_at.isoformat(),
+            "count": len(items),
+            "items": items,
+        }
+
+    def get_mission_control(self, store_id: str) -> dict[str, Any]:
+        """Return full Mission Control snapshot for the mobile command dashboard."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            engine = self._engines.get(store_id)
+        if runtime is None or engine is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        now = kst_now()
+        ledger_data = MissionControlReadRepository(runtime.db).read_ledger_data(now)
+        clockwork_info = self.get_clockwork_status(store_id, activity_limit=15)
+        return {
+            "store_id": store_id,
+            "captured_at": ledger_data.captured_at.isoformat(),
+            "month": ledger_data.captured_at.month,
+            "inventory": {
+                "counts": dict(ledger_data.inventory.counts),
+                "revenue_krw": ledger_data.inventory.revenue_krw,
+                "cost_krw": ledger_data.inventory.cost_krw,
+                "net_margin_krw": ledger_data.inventory.net_margin_krw,
+            },
+            "budgets": [
+                {
+                    "bucket": b.bucket,
+                    "committed_micro_usd": b.committed_micro_usd,
+                    "limit_micro_usd": b.limit_micro_usd,
+                    "spent_usd": round(b.spent_usd, 4),
+                    "limit_usd": round(b.limit_usd, 4),
+                    "utilization_percent": b.utilization_percent,
+                    "mode": b.mode,
+                }
+                for b in ledger_data.budgets
+            ],
+            "channel_health": [asdict(c) for c in ledger_data.channel_health],
+            "business": asdict(ledger_data.business),
+            "portfolio": [asdict(p) for p in ledger_data.portfolio],
+            "bunjang": asdict(ledger_data.bunjang_status),
+            "band": asdict(ledger_data.band_status),
+            "other_channels": {
+                "sold_count": ledger_data.other_month_sold_count,
+                "revenue_krw": ledger_data.other_month_revenue_krw,
+            },
+            "combined_month_revenue_krw": (
+                ledger_data.bunjang_status.sold_30d_revenue_krw
+                + ledger_data.band_status.sold_30d_revenue_krw
+                + ledger_data.other_month_revenue_krw
+            ),
+            "daily_sales_14d": [asdict(row) for row in ledger_data.daily_platform_sales],
+            "ops_health": {
+                "need_hide_count": ledger_data.ops_need_hide_count,
+                "grace_7d_ready_count": ledger_data.ops_grace_7d_ready_count,
+                "double_sale_warning_count": ledger_data.ops_double_sale_warning_count,
+            },
+            "exception_count": len(ledger_data.exceptions),
+            "exceptions_preview": [asdict(item) for item in ledger_data.exceptions[:10]],
+            "action_inventory": {
+                "stale": [asdict(x) for x in ledger_data.stale_inventory],
+                "high_views": [asdict(x) for x in ledger_data.high_view_inventory],
+                "dirty": [asdict(x) for x in ledger_data.dirty_inventory],
+            },
+            "clockwork": clockwork_info,
+        }
+
     def get_store_summary(self, store_id: str) -> dict[str, Any]:
-        runtime = self._runtimes.get(store_id)
-        engine = self._engines.get(store_id)
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            engine = self._engines.get(store_id)
         if runtime is None or engine is None:
             raise KeyError(f"Unknown store_id: {store_id}")
 
@@ -171,9 +366,9 @@ class HeadlessHubDaemon:
             ops_health = read_ops_health_summary(conn, today_str)
 
         clockwork_status = dict(engine.telemetry_status())
-        clockwork_status["recent_activity"] = [
-            asdict(item) for item in engine.recent_activity(limit=12)
-        ]
+        clockwork_status["recent_activity"] = _normalize_activity_items(
+            engine.recent_activity(limit=12)
+        )
         return {
             "store_id": store_id,
             "month": now.month,
@@ -197,7 +392,8 @@ class HeadlessHubDaemon:
         channel_code: str = "karrot",
         hide_bunjang: bool = True,
     ) -> dict[str, Any]:
-        runtime = self._runtimes.get(store_id)
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         if isinstance(sold_price_krw, bool) or not isinstance(sold_price_krw, int):
@@ -235,6 +431,688 @@ class HeadlessHubDaemon:
         self._event_bus.publish("sale_confirmed", store_id, payload)
         self._event_bus.publish("ledger_changed", store_id, payload)
         return payload
+
+
+    def set_clockwork_paused(self, store_id: str, *, paused: bool) -> dict[str, Any]:
+        """Pause or resume autonomous clockwork scheduling for ``store_id``."""
+        with self._lock:
+            engine = self._engines.get(store_id)
+        if engine is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        if paused:
+            pause_fn = getattr(engine, "pause", None)
+            if callable(pause_fn):
+                pause_fn()
+            else:
+                engine._paused = True  # type: ignore[attr-defined]
+        else:
+            resume_fn = getattr(engine, "resume", None)
+            if callable(resume_fn):
+                resume_fn()
+            else:
+                engine._paused = False  # type: ignore[attr-defined]
+        telemetry = dict(engine.telemetry_status())
+        payload = {
+            "store_id": store_id,
+            "paused": bool(paused),
+            "telemetry": telemetry,
+        }
+        self._event_bus.publish("clockwork_state_changed", store_id, payload)
+        return payload
+
+    def handle_exception_action(
+        self,
+        store_id: str,
+        *,
+        item_id: str = "",
+        action: str,
+        price_krw: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute a remote exception triage action mirroring desktop ExceptionQueueView."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+
+        action_key = str(action or "").strip()
+        if action_key not in {
+            "confirm_sold",
+            "confirm_bid",
+            "requeue",
+            "release_unlisted",
+            "release_all_unlisted",
+        }:
+            raise ValueError(f"Unsupported exception action: {action_key}")
+
+        now = kst_now()
+        ledger_data = MissionControlReadRepository(runtime.db).read_ledger_data(now)
+        entries_by_id = {entry.item_id: entry for entry in ledger_data.exceptions}
+
+        if action_key == "release_all_unlisted":
+            released = 0
+            failures: list[str] = []
+            ordered = sorted(
+                ledger_data.exceptions,
+                key=lambda item: 0 if item.kind == "outbox" else 1,
+            )
+            listing_repo = ListingRepository(runtime.db)
+            sku_repo = SkuRepository(runtime.db)
+            for bulk_entry in ordered:
+                if (
+                    not bulk_entry.reconcile_required
+                    or bulk_entry.kind not in {"listing", "outbox"}
+                    or bulk_entry.channel_code is None
+                ):
+                    continue
+                if bulk_entry.kind == "outbox" and bulk_entry.job_id is None:
+                    continue
+                if bulk_entry.kind == "listing" and (
+                    bulk_entry.listing_id is None
+                    or listing_repo.get_listing(bulk_entry.listing_id) is None
+                ):
+                    continue
+                try:
+                    sku_repo.release_unlisted_reconcile(
+                        bulk_entry.sku_id,
+                        ChannelCode(bulk_entry.channel_code),
+                        listing_id=(
+                            bulk_entry.listing_id if bulk_entry.kind == "listing" else None
+                        ),
+                        job_id=(bulk_entry.job_id if bulk_entry.kind == "outbox" else None),
+                        actor="mobile_web_bulk_release",
+                    )
+                    released += 1
+                except ValueError as exc:
+                    failures.append(str(exc))
+            payload = {
+                "action": action_key,
+                "released_count": released,
+                "failures": failures,
+            }
+            self._event_bus.publish("exception_resolved", store_id, payload)
+            if released > 0:
+                self._event_bus.publish("ledger_changed", store_id, payload)
+            return payload
+
+        entry = entries_by_id.get(item_id)
+        if entry is None:
+            raise KeyError(f"Unknown exception item_id: {item_id}")
+
+        if action_key in {"confirm_sold", "confirm_bid"}:
+            if action_key == "confirm_bid":
+                if isinstance(price_krw, bool) or not isinstance(price_krw, int):
+                    raise ValueError("price_krw must be an integer KRW amount for confirm_bid")
+                final_price: int | None = price_krw
+            else:
+                final_price = (
+                    price_krw
+                    if isinstance(price_krw, int) and not isinstance(price_krw, bool)
+                    else entry.price_krw
+                )
+            if final_price is None or final_price < 0:
+                raise ValueError("No valid final price available for confirmation")
+            channel = ChannelCode(entry.channel_code or "band")
+            uow = LedgerUnitOfWork(runtime.db)
+            evidence_lines = entry.evidence.splitlines()
+            uow.record_sold_and_lock_channels(
+                SoldTransitionCommand(
+                    sku_id=entry.sku_id,
+                    sold_channel=channel,
+                    final_sold_price=final_price,
+                    actor="mobile_web_command",
+                    sold_account_id="default",
+                    winning_listing_id=entry.listing_id,
+                    sold_reference_url=next(
+                        (part for part in evidence_lines if part.startswith("http")),
+                        None,
+                    ),
+                    price_source="MOBILE_WEB_CONFIRMATION",
+                    winning_bidder_name=(
+                        evidence_lines[0] if entry.kind == "bid" and evidence_lines else ""
+                    ),
+                    winning_comment_text=(
+                        evidence_lines[1]
+                        if entry.kind == "bid" and len(evidence_lines) > 1
+                        else ""
+                    ),
+                )
+            )
+            detail = f"판매 확정 ({final_price:,}원)"
+        elif action_key == "requeue":
+            if entry.job_id is None:
+                raise ValueError("No outbox job_id available to requeue")
+            OutboxRepository(runtime.db).requeue_for_reconcile(entry.job_id)
+            detail = f"재시도 큐 복구 ({entry.job_id})"
+        else:
+            if not entry.reconcile_required or entry.channel_code is None:
+                raise ValueError("Item is not eligible for release_unlisted")
+            SkuRepository(runtime.db).release_unlisted_reconcile(
+                entry.sku_id,
+                ChannelCode(entry.channel_code),
+                listing_id=entry.listing_id,
+                job_id=entry.job_id,
+                actor="mobile_web_command",
+            )
+            detail = "미등록 출고 보류 해제 완료"
+
+        payload = {
+            "action": action_key,
+            "item_id": item_id,
+            "sku_id": entry.sku_id,
+            "ok": True,
+            "detail": detail,
+        }
+        self._event_bus.publish("exception_resolved", store_id, payload)
+        self._event_bus.publish("ledger_changed", store_id, payload)
+        return payload
+
+
+    def get_pickup_sold(
+        self,
+        store_id: str,
+        *,
+        channel: str = "band",
+        period: str = "7d",
+    ) -> dict[str, Any]:
+        """Return sold items for mobile in-store pickup with photo URLs and buyer groups."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        return list_sold_pickup_items(
+            runtime.db,
+            store_id=store_id,
+            channel=channel,
+            period=period,
+            captured_at=kst_now(),
+        )
+
+    def toggle_pickup_mark(
+        self,
+        store_id: str,
+        *,
+        channel_code: str,
+        item_key: str,
+        picked_up: bool,
+    ) -> dict[str, Any]:
+        """Persist mobile store pickup checkbox state and broadcast SSE update."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        result = set_pickup_mark(
+            runtime.db,
+            channel_code=channel_code,
+            item_key=item_key,
+            picked_up=bool(picked_up),
+        )
+        payload = {"store_id": store_id, **result}
+        self._event_bus.publish("pickup_updated", store_id, payload)
+        return payload
+
+    def _resolve_media_roots(self, runtime: Any) -> list[Path]:
+        roots: list[Path] = []
+        storage = getattr(runtime, "storage", None)
+        if storage is not None:
+            for attr in ("app_root", "hot_root", "cold_root", "data_root"):
+                val = getattr(storage, attr, None)
+                if val:
+                    roots.append(Path(val))
+        db = getattr(runtime, "db", None)
+        db_path = getattr(db, "db_path", None)
+        if db_path:
+            p = Path(db_path)
+            if p.parent:
+                roots.append(p.parent)
+                if p.parent.parent:
+                    roots.append(p.parent.parent)
+        deduped: list[Path] = []
+        seen: set[str] = set()
+        for r in roots:
+            key = str(r.resolve())
+            if key not in seen:
+                seen.add(key)
+                deduped.append(r)
+        return deduped
+
+    def get_media_image(
+        self,
+        store_id: str,
+        *,
+        kind: str,
+        entity_id: str,
+        index: int = 0,
+        size: str = "thumb",
+    ) -> tuple[bytes, str]:
+        """Serve resized thumbnail or original image bytes for a SKU or Band post."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind == "sku":
+            paths = list_sku_media_files(runtime.db, entity_id)
+        elif norm_kind == "band":
+            paths = list_band_media_files(runtime.db, entity_id)
+        else:
+            raise ValueError(f"Unsupported media kind: {kind!r}")
+
+        if index < 0 or index >= len(paths):
+            raise FileNotFoundError(f"Media index out of range: {norm_kind}/{entity_id}/{index}")
+
+        allowed_roots = self._resolve_media_roots(runtime)
+        safe_path = resolve_safe_media_path(paths[index], allowed_roots)
+        if safe_path is None:
+            raise FileNotFoundError(f"Media file not accessible: {norm_kind}/{entity_id}/{index}")
+        return render_media_bytes(safe_path, size=size)
+
+
+    def _default_band_scan_job(self, store_id: str) -> dict[str, Any]:
+        return {
+            "store_id": store_id,
+            "status": "IDLE",
+            "mode": "incremental",
+            "progress_current": 0,
+            "progress_total": 0,
+            "progress_pct": 0,
+            "message": "대기 중",
+            "started_at": "",
+            "finished_at": "",
+            "result_summary": "",
+            "error": "",
+        }
+
+    def _probe_band_accounts(self, runtime: Any) -> list[dict[str, Any]]:
+        open_fn = getattr(runtime, "open_channel_login", None)
+        accounts: list[dict[str, Any]] = []
+        for account_id, label in (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2")):
+            status_text = "상태 미확인"
+            connected = False
+            if callable(open_fn):
+                try:
+                    raw = str(open_fn("band", f"status:{account_id}") or "").strip()
+                    if raw:
+                        status_text = raw
+                        connected = ("로그인됨" in raw) or ("세션 저장" in raw)
+                except Exception as exc:
+                    status_text = f"확인 불가 ({exc})"
+            accounts.append(
+                {
+                    "account_id": account_id,
+                    "label": label,
+                    "status": status_text,
+                    "connected": connected,
+                }
+            )
+        return accounts
+
+    def get_band_scan_status(self, store_id: str) -> dict[str, Any]:
+        """Return current or last Band scan job status for ``store_id``."""
+        with self._lock:
+            if store_id not in self._runtimes:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            job = self._band_scan_jobs.get(store_id)
+            return dict(job) if job is not None else self._default_band_scan_job(store_id)
+
+    def get_band_overview(self, store_id: str, *, limit: int = 40) -> dict[str, Any]:
+        """Return Band monitor snapshot (active/reserved/sold), login status, and scan job."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        snapshot = read_band_monitor_snapshot(
+            runtime.db,
+            store_id=store_id,
+            captured_at=kst_now(),
+            limit_per_bucket=limit,
+        )
+        snapshot["accounts"] = self._probe_band_accounts(runtime)
+        snapshot["scan_job"] = self.get_band_scan_status(store_id)
+        return snapshot
+
+    def start_band_scan(
+        self,
+        store_id: str,
+        *,
+        mode: str = "incremental",
+        days: int = 3,
+    ) -> dict[str, Any]:
+        """Trigger a background Band scan with real-time SSE progress updates."""
+        norm_mode = str(mode or "incremental").strip().lower()
+        if norm_mode not in {"incremental", "reconcile"}:
+            raise ValueError(f"Unsupported band scan mode: {mode!r}")
+        scan_days = max(1, min(30, int(days)))
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            if runtime is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            if is_damine_lockout_now(store_id):
+                job = {
+                    **self._default_band_scan_job(store_id),
+                    "status": "SKIPPED_LOCKOUT",
+                    "mode": norm_mode,
+                    "message": "다미네 21:00/21:30 마감 락아웃 보호 구간입니다.",
+                    "finished_at": kst_now().isoformat(timespec="seconds"),
+                }
+                self._band_scan_jobs[store_id] = job
+                return dict(job)
+            existing = self._band_scan_jobs.get(store_id)
+            if existing is not None and existing.get("status") == "RUNNING":
+                return dict(existing)
+
+            job = {
+                "store_id": store_id,
+                "status": "RUNNING",
+                "mode": norm_mode,
+                "progress_current": 0,
+                "progress_total": 100,
+                "progress_pct": 5,
+                "message": "밴드 스캔 시작 중...",
+                "started_at": kst_now().isoformat(timespec="seconds"),
+                "finished_at": "",
+                "result_summary": "",
+                "error": "",
+            }
+            self._band_scan_jobs[store_id] = job
+
+        self._event_bus.publish("band_scan_progress", store_id, dict(job))
+
+        def _on_progress(current: int, total: int, message: str) -> None:
+            tot = max(1, int(total or 0))
+            cur = max(0, int(current or 0))
+            pct = min(99, max(5, int(round((cur / tot) * 100))))
+            with self._lock:
+                state = self._band_scan_jobs.get(store_id)
+                if state is None:
+                    return
+                state["progress_current"] = cur
+                state["progress_total"] = tot
+                state["progress_pct"] = pct
+                state["message"] = str(message or "밴드 스캔 진행 중...")
+                snap = dict(state)
+            self._event_bus.publish("band_scan_progress", store_id, snap)
+
+        def _worker() -> None:
+            try:
+                summary = ""
+                if norm_mode == "reconcile":
+                    fn = getattr(runtime, "reconcile_band_sales_and_hide_bunjang", None)
+                    if not callable(fn):
+                        raise RuntimeError("밴드 판매확정·번장숨김 서비스가 연결되지 않았습니다.")
+                    res = fn(progress_callback=_on_progress)
+                    if isinstance(res, dict):
+                        sold_n = int(res.get("sold_count", res.get("confirmed_count", 0)) or 0)
+                        hid_n = int(res.get("hidden_count", 0) or 0)
+                        summary = f"판매확정 {sold_n}건 · 번장 숨김 {hid_n}건"
+                    else:
+                        summary = "밴드 판매확정·번장숨김 동기화 완료"
+                else:
+                    fn = getattr(runtime, "import_band_incremental_ledger", None)
+                    if not callable(fn):
+                        fn = getattr(runtime, "import_band_30d_ledger", None)
+                    if callable(fn):
+                        try:
+                            res = fn(
+                                days=scan_days,
+                                background=True,
+                                progress_callback=_on_progress,
+                            )
+                        except TypeError:
+                            res = fn(days=scan_days, background=True)
+                        data = res if isinstance(res, dict) else {}
+                        total = int(data.get("total_posts", 0) or 0)
+                        matched = int(data.get("matched_skus", 0) or 0)
+                        sold_synced = int(data.get("band_sold_synced", 0) or 0)
+                        summary = (
+                            f"밴드 {scan_days}일 스캔 {total}건 · "
+                            f"매칭 {matched}건 · 판매승격 {sold_synced}건"
+                        )
+                    else:
+                        res = self.trigger_gear(store_id, gear_id="band_incremental_sync")
+                        summary = str(res.get("summary") or res.get("detail") or "밴드 스캔 완료")
+
+                with self._lock:
+                    state = self._band_scan_jobs[store_id]
+                    state["status"] = "COMPLETED"
+                    state["progress_pct"] = 100
+                    state["message"] = summary or "밴드 스캔 완료"
+                    state["result_summary"] = summary or "밴드 스캔 완료"
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("band_scan_finished", store_id, snap)
+                self._event_bus.publish("ledger_changed", store_id, snap)
+            except Exception as exc:
+                logger.exception("Mobile Band scan failed for store=%s", store_id)
+                with self._lock:
+                    state = self._band_scan_jobs[store_id]
+                    state["status"] = "FAILED"
+                    state["error"] = str(exc)
+                    state["message"] = f"스캔 실패: {exc}"
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("band_scan_finished", store_id, snap)
+
+        threading.Thread(
+            target=_worker,
+            name=f"nnos-band-scan-{store_id}",
+            daemon=True,
+        ).start()
+        return dict(job)
+
+
+    def _default_rotation_job(self, store_id: str) -> dict[str, Any]:
+        return {
+            "store_id": store_id,
+            "status": "IDLE",
+            "requested_count": 0,
+            "queued_count": 0,
+            "failed_count": 0,
+            "progress_current": 0,
+            "progress_total": 0,
+            "progress_pct": 0,
+            "message": "대기 중",
+            "started_at": "",
+            "finished_at": "",
+            "result_summary": "",
+            "error": "",
+        }
+
+    def get_rotation_publish_status(self, store_id: str) -> dict[str, Any]:
+        """Return current or last mobile Band rotation publish job state."""
+        with self._lock:
+            if store_id not in self._runtimes:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            job = self._rotation_jobs.get(store_id)
+            return dict(job) if job is not None else self._default_rotation_job(store_id)
+
+    def get_rotation_candidates(
+        self,
+        store_id: str,
+        *,
+        sort_by: str = "ai",
+        limit: int = 80,
+        search: str = "",
+    ) -> dict[str, Any]:
+        """Return Bunjang active inventory candidates for mobile Band rotation."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        data = list_bunjang_rotation_candidates(
+            runtime.db,
+            store_id=store_id,
+            sort_by=sort_by,
+            limit=limit,
+            search=search,
+            captured_at=kst_now(),
+        )
+        data["damine_lockout"] = is_damine_lockout_now(store_id)
+        data["publish_job"] = self.get_rotation_publish_status(store_id)
+        return data
+
+    def start_rotation_publish(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str],
+        schedule_date: str = "",
+        start_time: str = "10:00",
+        interval_minutes: int = 10,
+        start_price_krw: int | None = None,
+        account_mode: str = "both",
+    ) -> dict[str, Any]:
+        """Start background Bunjang -> Band Chrome CDP reservation publish with SSE progress."""
+        cleaned_ids = list(
+            dict.fromkeys(str(s).strip() for s in (sku_ids or []) if str(s or "").strip())
+        )
+        if not cleaned_ids:
+            raise ValueError("최소 1개 이상의 상품을 선택해 주세요.")
+        if len(cleaned_ids) > 60:
+            raise ValueError("한 번에 최대 60개까지 예약 발행할 수 있습니다.")
+
+        norm_acct = str(account_mode or "both").strip().lower()
+        if norm_acct == "both":
+            band_accounts: tuple[str, ...] = ("default", "slot2")
+        elif norm_acct in {"default", "slot2"}:
+            band_accounts = (norm_acct,)
+        else:
+            raise ValueError(f"Unsupported account_mode: {account_mode!r}")
+
+        interval = max(10, min(120, int(interval_minutes or 10)))
+        start_h, start_m = 10, 0
+        raw_time = str(start_time or "10:00").strip()
+        if ":" in raw_time:
+            parts_t = raw_time.split(":", 1)
+            start_h = max(0, min(23, int(parts_t[0])))
+            start_m = max(0, min(59, int(parts_t[1])))
+
+        price_override = (
+            int(start_price_krw)
+            if start_price_krw is not None and int(start_price_krw) > 0
+            else None
+        )
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            if runtime is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            if is_damine_lockout_now(store_id):
+                job = {
+                    **self._default_rotation_job(store_id),
+                    "status": "SKIPPED_LOCKOUT",
+                    "requested_count": len(cleaned_ids),
+                    "message": "다미네 21:00/21:30 마감 락아웃 보호 구간입니다.",
+                    "finished_at": kst_now().isoformat(timespec="seconds"),
+                }
+                self._rotation_jobs[store_id] = job
+                return dict(job)
+            existing = self._rotation_jobs.get(store_id)
+            if existing is not None and existing.get("status") == "RUNNING":
+                return dict(existing)
+
+            job = {
+                "store_id": store_id,
+                "status": "RUNNING",
+                "requested_count": len(cleaned_ids),
+                "queued_count": 0,
+                "failed_count": 0,
+                "progress_current": 0,
+                "progress_total": len(cleaned_ids),
+                "progress_pct": 5,
+                "message": f"밴드 예약 발행 준비 중 ({len(cleaned_ids)}건)...",
+                "started_at": kst_now().isoformat(timespec="seconds"),
+                "finished_at": "",
+                "result_summary": "",
+                "error": "",
+            }
+            self._rotation_jobs[store_id] = job
+
+        self._event_bus.publish("band_rotation_progress", store_id, dict(job))
+
+        def _on_progress(current: int, total: int, message: str) -> None:
+            tot = max(1, int(total or len(cleaned_ids)))
+            cur = max(0, int(current or 0))
+            pct = min(99, max(5, int(round((cur / tot) * 100))))
+            with self._lock:
+                state = self._rotation_jobs.get(store_id)
+                if state is None:
+                    return
+                state["progress_current"] = cur
+                state["progress_total"] = tot
+                state["progress_pct"] = pct
+                state["message"] = str(message or f"예약 발행 진행 중 ({cur}/{tot})")
+                snap = dict(state)
+            self._event_bus.publish("band_rotation_progress", store_id, snap)
+
+        def _worker() -> None:
+            try:
+                if price_override is not None:
+                    update_skus_band_start_price(runtime.db, cleaned_ids, price_override)
+
+                enqueue_fn = getattr(runtime, "enqueue_band_channeling_reservations", None)
+                if not callable(enqueue_fn):
+                    raise RuntimeError("밴드 예약 발행 서비스가 연결되지 않았습니다.")
+
+                policy = None
+                try:
+                    from nnos.services.cashflow_models import CashflowPolicy
+
+                    policy = CashflowPolicy(
+                        band_accounts=band_accounts,
+                        band_start_hour_kst=start_h,
+                        band_start_minute_kst=start_m,
+                        band_interval_minutes=interval,
+                        cutoff_date_kst=str(schedule_date or "").strip() or None,
+                    )
+                except Exception:
+                    policy = None
+
+                result = enqueue_fn(
+                    cleaned_ids,
+                    policy=policy,
+                    direct_shell=True,
+                    allow_excluded=True,
+                    progress_callback=_on_progress,
+                )
+                data = result if isinstance(result, dict) else {}
+                queued_cnt = int(data.get("queued_count", 0) or 0)
+                failed_cnt = int(data.get("failed_count", 0) or 0)
+                summary = (
+                    f"밴드 예약 발행 완료: 성공 {queued_cnt}건"
+                    + (f" · 실패 {failed_cnt}건" if failed_cnt > 0 else "")
+                )
+
+                with self._lock:
+                    state = self._rotation_jobs[store_id]
+                    state["status"] = "COMPLETED"
+                    state["queued_count"] = queued_cnt
+                    state["failed_count"] = failed_cnt
+                    state["progress_current"] = len(cleaned_ids)
+                    state["progress_pct"] = 100
+                    state["message"] = summary
+                    state["result_summary"] = summary
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("band_rotation_finished", store_id, snap)
+                self._event_bus.publish("ledger_changed", store_id, snap)
+            except Exception as exc:
+                logger.exception("Mobile Band rotation publish failed for store=%s", store_id)
+                with self._lock:
+                    state = self._rotation_jobs[store_id]
+                    state["status"] = "FAILED"
+                    state["error"] = str(exc)
+                    state["message"] = f"예약 발행 실패: {exc}"
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("band_rotation_finished", store_id, snap)
+
+        threading.Thread(
+            target=_worker,
+            name=f"nnos-band-rotation-{store_id}",
+            daemon=True,
+        ).start()
+        return dict(job)
 
 
 __all__ = ["HeadlessHubDaemon"]

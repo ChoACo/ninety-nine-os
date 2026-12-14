@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from conftest import create_sku
 from PyQt6.QtGui import QColor
 
+from conftest import create_sku
 from nnos.domain.entities import KST, kst_week_key
 from nnos.domain.enums import BudgetBucket, ChannelCode, ListingStatus, SchedulerTaskStatus
 from nnos.hud.app import MissionControlWindow

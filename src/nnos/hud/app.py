@@ -42,6 +42,7 @@ from nnos.config.store_profiles import (
 )
 from nnos.domain.entities import KST, kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
+from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT, EmbeddedMobileHubBridge
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
@@ -1495,6 +1496,7 @@ class MultiStoreShellWindow(QMainWindow):
         self._prewarm_cdp = prewarm_cdp
         self._active_profile_id = "ninety_nine"
         self._hud_opacity_pct = DEFAULT_HUD_OPACITY_PCT
+        self._mobile_hub_bridge: EmbeddedMobileHubBridge | None = None
 
         self.setMinimumSize(640, 420)
         self.resize(1280, 800)
@@ -1634,6 +1636,47 @@ class MultiStoreShellWindow(QMainWindow):
             self.ninety_nine_window = window
         elif profile_id == "damine":
             self.damine_window = window
+        self._register_store_with_mobile_hub(profile_id, runtime, window)
+
+    def _register_store_with_mobile_hub(
+        self,
+        profile_id: str,
+        runtime: NnosRuntime,
+        window: MissionControlWindow,
+    ) -> None:
+        """Expose mounted store over the embedded LAN HTTP/SSE server when enabled."""
+        if not self._prewarm_cdp:
+            return
+        store_secrets = getattr(window, "secure_store", None)
+        if store_secrets is not None and store_secrets.get("mobile_web_enabled") == "false":
+            return
+        if self._mobile_hub_bridge is None:
+            port = DEFAULT_MOBILE_WEB_PORT
+            token = ""
+            if store_secrets is not None:
+                raw_port = str(store_secrets.get("mobile_web_port") or "").strip()
+                if raw_port.isdigit():
+                    port = max(1024, min(65535, int(raw_port)))
+                token = str(store_secrets.get("mobile_web_token") or "").strip()
+            bridge = EmbeddedMobileHubBridge(port=port, api_token=token)
+            if store_secrets is not None and not token:
+                try:
+                    store_secrets.set("mobile_web_token", bridge.api_token)
+                except Exception:
+                    pass
+            self._mobile_hub_bridge = bridge
+        self._mobile_hub_bridge.register_store(
+            profile_id,
+            runtime,
+            engine=window._clockwork_engine,
+        )
+        settings_view = getattr(window, "settings", None)
+        if settings_view is not None and hasattr(settings_view, "refresh_mobile_web_card"):
+            settings_view.refresh_mobile_web_card(
+                access_url=self._mobile_hub_bridge.access_url,
+                api_token=self._mobile_hub_bridge.api_token,
+                running=self._mobile_hub_bridge.is_running,
+            )
 
     def _initialize_store(self, profile_id: str) -> None:
         profile = self.store_profiles[profile_id]
@@ -1846,6 +1889,8 @@ class MultiStoreShellWindow(QMainWindow):
     def closeEvent(self, event: object) -> None:
         if hasattr(self, "_mini_hud_sync_timer"):
             self._mini_hud_sync_timer.stop()
+        if self._mobile_hub_bridge is not None:
+            self._mobile_hub_bridge.stop()
         if hasattr(self, "shell_mini_hud"):
             self.shell_mini_hud.hide()
             self.shell_mini_hud.close()
