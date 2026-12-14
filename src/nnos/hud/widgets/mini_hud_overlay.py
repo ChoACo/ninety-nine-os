@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
@@ -16,6 +18,22 @@ from PyQt6.QtWidgets import (
 )
 
 from nnos.hud.theme import DARK_MONOCHROME_QSS, MUTED, SUCCESS, WARNING
+
+MIN_HUD_OPACITY_PCT = 30
+MAX_HUD_OPACITY_PCT = 100
+DEFAULT_HUD_OPACITY_PCT = 80
+
+
+def clamp_hud_opacity_pct(percent: int) -> int:
+    """Clamp user-selected HUD opacity percentage into [30, 100]."""
+    return max(MIN_HUD_OPACITY_PCT, min(MAX_HUD_OPACITY_PCT, int(percent)))
+
+
+def _normalize_store_badge(store_id: str, store_name: str = "") -> tuple[str, str]:
+    normalized_id = "damine" if str(store_id or "").strip().lower() == "damine" else "ninety_nine"
+    if store_name.strip():
+        return normalized_id, store_name.strip()
+    return normalized_id, ("다미네" if normalized_id == "damine" else "나인티나인")
 
 
 class MiniHudOverlay(QWidget):
@@ -34,7 +52,8 @@ class MiniHudOverlay(QWidget):
         self.setWindowFlags(flags)
         self.setObjectName("miniHudOverlay")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setWindowOpacity(0.86)
+        self._opacity_pct = 86
+        self.setWindowOpacity(self._opacity_pct / 100.0)
         self.setStyleSheet(
             DARK_MONOCHROME_QSS
             + " QWidget#miniHudOverlay { background: rgba(16, 19, 26, 224);"
@@ -95,6 +114,7 @@ class MiniHudOverlay(QWidget):
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedHeight(8)
         self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
         detail_layout.addWidget(self.progress_bar)
         summary = QHBoxLayout()
         self.sales_label = QLabel("오늘 매출 ₩0")
@@ -109,6 +129,16 @@ class MiniHudOverlay(QWidget):
         detail_layout.addWidget(open_main)
         self.details.setVisible(False)
         root.addWidget(self.details)
+
+    def set_opacity_percent(self, percent: int) -> int:
+        """Apply user-selected HUD opacity (30%–100%) immediately."""
+        clamped = clamp_hud_opacity_pct(percent)
+        self._opacity_pct = clamped
+        self.setWindowOpacity(clamped / 100.0)
+        return clamped
+
+    def opacity_percent(self) -> int:
+        return self._opacity_pct
 
     def toggle_expanded(self) -> None:
         """Toggle between the 360×46 slim bar and 360×150 detail card."""
@@ -154,6 +184,7 @@ class MiniHudOverlay(QWidget):
         game_text = " · 🎮 양보중" if self._game_yielding else ""
         self.gpu_label.setText(f"GPU {self._gpu_util_pct}%{game_text}")
         self.gpu_label.setStyleSheet(f"color: {WARNING if self._game_yielding else MUTED};")
+        has_active = self._progress_total > 0 or self._task_label != "대기 중"
         if self._progress_total > 0:
             percent = min(100, self._progress_value * 100 // self._progress_total)
             self.task_label.setText(
@@ -164,8 +195,9 @@ class MiniHudOverlay(QWidget):
             self.progress_bar.setValue(min(self._progress_value, self._progress_total))
         else:
             self.task_label.setText(self._task_label)
-            self.progress_bar.setRange(0, 0 if self._task_label != "대기 중" else 100)
+            self.progress_bar.setRange(0, 0 if has_active else 100)
             self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(has_active)
         self.detail_label.setText(self._task_detail)
         self.sales_label.setText(f"오늘 매출 ₩{self._daily_sales:,}")
         self.pending_label.setText(f"대기 제안 {self._pending_proposals:,}건")
@@ -198,8 +230,10 @@ class MiniHudOverlay(QWidget):
 class ShellMiniHudOverlay(QWidget):
     """High-end translucent floating HUD for dual-store OS control.
 
-    Starts discreetly in the top-right corner of the desktop at low idle opacity,
-    fades crisply on hover, and launches the main OS window maximized on click.
+    Starts discreetly in the top-right corner of the desktop at user-configured
+    opacity, fades crisply on hover, and launches the main OS window maximized on click.
+    Task progress gauge bars are dynamically added only while a task is actively running,
+    labeled with the owning store ([나인티나인] or [다미네]).
     """
 
     open_maximized_requested = pyqtSignal(str, arguments=())
@@ -208,6 +242,8 @@ class ShellMiniHudOverlay(QWidget):
 
     COMPACT_WIDTH = 408
     COMPACT_HEIGHT = 44
+    EXPANDED_IDLE_HEIGHT = 138
+    ACTIVE_TASK_ROW_HEIGHT = 44
     EXPANDED_HEIGHT = 166
     IDLE_OPACITY = 0.80
     HOVER_OPACITY = 0.96
@@ -223,7 +259,11 @@ class ShellMiniHudOverlay(QWidget):
         self.setWindowTitle("Ninety-Nine OS · Mini HUD")
         self.setObjectName("shellMiniHud")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setWindowOpacity(self.IDLE_OPACITY)
+        self._opacity_pct = DEFAULT_HUD_OPACITY_PCT
+        self._idle_opacity = self.IDLE_OPACITY
+        self._hover_opacity = self.HOVER_OPACITY
+        self._hovered = False
+        self.setWindowOpacity(self._idle_opacity)
         self.setMouseTracking(True)
 
         self._expanded = False
@@ -238,6 +278,9 @@ class ShellMiniHudOverlay(QWidget):
         self._progress_value = 0
         self._progress_total = 0
         self._has_active_task = False
+        self._active_tasks: list[dict[str, object]] = []
+        self._active_task_rows: list[tuple[QFrame, QLabel, QProgressBar]] = []
+        self._active_task_signature: tuple[tuple[str, str, str], ...] = ()
 
         self.setFixedSize(self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
 
@@ -262,6 +305,11 @@ class ShellMiniHudOverlay(QWidget):
                 background: rgba(255, 255, 255, 0.04);
                 border: 1px solid rgba(255, 255, 255, 0.08);
                 border-radius: 12px;
+            }
+            QFrame[hudTaskRow="true"] {
+                background: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 8px;
             }
             QPushButton[hudChip="true"] {
                 background: rgba(255, 255, 255, 0.06);
@@ -318,13 +366,22 @@ class ShellMiniHudOverlay(QWidget):
                 background: rgba(239, 68, 68, 0.30);
                 color: #FFFFFF;
             }
-            QProgressBar#shellMiniHudProgress {
+            QProgressBar[hudTaskBar="ninety_nine"] {
                 background: rgba(255, 255, 255, 0.08);
                 border: none;
                 border-radius: 3px;
             }
-            QProgressBar#shellMiniHudProgress::chunk {
+            QProgressBar[hudTaskBar="ninety_nine"]::chunk {
                 background: #10B981;
+                border-radius: 3px;
+            }
+            QProgressBar[hudTaskBar="damine"] {
+                background: rgba(255, 255, 255, 0.08);
+                border: none;
+                border-radius: 3px;
+            }
+            QProgressBar[hudTaskBar="damine"]::chunk {
+                background: #F59E0B;
                 border-radius: 3px;
             }
             """
@@ -418,13 +475,15 @@ class ShellMiniHudOverlay(QWidget):
         self.detail_label.setWordWrap(True)
         detail_layout.addWidget(self.detail_label)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setObjectName("shellMiniHudProgress")
-        self.progress_bar.setFixedHeight(6)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        detail_layout.addWidget(self.progress_bar)
+        # Dynamic active-task gauge container: hidden when idle, created only per running task
+        self.active_tasks_container = QWidget()
+        self.active_tasks_container.setObjectName("shellMiniHudActiveTasks")
+        self.active_tasks_container.setStyleSheet("background: transparent;")
+        self.active_tasks_layout = QVBoxLayout(self.active_tasks_container)
+        self.active_tasks_layout.setContentsMargins(0, 0, 0, 0)
+        self.active_tasks_layout.setSpacing(5)
+        self.active_tasks_container.setVisible(False)
+        detail_layout.addWidget(self.active_tasks_container)
 
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
@@ -465,6 +524,143 @@ class ShellMiniHudOverlay(QWidget):
         self.details.setVisible(False)
         root.addWidget(self.details)
 
+    def set_opacity_percent(self, percent: int) -> int:
+        """Apply user-selected HUD opacity (30%–100%) immediately."""
+        clamped = clamp_hud_opacity_pct(percent)
+        self._opacity_pct = clamped
+        self._idle_opacity = clamped / 100.0
+        self._hover_opacity = min(1.0, max(self._idle_opacity, self._idle_opacity + 0.14))
+        self.setWindowOpacity(self._hover_opacity if self._hovered else self._idle_opacity)
+        return clamped
+
+    def opacity_percent(self) -> int:
+        return self._opacity_pct
+
+    def _computed_expanded_height(self) -> int:
+        row_count = len(self._active_tasks)
+        if row_count <= 0:
+            return self.EXPANDED_IDLE_HEIGHT
+        return self.EXPANDED_IDLE_HEIGHT + row_count * self.ACTIVE_TASK_ROW_HEIGHT
+
+    def _sync_window_size(self) -> None:
+        target_height = (
+            self._computed_expanded_height() if self._expanded else self.COMPACT_HEIGHT
+        )
+        self.setFixedSize(self.COMPACT_WIDTH, target_height)
+
+    def _clear_active_task_rows(self) -> None:
+        for row_frame, _pct_label, _bar in self._active_task_rows:
+            self.active_tasks_layout.removeWidget(row_frame)
+            row_frame.setParent(None)
+            row_frame.deleteLater()
+        self._active_task_rows.clear()
+        self._active_task_signature = ()
+
+    @staticmethod
+    def _format_task_progress(value: int, total: int) -> str:
+        if total > 0:
+            clamped = min(max(0, value), total)
+            pct = min(100, clamped * 100 // total)
+            return f"{pct}% ({clamped}/{total})"
+        return "진행 중"
+
+    def _sync_active_task_rows(self, tasks: list[dict[str, object]]) -> None:
+        self._active_tasks = tasks
+        if not tasks:
+            if self._active_task_rows:
+                self._clear_active_task_rows()
+            self.active_tasks_container.setVisible(False)
+            self._sync_window_size()
+            return
+
+        signature = tuple(
+            (
+                str(item.get("store_id") or "ninety_nine"),
+                str(item.get("store_name") or ""),
+                str(item.get("label") or ""),
+            )
+            for item in tasks
+        )
+        if signature == self._active_task_signature and len(self._active_task_rows) == len(tasks):
+            for item, (_row, pct_label, bar) in zip(tasks, self._active_task_rows, strict=True):
+                val = max(0, int(item.get("value") or 0))
+                tot = max(0, int(item.get("total") or 0))
+                pct_label.setText(self._format_task_progress(val, tot))
+                if tot > 0:
+                    bar.setRange(0, tot)
+                    bar.setValue(min(val, tot))
+                else:
+                    bar.setRange(0, 0)
+            self.active_tasks_container.setVisible(True)
+            return
+
+        self._clear_active_task_rows()
+        for item in tasks:
+            store_id, store_name = _normalize_store_badge(
+                str(item.get("store_id") or "ninety_nine"),
+                str(item.get("store_name") or ""),
+            )
+            label_text = str(item.get("label") or f"{store_name} 작업 중").strip()
+            val = max(0, int(item.get("value") or 0))
+            tot = max(0, int(item.get("total") or 0))
+
+            row_frame = QFrame()
+            row_frame.setProperty("hudTaskRow", True)
+            row_layout = QVBoxLayout(row_frame)
+            row_layout.setContentsMargins(8, 5, 8, 6)
+            row_layout.setSpacing(4)
+
+            header = QHBoxLayout()
+            header.setContentsMargins(0, 0, 0, 0)
+            header.setSpacing(6)
+
+            badge = QLabel(store_name)
+            if store_id == "damine":
+                badge_style = (
+                    "background: rgba(245, 158, 11, 0.20); color: #FBBF24; "
+                    "border: 1px solid rgba(245, 158, 11, 0.48); border-radius: 6px; "
+                    "padding: 1px 6px; font-size: 10px; font-weight: 800;"
+                )
+            else:
+                badge_style = (
+                    "background: rgba(16, 185, 129, 0.20); color: #34D399; "
+                    "border: 1px solid rgba(16, 185, 129, 0.48); border-radius: 6px; "
+                    "padding: 1px 6px; font-size: 10px; font-weight: 800;"
+                )
+            badge.setStyleSheet(badge_style)
+            header.addWidget(badge)
+
+            title = QLabel(label_text)
+            title.setStyleSheet(
+                "color: #F3F4F6; font-size: 11px; font-weight: 600; background: transparent;"
+            )
+            header.addWidget(title, 1)
+
+            pct_label = QLabel(self._format_task_progress(val, tot))
+            pct_label.setStyleSheet(
+                "color: #9CA3AF; font-size: 10px; font-weight: 700; background: transparent;"
+            )
+            header.addWidget(pct_label)
+            row_layout.addLayout(header)
+
+            bar = QProgressBar()
+            bar.setProperty("hudTaskBar", store_id)
+            bar.setFixedHeight(6)
+            bar.setTextVisible(False)
+            if tot > 0:
+                bar.setRange(0, tot)
+                bar.setValue(min(val, tot))
+            else:
+                bar.setRange(0, 0)
+            row_layout.addWidget(bar)
+
+            self.active_tasks_layout.addWidget(row_frame)
+            self._active_task_rows.append((row_frame, pct_label, bar))
+
+        self._active_task_signature = signature
+        self.active_tasks_container.setVisible(True)
+        self._sync_window_size()
+
     def position_top_right(self) -> None:
         """Place the floating HUD cleanly near the top-right edge of the primary screen."""
         screen = QApplication.primaryScreen()
@@ -493,10 +689,7 @@ class ShellMiniHudOverlay(QWidget):
                 1,
             )
         )
-        self.setFixedSize(
-            self.COMPACT_WIDTH,
-            self.EXPANDED_HEIGHT if self._expanded else self.COMPACT_HEIGHT,
-        )
+        self._sync_window_size()
 
     def update_state(
         self,
@@ -510,6 +703,7 @@ class ShellMiniHudOverlay(QWidget):
         progress_value: int | None = None,
         progress_total: int | None = None,
         has_active_task: bool | None = None,
+        active_tasks: Sequence[dict[str, object]] | None = None,
     ) -> None:
         if active_store_id is not None:
             self._active_store_id = active_store_id
@@ -527,36 +721,78 @@ class ShellMiniHudOverlay(QWidget):
             self._progress_value = max(0, progress_value)
         if progress_total is not None:
             self._progress_total = max(0, progress_total)
-        if has_active_task is not None:
-            self._has_active_task = bool(has_active_task)
+
+        resolved_tasks: list[dict[str, object]]
+        if active_tasks is not None:
+            resolved_tasks = [dict(item) for item in active_tasks]
+            self._has_active_task = (
+                bool(has_active_task) if has_active_task is not None else bool(resolved_tasks)
+            )
+        else:
+            if has_active_task is not None:
+                self._has_active_task = bool(has_active_task)
+            if self._has_active_task:
+                sid, sname = _normalize_store_badge(self._active_store_id)
+                resolved_tasks = [
+                    {
+                        "store_id": sid,
+                        "store_name": sname,
+                        "label": self._status_text,
+                        "value": self._progress_value,
+                        "total": self._progress_total,
+                    }
+                ]
+            else:
+                resolved_tasks = []
+
+        self._sync_active_task_rows(resolved_tasks)
 
         dot_color = "#F59E0B" if self._has_active_task else "#10B981"
         self.live_dot.setStyleSheet(
             f"color: {dot_color}; font-size: 10px; background: transparent;"
         )
-        if self._has_active_task and self._progress_total > 0:
-            pct = min(100, self._progress_value * 100 // self._progress_total)
-            self.status_label.setText(f"{self._status_text} {pct}%")
-            self.progress_bar.setRange(0, self._progress_total)
-            self.progress_bar.setValue(min(self._progress_value, self._progress_total))
-        elif self._has_active_task:
-            self.status_label.setText(self._status_text)
-            self.progress_bar.setRange(0, 0)
+        if resolved_tasks:
+            if len(resolved_tasks) == 1:
+                first = resolved_tasks[0]
+                _sid, sname = _normalize_store_badge(
+                    str(first.get("store_id") or self._active_store_id),
+                    str(first.get("store_name") or ""),
+                )
+                label = str(first.get("label") or self._status_text)
+                val = max(0, int(first.get("value") or 0))
+                tot = max(0, int(first.get("total") or 0))
+                if tot > 0:
+                    pct = min(100, val * 100 // tot)
+                    self.status_label.setText(f"[{sname}] {label} {pct}%")
+                else:
+                    self.status_label.setText(f"[{sname}] {label}")
+            else:
+                store_names: list[str] = []
+                for item in resolved_tasks:
+                    _sid, sname = _normalize_store_badge(
+                        str(item.get("store_id") or "ninety_nine"),
+                        str(item.get("store_name") or ""),
+                    )
+                    if sname not in store_names:
+                        store_names.append(sname)
+                prefix = "·".join(store_names)
+                self.status_label.setText(f"[{prefix}] 작업 {len(resolved_tasks)}건 진행 중")
         else:
             self.status_label.setText(f"GPU {self._gpu_util_pct}% · {self._status_text}")
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
+
         self.detail_label.setText(self._detail_text)
         self.sales_label.setText(f"오늘 매출 ₩{self._daily_sales_krw:,}")
         self.schedule_label.setText(self._damine_schedule_text)
         self.stop_button.setVisible(self._has_active_task)
 
     def enterEvent(self, event: QEvent | None) -> None:
-        self.setWindowOpacity(self.HOVER_OPACITY)
+        self._hovered = True
+        self.setWindowOpacity(self._hover_opacity)
         super().enterEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: QEvent | None) -> None:
-        self.setWindowOpacity(self.IDLE_OPACITY)
+        self._hovered = False
+        self.setWindowOpacity(self._idle_opacity)
         super().leaveEvent(event)  # type: ignore[arg-type]
 
     def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:

@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +34,12 @@ from nnos.hud.widgets.design_system import (
     SECTION_SPACING,
     make_page_header,
     style_surface_card,
+)
+from nnos.hud.widgets.mini_hud_overlay import (
+    DEFAULT_HUD_OPACITY_PCT,
+    MAX_HUD_OPACITY_PCT,
+    MIN_HUD_OPACITY_PCT,
+    clamp_hud_opacity_pct,
 )
 
 LoginCommand = Callable[[str, str], str]
@@ -58,6 +65,7 @@ class SettingsView(QWidget):
     band_ledger_import_requested = pyqtSignal()
     studio_settings_saved = pyqtSignal(object, arguments=())
     chrome_background_changed = pyqtSignal(bool)
+    hud_opacity_changed = pyqtSignal(int)
     db_backup_requested = pyqtSignal(bool)
 
     def __init__(
@@ -169,6 +177,35 @@ class SettingsView(QWidget):
         self.chrome_background_checkbox.toggled.connect(self._save_chrome_background_mode)
         login_layout.addWidget(self.chrome_background_checkbox)
         root.addWidget(login_card)
+
+        hud_card = QFrame()
+        hud_card.setObjectName("card")
+        style_surface_card(hud_card)
+        hud_layout = QVBoxLayout(hud_card)
+        hud_layout.addWidget(QLabel("미니 HUD 설정"))
+        hud_opacity_row = QHBoxLayout()
+        hud_opacity_row.addWidget(QLabel("HUD 투명도"))
+        self.hud_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.hud_opacity_slider.setRange(MIN_HUD_OPACITY_PCT, MAX_HUD_OPACITY_PCT)
+        self.hud_opacity_slider.setSingleStep(5)
+        self.hud_opacity_slider.setPageStep(10)
+        initial_hud_opacity = self.get_hud_opacity_percent()
+        self.hud_opacity_slider.setValue(initial_hud_opacity)
+        self.hud_opacity_slider.valueChanged.connect(self._save_hud_opacity_percent)
+        hud_opacity_row.addWidget(self.hud_opacity_slider, 1)
+        self.hud_opacity_value_label = QLabel(f"{initial_hud_opacity}%")
+        self.hud_opacity_value_label.setMinimumWidth(42)
+        self.hud_opacity_value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        hud_opacity_row.addWidget(self.hud_opacity_value_label)
+        hud_layout.addLayout(hud_opacity_row)
+        hud_hint = QLabel(
+            "30%(투명) ~ 100%(불투명) · 슬라이더 조절 시 미니 HUD에 즉시 반영됩니다."
+        )
+        hud_hint.setStyleSheet("color: #9CA3AF; font-size: 11px;")
+        hud_layout.addWidget(hud_hint)
+        root.addWidget(hud_card)
 
         config_card = QFrame()
         config_card.setObjectName("card")
@@ -630,6 +667,31 @@ class SettingsView(QWidget):
         try:
             self._secure_store.set("chrome_background_mode", "true" if enabled else "false")
             self.chrome_background_changed.emit(enabled)
+        except Exception as exc:
+            self.status_message.emit(f"{type(exc).__name__}: {exc}")
+
+    def get_hud_opacity_percent(self) -> int:
+        raw = str(self._secure_store.get("mini_hud_opacity_pct") or "").strip()
+        try:
+            return clamp_hud_opacity_pct(int(raw)) if raw else DEFAULT_HUD_OPACITY_PCT
+        except (TypeError, ValueError):
+            return DEFAULT_HUD_OPACITY_PCT
+
+    def set_hud_opacity_percent(self, percent: int) -> None:
+        clamped = clamp_hud_opacity_pct(percent)
+        self.hud_opacity_slider.blockSignals(True)
+        try:
+            self.hud_opacity_slider.setValue(clamped)
+        finally:
+            self.hud_opacity_slider.blockSignals(False)
+        self.hud_opacity_value_label.setText(f"{clamped}%")
+
+    def _save_hud_opacity_percent(self, value: int) -> None:
+        clamped = clamp_hud_opacity_pct(value)
+        self.hud_opacity_value_label.setText(f"{clamped}%")
+        try:
+            self._secure_store.set("mini_hud_opacity_pct", str(clamped))
+            self.hud_opacity_changed.emit(clamped)
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 

@@ -209,6 +209,7 @@ class MissionControlTasksMixin:
 
     def _finish_bunjang_task(self, succeeded: bool, result: object) -> None:
         self._bunjang_task = None
+        self._active_task_progress = None
         self.dashboard.clear_command_progress()
         self.mini_hud.update_state(
             progress_label="대기 중",
@@ -617,3 +618,54 @@ class MissionControlTasksMixin:
                 marker(channel, account)
             except Exception as exc:
                 self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
+
+    def get_active_hud_tasks(self) -> list[dict[str, object]]:
+        """Return currently executing tasks for this store (empty when idle)."""
+        store_id = "damine" if self.store_profile_id == "damine" else "ninety_nine"
+        store_name = "다미네" if store_id == "damine" else "나인티나인"
+        tasks: list[dict[str, object]] = []
+        progress = self._active_task_progress
+        val = progress[0] if progress else 0
+        tot = progress[1] if progress else 0
+        prog_label = progress[2] if progress and progress[2] else ""
+
+        def _entry(label: str, v: int = 0, t: int = 0) -> dict[str, object]:
+            return {
+                "store_id": store_id,
+                "store_name": store_name,
+                "label": label,
+                "value": v,
+                "total": t,
+            }
+
+        if self._bunjang_task is not None and self._bunjang_task.isRunning():
+            label = (
+                prog_label
+                or str(self._bunjang_task_label or "").strip()
+                or "번장/밴드 작업 중"
+            )
+            tasks.append(_entry(label, val, tot))
+
+        if self._band_permission_task is not None and self._band_permission_task.isRunning():
+            matrix = getattr(self, "inventory_matrix", None)
+            perm_lbl = getattr(matrix, "band_permission_status_label", None)
+            perm_raw = perm_lbl.text().strip() if perm_lbl is not None else ""
+            tasks.append(_entry(perm_raw or "21:00 마감 장전 중"))
+
+        if self._clockwork_worker is not None and self._clockwork_worker.isRunning():
+            cw_label = str(getattr(self, "_clockwork_status_text", "") or "").strip()
+            tasks.append(_entry(cw_label or "자율 동기화 실행 중"))
+
+        for fallback_label, view in (
+            ("번장 작업실 처리 중", self.bunjang_intake_studio),
+            ("밴드 작업실 처리 중", self.band_intake_studio),
+            ("통합 재고 작업 중", self.inventory_matrix),
+            ("예약·로테이션 작업 중", self.cashflow),
+            ("최적화 작업 중", self.optimization),
+            ("번장 상세 스튜디오 작업 중", self.bunjang_studio),
+            ("번장 대기열 작업 중", self.bunjang_queue),
+        ):
+            checker = getattr(view, "has_running_task", None)
+            if callable(checker) and checker():
+                tasks.append(_entry(prog_label or fallback_label, val, tot))
+        return tasks

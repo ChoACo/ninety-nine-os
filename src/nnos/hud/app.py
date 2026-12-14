@@ -69,6 +69,7 @@ from nnos.hud.views.optimization_center import OptimizationCenter
 from nnos.hud.views.settings_view import SettingsView
 from nnos.hud.views.studio_workspace import StudioWorkspace
 from nnos.hud.widgets.mini_hud_overlay import (
+    DEFAULT_HUD_OPACITY_PCT,
     MiniHudOverlay,
     ShellMiniHudOverlay,
 )
@@ -251,6 +252,7 @@ class MissionControlWindow(
         self._runtime = runtime
         self._db = db
         self.store_profile_id = store_profile_id
+        self._active_task_progress: tuple[int, int, str] | None = None
         self._uow = LedgerUnitOfWork(db)
         self._outbox = OutboxRepository(db)
         self._catchup_command = catchup_command
@@ -295,6 +297,7 @@ class MissionControlWindow(
             default_secure_store_path(effective_storage),
             fallback_path=shared_secrets_path,
         )
+        self.secure_store = secure_store
         studio_preferences = {
             "background_preset": secure_store.get("studio_background_preset") or "AUTO",
             "watermark": secure_store.get("studio_watermark") != "false",
@@ -517,6 +520,8 @@ class MissionControlWindow(
         outer.addWidget(workspace, 1)
         self.setCentralWidget(central)
         self.mini_hud = MiniHudOverlay(self)
+        self.mini_hud.set_opacity_percent(self.settings.get_hud_opacity_percent())
+        self.settings.hud_opacity_changed.connect(self.mini_hud.set_opacity_percent)
         self.mini_hud.main_window_requested.connect(self._restore_main_window)
         self.mini_hud.dismissed.connect(
             lambda: self.mini_hud_toggle.setText("📌 미니 HUD")
@@ -1370,6 +1375,11 @@ class MissionControlWindow(
             self._show_error("현재 실행 중인 작업이 없습니다.")
 
     def _update_mini_hud_progress(self, completed: int, total: int, label: str) -> None:
+        self._active_task_progress = (
+            max(0, int(completed)),
+            max(0, int(total)),
+            str(label or "").strip(),
+        )
         self._sync_force_stop_button(force_enabled=True)
         self.mini_hud.update_state(
             progress_label=label,
@@ -1379,6 +1389,7 @@ class MissionControlWindow(
         )
 
     def _clear_mini_hud_task(self) -> None:
+        self._active_task_progress = None
         self._sync_force_stop_button()
         self.mini_hud.update_state(
             progress_label="대기 중",
@@ -1483,6 +1494,7 @@ class MultiStoreShellWindow(QMainWindow):
         self._runtime_factory = runtime_factory or build_runtime
         self._prewarm_cdp = prewarm_cdp
         self._active_profile_id = "ninety_nine"
+        self._hud_opacity_pct = DEFAULT_HUD_OPACITY_PCT
 
         self.setMinimumSize(640, 420)
         self.resize(1280, 800)
@@ -1506,7 +1518,12 @@ class MultiStoreShellWindow(QMainWindow):
             # Defer Damine mount until event loop starts so Mini HUD appears immediately.
             QTimer.singleShot(250, self._ensure_damine_initialized_background)
 
+        if self.ninety_nine_window is not None:
+            self._hud_opacity_pct = (
+                self.ninety_nine_window.settings.get_hud_opacity_percent()
+            )
         self.shell_mini_hud = ShellMiniHudOverlay()
+        self.shell_mini_hud.set_opacity_percent(self._hud_opacity_pct)
         self.shell_mini_hud.open_maximized_requested.connect(self.show_maximized_store)
         self.shell_mini_hud.stop_tasks_requested.connect(self._force_stop_all_stores)
         self.shell_mini_hud.quit_requested.connect(self._quit_from_mini_hud)
@@ -1609,6 +1626,10 @@ class MultiStoreShellWindow(QMainWindow):
         self.store_stack.addWidget(window)
         self.store_windows[profile_id] = window
         self.store_storages[profile_id] = storage
+        if hasattr(window, "settings") and hasattr(window.settings, "hud_opacity_changed"):
+            window.settings.hud_opacity_changed.connect(self._apply_hud_opacity)
+            if hasattr(self, "shell_mini_hud"):
+                window.settings.set_hud_opacity_percent(self._hud_opacity_pct)
         if profile_id == "ninety_nine":
             self.ninety_nine_window = window
         elif profile_id == "damine":
@@ -1734,13 +1755,31 @@ class MultiStoreShellWindow(QMainWindow):
             if app is not None:
                 app.quit()
 
+    def _apply_hud_opacity(self, percent: int) -> None:
+        """Apply mini HUD opacity immediately and sync across both store tabs."""
+        if hasattr(self, "shell_mini_hud"):
+            clamped = self.shell_mini_hud.set_opacity_percent(percent)
+        else:
+            clamped = max(30, min(100, int(percent)))
+        self._hud_opacity_pct = clamped
+        for win in tuple(self.store_windows.values()):
+            settings_view = getattr(win, "settings", None)
+            if settings_view is not None and hasattr(settings_view, "set_hud_opacity_percent"):
+                settings_view.set_hud_opacity_percent(clamped)
+            store_secrets = getattr(win, "secure_store", None)
+            if store_secrets is not None:
+                try:
+                    store_secrets.set("mini_hud_opacity_pct", str(clamped))
+                except Exception:
+                    pass
+
     def _sync_shell_mini_hud(self) -> None:
         if not hasattr(self, "shell_mini_hud"):
             return
         gpu_pct = 0
         total_sales = 0
-        active_task = False
-        status_text = "자율 가동 중"
+        active_tasks: list[dict[str, object]] = []
+        status_text = "자율 대기 중"
         detail_text = "나인티나인 · 다미네 자율 동기화 엔진 대기 중"
         damine_schedule_text = "다미네 21:00 정각 마감 대기"
         latest_clockwork_detail = ""
@@ -1754,12 +1793,24 @@ class MultiStoreShellWindow(QMainWindow):
             cw_label = str(getattr(win, "_clockwork_status_text", "") or "").strip()
             if cw_label:
                 latest_clockwork_detail = f"⚙ [{store_name}] {cw_label}"
-            has_task_fn = getattr(win, "_has_any_running_task", None)
-            if callable(has_task_fn) and has_task_fn():
-                active_task = True
-                label = str(getattr(win, "_bunjang_task_label", "") or "").strip()
-                status_text = label or cw_label or f"{store_name} 작업 중"
-                detail_text = f"[{store_name}] {status_text}"
+
+            get_tasks_fn = getattr(win, "get_active_hud_tasks", None)
+            if callable(get_tasks_fn):
+                active_tasks.extend(get_tasks_fn())
+            else:
+                has_task_fn = getattr(win, "_has_any_running_task", None)
+                if callable(has_task_fn) and has_task_fn():
+                    label = str(getattr(win, "_bunjang_task_label", "") or "").strip()
+                    active_tasks.append(
+                        {
+                            "store_id": pid,
+                            "store_name": store_name,
+                            "label": label or cw_label or f"{store_name} 작업 중",
+                            "value": 0,
+                            "total": 0,
+                        }
+                    )
+
             if pid == "damine":
                 perm_label = getattr(
                     getattr(win, "inventory_matrix", None),
@@ -1768,12 +1819,17 @@ class MultiStoreShellWindow(QMainWindow):
                 )
                 if perm_label is not None and perm_label.text().strip():
                     damine_schedule_text = perm_label.text().strip()
-                    if getattr(win, "_band_permission_task", None) is not None:
-                        active_task = True
-                        status_text = "21:00 마감 장전 중"
-                        detail_text = damine_schedule_text
 
-        if not active_task and latest_clockwork_detail:
+        if active_tasks:
+            first = active_tasks[0]
+            first_store = str(first.get("store_name") or "나인티나인")
+            first_label = str(first.get("label") or f"{first_store} 작업 중")
+            status_text = first_label
+            if len(active_tasks) == 1:
+                detail_text = f"[{first_store}] {first_label}"
+            else:
+                detail_text = f"동시 작업 {len(active_tasks)}건 진행 중"
+        elif latest_clockwork_detail:
             detail_text = latest_clockwork_detail
 
         self.shell_mini_hud.update_state(
@@ -1783,7 +1839,8 @@ class MultiStoreShellWindow(QMainWindow):
             detail_text=detail_text,
             damine_schedule_text=damine_schedule_text,
             daily_sales_krw=total_sales,
-            has_active_task=active_task,
+            has_active_task=bool(active_tasks),
+            active_tasks=active_tasks,
         )
 
     def closeEvent(self, event: object) -> None:
