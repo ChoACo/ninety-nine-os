@@ -37,6 +37,7 @@ class ChannelCode(StrEnum):
     KARROT = "karrot"
     CHARAN = "charan"
     JOONGNA = "joongna"
+    STOREFRONT = "storefront"
 
 
 class ListingStatus(StrEnum):

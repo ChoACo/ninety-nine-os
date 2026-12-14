@@ -35,6 +35,7 @@ class TransportKind(StrEnum):
 
     WEB_CDP = "WEB_CDP"
     MOBILE_ADB = "MOBILE_ADB"
+    REST_API = "REST_API"
 
 
 class TransportError(RuntimeError):
