@@ -265,3 +265,9 @@ def test_hud_workers_and_dashboard_activity_log_wiring_ast() -> None:
         assert "grace_days=3" not in src and "grace_days: int = 3" not in src, (
             f"{rel} still contains grace_days=3"
         )
+
+
+def test_bootstrap_module_imports_cleanly_at_runtime() -> None:
+    import nnos.bootstrap as bootstrap
+
+    assert hasattr(bootstrap, "NnosRuntime")

@@ -13,7 +13,7 @@ import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -160,6 +160,7 @@ from nnos.orchestrator.catchup_scheduler import (
 )
 from nnos.orchestrator.cross_channel_lock import CrossChannelLock, OutboxDispatcher
 from nnos.orchestrator.intake_pipeline import IntakePipeline, _catalog_title
+from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
 from nnos.services import *  # noqa: F403
 from nnos.services.market_harvester import MarketWarehouseHarvester
 from nnos.transports.sleep_guard import PowerEvent, SleepGuard
