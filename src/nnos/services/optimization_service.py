@@ -4,6 +4,11 @@ from __future__ import annotations
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
 from nnos.channels.band.post_content import band_post_body
+from nnos.intelligence.optimization_ai_rewriter import OptimizationAiRewriter
+from nnos.intelligence.optimization_impact import (
+    AppliedImpactSummary,
+    OptimizationImpactTracker,
+)
 
 from . import (
     PRIORITY_PUBLISH,
@@ -79,9 +84,20 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         )
         applied_skus = set(str(sku_id) for sku_id in result["applied_sku_ids"])
         applied_proposal_ids: list[str] = []
+        skus_repo = SkuRepository(self.db)
         for proposal in candidates:
             if proposal.sku_id in applied_skus:
-                proposals_repo.mark_applied(proposal.proposal_id)
+                sku_now = skus_repo.get_sku(proposal.sku_id)
+                baseline = (
+                    {
+                        "views": sku_now.attributes.get("bunjang_views", 0),
+                        "likes": sku_now.attributes.get("bunjang_likes", 0),
+                        "price_krw": sku_now.base_list_price_krw,
+                    }
+                    if sku_now is not None
+                    else None
+                )
+                proposals_repo.mark_applied(proposal.proposal_id, baseline=baseline)
                 applied_proposal_ids.append(proposal.proposal_id)
         return {**result, "applied_proposal_ids": applied_proposal_ids}
 
@@ -439,3 +455,43 @@ class OptimizationServiceMixin(RuntimeServiceMixin):
         self, status: ProposalStatus | str | None = None
     ) -> list[OptimizationProposal]:
         return OptimizationProposalRepository(self.db).list_proposals(status)
+
+    def rewrite_optimization_proposal_with_ai(
+        self,
+        proposal_id: str,
+        *,
+        llm_caller: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        """PR-82 Stage 2: On-demand AI rewrite of a PENDING proposal's title, tags, and copy."""
+        proposals = OptimizationProposalRepository(self.db)
+        proposal = proposals.get_proposal(proposal_id)
+        if proposal is None or proposal.status != "PENDING":
+            raise ValueError(f"Pending optimization proposal not found: {proposal_id}")
+        sku = SkuRepository(self.db).get_sku(proposal.sku_id)
+        if sku is None:
+            raise ValueError(f"Optimization proposal SKU not found: {proposal.sku_id}")
+
+        rewriter = OptimizationAiRewriter(llm_caller=llm_caller)
+        rewrite = rewriter.rewrite(proposal, sku)
+        updated_payload = dict(proposal.proposed_payload)
+        updated_payload["title"] = rewrite.title
+        updated_payload["hashtags"] = rewrite.hashtags
+        updated_payload["description"] = rewrite.description
+        updated_payload["ai_rewrite_engine"] = rewrite.engine
+        updated_payload["ai_rewrite_model"] = rewrite.model
+
+        updated = proposals.update_pending_proposed_payload(
+            proposal_id,
+            updated_payload,
+            reason_suffix=rewrite.summary,
+        )
+        return {
+            "proposal": updated,
+            "engine": rewrite.engine,
+            "model": rewrite.model,
+            "summary": rewrite.summary,
+        }
+
+    def optimization_impact_summary(self) -> AppliedImpactSummary:
+        """PR-82 Stage 3: Evaluate Before/After 7-day impact across APPLIED proposals."""
+        return OptimizationImpactTracker(self.db, now=kst_now()).summarize()

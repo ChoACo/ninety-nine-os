@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
+from statistics import median
 from typing import Any
 
 from nnos.domain.catalog_copy import build_bunjang_hashtags
@@ -15,6 +16,10 @@ from nnos.intelligence.pricing_engine_v2 import season_status_for_month
 from nnos.intelligence.sales_learner import SalesPricingLearner, StoreSalesBenchmark
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.market_warehouse_repo import (
+    MarketWarehouseRepository,
+    normalize_bucket_key,
+)
 from nnos.ledger.optimization_repo import (
     DiagnosisCode,
     OptimizationProposal,
@@ -70,6 +75,7 @@ class OptimizationAdvisor:
         self._skus = SkuRepository(db)
         self._proposals = OptimizationProposalRepository(db)
         self._sales = SalesPricingLearner(db)
+        self._warehouse = MarketWarehouseRepository(db)
         self._now = (now or datetime.now(KST)).astimezone(KST)
 
     def diagnose(
@@ -103,6 +109,78 @@ class OptimizationAdvisor:
             if proposal is not None:
                 created.append(proposal)
         return created
+
+    def _query_warehouse_price_signal(self, sku: Sku) -> dict[str, Any] | None:
+        """PR-82 Stage 1: Re-query live market_warehouse_listings for fresh comparable prices."""
+        brand_key = normalize_bucket_key(sku.brand)
+        if not brand_key:
+            return None
+        category_key = normalize_bucket_key(sku.category)
+        is_kids = str(sku.gender_target or "").upper() == "KIDS"
+        try:
+            rows = (
+                self._warehouse.list_bucket(
+                    brand_key=brand_key,
+                    category_key=category_key,
+                    is_kids=is_kids,
+                    limit=200,
+                )
+                if category_key
+                else []
+            )
+            if len(rows) < 3:
+                with self.db.read_connection() as conn:
+                    db_rows = conn.execute(
+                        """
+                        SELECT price_krw, status FROM market_warehouse_listings
+                        WHERE brand_key = ? AND is_kids = ? AND price_krw >= 3000
+                        ORDER BY COALESCE(posted_at_ts, 0) DESC, last_seen_at DESC
+                        LIMIT 200;
+                        """,
+                        (brand_key, int(is_kids)),
+                    ).fetchall()
+                rows = [dict(r) for r in db_rows]
+        except Exception:
+            return None
+
+        sold_prices: list[int] = []
+        avail_prices: list[int] = []
+        low_bound = max(3_000, int(sku.base_list_price_krw * 0.25))
+        high_bound = max(50_000, int(sku.base_list_price_krw * 3.0))
+        for row in rows:
+            price = _integer(row.get("price_krw"))
+            if price is None or not (low_bound <= price <= high_bound):
+                continue
+            if str(row.get("status") or "").upper() == "SOLD":
+                sold_prices.append(price)
+            else:
+                avail_prices.append(price)
+
+        all_prices = sold_prices + avail_prices
+        if len(all_prices) < 3 and len(sold_prices) < 2:
+            return None
+        sold_med = int(round(median(sold_prices))) if sold_prices else None
+        avail_med = int(round(median(avail_prices))) if avail_prices else None
+        if sold_med is not None and len(sold_prices) >= 2:
+            market_med = sold_med
+        elif sold_med is not None and avail_med is not None:
+            market_med = int(round(sold_med * 0.65 + avail_med * 0.35))
+        else:
+            market_med = int(round(median(all_prices)))
+        market_med = ((market_med + 500) // 1_000) * 1_000
+        gap_pct = (
+            round(((sku.base_list_price_krw - market_med) / market_med) * 100.0, 1)
+            if market_med > 0
+            else 0.0
+        )
+        return {
+            "market_median_krw": market_med,
+            "sold_median_krw": sold_med,
+            "available_median_krw": avail_med,
+            "sold_count": len(sold_prices),
+            "sample_count": len(all_prices),
+            "price_gap_pct": gap_pct,
+        }
 
     def _proposal_for_listing(
         self,
@@ -216,6 +294,7 @@ class OptimizationAdvisor:
         if self._proposals.has_approved_proposal(sku.sku_id, diagnosis):
             return None
 
+        warehouse_signal = self._query_warehouse_price_signal(sku)
         current_payload = self._current_payload(
             sku,
             registered_at=registered_at,
@@ -224,6 +303,7 @@ class OptimizationAdvisor:
             likes=likes,
             average_views=average_views,
             season_status=season_status,
+            warehouse_signal=warehouse_signal,
         )
         proposed_payload = dict(current_payload)
         # Metadata is shown in the comparison view but is never written to SKU fields.
@@ -238,6 +318,7 @@ class OptimizationAdvisor:
                 defer_price=high_end_off_season,
                 benchmark=benchmark,
                 age_days=age_days,
+                warehouse_signal=warehouse_signal,
             )
         elif diagnosis == "LOW_EXPOSURE":
             proposal_type = self._set_search_proposal(proposed_payload, sku)
@@ -251,6 +332,7 @@ class OptimizationAdvisor:
                 defer_price=high_end_off_season,
                 benchmark=benchmark,
                 age_days=age_days,
+                warehouse_signal=warehouse_signal,
             )
 
         if not self._has_actionable_change(current_payload, proposed_payload):
@@ -270,6 +352,7 @@ class OptimizationAdvisor:
             season_status=season_status,
             price_deferred=high_end_off_season,
             benchmark=benchmark,
+            warehouse_signal=warehouse_signal,
             current_price=sku.base_list_price_krw,
             proposed_price=int(
                 proposed_payload.get("base_list_price_krw", sku.base_list_price_krw)
@@ -295,6 +378,7 @@ class OptimizationAdvisor:
         likes: int | None,
         average_views: float | None,
         season_status: str,
+        warehouse_signal: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         hashtags = sku.attributes.get("hashtags")
         tags = [str(item) for item in hashtags] if isinstance(hashtags, (list, tuple)) else []
@@ -314,6 +398,12 @@ class OptimizationAdvisor:
                 "market_tier": str(sku.attributes.get("market_tier") or "NON_MAINSTREAM"),
                 "garment_season": str(sku.attributes.get("garment_season") or "ALL_SEASON"),
                 "season_status": season_status,
+                "like_rate_pct": (
+                    round((likes / views) * 100.0, 1)
+                    if views is not None and views > 0 and likes is not None
+                    else None
+                ),
+                "warehouse_signal": dict(warehouse_signal) if warehouse_signal else None,
             },
         }
 
@@ -357,6 +447,7 @@ class OptimizationAdvisor:
         defer_price: bool,
         benchmark: StoreSalesBenchmark | None = None,
         age_days: int = 14,
+        warehouse_signal: Mapping[str, Any] | None = None,
     ) -> None:
         if defer_price:
             return
@@ -374,6 +465,16 @@ class OptimizationAdvisor:
             if target < current:
                 proposed["base_list_price_krw"] = target
             return
+        # PR-82 Stage 1: Prefer fresh live market_warehouse re-query median.
+        if isinstance(warehouse_signal, Mapping):
+            wh_median = _integer(warehouse_signal.get("market_median_krw"))
+            if wh_median is not None and 0 < wh_median < current:
+                midpoint = (current + wh_median) / 2
+                rounded_midpoint = int((midpoint + 500) // 1_000) * 1_000
+                target = max(minimum_price, minimum_for_reduction_cap, rounded_midpoint)
+                if target < current:
+                    proposed["base_list_price_krw"] = target
+                return
         # Check Bunjang market evidence median before falling back to age-tiered markdown.
         evidence = sku.attributes.get("bunjang_price_evidence")
         if isinstance(evidence, Mapping):
@@ -472,6 +573,7 @@ class OptimizationAdvisor:
         season_status: str,
         price_deferred: bool,
         benchmark: StoreSalesBenchmark | None = None,
+        warehouse_signal: Mapping[str, Any] | None = None,
         current_price: int = 0,
         proposed_price: int = 0,
     ) -> str:
@@ -505,7 +607,24 @@ class OptimizationAdvisor:
                 learning_text += (
                     f" / 현재 {age_days}일차 {current_price:,}원 → {proposed_price:,}원 조정 제안"
                 )
-        return f"{reasons[diagnosis]} {metric_text} · {season_status}{learning_text}{suffix}"
+        ctr_text = (
+            f" · 찜전환율 {(likes / views) * 100:.1f}%"
+            if views is not None and views > 0 and likes is not None
+            else ""
+        )
+        wh_text = ""
+        if isinstance(warehouse_signal, Mapping):
+            wh_med = _integer(warehouse_signal.get("market_median_krw"))
+            wh_cnt = _integer(warehouse_signal.get("sample_count")) or 0
+            wh_sold = _integer(warehouse_signal.get("sold_count")) or 0
+            gap = warehouse_signal.get("price_gap_pct")
+            if wh_med is not None and wh_cnt > 0:
+                gap_str = f" ({gap:+.0f}%)" if isinstance(gap, (int, float)) else ""
+                wh_text = f" · 시세DB {wh_cnt}건(판매 {wh_sold}건) 중앙값 ₩{wh_med:,}{gap_str}"
+        return (
+            f"{reasons[diagnosis]} {metric_text}{ctr_text} · "
+            f"{season_status}{wh_text}{learning_text}{suffix}"
+        )
 
 
 __all__ = ["OptimizationAdvisor"]

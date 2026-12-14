@@ -55,6 +55,7 @@ from nnos.intelligence.band_disposal_selector import (
     BandDisposalCandidate,
     BandDisposalSelector,
 )
+from nnos.intelligence.optimization_impact import OptimizationImpactTracker
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.historical_sale_repo import HistoricalSaleRepository
 from nnos.ledger.optimization_repo import (
@@ -170,6 +171,7 @@ class OptimizationCenter(QWidget):
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
         approve_band_disposal_command: Callable[..., object] | None = None,
+        ai_rewrite_command: Callable[[str], object] | None = None,
         session_coordinator: ChannelSessionCoordinator | None = None,
         defer_initial_load: bool = False,
     ) -> None:
@@ -186,6 +188,7 @@ class OptimizationCenter(QWidget):
         self._reject_command = reject_command
         self._apply_approved_command = apply_approved_command
         self._approve_band_disposal_command = approve_band_disposal_command
+        self._ai_rewrite_command = ai_rewrite_command
         self._session_coordinator = session_coordinator
         self._syncing_checks = False
         self._entries: dict[str, OptimizationProposal] = {}
@@ -356,11 +359,30 @@ class OptimizationCenter(QWidget):
         )
         self.comparison_label.setProperty("role", "statusPill")
         detail.addWidget(self.comparison_label)
+        self.impact_banner_label = QLabel("")
+        self.impact_banner_label.setObjectName("optimizationImpactBanner")
+        self.impact_banner_label.setWordWrap(True)
+        self.impact_banner_label.setTextFormat(Qt.TextFormat.RichText)
+        self.impact_banner_label.setProperty("role", "statusPill")
+        self.impact_banner_label.setVisible(False)
+        detail.addWidget(self.impact_banner_label)
+
+        detail_tools_row = QHBoxLayout()
+        detail_tools_row.setSpacing(6)
         self.price_evidence_button = QPushButton("📊 가격 산정 근거")
         self.price_evidence_button.setObjectName("priceEvidenceButton")
         self.price_evidence_button.clicked.connect(self.show_price_evidence)
         self.price_evidence_button.setEnabled(False)
-        detail.addWidget(self.price_evidence_button)
+        detail_tools_row.addWidget(self.price_evidence_button, 1)
+        self.ai_rewrite_button = QPushButton("✨ AI 문구·제목 리라이팅")
+        self.ai_rewrite_button.setObjectName("aiRewriteButton")
+        self.ai_rewrite_button.setToolTip(
+            "선택한 대기 제안을 진단 유형에 맞춰 AI(또는 로컬 MD 규칙)로 제목·태그·본문 리라이팅"
+        )
+        self.ai_rewrite_button.clicked.connect(self.rewrite_selected_with_ai)
+        self.ai_rewrite_button.setEnabled(False)
+        detail_tools_row.addWidget(self.ai_rewrite_button, 1)
+        detail.addLayout(detail_tools_row)
 
         form = QFormLayout()
         price_row = QHBoxLayout()
@@ -685,9 +707,20 @@ class OptimizationCenter(QWidget):
         approved = counts["APPROVED"]
         applied = counts["APPLIED"]
         rejected = counts["REJECTED"]
+        impact_suffix = ""
+        if applied > 0:
+            try:
+                impact = OptimizationImpactTracker(self._skus.db).summarize()
+                impact_suffix = (
+                    f"  |  📊 7일 성과: 판매 {impact.sold_count:,}건"
+                    f"({impact.conversion_rate_pct:.0f}%) · "
+                    f"반응상승 {impact.improved_count:,}건"
+                )
+            except Exception:
+                impact_suffix = ""
         self.status_kpi_label.setText(
             f"대기 {pending:,}건 · 승인 {approved:,}건 · "
-            f"반영완료 {applied:,}건 · 반려 {rejected:,}건"
+            f"반영완료 {applied:,}건 · 반려 {rejected:,}건{impact_suffix}"
         )
         self.approve_all_button.setToolTip(f"대기중 {pending:,}건을 한 번에 승인합니다.")
         self.approve_all_button.setEnabled(
@@ -961,10 +994,36 @@ class OptimizationCenter(QWidget):
         self.reason_label.setText(proposal.reason_text)
         likes = metrics.get("likes")
         likes_text = f"{likes}회" if isinstance(likes, int) else "미제공"
+        ctr_val = metrics.get("like_rate_pct")
+        ctr_str = f" · 찜전환 {ctr_val:.1f}%" if isinstance(ctr_val, (int, float)) else ""
+        wh_sig = metrics.get("warehouse_signal")
+        wh_str = ""
+        if isinstance(wh_sig, Mapping) and wh_sig.get("market_median_krw"):
+            wh_med = int(wh_sig["market_median_krw"])
+            wh_cnt = int(wh_sig.get("sample_count") or 0)
+            wh_sold = int(wh_sig.get("sold_count") or 0)
+            wh_str = f" · 시세DB {wh_cnt}건(판매 {wh_sold}건) 중앙값 ₩{wh_med:,}"
         self.metrics_label.setText(
             f"{tier} · {season} · 등록 {metrics.get('age_days', '?')}일 · "
-            f"조회 {metrics.get('views', '?')}회 · 찜 {likes_text}"
+            f"조회 {metrics.get('views', '?')}회 · 찜 {likes_text}{ctr_str}{wh_str}"
         )
+        if proposal.status == "APPLIED":
+            impact = OptimizationImpactTracker(self._skus.db).evaluate_proposal(proposal, sku)
+            v_sign = "+" if impact.delta_views >= 0 else ""
+            l_sign = "+" if impact.delta_likes >= 0 else ""
+            self.impact_banner_label.setText(
+                f"<b>📊 적용 전후 성과 추적 (Before → After)</b> · "
+                f"<span style='color:#38BDF8;font-weight:700;'>{impact.verdict_label()}</span><br>"
+                f"적용 {impact.days_since_applied}일 경과 · "
+                f"조회 {impact.views_before} → <b>{impact.views_after}</b> "
+                f"({v_sign}{impact.delta_views}회, 일평균 {impact.daily_views_before:.1f} → "
+                f"{impact.daily_views_after:.1f}) · "
+                f"찜 {impact.likes_before} → <b>{impact.likes_after}</b> "
+                f"({l_sign}{impact.delta_likes}회)"
+            )
+            self.impact_banner_label.setVisible(True)
+        else:
+            self.impact_banner_label.setVisible(False)
         current_price = current_payload.get("base_list_price_krw")
         proposed_price = proposed.get("base_list_price_krw", current_price)
         current_title = current_payload.get("title", "")
@@ -1006,6 +1065,7 @@ class OptimizationCenter(QWidget):
         idle = self._active_task is None
         pending = proposal.status == "PENDING" and idle
         self.approve_button.setEnabled(pending and self._approve_command is not None)
+        self.ai_rewrite_button.setEnabled(pending and self._ai_rewrite_command is not None)
         self.apply_now_button.setEnabled(pending and self._approve_command is not None)
         self.reject_button.setEnabled(pending and self._reject_command is not None)
         self.delete_button.setEnabled(idle)
@@ -1079,6 +1139,8 @@ class OptimizationCenter(QWidget):
         self.tags_input.clear()
         self.description_input.clear()
         self.price_evidence_button.setEnabled(False)
+        self.ai_rewrite_button.setEnabled(False)
+        self.impact_banner_label.setVisible(False)
         for button in (
             self.approve_button,
             self.apply_now_button,
@@ -1116,6 +1178,37 @@ class OptimizationCenter(QWidget):
     def _selected_proposal_id(self) -> str:
         item = self.proposal_list.currentItem()
         return str(item.data(Qt.ItemDataRole.UserRole)) if item is not None else ""
+
+    def rewrite_selected_with_ai(self) -> None:
+        proposal_id = self._selected_proposal_id()
+        proposal = self._entries.get(proposal_id) if proposal_id else None
+        command = self._ai_rewrite_command
+        if proposal is None or proposal.status != "PENDING" or command is None:
+            return
+        self._start_task(
+            "AI 문구·제목·태그 리라이팅 중...",
+            lambda _report: command(proposal.proposal_id),
+            self._finish_ai_rewrite,
+            popup=False,
+            progress_label="AI 리라이팅 중...",
+            channel_scope=None,
+        )
+
+    def _finish_ai_rewrite(self, result: object) -> None:
+        if not isinstance(result, Mapping):
+            self.status_message.emit(f"AI 리라이팅 결과를 확인할 수 없습니다: {result}")
+            return
+        updated = result.get("proposal")
+        summary = str(result.get("summary") or "AI 리라이팅 완료")
+        target_id = updated.proposal_id if isinstance(updated, OptimizationProposal) else None
+        self.refresh()
+        if target_id:
+            for row in range(self.proposal_list.count()):
+                item = self.proposal_list.item(row)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == target_id:
+                    self.proposal_list.setCurrentRow(row)
+                    break
+        self.status_message.emit(f"✨ {summary}")
 
     def approve_selected(self) -> None:
         self._approve_selected(apply_immediately=False)

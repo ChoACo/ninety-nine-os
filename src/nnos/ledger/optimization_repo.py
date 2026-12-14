@@ -345,15 +345,77 @@ class OptimizationProposalRepository:
             assert row is not None
             return self._from_row(row)
 
-    def mark_applied(self, proposal_id: str) -> OptimizationProposal:
+    def update_pending_proposed_payload(
+        self,
+        proposal_id: str,
+        proposed_payload: Mapping[str, Any],
+        *,
+        reason_suffix: str = "",
+    ) -> OptimizationProposal:
+        """Update a PENDING proposal's proposed_payload (e.g. after AI rewriting)."""
         with self.db.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT reason_text FROM optimization_proposals "
+                "WHERE proposal_id = ? AND status = 'PENDING';",
+                (proposal_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Pending optimization proposal not found: {proposal_id}")
+            reason = str(existing["reason_text"] or "")
+            if reason_suffix and reason_suffix not in reason:
+                reason = f"{reason} · {reason_suffix}".strip(" ·")
+            conn.execute(
+                """
+                UPDATE optimization_proposals
+                SET proposed_payload_json = ?, reason_text = ?
+                WHERE proposal_id = ? AND status = 'PENDING';
+                """,
+                (_json_payload(proposed_payload), reason, proposal_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM optimization_proposals WHERE proposal_id = ?;",
+                (proposal_id,),
+            ).fetchone()
+            assert row is not None
+            return self._from_row(row)
+
+    def mark_applied(
+        self,
+        proposal_id: str,
+        *,
+        baseline: Mapping[str, Any] | None = None,
+    ) -> OptimizationProposal:
+        now_iso = kst_now_iso()
+        with self.db.write_transaction() as conn:
+            existing = conn.execute(
+                "SELECT current_payload_json FROM optimization_proposals "
+                "WHERE proposal_id = ? AND status = 'APPROVED';",
+                (proposal_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Approved optimization proposal not found: {proposal_id}")
+            current_payload = _decode_payload(existing["current_payload_json"])
+            if baseline is not None:
+                current_payload["applied_baseline"] = {
+                    **dict(baseline),
+                    "applied_at": now_iso,
+                }
+            elif "applied_baseline" not in current_payload:
+                metrics = current_payload.get("metrics")
+                m = metrics if isinstance(metrics, Mapping) else {}
+                current_payload["applied_baseline"] = {
+                    "views": m.get("views", 0),
+                    "likes": m.get("likes", 0),
+                    "price_krw": current_payload.get("base_list_price_krw", 0),
+                    "applied_at": now_iso,
+                }
             cursor = conn.execute(
                 """
                 UPDATE optimization_proposals
-                SET status = 'APPLIED', resolved_at = ?
+                SET status = 'APPLIED', current_payload_json = ?, resolved_at = ?
                 WHERE proposal_id = ? AND status = 'APPROVED';
                 """,
-                (kst_now_iso(), proposal_id),
+                (_json_payload(current_payload), now_iso, proposal_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Approved optimization proposal not found: {proposal_id}")
