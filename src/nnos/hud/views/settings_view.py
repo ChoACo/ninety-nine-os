@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import secrets
+import threading
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -368,6 +369,9 @@ class SettingsView(QWidget):
         self.remote_hub_rotate_token_button = QPushButton("원격 토큰 재발급 (QR 갱신)")
         self.remote_hub_rotate_token_button.clicked.connect(self._rotate_remote_hub_token)
         remote_btn_row.addWidget(self.remote_hub_rotate_token_button)
+        self.remote_hub_update_button = QPushButton("노트북 원격 업데이트")
+        self.remote_hub_update_button.clicked.connect(self._trigger_remote_hub_update)
+        remote_btn_row.addWidget(self.remote_hub_update_button)
         remote_layout.addLayout(remote_btn_row)
         root.addWidget(remote_card)
         self._live_mobile_access_url: str = ""
@@ -1093,6 +1097,49 @@ class SettingsView(QWidget):
             )
         except Exception as exc:
             self.status_message.emit(f"원격 토큰 재발급 실패 ({type(exc).__name__}: {exc})")
+
+    def _trigger_remote_hub_update(self) -> None:
+        url = (
+            self.remote_hub_url_input.text().strip().rstrip("/")
+            or str(self._secure_store.get("remote_hub_url") or "").strip().rstrip("/")
+            or str(self._secure_store.get("mobile_web_public_url") or "").strip().rstrip("/")
+        )
+        token = (
+            self.remote_hub_token_input.text().strip()
+            or str(self._secure_store.get("remote_hub_token") or "").strip()
+        )
+        if not url or not url.startswith(("http://", "https://")):
+            self.status_message.emit("먼저 원격 서버 주소를 입력하고 저장하세요.")
+            return
+        if not token:
+            self.status_message.emit("원격 서버 토큰이 필요합니다.")
+            return
+        self.remote_hub_update_button.setEnabled(False)
+        self.status_message.emit("노트북 서버 원격 업데이트(git pull)를 요청했습니다...")
+
+        def _worker() -> None:
+            try:
+                client = RemoteHubSyncClient(url, token, timeout_sec=60.0)
+                res = client.trigger_remote_self_update()
+                before = str(res.get("before_commit") or "")
+                after = str(res.get("after_commit") or "")
+                if res.get("updated"):
+                    msg = (
+                        f"노트북 서버 업데이트 완료 ({before} → {after}). "
+                        "약 5초 후 새 코드로 자동 재기동됩니다."
+                    )
+                else:
+                    msg = f"노트북 서버가 이미 최신 버전입니다 ({after or before})."
+            except Exception as exc:
+                msg = f"노트북 원격 업데이트 실패 ({type(exc).__name__}: {exc})"
+
+            def _finish(text: str = msg) -> None:
+                self.remote_hub_update_button.setEnabled(True)
+                self.status_message.emit(text)
+
+            QTimer.singleShot(0, _finish)
+
+        threading.Thread(target=_worker, name="nnos-remote-update", daemon=True).start()
 
     def _copy_mobile_pairing_url(self) -> None:
         url = self.build_mobile_pairing_url()

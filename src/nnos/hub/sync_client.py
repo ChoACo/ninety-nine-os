@@ -94,6 +94,19 @@ class RemoteHubSyncClient:
             self.api_token = rotated
         return res
 
+    def trigger_remote_self_update(self, *, force_restart: bool = False) -> dict[str, Any]:
+        """Instruct the 24/7 Laptop Hub to git pull and restart cleanly."""
+        prev_timeout = self.timeout_sec
+        self.timeout_sec = max(prev_timeout, 60.0)
+        try:
+            return self._request_json(
+                "POST",
+                "/api/hub/self-update",
+                body={"force_restart": bool(force_restart)},
+            )
+        finally:
+            self.timeout_sec = prev_timeout
+
     def push_sku(self, store_id: str, sku_payload: dict[str, Any]) -> dict[str, Any]:
         enc_store = quote(store_id, safe="")
         return self._request_json(

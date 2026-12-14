@@ -43,6 +43,7 @@ class HubApiServer:
         port: int = 8799,
         api_token: str = "",
         on_token_rotated: Callable[[str], None] | None = None,
+        on_self_update: Callable[[bool], dict[str, Any]] | None = None,
     ) -> None:
         self._daemon = daemon
         self._host = host
@@ -50,6 +51,7 @@ class HubApiServer:
         self._token_lock = threading.RLock()
         self._api_token = api_token.strip()
         self._on_token_rotated = on_token_rotated
+        self._on_self_update = on_self_update
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -560,6 +562,22 @@ class HubApiServer:
                         )
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/hub/self-update":
+                    updater = server_ref._on_self_update
+                    if not callable(updater):
+                        self._send_json(
+                            501,
+                            {"error": "Remote self-update is only enabled in headless hub mode"},
+                        )
+                        return
+                    try:
+                        force_restart = bool(body.get("force_restart", False))
+                        result = updater(force_restart)
+                        self._send_json(200, result)
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
                     return
 
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})

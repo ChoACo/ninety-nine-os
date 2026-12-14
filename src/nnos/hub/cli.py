@@ -21,6 +21,7 @@ from nnos.config.store_profiles import (
 )
 from nnos.hub.api_server import HubApiServer
 from nnos.hub.daemon import HeadlessHubDaemon
+from nnos.hub.self_update import run_hub_self_update
 
 DEFAULT_STORE_ID = "ninety_nine"
 _MOBILE_TOKEN_SECRET_KEY = "mobile_hub_api_token"
@@ -124,6 +125,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             print(f"[Ninety-Nine OS Hub v2.5] Failed to persist rotated token: {exc}")
 
+    stop_event = threading.Event()
+    repo_dir = Path(__file__).resolve().parents[3]
+
+    def _handle_remote_self_update(force_restart: bool) -> dict[str, Any]:
+        return run_hub_self_update(
+            repo_dir,
+            force_restart=force_restart,
+            on_restart=stop_event.set,
+        )
+
     daemon = HeadlessHubDaemon(runtimes=runtimes)
     server = HubApiServer(
         daemon,
@@ -131,9 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         port=args.port,
         api_token=api_token,
         on_token_rotated=_persist_rotated_token,
+        on_self_update=_handle_remote_self_update,
     )
-
-    stop_event = threading.Event()
 
     def _handle_signal(_signum: int, _frame: object) -> None:
         stop_event.set()
