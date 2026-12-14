@@ -169,30 +169,13 @@ class BandNativeInventoryPanel(QWidget):
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         layout.addWidget(self.table, 1)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(6)
+        # PR-69: Retired manual 3-core sync / 3-day cleanup / refresh buttons.
         self.three_core_sync_button = QPushButton("🔗 3코어 통합 동기화")
-        self.three_core_sync_button.setToolTip(
-            "밴드 판매완료 상태를 OS 통합 재고(SOLD)와 번개장터 3일 보관 일정에 반영합니다."
-        )
-        self.three_core_sync_button.clicked.connect(
-            self.three_core_sync_requested.emit
-        )
-        actions.addWidget(self.three_core_sync_button)
-
+        self.three_core_sync_button.setVisible(False)
         self.cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리 (0건)")
-        self.cleanup_3d_button.setToolTip(
-            "밴드에서 판매완료(낙찰)된 뒤 3일간 번개장터에 숨김 보관된 상품을 "
-            "번개장터에서 정리합니다. (OS 판매완료·밴드 이력은 유지)"
-        )
-        self.cleanup_3d_button.clicked.connect(self.cleanup_3d_requested.emit)
-        actions.addWidget(self.cleanup_3d_button)
-
+        self.cleanup_3d_button.setVisible(False)
         self.refresh_button = QPushButton("🔄 새로고침")
-        self.refresh_button.clicked.connect(self._on_refresh_clicked)
-        actions.addWidget(self.refresh_button)
-        actions.addStretch(1)
-        layout.addLayout(actions)
+        self.refresh_button.setVisible(False)
 
     def set_search_text(self, text: str) -> None:
         normalized = str(text or "").strip()

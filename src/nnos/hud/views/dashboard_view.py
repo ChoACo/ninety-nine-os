@@ -284,20 +284,17 @@ class DashboardView(QWidget):
         operations_layout.addLayout(buttons)
 
         band_buttons = QHBoxLayout()
-        self.band_sync_ledger_button = QPushButton("🟢 밴드 원장 최신화 (계정1+2)")
+        self.band_sync_ledger_button = QPushButton("🟢 밴드 최신화 (최근 3일)")
         self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리")
+        self.band_cleanup_3d_button.setVisible(False)
         self.bunjang_queue_sync_button = QPushButton("⏳ 번장 등록 대기열 대조")
         self.dashboard_refresh_button = QPushButton("🔄 전체 새로고침")
-        self.dashboard_refresh_button.setProperty("variant", "subtle")
+        self.dashboard_refresh_button.setVisible(False)
         self.band_sync_ledger_button.clicked.connect(self.band_sync_ledger_requested.emit)
-        self.band_cleanup_3d_button.clicked.connect(self.band_cleanup_3d_requested.emit)
         self.bunjang_queue_sync_button.clicked.connect(self.bunjang_queue_sync_requested.emit)
-        self.dashboard_refresh_button.clicked.connect(self.dashboard_refresh_requested.emit)
         for button in (
             self.band_sync_ledger_button,
-            self.band_cleanup_3d_button,
             self.bunjang_queue_sync_button,
-            self.dashboard_refresh_button,
         ):
             band_buttons.addWidget(button)
         operations_layout.addLayout(band_buttons)

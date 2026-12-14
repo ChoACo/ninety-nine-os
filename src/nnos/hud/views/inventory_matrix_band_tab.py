@@ -110,28 +110,13 @@ class BandSessionTabMixin:
             button.setVisible(damine_only)
             button.setEnabled(damine_only)
             controls.addWidget(button)
-        self.band_scan_button = QPushButton(
-            "🔄 밴드 원장 최신화 (계정1+2 + 교차검증)"
-        )
+        self.band_scan_button = QPushButton("🔄 밴드 최신화 (최근 3일 증분)")
         self.band_scan_button.setToolTip(
-            "계정 1+2의 최근 30일 밴드 게시물·댓글·사진을 수집하고 "
-            "메타 보정 및 번장↔밴드 1:1 교차검증을 한 번에 실행합니다."
+            "계정 1+2의 최근 3일 밴드 게시물·댓글을 빠르게 수집하고 "
+            "1:1 자동 매칭 및 OS 판매확정 반영을 한 번에 실행합니다."
         )
         self.band_scan_button.clicked.connect(self._scan_band_sales)
         controls.addWidget(self.band_scan_button)
-        self.band_repair_button = QPushButton("🧹 밴드 메타 보정")
-        self.band_repair_button.setToolTip(
-            "밴드 단독 원장의 브랜드·카테고리·성별·사이즈를 최신 규칙으로 일괄 재보정합니다."
-        )
-        self.band_repair_button.clicked.connect(self._repair_band_metadata)
-        controls.addWidget(self.band_repair_button)
-        self.band_crosslink_button = QPushButton("🔗 1:1 교차검증")
-        self.band_crosslink_button.setToolTip(
-            "네이버밴드 단독 원장과 OS(번개장터) 상품을 텍스트·시각 유사도 기준으로 "
-            "정밀 1:1 교차검증합니다."
-        )
-        self.band_crosslink_button.clicked.connect(self._run_band_crosslink)
-        controls.addWidget(self.band_crosslink_button)
         self.band_confirm_sold_button = QPushButton(
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
         )
@@ -139,21 +124,17 @@ class BandSessionTabMixin:
             self._confirm_selected_band_sales
         )
         controls.addWidget(self.band_confirm_sold_button)
+        # PR-69: Retired manual Band maintenance/settlement/refresh buttons.
+        self.band_repair_button = QPushButton("🧹 밴드 메타 보정")
+        self.band_repair_button.setVisible(False)
+        self.band_crosslink_button = QPushButton("🔗 1:1 교차검증")
+        self.band_crosslink_button.setVisible(False)
         self.band_cleanup_3d_button = QPushButton("🧹 밴드 판매 3일 경과 번장 정리")
-        self.band_cleanup_3d_button.setToolTip(
-            "밴드 판매완료(낙찰) 후 3일간 번개장터에 숨김 보관된 상품을 정리합니다. "
-            "(OS 판매완료·밴드 이력은 보존)"
-        )
-        self.band_cleanup_3d_button.clicked.connect(
-            self._run_cleanup_band_sold_bunjang_3d
-        )
-        controls.addWidget(self.band_cleanup_3d_button)
+        self.band_cleanup_3d_button.setVisible(False)
         self.band_settlement_button = QPushButton("📦 합배송 정산표")
-        self.band_settlement_button.clicked.connect(self._show_band_settlement)
-        controls.addWidget(self.band_settlement_button)
+        self.band_settlement_button.setVisible(False)
         self.band_refresh_button = QPushButton("🔄 새로고침")
-        self.band_refresh_button.clicked.connect(self._on_band_refresh_clicked)
-        controls.addWidget(self.band_refresh_button)
+        self.band_refresh_button.setVisible(False)
         self.band_permission_status_label = style_caption(QLabel(""))
         self.band_permission_status_label.setVisible(damine_only)
         controls.addWidget(self.band_permission_status_label)

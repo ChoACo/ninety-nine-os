@@ -340,37 +340,15 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         actions = QHBoxLayout()
         self._action_buttons: list[QPushButton] = []
         self._add_action(actions, "💰 판매 확정", self._run_sale)
+        # PR-69: Retired legacy manual maintenance buttons (hidden & excluded from layout).
         self.audit_inventory_button = QPushButton("🩺 전체 가격·메타 검증")
-        self.audit_inventory_button.setToolTip(
-            "활성 재고 전체의 급매 잔류·저가·과고가·AI 오분석·브랜드 혼입·"
-            "사진 누락을 한 번에 점검합니다."
-        )
-        self.audit_inventory_button.clicked.connect(self._open_inventory_audit_dialog)
-        actions.addWidget(self.audit_inventory_button)
+        self.audit_inventory_button.setVisible(False)
         self.three_core_sync_button = QPushButton("🔗 3코어 통합 동기화")
-        self.three_core_sync_button.setToolTip(
-            "번개장터·OS 원장·네이버밴드 3코어의 1:1 연결, 양방향 메타 전파, "
-            "품절/불일치 정합성을 한 번에 동기화합니다."
-        )
-        self.three_core_sync_button.clicked.connect(self._run_three_core_reconcile)
-        actions.addWidget(self.three_core_sync_button)
+        self.three_core_sync_button.setVisible(False)
         self.repair_metadata_button = QPushButton("🧹 메타 일괄 보정")
-        self.repair_metadata_button.setToolTip(
-            "브랜드·카테고리·성별·사이즈·시즌·3-Tier를 제목과 상세 정보 기준으로 즉시 보정합니다."
-        )
-        self.repair_metadata_button.clicked.connect(
-            lambda: self._run_repair_metadata(self.model.checked_sku_ids)
-        )
-        actions.addWidget(self.repair_metadata_button)
+        self.repair_metadata_button.setVisible(False)
         self.strip_phrases_button = QPushButton("✂️ 문구 일괄 정리")
-        self.strip_phrases_button.setToolTip(
-            "OS 원장·번장·밴드 문구에서 당일배송/급매 등 불필요한 문구를 일괄 삭제하고 "
-            "번개장터 수정대기(즉시 반영 가능)로 등록합니다."
-        )
-        self.strip_phrases_button.clicked.connect(
-            lambda: self._run_strip_phrases(self.model.checked_sku_ids)
-        )
-        actions.addWidget(self.strip_phrases_button)
+        self.strip_phrases_button.setVisible(False)
         self.ai_reanalyze_button = QPushButton("✨ 선택 AI 재분석")
         self.ai_reanalyze_button.setToolTip(
             "선택한 상품의 사진과 정보를 AI로 다시 분석해 메타데이터와 시세를 보강합니다."
@@ -480,9 +458,7 @@ class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
         )
         btn_row.addWidget(self.bunjang_hub_push_dirty_button)
 
-        refresh_btn = QPushButton("🔄 현황 새로고침")
-        refresh_btn.clicked.connect(self._on_bunjang_hub_refresh_clicked)
-        btn_row.addWidget(refresh_btn)
+        # PR-69: Retired manual Bunjang status refresh button (auto-refreshed via events).
         btn_row.addStretch(1)
         card_layout.addLayout(btn_row)
 
