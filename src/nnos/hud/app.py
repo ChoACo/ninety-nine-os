@@ -2165,18 +2165,40 @@ class MissionControlWindow(QMainWindow):
         self._clockwork_worker = worker
         worker.start()
 
+    def _broadcast_ledger_change(self, summary: str = "") -> None:
+        """Refresh every live HUD surface after autonomous background mutations."""
+        self._refresh_telemetry()
+        if summary and hasattr(self.dashboard, "command_status_label"):
+            self.dashboard.command_status_label.setText(f"⚙ {summary}")
+        if not self.inventory_matrix.has_running_task():
+            self.inventory_matrix.reload()
+            for method_name in (
+                "_reload_bunjang_session",
+                "_refresh_band_sold_table",
+                "_reload_sold_reconcile_tab",
+            ):
+                refresher = getattr(self.inventory_matrix, method_name, None)
+                if callable(refresher):
+                    try:
+                        refresher()
+                    except Exception:
+                        continue
+
     def _on_clockwork_finished(self, payload: object) -> None:
         self._clockwork_worker = None
         if isinstance(payload, ClockworkRunResult):
+            ts = kst_now().strftime("%H:%M")
             if payload.status == "OK":
-                self._clockwork_status_text = payload.summary
-                self._show_error(f"⚙ {payload.summary}")
+                self._clockwork_status_text = f"{payload.summary} ({ts})"
+                self._show_error(f"⚙ {self._clockwork_status_text}")
+                if hasattr(self.dashboard, "command_status_label"):
+                    self.dashboard.command_status_label.setText(
+                        f"⚙ {self._clockwork_status_text}"
+                    )
             elif payload.status == "ERROR":
-                self._clockwork_status_text = payload.summary
+                self._clockwork_status_text = f"{payload.summary} ({ts})"
             if payload.mutated:
-                self._refresh_telemetry()
-                if not self.inventory_matrix.has_running_task():
-                    self.inventory_matrix.reload()
+                self._broadcast_ledger_change(self._clockwork_status_text)
 
     def _has_any_running_task(self) -> bool:
         bunjang_running = self._bunjang_task is not None and self._bunjang_task.isRunning()
@@ -2661,20 +2683,23 @@ class MultiStoreShellWindow(QMainWindow):
         gpu_pct = 0
         total_sales = 0
         active_task = False
-        status_text = "대기 중"
-        detail_text = "나인티나인 · 다미네 듀얼 세션 백그라운드 가동 중"
+        status_text = "자율 가동 중"
+        detail_text = "나인티나인 · 다미네 자율 동기화 엔진 대기 중"
         damine_schedule_text = "다미네 21:00 정각 마감 대기"
+        latest_clockwork_detail = ""
 
         for pid, win in self.store_windows.items():
+            store_name = "다미네" if pid == "damine" else "나인티나인"
             snap = getattr(win, "_latest_snapshot", None)
             if snap is not None:
                 gpu_pct = max(gpu_pct, int(getattr(snap, "gpu_util_pct", 0) or 0))
                 total_sales += int(getattr(snap, "daily_sales_krw", 0) or 0)
+            cw_label = str(getattr(win, "_clockwork_status_text", "") or "").strip()
+            if cw_label:
+                latest_clockwork_detail = f"⚙ [{store_name}] {cw_label}"
             has_task_fn = getattr(win, "_has_any_running_task", None)
             if callable(has_task_fn) and has_task_fn():
                 active_task = True
-                store_name = "다미네" if pid == "damine" else "나인티나인"
-                cw_label = str(getattr(win, "_clockwork_status_text", "") or "").strip()
                 label = str(getattr(win, "_bunjang_task_label", "") or "").strip()
                 status_text = label or cw_label or f"{store_name} 작업 중"
                 detail_text = f"[{store_name}] {status_text}"
@@ -2690,6 +2715,9 @@ class MultiStoreShellWindow(QMainWindow):
                         active_task = True
                         status_text = "21:00 마감 장전 중"
                         detail_text = damine_schedule_text
+
+        if not active_task and latest_clockwork_detail:
+            detail_text = latest_clockwork_detail
 
         self.shell_mini_hud.update_state(
             active_store_id=self._active_profile_id,

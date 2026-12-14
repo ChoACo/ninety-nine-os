@@ -260,7 +260,7 @@ class DashboardView(QWidget):
             style_section_title(QLabel("플랫폼 통합 원클릭 운영 커맨드 (번개장터 · 네이버밴드)"))
         )
         ops_header.addStretch(1)
-        self.command_status_label = style_caption(QLabel("대기 중"))
+        self.command_status_label = style_caption(QLabel("⚙ 자율 동기화 가동 중"))
         ops_header.addWidget(self.command_status_label)
         operations_layout.addLayout(ops_header)
 
