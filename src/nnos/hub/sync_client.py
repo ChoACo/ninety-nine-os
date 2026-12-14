@@ -493,6 +493,8 @@ class WorkstationSyncCoordinator:
     def _run_push_loop(self, *, initial_pull: bool = True) -> None:
         if initial_pull and not self._stop.is_set():
             try:
+                self._client.list_stores()
+                self._emit_status(True, "실시간 동기화 중")
                 self.sync_all_now()
             except Exception as exc:
                 logger.debug("Initial workstation sync failed: %s", exc)

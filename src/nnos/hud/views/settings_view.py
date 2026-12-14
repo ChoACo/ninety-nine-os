@@ -1053,7 +1053,6 @@ class SettingsView(QWidget):
                 self._secure_store.set("remote_hub_token", token)
                 self._secure_store.set("mobile_web_token", token)
             self.refresh_mobile_web_card(api_token=token if enabled and token else "")
-            self.remote_hub_config_changed.emit()
             if enabled:
                 self.set_remote_hub_status(False, "연결 확인 중...")
                 self.status_message.emit(
@@ -1062,6 +1061,7 @@ class SettingsView(QWidget):
             else:
                 self.set_remote_hub_status(False, "사용 안 함")
                 self.status_message.emit("24시간 원격 서버 실시간 동기화를 중지했습니다.")
+            self.remote_hub_config_changed.emit()
         except Exception as exc:
             self.status_message.emit(f"{type(exc).__name__}: {exc}")
 

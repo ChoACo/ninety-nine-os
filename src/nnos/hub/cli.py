@@ -129,11 +129,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_dir = Path(__file__).resolve().parents[3]
 
     def _handle_remote_self_update(force_restart: bool) -> dict[str, Any]:
-        return run_hub_self_update(
+        res = run_hub_self_update(
             repo_dir,
             force_restart=force_restart,
             on_restart=stop_event.set,
         )
+        print(
+            f"[Ninety-Nine OS Hub v2.5] Remote self-update: "
+            f"{res.get('before_commit')} -> {res.get('after_commit')} "
+            f"(updated={res.get('updated')}, restarting={res.get('restarting')})"
+        )
+        return res
 
     daemon = HeadlessHubDaemon(runtimes=runtimes)
     server = HubApiServer(

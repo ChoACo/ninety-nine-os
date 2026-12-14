@@ -1727,11 +1727,12 @@ class MultiStoreShellWindow(QMainWindow):
             self._broadcast_remote_hub_status(False, "주소 미설정")
             return
 
-        store_dbs = {
-            pid: win.runtime.db
-            for pid, win in self.store_windows.items()
-            if hasattr(win, "runtime") and getattr(win.runtime, "db", None) is not None
-        }
+        store_dbs: dict[str, Any] = {}
+        for pid, win in self.store_windows.items():
+            rt = getattr(win, "_runtime", None) or getattr(win, "runtime", None)
+            db = getattr(rt, "db", None) if rt is not None else None
+            if db is not None:
+                store_dbs[pid] = db
         client = RemoteHubSyncClient(url, token, timeout_sec=15.0)
         coordinator = WorkstationSyncCoordinator(
             client,
