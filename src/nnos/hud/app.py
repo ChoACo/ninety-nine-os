@@ -647,6 +647,7 @@ class MissionControlWindow(
             if isinstance(existing_coord, ChannelSessionCoordinator)
             else ChannelSessionCoordinator()
         )
+        self.optimization.set_session_coordinator(self._session_coordinator)
         if runtime is not None and getattr(runtime, 'session_coordinator', None) is None:
             try:
                 runtime.session_coordinator = self._session_coordinator

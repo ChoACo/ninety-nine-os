@@ -11,6 +11,7 @@ from typing import cast
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -77,6 +78,19 @@ _STATUS_FILTERS: tuple[tuple[str, str | None], ...] = (
     ("반영완료", "APPLIED"),
     ("반려됨", "REJECTED"),
     ("전체", None),
+)
+_DIAGNOSIS_FILTERS: tuple[tuple[str, str | None], ...] = (
+    ("전체 유형", None),
+    ("가격 저항선", "PRICE_RESISTANCE"),
+    ("노출 부족", "LOW_EXPOSURE"),
+    ("매력도 보강", "LOW_CONVERSION"),
+    ("제철 가격 관리", "SEASON_READY"),
+)
+_SORT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("경과일 오래된 순", "AGE_DESC"),
+    ("인하폭 큰 순", "DISCOUNT_DESC"),
+    ("조회수 높은 순", "VIEWS_DESC"),
+    ("최신 진단 순", "CREATED_DESC"),
 )
 _DIAGNOSIS_LABELS = {
     "PRICE_RESISTANCE": "가격 저항선",
@@ -156,6 +170,7 @@ class OptimizationCenter(QWidget):
         reject_command: Callable[..., object] | None = None,
         apply_approved_command: Callable[..., object] | None = None,
         approve_band_disposal_command: Callable[..., object] | None = None,
+        session_coordinator: ChannelSessionCoordinator | None = None,
         defer_initial_load: bool = False,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -171,6 +186,8 @@ class OptimizationCenter(QWidget):
         self._reject_command = reject_command
         self._apply_approved_command = apply_approved_command
         self._approve_band_disposal_command = approve_band_disposal_command
+        self._session_coordinator = session_coordinator
+        self._syncing_checks = False
         self._entries: dict[str, OptimizationProposal] = {}
         self._band_candidates: dict[str, BandDisposalCandidate] = {}
         self._active_task: _OptimizationTask | None = None
@@ -198,44 +215,126 @@ class OptimizationCenter(QWidget):
         band_layout.setSpacing(10)
         self.band_tab.setVisible(False)
         root.addWidget(self.subtabs)
+        # Compact KPI + Sales Learning Summary strip
+        kpi_strip = QHBoxLayout()
+        kpi_strip.setSpacing(12)
+        self.status_kpi_label = QLabel("대기 0건 · 승인 0건 · 반영완료 0건 · 반려 0건")
+        self.status_kpi_label.setStyleSheet("font-weight: 600; color: #E2E8F0;")
+        kpi_strip.addWidget(self.status_kpi_label)
+        kpi_strip.addStretch(1)
         self.learning_summary_label = QLabel()
         self.learning_summary_label.setObjectName("salesLearningSummary")
         self.learning_summary_label.setWordWrap(True)
         self.learning_summary_label.setProperty("role", "caption")
-        self.bunjang_layout.addWidget(self.learning_summary_label)
+        kpi_strip.addWidget(self.learning_summary_label)
+        self.bunjang_layout.addLayout(kpi_strip)
+
+        # Row 1: Primary diagnosis & bulk apply actions
         toolbar = QHBoxLayout()
-        self.diagnose_button = QPushButton("🔍 전체 상품 진단 실행")
+        toolbar.setSpacing(8)
+        self.diagnose_button = QPushButton("🔍 상품 진단")
+        self.diagnose_button.setToolTip("번개장터 활성 상품의 조회·찜·경과일 기준 최적화 제안 생성")
         self.diagnose_button.clicked.connect(self.run_diagnosis)
         toolbar.addWidget(self.diagnose_button)
-        self.force_diagnose_button = QPushButton("⚡ 강제 진단 (수정일 무시)")
+        self.force_diagnose_button = QPushButton("⚡ 강제 진단")
+        self.force_diagnose_button.setToolTip("최근 3일 수정일 쿨다운을 무시하고 전체 상품 재진단")
         self.force_diagnose_button.clicked.connect(self.run_forced_diagnosis)
         toolbar.addWidget(self.force_diagnose_button)
-        toolbar.addWidget(QLabel("상태"))
-        self.status_filter = QComboBox()
-        for label, status in _STATUS_FILTERS:
-            self.status_filter.addItem(label, status)
-        self.status_filter.currentIndexChanged.connect(self.refresh)
-        toolbar.addWidget(self.status_filter)
-        self.approve_all_button = QPushButton("✅ 대기 건 전체 승인")
+        self.approve_all_button = QPushButton("✅ 대기 전체 승인")
         self.approve_all_button.clicked.connect(self.approve_all_pending)
         toolbar.addWidget(self.approve_all_button)
-        self.apply_approved_button = QPushButton("🚀 승인 건 번개 일괄 반영 (0)")
+        self.apply_approved_button = QPushButton("🚀 승인 건 번개 반영 (0)")
         self.apply_approved_button.setProperty("variant", "primary")
         self.apply_approved_button.clicked.connect(self.apply_approved)
         toolbar.addWidget(self.apply_approved_button)
         toolbar.addStretch(1)
+        self.clear_status_button = QPushButton("🧹 현재 목록 비우기")
+        self.clear_status_button.setProperty("variant", "subtle")
+        self.clear_status_button.setToolTip("현재 선택한 상태 필터의 제안 기록을 일괄 삭제합니다.")
+        self.clear_status_button.clicked.connect(self.clear_current_status_proposals)
+        toolbar.addWidget(self.clear_status_button)
         self.bunjang_layout.addLayout(toolbar)
+
+        # Row 2: Filter, Diagnosis Type, Sort, Search
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(8)
+        filter_bar.addWidget(QLabel("상태"))
+        self.status_filter = QComboBox()
+        for label, status in _STATUS_FILTERS:
+            self.status_filter.addItem(label, status)
+        self.status_filter.currentIndexChanged.connect(self.refresh)
+        filter_bar.addWidget(self.status_filter)
+
+        filter_bar.addWidget(QLabel("유형"))
+        self.diagnosis_filter = QComboBox()
+        for label, code in _DIAGNOSIS_FILTERS:
+            self.diagnosis_filter.addItem(label, code)
+        self.diagnosis_filter.currentIndexChanged.connect(self.refresh)
+        filter_bar.addWidget(self.diagnosis_filter)
+
+        filter_bar.addWidget(QLabel("정렬"))
+        self.sort_combo = QComboBox()
+        for label, key in _SORT_OPTIONS:
+            self.sort_combo.addItem(label, key)
+        self.sort_combo.currentIndexChanged.connect(self.refresh)
+        filter_bar.addWidget(self.sort_combo)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("상품명 · 브랜드 검색...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self.refresh)
+        filter_bar.addWidget(self.search_input, 1)
+        self.bunjang_layout.addLayout(filter_bar)
+
         self.progress_label, self.progress_bar = self._add_progress_row(
             self.bunjang_layout, "optimizationProgressLabel", "optimizationProgressBar"
         )
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
-        self.proposal_list = QListWidget()
-        self.proposal_list.setMinimumWidth(360)
-        self.proposal_list.currentItemChanged.connect(self._select_proposal)
-        splitter.addWidget(self.proposal_list)
 
+        # Left column: multi-select header + checkable proposal list + batch action bar
+        left_panel = QFrame()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+
+        sel_bar = QHBoxLayout()
+        self.select_all_checkbox = QCheckBox("전체 선택")
+        self.select_all_checkbox.stateChanged.connect(self._toggle_select_all)
+        sel_bar.addWidget(self.select_all_checkbox)
+        sel_bar.addStretch(1)
+        self.selection_count_label = QLabel("선택 0건 / 표시 0건")
+        self.selection_count_label.setProperty("role", "caption")
+        sel_bar.addWidget(self.selection_count_label)
+        left_layout.addLayout(sel_bar)
+
+        self.proposal_list = QListWidget()
+        self.proposal_list.setMinimumWidth(380)
+        self.proposal_list.currentItemChanged.connect(self._select_proposal)
+        self.proposal_list.itemChanged.connect(self._on_proposal_item_changed)
+        left_layout.addWidget(self.proposal_list, 1)
+
+        batch_bar = QHBoxLayout()
+        batch_bar.setSpacing(6)
+        self.approve_checked_button = QPushButton("✅ 선택 승인")
+        self.approve_checked_button.clicked.connect(self.approve_checked_proposals)
+        batch_bar.addWidget(self.approve_checked_button)
+        self.apply_checked_now_button = QPushButton("🚀 선택 즉시 반영")
+        self.apply_checked_now_button.setProperty("variant", "primary")
+        self.apply_checked_now_button.clicked.connect(self.apply_checked_proposals_now)
+        batch_bar.addWidget(self.apply_checked_now_button)
+        self.reject_checked_button = QPushButton("❌ 선택 반려")
+        self.reject_checked_button.clicked.connect(self.reject_checked_proposals)
+        batch_bar.addWidget(self.reject_checked_button)
+        self.delete_checked_button = QPushButton("🗑 선택 삭제")
+        set_button_variant(self.delete_checked_button, "danger")
+        self.delete_checked_button.clicked.connect(self.delete_checked_proposals)
+        batch_bar.addWidget(self.delete_checked_button)
+        left_layout.addLayout(batch_bar)
+        splitter.addWidget(left_panel)
+
+        # Right column: structured diff + quick price nudges + single-item actions
         panel = QFrame()
         panel.setObjectName("card")
         style_surface_card(panel)
@@ -264,11 +363,27 @@ class OptimizationCenter(QWidget):
         detail.addWidget(self.price_evidence_button)
 
         form = QFormLayout()
+        price_row = QHBoxLayout()
+        price_row.setSpacing(6)
         self.price_input = QSpinBox()
         self.price_input.setRange(0, 100_000_000)
         self.price_input.setSingleStep(1_000)
         self.price_input.setSuffix("원")
-        form.addRow("제안 가격", self.price_input)
+        price_row.addWidget(self.price_input, 1)
+        self._price_nudge_buttons: list[QPushButton] = []
+        for delta, lbl in (
+            (-5000, "-5천"),
+            (-2000, "-2천"),
+            (-1000, "-1천"),
+            (1000, "+1천"),
+            (2000, "+2천"),
+        ):
+            btn = QPushButton(lbl)
+            btn.setFixedWidth(48)
+            btn.clicked.connect(lambda _checked=False, d=delta: self._nudge_price(d))
+            self._price_nudge_buttons.append(btn)
+            price_row.addWidget(btn)
+        form.addRow("제안 가격", price_row)
         self.title_input = QLineEdit()
         form.addRow("제목", self.title_input)
         self.tags_input = QLineEdit()
@@ -289,9 +404,13 @@ class OptimizationCenter(QWidget):
         self.apply_now_button.clicked.connect(self.apply_selected_now)
         actions.addWidget(self.apply_now_button)
         self.reject_button = QPushButton("❌ 반려")
-        set_button_variant(self.reject_button, "danger")
         self.reject_button.clicked.connect(self.reject_selected)
         actions.addWidget(self.reject_button)
+        self.delete_button = QPushButton("🗑 삭제")
+        set_button_variant(self.delete_button, "danger")
+        self.delete_button.setToolTip("선택한 제안 기록을 DB에서 즉시 삭제합니다.")
+        self.delete_button.clicked.connect(self.delete_selected_proposal)
+        actions.addWidget(self.delete_button)
         detail.addLayout(actions)
         splitter.addWidget(panel)
         splitter.setStretchFactor(0, 4)
@@ -363,6 +482,12 @@ class OptimizationCenter(QWidget):
         self._initial_load_done = not defer_initial_load
         if not defer_initial_load:
             self.refresh()
+
+    def set_session_coordinator(
+        self, coordinator: ChannelSessionCoordinator | None
+    ) -> None:
+        """Bind the per-store ChannelSessionCoordinator after window setup."""
+        self._session_coordinator = coordinator
 
     def take_band_disposal_tab(self) -> QWidget:
         """Detach Band disposal recommendations for the Band workspace."""
@@ -555,18 +680,27 @@ class OptimizationCenter(QWidget):
 
     def _update_toolbar_counts(self, enabled: bool | None = None) -> None:
         idle = self._active_task is None if enabled is None else enabled
-        pending = self._proposals.pending_count()
-        approved = self._proposals.approved_count()
+        counts = self._proposals.status_counts()
+        pending = counts["PENDING"]
+        approved = counts["APPROVED"]
+        applied = counts["APPLIED"]
+        rejected = counts["REJECTED"]
+        self.status_kpi_label.setText(
+            f"대기 {pending:,}건 · 승인 {approved:,}건 · "
+            f"반영완료 {applied:,}건 · 반려 {rejected:,}건"
+        )
         self.approve_all_button.setToolTip(f"대기중 {pending:,}건을 한 번에 승인합니다.")
         self.approve_all_button.setEnabled(
             idle and pending > 0 and self._approve_all_command is not None
         )
         self.apply_approved_button.setText(
-            f"🚀 승인 건 번개 일괄 반영 ({approved:,})"
+            f"🚀 승인 건 번개 반영 ({approved:,})"
         )
         self.apply_approved_button.setEnabled(
             idle and approved > 0 and self._apply_approved_command is not None
         )
+        self.clear_status_button.setEnabled(idle and self.proposal_list.count() > 0)
+        self._update_batch_selection_controls(idle)
 
     @property
     def optimization_approved_count(self) -> int:
@@ -592,24 +726,78 @@ class OptimizationCenter(QWidget):
             else ""
         )
         label = _DIAGNOSIS_LABELS.get(entry.diagnosis_code, entry.diagnosis_code)
+        pct_text = ""
+        if old_price and new_price is not None and old_price != new_price:
+            pct_text = f" ({(new_price - old_price) / old_price * 100:+.0f}%)"
         item = QListWidgetItem(
             f"{title}\n{label} · {_STATUS_LABELS[entry.status]}\n"
-            f"등록 {days}일 · 조회 {views} · 찜 {likes_text}{price_text}"
+            f"등록 {days}일 · 조회 {views} · 찜 {likes_text}{price_text}{pct_text}"
         )
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Unchecked)
         item.setData(Qt.ItemDataRole.UserRole, entry.proposal_id)
         return item
+
+    def _filtered_sorted_entries(
+        self, entries: list[OptimizationProposal]
+    ) -> list[OptimizationProposal]:
+        diag_code = self.diagnosis_filter.currentData()
+        query = self.search_input.text().strip().lower()
+        filtered: list[OptimizationProposal] = []
+        for entry in entries:
+            if diag_code and entry.diagnosis_code != diag_code:
+                continue
+            if query:
+                cur = entry.current_payload
+                haystack = " ".join(
+                    str(v or "")
+                    for v in (cur.get("title"), cur.get("brand"), entry.sku_id, entry.reason_text)
+                ).lower()
+                if query not in haystack:
+                    continue
+            filtered.append(entry)
+
+        sort_key = str(self.sort_combo.currentData() or "AGE_DESC")
+
+        def _age(e: OptimizationProposal) -> int:
+            m = e.current_payload.get("metrics")
+            return int(m.get("age_days") or 0) if isinstance(m, Mapping) else 0
+
+        def _views(e: OptimizationProposal) -> int:
+            m = e.current_payload.get("metrics")
+            return int(m.get("views") or 0) if isinstance(m, Mapping) else 0
+
+        def _discount_pct(e: OptimizationProposal) -> float:
+            old_p = _non_negative_int(e.current_payload.get("base_list_price_krw")) or 0
+            new_p = _non_negative_int(e.proposed_payload.get("base_list_price_krw"))
+            if old_p <= 0 or new_p is None:
+                return 0.0
+            return (old_p - new_p) / old_p
+
+        if sort_key == "AGE_DESC":
+            filtered.sort(key=lambda e: (_age(e), _views(e)), reverse=True)
+        elif sort_key == "DISCOUNT_DESC":
+            filtered.sort(key=lambda e: (_discount_pct(e), _age(e)), reverse=True)
+        elif sort_key == "VIEWS_DESC":
+            filtered.sort(key=lambda e: (_views(e), _age(e)), reverse=True)
+        return filtered
 
     def refresh(self, *_args: object) -> None:
         self._initial_load_done = True
         self._refresh_learning_summary()
         status = self.status_filter.currentData()
-        entries = self._proposals.list_proposals(
-            cast(str | None, status)
+        entries = self._filtered_sorted_entries(
+            self._proposals.list_proposals(cast(str | None, status))
         )
         self._entries = {entry.proposal_id: entry for entry in entries}
-        self.proposal_list.clear()
-        for entry in entries:
-            self.proposal_list.addItem(self._proposal_item(entry))
+        self._syncing_checks = True
+        try:
+            self.select_all_checkbox.setChecked(False)
+            self.proposal_list.clear()
+            for entry in entries:
+                self.proposal_list.addItem(self._proposal_item(entry))
+        finally:
+            self._syncing_checks = False
         if not entries:
             self._clear_detail()
         elif self.proposal_list.currentRow() < 0:
@@ -713,6 +901,7 @@ class OptimizationCenter(QWidget):
             ),
             self._finish_diagnosis,
             progress_label="진단 중...",
+            channel_scope=None,
         )
 
     @pyqtSlot()
@@ -728,6 +917,7 @@ class OptimizationCenter(QWidget):
             ),
             self._finish_forced_diagnosis,
             progress_label="강제 진단 중...",
+            channel_scope=None,
         )
 
     def _finish_forced_diagnosis(self, result: object) -> None:
@@ -813,15 +1003,18 @@ class OptimizationCenter(QWidget):
         self.description_input.setPlainText(
             str(proposed.get("description", current_payload.get("description", "")) or "")
         )
-        pending = proposal.status == "PENDING" and self._active_task is None
+        idle = self._active_task is None
+        pending = proposal.status == "PENDING" and idle
         self.approve_button.setEnabled(pending and self._approve_command is not None)
         self.apply_now_button.setEnabled(pending and self._approve_command is not None)
         self.reject_button.setEnabled(pending and self._reject_command is not None)
+        self.delete_button.setEnabled(idle)
         for widget in (
             self.price_input,
             self.title_input,
             self.tags_input,
             self.description_input,
+            *self._price_nudge_buttons,
         ):
             widget.setEnabled(pending)
 
@@ -886,7 +1079,13 @@ class OptimizationCenter(QWidget):
         self.tags_input.clear()
         self.description_input.clear()
         self.price_evidence_button.setEnabled(False)
-        for button in (self.approve_button, self.apply_now_button, self.reject_button):
+        for button in (
+            self.approve_button,
+            self.apply_now_button,
+            self.reject_button,
+            self.delete_button,
+            *self._price_nudge_buttons,
+        ):
             button.setEnabled(False)
 
     def show_price_evidence(self) -> None:
@@ -1043,6 +1242,208 @@ class OptimizationCenter(QWidget):
                 f"건너뜀 {result.get('skipped_count', 0)}건"
             )
 
+    def _nudge_price(self, delta: int) -> None:
+        current = self.price_input.value()
+        self.price_input.setValue(max(5_000, current + delta))
+
+    def _checked_proposal_ids(self) -> list[str]:
+        checked: list[str] = []
+        for row in range(self.proposal_list.count()):
+            item = self.proposal_list.item(row)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                pid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+                if pid:
+                    checked.append(pid)
+        return checked
+
+    def _toggle_select_all(self, state: int) -> None:
+        if self._syncing_checks:
+            return
+        target = (
+            Qt.CheckState.Checked
+            if state == Qt.CheckState.Checked.value
+            else Qt.CheckState.Unchecked
+        )
+        self._syncing_checks = True
+        try:
+            for row in range(self.proposal_list.count()):
+                item = self.proposal_list.item(row)
+                if item is not None:
+                    item.setCheckState(target)
+        finally:
+            self._syncing_checks = False
+        self._update_batch_selection_controls(self._active_task is None)
+
+    def _on_proposal_item_changed(self, _item: QListWidgetItem) -> None:
+        if self._syncing_checks:
+            return
+        self._update_batch_selection_controls(self._active_task is None)
+
+    def _update_batch_selection_controls(self, idle: bool) -> None:
+        total = self.proposal_list.count()
+        checked_ids = self._checked_proposal_ids()
+        checked_count = len(checked_ids)
+        pending_checked = sum(
+            1
+            for pid in checked_ids
+            if (entry := self._entries.get(pid)) is not None and entry.status == "PENDING"
+        )
+        self.selection_count_label.setText(f"선택 {checked_count:,}건 / 표시 {total:,}건")
+        self.approve_checked_button.setText(f"✅ 선택 승인 ({pending_checked:,})")
+        self.approve_checked_button.setEnabled(
+            idle and pending_checked > 0 and self._approve_command is not None
+        )
+        self.apply_checked_now_button.setText(f"🚀 선택 즉시 반영 ({pending_checked:,})")
+        self.apply_checked_now_button.setEnabled(
+            idle and pending_checked > 0 and self._approve_command is not None
+        )
+        self.reject_checked_button.setText(f"❌ 선택 반려 ({pending_checked:,})")
+        self.reject_checked_button.setEnabled(
+            idle and pending_checked > 0 and self._reject_command is not None
+        )
+        self.delete_checked_button.setText(f"🗑 선택 삭제 ({checked_count:,})")
+        self.delete_checked_button.setEnabled(idle and checked_count > 0)
+
+    def approve_checked_proposals(self) -> None:
+        self._run_checked_approval(apply_immediately=False)
+
+    def apply_checked_proposals_now(self) -> None:
+        self._run_checked_approval(apply_immediately=True)
+
+    def _run_checked_approval(self, *, apply_immediately: bool) -> None:
+        command = self._approve_command
+        if command is None:
+            return
+        targets = [
+            pid
+            for pid in self._checked_proposal_ids()
+            if (entry := self._entries.get(pid)) is not None and entry.status == "PENDING"
+        ]
+        if not targets:
+            self.status_message.emit("승인할 대기 상태 제안을 먼저 체크해 주세요.")
+            return
+        entries_snapshot = {pid: self._entries[pid] for pid in targets if pid in self._entries}
+
+        def _op(report: ProgressReporter) -> dict[str, object]:
+            approved = 0
+            failed = 0
+            sku_ids: list[str] = []
+            for idx, pid in enumerate(targets, start=1):
+                entry = entries_snapshot[pid]
+                title = str(entry.current_payload.get("title") or "상품")[:20]
+                report(idx, len(targets), title)
+                try:
+                    command(
+                        pid,
+                        dict(entry.proposed_payload),
+                        apply_immediately=apply_immediately,
+                    )
+                    approved += 1
+                    sku_ids.append(entry.sku_id)
+                except Exception:
+                    failed += 1
+            return {
+                "approved_count": approved,
+                "failed_count": failed,
+                "approved_sku_ids": sku_ids,
+                "applied": apply_immediately,
+            }
+
+        label = (
+            f"선택 {len(targets):,}건 승인 및 번개 즉시 반영 중..."
+            if apply_immediately
+            else f"선택 {len(targets):,}건 원장 승인 중..."
+        )
+        self._start_task(
+            label,
+            _op,
+            self._finish_bulk_approval,
+            progress_label="번개 반영 중..." if apply_immediately else "선택 승인 중...",
+            channel_scope="bunjang" if apply_immediately else None,
+        )
+
+    def reject_checked_proposals(self) -> None:
+        command = self._reject_command
+        if command is None:
+            return
+        targets = [
+            pid
+            for pid in self._checked_proposal_ids()
+            if (entry := self._entries.get(pid)) is not None and entry.status == "PENDING"
+        ]
+        if not targets:
+            return
+        sku_ids: list[str] = []
+        rejected = 0
+        for pid in targets:
+            entry = self._entries.get(pid)
+            try:
+                command(pid, "선택 일괄 반려")
+                rejected += 1
+                if entry is not None:
+                    sku_ids.append(entry.sku_id)
+            except Exception:
+                pass
+        self.refresh()
+        self.proposals_changed.emit(tuple(sku_ids))
+        self.status_message.emit(
+            f"선택 {rejected:,}건을 반려했습니다 · 동일 진단은 14일간 재제안하지 않습니다."
+        )
+
+    def delete_selected_proposal(self) -> None:
+        proposal_id = self._selected_proposal_id()
+        if not proposal_id:
+            return
+        entry = self._entries.get(proposal_id)
+        deleted = self._proposals.delete_proposals((proposal_id,))
+        self.refresh()
+        if entry is not None:
+            self.proposals_changed.emit((entry.sku_id,))
+        self.status_message.emit(f"선택한 제안 {deleted:,}건을 삭제했습니다.")
+
+    def delete_checked_proposals(self) -> None:
+        targets = self._checked_proposal_ids()
+        if not targets:
+            return
+        answer = QMessageBox.question(
+            self,
+            "선택 제안 삭제",
+            f"체크한 제안 {len(targets):,}건을 목록에서 영구 삭제할까요?\n"
+            "(상품 원장이나 번개장터 리스팅에는 영향을 주지 않습니다.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        sku_ids = tuple(
+            self._entries[pid].sku_id for pid in targets if pid in self._entries
+        )
+        deleted = self._proposals.delete_proposals(targets)
+        self.refresh()
+        self.proposals_changed.emit(sku_ids)
+        self.status_message.emit(f"체크한 제안 {deleted:,}건을 삭제했습니다.")
+
+    def clear_current_status_proposals(self) -> None:
+        status = cast(str | None, self.status_filter.currentData())
+        status_text = self.status_filter.currentText()
+        count = self.proposal_list.count()
+        if count <= 0:
+            return
+        answer = QMessageBox.question(
+            self,
+            "현재 상태 제안 비우기",
+            f"'{status_text}' 상태의 제안 {count:,}건을 모두 삭제할까요?\n"
+            "(상품 원장이나 번개장터 리스팅에는 영향을 주지 않습니다.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        deleted = self._proposals.clear_proposals(status)
+        self.refresh()
+        self.proposals_changed.emit(())
+        self.status_message.emit(f"'{status_text}' 제안 {deleted:,}건을 비웠습니다.")
+
     def _start_task(
         self,
         label: str,
@@ -1051,6 +1452,7 @@ class OptimizationCenter(QWidget):
         *,
         popup: bool = True,
         progress_label: str | None = None,
+        channel_scope: str | None = "bunjang",
     ) -> None:
         if self._active_task is not None:
             return
@@ -1072,8 +1474,8 @@ class OptimizationCenter(QWidget):
             operation,
             self,
             progress_label or label,
-            session_coordinator=getattr(self._runtime, "session_coordinator", None),
-            channel_scope="bunjang",
+            session_coordinator=self._session_coordinator,
+            channel_scope=channel_scope,
         )
         self._active_task = task
         self._task_handler = handler
@@ -1150,6 +1552,7 @@ class OptimizationCenter(QWidget):
             self.approve_button.setEnabled(False)
             self.apply_now_button.setEnabled(False)
             self.reject_button.setEnabled(False)
+            self.delete_button.setEnabled(False)
 
 
 def _invoke_with_progress(

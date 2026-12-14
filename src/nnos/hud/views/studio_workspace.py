@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -1162,14 +1163,26 @@ class StudioWorkspace(
         task.finished.connect(self._finish_background_task)
         task.start()
 
+    def _humanize_progress_label(self, label: str) -> str:
+        def _replace_sku(match: re.Match[str]) -> str:
+            sid = match.group(0)
+            sku = self._skus_by_id.get(sid)
+            if sku is None:
+                return "상품"
+            title = (sku.title or sku.brand or sku.sku_code or "상품").strip()
+            return title[:22] + ("…" if len(title) > 22 else "")
+
+        return re.sub(r"\bsku_[0-9a-fA-F]{12,}\b", _replace_sku, str(label or ""))
+
     @pyqtSlot(int, int, str)
     def _update_task_progress(self, current: int, total: int, label: str) -> None:
-        self.task_progress.emit(current, total, label)
+        clean_label = self._humanize_progress_label(label)
+        self.task_progress.emit(current, total, clean_label)
         apply_progress_state(
             self.progress_bar,
             current,
             total,
-            label,
+            clean_label,
             status_label=self.progress_label,
         )
 

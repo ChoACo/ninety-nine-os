@@ -85,9 +85,14 @@ class OptimizationAdvisor:
             statuses=frozenset({ListingStatus.ACTIVE}),
         )
         for index, listing in enumerate(targets, start=1):
-            if progress_callback is not None:
-                progress_callback(index, len(targets), listing.sku_id)
             sku = self._skus.get_sku(listing.sku_id)
+            if progress_callback is not None:
+                display = (
+                    (sku.title or sku.brand or "상품")[:24]
+                    if sku is not None
+                    else f"상품 {index}"
+                )
+                progress_callback(index, len(targets), display)
             if sku is None or sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
                 continue
             proposal = self._proposal_for_listing(

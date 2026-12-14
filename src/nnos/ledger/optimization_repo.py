@@ -225,6 +225,47 @@ class OptimizationProposalRepository:
             ).fetchone()
         return int(row[0]) if row is not None else 0
 
+
+    def status_counts(self) -> dict[str, int]:
+        """Return proposal counts grouped by status in one query."""
+        counts = {"PENDING": 0, "APPROVED": 0, "APPLIED": 0, "REJECTED": 0}
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM optimization_proposals GROUP BY status;"
+            ).fetchall()
+        for row in rows:
+            key = str(row["status"] or "")
+            if key in counts:
+                counts[key] = int(row["cnt"] or 0)
+        return counts
+
+    def delete_proposals(self, proposal_ids: Sequence[str]) -> int:
+        """Permanently delete the specified optimization proposal rows."""
+        targets = tuple(dict.fromkeys(str(pid).strip() for pid in proposal_ids if str(pid).strip()))
+        if not targets:
+            return 0
+        placeholders = ",".join("?" for _ in targets)
+        with self.db.write_transaction() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM optimization_proposals WHERE proposal_id IN ({placeholders});",
+                targets,
+            )
+            return int(cursor.rowcount or 0)
+
+    def clear_proposals(self, status: ProposalStatus | str | None = None) -> int:
+        """Delete all proposals matching *status* (or every proposal if None)."""
+        if status is not None:
+            self._validate_type(status, _STATUSES, "status")
+        with self.db.write_transaction() as conn:
+            if status is None:
+                cursor = conn.execute("DELETE FROM optimization_proposals;")
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM optimization_proposals WHERE status = ?;",
+                    (status,),
+                )
+            return int(cursor.rowcount or 0)
+
     def approved_count(self) -> int:
         with self.db.read_connection() as conn:
             row = conn.execute(

@@ -214,9 +214,15 @@ def apply_progress_state(
         safe_current = min(max(int(current), 0), safe_total)
         bar.setRange(0, safe_total)
         bar.setValue(safe_current)
-    bar.setFormat(text)
     if status_label is not None:
         status_label.setText(text)
+        if is_indeterminate:
+            bar.setFormat("진행 중...")
+        else:
+            pct = round((safe_current / safe_total) * 100)
+            bar.setFormat(f"{safe_current}/{safe_total} ({pct}%)")
+    else:
+        bar.setFormat(text)
     return text
 
 

@@ -22,11 +22,13 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -78,45 +80,77 @@ class StudioPanelBuildersMixin:
 
     def _build_toolbar(self) -> QWidget:
         toolbar = QHBoxLayout()
-        self.import_button = QPushButton("📁 촬영 폴더 불러오기")
+        toolbar.setSpacing(8)
+        self.import_button = QPushButton("📁 폴더 불러오기")
+        self.import_button.setToolTip("촬영 사진 폴더를 불러와 상품별 자동 그룹핑합니다.")
         self.import_button.clicked.connect(self._choose_folder)
         self._job_buttons.append(self.import_button)
         toolbar.addWidget(self.import_button)
-        self.analyze_selected_button = QPushButton("✨ 선택 AI 분석")
-        self.analyze_selected_button.setProperty("variant", "ai")
-        self.analyze_selected_button.clicked.connect(self._analyze_selected)
-        self._job_buttons.append(self.analyze_selected_button)
-        toolbar.addWidget(self.analyze_selected_button)
-        self.force_refresh_selected_button = QPushButton("🔄 캐시 무시 재분석")
-        self.force_refresh_selected_button.setProperty("variant", "ai")
-        self.force_refresh_selected_button.setToolTip(
-            "선택 상품의 분석·시세 검수·웹 앵커 캐시를 무시하고 새로 분석합니다."
-        )
-        self.force_refresh_selected_button.clicked.connect(self._force_refresh_selected)
-        self._job_buttons.append(self.force_refresh_selected_button)
-        toolbar.addWidget(self.force_refresh_selected_button)
-        self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
-        self.analyze_all_button.setProperty("variant", "ai")
-        self.analyze_all_button.clicked.connect(self._analyze_all)
-        self._job_buttons.append(self.analyze_all_button)
-        toolbar.addWidget(self.analyze_all_button)
-        self.cutout_button = QPushButton("🎨 스튜디오 누끼")
-        self.cutout_button.clicked.connect(lambda: self._run_studio("shadow"))
-        self._job_buttons.append(self.cutout_button)
-        toolbar.addWidget(self.cutout_button)
-        self.studio_all_button = QPushButton("🎨 전체 스튜디오 누끼")
-        self.studio_all_button.clicked.connect(self._run_studio_all)
-        self._job_buttons.append(self.studio_all_button)
-        toolbar.addWidget(self.studio_all_button)
-        self.analyze_and_cutout_button = QPushButton("⚡ AI 분석+누끼 동시")
+
+        self.analyze_and_cutout_button = QPushButton("⚡ AI 분석 + 누끼")
         self.analyze_and_cutout_button.setProperty("variant", "primary")
         self.analyze_and_cutout_button.setToolTip(
-            "선택 상품의 AI 분석(네트워크 12병렬)과 스튜디오 누끼(로컬 GPU)를 동시에 실행합니다."
+            "선택 상품(또는 미분석 전체)의 AI 분석과 스튜디오 누끼를 한 번에 실행합니다."
         )
         self.analyze_and_cutout_button.clicked.connect(self._run_analyze_and_cutout)
         self._job_buttons.append(self.analyze_and_cutout_button)
         toolbar.addWidget(self.analyze_and_cutout_button)
+
+        # Compact dropdown grouping secondary/power AI & cutout actions (zero toolbar clutter)
+        self.advanced_jobs_button = QToolButton()
+        self.advanced_jobs_button.setText("⚙ 세부 작업 ▾")
+        self.advanced_jobs_button.setToolTip(
+            "단독 AI 분석, 캐시 무시 재분석, 누끼 단독, 배경 재합성, 고가 착샷 생성"
+        )
+        self.advanced_jobs_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.advanced_jobs_button.setFixedHeight(32)
+        adv_menu = QMenu(self.advanced_jobs_button)
+        adv_menu.addAction("✨ 선택 AI 분석만", self._analyze_selected)
+        adv_menu.addAction("✨ 전체 AI 분석만", self._analyze_all)
+        adv_menu.addAction("🔄 캐시 무시 재분석 (선택)", self._force_refresh_selected)
+        adv_menu.addSeparator()
+        adv_menu.addAction("🎨 선택 스튜디오 누끼만", lambda: self._run_studio("shadow"))
+        adv_menu.addAction("🎨 전체 스튜디오 누끼만", self._run_studio_all)
+        adv_menu.addAction("🖼 배경 변경 재합성 (선택)", self._apply_studio_background)
+        if self.channel_mode != "BAND":
+            adv_menu.addSeparator()
+            adv_menu.addAction(
+                "📸 고가 착샷 생성 (OpenRouter)", self._request_openrouter_lookbook
+            )
+        if self._show_vton_controls:
+            adv_menu.addAction("👗 프리미엄 착샷 (선택 1벌)", self._request_premium_tryon)
+        self.advanced_jobs_button.setMenu(adv_menu)
+        self._job_buttons.append(self.advanced_jobs_button)
+        toolbar.addWidget(self.advanced_jobs_button)
+
+        # Keep hidden backing buttons for backward compatibility with existing callers/tests
+        self.analyze_selected_button = QPushButton("✨ 선택 AI 분석")
+        self.analyze_selected_button.clicked.connect(self._analyze_selected)
+        self.analyze_selected_button.setVisible(False)
+        self.force_refresh_selected_button = QPushButton("🔄 캐시 무시 재분석")
+        self.force_refresh_selected_button.clicked.connect(self._force_refresh_selected)
+        self.force_refresh_selected_button.setVisible(False)
+        self.analyze_all_button = QPushButton("✨ 전체 AI 분석")
+        self.analyze_all_button.clicked.connect(self._analyze_all)
+        self.analyze_all_button.setVisible(False)
+        self.cutout_button = QPushButton("🎨 스튜디오 누끼")
+        self.cutout_button.clicked.connect(lambda: self._run_studio("shadow"))
+        self.cutout_button.setVisible(False)
+        self.studio_all_button = QPushButton("🎨 전체 스튜디오 누끼")
+        self.studio_all_button.clicked.connect(self._run_studio_all)
+        self.studio_all_button.setVisible(False)
+        self.apply_studio_background_button = QPushButton("배경 변경 재합성")
+        self.apply_studio_background_button.clicked.connect(self._apply_studio_background)
+        self.apply_studio_background_button.setVisible(False)
+        self.lookbook_button = QPushButton("✨ 고가 착샷 생성 (OpenRouter)")
+        self.lookbook_button.clicked.connect(self._request_openrouter_lookbook)
+        self.lookbook_button.setVisible(False)
+        self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
+        self.vton_button.clicked.connect(self._request_premium_tryon)
+        self.vton_button.setVisible(False)
+
         self.studio_background_combo = QComboBox()
+        self.studio_background_combo.setToolTip("스튜디오 누끼 배경 스타일 선택")
         for label, value in (
             ("자동 배경", "AUTO"),
             ("오프화이트", "EDITORIAL_OFFWHITE"),
@@ -130,24 +164,7 @@ class StudioPanelBuildersMixin:
         background_index = self.studio_background_combo.findData(self._studio_background_default)
         self.studio_background_combo.setCurrentIndex(max(0, background_index))
         toolbar.addWidget(self.studio_background_combo)
-        self.apply_studio_background_button = QPushButton("배경 변경 재합성")
-        self.apply_studio_background_button.clicked.connect(self._apply_studio_background)
-        self._job_buttons.append(self.apply_studio_background_button)
-        toolbar.addWidget(self.apply_studio_background_button)
-        self.lookbook_button = QPushButton("✨ 고가 착샷 생성 (OpenRouter)")
-        self.lookbook_button.setProperty("variant", "ai")
-        self.lookbook_button.clicked.connect(self._request_openrouter_lookbook)
-        if self.channel_mode == "BAND":
-            self.lookbook_button.setVisible(False)
-        else:
-            self._job_buttons.append(self.lookbook_button)
-        toolbar.addWidget(self.lookbook_button)
-        self.vton_button = QPushButton("👗 프리미엄 착샷 (선택 1벌)")
-        self.vton_button.setProperty("variant", "ai")
-        self.vton_button.clicked.connect(self._request_premium_tryon)
-        self.vton_button.setVisible(self._show_vton_controls)
-        self._job_buttons.append(self.vton_button)
-        toolbar.addWidget(self.vton_button)
+
         toolbar.addStretch(1)
         self.state_filter = QComboBox()
         for label, state in _STATE_FILTERS:
@@ -156,8 +173,11 @@ class StudioPanelBuildersMixin:
         self._job_buttons.append(self.state_filter)
         toolbar.addWidget(QLabel("상태"))
         toolbar.addWidget(self.state_filter)
-        self.refresh_button = QPushButton("🔄 새로고침")
+
+        self.refresh_button = QPushButton("🔄")
         self.refresh_button.setProperty("variant", "subtle")
+        self.refresh_button.setToolTip("작업실 목록 새로고침")
+        self.refresh_button.setFixedWidth(36)
         self.refresh_button.clicked.connect(self._on_refresh_clicked)
         self._job_buttons.append(self.refresh_button)
         toolbar.addWidget(self.refresh_button)
