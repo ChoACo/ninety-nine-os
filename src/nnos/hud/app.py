@@ -83,6 +83,11 @@ from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.outbox_repo import OutboxRepository
 from nnos.ledger.sku_repo import SkuRepository
 from nnos.ledger.unit_of_work import LedgerUnitOfWork
+from nnos.orchestrator.clockwork_engine import (
+    AutonomousClockworkEngine,
+    ClockworkGear,
+    ClockworkRunResult,
+)
 from nnos.transports.sleep_guard import PowerEvent
 
 CatchupCommand = Callable[[], object]
@@ -187,6 +192,24 @@ class _RuntimeTask(QThread):
             self.completed.emit(False, f"{type(exc).__name__}: {exc}")
         else:
             self.completed.emit(True, result)
+
+
+class _ClockworkWorker(QThread):
+    finished_result = pyqtSignal(object)
+
+    def __init__(
+        self,
+        engine: AutonomousClockworkEngine,
+        gear: ClockworkGear,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._engine = engine
+        self._gear = gear
+
+    def run(self) -> None:
+        result = self._engine.run_gear(self._gear)
+        self.finished_result.emit(result)
 
 
 DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
@@ -716,6 +739,23 @@ class MissionControlWindow(QMainWindow):
                 self._run_damine_band_comment_schedule
             )
             self._damine_comment_timer.start()
+
+        self._clockwork_engine: AutonomousClockworkEngine | None = None
+        self._clockwork_worker: _ClockworkWorker | None = None
+        self._clockwork_timer: QTimer | None = None
+        self._clockwork_status_text: str = ""
+        if runtime is not None and prewarm_cdp:
+            grace_sec = 135 if self.store_profile_id == "damine" else 90
+            self._clockwork_engine = AutonomousClockworkEngine(
+                db,
+                runtime,
+                store_profile_id=self.store_profile_id,
+                startup_grace_sec=grace_sec,
+            )
+            self._clockwork_timer = QTimer(self)
+            self._clockwork_timer.setInterval(30_000)
+            self._clockwork_timer.timeout.connect(self._tick_clockwork_engine)
+            self._clockwork_timer.start()
         self.view_model.refresh()
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
@@ -2106,13 +2146,48 @@ class MissionControlWindow(QMainWindow):
             except Exception as exc:
                 self._show_error(f"로그인 확인 시각 저장 실패: {exc}")
 
+    def _tick_clockwork_engine(self) -> None:
+        if self._clockwork_engine is None:
+            return
+        if self._clockwork_worker is not None and self._clockwork_worker.isRunning():
+            return
+        if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
+            return
+        if self._has_any_running_task():
+            return
+        gear = self._clockwork_engine.pick_next_due_gear()
+        if gear is None:
+            return
+        self._clockwork_status_text = f"자율 실행: {gear.label}"
+        worker = _ClockworkWorker(self._clockwork_engine, gear, self)
+        worker.finished_result.connect(self._on_clockwork_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._clockwork_worker = worker
+        worker.start()
+
+    def _on_clockwork_finished(self, payload: object) -> None:
+        self._clockwork_worker = None
+        if isinstance(payload, ClockworkRunResult):
+            if payload.status == "OK":
+                self._clockwork_status_text = payload.summary
+                self._show_error(f"⚙ {payload.summary}")
+            elif payload.status == "ERROR":
+                self._clockwork_status_text = payload.summary
+            if payload.mutated:
+                self._refresh_telemetry()
+                if not self.inventory_matrix.has_running_task():
+                    self.inventory_matrix.reload()
+
     def _has_any_running_task(self) -> bool:
         bunjang_running = self._bunjang_task is not None and self._bunjang_task.isRunning()
         band_perm_running = (
             self._band_permission_task is not None
             and self._band_permission_task.isRunning()
         )
-        if bunjang_running or band_perm_running:
+        clockwork_running = (
+            self._clockwork_worker is not None and self._clockwork_worker.isRunning()
+        )
+        if bunjang_running or band_perm_running or clockwork_running:
             return True
         for view in (
             self.bunjang_intake_studio,
@@ -2268,6 +2343,8 @@ class MissionControlWindow(QMainWindow):
                 return
         self._refresh_timer.stop()
         self._matrix_refresh_timer.stop()
+        if self._clockwork_timer is not None:
+            self._clockwork_timer.stop()
         if self._damine_comment_timer is not None:
             self._damine_comment_timer.stop()
         self.mini_hud.close()
@@ -2597,8 +2674,9 @@ class MultiStoreShellWindow(QMainWindow):
             if callable(has_task_fn) and has_task_fn():
                 active_task = True
                 store_name = "다미네" if pid == "damine" else "나인티나인"
+                cw_label = str(getattr(win, "_clockwork_status_text", "") or "").strip()
                 label = str(getattr(win, "_bunjang_task_label", "") or "").strip()
-                status_text = label or f"{store_name} 작업 중"
+                status_text = label or cw_label or f"{store_name} 작업 중"
                 detail_text = f"[{store_name}] {status_text}"
             if pid == "damine":
                 perm_label = getattr(
