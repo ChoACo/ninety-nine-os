@@ -2751,7 +2751,8 @@ class HeadlessHubDaemon:
         store_id: str,
         *,
         dry_run: bool = False,
-        max_posts: int = 60,
+        max_posts: int = 300,
+        target_date: str = "",
     ) -> dict[str, Any]:
         """Scan today's Damine main-feed posts, post clean @mentions, and queue ambiguous ones."""
         import random
@@ -2763,9 +2764,9 @@ class HeadlessHubDaemon:
             WinnerMentionTarget,
             assert_damine_leader_scope,
             expand_all_card_comments,
+            extract_band_card_date,
             extract_live_winner_from_scope,
             is_damine_notice_card_text,
-            is_today_band_card_text,
             parse_post_starting_price_krw,
             post_winner_mention_in_card,
         )
@@ -2799,7 +2800,12 @@ class HeadlessHubDaemon:
             raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
 
         today_kst = kst_now().date()
-        limit = max(1, min(150, int(max_posts or 60)))
+        target_day = today_kst
+        if str(target_date or "").strip():
+            from datetime import date as _date
+
+            target_day = _date.fromisoformat(str(target_date).strip())
+        limit = max(1, min(500, int(max_posts or 300)))
         posted = 0
         skipped = 0
         queued_review = 0
@@ -2822,7 +2828,9 @@ class HeadlessHubDaemon:
                     pass
 
                 consecutive_old = 0
-                for _scroll in range(18):
+                stagnant_scrolls = 0
+                last_card_count = 0
+                for _scroll in range(80):
                     now_kst = kst_now()
                     if (
                         not dry_run
@@ -2886,7 +2894,10 @@ class HeadlessHubDaemon:
                         if is_damine_notice_card_text(card_text):
                             seen_urls.add(key)
                             continue
-                        if not is_today_band_card_text(card_text, today_kst=today_kst):
+                        card_day = extract_band_card_date(card_text, today_kst=today_kst)
+                        if card_day is not None and card_day > target_day:
+                            continue
+                        if card_day is None or card_day < target_day:
                             consecutive_old += 1
                             if consecutive_old >= 4:
                                 break
@@ -2925,7 +2936,7 @@ class HeadlessHubDaemon:
                                 if url
                                 else f"feed-{meta['idx']}"
                             )
-                            review_id = f"{today_kst.isoformat()}-{post_uid}"
+                            review_id = f"{target_day.isoformat()}-{post_uid}"
                             review_item = {
                                 "review_id": review_id,
                                 "status": "PENDING",
@@ -2991,15 +3002,22 @@ class HeadlessHubDaemon:
 
                     if consecutive_old >= 4 or len(seen_urls) >= limit:
                         break
-                    page.mouse.wheel(0, 1200)
-                    page.wait_for_timeout(800)
+                    if len(card_meta) == last_card_count:
+                        stagnant_scrolls += 1
+                        if stagnant_scrolls >= 4:
+                            break
+                    else:
+                        stagnant_scrolls = 0
+                        last_card_count = len(card_meta)
+                    page.mouse.wheel(0, 1800)
+                    page.wait_for_timeout(850)
             finally:
                 browser.close()
 
         return {
             "ok": failed == 0,
             "store_id": store_id,
-            "date_kst": today_kst.isoformat(),
+            "date_kst": target_day.isoformat(),
             "dry_run": dry_run,
             "scanned_today_posts": len(seen_urls),
             "posted": posted,
@@ -3007,7 +3025,7 @@ class HeadlessHubDaemon:
             "queued_review": queued_review,
             "failed": failed,
             "cutoff_hit": cutoff_hit,
-            "details": details[:60],
+            "details": details[:300],
         }
 
     def _maybe_run_damine_2105_winner_mentions(self) -> bool:
@@ -3045,7 +3063,7 @@ class HeadlessHubDaemon:
             summary: dict[str, Any] = {}
             try:
                 summary = self.run_damine_auto_close_winner_mentions(
-                    "damine", dry_run=False, max_posts=60
+                    "damine", dry_run=False, max_posts=300
                 )
                 succeeded = bool(summary.get("ok")) or int(summary.get("posted") or 0) > 0
             except Exception as exc:

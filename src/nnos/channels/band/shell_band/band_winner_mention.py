@@ -170,18 +170,25 @@ def parse_post_starting_price_krw(post_text: str, *, default_krw: int = 5_000) -
     return int(default_krw)
 
 
-def is_today_band_card_text(card_text: str, *, today_kst: date | None = None) -> bool:
-    """Return True if a BAND main-feed card's timestamp header belongs to today (KST)."""
-    target_day = today_kst or datetime.now(_KST).date()
+def extract_band_card_date(card_text: str, *, today_kst: date | None = None) -> date | None:
+    """Extract the KST date of a BAND main-feed card from its header timestamp."""
+    ref_day = today_kst or datetime.now(_KST).date()
     head = " ".join(str(card_text or "").split())[:120]
     m = _BAND_KOREAN_DATE_RE.search(head)
     if m is not None:
         try:
-            card_day = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            return card_day == target_day
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
-            return False
-    return bool(re.search(r"(?:지금\s*막|방금|\d+\s*(?:초|분|시간)\s*전)", head))
+            return None
+    if re.search(r"(?:지금\s*막|방금|\d+\s*(?:초|분|시간)\s*전)", head):
+        return ref_day
+    return None
+
+
+def is_today_band_card_text(card_text: str, *, today_kst: date | None = None) -> bool:
+    """Return True if a BAND main-feed card's timestamp header belongs to today (KST)."""
+    target_day = today_kst or datetime.now(_KST).date()
+    return extract_band_card_date(card_text, today_kst=target_day) == target_day
 
 
 def is_damine_notice_card_text(card_text: str) -> bool:
@@ -1122,6 +1129,7 @@ __all__ = [
     "assert_damine_leader_scope",
     "build_winner_mention_targets",
     "expand_all_card_comments",
+    "extract_band_card_date",
     "extract_live_winner_from_post_page",
     "extract_live_winner_from_scope",
     "format_bid_amount_token",

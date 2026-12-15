@@ -92,3 +92,20 @@ def test_hub_daemon_and_api_server_wire_2105_scheduler_and_review_queue():
     assert '["band", "winner-mention", "review-queue"]' in api_src
     assert '["band", "winner-mention", "auto-close"]' in api_src
     assert 'daemon.resolve_damine_winner_review_item(' in api_src
+
+
+def test_extract_band_card_date_supports_past_target_date_and_full_day_limit():
+    from nnos.channels.band.shell_band.band_winner_mention import (
+        extract_band_card_date,
+    )
+
+    today = date(2026, 12, 16)
+    assert extract_band_card_date("2026년 12월 16일 오전 5:10 게시글", today_kst=today) == date(
+        2026, 12, 16
+    )
+    assert extract_band_card_date("2026년 12월 15일 오후 1:20 게시글", today_kst=today) == date(
+        2026, 12, 15
+    )
+    daemon_src = Path("src/nnos/hub/daemon.py").read_text(encoding="utf-8")
+    assert "max_posts: int = 300" in daemon_src
+    assert 'target_date: str = ""' in daemon_src

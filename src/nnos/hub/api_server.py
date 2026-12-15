@@ -1634,7 +1634,8 @@ class HubApiServer:
                         result = daemon.run_damine_auto_close_winner_mentions(
                             store_id,
                             dry_run=bool(body.get("dry_run", False)),
-                            max_posts=int(body.get("max_posts") or 60),
+                            max_posts=int(body.get("max_posts") or 300),
+                            target_date=str(body.get("target_date") or ""),
                         )
                         self._send_json(200, result)
                     except PermissionError as exc:
