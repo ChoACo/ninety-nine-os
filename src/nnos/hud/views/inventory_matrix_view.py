@@ -33,6 +33,7 @@ from nnos.domain.enums import SkuState
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import DARK_MONOCHROME_QSS
 from nnos.hud.views.band_native_inventory_panel import BandNativeInventoryPanel
+from nnos.hud.views.inventory_matrix_actions_mixin import InventoryMatrixActionsMixin
 from nnos.hud.views.inventory_matrix_band_tab import BandSessionTabMixin
 from nnos.hud.views.inventory_matrix_models import (
     _SORT_BY_COLUMN,
@@ -62,7 +63,12 @@ from nnos.ledger.inventory_matrix_repo import (
 logger = logging.getLogger(__name__)
 
 
-class InventoryMatrixView(BandSessionTabMixin, SoldReconcileTabMixin, QWidget):
+class InventoryMatrixView(
+    InventoryMatrixActionsMixin,
+    BandSessionTabMixin,
+    SoldReconcileTabMixin,
+    QWidget,
+):
     """Inventory matrix screen with debounced filters and worker-backed actions."""
 
     open_integrated_requested = pyqtSignal(str, arguments=())
