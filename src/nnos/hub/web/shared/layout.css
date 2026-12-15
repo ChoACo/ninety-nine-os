@@ -1531,3 +1531,26 @@ html, body {
   background: rgba(255, 255, 255, 0.24);
   color: #ffffff;
 }
+
+
+/* ===== PR-160: Zero-Lag Touch & 60/120fps Scroll Containment ===== */
+button,
+a,
+.btn,
+.nav-item,
+.store-tab,
+.detail-open-hit,
+.photo-open-btn {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pickup-card-large {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}
+
+.card,
+.kpi-tile {
+  contain: layout style;
+}

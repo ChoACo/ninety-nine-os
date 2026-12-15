@@ -325,7 +325,7 @@ function openItemDetailSheet(item) {
     ? `<div class="pickup-gallery-strip">${origUrls
         .map(
           (url, i) => `<button type="button" class="sheet-gallery-thumb" data-gidx="${i}">
-            <img src="${escapeHtml(url)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
+            <img src="${escapeHtml(url)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" />
           </button>`,
         )
         .join("")}</div>`
@@ -386,7 +386,7 @@ function buildCompactCardHtml(it, idx) {
     <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
       ${
         thumbUrl
-          ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
+          ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
           : `<div style="width:76px;height:76px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;">🧥</div>`
       }
     </button>
@@ -425,12 +425,12 @@ function buildLargeCardHtml(it, idx) {
 
   const mediaHtml = multi
     ? `<div class="carousel-track">
-        <div class="carousel-slide"><img src="${escapeHtml(photos[prevIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-prev" draggable="false" /></div>
-        <div class="carousel-slide"><img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-cur" draggable="false" /></div>
-        <div class="carousel-slide"><img src="${escapeHtml(photos[nextIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-next" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(photos[prevIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-prev" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-cur" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(photos[nextIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-next" draggable="false" /></div>
       </div>`
     : currentUrl
-      ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-cur" draggable="false" />`
+      ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-cur" draggable="false" />`
       : `<div class="pickup-large-empty">🧥</div>`;
 
   return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}">
@@ -1004,12 +1004,22 @@ let pickupSseTimer = null;
 let pickupSearchTimer = null;
 
 function schedulePickupReload(delayMs = 450) {
+  if (state.activeStore) {
+    client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+  }
   if (pickupSseTimer) clearTimeout(pickupSseTimer);
   pickupSseTimer = window.setTimeout(() => {
     pickupSseTimer = null;
     if (!document.hidden) void loadPickup();
   }, delayMs);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && client.getToken() && state.activeStore) {
+    client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+    void loadPickup();
+  }
+});
 
 async function loadPickup() {
   if (!state.activeStore) return;
@@ -1023,18 +1033,27 @@ async function loadPickup() {
   const ac = new AbortController();
   pickupLoadAbort = ac;
   const seq = ++pickupLoadSeq;
-  if (!state.items.length) {
+  const sid = encodeURIComponent(state.activeStore);
+  const dateParam = state.customDate ? `&date=${encodeURIComponent(state.customDate)}` : "";
+  const reqPath = `/api/stores/${sid}/pickup/sold?channel=${encodeURIComponent(state.channel)}&period=${encodeURIComponent(state.period)}${dateParam}`;
+  const cachedRes = client.getCached(reqPath, 30000);
+  if (cachedRes && Array.isArray(cachedRes.items)) {
+    const pendingMap = new Map(
+      readOfflineQueue()
+        .filter((q) => q.store_id === state.activeStore)
+        .map((q) => [q.item_key, q.picked_up]),
+    );
+    state.items = cachedRes.items.map((it) =>
+      pendingMap.has(it.item_key) ? { ...it, picked_up: pendingMap.get(it.item_key) } : it,
+    );
+    renderList();
+  } else if (!state.items.length) {
     pickupListEl.innerHTML = renderSkeletonCards(6);
   }
   await flushOfflineQueue();
   if (ac.signal.aborted || seq !== pickupLoadSeq) return;
-  const sid = encodeURIComponent(state.activeStore);
   try {
-    const dateParam = state.customDate ? `&date=${encodeURIComponent(state.customDate)}` : "";
-    const res = await client.apiFetch(
-      `/api/stores/${sid}/pickup/sold?channel=${encodeURIComponent(state.channel)}&period=${encodeURIComponent(state.period)}${dateParam}`,
-      { signal: ac.signal },
-    );
+    const res = await client.apiFetchCached(reqPath, { signal: ac.signal });
     if (ac.signal.aborted || seq !== pickupLoadSeq) return;
     const pendingMap = new Map(
       readOfflineQueue()

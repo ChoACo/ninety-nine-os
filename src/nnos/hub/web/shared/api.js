@@ -205,12 +205,70 @@ export function createHubClient(surface = "admin") {
     };
   }
 
+  const responseCache = new Map();
+  const inflightGets = new Map();
+
+  function getCached(path, maxAgeMs = 15000) {
+    const hit = responseCache.get(path);
+    if (!hit) return null;
+    if (maxAgeMs > 0 && Date.now() - hit.ts > maxAgeMs) return null;
+    return hit.data;
+  }
+
+  function setCached(path, data) {
+    if (responseCache.size > 80) {
+      const oldestKey = responseCache.keys().next().value;
+      if (oldestKey) responseCache.delete(oldestKey);
+    }
+    responseCache.set(path, { ts: Date.now(), data });
+  }
+
+  function invalidateCache(prefix = "") {
+    if (!prefix) {
+      responseCache.clear();
+      return;
+    }
+    for (const k of Array.from(responseCache.keys())) {
+      if (k.includes(prefix)) responseCache.delete(k);
+    }
+  }
+
+  async function apiFetchCached(path, options = {}) {
+    const method = String(options.method || "GET").toUpperCase();
+    if (method !== "GET") {
+      return apiFetch(path, options);
+    }
+    // Deduplicate concurrent GETs without conflicting abort signals
+    if (!options.signal && inflightGets.has(path)) {
+      return inflightGets.get(path);
+    }
+    const p = apiFetch(path, options).then((data) => {
+      setCached(path, data);
+      return data;
+    });
+    if (!options.signal) {
+      inflightGets.set(path, p);
+      p.finally(() => inflightGets.delete(path));
+    }
+    return p;
+  }
+
+  function prefetch(path) {
+    if (getCached(path, 8000) || inflightGets.has(path)) return;
+    void apiFetchCached(path).catch(() => {});
+  }
+
   return {
     getToken,
     setToken,
     captureUrlToken,
     withTokenUrl,
     apiFetch,
+    apiFetchCached,
+    getCached,
+    setCached,
+    invalidateCache,
+    prefetch,
     connectSse,
     whoami: () => apiFetch("/api/auth/whoami"),
   };

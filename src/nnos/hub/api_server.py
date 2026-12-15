@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import ipaddress
 import json
 import logging
@@ -60,6 +61,70 @@ class _RobustThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
     daemon_threads = True
+
+
+
+
+class _StoreSnapshotCache:
+    """Thread-safe micro-TTL read cache invalidated immediately by HubEventBus mutations."""
+
+    _MUTATING_EVENTS = frozenset(
+        {
+            "ledger_changed",
+            "pickup_updated",
+            "sale_confirmed",
+            "sku_synced",
+            "band_posts_synced",
+            "media_synced",
+            "clockwork_state_changed",
+            "clockwork_finished",
+            "exception_resolved",
+            "band_scan_finished",
+            "band_rotation_finished",
+            "band_sold_detected",
+            "bunjang_sold_detected",
+        }
+    )
+
+    def __init__(self, *, max_entries: int = 128) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._max_entries = max(16, int(max_entries))
+
+    def get_or_compute(
+        self,
+        store_id: str,
+        key: str,
+        ttl_sec: float,
+        loader: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        cache_key = (store_id, key)
+        with self._lock:
+            hit = self._entries.get(cache_key)
+            if hit is not None and (now - hit[0]) < ttl_sec:
+                return hit[1]
+        value = loader()
+        with self._lock:
+            if len(self._entries) >= self._max_entries:
+                oldest_key = min(self._entries.items(), key=lambda kv: kv[1][0])[0]
+                self._entries.pop(oldest_key, None)
+            self._entries[cache_key] = (time.monotonic(), value)
+        return value
+
+    def invalidate(self, store_id: str | None = None) -> None:
+        with self._lock:
+            if not store_id or store_id == "all":
+                self._entries.clear()
+                return
+            dead = [k for k in self._entries if k[0] == store_id]
+            for k in dead:
+                self._entries.pop(k, None)
+
+    def on_event(self, event: Any) -> None:
+        etype = str(getattr(event, "event_type", "") or "")
+        if etype in self._MUTATING_EVENTS:
+            self.invalidate(str(getattr(event, "store_id", "") or "all"))
 
 
 class _AuthRateLimiter:
@@ -184,6 +249,8 @@ class HubApiServer:
             window_sec=auth_window_sec,
             block_sec=auth_block_sec,
         )
+        self._snapshot_cache = _StoreSnapshotCache()
+        self._daemon.event_bus.add_listener(self._snapshot_cache.on_event)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -577,13 +644,32 @@ class HubApiServer:
                 asset = load_web_asset(path)
                 if asset is not None:
                     raw_bytes, content_type = asset
+                    etag = f'W/"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+                    inm = str(self.headers.get("If-None-Match") or "").strip()
+                    if inm and (inm == etag or etag in inm):
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", "public, no-cache")
+                        self._send_security_headers()
+                        self.end_headers()
+                        return
+                    compressible = content_type.startswith(
+                        ("text/", "application/javascript", "application/json", "image/svg+xml")
+                    )
+                    accept_enc = str(self.headers.get("Accept-Encoding") or "").lower()
+                    use_gzip = compressible and len(raw_bytes) >= 512 and "gzip" in accept_enc
+                    payload = gzip.compress(raw_bytes, compresslevel=5) if use_gzip else raw_bytes
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(len(raw_bytes)))
-                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, no-cache")
+                    if use_gzip:
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Content-Length", str(len(payload)))
                     self._send_security_headers()
                     self.end_headers()
-                    self.wfile.write(raw_bytes)
+                    self.wfile.write(payload)
                     return
                 principal = self._authenticate()
                 if principal is None:
@@ -759,7 +845,13 @@ class HubApiServer:
                             self._send_json(200, daemon.get_store_summary(store_id))
                             return
                         if resource == "mission-control":
-                            self._send_json(200, daemon.get_mission_control(store_id))
+                            data = server_ref._snapshot_cache.get_or_compute(
+                                store_id,
+                                "mission-control",
+                                4.0,
+                                lambda: daemon.get_mission_control(store_id),
+                            )
+                            self._send_json(200, data)
                             return
                         if resource == "exceptions":
                             self._send_json(200, daemon.get_exceptions(store_id))
@@ -773,7 +865,13 @@ class HubApiServer:
                             )
                             return
                         if resource == "live-ops":
-                            self._send_json(200, daemon.get_live_ops_status(store_id))
+                            data = server_ref._snapshot_cache.get_or_compute(
+                                store_id,
+                                "live-ops",
+                                2.5,
+                                lambda: daemon.get_live_ops_status(store_id),
+                            )
+                            self._send_json(200, data)
                             return
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
@@ -794,15 +892,18 @@ class HubApiServer:
                     period = str((qs.get("period") or ["7d"])[0] or "7d")
                     target_date = str((qs.get("date") or [""])[0] or "").strip()
                     try:
-                        self._send_json(
-                            200,
-                            daemon.get_pickup_sold(
+                        data = server_ref._snapshot_cache.get_or_compute(
+                            store_id,
+                            f"pickup:{channel}:{period}:{target_date}",
+                            4.0,
+                            lambda: daemon.get_pickup_sold(
                                 store_id,
                                 channel=channel,
                                 period=period,
                                 target_date=target_date,
                             ),
                         )
+                        self._send_json(200, data)
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except ValueError as exc:
@@ -869,7 +970,13 @@ class HubApiServer:
                     qs = parse_qs(parsed.query)
                     try:
                         limit = int((qs.get("limit") or ["40"])[0])
-                        self._send_json(200, daemon.get_band_overview(store_id, limit=limit))
+                        data = server_ref._snapshot_cache.get_or_compute(
+                            store_id,
+                            f"band-overview:{limit}",
+                            4.0,
+                            lambda: daemon.get_band_overview(store_id, limit=limit),
+                        )
+                        self._send_json(200, data)
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except ValueError as exc:

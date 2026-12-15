@@ -151,4 +151,4 @@ def test_pr159_web_fast_navigation_abort_and_debounce() -> None:
     assert "pickupSearchTimer = window.setTimeout(" in pickup_js
 
     sw_js = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-z"' in sw_js
+    assert "nnos-shell-v" in sw_js

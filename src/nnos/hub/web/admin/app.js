@@ -500,10 +500,8 @@ async function renderControlView(signal) {
 async function renderPickupView(signal) {
   const host = document.getElementById("view-pickup");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(
-    `/api/stores/${sid}/pickup/sold?channel=band&period=7d`,
-    signal ? { signal } : {},
-  );
+  const url = `/api/stores/${sid}/pickup/sold?channel=band&period=7d`;
+  const data = await client.apiFetchCached(url, signal ? { signal } : {});
   const items = data.items || [];
   host.innerHTML = `
     <div class="card">
@@ -520,7 +518,7 @@ async function renderPickupView(signal) {
               const picked = Boolean(it.picked_up);
               return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
                 <button type="button" class="adm-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:56px;height:56px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
+                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:56px;height:56px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
                 </button>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.title || it.item_key)}</div>
@@ -653,10 +651,8 @@ function openBandDetailSheet(p) {
 async function renderBandView(signal) {
   const host = document.getElementById("view-band");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(
-    `/api/stores/${sid}/band/overview`,
-    signal ? { signal } : {},
-  );
+  const url = `/api/stores/${sid}/band/overview`;
+  const data = await client.apiFetchCached(url, signal ? { signal } : {});
   const accts = data.accounts || [];
   const dm = data.damine_closing || {};
   const counts = data.counts || {};
@@ -734,7 +730,7 @@ async function renderBandView(signal) {
               const buyer = String(p.buyer_nickname || p.buyer_name || "").trim();
               return `<div class="kpi-tile band-detail-card" data-idx="${idx}" style="display:flex;align-items:center;gap:10px;cursor:pointer;">
                 <button type="button" class="band-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">📢</div>`}
+                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">📢</div>`}
                 </button>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.title || p.band_pid || "")}</div>
@@ -885,7 +881,7 @@ async function renderRotationView(signal) {
             return `<div class="kpi-tile" style="display:flex;gap:10px;align-items:center;">
               <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;" />
               <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🔄</div>`}
+                ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🔄</div>`}
               </button>
               <label style="flex:1;min-width:0;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
                 <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.title || c.sku_code || "")}</div>
@@ -1336,12 +1332,20 @@ async function renderSystemView(signal) {
 }
 
 function scheduleSseRefresh(delayMs = 450) {
+  client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
   if (state.sseRefreshTimer) clearTimeout(state.sseRefreshTimer);
   state.sseRefreshTimer = window.setTimeout(() => {
     state.sseRefreshTimer = null;
     if (!document.hidden) void refreshActiveTab({ force: true });
   }, delayMs);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && client.getToken() && state.activeStore) {
+    client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+    void refreshActiveTab({ force: false });
+  }
+});
 
 function scheduleLiveOpsRefresh(delayMs = 450) {
   if (state.liveOpsDebounceTimer) clearTimeout(state.liveOpsDebounceTimer);
@@ -1411,6 +1415,18 @@ async function bootstrap() {
     closeAuth();
     renderStoreTabs();
     await refreshActiveTab();
+    // Idle-warm adjacent tabs so first click on Pickup / Band renders in 0ms
+    const warmAdjacentTabs = () => {
+      if (!state.activeStore || document.hidden) return;
+      const enc = encodeURIComponent(state.activeStore);
+      client.prefetch(`/api/stores/${enc}/pickup/sold?channel=band&period=7d`);
+      client.prefetch(`/api/stores/${enc}/band/overview`);
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(warmAdjacentTabs, { timeout: 1500 });
+    } else {
+      window.setTimeout(warmAdjacentTabs, 600);
+    }
     state.sse?.close();
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),

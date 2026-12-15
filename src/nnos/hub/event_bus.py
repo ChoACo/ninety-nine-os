@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,6 +41,7 @@ class HubEventBus:
     def __init__(self, *, max_queue_size: int = 128) -> None:
         self._lock = threading.Lock()
         self._subscribers: set[queue.Queue[HubEvent]] = set()
+        self._listeners: list[Callable[[HubEvent], None]] = []
         self._max_queue_size = max(8, int(max_queue_size))
 
     def publish(
@@ -56,6 +57,12 @@ class HubEventBus:
         )
         with self._lock:
             targets = list(self._subscribers)
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(event)
+            except Exception:
+                pass
         for q in targets:
             try:
                 q.put_nowait(event)
@@ -80,6 +87,12 @@ class HubEventBus:
         finally:
             with self._lock:
                 self._subscribers.discard(q)
+
+    def add_listener(self, callback: Callable[[HubEvent], None]) -> None:
+        """Register a lightweight synchronous listener invoked on every published event."""
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
 
     @property
     def subscriber_count(self) -> int:
