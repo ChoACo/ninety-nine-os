@@ -1,4 +1,4 @@
-"""Zero-Qt VAPID Web Push & Per-Token Notification Manager for Ninety-Nine OS Hub (PR-125)."""
+"""Zero-Qt VAPID Web Push & Per-Token Notification Manager for Ninety-Nine OS Hub."""
 
 from __future__ import annotations
 
@@ -7,10 +7,13 @@ import json
 import logging
 import os
 import queue
+import struct
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from nnos.domain.entities import kst_now
 from nnos.hub.auth_tokens import ROLE_ADMIN, ROLE_PICKUP, AuthPrincipal
@@ -127,6 +130,16 @@ def is_in_quiet_hours(prefs: dict[str, Any], now_kst: datetime | None = None) ->
     return cur >= start or cur < end
 
 
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(val: str) -> bytes:
+    s = str(val or "").strip()
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
 def _generate_vapid_keypair() -> tuple[str, str]:
     """Generate an EC P-256 VAPID keypair returning ``(public_b64url, private_pem)``."""
     from cryptography.hazmat.primitives import serialization
@@ -137,13 +150,138 @@ def _generate_vapid_keypair() -> tuple[str, str]:
         encoding=serialization.Encoding.X962,
         format=serialization.PublicFormat.UncompressedPoint,
     )
-    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
+    pub_b64 = _b64url_encode(pub_bytes)
     priv_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("ascii")
     return pub_b64, priv_pem
+
+
+def _encrypt_aes128gcm(payload_bytes: bytes, client_p256dh_b64: str, client_auth_b64: str) -> bytes:
+    """Encrypt Web Push payload per RFC 8291 (aes128gcm) using only ``cryptography``."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    client_pub_bytes = _b64url_decode(client_p256dh_b64)
+    auth_secret = _b64url_decode(client_auth_b64)
+    client_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), client_pub_bytes)
+
+    as_priv = ec.generate_private_key(ec.SECP256R1())
+    as_pub_bytes = as_priv.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    ecdh_secret = as_priv.exchange(ec.ECDH(), client_pub)
+
+    # RFC 8291 §3.3: derive 32-byte IKM from ECDH secret & auth secret
+    key_info = b"WebPush: info\x00" + client_pub_bytes + as_pub_bytes
+    ikm = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=auth_secret,
+        info=key_info,
+    ).derive(ecdh_secret)
+
+    # RFC 8291 §3.4: CEK (16B) & Nonce (12B) derived with random 16B salt
+    salt = os.urandom(16)
+    cek = HKDF(
+        algorithm=hashes.SHA256(),
+        length=16,
+        salt=salt,
+        info=b"Content-Encoding: aes128gcm\x00",
+    ).derive(ikm)
+    nonce = HKDF(
+        algorithm=hashes.SHA256(),
+        length=12,
+        salt=salt,
+        info=b"Content-Encoding: nonce\x00",
+    ).derive(ikm)
+
+    # Final record delimiter 0x02 (RFC 8188 §2)
+    ciphertext = AESGCM(cek).encrypt(nonce, payload_bytes + b"\x02", None)
+    record_size = 4096
+    header = salt + struct.pack("!I", record_size) + bytes([len(as_pub_bytes)]) + as_pub_bytes
+    return header + ciphertext
+
+
+def _build_vapid_auth_header(
+    endpoint: str,
+    vapid_private_pem: str,
+    vapid_public_key: str,
+    subject: str,
+    ttl_seconds: int = 12 * 3600,
+) -> str:
+    """Create RFC 8292 ``Authorization: vapid t=<jwt>, k=<pub>`` header using ES256."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    parsed = urlparse(endpoint)
+    aud = f"{parsed.scheme}://{parsed.netloc}"
+    header_b64 = _b64url_encode(
+        json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode("utf-8")
+    )
+    claims_b64 = _b64url_encode(
+        json.dumps(
+            {
+                "aud": aud,
+                "exp": int(time.time()) + int(ttl_seconds),
+                "sub": subject,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signing_input = f"{header_b64}.{claims_b64}".encode("ascii")
+    private_key = serialization.load_pem_private_key(
+        vapid_private_pem.encode("utf-8"),
+        password=None,
+    )
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey):
+        raise ValueError("VAPID private key must be EC P-256")
+    der_sig = private_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    jwt_token = f"{header_b64}.{claims_b64}.{_b64url_encode(raw_sig)}"
+    return f"vapid t={jwt_token}, k={vapid_public_key}"
+
+
+def _send_webpush_native(
+    *,
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+    payload_bytes: bytes,
+    vapid_private_pem: str,
+    vapid_public_key: str,
+    subject: str,
+    ttl: int = 3600,
+) -> tuple[bool, int, str]:
+    """Send a single Web Push via native RFC 8291/8292 + httpx (works without pywebpush)."""
+    import httpx
+
+    body = _encrypt_aes128gcm(payload_bytes, p256dh, auth)
+    auth_header = _build_vapid_auth_header(
+        endpoint=endpoint,
+        vapid_private_pem=vapid_private_pem,
+        vapid_public_key=vapid_public_key,
+        subject=subject,
+    )
+    headers = {
+        "Authorization": auth_header,
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        "TTL": str(int(ttl)),
+        "Urgency": "high",
+    }
+    resp = httpx.post(endpoint, content=body, headers=headers, timeout=12.0)
+    if 200 <= resp.status_code < 300:
+        return True, resp.status_code, ""
+    detail = (resp.text or "").strip().replace("\n", " ")[:180]
+    return False, resp.status_code, f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
 
 
 def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
@@ -407,7 +545,8 @@ class HubWebPushManager:
             return {
                 "ok": False,
                 "sent": 0,
-                "error": "등록된 푸시 기기가 없습니다. 먼저 푸시를 켜세요.",
+                "total": 0,
+                "error": "등록된 푸시 기기가 없습니다. 먼저 [🔔 푸시 켜기]를 눌러주세요.",
             }
         payload = {
             "title": "99 OS 테스트 알림",
@@ -418,44 +557,72 @@ class HubWebPushManager:
             if principal.role == ROLE_PICKUP
             else "/icons/admin-192.png",
         }
-        sent = self._send_to_targets(targets, payload)
-        return {"ok": sent > 0, "sent": sent, "total": len(targets)}
+        sent, errors, stale_count = self._send_to_targets_detailed(targets, payload)
+        result: dict[str, Any] = {
+            "ok": sent > 0,
+            "sent": sent,
+            "total": len(targets),
+            "stale_removed": stale_count,
+        }
+        if sent == 0:
+            if stale_count > 0:
+                result["error"] = (
+                    "만료된 푸시 구독을 정리했습니다. [🔔 푸시 켜기]를 다시 누른 뒤 테스트하세요."
+                )
+            elif errors:
+                result["error"] = f"발송 실패 ({errors[0]})"
+            else:
+                result["error"] = "발송 실패 (VAPID 키 또는 네트워크 확인 필요)"
+        return result
 
     def _send_to_targets(self, targets: list[dict[str, Any]], payload: dict[str, Any]) -> int:
-        try:
-            from pywebpush import WebPushException, webpush  # type: ignore[import-not-found]
-        except ImportError:
-            logger.debug("pywebpush is not installed; skipping Web Push delivery")
-            return 0
-        if not self._vapid_private_pem:
-            return 0
-        raw_data = json.dumps(payload, ensure_ascii=False)
+        sent, _errors, _stale = self._send_to_targets_detailed(targets, payload)
+        return sent
+
+    def _send_to_targets_detailed(
+        self,
+        targets: list[dict[str, Any]],
+        payload: dict[str, Any],
+    ) -> tuple[int, list[str], int]:
+        if not self._vapid_private_pem or not self._vapid_public_key:
+            return 0, ["VAPID 키가 초기화되지 않았습니다"], 0
+        raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         sent = 0
         stale: list[str] = []
+        errors: list[str] = []
         for sub in targets:
+            endpoint = str(sub.get("endpoint") or "")
+            keys = sub.get("keys") or {}
+            p256dh = str(keys.get("p256dh") or "")
+            auth = str(keys.get("auth") or "")
             try:
-                webpush(
-                    subscription_info={"endpoint": sub["endpoint"], "keys": sub["keys"]},
-                    data=raw_data,
-                    vapid_private_key=self._vapid_private_pem,
-                    vapid_claims={"sub": self._vapid_subject},
+                ok, status, err_msg = _send_webpush_native(
+                    endpoint=endpoint,
+                    p256dh=p256dh,
+                    auth=auth,
+                    payload_bytes=raw_bytes,
+                    vapid_private_pem=self._vapid_private_pem,
+                    vapid_public_key=self._vapid_public_key,
+                    subject=self._vapid_subject,
                     ttl=3600,
                 )
-                sent += 1
-            except WebPushException as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", 0)
-                if status in (404, 410):
-                    stale.append(sub["endpoint"])
+                if ok:
+                    sent += 1
+                elif status in (404, 410):
+                    stale.append(endpoint)
+                    errors.append(f"HTTP {status} 만료 구독")
                 else:
-                    logger.warning("WebPush delivery failed (%s): %s", status, exc)
+                    logger.warning("WebPush delivery failed (%s): %s", status, err_msg)
+                    errors.append(err_msg or f"HTTP {status}")
             except Exception as exc:
                 logger.warning("WebPush unexpected error: %s", exc)
+                errors.append(str(exc)[:140])
         if stale:
             with self._lock:
                 for ep in stale:
                     self._subscriptions.pop(ep, None)
                 self._save_state()
-        return sent
+        return sent, errors, len(stale)
 
     def start_event_listener(self, event_bus: HubEventBus) -> None:
         if self._bus_thread is not None and self._bus_thread.is_alive():

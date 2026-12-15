@@ -814,12 +814,7 @@ class HeadlessHubDaemon:
         store_id: str = "",
     ) -> list[dict[str, Any]]:
         open_fn = getattr(runtime, "open_channel_login", None)
-        resolved_sid = str(store_id or getattr(runtime, "store_id", "") or "").strip().lower()
-        slots = (
-            (("default", "밴드 계정 1"),)
-            if resolved_sid == "damine"
-            else (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2"))
-        )
+        slots = (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2"))
         accounts: list[dict[str, Any]] = []
         for account_id, label in slots:
             status_text = "상태 미확인"
@@ -1073,9 +1068,7 @@ class HeadlessHubDaemon:
 
         norm_acct = str(account_mode or "both").strip().lower()
         if norm_acct == "both":
-            band_accounts: tuple[str, ...] = (
-                ("default",) if store_id == "damine" else ("default", "slot2")
-            )
+            band_accounts: tuple[str, ...] = ("default", "slot2")
         elif norm_acct in {"default", "slot2"}:
             band_accounts = (norm_acct,)
         else:

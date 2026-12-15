@@ -473,11 +473,9 @@ async function renderRotationView() {
       <input id="rotTime" type="time" class="input" style="width:auto;" value="10:00" />
       <input id="rotInterval" type="number" class="input" style="width:68px;" value="10" min="1" max="120" title="간격(분)" />
       <select id="rotAccount" class="select" style="width:auto;">
-        ${
-          isDamine
-            ? `<option value="default">다미네 계정 1 (단일)</option>`
-            : `<option value="both">교차 (계정 1+2)</option><option value="default">계정 1</option><option value="slot2">계정 2</option>`
-        }
+        <option value="both">교차 (계정 1+2)</option>
+        <option value="default">계정 1</option>
+        <option value="slot2">계정 2</option>
       </select>
       <button type="button" id="rotPublishBtn" class="btn btn-primary" ${state.rotSelected.size === 0 ? "disabled" : ""}>🚀 예약 발행</button>
     </div>
@@ -764,14 +762,25 @@ async function bootstrap() {
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
       onEvent: (evt, data) => {
         if (evt === "band_scan_progress") {
-          hud.setJob(`밴드 스캔 ${data.payload?.done ?? ""}/${data.payload?.total ?? ""}`);
+          const p = data.payload || {};
+          const cur = p.progress_current ?? p.done;
+          const tot = p.progress_total ?? p.total;
+          const pct = p.progress_pct;
+          const label =
+            tot > 0
+              ? `밴드 스캔 ${cur ?? 0}/${tot}${pct != null ? ` (${pct}%)` : ""}`
+              : `밴드 스캔 ${p.message || "진행 중"}`;
+          hud.setJob(label);
         } else if (evt === "band_scan_finished") {
           hud.setJob("");
           showToast(toastHost, "밴드 스캔이 완료되었습니다.");
           pwaNotif.recordNotification("밴드 스캔 완료");
           void refreshActiveTab();
         } else if (evt === "rotation_publish_progress") {
-          hud.setJob(`로테이션 발행 ${data.payload?.done ?? ""}/${data.payload?.total ?? ""}`);
+          const p = data.payload || {};
+          const cur = p.completed_count ?? p.progress_current ?? p.done;
+          const tot = p.requested_count ?? p.progress_total ?? p.total;
+          hud.setJob(tot > 0 ? `로테이션 발행 ${cur ?? 0}/${tot}` : "로테이션 발행 진행 중");
         } else if (evt === "rotation_publish_finished") {
           hud.setJob("");
           showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");

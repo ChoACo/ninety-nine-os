@@ -288,14 +288,24 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   });
 
   pushTestBtn?.addEventListener("click", async () => {
+    pushTestBtn.disabled = true;
     try {
       const res = await client.apiFetch("/api/push/test", {
         method: "POST",
         body: JSON.stringify({}),
       });
-      showToast(toastHost, res.ok ? "테스트 푸시를 발송했습니다." : res.error || "발송 실패");
+      if (res.ok) {
+        showToast(toastHost, `테스트 푸시 발송 완료 (${res.sent || 1}대)`);
+      } else {
+        showToast(toastHost, res.error || "발송 실패", { durationMs: 5500 });
+        if (res.stale_removed > 0) {
+          await refreshPushAndPrefs();
+        }
+      }
     } catch (err) {
-      showToast(toastHost, `테스트 실패: ${err.message}`);
+      showToast(toastHost, `테스트 실패: ${err.message}`, { durationMs: 5000 });
+    } finally {
+      pushTestBtn.disabled = false;
     }
   });
 

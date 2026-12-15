@@ -405,7 +405,12 @@ def _query_band_sold_items(
                        bp.comments_summary,
                        bp.thumbnail_path,
                        bp.photo_urls_json,
-                       COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at) AS sold_at,
+                       CASE
+                           WHEN NULLIF(bp.updated_at, '') IS NOT NULL
+                            AND bp.updated_at > COALESCE(bp.posted_at, '')
+                           THEN bp.updated_at
+                           ELSE COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                       END AS sold_at,
                        ccl.sku_id AS linked_sku_id,
                        COALESCE(s.sku_code, '') AS sku_code,
                        COALESCE(s.title, '') AS sku_title,
@@ -418,8 +423,12 @@ def _query_band_sold_items(
                 LEFT JOIN skus AS s
                   ON s.sku_id = ccl.sku_id
                 WHERE UPPER(bp.post_status) = 'SOLD'
-                  AND date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
-                      >= date(?)
+                  AND (
+                      date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
+                          >= date(?)
+                      OR date(substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at), 1, 10))
+                          >= date(?)
+                  )
                   AND NOT EXISTS (
                       SELECT 1 FROM cross_channel_links AS c2
                       JOIN skus AS s2 ON s2.sku_id = c2.sku_id
@@ -429,7 +438,7 @@ def _query_band_sold_items(
                   )
                 ORDER BY sold_at DESC;
                 """,
-                (start_date,),
+                (start_date, start_date),
             ).fetchall()
         )
     except sqlite3.OperationalError:

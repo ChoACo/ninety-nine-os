@@ -192,7 +192,12 @@ def read_band_monitor_snapshot(
                            bp.comments_summary,
                            bp.thumbnail_path,
                            bp.photo_urls_json,
-                           COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at) AS sold_at,
+                           CASE
+                               WHEN NULLIF(bp.updated_at, '') IS NOT NULL
+                                AND bp.updated_at > COALESCE(bp.posted_at, '')
+                               THEN bp.updated_at
+                               ELSE COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                           END AS sold_at,
                            ccl.sku_id AS linked_sku_id,
                            COALESCE(s.sku_code, '') AS sku_code,
                            COALESCE(s.title, '') AS sku_title,
@@ -205,8 +210,12 @@ def read_band_monitor_snapshot(
                     LEFT JOIN skus AS s
                       ON s.sku_id = ccl.sku_id
                     WHERE UPPER(bp.post_status) = 'SOLD'
-                      AND date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
-                          >= date(?)
+                      AND (
+                          date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
+                              >= date(?)
+                          OR date(substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at), 1, 10))
+                              >= date(?)
+                      )
                       AND NOT EXISTS (
                           SELECT 1 FROM cross_channel_links AS c2
                           JOIN skus AS s2 ON s2.sku_id = c2.sku_id
@@ -217,12 +226,46 @@ def read_band_monitor_snapshot(
                     ORDER BY sold_at DESC
                     LIMIT ?;
                     """,
-                    (sold_start, limit),
+                    (sold_start, sold_start, limit),
                 ).fetchall()
+            )
+            total_active_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM band_ledger_posts
+                    WHERE UPPER(post_status) IN ('ACTIVE', 'BIDDING', 'BID_CANDIDATE');
+                    """
+                ).fetchone()["cnt"]
+            )
+            total_sold_14d_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM band_ledger_posts AS bp
+                    WHERE UPPER(bp.post_status) = 'SOLD'
+                      AND (
+                          date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
+                              >= date(?)
+                          OR date(substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at), 1, 10))
+                              >= date(?)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM cross_channel_links AS c2
+                          JOIN skus AS s2 ON s2.sku_id = c2.sku_id
+                          WHERE c2.remote_pid = bp.band_pid
+                            AND UPPER(c2.channel_code) = 'BAND'
+                            AND LOWER(COALESCE(s2.sold_channel, '')) = 'bunjang'
+                      );
+                    """,
+                    (sold_start, sold_start),
+                ).fetchone()["cnt"]
             )
         except sqlite3.OperationalError:
             active_rows = []
             sold_rows = []
+            total_active_count = 0
+            total_sold_14d_count = 0
 
         try:
             reserved_rows = list(
@@ -252,8 +295,19 @@ def read_band_monitor_snapshot(
                     (limit,),
                 ).fetchall()
             )
+            total_scheduled_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM channel_listings
+                    WHERE LOWER(channel_code) = 'band'
+                      AND listing_status = 'RESERVED';
+                    """
+                ).fetchone()["cnt"]
+            )
         except sqlite3.OperationalError:
             reserved_rows = []
+            total_scheduled_count = 0
 
         sku_ids: list[str] = []
         for r in active_rows:
@@ -379,10 +433,10 @@ def read_band_monitor_snapshot(
         "store_id": store_id,
         "captured_at": now.isoformat(),
         "counts": {
-            "active": len(active_items),
+            "active": max(total_active_count, len(active_items)),
             "bidding": bidding_count,
-            "scheduled": len(scheduled_items),
-            "sold_14d": len(sold_items),
+            "scheduled": max(total_scheduled_count, len(scheduled_items)),
+            "sold_14d": max(total_sold_14d_count, len(sold_items)),
             "sold_14d_revenue_krw": sold_revenue,
         },
         "damine_closing": damine_closing,

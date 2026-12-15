@@ -944,12 +944,9 @@
 
     function syncStoreAccountOptions() {
       const opt2 = $("rotOptSlot2");
-      const sel = $("rotAccountSelect");
       if (opt2) {
-        const isDamine = currentStore === "damine";
-        opt2.hidden = isDamine;
-        opt2.disabled = isDamine;
-        if (isDamine && sel && sel.value === "slot2") sel.value = "default";
+        opt2.hidden = false;
+        opt2.disabled = false;
       }
     }
 

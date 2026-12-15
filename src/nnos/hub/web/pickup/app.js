@@ -404,11 +404,14 @@ function buildCompactCardHtml(it, idx) {
 
 function buildLargeCardHtml(it, idx) {
   const photos = getCardPhotoUrls(it);
-  const curIdx = ((state.carouselIndexMap.get(it.item_key) || 0) % Math.max(1, photos.length) + Math.max(1, photos.length)) % Math.max(1, photos.length);
+  const total = photos.length;
+  const curIdx = total ? ((state.carouselIndexMap.get(it.item_key) || 0) % total + total) % total : 0;
+  const prevIdx = total ? (curIdx - 1 + total) % total : 0;
+  const nextIdx = total ? (curIdx + 1) % total : 0;
   const currentUrl = photos[curIdx] || "";
   const picked = Boolean(it.picked_up);
   const buyer = buyerLabel(it);
-  const multi = photos.length > 1;
+  const multi = total > 1;
   const dotsHtml = multi
     ? `<div class="carousel-dots">${photos
         .slice(0, 8)
@@ -416,15 +419,21 @@ function buildLargeCardHtml(it, idx) {
         .join("")}</div>`
     : "";
 
+  const mediaHtml = multi
+    ? `<div class="carousel-track">
+        <div class="carousel-slide"><img src="${escapeHtml(photos[prevIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-prev" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-cur" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(photos[nextIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-next" draggable="false" /></div>
+      </div>`
+    : currentUrl
+      ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img-cur" draggable="false" />`
+      : `<div class="pickup-large-empty">🧥</div>`;
+
   return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}">
-    <div class="pickup-carousel-wrap" data-idx="${idx}" data-key="${escapeHtml(it.item_key)}" data-total="${photos.length}">
-      ${
-        currentUrl
-          ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img" />`
-          : `<div class="pickup-large-empty">🧥</div>`
-      }
+    <div class="pickup-carousel-wrap" data-idx="${idx}" data-key="${escapeHtml(it.item_key)}" data-total="${total}">
+      ${mediaHtml}
       ${multi ? `<button type="button" class="carousel-arrow prev" data-dir="-1" aria-label="이전 사진">‹</button><button type="button" class="carousel-arrow next" data-dir="1" aria-label="다음 사진">›</button>` : ""}
-      ${multi ? `<span class="photo-count-pill carousel-counter">${curIdx + 1} / ${photos.length}</span>` : ""}
+      ${multi ? `<span class="photo-count-pill carousel-counter">${curIdx + 1} / ${total}</span>` : ""}
       ${dotsHtml}
       <span class="pickup-status-pill ${picked ? "done" : "pending"}">${picked ? "완료" : "대기"}</span>
     </div>
@@ -461,56 +470,134 @@ function bindPhotoCarousels(visibleItems) {
     if (!item) return;
     const photos = getCardPhotoUrls(item);
     const total = photos.length;
-    const imgEl = wrap.querySelector(".carousel-img");
+    const track = wrap.querySelector(".carousel-track");
+    const prevImg = wrap.querySelector(".carousel-img-prev");
+    const curImg = wrap.querySelector(".carousel-img-cur");
+    const nextImg = wrap.querySelector(".carousel-img-next");
     const counterEl = wrap.querySelector(".carousel-counter");
     const dots = Array.from(wrap.querySelectorAll(".carousel-dot"));
 
-    const step = (delta) => {
-      if (total <= 1) return;
+    let animating = false;
+    let snapTimer = 0;
+
+    const syncSlots = (cur) => {
+      const prevIdx = (cur - 1 + total) % total;
+      const nextIdx = (cur + 1) % total;
+      if (prevImg) prevImg.src = photos[prevIdx];
+      if (curImg) curImg.src = photos[cur];
+      if (nextImg) nextImg.src = photos[nextIdx];
+      if (counterEl) counterEl.textContent = `${cur + 1} / ${total}`;
+      dots.forEach((d, i) => d.classList.toggle("active", i === cur % 8));
+    };
+
+    const slideTo = (delta) => {
+      if (total <= 1 || !track || animating) return;
+      animating = true;
+      haptic(18);
       const cur = state.carouselIndexMap.get(item.item_key) || 0;
       const next = ((cur + delta) % total + total) % total;
       state.carouselIndexMap.set(item.item_key, next);
-      if (imgEl) imgEl.src = photos[next];
-      if (counterEl) counterEl.textContent = `${next + 1} / ${total}`;
-      dots.forEach((d, i) => d.classList.toggle("active", i === next % 8));
-      haptic(10);
+      track.classList.add("is-animating");
+      track.style.transform = delta > 0 ? "translate3d(-66.666667%, 0, 0)" : "translate3d(0%, 0, 0)";
+
+      const finish = () => {
+        window.clearTimeout(snapTimer);
+        track.removeEventListener("transitionend", finish);
+        track.classList.remove("is-animating");
+        syncSlots(next);
+        track.style.transform = "translate3d(-33.333333%, 0, 0)";
+        animating = false;
+      };
+      track.addEventListener("transitionend", finish, { once: true });
+      snapTimer = window.setTimeout(finish, 290);
+    };
+
+    const snapBack = () => {
+      if (!track) return;
+      track.classList.add("is-animating");
+      track.style.transform = "translate3d(-33.333333%, 0, 0)";
+      const done = () => {
+        track.classList.remove("is-animating");
+      };
+      track.addEventListener("transitionend", done, { once: true });
+      window.setTimeout(done, 270);
     };
 
     wrap.querySelectorAll(".carousel-arrow").forEach((arrow) => {
       arrow.addEventListener("click", (e) => {
         e.stopPropagation();
-        step(Number(arrow.dataset.dir || 1));
+        slideTo(Number(arrow.dataset.dir || 1));
       });
     });
 
     let sx = 0;
     let sy = 0;
+    let startAt = 0;
+    let lastDx = 0;
+    let lockAxis = "";
     let swiped = false;
+
     wrap.addEventListener(
       "touchstart",
       (e) => {
-        if (!e.touches || e.touches.length !== 1) return;
+        if (!e.touches || e.touches.length !== 1 || total <= 1 || animating) return;
         sx = e.touches[0].clientX;
         sy = e.touches[0].clientY;
+        startAt = Date.now();
+        lastDx = 0;
+        lockAxis = "";
         swiped = false;
+        track?.classList.remove("is-animating");
       },
       { passive: true },
     );
+
     wrap.addEventListener(
-      "touchend",
+      "touchmove",
       (e) => {
-        if (!e.changedTouches || e.changedTouches.length !== 1 || total <= 1) return;
-        const dx = e.changedTouches[0].clientX - sx;
-        const dy = e.changedTouches[0].clientY - sy;
-        if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        if (!e.touches || e.touches.length !== 1 || total <= 1 || !track || animating) return;
+        const dx = e.touches[0].clientX - sx;
+        const dy = e.touches[0].clientY - sy;
+        if (!lockAxis) {
+          if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) lockAxis = "x";
+          else if (Math.abs(dy) > 8) lockAxis = "y";
+        }
+        if (lockAxis === "x") {
+          e.preventDefault();
           swiped = true;
-          step(dx < 0 ? 1 : -1);
+          const maxDrag = wrap.clientWidth || 320;
+          lastDx = Math.max(-maxDrag, Math.min(maxDrag, dx));
+          track.style.transform = `translate3d(calc(-33.333333% + ${lastDx}px), 0, 0)`;
         }
       },
-      { passive: true },
+      { passive: false },
     );
+
+    const onTouchFinish = () => {
+      if (total <= 1 || !track || lockAxis !== "x") {
+        lockAxis = "";
+        return;
+      }
+      const width = wrap.clientWidth || 300;
+      const dt = Math.max(1, Date.now() - startAt);
+      const velocity = Math.abs(lastDx) / dt;
+      if (Math.abs(lastDx) > width * 0.16 || (velocity > 0.32 && Math.abs(lastDx) > 20)) {
+        slideTo(lastDx < 0 ? 1 : -1);
+      } else {
+        snapBack();
+      }
+      lockAxis = "";
+      lastDx = 0;
+    };
+
+    wrap.addEventListener("touchend", onTouchFinish, { passive: true });
+    wrap.addEventListener("touchcancel", onTouchFinish, { passive: true });
+
     wrap.addEventListener("click", (e) => {
-      if (swiped || e.target.closest(".carousel-arrow")) return;
+      if (swiped || e.target.closest(".carousel-arrow")) {
+        swiped = false;
+        return;
+      }
       const origUrls = photoOrigUrls(item, client);
       const cur = state.carouselIndexMap.get(item.item_key) || 0;
       if (origUrls.length) {
@@ -559,6 +646,7 @@ function updateSummaryBar({ celebrate = false } = {}) {
       (prev < 100 && pct === 100);
     triggerProgressCelebration(pct, hitMilestone);
     if (prev < 100 && pct === 100) {
+      haptic([35, 45, 35, 45, 80]);
       showToast(toastHost, "🎉 오늘 픽업 100% 올클리어! 수고하셨습니다!", { durationMs: 4200 });
     } else if (prev < 75 && pct >= 75) {
       showToast(toastHost, "⚡ 75% 돌파! 거의 다 끝났어요!", { durationMs: 2600 });
@@ -662,7 +750,7 @@ function renderList({ celebrate = false } = {}) {
 }
 
 async function batchTogglePickup(itemsList, picked_up) {
-  haptic(30);
+  haptic([30, 35, 50]);
   const storeId = state.activeStore;
   let queued = 0;
   for (const it of itemsList) {
@@ -695,13 +783,21 @@ async function togglePickup(channel_code, item_key, picked_up) {
   const storeId = state.activeStore;
   const target = state.items.find((x) => x.item_key === item_key);
   if (target) target.picked_up = picked_up;
-  haptic(25);
+  haptic(picked_up ? [24, 30, 42] : 18);
   if (picked_up) bumpComboStreak(1);
   renderList({ celebrate: picked_up });
 
   const cardEl = pickupListEl.querySelector(`[data-card-key="${CSS.escape(item_key)}"]`);
   if (cardEl && picked_up) {
     cardEl.classList.add("just-completed");
+    const mediaWrap = cardEl.querySelector(".pickup-carousel-wrap");
+    if (mediaWrap) {
+      const pop = document.createElement("span");
+      pop.className = "card-check-pop";
+      pop.textContent = "✓";
+      mediaWrap.appendChild(pop);
+      window.setTimeout(() => pop.remove(), 540);
+    }
   }
 
   try {
