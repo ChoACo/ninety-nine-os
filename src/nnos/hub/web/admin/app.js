@@ -55,6 +55,7 @@ const state = {
   bandScanJob: null,
   rotPublishJob: null,
   qrUrl: "",
+  liveOpsTimer: null,
 };
 
 const authOverlay = document.getElementById("authOverlay");
@@ -145,13 +146,194 @@ function switchTab(tab) {
   void refreshActiveTab();
 }
 
+function formatLiveSourceBadge(source) {
+  const s = String(source || "hub");
+  if (s === "main_pc") return { label: "메인 PC", color: "#34d399", bg: "rgba(16,185,129,0.14)" };
+  if (s === "media") return { label: "사진", color: "#38bdf8", bg: "rgba(56,189,248,0.14)" };
+  if (s === "band") return { label: "밴드", color: "#fbbf24", bg: "rgba(251,191,36,0.14)" };
+  if (s === "clockwork") return { label: "톱니바퀴", color: "#a78bfa", bg: "rgba(167,139,250,0.14)" };
+  return { label: "서버 허브", color: "#cbd5e1", bg: "rgba(148,163,184,0.14)" };
+}
+
+function renderLiveOpsCardHtml(live) {
+  const ws = live?.workstation || {};
+  const ch = live?.channels || {};
+  const bj = ch.bunjang || {};
+  const bandAccounts = Array.isArray(ch.band_accounts) ? ch.band_accounts : [];
+  const mp = live?.media_pipeline || {};
+  const jobs = live?.active_jobs || {};
+  const feed = Array.isArray(live?.live_feed) ? live.live_feed : [];
+
+  const wsConnected = Boolean(ws.connected);
+  const wsDotColor = wsConnected ? "#10b981" : "#94a3b8";
+  const wsBg = wsConnected ? "rgba(16,185,129,0.12)" : "rgba(148,163,184,0.10)";
+  const wsSecText = ws.seconds_ago != null ? `${Math.round(ws.seconds_ago)}초 전` : "수신 이력 없음";
+
+  const srcMode = String(mp.source_mode || "standby");
+  const isFetching = Number(mp.active_fetches || 0) > 0 || srcMode === "fetching";
+  const mpBadgeColor = isFetching
+    ? "#f59e0b"
+    : srcMode.startsWith("main_pc")
+      ? "#10b981"
+      : srcMode.startsWith("hub")
+        ? "#38bdf8"
+        : "#94a3b8";
+  const mpBadgeBg = isFetching
+    ? "rgba(245,158,11,0.15)"
+    : srcMode.startsWith("main_pc")
+      ? "rgba(16,185,129,0.14)"
+      : srcMode.startsWith("hub")
+        ? "rgba(56,189,248,0.14)"
+        : "rgba(148,163,184,0.12)";
+  const mpIcon = isFetching ? "⏳" : srcMode.startsWith("main_pc") ? "💻" : srcMode.startsWith("hub") ? "🌐" : "🖼️";
+
+  const cwJob = jobs.clockwork || {};
+  const scanJob = jobs.band_scan || {};
+  const rotJob = jobs.rotation || {};
+  const activeJobPills = [];
+  if (Number(mp.active_fetches || 0) > 0) {
+    activeJobPills.push(`⏳ 사진 불러오는 중 ${mp.active_fetches}건`);
+  }
+  if (String(scanJob.status || "").toUpperCase() === "RUNNING") {
+    activeJobPills.push(`🔍 밴드 스캔 ${scanJob.progress_pct || 0}% · ${scanJob.message || ""}`);
+  }
+  if (String(rotJob.status || "").toUpperCase() === "RUNNING") {
+    activeJobPills.push(`🔄 로테이션 발행 ${rotJob.progress_pct || 0}%`);
+  }
+  if (String(cwJob.state || "").toUpperCase() === "RUNNING") {
+    activeJobPills.push(`⚙️ 자율 톱니바퀴 · ${cwJob.active_label || "실행 중"}`);
+  }
+
+  return `
+    <div class="card-title" style="gap:8px;flex-wrap:wrap;">
+      <span style="display:inline-flex;align-items:center;gap:8px;">
+        <span>📡 실시간 OS · 채널링 · 사진 파이프라인 현황판</span>
+        <span style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:${wsBg};color:${wsDotColor};border:1px solid ${wsDotColor}44;">
+          ${wsConnected ? "●" : "○"} ${escapeHtml(ws.mode_label || "서버 단독 가동 중")}${ws.seconds_ago != null ? ` (${escapeHtml(wsSecText)})` : ""}
+        </span>
+      </span>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml((live?.captured_at || "").slice(11, 19))}</span>
+        <button type="button" class="btn" id="liveOpsRefreshBtn" style="padding:4px 10px;font-size:12px;">↻ 현황 갱신</button>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-bottom:12px;">
+      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">1. 메인 PC OS ↔ 서버 허브 연결</div>
+        <div style="font-size:13px;font-weight:700;color:${wsDotColor};">
+          ${wsConnected ? "🟢 메인 PC 연결됨" : "⚪ 메인 PC 오프라인 (서버 단독)"}
+        </div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));">
+          최근 신호: ${escapeHtml(wsSecText)} · 누적 동기화 ${Number(ws.total_sync_calls || 0)}회 · 사진 업로드 ${Number(ws.total_media_uploads || 0)}장
+        </div>
+        ${ws.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근 작업: ${escapeHtml(ws.last_detail)}</div>` : ""}
+      </div>
+
+      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">2. 채널링 연결 상태</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:1px;">
+          <span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:8px;background:${bj.connected ? "rgba(16,185,129,0.14)" : "rgba(148,163,184,0.12)"};color:${bj.connected ? "#34d399" : "#94a3b8"};">
+            ⚡ 번개장터 ${bj.connected ? `연결 (${bj.active_count || 0}건)` : "미동기화"}
+          </span>
+          ${bandAccounts
+            .map(
+              (acc) => `<span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:8px;background:${acc.connected ? "rgba(16,185,129,0.14)" : "rgba(245,158,11,0.14)"};color:${acc.connected ? "#34d399" : "#fbbf24"};">
+                📢 ${escapeHtml(acc.label || acc.account_id)} ${acc.connected ? "로그인됨" : "미확인"}
+              </span>`,
+            )
+            .join("")}
+        </div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));">
+          번장 숨김 ${Number(bj.hidden_count || 0)}건${bj.last_synced_at ? ` · 최근 동기화 ${escapeHtml(String(bj.last_synced_at).slice(5, 16))}` : ""}
+        </div>
+      </div>
+
+      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">3. 사진 공급 경로 &amp; 수집 현황</div>
+        <div>
+          <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;padding:3px 9px;border-radius:8px;background:${mpBadgeBg};color:${mpBadgeColor};">
+            ${mpIcon} ${escapeHtml(mp.source_label || "대기 중")}
+          </span>
+        </div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));">
+          메인PC 원본함 <strong>${Number(mp.main_pc_vault_files || 0)}</strong>장 · 서버자체 캐시 <strong>${Number(mp.hub_fetched_files || 0)}</strong>장
+        </div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));">
+          메인PC 서빙 ${Number(mp.main_pc_served || 0)} · 서버자체 서빙 ${Number(mp.hub_fetched_served || 0)} (신규수집 ${Number(mp.hub_downloaded || 0)}) · 미확보 ${Number(mp.missing_count || 0)}
+        </div>
+        ${mp.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근: ${escapeHtml(mp.last_detail)} ${mp.last_at ? `(${escapeHtml(mp.last_at)})` : ""}</div>` : ""}
+      </div>
+    </div>
+
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px;">
+      <span style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">현재 진행 작업:</span>
+      ${
+        activeJobPills.length
+          ? activeJobPills
+              .map(
+                (txt) => `<span style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);">${escapeHtml(txt)}</span>`,
+              )
+              .join("")
+          : `<span style="font-size:11px;color:rgb(var(--theme-muted));">현재 대기 중 (자율 엔진: ${escapeHtml(cwJob.state || "IDLE")}${cwJob.last_summary ? ` · ${escapeHtml(cwJob.last_summary)}` : ""})</span>`
+      }
+    </div>
+
+    <div style="border-top:1px solid rgb(var(--theme-line));padding-top:8px;">
+      <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));margin-bottom:6px;">실시간 OS · 서버 작업 로그</div>
+      <div style="display:flex;flex-direction:column;gap:5px;max-height:165px;overflow-y:auto;">
+        ${
+          feed.length
+            ? feed
+                .slice(0, 10)
+                .map((ev) => {
+                  const b = formatLiveSourceBadge(ev.source);
+                  return `<div style="font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                      <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:6px;background:${b.bg};color:${b.color};white-space:nowrap;">${escapeHtml(b.label)}</span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(ev.message || "")}</span>
+                    </span>
+                    <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;white-space:nowrap;">${escapeHtml(ev.ts || "")}</span>
+                  </div>`;
+                })
+                .join("")
+            : `<div style="font-size:12px;color:rgb(var(--theme-muted));">아직 기록된 실시간 OS/사진 작업이 없습니다. 사진 조회나 메인 PC 동기화가 일어나면 즉시 표시됩니다.</div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+async function refreshLiveOpsCardOnly() {
+  const card = document.getElementById("liveOpsBoardCard");
+  if (!card || state.activeTab !== "control" || document.hidden) return;
+  try {
+    const sid = encodeURIComponent(state.activeStore);
+    const live = await client.apiFetch(`/api/stores/${sid}/live-ops`);
+    card.innerHTML = renderLiveOpsCardHtml(live);
+    document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
+  } catch {
+    // Ignore transient background poll errors.
+  }
+}
+
+function ensureLiveOpsPolling() {
+  if (state.liveOpsTimer) return;
+  state.liveOpsTimer = window.setInterval(() => {
+    if (state.activeTab === "control" && !document.hidden) {
+      void refreshLiveOpsCardOnly();
+    }
+  }, 6000);
+}
+
 async function renderControlView() {
   const host = document.getElementById("view-control");
   const sid = encodeURIComponent(state.activeStore);
-  const [mc, excData, cw] = await Promise.all([
+  const [mc, excData, cw, liveOps] = await Promise.all([
     client.apiFetch(`/api/stores/${sid}/mission-control`),
     client.apiFetch(`/api/stores/${sid}/exceptions`),
     client.apiFetch(`/api/stores/${sid}/clockwork?limit=12`),
+    client.apiFetch(`/api/stores/${sid}/live-ops`).catch(() => null),
   ]);
   const bj = mc.bunjang || {};
   const bd = mc.band || {};
@@ -192,6 +374,9 @@ async function renderControlView() {
         <div class="kpi-val" style="color:${exceptions.length || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div>
         <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
       </div>
+    </div>
+    <div class="card" id="liveOpsBoardCard" style="margin-bottom:14px;">
+      ${liveOps ? renderLiveOpsCardHtml(liveOps) : `<div style="font-size:12px;color:rgb(var(--theme-muted));">실시간 OS · 사진 현황을 불러오는 중...</div>`}
     </div>
     <div class="grid-split">
       <div class="card">
@@ -249,6 +434,8 @@ async function renderControlView() {
       </div>
     </div>
   `;
+  document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
+  ensureLiveOpsPolling();
   document.getElementById("cwToggleBtn")?.addEventListener("click", async () => {
     await client.apiFetch(`/api/stores/${sid}/clockwork/${paused ? "resume" : "pause"}`, {
       method: "POST",
@@ -1335,6 +1522,8 @@ async function bootstrap() {
           updateLiveRotJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" });
           showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");
           void refreshActiveTab();
+        } else if (evt === "sku_synced" || evt === "media_synced") {
+          void refreshLiveOpsCardOnly();
         } else if (evt === "pickup_updated" || evt === "sale_confirmed") {
           void refreshActiveTab();
         }

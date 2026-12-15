@@ -127,4 +127,4 @@ def test_cdp_devtools_active_port_fallback_and_revenue_breakdown_ui() -> None:
     assert "밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}" in admin_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-m";' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js

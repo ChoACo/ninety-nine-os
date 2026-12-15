@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -144,6 +145,17 @@ class HeadlessHubDaemon:
 
         self._band_remote_login = BandRemoteLoginManager()
         self._last_backup_date: str = ""
+        self._workstation_state: dict[str, Any] = {
+            "last_seen_mono": 0.0,
+            "last_seen_at": "",
+            "last_store_id": "",
+            "last_action": "",
+            "last_detail": "",
+            "total_sync_calls": 0,
+            "total_media_uploads": 0,
+        }
+        self._media_telemetry: dict[str, dict[str, Any]] = {}
+        self._live_ops_feed: deque[dict[str, Any]] = deque(maxlen=40)
 
     def register_store(
         self,
@@ -174,6 +186,88 @@ class HeadlessHubDaemon:
     ) -> None:
         """Broadcast an external desktop/ledger event to connected SSE clients."""
         self._event_bus.publish(event_type, store_id, dict(payload or {}))
+
+    def _ensure_media_telemetry(self, store_id: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._media_telemetry.get(store_id)
+            if entry is None:
+                entry = {
+                    "active_fetches": 0,
+                    "main_pc_served": 0,
+                    "hub_fetched_served": 0,
+                    "hub_downloaded": 0,
+                    "missing_count": 0,
+                    "last_source": "idle",
+                    "last_at": "",
+                    "last_detail": "",
+                    "last_kind": "",
+                    "last_entity_id": "",
+                }
+                self._media_telemetry[store_id] = entry
+            return entry
+
+    def _append_live_op(
+        self,
+        *,
+        source: str,
+        kind: str,
+        message: str,
+        store_id: str = "",
+    ) -> None:
+        now = kst_now()
+        item = {
+            "ts": now.strftime("%H:%M:%S"),
+            "iso": now.isoformat(timespec="seconds"),
+            "source": str(source or "hub"),
+            "kind": str(kind or "activity"),
+            "store_id": str(store_id or ""),
+            "message": str(message or "").strip(),
+        }
+        if not item["message"]:
+            return
+        with self._lock:
+            self._live_ops_feed.append(item)
+
+    def _record_workstation_activity(
+        self,
+        store_id: str,
+        action: str,
+        detail: str = "",
+        *,
+        is_media_upload: bool = False,
+        log_feed: bool = True,
+    ) -> None:
+        now_mono = time.monotonic()
+        now_iso = kst_now().isoformat(timespec="seconds")
+        with self._lock:
+            prev_mono = float(self._workstation_state.get("last_seen_mono") or 0.0)
+            was_connected = prev_mono > 0.0 and (now_mono - prev_mono) <= 45.0
+            self._workstation_state["last_seen_mono"] = now_mono
+            self._workstation_state["last_seen_at"] = now_iso
+            self._workstation_state["last_store_id"] = str(store_id or "")
+            self._workstation_state["last_action"] = str(action or "")
+            self._workstation_state["last_detail"] = str(detail or "")
+            self._workstation_state["total_sync_calls"] = (
+                int(self._workstation_state.get("total_sync_calls") or 0) + 1
+            )
+            if is_media_upload:
+                self._workstation_state["total_media_uploads"] = (
+                    int(self._workstation_state.get("total_media_uploads") or 0) + 1
+                )
+        if not was_connected:
+            self._append_live_op(
+                source="main_pc",
+                kind="os_connected",
+                message="메인 PC OS 연결 감지 · 실시간 동기화 채널 활성",
+                store_id=store_id,
+            )
+        if log_feed and detail:
+            self._append_live_op(
+                source="main_pc",
+                kind=action,
+                message=detail,
+                store_id=store_id,
+            )
 
     @property
     def event_bus(self) -> HubEventBus:
@@ -755,39 +849,93 @@ class HeadlessHubDaemon:
         else:
             raise ValueError(f"Unsupported media kind: {kind!r}")
 
-        # Priority 1: Local synced file from Main PC (highest quality, zero network)
-        safe_path: Path | None = None
-        for raw_cand in candidate_paths:
-            safe_path = resolve_safe_media_path(raw_cand, allowed_roots)
-            if safe_path is not None:
-                break
+        mt = self._ensure_media_telemetry(store_id)
+        with self._lock:
+            mt["active_fetches"] = int(mt.get("active_fetches") or 0) + 1
+        try:
+            # Priority 1: Local synced file from Main PC (highest quality, zero network)
+            safe_path: Path | None = None
+            served_via = ""
+            fresh_download = False
+            for raw_cand in candidate_paths:
+                safe_path = resolve_safe_media_path(raw_cand, allowed_roots)
+                if safe_path is not None:
+                    served_via = "main_pc"
+                    break
 
-        # Priority 2: Hub autonomous remote fetch & local cache (works when Main PC is offline)
-        if safe_path is None and allowed_roots:
-            remote_urls = (
-                list_band_remote_urls(runtime.db, entity_id)
-                if norm_kind == "band"
-                else list_sku_band_remote_urls(runtime.db, entity_id)
-            )
-            if remote_urls:
-                picked_url = (
-                    remote_urls[index] if 0 <= index < len(remote_urls) else remote_urls[0]
+            # Priority 2: Hub autonomous remote fetch & local cache (works when Main PC is offline)
+            if safe_path is None and allowed_roots:
+                remote_urls = (
+                    list_band_remote_urls(runtime.db, entity_id)
+                    if norm_kind == "band"
+                    else list_sku_band_remote_urls(runtime.db, entity_id)
                 )
-                hub_cache_dir = allowed_roots[0] / "media_vault" / "hub_fetched"
-                safe_path = fetch_and_cache_remote_image(picked_url, hub_cache_dir)
+                if remote_urls:
+                    picked_url = (
+                        remote_urls[index] if 0 <= index < len(remote_urls) else remote_urls[0]
+                    )
+                    hub_cache_dir = allowed_roots[0] / "media_vault" / "hub_fetched"
+                    before_files = (
+                        {p.name for p in hub_cache_dir.iterdir() if p.is_file()}
+                        if hub_cache_dir.is_dir()
+                        else set()
+                    )
+                    safe_path = fetch_and_cache_remote_image(picked_url, hub_cache_dir)
+                    if safe_path is not None:
+                        served_via = "hub_fetched"
+                        fresh_download = safe_path.name not in before_files
 
-        if safe_path is None:
-            logger.warning(
-                "Media not accessible: kind=%s id=%s idx=%s raw=%r roots=%s",
-                norm_kind,
-                entity_id,
-                index,
-                candidate_paths,
-                [str(r) for r in allowed_roots],
-            )
-            raise FileNotFoundError(f"Media file not accessible: {norm_kind}/{entity_id}/{index}")
-        thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
-        return render_media_bytes(safe_path, size=size, cache_dir=thumb_cache)
+            now_hhmmss = kst_now().strftime("%H:%M:%S")
+            if safe_path is None:
+                with self._lock:
+                    mt["missing_count"] = int(mt.get("missing_count") or 0) + 1
+                    mt["last_source"] = "missing"
+                    mt["last_at"] = now_hhmmss
+                    mt["last_detail"] = f"사진 미확보 ({norm_kind}:{entity_id})"
+                    mt["last_kind"] = norm_kind
+                    mt["last_entity_id"] = entity_id
+                logger.warning(
+                    "Media not accessible: kind=%s id=%s idx=%s raw=%r roots=%s",
+                    norm_kind,
+                    entity_id,
+                    index,
+                    candidate_paths,
+                    [str(r) for r in allowed_roots],
+                )
+                raise FileNotFoundError(
+                    f"Media file not accessible: {norm_kind}/{entity_id}/{index}"
+                )
+
+            with self._lock:
+                if served_via == "hub_fetched":
+                    mt["hub_fetched_served"] = int(mt.get("hub_fetched_served") or 0) + 1
+                    if fresh_download:
+                        mt["hub_downloaded"] = int(mt.get("hub_downloaded") or 0) + 1
+                    mt["last_source"] = "hub_fetched"
+                    mt["last_detail"] = (
+                        f"서버 자체 수집 완료 ({safe_path.name})"
+                        if fresh_download
+                        else f"서버 자체 캐시 서빙 ({safe_path.name})"
+                    )
+                else:
+                    mt["main_pc_served"] = int(mt.get("main_pc_served") or 0) + 1
+                    mt["last_source"] = "main_pc"
+                    mt["last_detail"] = f"메인 PC 원본 서빙 ({safe_path.name})"
+                mt["last_at"] = now_hhmmss
+                mt["last_kind"] = norm_kind
+                mt["last_entity_id"] = entity_id
+            if served_via == "hub_fetched" and fresh_download:
+                self._append_live_op(
+                    source="media",
+                    kind="hub_media_fetch",
+                    message=f"서버 자체 사진 수집·저장 ({norm_kind}:{entity_id})",
+                    store_id=store_id,
+                )
+            thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
+            return render_media_bytes(safe_path, size=size, cache_dir=thumb_cache)
+        finally:
+            with self._lock:
+                mt["active_fetches"] = max(0, int(mt.get("active_fetches") or 0) - 1)
 
     def get_band_media_remote_fallback(
         self,
@@ -929,6 +1077,12 @@ class HeadlessHubDaemon:
             self._band_scan_jobs[store_id] = job
 
         self._event_bus.publish("band_scan_progress", store_id, dict(job))
+        self._append_live_op(
+            source="band",
+            kind="band_scan_start",
+            message=f"밴드 스캔 시작 ({norm_mode}, {scan_days}일)",
+            store_id=store_id,
+        )
 
         def _on_progress(current: int, total: int, message: str) -> None:
             tot = max(1, int(total or 0))
@@ -1268,6 +1422,12 @@ class HeadlessHubDaemon:
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         result = upsert_sku_from_workstation(runtime.db, payload)
+        sku_label = str(result.get("sku_id") or payload.get("sku_id") or "").strip()
+        self._record_workstation_activity(
+            store_id,
+            "sku_sync",
+            f"메인 PC 상품 동기화 ({sku_label or store_id})",
+        )
         event_payload = {"store_id": store_id, **result}
         self._event_bus.publish("sku_synced", store_id, event_payload)
         self._event_bus.publish("ledger_changed", store_id, event_payload)
@@ -1310,6 +1470,12 @@ class HeadlessHubDaemon:
             safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", fname).lower()
             if key not in existing and safe_key not in existing:
                 missing.append(fname)
+        self._record_workstation_activity(
+            store_id,
+            "media_check",
+            f"메인 PC 사진 대조 · 누락 {len(missing)}장 / 보유 {len(seen) - len(missing)}장",
+            log_feed=len(missing) > 0,
+        )
         return {
             "store_id": store_id,
             "missing": missing,
@@ -1385,6 +1551,12 @@ class HeadlessHubDaemon:
                 media_role=media_role,
                 is_primary=is_primary,
             )
+        self._record_workstation_activity(
+            store_id,
+            "media_upload",
+            f"메인 PC 사진 업로드 · {orig_name} ({clean_sku})",
+            is_media_upload=True,
+        )
         event_payload = {"store_id": store_id, **reg}
         self._event_bus.publish("media_synced", store_id, event_payload)
         self._event_bus.publish("ledger_changed", store_id, event_payload)
@@ -1404,7 +1576,165 @@ class HeadlessHubDaemon:
             raise KeyError(f"Unknown store_id: {store_id}")
         data = read_sync_delta(runtime.db, since_iso=since, limit=limit)
         data["store_id"] = store_id
+        delta_items = data.get("events") or data.get("items") or []
+        delta_cnt = len(delta_items) if isinstance(delta_items, list) else 0
+        self._record_workstation_activity(
+            store_id,
+            "delta_poll",
+            f"메인 PC 증분 동기화 ({delta_cnt}건)" if delta_cnt else "메인 PC 연결 유지",
+            log_feed=delta_cnt > 0,
+        )
         return data
+
+    def get_live_ops_status(self, store_id: str) -> dict[str, Any]:
+        """Return real-time Main PC OS link, channel health, media pipeline, and ops board."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            engine = self._engines.get(store_id)
+            ws_copy = dict(self._workstation_state)
+            feed_all = list(self._live_ops_feed)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+
+        now = kst_now()
+        now_mono = time.monotonic()
+        last_mono = float(ws_copy.get("last_seen_mono") or 0.0)
+        seconds_ago = round(max(0.0, now_mono - last_mono), 1) if last_mono > 0.0 else None
+        connected = bool(last_mono > 0.0 and seconds_ago is not None and seconds_ago <= 45.0)
+        if connected:
+            ws_mode_label = "메인 PC OS 실시간 연결됨"
+        elif last_mono > 0.0:
+            ws_mode_label = "메인 PC 오프라인 · 서버 단독 모드"
+        else:
+            ws_mode_label = "메인 PC 미연결 · 서버 단독 가동 중"
+
+        # Channeling status: Bunjang + Band accounts
+        bj_active = 0
+        bj_hidden = 0
+        bj_last_sync = ""
+        try:
+            with runtime.db.read_connection() as conn:
+                bj_snap, _bd_snap = read_platform_status_snapshots(conn, now)
+                bj_active = int(getattr(bj_snap, "active_count", 0) or 0)
+                bj_hidden = int(getattr(bj_snap, "hidden_or_reserved_count", 0) or 0)
+                bj_last_sync = str(getattr(bj_snap, "last_synced_at", "") or "")
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s reading bunjang snapshot in get_live_ops_status: %s",
+                type(exc).__name__,
+                exc,
+            )
+
+        band_accounts = self._probe_band_accounts(runtime, store_id=store_id)
+
+        # Media vault inventory + live serving telemetry
+        roots = self._resolve_media_roots(runtime)
+        main_pc_vault_files = 0
+        hub_fetched_files = 0
+        if roots:
+            vault_dir = roots[0] / "media_vault"
+            if vault_dir.is_dir():
+                try:
+                    main_pc_vault_files += sum(1 for p in vault_dir.iterdir() if p.is_file())
+                except OSError:
+                    pass
+            synced_dir = roots[0] / "synced_media"
+            if synced_dir.is_dir():
+                try:
+                    main_pc_vault_files += sum(1 for p in synced_dir.rglob("*") if p.is_file())
+                except OSError:
+                    pass
+            hub_dir = vault_dir / "hub_fetched"
+            if hub_dir.is_dir():
+                try:
+                    hub_fetched_files = sum(1 for p in hub_dir.iterdir() if p.is_file())
+                except OSError:
+                    pass
+
+        mt = dict(self._ensure_media_telemetry(store_id))
+        active_fetches = int(mt.get("active_fetches") or 0)
+        last_source = str(mt.get("last_source") or "idle")
+        main_pc_served = int(mt.get("main_pc_served") or 0)
+        hub_fetched_served = int(mt.get("hub_fetched_served") or 0)
+        if active_fetches > 0:
+            source_mode = "fetching"
+            source_label = f"사진 불러오는 중 ({active_fetches}건 진행)"
+        elif last_source == "main_pc":
+            source_mode = "main_pc"
+            source_label = "메인 PC 원본 사진 서빙 중"
+        elif last_source == "hub_fetched":
+            source_mode = "hub_fetched"
+            source_label = "서버 PC 자체 수집·캐시 가동 중"
+        elif connected and main_pc_vault_files > 0:
+            source_mode = "main_pc_ready"
+            source_label = "메인 PC 원본 우선 대기 중"
+        elif hub_fetched_files > 0:
+            source_mode = "hub_ready"
+            source_label = "서버 PC 자체 캐시 대기 중"
+        else:
+            source_mode = "standby"
+            source_label = "사진 요청 대기 중 (메인 PC 우선 → 서버 자체 폴백)"
+
+        cw_tel = dict(engine.telemetry_status()) if engine is not None else {}
+        band_scan_job = self.get_band_scan_status(store_id)
+        rotation_job = self.get_rotation_publish_status(store_id)
+
+        store_feed = [
+            it for it in reversed(feed_all)
+            if not it.get("store_id") or it.get("store_id") == store_id
+        ][:20]
+
+        return {
+            "store_id": store_id,
+            "captured_at": now.isoformat(timespec="seconds"),
+            "hub_mode": self._mode,
+            "hub_uptime_sec": self.uptime_sec,
+            "workstation": {
+                "connected": connected,
+                "seconds_ago": seconds_ago,
+                "last_seen_at": str(ws_copy.get("last_seen_at") or ""),
+                "last_store_id": str(ws_copy.get("last_store_id") or ""),
+                "last_action": str(ws_copy.get("last_action") or ""),
+                "last_detail": str(ws_copy.get("last_detail") or ""),
+                "total_sync_calls": int(ws_copy.get("total_sync_calls") or 0),
+                "total_media_uploads": int(ws_copy.get("total_media_uploads") or 0),
+                "mode_label": ws_mode_label,
+            },
+            "channels": {
+                "bunjang": {
+                    "connected": bool(bj_active > 0 or bj_last_sync),
+                    "active_count": bj_active,
+                    "hidden_count": bj_hidden,
+                    "last_synced_at": bj_last_sync,
+                },
+                "band_accounts": band_accounts,
+            },
+            "media_pipeline": {
+                "source_mode": source_mode,
+                "source_label": source_label,
+                "active_fetches": active_fetches,
+                "main_pc_served": main_pc_served,
+                "hub_fetched_served": hub_fetched_served,
+                "hub_downloaded": int(mt.get("hub_downloaded") or 0),
+                "missing_count": int(mt.get("missing_count") or 0),
+                "main_pc_vault_files": main_pc_vault_files,
+                "hub_fetched_files": hub_fetched_files,
+                "last_source": last_source,
+                "last_at": str(mt.get("last_at") or ""),
+                "last_detail": str(mt.get("last_detail") or ""),
+            },
+            "active_jobs": {
+                "clockwork": {
+                    "state": str(cw_tel.get("state") or "IDLE"),
+                    "active_label": str(cw_tel.get("active_label") or ""),
+                    "last_summary": str(cw_tel.get("last_summary") or ""),
+                    "paused": bool(cw_tel.get("paused", False)),
+                },
+                "band_scan": band_scan_job,
+                "rotation": rotation_job,
+            },
+            "live_feed": store_feed,
+        }
 
     def get_hub_diagnostics(self) -> dict[str, Any]:
         """Return lightweight 24/7 hub disk, uptime, and synced media_vault diagnostics."""

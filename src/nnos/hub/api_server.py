@@ -611,6 +611,9 @@ class HubApiServer:
                                 daemon.get_clockwork_status(store_id, activity_limit=limit),
                             )
                             return
+                        if resource == "live-ops":
+                            self._send_json(200, daemon.get_live_ops_status(store_id))
+                            return
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                         return
