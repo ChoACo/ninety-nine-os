@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -154,6 +155,13 @@ class HeadlessHubDaemon:
         self._damine_permission_retry_after: float = 0.0
         self._damine_mention_thread: threading.Thread | None = None
         self._damine_mention_retry_after: float = 0.0
+        self._channel_session_lock_guard = threading.Lock()
+        self._channel_session_locks: dict[tuple[str, str, str], threading.RLock] = {}
+        self._session_watchdog_interval_sec: float = 3600.0
+        self._session_watchdog_last_mono: float = 0.0
+        self._session_watchdog_last_alert_mono: float = 0.0
+        self._session_watchdog_last_alert_key: str = ""
+        self._session_watchdog_snapshot: dict[str, Any] = {}
         self._workstation_state: dict[str, Any] = {
             "last_seen_mono": 0.0,
             "last_seen_at": "",
@@ -387,6 +395,11 @@ class HeadlessHubDaemon:
                     self._maybe_run_damine_2105_winner_mentions()
                 except Exception as exc:
                     logger.debug("Damine 21:05 winner mention check failed: %s", exc)
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_channel_session_watchdog()
+                except Exception as exc:
+                    logger.debug("Channel session watchdog check failed: %s", exc)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -397,7 +410,17 @@ class HeadlessHubDaemon:
         gear = engine.pick_next_due_gear()
         if gear is None:
             return None
-        result = engine.run_gear(gear)
+        lock_key = self._gear_session_lock_key(store_id, getattr(gear, "gear_id", ""))
+        if lock_key is not None:
+            lock = self._get_channel_session_lock(*lock_key)
+            if not lock.acquire(blocking=False):
+                return None
+            try:
+                result = engine.run_gear(gear)
+            finally:
+                lock.release()
+        else:
+            result = engine.run_gear(gear)
         payload = _serialize_clockwork_result(result)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
@@ -1687,7 +1710,10 @@ class HeadlessHubDaemon:
 
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
+        with (
+            self._acquire_channel_session_lock(store_id, "band", "default"),
+            sync_playwright() as playwright,
+        ):
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             try:
                 page = acquire_band_page(
@@ -3082,7 +3108,11 @@ class HeadlessHubDaemon:
 
         from playwright.sync_api import sync_playwright
 
-        with suppress_band_tab_pruning(), sync_playwright() as playwright:
+        with (
+            self._acquire_channel_session_lock(store_id, "band", "default"),
+            suppress_band_tab_pruning(),
+            sync_playwright() as playwright,
+        ):
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             ctx = browser.contexts[0]
             opened_tabs: list[Any] = []
@@ -3437,6 +3467,280 @@ class HeadlessHubDaemon:
             "details": details[:600],
         }
 
+    @staticmethod
+    def _gear_session_lock_key(store_id: str, gear_id: str) -> tuple[str, str, str] | None:
+        gid = str(gear_id or "").strip().lower()
+        if "bunjang" in gid:
+            return (store_id, "bunjang", "default")
+        if "band" in gid:
+            return (store_id, "band", "default")
+        return None
+
+    def _get_channel_session_lock(
+        self,
+        store_id: str,
+        channel: str,
+        account_id: str = "default",
+    ) -> threading.RLock:
+        key = (
+            str(store_id or "").strip().lower(),
+            str(channel or "").strip().lower(),
+            str(account_id or "default").strip().lower(),
+        )
+        with self._channel_session_lock_guard:
+            lock = self._channel_session_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._channel_session_locks[key] = lock
+            return lock
+
+    @contextmanager
+    def _acquire_channel_session_lock(
+        self,
+        store_id: str,
+        channel: str,
+        account_id: str = "default",
+    ):
+        lock = self._get_channel_session_lock(store_id, channel, account_id)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def check_all_channel_sessions(
+        self,
+        *,
+        ensure_damine_permission_tab: bool = True,
+        notify_on_logout: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect all 6 store/channel Chrome sessions without colliding with active jobs."""
+        from nnos.channels.band.shell_band.band_accounts import BandAccounts
+        from nnos.channels.band.shell_band.band_permission import MEMBER_PERMISSION_URL
+
+        store_labels = {"ninety_nine": "나인티", "damine": "다미네"}
+        sessions: list[dict[str, Any]] = []
+        dropped_labels: list[str] = []
+
+        with self._lock:
+            store_items = list(self._runtimes.items())
+
+        for sid, runtime in store_items:
+            slabel = store_labels.get(sid, sid)
+            open_fn = getattr(runtime, "open_channel_login", None)
+
+            # 1) Bunjang ProShop session
+            bj_lock = self._get_channel_session_lock(sid, "bunjang", "default")
+            if not bj_lock.acquire(blocking=False):
+                sessions.append(
+                    {
+                        "store_id": sid,
+                        "channel": "bunjang",
+                        "account_id": "default",
+                        "label": f"{slabel} 번장",
+                        "status": "BUSY",
+                        "logged_in": True,
+                        "busy": True,
+                    }
+                )
+            else:
+                try:
+                    raw = (
+                        str(open_fn("bunjang", "status:default") or "").strip()
+                        if callable(open_fn)
+                        else ""
+                    )
+                    logged_in = bool(
+                        raw
+                        and ("로그인됨" in raw)
+                        and ("미확인" not in raw)
+                        and ("필요" not in raw)
+                    )
+                    if not logged_in:
+                        dropped_labels.append(f"{slabel} 번장")
+                    sessions.append(
+                        {
+                            "store_id": sid,
+                            "channel": "bunjang",
+                            "account_id": "default",
+                            "label": f"{slabel} 번장",
+                            "status": raw or "로그인 필요",
+                            "logged_in": logged_in,
+                            "busy": False,
+                        }
+                    )
+                except Exception as exc:
+                    dropped_labels.append(f"{slabel} 번장")
+                    sessions.append(
+                        {
+                            "store_id": sid,
+                            "channel": "bunjang",
+                            "account_id": "default",
+                            "label": f"{slabel} 번장",
+                            "status": f"확인 불가 ({exc})",
+                            "logged_in": False,
+                            "busy": False,
+                        }
+                    )
+                finally:
+                    bj_lock.release()
+
+            # 2) Band Account 1 (default) & Account 2 (slot2)
+            band_root = self._resolve_store_band_root(sid)
+            accounts_store = BandAccounts(band_root)
+            loaded_accounts = {a.id: a for a in accounts_store.load()}
+            for acc_id, acc_short in (("default", "밴드1"), ("slot2", "밴드2")):
+                full_label = f"{slabel} {acc_short}"
+                bd_lock = self._get_channel_session_lock(sid, "band", acc_id)
+                if not bd_lock.acquire(blocking=False):
+                    sessions.append(
+                        {
+                            "store_id": sid,
+                            "channel": "band",
+                            "account_id": acc_id,
+                            "label": full_label,
+                            "status": "BUSY",
+                            "logged_in": True,
+                            "busy": True,
+                        }
+                    )
+                    continue
+                try:
+                    account = loaded_accounts.get(acc_id)
+                    bs_state: dict[str, Any] = {}
+                    if account is not None:
+                        bs_session = accounts_store.session(account)
+                        bs_state = bs_session.status()
+                        if (
+                            ensure_damine_permission_tab
+                            and sid == "damine"
+                            and acc_id == "default"
+                            and bs_state.get("logged_in_page")
+                            and not bs_state.get("permission_tab_ready")
+                        ):
+                            restored = bs_session.ensure_permission_tab(MEMBER_PERMISSION_URL)
+                            bs_state["permission_tab_ready"] = bool(
+                                restored.get("permission_tab_ready")
+                            )
+                    raw = (
+                        str(open_fn("band", f"status:{acc_id}") or "").strip()
+                        if callable(open_fn)
+                        else ""
+                    )
+                    logged_in = bool(
+                        bs_state.get("logged_in_page")
+                        or (
+                            raw
+                            and ("로그인됨" in raw)
+                            and ("미확인" not in raw)
+                            and ("필요" not in raw)
+                        )
+                    )
+                    if not logged_in:
+                        dropped_labels.append(full_label)
+                    entry: dict[str, Any] = {
+                        "store_id": sid,
+                        "channel": "band",
+                        "account_id": acc_id,
+                        "label": full_label,
+                        "status": raw or ("로그인됨" if logged_in else "로그인 필요"),
+                        "logged_in": logged_in,
+                        "connected": bool(bs_state.get("connected", False)),
+                        "auth_wall": bool(bs_state.get("auth_wall", False)),
+                        "open_band_tabs": int(bs_state.get("open_band_tabs") or 0),
+                        "busy": False,
+                    }
+                    if sid == "damine" and acc_id == "default":
+                        entry["permission_tab_ready"] = bool(
+                            bs_state.get("permission_tab_ready", False)
+                        )
+                    sessions.append(entry)
+                except Exception as exc:
+                    dropped_labels.append(full_label)
+                    sessions.append(
+                        {
+                            "store_id": sid,
+                            "channel": "band",
+                            "account_id": acc_id,
+                            "label": full_label,
+                            "status": f"확인 불가 ({exc})",
+                            "logged_in": False,
+                            "busy": False,
+                        }
+                    )
+                finally:
+                    bd_lock.release()
+
+        snapshot = {
+            "checked_at": kst_now().isoformat(timespec="seconds"),
+            "total_sessions": len(sessions),
+            "logged_in_count": sum(1 for s in sessions if s.get("logged_in")),
+            "dropped_count": len(dropped_labels),
+            "dropped_labels": dropped_labels,
+            "sessions": sessions,
+        }
+        with self._lock:
+            self._session_watchdog_snapshot = snapshot
+
+        if notify_on_logout and dropped_labels:
+            alert_key = "|".join(sorted(dropped_labels))
+            now_mono = time.monotonic()
+            should_alert = (
+                alert_key != self._session_watchdog_last_alert_key
+                or (now_mono - self._session_watchdog_last_alert_mono) >= 10800.0
+            )
+            if should_alert:
+                self._session_watchdog_last_alert_key = alert_key
+                self._session_watchdog_last_alert_mono = now_mono
+                msg = (
+                    f"{', '.join(dropped_labels)} 로그인이 풀렸습니다. "
+                    "서버 세션 재로그인이 필요합니다."
+                )
+                self._append_live_op(
+                    source="hub",
+                    kind="channel_session_logout_alert",
+                    message=msg,
+                )
+                self._event_bus.publish(
+                    "channel_session_logout_alert",
+                    "hub",
+                    {
+                        "dropped_labels": dropped_labels,
+                        "dropped_count": len(dropped_labels),
+                        "message": msg,
+                        "checked_at": snapshot["checked_at"],
+                    },
+                )
+        elif not dropped_labels:
+            self._session_watchdog_last_alert_key = ""
+
+        return snapshot
+
+    def _maybe_run_channel_session_watchdog(self) -> bool:
+        """Run 1-hour channel session health check + Damine permission pin-tab keepalive."""
+        now_mono = time.monotonic()
+        if self._session_watchdog_last_mono == 0.0:
+            if (now_mono - self._started_at) < 120.0:
+                return False
+        elif (now_mono - self._session_watchdog_last_mono) < self._session_watchdog_interval_sec:
+            return False
+
+        now = kst_now()
+        # Stay completely out of Damine's 20:55 ~ 22:05 closing window.
+        if (
+            (now.hour == 20 and now.minute >= 55)
+            or now.hour == 21
+            or (now.hour == 22 and now.minute <= 5)
+        ):
+            return False
+
+        self._session_watchdog_last_mono = now_mono
+        self.check_all_channel_sessions(
+            ensure_damine_permission_tab=True,
+            notify_on_logout=True,
+        )
+        return True
+
     def _maybe_run_damine_2105_winner_mentions(self) -> bool:
         """Server-owned 21:05 KST automatic closing winner-mention scheduler for Damine."""
         with self._lock:
@@ -3638,7 +3942,8 @@ class HeadlessHubDaemon:
         command = getattr(runtime, "set_band_comment_permission", None)
         if not callable(command):
             raise RuntimeError("밴드 댓글 권한 변경 런타임이 연결되지 않았습니다.")
-        res = command(str(target_label or "").strip(), background=True)
+        with self._acquire_channel_session_lock(store_id, "band", "default"):
+            res = command(str(target_label or "").strip(), background=True)
         self._append_live_op(
             source="band",
             kind="damine_comment_permission_manual",
@@ -3666,7 +3971,8 @@ class HeadlessHubDaemon:
         command = getattr(runtime, "post_band_winner_mentions", None)
         if not callable(command):
             raise RuntimeError("낙찰자 댓글 등록 런타임이 연결되지 않았습니다.")
-        raw_results = command(tuple(rows), account_id="default", background=True)
+        with self._acquire_channel_session_lock(store_id, "band", "default"):
+            raw_results = command(tuple(rows), account_id="default", background=True)
         items = [
             {
                 "post_url": getattr(r, "post_url", ""),

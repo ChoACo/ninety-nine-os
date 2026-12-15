@@ -176,9 +176,15 @@ class BandSession:
             logged_in_page = (not auth_wall) and any(
                 is_band_page_url(url) and "/band/" in url for url in page_urls
             )
+            permission_tab_ready = any(
+                is_band_permission_page_url(url) for url in page_urls
+            )
+            open_band_tabs = sum(1 for url in page_urls if is_band_page_url(url))
             return {
                 "connected": True,
                 "target_ready": target is not None,
+                "permission_tab_ready": permission_tab_ready,
+                "open_band_tabs": open_band_tabs,
                 "headless": is_headless,
                 "auth_wall": auth_wall,
                 "logged_in_page": logged_in_page,
@@ -187,7 +193,42 @@ class BandSession:
                 "target_id": target.get("id") if target else None,
             }
         except (OSError, ValueError, KeyError, IndexError):
-            return {"connected": False, "target_ready": False, "profile": str(self.profile)}
+            return {
+                "connected": False,
+                "target_ready": False,
+                "permission_tab_ready": False,
+                "open_band_tabs": 0,
+                "profile": str(self.profile),
+            }
+
+    def ensure_permission_tab(
+        self,
+        permission_url: str = "https://www.band.us/band/72376285/setting/member-permission",
+    ) -> dict:
+        """Keep the dedicated 21:00 comment-permission tab alive without closing sibling tabs."""
+        state = self.status()
+        if not state.get("connected"):
+            return {"ok": False, "permission_tab_ready": False, "detail": "not_connected"}
+        if state.get("auth_wall") or not state.get("logged_in_page"):
+            return {"ok": False, "permission_tab_ready": False, "detail": "auth_required"}
+        if state.get("permission_tab_ready"):
+            return {"ok": True, "permission_tab_ready": True, "detail": "already_ready"}
+        from playwright.sync_api import sync_playwright
+
+        try:
+            with suppress_band_tab_pruning(), sync_playwright() as playwright:
+                browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+                try:
+                    page = acquire_band_page(browser.contexts[0], permission_url)
+                    page.set_default_timeout(15_000)
+                    if not is_band_permission_page_url(getattr(page, "url", "")):
+                        page.goto(permission_url, wait_until="domcontentloaded")
+                finally:
+                    browser.close()
+            return {"ok": True, "permission_tab_ready": True, "detail": "restored"}
+        except Exception as exc:
+            logger.debug("ensure_permission_tab failed: %s", exc)
+            return {"ok": False, "permission_tab_ready": False, "detail": str(exc)}
 
     def _prune_extra_http_tabs(self, port: int, pages: list[dict]) -> None:
         if is_band_tab_pruning_suppressed():

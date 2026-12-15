@@ -761,6 +761,17 @@ class HubApiServer:
                         },
                     )
                     return
+                if path == "/api/hub/sessions/health":
+                    if not self._require_admin(principal):
+                        return
+                    self._send_json(
+                        200,
+                        daemon.check_all_channel_sessions(
+                            ensure_damine_permission_tab=False,
+                            notify_on_logout=False,
+                        ),
+                    )
+                    return
                 if path == "/api/hub/diagnostics":
                     if not self._require_admin(principal):
                         return
@@ -1892,6 +1903,20 @@ class HubApiServer:
                         self._send_json(404, {"error": str(exc)})
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/hub/sessions/watchdog":
+                    if not self._require_admin(principal):
+                        return
+                    self._send_json(
+                        200,
+                        daemon.check_all_channel_sessions(
+                            ensure_damine_permission_tab=bool(
+                                body.get("ensure_permission_tab", True)
+                            ),
+                            notify_on_logout=bool(body.get("notify", True)),
+                        ),
+                    )
                     return
 
                 if path == "/api/hub/chrome/cleanup":

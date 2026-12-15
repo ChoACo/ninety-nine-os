@@ -436,6 +436,27 @@ def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
             "url": "/admin",
             "tag": f"double-sale-{event.store_id}",
         }
+    if et == "channel_session_logout_alert":
+        dropped = payload.get("dropped_labels") or []
+        summary = ", ".join(str(x) for x in dropped[:6] if str(x).strip())
+        detail = str(
+            payload.get("message")
+            or (
+                f"{summary} 로그인이 풀렸습니다. 서버 세션 재로그인이 필요합니다."
+                if summary
+                else "일부 채널 로그인이 풀렸습니다. 서버 세션을 확인해 주세요."
+            )
+        )
+        return {
+            "category": "channel_session_logout",
+            "urgent": True,
+            "roles": (ROLE_ADMIN,),
+            "store_id": "hub",
+            "title": "[Ninety-Nine OS] 채널 로그인 풀림 감지",
+            "body": detail,
+            "url": "/admin",
+            "tag": "channel-session-logout",
+        }
     if et == "damine_unconfirmed_winner_alert":
         pending_cnt = int(
             payload.get("total_unconfirmed_count") or payload.get("pending_count") or 1
