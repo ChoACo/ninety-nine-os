@@ -13,6 +13,8 @@ from nnos.channels.band.bid_parser import BandBidParser, RawBandComment
 
 logger = logging.getLogger(__name__)
 
+DAMINE_MAIN_FEED_URL = "https://www.band.us/band/72376285/post"
+
 _THOUSAND_UNIT_BID_RE = re.compile(
     r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
 )
@@ -79,14 +81,13 @@ def format_winner_mention_comment(buyer_nickname: str, winning_price_krw: int) -
 
 
 def parse_damine_auction_bid_krw(body: str) -> int | None:
-    """Parse both standard KRW bids and Damine thousand-unit shorthand (e.g. '8' -> 8000, '12' -> 12000)."""
+    """Parse both standard KRW bids and Damine thousand-unit shorthand (e.g. '8' -> 8000)."""
     text = str(body or "").strip()
     if not text:
         return None
     if any(word in text for word in _CANCEL_WORDS):
         return None
 
-    # First check Damine's compact thousand-unit shorthand (e.g. "5", "8", "12", "12.5", "12요").
     m = _THOUSAND_UNIT_BID_RE.match(text)
     if m is not None:
         raw_num = float(m.group("num"))
@@ -137,7 +138,6 @@ def resolve_live_damine_winner(
         if not author or not body:
             continue
         if any(word in body for word in _CANCEL_WORDS):
-            # Withdraw the most recent bid by the same author if present.
             for rev_i in range(len(active_bids) - 1, -1, -1):
                 if active_bids[rev_i][0] == author:
                     active_bids.pop(rev_i)
@@ -158,7 +158,6 @@ def resolve_live_damine_winner(
             "bid_count": 0,
         }
 
-    # Highest bid wins; tie-break by earliest sequence (first-come-first-served).
     best_author, best_krw, _best_seq, best_body = max(
         active_bids,
         key=lambda item: (item[1], -item[2]),
@@ -180,21 +179,19 @@ def resolve_live_damine_winner(
     }
 
 
-def extract_live_winner_from_post_page(
-    page: Any,
+def extract_live_winner_from_scope(
+    scope: Any,
     *,
     seller_identities: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Read the expanded comment collection from a live BAND post page and resolve the winner."""
+    """Read the expanded comment collection from a BAND post card or page and resolve winner."""
     html = ""
     for selector in (
         '[data-viewname="DPostCommentMainView"]',
         '[data-viewname="DCommentListCollectionView"]',
-        "main",
-        "body",
     ):
         try:
-            loc = page.locator(selector)
+            loc = scope.locator(selector)
             if loc.count() > 0:
                 html = loc.first.inner_html()
                 if html and "DCommentListCollectionView" in html:
@@ -203,14 +200,26 @@ def extract_live_winner_from_post_page(
             continue
     if not html:
         try:
-            html = page.content()
+            html = scope.inner_html()
         except Exception:
-            html = ""
+            try:
+                html = scope.content()
+            except Exception:
+                html = ""
     comments = BandBidParser.extract_comments_from_expanded_card_html(
         html,
         seller_identities=seller_identities,
     )
     return resolve_live_damine_winner(comments, seller_identities=seller_identities)
+
+
+def extract_live_winner_from_post_page(
+    page: Any,
+    *,
+    seller_identities: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Backwards-compatible alias for extracting the live winner from a page or card."""
+    return extract_live_winner_from_scope(page, seller_identities=seller_identities)
 
 
 def build_winner_mention_targets(
@@ -252,7 +261,7 @@ def build_winner_mention_targets(
     return tuple(targets)
 
 
-def _first_visible_editor(page: Any) -> Any:
+def _first_visible_editor(scope: Any) -> Any:
     selectors = (
         '[data-viewname="DPostCommentMainView"] textarea',
         '[data-viewname="DPostCommentMainView"] [contenteditable="true"]',
@@ -264,7 +273,7 @@ def _first_visible_editor(page: Any) -> Any:
         '[contenteditable="true"]',
     )
     for selector in selectors:
-        matches = page.locator(selector)
+        matches = scope.locator(selector)
         for index in range(matches.count()):
             editor = matches.nth(index)
             if editor.is_visible() and editor.is_enabled():
@@ -272,15 +281,15 @@ def _first_visible_editor(page: Any) -> Any:
     raise RuntimeError("밴드 댓글 입력창을 찾을 수 없습니다.")
 
 
-def _ensure_comment_editor_visible(page: Any) -> Any:
-    """Return the visible comment editor, clicking '댓글쓰기' only if it is collapsed."""
+def _ensure_comment_editor_visible(page: Any, scope: Any) -> Any:
+    """Return the visible comment editor inside ``scope``, clicking '댓글쓰기' only if collapsed."""
     try:
-        return _first_visible_editor(page)
+        return _first_visible_editor(scope)
     except RuntimeError:
         pass
     for label in ("댓글쓰기", "댓글 쓰기"):
         try:
-            btns = page.get_by_role("button", name=label, exact=True)
+            btns = scope.get_by_role("button", name=label, exact=True)
             for idx in range(btns.count()):
                 btn = btns.nth(idx)
                 if btn.is_visible() and btn.is_enabled():
@@ -289,10 +298,10 @@ def _ensure_comment_editor_visible(page: Any) -> Any:
                         page.wait_for_timeout(500)
                     except Exception:
                         pass
-                    return _first_visible_editor(page)
+                    return _first_visible_editor(scope)
         except Exception:
             continue
-    return _first_visible_editor(page)
+    return _first_visible_editor(scope)
 
 
 def _select_mention_suggestion(page: Any, nickname: str) -> bool:
@@ -323,15 +332,12 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
                 option.click()
                 return True
 
-    # BAND may render the mention popup without semantic option roles. Require an exact,
-    # visible match inside a mention/suggest/popup ancestor and strictly exclude comment lists.
     for label in (f"@{clean_nick}", clean_nick):
         matches = page.get_by_text(label, exact=True)
         for index in reversed(range(matches.count())):
             match = matches.nth(index)
             if not match.is_visible():
                 continue
-            # Never click an existing comment's author link inside DCommentListCollectionView.
             in_comment_list = match.locator(
                 "xpath=ancestor::*[@data-viewname='DCommentListCollectionView'][1]"
             )
@@ -367,7 +373,8 @@ def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:
         info = page.evaluate(
             """() => {
                 const nodes = Array.from(document.querySelectorAll(
-                    '[role="listbox"], [role="option"], [class*="mention" i], [class*="suggest" i], [data-viewname*="Mention" i]'
+                    '[role="listbox"], [role="option"], [class*="mention" i], '
+                    + '[class*="suggest" i], [data-viewname*="Mention" i]'
                 ));
                 return nodes.slice(0, 8).map(el => ({
                     tag: el.tagName,
@@ -383,12 +390,17 @@ def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:
         return {}
 
 
-def _comment_submit_button(page: Any, editor: Any) -> Any:
+def _comment_submit_button(page: Any, editor: Any, *, scope: Any | None = None) -> Any:
     form = editor.locator("xpath=ancestor::form[1]")
-    scopes = (form.first, page) if form.count() else (page,)
+    scopes: list[Any] = []
+    if form.count():
+        scopes.append(form.first)
+    if scope is not None and scope is not page:
+        scopes.append(scope)
+    scopes.append(page)
     for label in ("보내기", "등록", "댓글 등록", "게시"):
-        for scope in scopes:
-            buttons = scope.get_by_role("button", name=label, exact=True)
+        for candidate_scope in scopes:
+            buttons = candidate_scope.get_by_role("button", name=label, exact=True)
             for index in range(buttons.count()):
                 button = buttons.nth(index)
                 if button.is_visible() and button.is_enabled():
@@ -400,8 +412,8 @@ def _comment_submit_button(page: Any, editor: Any) -> Any:
         ".btnSubmit",
         "._sendBtn",
     ):
-        for scope in scopes:
-            buttons = scope.locator(selector)
+        for candidate_scope in scopes:
+            buttons = candidate_scope.locator(selector)
             for index in range(buttons.count()):
                 button = buttons.nth(index)
                 if button.is_visible() and button.is_enabled():
@@ -437,8 +449,9 @@ def _editor_text_value(editor: Any) -> str:
     return ""
 
 
-def post_winner_mention_comment(
+def _submit_mention_within_scope(
     page: Any,
+    scope: Any,
     target: WinnerMentionTarget,
     *,
     require_mention_tag: bool = True,
@@ -446,28 +459,16 @@ def post_winner_mention_comment(
     skip_if_already_posted: bool = False,
     seller_identities: Sequence[str] = (),
 ) -> WinnerMentionResult:
-    """Navigate to one post, select the real BAND @mention tag, append amount, and post."""
+    """Type ``@닉네임 금액`` inside ``scope`` (main feed card or post page) and submit."""
     mention_selected = False
     amount_token = format_bid_amount_token(target.winning_price_krw)
     comment_text = format_winner_mention_comment(
         target.buyer_nickname, target.winning_price_krw
     )
     try:
-        parts = urlsplit(target.post_url)
-        if (
-            parts.scheme not in {"http", "https"}
-            or (parts.hostname or "").casefold() not in {"band.us", "www.band.us"}
-        ):
-            raise ValueError("밴드 게시물 URL이 올바르지 않습니다.")
-        page.goto(target.post_url, wait_until="domcontentloaded")
-        try:
-            page.wait_for_timeout(900)
-        except Exception:
-            pass
-
         if skip_if_already_posted:
-            live = extract_live_winner_from_post_page(
-                page, seller_identities=seller_identities
+            live = extract_live_winner_from_scope(
+                scope, seller_identities=seller_identities
             )
             if live.get("already_posted"):
                 return WinnerMentionResult(
@@ -481,10 +482,13 @@ def post_winner_mention_comment(
                     comment_text=comment_text,
                 )
 
-        editor = _ensure_comment_editor_visible(page)
+        editor = _ensure_comment_editor_visible(page, scope)
+        try:
+            editor.scroll_into_view_if_needed()
+        except Exception:
+            pass
         _clear_editor(editor)
 
-        # Type character-by-character so BAND's @mention autocomplete reliably triggers.
         mention_trigger = f"@{target.buyer_nickname}"
         try:
             editor.type(mention_trigger, delay=55)
@@ -511,7 +515,7 @@ def post_winner_mention_comment(
             page.wait_for_timeout(250)
         except Exception:
             pass
-        editor = _first_visible_editor(page)
+        editor = _first_visible_editor(scope)
         editor.press("End")
         current_text = _editor_text_value(editor)
         suffix = amount_token if current_text.endswith(" ") else f" {amount_token}"
@@ -529,7 +533,7 @@ def post_winner_mention_comment(
                 comment_text=comment_text,
             )
 
-        _comment_submit_button(page, editor).click()
+        _comment_submit_button(page, editor, scope=scope).click()
         try:
             page.wait_for_timeout(900)
         except Exception:
@@ -555,6 +559,67 @@ def post_winner_mention_comment(
             amount_token=amount_token,
             comment_text=comment_text,
         )
+
+
+def post_winner_mention_in_card(
+    page: Any,
+    card: Any,
+    target: WinnerMentionTarget,
+    *,
+    require_mention_tag: bool = True,
+    dry_run: bool = False,
+    skip_if_already_posted: bool = False,
+    seller_identities: Sequence[str] = (),
+) -> WinnerMentionResult:
+    """Post ``@닉네임 금액`` directly inside a post card on BAND's main all-posts feed."""
+    return _submit_mention_within_scope(
+        page,
+        card,
+        target,
+        require_mention_tag=require_mention_tag,
+        dry_run=dry_run,
+        skip_if_already_posted=skip_if_already_posted,
+        seller_identities=seller_identities,
+    )
+
+
+def post_winner_mention_comment(
+    page: Any,
+    target: WinnerMentionTarget,
+    *,
+    require_mention_tag: bool = True,
+    dry_run: bool = False,
+    skip_if_already_posted: bool = False,
+    seller_identities: Sequence[str] = (),
+) -> WinnerMentionResult:
+    """Navigate to one post URL, select the real BAND @mention tag, append amount, and post."""
+    parts = urlsplit(target.post_url)
+    if (
+        parts.scheme not in {"http", "https"}
+        or (parts.hostname or "").casefold() not in {"band.us", "www.band.us"}
+    ):
+        return WinnerMentionResult(
+            target.post_url,
+            target.buyer_nickname,
+            target.winning_price_krw,
+            False,
+            "FAILED",
+            "ValueError: 밴드 게시물 URL이 올바르지 않습니다.",
+        )
+    page.goto(target.post_url, wait_until="domcontentloaded")
+    try:
+        page.wait_for_timeout(900)
+    except Exception:
+        pass
+    return _submit_mention_within_scope(
+        page,
+        page,
+        target,
+        require_mention_tag=require_mention_tag,
+        dry_run=dry_run,
+        skip_if_already_posted=skip_if_already_posted,
+        seller_identities=seller_identities,
+    )
 
 
 def _default_page_poster(
@@ -617,15 +682,18 @@ def post_winner_mentions_batch(
 
 
 __all__ = [
+    "DAMINE_MAIN_FEED_URL",
     "WinnerMentionResult",
     "WinnerMentionTarget",
     "assert_damine_leader_scope",
     "build_winner_mention_targets",
     "extract_live_winner_from_post_page",
+    "extract_live_winner_from_scope",
     "format_bid_amount_token",
     "format_winner_mention_comment",
     "parse_damine_auction_bid_krw",
     "post_winner_mention_comment",
+    "post_winner_mention_in_card",
     "post_winner_mentions_batch",
     "resolve_live_damine_winner",
 ]

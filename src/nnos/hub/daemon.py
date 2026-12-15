@@ -1494,94 +1494,95 @@ class HeadlessHubDaemon:
             job = self._rotation_jobs.get(store_id)
             return dict(job) if job is not None else self._default_rotation_job(store_id)
 
-    def _lookup_damine_band_urls(
-        self,
-        runtime: Any,
-        *,
-        title_query: str = "",
-    ) -> tuple[str, str]:
-        """Return ``(matched_post_url, band_home_url)`` from Damine's SQLite ledger."""
-        matched_url = ""
-        band_home_url = ""
-        query_norm = str(title_query or "").strip()
-        try:
-            with runtime.db.read_connection() as conn:
-                if query_norm:
-                    row = conn.execute(
-                        """
-                        SELECT post_url
-                        FROM band_market_posts
-                        WHERE COALESCE(post_url, '') != ''
-                          AND (
-                              LOWER(COALESCE(title, '')) LIKE LOWER(?)
-                              OR LOWER(COALESCE(raw_text, '')) LIKE LOWER(?)
-                          )
-                        ORDER BY id DESC
-                        LIMIT 1
-                        """,
-                        (f"%{query_norm}%", f"%{query_norm}%"),
-                    ).fetchone()
-                    if row is not None and row[0]:
-                        matched_url = str(row[0]).strip()
-                latest = conn.execute(
-                    """
-                    SELECT post_url
-                    FROM band_market_posts
-                    WHERE COALESCE(post_url, '') LIKE '%band.us/band/%'
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if latest is not None and latest[0]:
-                    raw = str(latest[0]).strip()
-                    idx = raw.find("/post/")
-                    band_home_url = raw[:idx] if idx > 0 else raw
-        except Exception:
-            logger.debug("Damine band URL lookup failed", exc_info=True)
-        return matched_url, band_home_url
-
     @staticmethod
-    def _find_live_post_url_on_feed(
+    def _find_matching_main_feed_card(
         page: Any,
-        band_home_url: str,
         title_query: str,
-    ) -> str:
-        """Scan the live BAND feed for the newest post matching ``title_query``."""
-        if not band_home_url or not title_query:
-            return ""
-        page.goto(band_home_url, wait_until="domcontentloaded")
+        *,
+        max_scrolls: int = 4,
+    ) -> tuple[Any | None, str, dict[str, Any]]:
+        """Locate the newest post card matching ``title_query`` on BAND's main all-posts feed."""
+        needle = str(title_query or "").strip().casefold()
+        card_selectors = (
+            '[data-viewname="DPostLayoutView"]',
+            "article.cContentsCard._postMainWrap",
+            "article.cContentsCard",
+            "div.cCard",
+            "article",
+        )
+        # Wait up to ~7s for SPA feed cards to mount.
+        for _ in range(14):
+            found_any = False
+            for sel in card_selectors:
+                try:
+                    if page.locator(sel).count() > 0:
+                        found_any = True
+                        break
+                except Exception:
+                    continue
+            if found_any:
+                break
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                break
+
+        sample_texts: list[str] = []
+        last_card_count = 0
+        for scroll_idx in range(max(1, max_scrolls)):
+            for sel in card_selectors:
+                try:
+                    cards = page.locator(sel)
+                    cnt = cards.count()
+                except Exception:
+                    continue
+                if cnt <= 0:
+                    continue
+                last_card_count = max(last_card_count, cnt)
+                for idx in range(min(cnt, 40)):
+                    card = cards.nth(idx)
+                    try:
+                        txt = " ".join((card.inner_text() or "").split())
+                    except Exception:
+                        continue
+                    if scroll_idx == 0 and len(sample_texts) < 5 and txt:
+                        sample_texts.append(txt[:90])
+                    if needle and needle not in txt.casefold():
+                        continue
+                    # Extract post URL if a link exists inside the card; otherwise use feed URL.
+                    card_url = ""
+                    try:
+                        link = card.locator('a[href*="/post/"]')
+                        if link.count() > 0:
+                            href = str(link.first.get_attribute("href") or "").strip()
+                            if href.startswith("/"):
+                                card_url = f"https://www.band.us{href}"
+                            elif href.startswith("http"):
+                                card_url = href
+                    except Exception:
+                        pass
+                    return card, card_url, {
+                        "matched_selector": sel,
+                        "matched_index": idx,
+                        "card_count": cnt,
+                    }
+                break
+            try:
+                page.evaluate("window.scrollBy(0, 1200)")
+                page.wait_for_timeout(700)
+            except Exception:
+                break
+
+        diag = {
+            "current_url": str(getattr(page, "url", "") or ""),
+            "card_count": last_card_count,
+            "sample_card_texts": sample_texts,
+        }
         try:
-            page.wait_for_timeout(1500)
+            diag["page_title"] = str(page.title() or "")
         except Exception:
             pass
-        try:
-            found = page.evaluate(
-                """(needle) => {
-                    const q = String(needle || '').trim().toLowerCase();
-                    if (!q) return '';
-                    const cards = Array.from(document.querySelectorAll(
-                        'article, [data-viewname*="Post"], .cPostCard, .postLayoutView'
-                    ));
-                    for (const card of cards) {
-                        const txt = (card.innerText || '').toLowerCase();
-                        if (!txt.includes(q)) continue;
-                        const link = card.querySelector('a[href*="/post/"]');
-                        if (link && link.href) return link.href;
-                        const postNo = card.getAttribute('data-post-no')
-                            || card.getAttribute('data-post_no')
-                            || '';
-                        if (postNo) {
-                            const m = location.pathname.match(/\/band\/(\d+)/);
-                            if (m) return `${location.origin}/band/${m[1]}/post/${postNo}`;
-                        }
-                    }
-                    return '';
-                }""",
-                title_query,
-            )
-            return str(found or "").strip()
-        except Exception:
-            return ""
+        return None, "", diag
 
     def test_damine_winner_mention(
         self,
@@ -1595,17 +1596,16 @@ class HeadlessHubDaemon:
         require_mention_tag: bool = True,
         skip_if_already_posted: bool = False,
     ) -> dict[str, Any]:
-        """Run a single-post winner @mention comment test using Damine Account 1 on the 24h hub."""
+        """Run a single-post winner @mention test on Damine's main all-posts feed (Account 1)."""
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
-        from nnos.channels.band.shell_band.band_session import (
-            DEFAULT_BAND_URL,
-            acquire_band_page,
-        )
+        from nnos.channels.band.shell_band.band_session import acquire_band_page
         from nnos.channels.band.shell_band.band_winner_mention import (
+            DAMINE_MAIN_FEED_URL,
             WinnerMentionTarget,
             assert_damine_leader_scope,
-            extract_live_winner_from_post_page,
+            extract_live_winner_from_scope,
             post_winner_mention_comment,
+            post_winner_mention_in_card,
         )
 
         assert_damine_leader_scope(store_id, "default")
@@ -1637,12 +1637,10 @@ class HeadlessHubDaemon:
         if not state.get("connected"):
             raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
 
-        resolved_url = str(post_url or "").strip()
-        db_matched_url, band_home_url = self._lookup_damine_band_urls(
-            runtime, title_query=title_query
-        )
-        if not resolved_url and db_matched_url:
-            resolved_url = db_matched_url
+        explicit_url = str(post_url or "").strip()
+        nick = str(buyer_nickname or "").strip().lstrip("@")
+        price = int(winning_price_krw) if winning_price_krw is not None else 0
+        live_winner: dict[str, Any] = {}
 
         from playwright.sync_api import sync_playwright
 
@@ -1651,70 +1649,123 @@ class HeadlessHubDaemon:
             try:
                 page = acquire_band_page(
                     browser.contexts[0],
-                    resolved_url or band_home_url or DEFAULT_BAND_URL,
+                    explicit_url or DAMINE_MAIN_FEED_URL,
                 )
                 page.set_default_timeout(15_000)
 
-                if not resolved_url:
-                    resolved_url = self._find_live_post_url_on_feed(
-                        page,
-                        band_home_url or DEFAULT_BAND_URL,
-                        title_query,
-                    )
-                if not resolved_url:
-                    return {
-                        "ok": False,
-                        "status": "FAILED",
-                        "error": (
-                            f"'{title_query}' 테스트 게시물 URL을 찾지 못했습니다. "
-                            "post_url을 직접 전달해 주세요."
-                        ),
-                    }
-
-                nick = str(buyer_nickname or "").strip().lstrip("@")
-                price = int(winning_price_krw) if winning_price_krw is not None else 0
-                live_winner: dict[str, Any] = {}
-
-                if not nick or price <= 0:
-                    page.goto(resolved_url, wait_until="domcontentloaded")
+                if explicit_url:
+                    page.goto(explicit_url, wait_until="domcontentloaded")
                     try:
                         page.wait_for_timeout(1000)
                     except Exception:
                         pass
-                    live_winner = extract_live_winner_from_post_page(
-                        page, seller_identities=seller_identities
+                    if not nick or price <= 0:
+                        live_winner = extract_live_winner_from_scope(
+                            page, seller_identities=seller_identities
+                        )
+                        if not nick:
+                            nick = str(live_winner.get("buyer_nickname") or "").strip()
+                        if price <= 0:
+                            price = int(live_winner.get("winning_price_krw") or 0)
+                    if not nick or price <= 0:
+                        return {
+                            "ok": True,
+                            "status": "SKIPPED",
+                            "post_url": explicit_url,
+                            "buyer_nickname": nick,
+                            "winning_price_krw": price,
+                            "error": "유효한 입찰 댓글이 없어 건너뛰었습니다.",
+                            "live_winner": live_winner,
+                        }
+                    target = WinnerMentionTarget(
+                        post_uid=explicit_url.rstrip("/").rsplit("/", 1)[-1],
+                        post_url=explicit_url,
+                        title=title_query or "단건 테스트",
+                        buyer_nickname=nick,
+                        winning_price_krw=price,
                     )
-                    if not nick:
-                        nick = str(live_winner.get("buyer_nickname") or "").strip()
-                    if price <= 0:
-                        price = int(live_winner.get("winning_price_krw") or 0)
+                    result = post_winner_mention_comment(
+                        page,
+                        target,
+                        require_mention_tag=bool(require_mention_tag),
+                        dry_run=bool(dry_run),
+                        skip_if_already_posted=bool(skip_if_already_posted),
+                        seller_identities=seller_identities,
+                    )
+                else:
+                    # Always operate on BAND's main all-posts feed (not /my/post).
+                    page.goto(DAMINE_MAIN_FEED_URL, wait_until="domcontentloaded")
+                    try:
+                        page.wait_for_timeout(1200)
+                    except Exception:
+                        pass
+                    card, card_url, feed_diag = self._find_matching_main_feed_card(
+                        page, title_query
+                    )
+                    if card is None:
+                        return {
+                            "ok": False,
+                            "status": "FAILED",
+                            "error": (
+                                f"밴드 메인 전체글에서 '{title_query}' 게시물을 찾지 못했습니다."
+                            ),
+                            "diagnostics": feed_diag,
+                        }
 
-                if not nick or price <= 0:
-                    return {
-                        "ok": True,
-                        "status": "SKIPPED",
-                        "post_url": resolved_url,
-                        "buyer_nickname": nick,
-                        "winning_price_krw": price,
-                        "error": "유효한 입찰 댓글이 없어 건너뛰었습니다.",
-                        "live_winner": live_winner,
-                    }
+                    # Expand comments inside the matched card if a toggle button is collapsed.
+                    try:
+                        toggle = card.locator(
+                            'button._commentToggleBtn, button._commentCountBtn'
+                        )
+                        if (
+                            toggle.count() > 0
+                            and card.locator(
+                                '[data-viewname="DCommentListCollectionView"]'
+                            ).count() == 0
+                        ):
+                            toggle.first.click()
+                            page.wait_for_timeout(600)
+                    except Exception:
+                        pass
 
-                target = WinnerMentionTarget(
-                    post_uid=resolved_url.rstrip("/").rsplit("/", 1)[-1],
-                    post_url=resolved_url,
-                    title=title_query or "단건 테스트",
-                    buyer_nickname=nick,
-                    winning_price_krw=price,
-                )
-                result = post_winner_mention_comment(
-                    page,
-                    target,
-                    require_mention_tag=bool(require_mention_tag),
-                    dry_run=bool(dry_run),
-                    skip_if_already_posted=bool(skip_if_already_posted),
-                    seller_identities=seller_identities,
-                )
+                    if not nick or price <= 0:
+                        live_winner = extract_live_winner_from_scope(
+                            card, seller_identities=seller_identities
+                        )
+                        if not nick:
+                            nick = str(live_winner.get("buyer_nickname") or "").strip()
+                        if price <= 0:
+                            price = int(live_winner.get("winning_price_krw") or 0)
+
+                    resolved_url = card_url or DAMINE_MAIN_FEED_URL
+                    if not nick or price <= 0:
+                        return {
+                            "ok": True,
+                            "status": "SKIPPED",
+                            "post_url": resolved_url,
+                            "buyer_nickname": nick,
+                            "winning_price_krw": price,
+                            "error": "유효한 입찰 댓글이 없어 건너뛰었습니다.",
+                            "live_winner": live_winner,
+                            "diagnostics": feed_diag,
+                        }
+
+                    target = WinnerMentionTarget(
+                        post_uid=resolved_url.rstrip("/").rsplit("/", 1)[-1],
+                        post_url=resolved_url,
+                        title=title_query or "단건 테스트",
+                        buyer_nickname=nick,
+                        winning_price_krw=price,
+                    )
+                    result = post_winner_mention_in_card(
+                        page,
+                        card,
+                        target,
+                        require_mention_tag=bool(require_mention_tag),
+                        dry_run=bool(dry_run),
+                        skip_if_already_posted=bool(skip_if_already_posted),
+                        seller_identities=seller_identities,
+                    )
             finally:
                 browser.close()
 
