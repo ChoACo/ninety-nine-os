@@ -1,6 +1,11 @@
 /**
- * Touch Pull-to-Refresh & Skeleton Loader Helpers (PR-127 Phase A)
+ * Touch Pull-to-Refresh & Skeleton Loader Helpers (PR-127 Phase A / PR-166)
+ * - Deliberate long-pull threshold (155px) + 32px dead-zone + vertical-dominant angle guard
+ * - Ignores touches inside horizontal scrollers (date strip) and open modals/lightboxes
  */
+
+const PTR_IGNORE_SELECTOR =
+  ".date-strip-track, .cv-modal-backdrop, .sheet-backdrop, .lightbox-overlay, .auth-overlay, input, select, textarea";
 
 export function attachPullToRefresh(scrollHost, onRefresh) {
   if (!scrollHost || typeof onRefresh !== "function") return () => {};
@@ -10,18 +15,22 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     indicator = document.createElement("div");
     indicator.id = "nnosPtrIndicator";
     indicator.className = "ptr-indicator";
-    indicator.textContent = "↓ 당겨서 새로고침";
+    indicator.textContent = "↓ 길게 당겨서 새로고침";
     scrollHost.parentElement?.insertBefore(indicator, scrollHost);
   }
 
+  let startX = 0;
   let startY = 0;
   let pulling = false;
+  let lockedVertical = false;
   let ready = false;
   let busy = false;
-  const THRESHOLD = 68;
+  const DEAD_ZONE = 32;
+  const THRESHOLD = 155;
 
   const reset = () => {
     pulling = false;
+    lockedVertical = false;
     ready = false;
     indicator.style.height = "0px";
     indicator.classList.remove("ready", "loading");
@@ -30,25 +39,52 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
   const onStart = (e) => {
     if (busy || !e.touches || e.touches.length !== 1) return;
     if (window.scrollY > 2 || scrollHost.scrollTop > 2) return;
+    const target = e.target;
+    if (target && typeof target.closest === "function" && target.closest(PTR_IGNORE_SELECTOR)) {
+      return;
+    }
+    startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
     pulling = true;
+    lockedVertical = false;
     ready = false;
   };
 
   const onMove = (e) => {
     if (!pulling || busy || !e.touches || e.touches.length !== 1) return;
-    const dy = e.touches[0].clientY - startY;
-    if (dy <= 4) {
-      indicator.style.height = "0px";
+    if (window.scrollY > 2 || scrollHost.scrollTop > 2) {
+      reset();
       return;
     }
-    const h = Math.min(54, Math.round(dy * 0.45));
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+
+    if (dy <= DEAD_ZONE) {
+      if (Math.abs(dx) > 14 && Math.abs(dx) >= dy) {
+        reset();
+      } else {
+        indicator.style.height = "0px";
+      }
+      return;
+    }
+
+    if (!lockedVertical) {
+      // Cancel immediately if user is swiping horizontally or diagonally
+      if (Math.abs(dx) > 14 && dy < Math.abs(dx) * 2.2) {
+        reset();
+        return;
+      }
+      lockedVertical = true;
+    }
+
+    const effectiveDy = dy - DEAD_ZONE;
+    const h = Math.min(54, Math.round(effectiveDy * 0.36));
     indicator.style.height = `${h}px`;
     const isReady = dy >= THRESHOLD;
     if (isReady !== ready) {
       ready = isReady;
       indicator.classList.toggle("ready", ready);
-      indicator.textContent = ready ? "↻ 놓으면 새로고침" : "↓ 당겨서 새로고침";
+      indicator.textContent = ready ? "↻ 놓으면 새로고침" : "↓ 더 당겨서 새로고침";
       if (ready) {
         try {
           navigator.vibrate?.(12);
@@ -63,6 +99,7 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     if (!pulling) return;
     const shouldRun = ready && !busy;
     pulling = false;
+    lockedVertical = false;
     ready = false;
     if (!shouldRun) {
       reset();

@@ -1364,12 +1364,16 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-height: 32px;
 }
 .date-strip-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 13px;
   font-weight: 800;
   letter-spacing: -0.015em;
@@ -1379,7 +1383,14 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+@media (max-width: 520px) {
+  .hud-bar #hudClock,
+  .hud-bar #hudStatus {
+    display: none !important;
+  }
 }
 .date-picker-label {
   position: relative;

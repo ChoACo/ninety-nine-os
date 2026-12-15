@@ -749,7 +749,7 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
           <div class="date-strip-actions">
             ${
               state.selectedDate || state.customDate
-                ? `<button type="button" class="btn" id="cvDateResetBtn" style="padding:4px 9px;font-size:11px;">✕ 전체보기</button>`
+                ? `<button type="button" class="btn" id="cvDateResetBtn" title="전체보기" aria-label="전체보기" style="padding:3px 8px;font-size:11px;min-height:26px;">✕</button>`
                 : ""
             }
             <label class="date-picker-label" title="원하는 날짜 직접 선택">
