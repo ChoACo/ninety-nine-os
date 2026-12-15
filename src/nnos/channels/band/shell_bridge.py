@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
@@ -35,7 +36,7 @@ from nnos.intelligence.band_disposal_selector import BandDisposalSelector
 from nnos.ledger.band_rotation_repo import BandRotationRepository
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
-from nnos.ledger.sku_repo import SkuRepository
+from nnos.ledger.sku_repo import DuplicateMediaError, SkuRepository
 from nnos.media.working_master import _is_within
 
 logger = logging.getLogger(__name__)
@@ -138,10 +139,23 @@ class ShellBandBridge:
                 listing_id = str(item.get("listing_id") or "")
                 if sku is None:
                     raise ValueError("예약할 SKU를 원장에서 찾을 수 없습니다.")
+                self._last_photo_source = ""
                 photos, folder = self._photos_for_sku(
-                    sku_id, sku.attributes, listings, staging, skus=skus
+                    sku_id, sku.attributes, listings, staging
                 )
                 staged_paths.extend(photos)
+                if progress_callback is not None:
+                    title_hint = str(item.get("title") or sku_id)[:24]
+                    src_label = (
+                        "번장 사진 최초 캐싱 완료"
+                        if getattr(self, "_last_photo_source", "") == "bunjang_cached"
+                        else "로컬 서버 사진 사용"
+                    )
+                    progress_callback(
+                        index,
+                        total_selected,
+                        f"{src_label} ({index}/{total_selected}) · {title_hint}",
+                    )
                 job = BandJob(
                     photos=[str(path) for path in photos],
                     content=str(item.get("body") or ""),
@@ -800,12 +814,14 @@ class ShellBandBridge:
                 existing = self._list_stage_photos(existing_folder)
                 if 3 <= len(existing) <= 10:
                     self._assert_staged_paths(existing)
+                    self._last_photo_source = "local"
                     return existing, existing_folder
 
         local_staged = self._stage_local_sku_media(
             sku_id, stage_root, skus=skus
         )
         if local_staged is not None:
+            self._last_photo_source = "local"
             return local_staged
 
         if staging is None:
@@ -832,7 +848,71 @@ class ShellBandBridge:
         self._assert_staged_paths(resolved)
         if not 3 <= len(resolved) <= 10:
             raise ValueError("밴드 예약 사진은 3~10장이 필요합니다.")
+        self._persist_staged_photos_to_vault(sku_id, resolved, skus=skus)
+        self._last_photo_source = "bunjang_cached"
         return resolved, folder
+
+    def _persist_staged_photos_to_vault(
+        self,
+        sku_id: str,
+        staged_paths: Sequence[Path],
+        *,
+        skus: SkuRepository | None = None,
+    ) -> int:
+        """Persist newly scraped Bunjang photos into media_vault & sku_media."""
+        if not sku_id or not staged_paths:
+            return 0
+        try:
+            vault_dir = getattr(self.storage, "media_vault_dir", None)
+            if vault_dir is None:
+                vault_dir = Path(self.storage.app_root) / "media_vault"
+            vault_dir = Path(vault_dir).resolve(strict=False)
+            vault_dir.mkdir(parents=True, exist_ok=True)
+            repo = skus or SkuRepository(self.db)
+            existing_rows = repo.list_media(sku_id)
+            existing_hashes = {
+                str(row.original_sha256)
+                for row in existing_rows
+                if getattr(row, "original_sha256", None)
+            }
+            next_order = max((int(row.sort_order) for row in existing_rows), default=-1) + 1
+            has_primary = any(bool(row.is_primary) for row in existing_rows)
+            saved = 0
+            safe_sku = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in sku_id)
+            for src in staged_paths[:10]:
+                src_path = Path(src).resolve(strict=False)
+                if not src_path.is_file() or src_path.suffix.casefold() not in _PHOTO_SUFFIXES:
+                    continue
+                digest = hashlib.sha256(src_path.read_bytes()).hexdigest()
+                if digest in existing_hashes:
+                    continue
+                fname = f"band_{safe_sku}_{digest[:12]}{src_path.suffix.casefold()}"
+                dest = (vault_dir / fname).resolve(strict=False)
+                if not dest.is_file():
+                    shutil.copy2(src_path, dest)
+                try:
+                    repo.add_media(
+                        sku_id=sku_id,
+                        original_path=str(dest),
+                        original_sha256=digest,
+                        sort_order=next_order,
+                        is_primary=not has_primary,
+                    )
+                except DuplicateMediaError:
+                    existing_hashes.add(digest)
+                    continue
+                existing_hashes.add(digest)
+                next_order += 1
+                has_primary = True
+                saved += 1
+            return saved
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s persisting Band photos to media_vault: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return 0
 
     def _stage_local_sku_media(
         self,

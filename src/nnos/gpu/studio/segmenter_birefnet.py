@@ -252,6 +252,10 @@ class TorchBiRefNetCudaBackend:
         return self._model_name
 
     def load(self) -> None:
+        with PROCESS_GPU_LOCK:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         if self._model is not None:
             return
         try:
@@ -283,37 +287,39 @@ class TorchBiRefNetCudaBackend:
         self._device = "cuda"
 
     def unload(self) -> None:
-        self._model = None
-        gc.collect()
-        if self._torch is not None and bool(self._torch.cuda.is_available()):
-            self._torch.cuda.empty_cache()
+        with PROCESS_GPU_LOCK:
+            self._model = None
+            gc.collect()
+            if self._torch is not None and bool(self._torch.cuda.is_available()):
+                self._torch.cuda.empty_cache()
 
     def segment_rgba(self, image: Image.Image) -> Image.Image:
-        if self._model is None or self._torch is None or self._np is None:
-            self.load()
-        assert self._model is not None
-        assert self._torch is not None
-        assert self._np is not None
+        with PROCESS_GPU_LOCK:
+            if self._model is None or self._torch is None or self._np is None:
+                self._load_locked()
+            assert self._model is not None
+            assert self._torch is not None
+            assert self._np is not None
 
-        torch_mod = self._torch
-        np = self._np
-        work = _downscale_for_segmentation(image)
-        resized = work.resize(
-            (self._input_size, self._input_size), Image.Resampling.BILINEAR
-        )
-        array = np.asarray(resized, dtype=np.float32) / 255.0
-        mean = np.asarray(_IMAGENET_MEAN, dtype=np.float32)
-        std = np.asarray(_IMAGENET_STD, dtype=np.float32)
-        array = (array - mean) / std
-        tensor_np = np.ascontiguousarray(np.transpose(array, (2, 0, 1))[np.newaxis, ...])
-        tensor = torch_mod.from_numpy(tensor_np).to(self._device, dtype=torch_mod.float16)
+            torch_mod = self._torch
+            np = self._np
+            work = _downscale_for_segmentation(image)
+            resized = work.resize(
+                (self._input_size, self._input_size), Image.Resampling.BILINEAR
+            )
+            array = np.asarray(resized, dtype=np.float32) / 255.0
+            mean = np.asarray(_IMAGENET_MEAN, dtype=np.float32)
+            std = np.asarray(_IMAGENET_STD, dtype=np.float32)
+            array = (array - mean) / std
+            tensor_np = np.ascontiguousarray(np.transpose(array, (2, 0, 1))[np.newaxis, ...])
+            tensor = torch_mod.from_numpy(tensor_np).to(self._device, dtype=torch_mod.float16)
 
-        inference_ctx = getattr(torch_mod, "inference_mode", torch_mod.no_grad)
-        with inference_ctx():
-            outputs = self._model(tensor)
-            pred = outputs[-1] if isinstance(outputs, list | tuple) else outputs
-            mask_tensor = pred.float().sigmoid().squeeze()
-            mask_np = (mask_tensor.clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+            inference_ctx = getattr(torch_mod, "inference_mode", torch_mod.no_grad)
+            with inference_ctx():
+                outputs = self._model(tensor)
+                pred = outputs[-1] if isinstance(outputs, list | tuple) else outputs
+                mask_tensor = pred.float().sigmoid().squeeze()
+                mask_np = (mask_tensor.clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
 
         mask = Image.fromarray(mask_np, mode="L")
         if mask.size != work.size:

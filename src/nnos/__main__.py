@@ -17,6 +17,8 @@ _CRASH_LOG_HANDLE = None
 def _install_crash_diagnostics() -> None:
     """Enable native faulthandler and Python exception hooks writing to logs/crash.log."""
     global _CRASH_LOG_HANDLE
+    if _CRASH_LOG_HANDLE is not None:
+        return
     try:
         base_dir = Path(os.environ.get("NNOS_DATA_DIR") or Path.cwd())
         log_dir = base_dir / "logs"

@@ -2130,6 +2130,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ledger_db_path=db_path,
         )
     else:
+        from nnos.__main__ import _install_crash_diagnostics
+
+        _install_crash_diagnostics()
         storage = StorageConfig.load()
         temporary = None
 
