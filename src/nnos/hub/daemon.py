@@ -3090,8 +3090,15 @@ class HeadlessHubDaemon:
                 active_slots: list[dict[str, Any]] = []
 
                 def _launch_slot(feed_url: str, tab: Any | None = None) -> dict[str, Any]:
-                    page = tab if tab is not None else ctx.new_page()
-                    if tab is None:
+                    use_existing = tab is not None
+                    if use_existing:
+                        try:
+                            if tab.is_closed():
+                                use_existing = False
+                        except Exception:
+                            use_existing = False
+                    page = tab if use_existing else ctx.new_page()
+                    if not use_existing:
                         opened_tabs.append(page)
                     page.set_default_timeout(15_000)
                     page.goto(feed_url, wait_until="domcontentloaded")
@@ -3099,6 +3106,7 @@ class HeadlessHubDaemon:
                         "feed_url": feed_url,
                         "page": page,
                         "initialized": False,
+                        "reopened_once": False,
                         "scrolls": 0,
                         "consecutive_old": 0,
                         "stagnant_scrolls": 0,
@@ -3128,7 +3136,12 @@ class HeadlessHubDaemon:
                     )
 
                 while pending_urls and len(active_slots) < tab_pool_size:
-                    active_slots.append(_launch_slot(pending_urls.pop(0)))
+                    slot_new = _launch_slot(pending_urls.pop(0))
+                    active_slots.append(slot_new)
+                    try:
+                        slot_new["page"].wait_for_timeout(350)
+                    except Exception:
+                        pass
 
                 if active_slots:
                     try:
@@ -3153,25 +3166,53 @@ class HeadlessHubDaemon:
 
                         page = slot["page"]
                         try:
+                            if page.is_closed():
+                                raise RuntimeError("TargetClosedError")
                             page.bring_to_front()
                         except Exception:
-                            pass
+                            if not slot.get("reopened_once"):
+                                slot["reopened_once"] = True
+                                fresh = ctx.new_page()
+                                opened_tabs.append(fresh)
+                                fresh.set_default_timeout(15_000)
+                                fresh.goto(slot["feed_url"], wait_until="domcontentloaded")
+                                slot["page"] = fresh
+                                slot["initialized"] = False
+                                page = fresh
                         if not slot["initialized"]:
                             try:
-                                page.wait_for_timeout(400)
+                                page.wait_for_selector(
+                                    'button:has-text("댓글쓰기"), button:has-text("표정짓기"), '
+                                    'a[href*="/post/"]',
+                                    timeout=6500,
+                                )
+                                page.wait_for_timeout(350)
                             except Exception:
-                                pass
+                                try:
+                                    page.wait_for_timeout(1200)
+                                except Exception:
+                                    pass
                             slot["initialized"] = True
 
                         try:
                             card_meta = page.evaluate(card_js)
                         except Exception as exc:
+                            if "TargetClosed" in type(exc).__name__ and not slot.get("reopened_once"):
+                                slot["reopened_once"] = True
+                                fresh = ctx.new_page()
+                                opened_tabs.append(fresh)
+                                fresh.set_default_timeout(15_000)
+                                fresh.goto(slot["feed_url"], wait_until="domcontentloaded")
+                                slot["page"] = fresh
+                                slot["initialized"] = False
+                                next_round.append(slot)
+                                continue
                             slot["status"] = f"ERROR: {type(exc).__name__}"
                             slot["failed"] += 1
                             failed += 1
                             _record_summary(slot)
                             if pending_urls:
-                                next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
+                                next_round.append(_launch_slot(pending_urls.pop(0), tab=None))
                             continue
 
                         if not isinstance(card_meta, list) or not card_meta:
