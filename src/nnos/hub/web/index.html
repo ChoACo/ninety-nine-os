@@ -627,11 +627,26 @@
     </section>
 
     <section class="card">
-      <div class="card-hd">
+      <div class="card-hd" style="flex-wrap:wrap;gap:6px;">
         <span class="card-title">24시간 노트북 허브 상태</span>
-        <button id="hubChromeCleanupBtn" class="btn btn-sm">전용 크롬 정리</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="hubBackupRunBtn" class="btn btn-sm">지금 백업</button>
+          <button id="hubLogsBtn" class="btn btn-sm">허브 로그</button>
+          <button id="hubChromeCleanupBtn" class="btn btn-sm">전용 크롬 정리</button>
+        </div>
       </div>
+      <div id="hubBandAlertBanner" class="hidden" style="margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);color:#fcd34d;font-size:12px;line-height:1.5;"></div>
       <div id="hubDiagText" style="font-size:12px;color:var(--muted);line-height:1.6;">상태 조회 중...</div>
+      <div id="hubLogsWrap" class="hidden" style="margin-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span id="hubLogsMeta" style="font-size:11px;color:var(--muted);">최근 로그</span>
+          <div style="display:flex;gap:6px;">
+            <button id="hubLogsRefreshBtn" class="btn btn-sm">새로고침</button>
+            <button id="hubLogsCloseBtn" class="btn btn-sm">닫기</button>
+          </div>
+        </div>
+        <pre id="hubLogsPre" style="margin:0;max-height:240px;overflow:auto;padding:8px;border-radius:8px;background:#0b1120;color:#cbd5e1;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all;"></pre>
+      </div>
     </section>
   </main>
 
@@ -1577,6 +1592,22 @@
       }
     }
 
+    function renderBandSessionAlerts(alerts) {
+      const banner = $("hubBandAlertBanner");
+      if (!banner) return;
+      const list = Array.isArray(alerts) ? alerts : [];
+      if (!list.length) {
+        banner.classList.add("hidden");
+        banner.textContent = "";
+        return;
+      }
+      const summary = list
+        .map((a) => `${a.store_id === "damine" ? "다미네" : "나인티나인"} ${a.label || a.account_id} (${a.status || "미확인"})`)
+        .join(", ");
+      banner.textContent = `⚠ 밴드 로그인 점검 필요: ${summary}`;
+      banner.classList.remove("hidden");
+    }
+
     async function loadHubDiagnostics() {
       const box = $("hubDiagText");
       if (!box) return;
@@ -1588,14 +1619,93 @@
         const vaultStr = Object.entries(vaults)
           .map(([k, v]) => `${k === "damine" ? "다미네" : "나인티나인"} ${Number(v || 0).toLocaleString()}장`)
           .join(" · ");
+        const backups = d.latest_backups || {};
+        const backupStr = Object.entries(backups)
+          .map(([k, b]) => `${k === "damine" ? "다미네" : "나인티나인"} ${b.size_mb ?? "-"}MB`)
+          .join(" / ");
+        const mirrorStr = d.backup_mirror_dir ? "GDrive 미러 ON" : "로컬 백업";
         box.textContent =
           `가동 ${upStr} · 여유 공간 ${d.disk_free_gb ?? "-"}GB / ${d.disk_total_gb ?? "-"}GB` +
           ` · 썸네일 캐시 ${Number(d.thumb_cache_count || 0).toLocaleString()}건` +
-          (vaultStr ? ` · 동기화 사진: ${vaultStr}` : "");
+          (vaultStr ? ` · 동기화 사진: ${vaultStr}` : "") +
+          ` · 백업(${mirrorStr}${backupStr ? `: ${backupStr}` : ""})`;
+        renderBandSessionAlerts(d.band_session_alerts || []);
       } catch (_e) {
         box.textContent = "허브 상태 조회 대기 중...";
       }
     }
+
+    async function loadHubLogsTail() {
+      const pre = $("hubLogsPre");
+      const meta = $("hubLogsMeta");
+      if (!pre) return;
+      pre.textContent = "로그 불러오는 중...";
+      try {
+        const res = await apiFetch("/api/hub/logs/tail?lines=120");
+        const lines = Array.isArray(res.lines) ? res.lines : [];
+        if (meta) {
+          meta.textContent = res.log_file
+            ? `${res.log_file} (최근 ${lines.length}줄)`
+            : "허브 로그 파일 없음";
+        }
+        pre.textContent = lines.length ? lines.join("\n") : "(기록된 로그가 아직 없습니다)";
+        pre.scrollTop = pre.scrollHeight;
+      } catch (err) {
+        pre.textContent = `로그 조회 실패: ${err.message}`;
+      }
+    }
+
+    if ($("hubBackupRunBtn")) {
+      $("hubBackupRunBtn").onclick = async () => {
+        const btn = $("hubBackupRunBtn");
+        btn.disabled = true;
+        btn.textContent = "백업 중...";
+        try {
+          const res = await apiFetch("/api/hub/backup/run", { method: "POST", body: "{}" });
+          const stores = res.stores || {};
+          const summary = Object.entries(stores)
+            .map(([k, v]) => `${k === "damine" ? "다미네" : "나인티나인"} ${v.ok ? `${v.size_mb}MB` : "실패"}`)
+            .join(", ");
+          const mirrored = Object.values(stores).some((v) => Boolean(v && v.mirrored_to));
+          toast(res.ok ? `백업 완료 (${summary}${mirrored ? " · GDrive 미러됨" : ""})` : `백업 일부 실패 (${summary})`);
+          loadHubDiagnostics().catch(() => {});
+        } catch (err) {
+          toast(`백업 실행 실패: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "지금 백업";
+        }
+      };
+    }
+
+    if ($("hubLogsBtn")) {
+      $("hubLogsBtn").onclick = () => {
+        const wrap = $("hubLogsWrap");
+        if (!wrap) return;
+        const willOpen = wrap.classList.contains("hidden");
+        wrap.classList.toggle("hidden");
+        if (willOpen) loadHubLogsTail().catch(() => {});
+      };
+    }
+    if ($("hubLogsRefreshBtn")) {
+      $("hubLogsRefreshBtn").onclick = () => loadHubLogsTail().catch(() => {});
+    }
+    if ($("hubLogsCloseBtn")) {
+      $("hubLogsCloseBtn").onclick = () => {
+        const wrap = $("hubLogsWrap");
+        if (wrap) wrap.classList.add("hidden");
+      };
+    }
+
+    window.addEventListener("offline", () => {
+      if ($("sseDot")) $("sseDot").className = "dot err";
+      toast("네트워크 연결이 끊어졌습니다. 복구 시 자동 재연결됩니다.");
+    });
+    window.addEventListener("online", () => {
+      toast("네트워크 복구됨 · 최신 상태로 동기화합니다");
+      connectSse();
+      refreshActiveView();
+    });
 
     if ($("hubChromeCleanupBtn")) {
       $("hubChromeCleanupBtn").onclick = async () => {
@@ -1640,6 +1750,16 @@
       });
       sseSource.addEventListener("pickup_updated", () => {
         if (activeTab === "pickup") loadPickupData().catch(() => {});
+      });
+      sseSource.addEventListener("band_session_alert", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          const alerts = (msg.payload && msg.payload.alerts) || [];
+          renderBandSessionAlerts(alerts);
+        } catch (_e) {}
+      });
+      sseSource.addEventListener("hub_backup_completed", () => {
+        if (activeTab === "control") loadHubDiagnostics().catch(() => {});
       });
       sseSource.addEventListener("band_scan_progress", (ev) => {
         try {
