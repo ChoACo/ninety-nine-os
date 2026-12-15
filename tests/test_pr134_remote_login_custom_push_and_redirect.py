@@ -4,30 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from nnos.hub.auth_tokens import ROLE_ADMIN, ROLE_PICKUP, AuthPrincipal
-from nnos.hub.band_remote_login import (
-    _is_band_logged_in_url,
-    _naver_login_url,
-    _sanitize_otp,
-)
 from nnos.hub.web import load_web_asset
 from nnos.hub.web_push import HubWebPushManager
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_band_remote_login_helpers() -> None:
-    assert "mode=number" in _naver_login_url("otp")
-    assert "mode=qrcode" in _naver_login_url("qr")
-    assert _is_band_logged_in_url("https://band.us/feed") is True
-    assert _is_band_logged_in_url("https://band.us/band/12345") is True
-    assert _is_band_logged_in_url("https://auth.band.us/login_page") is False
-    assert _is_band_logged_in_url("https://nid.naver.com/nidlogin.login") is False
-    assert _sanitize_otp("1234-5678") == "12345678"
-    with pytest.raises(ValueError):
-        _sanitize_otp("1234")
 
 
 def test_custom_push_targets_specific_pickup_token_and_scopes_history(tmp_path: Path) -> None:
@@ -91,7 +72,6 @@ def test_legacy_route_preserved_and_root_redirects_to_admin() -> None:
     assert 'if path == "/api/push/send-custom":' in api_src
 
     admin_js = (REPO_ROOT / "src/nnos/hub/web/admin/app.js").read_text(encoding="utf-8")
-    assert "function openBandRemoteLoginSheet(" in admin_js
     assert 'id="customPushForm"' in admin_js
     assert "/api/push/send-custom" in admin_js
 

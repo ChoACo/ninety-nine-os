@@ -115,9 +115,6 @@ def test_list_sku_band_remote_urls_resolves_linked_and_title_fallback(tmp_path: 
 
 
 def test_cdp_devtools_active_port_fallback_and_revenue_breakdown_ui() -> None:
-    rl_src = (REPO_ROOT / "src/nnos/hub/band_remote_login.py").read_text(encoding="utf-8")
-    assert 'Path(profile_dir) / "DevToolsActivePort"' in rl_src
-
     daemon_src = (REPO_ROOT / "src/nnos/hub/daemon.py").read_text(encoding="utf-8")
     assert "fetch_and_cache_remote_image(" in daemon_src
     assert "list_sku_band_remote_urls(" in daemon_src

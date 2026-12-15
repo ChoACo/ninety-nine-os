@@ -21,7 +21,6 @@ _VERIFY_FILES = (
     "src/nnos/hub/sync_client.py",
     "src/nnos/hub/event_bus.py",
     "src/nnos/hub/embedded_bridge.py",
-    "src/nnos/hub/band_remote_login.py",
     "src/nnos/ledger/mobile_band_repo.py",
     "src/nnos/ledger/mobile_pickup_repo.py",
     "src/nnos/ledger/mobile_rotation_repo.py",
@@ -30,7 +29,7 @@ _VERIFY_FILES = (
 _VERIFY_IMPORT_SNIPPET = (
     "import nnos.hub.daemon, nnos.hub.api_server, "
     "nnos.hub.auth_tokens, nnos.hub.web_push, nnos.hub.cli, nnos.hub.self_update, "
-    "nnos.hub.event_bus, nnos.hub.embedded_bridge, nnos.hub.band_remote_login, "
+    "nnos.hub.event_bus, nnos.hub.embedded_bridge, "
     "nnos.ledger.mobile_band_repo, nnos.ledger.mobile_pickup_repo, nnos.ledger.mobile_rotation_repo"
 )
 

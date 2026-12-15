@@ -6,7 +6,6 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from nnos.hub.band_remote_login import BandRemoteLoginManager
 from nnos.ledger.dashboard_telemetry_repo import read_daily_platform_sales
 from nnos.ledger.hub_sync_repo import (
     cleanup_ghost_bunjang_sold_skus,
@@ -250,40 +249,11 @@ def test_cleanup_ghost_bunjang_sold_skus_skips_insert_when_pid_already_in_histor
     assert cnt == 1
 
 
-def test_try_click_qr_create_button_clicks_naver_green_button() -> None:
-    clicked: list[str] = []
-
-    class _FakeLocator:
-        def __init__(self, sel: str) -> None:
-            self.sel = sel
-            self.first = self
-
-        def count(self) -> int:
-            return 1 if self.sel == "button:has-text('QR 코드 만들기')" else 0
-
-        def is_visible(self, timeout: int = 500) -> bool:
-            return self.sel == "button:has-text('QR 코드 만들기')"
-
-        def click(self, timeout: int = 1500) -> None:
-            clicked.append(self.sel)
-
-    class _FakePage:
-        def locator(self, sel: str) -> _FakeLocator:
-            return _FakeLocator(sel)
-
-        def wait_for_timeout(self, ms: int) -> None:
-            return None
-
-    assert BandRemoteLoginManager._try_click_qr_create_button(_FakePage()) is True
-    assert clicked == ["button:has-text('QR 코드 만들기')"]
-
-
 def test_pr143_wiring_in_bootstrap_daemon_mission_control_and_dashboard() -> None:
     bootstrap_src = (REPO_ROOT / "src/nnos/bootstrap.py").read_text(encoding="utf-8")
     daemon_src = (REPO_ROOT / "src/nnos/hub/daemon.py").read_text(encoding="utf-8")
     mc_src = (REPO_ROOT / "src/nnos/ledger/mission_control_repo.py").read_text(encoding="utf-8")
     dash_src = (REPO_ROOT / "src/nnos/hud/views/dashboard_view.py").read_text(encoding="utf-8")
-    login_src = (REPO_ROOT / "src/nnos/hub/band_remote_login.py").read_text(encoding="utf-8")
 
     assert "deduplicate_historical_sale_records(db)" in bootstrap_src
     assert "deduplicate_historical_sale_records(_rt.db)" in daemon_src
@@ -291,4 +261,3 @@ def test_pr143_wiring_in_bootstrap_daemon_mission_control_and_dashboard() -> Non
     assert "days=captured_at.day" in mc_src
     assert "📅 날짜별 플랫폼별 판매 · 실매출 (이번 달)" in dash_src
     assert "이번 달 {total_cnt:,}건 · ₩{total_rev:,}" in dash_src
-    assert "def _try_click_qr_create_button(" in login_src

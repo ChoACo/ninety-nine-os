@@ -144,9 +144,6 @@ class HeadlessHubDaemon:
         self._thread: threading.Thread | None = None
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
-        from nnos.hub.band_remote_login import BandRemoteLoginManager
-
-        self._band_remote_login = BandRemoteLoginManager()
         self._last_backup_date: str = ""
         self._workstation_state: dict[str, Any] = {
             "last_seen_mono": 0.0,
@@ -1936,62 +1933,6 @@ class HeadlessHubDaemon:
         band_root = roots[0] / "band"
         band_root.mkdir(parents=True, exist_ok=True)
         return band_root
-
-    def _guard_remote_login_lockout(self, store_id: str, account_id: str) -> None:
-        norm_acct = str(account_id or "default").strip() or "default"
-        if norm_acct == "default" and is_damine_lockout_now(store_id):
-            raise RuntimeError(
-                "다미네 21:00 마감 락아웃 보호 시간(20:57:30~21:01:00)에는 "
-                "계정 1 원격 로그인을 실행할 수 없습니다."
-            )
-
-    def start_band_remote_login(
-        self,
-        store_id: str,
-        account_id: str,
-        *,
-        mode: str = "qr",
-    ) -> dict[str, Any]:
-        self._guard_remote_login_lockout(store_id, account_id)
-        band_root = self._resolve_store_band_root(store_id)
-        return self._band_remote_login.start_login(band_root, account_id, mode=mode)
-
-    def submit_band_remote_login_otp(
-        self,
-        store_id: str,
-        account_id: str,
-        otp_code: str,
-    ) -> dict[str, Any]:
-        self._guard_remote_login_lockout(store_id, account_id)
-        band_root = self._resolve_store_band_root(store_id)
-        res = self._band_remote_login.submit_otp(band_root, account_id, otp_code)
-        if res.get("logged_in"):
-            self._event_bus.publish(
-                "update",
-                store_id,
-                {"kind": "band_remote_login", "account_id": account_id},
-            )
-        return res
-
-    def poll_band_remote_login(
-        self,
-        store_id: str,
-        account_id: str,
-        *,
-        switch_mode: str = "",
-    ) -> dict[str, Any]:
-        self._guard_remote_login_lockout(store_id, account_id)
-        band_root = self._resolve_store_band_root(store_id)
-        res = self._band_remote_login.poll_status(
-            band_root, account_id, switch_mode=switch_mode
-        )
-        if res.get("logged_in"):
-            self._event_bus.publish(
-                "update",
-                store_id,
-                {"kind": "band_remote_login", "account_id": account_id},
-            )
-        return res
 
     def cleanup_stale_chrome(self) -> dict[str, Any]:
         """Safely close dedicated Band Chrome sessions across all mounted stores."""

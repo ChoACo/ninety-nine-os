@@ -564,30 +564,6 @@ class HubApiServer:
                     self.end_headers()
                     self.wfile.write(svg_bytes)
                     return
-                if (
-                    len(parts) == 8
-                    and parts[:2] == ["api", "stores"]
-                    and parts[3] == "band"
-                    and parts[4] == "accounts"
-                    and parts[6] == "remote-login"
-                    and parts[7] == "status"
-                ):
-                    if not self._require_admin(principal):
-                        return
-                    store_id = unquote(parts[2])
-                    account_id = unquote(parts[5])
-                    qs = parse_qs(parsed.query)
-                    switch_mode = str((qs.get("mode") or [""])[0] or "").strip()
-                    try:
-                        result = daemon.poll_band_remote_login(
-                            store_id, account_id, switch_mode=switch_mode
-                        )
-                        self._send_json(200, result)
-                    except KeyError as exc:
-                        self._send_json(404, {"error": str(exc)})
-                    except (ValueError, RuntimeError) as exc:
-                        self._send_json(400, {"error": str(exc)})
-                    return
                 if len(parts) == 4 and parts[:2] == ["api", "stores"]:
                     if not self._require_admin(principal):
                         return
@@ -931,39 +907,6 @@ class HubApiServer:
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                     return
-                if (
-                    len(parts) == 8
-                    and parts[:2] == ["api", "stores"]
-                    and parts[3] == "band"
-                    and parts[4] == "accounts"
-                    and parts[6] == "remote-login"
-                    and parts[7] in {"start", "otp"}
-                ):
-                    if not self._require_admin(principal):
-                        return
-                    store_id = unquote(parts[2])
-                    account_id = unquote(parts[5])
-                    action = parts[7]
-                    try:
-                        if action == "start":
-                            res = daemon.start_band_remote_login(
-                                store_id,
-                                account_id,
-                                mode=str(body.get("mode") or "qr"),
-                            )
-                        else:
-                            res = daemon.submit_band_remote_login_otp(
-                                store_id,
-                                account_id,
-                                str(body.get("otp_code") or ""),
-                            )
-                        self._send_json(200, res)
-                    except KeyError as exc:
-                        self._send_json(404, {"error": str(exc)})
-                    except (ValueError, RuntimeError) as exc:
-                        self._send_json(400, {"error": str(exc)})
-                    return
-
                 if (
                     len(parts) == 5
                     and parts[:2] == ["api", "stores"]

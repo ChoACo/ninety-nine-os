@@ -576,186 +576,6 @@ function updateLiveRotJob(job) {
   if (host) host.innerHTML = renderJobCardHtml(job, "🚀 밴드 예약 발행 작업");
 }
 
-function openBandRemoteLoginSheet(accountId, accountLabel) {
-  const store = state.activeStore;
-  const storeName = storeLabel(store);
-  let activeMode = "qr";
-  let pollTimer = null;
-  let pollBusy = false;
-
-  const stopPolling = () => {
-    if (pollTimer) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
-    }
-  };
-
-  const bodyHtml = `
-    <div style="display:flex;flex-direction:column;gap:12px;">
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" class="btn btn-primary" id="rlModeQrBtn">📷 네이버 QR 로그인</button>
-        <button type="button" class="btn" id="rlModeOtpBtn">🔢 일회용 번호 (폰 1대)</button>
-        <button type="button" class="btn" id="rlRefreshBtn">🔄 화면 새로고침</button>
-      </div>
-      <div id="rlStatusMsg" class="kpi-tile" style="font-size:12px;">서버 PC 백그라운드 크롬으로 네이버 QR 로그인을 여는 중...</div>
-      <div id="rlQrNumBanner" class="kpi-tile" style="display:none;align-items:center;justify-content:space-between;background:rgba(16,185,129,0.12);border-color:rgba(16,185,129,0.35);">
-        <span style="font-size:12px;font-weight:700;">네이버 앱에서 누를 확인 번호</span>
-        <strong id="rlQrNumVal" style="font-size:26px;font-weight:900;letter-spacing:0.08em;color:#10b981;font-variant-numeric:tabular-nums;">--</strong>
-      </div>
-      <div id="rlOtpBox" style="display:none;gap:6px;align-items:center;">
-        <input id="rlOtpInput" class="input" inputmode="numeric" maxlength="10" placeholder="네이버 앱 일회용 번호 8자리" style="flex:1;" />
-        <button type="button" class="btn btn-emerald" id="rlSubmitOtpBtn">로그인 실행</button>
-      </div>
-      <div style="border:1px solid rgb(var(--theme-line));border-radius:12px;overflow:hidden;background:#111;min-height:220px;display:grid;place-items:center;">
-        <img id="rlScreenImg" alt="서버 크롬 네이버 로그인 화면" style="width:100%;max-height:460px;object-fit:contain;display:none;" />
-        <span id="rlScreenPlaceholder" style="font-size:12px;color:rgb(var(--theme-muted));padding:20px;">네이버 QR 화면 불러오는 중...</span>
-      </div>
-      <div style="font-size:11px;color:rgb(var(--theme-muted));">
-        사용법: 네이버 앱 카메라로 위 QR을 찍고 화면에 뜬 2자리 확인 번호를 누르면 2~3초 안에 자동 감지되어 서버 PC 크롬 프로필에 영구 저장됩니다.
-      </div>
-    </div>
-  `;
-  sheet.open({
-    title: `🔑 ${storeName} · ${accountLabel} 원격 로그인`,
-    subtitle: `서버 PC 전용 크롬 프로필(${accountId}) 세션 저장`,
-    html: bodyHtml,
-    onMount: ({ bodyEl }) => {
-      const statusEl = bodyEl.querySelector("#rlStatusMsg");
-      const qrNumBanner = bodyEl.querySelector("#rlQrNumBanner");
-      const qrNumVal = bodyEl.querySelector("#rlQrNumVal");
-      const imgEl = bodyEl.querySelector("#rlScreenImg");
-      const phEl = bodyEl.querySelector("#rlScreenPlaceholder");
-      const otpBox = bodyEl.querySelector("#rlOtpBox");
-      const otpInput = bodyEl.querySelector("#rlOtpInput");
-      const submitBtn = bodyEl.querySelector("#rlSubmitOtpBtn");
-      const modeOtpBtn = bodyEl.querySelector("#rlModeOtpBtn");
-      const modeQrBtn = bodyEl.querySelector("#rlModeQrBtn");
-      const refreshBtn = bodyEl.querySelector("#rlRefreshBtn");
-
-      let actionBusy = false;
-      const setButtonsDisabled = (flag) => {
-        actionBusy = flag;
-        if (modeQrBtn) modeQrBtn.disabled = flag;
-        if (modeOtpBtn) modeOtpBtn.disabled = flag;
-        if (refreshBtn) refreshBtn.disabled = flag;
-      };
-
-      const applyResult = (res) => {
-        if (res && res.busy) return;
-        if (statusEl) {
-          statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "자동 감지 중"}</span> ${escapeHtml(res.message || "")}`;
-        }
-        if (qrNumBanner && qrNumVal) {
-          if (res.qr_number && !res.logged_in) {
-            qrNumVal.textContent = String(res.qr_number);
-            qrNumBanner.style.display = "flex";
-          } else {
-            qrNumBanner.style.display = "none";
-          }
-        }
-        if (res.screenshot_data_url && imgEl && phEl) {
-          imgEl.src = res.screenshot_data_url;
-          imgEl.style.display = "block";
-          phEl.style.display = "none";
-        }
-        if (res.logged_in) {
-          stopPolling();
-          showToast(toastHost, `${accountLabel} 원격 로그인 완료! 세션이 저장되었습니다.`);
-          void renderBandView();
-        }
-      };
-
-      const startAutoPoll = () => {
-        stopPolling();
-        pollTimer = window.setInterval(async () => {
-          if (!document.body.contains(bodyEl)) {
-            stopPolling();
-            return;
-          }
-          if (pollBusy || actionBusy || activeMode !== "qr") return;
-          pollBusy = true;
-          try {
-            const res = await client.apiFetch(
-              `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
-            );
-            applyResult(res);
-          } catch {
-            // Keep polling quietly on transient hiccups.
-          } finally {
-            pollBusy = false;
-          }
-        }, 2500);
-      };
-
-      const runStart = async (mode) => {
-        if (actionBusy) return;
-        setButtonsDisabled(true);
-        activeMode = mode;
-        stopPolling();
-        if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
-        if (qrNumBanner) qrNumBanner.style.display = "none";
-        modeOtpBtn?.classList.toggle("btn-primary", mode === "otp");
-        modeQrBtn?.classList.toggle("btn-primary", mode === "qr");
-        if (statusEl) statusEl.textContent = "서버 PC 크롬 연결 중...";
-        try {
-          const res = await client.apiFetch(
-            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/start`,
-            { method: "POST", body: JSON.stringify({ mode }) },
-          );
-          applyResult(res);
-          if (mode === "qr" && !res.logged_in) {
-            startAutoPoll();
-          }
-        } catch (err) {
-          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-        } finally {
-          setButtonsDisabled(false);
-        }
-      };
-
-      modeQrBtn?.addEventListener("click", () => void runStart("qr"));
-      modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
-      refreshBtn?.addEventListener("click", async () => {
-        if (actionBusy) return;
-        setButtonsDisabled(true);
-        if (statusEl) statusEl.textContent = "화면 새로고침 중...";
-        try {
-          const res = await client.apiFetch(
-            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
-          );
-          applyResult(res);
-        } catch (err) {
-          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-        } finally {
-          setButtonsDisabled(false);
-        }
-      });
-      submitBtn?.addEventListener("click", async () => {
-        const code = String(otpInput?.value || "").trim();
-        if (!code) {
-          showToast(toastHost, "일회용 번호 8자리를 입력하세요.");
-          return;
-        }
-        submitBtn.disabled = true;
-        if (statusEl) statusEl.textContent = "일회용 번호 제출 및 세션 확인 중...";
-        try {
-          const res = await client.apiFetch(
-            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/otp`,
-            { method: "POST", body: JSON.stringify({ otp_code: code }) },
-          );
-          applyResult(res);
-        } catch (err) {
-          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-        } finally {
-          submitBtn.disabled = false;
-        }
-      });
-
-      void runStart(activeMode);
-    },
-  });
-}
-
 function openBandDetailSheet(p) {
   if (!p) return;
   const urls = photoOrigUrls(p, client);
@@ -853,10 +673,7 @@ async function renderBandView() {
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center;">
         ${accts
           .map(
-            (a) => `<div style="display:inline-flex;align-items:center;gap:4px;">
-              <span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>
-              <button type="button" class="btn band-remote-login-btn" data-acct="${escapeHtml(a.account_id || "default")}" data-label="${escapeHtml(a.label || a.account_id || "계정")}" style="padding:3px 8px;font-size:11px;">🔑 로그인</button>
-            </div>`,
+            (a) => `<span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>`,
           )
           .join("")}
       </div>
@@ -935,12 +752,6 @@ async function renderBandView() {
     hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
     showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
   };
-  host.querySelectorAll(".band-remote-login-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      openBandRemoteLoginSheet(btn.dataset.acct || "default", btn.dataset.label || "밴드 계정");
-    });
-  });
-
   document.getElementById("bandScanQuickBtn")?.addEventListener("click", () => void triggerScan("incremental", 3));
   document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));
 }

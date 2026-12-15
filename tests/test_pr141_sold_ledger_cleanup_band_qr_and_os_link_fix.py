@@ -7,11 +7,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from nnos.hub.band_remote_login import (
-    BandRemoteLoginManager,
-    _is_band_logged_in_page,
-    _is_band_logged_in_url,
-)
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.ledger.hub_sync_repo import cleanup_ghost_bunjang_sold_skus
 
@@ -167,82 +162,6 @@ def test_cleanup_ghost_bunjang_sold_skus_migrates_only_ghosts(tmp_path: Path) ->
         assert hist[0]["remote_listing_id"] == "428662400"
         assert hist[0]["sold_price_krw"] == 30000
         assert hist[0]["sold_month"] == 10
-
-
-def test_band_remote_login_strict_detection_and_qr_link_click() -> None:
-    # Unauthenticated Band landing pages MUST NOT pass as logged in
-    assert _is_band_logged_in_url("https://band.us/") is False
-    assert _is_band_logged_in_url("https://www.band.us/home") is False
-    assert _is_band_logged_in_url("https://band.us/discover") is False
-    assert _is_band_logged_in_url("https://auth.band.us/login_page") is False
-    assert _is_band_logged_in_url("https://nid.naver.com/oauth2.0/authorize") is False
-    assert _is_band_logged_in_url("https://band.us/feed") is True
-    assert _is_band_logged_in_url("https://www.band.us/band/72376285/post") is True
-
-    class _FakeLoc:
-        def __init__(self, visible: bool, clicks: list[str], sel: str) -> None:
-            self._visible = visible
-            self._clicks = clicks
-            self._sel = sel
-            self.first = self
-
-        def count(self) -> int:
-            return 1 if self._visible else 0
-
-        def is_visible(self, timeout: int = 0) -> bool:
-            return self._visible
-
-        def click(self, timeout: int = 0) -> None:
-            self._clicks.append(self._sel)
-
-    class _FakePage:
-        def __init__(
-            self,
-            url: str,
-            *,
-            visible_selectors: set[str] | None = None,
-            cookies: list[dict[str, str]] | None = None,
-        ) -> None:
-            self.url = url
-            self._visible = visible_selectors or set()
-            self.clicks: list[str] = []
-            self.context = SimpleNamespace(cookies=lambda: cookies or [])
-
-        def locator(self, sel: str) -> _FakeLoc:
-            return _FakeLoc(sel in self._visible, self.clicks, sel)
-
-        def wait_for_timeout(self, _ms: int) -> None:
-            pass
-
-    # Page at /feed with visible login button -> NOT logged in
-    p_wall = _FakePage(
-        "https://band.us/feed",
-        visible_selectors={"button:has-text('로그인')"},
-        cookies=[{"name": "NID_AUT", "value": "x"}],
-    )
-    assert _is_band_logged_in_page(p_wall) is False
-
-    # Page at /feed with no auth cookies -> NOT logged in
-    p_nocookie = _FakePage(
-        "https://band.us/feed",
-        cookies=[{"name": "_ga", "value": "1"}],
-    )
-    assert _is_band_logged_in_page(p_nocookie) is False
-
-    # Page at /feed with real NID_AUT cookie & no login CTA -> logged in!
-    p_ok = _FakePage(
-        "https://band.us/feed",
-        cookies=[{"name": "NID_AUT", "value": "valid"}],
-    )
-    assert _is_band_logged_in_page(p_ok) is True
-
-    # Mobile Naver OAuth page with 'QR 코드 로그인 >' link -> clicked!
-    p_qr = _FakePage(
-        "https://nid.naver.com/oauth2.0/authorize",
-        visible_selectors={"a:has-text('QR 코드 로그인')"},
-    )
-    BandRemoteLoginManager._ensure_naver_tab(p_qr, "qr")
-    assert "a:has-text('QR 코드 로그인')" in p_qr.clicks
 
 
 def test_workstation_persistent_sse_keeps_os_connected(tmp_path: Path) -> None:
