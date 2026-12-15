@@ -124,6 +124,19 @@ class RemoteHubSyncClient:
             body=sku_payload,
         )
 
+    def check_missing_media(self, store_id: str, filenames: list[str]) -> list[str]:
+        """Ask the 24/7 Hub which filenames are missing from its store media_vault."""
+        if not filenames:
+            return []
+        enc_store = quote(store_id, safe="")
+        res = self._request_json(
+            "POST",
+            f"/api/stores/{enc_store}/sync/media-check",
+            body={"filenames": list(filenames)},
+        )
+        missing = res.get("missing")
+        return [str(x) for x in missing] if isinstance(missing, list) else []
+
     def push_media_file(
         self,
         store_id: str,
@@ -135,23 +148,27 @@ class RemoteHubSyncClient:
         media_role: str = "STUDIO_SHADOW",
         is_primary: bool = True,
         media_id: str = "",
+        target_folder: str = "",
     ) -> dict[str, Any]:
         path = Path(file_path)
         raw_bytes = path.read_bytes()
         enc_store = quote(store_id, safe="")
+        body: dict[str, Any] = {
+            "sku_id": sku_id,
+            "filename": path.name,
+            "content_b64": base64.b64encode(raw_bytes).decode("ascii"),
+            "sort_order": int(sort_order),
+            "shot_type": shot_type,
+            "media_role": media_role,
+            "is_primary": bool(is_primary),
+            "media_id": media_id,
+        }
+        if target_folder:
+            body["target_folder"] = str(target_folder)
         return self._request_json(
             "POST",
             f"/api/stores/{enc_store}/sync/media-upload",
-            body={
-                "sku_id": sku_id,
-                "filename": path.name,
-                "content_b64": base64.b64encode(raw_bytes).decode("ascii"),
-                "sort_order": int(sort_order),
-                "shot_type": shot_type,
-                "media_role": media_role,
-                "is_primary": bool(is_primary),
-                "media_id": media_id,
-            },
+            body=body,
         )
 
     def pull_delta(
@@ -302,23 +319,67 @@ class WorkstationSyncCoordinator:
         *,
         store_dbs: dict[str, Any] | None = None,
         push_interval_sec: float = 2.5,
+        state_path: Path | str | None = None,
+        backfill_batch_size: int = 6,
         on_remote_change: Callable[[str, str, dict[str, Any]], None] | None = None,
         on_status_change: Callable[[bool, str], None] | None = None,
     ) -> None:
         self._client = client
         self._lock = threading.RLock()
         self._store_dbs: dict[str, Any] = dict(store_dbs or {})
+        self._state_path: Path | None = Path(state_path) if state_path else None
         now_iso = kst_now().isoformat()
         self._push_cursors: dict[str, str] = {sid: now_iso for sid in self._store_dbs}
         self._pull_cursors: dict[str, str] = {sid: "" for sid in self._store_dbs}
         self._pulled_sku_stamps: dict[tuple[str, str], str] = {}
         self._pushed_media_ids: set[str] = set()
+        self._backfill_queues: dict[str, list[tuple[str, Path]]] = {}
+        self._backfill_scanned: set[str] = set()
+        self._backfill_batch_size = max(1, int(backfill_batch_size))
         self._push_interval_sec = max(0.5, float(push_interval_sec))
         self._on_remote_change = on_remote_change
         self._on_status_change = on_status_change
         self._sse_bridge: RemoteHubSseBridge | None = None
         self._stop = threading.Event()
         self._push_thread: threading.Thread | None = None
+        self._load_persisted_cursors()
+
+    def _load_persisted_cursors(self) -> None:
+        if self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        saved_push = raw.get("push_cursors")
+        if isinstance(saved_push, dict):
+            for sid, ts in saved_push.items():
+                if sid in self._push_cursors and isinstance(ts, str) and ts.strip():
+                    self._push_cursors[sid] = ts.strip()
+        saved_pull = raw.get("pull_cursors")
+        if isinstance(saved_pull, dict):
+            for sid, ts in saved_pull.items():
+                if sid in self._pull_cursors and isinstance(ts, str) and ts.strip():
+                    self._pull_cursors[sid] = ts.strip()
+
+    def _save_persisted_cursors(self) -> None:
+        if self._state_path is None:
+            return
+        with self._lock:
+            payload = {
+                "push_cursors": dict(self._push_cursors),
+                "pull_cursors": dict(self._pull_cursors),
+                "saved_at": kst_now().isoformat(),
+            }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except OSError:
+            pass
 
     @property
     def client(self) -> RemoteHubSyncClient:
@@ -473,7 +534,94 @@ class WorkstationSyncCoordinator:
         if max_ts and max_ts != since:
             with self._lock:
                 self._push_cursors[store_id] = max_ts
+            self._save_persisted_cursors()
         return {"skus": pushed_skus, "media": pushed_media}
+
+    def _scan_store_missing_media(self, store_id: str) -> int:
+        """Discover local sku_media files missing on the 24/7 Hub (newest SKUs first)."""
+        with self._lock:
+            db = self._store_dbs.get(store_id)
+        if db is None:
+            return 0
+        rows: list[tuple[str, str]] = []
+        try:
+            with db.read_connection() as conn:
+                for row in conn.execute(
+                    "SELECT sku_id, original_path, studio_path FROM sku_media "
+                    "ORDER BY created_at DESC;"
+                ).fetchall():
+                    sku_id = str(row["sku_id"] or "").strip()
+                    for col in ("original_path", "studio_path"):
+                        raw = str(row[col] or "").strip()
+                        if raw:
+                            rows.append((sku_id, raw))
+        except Exception as exc:
+            logger.debug("Media backfill DB scan skipped for %s: %s", store_id, exc)
+            return 0
+
+        by_name: dict[str, tuple[str, Path]] = {}
+        ordered_names: list[str] = []
+        for sku_id, raw in rows:
+            p = Path(raw)
+            if not p.is_file():
+                continue
+            fname = p.name
+            key = fname.lower()
+            if key not in by_name:
+                by_name[key] = (sku_id, p)
+                ordered_names.append(fname)
+
+        missing_items: list[tuple[str, Path]] = []
+        for i in range(0, len(ordered_names), 1000):
+            if self._stop.is_set():
+                break
+            chunk = ordered_names[i : i + 1000]
+            missing_names = self._client.check_missing_media(store_id, chunk)
+            for fname in missing_names:
+                hit = by_name.get(fname.lower())
+                if hit is not None:
+                    missing_items.append(hit)
+
+        with self._lock:
+            self._backfill_queues[store_id] = missing_items
+            self._backfill_scanned.add(store_id)
+        return len(missing_items)
+
+    def backfill_media_batch(
+        self, store_id: str, *, max_files: int | None = None
+    ) -> tuple[int, int]:
+        """Upload up to ``max_files`` missing media_vault files; return (uploaded, remaining)."""
+        with self._lock:
+            scanned = store_id in self._backfill_scanned
+        if not scanned:
+            self._scan_store_missing_media(store_id)
+
+        limit = max(1, int(max_files or self._backfill_batch_size))
+        uploaded = 0
+        while uploaded < limit and not self._stop.is_set():
+            with self._lock:
+                queue = self._backfill_queues.get(store_id)
+                if not queue:
+                    return uploaded, 0
+                sku_id, file_path = queue.pop(0)
+            if not file_path.is_file():
+                continue
+            try:
+                self._client.push_media_file(
+                    store_id,
+                    sku_id=sku_id,
+                    file_path=file_path,
+                    target_folder="media_vault",
+                )
+                uploaded += 1
+            except Exception as exc:
+                logger.debug("Media backfill upload failed (%s): %s", file_path.name, exc)
+                with self._lock:
+                    self._backfill_queues.setdefault(store_id, []).append((sku_id, file_path))
+                break
+        with self._lock:
+            remaining = len(self._backfill_queues.get(store_id) or ())
+        return uploaded, remaining
 
     def sync_all_now(self) -> dict[str, dict[str, Any]]:
         """Run one immediate bidirectional Pull + Push pass for every registered store."""
@@ -487,6 +635,7 @@ class WorkstationSyncCoordinator:
                 "pulled": pull_res.get("applied", {}),
                 "pushed": push_res,
             }
+        self._save_persisted_cursors()
         self._emit_status(True, "실시간 동기화 중")
         return summary
 
@@ -503,16 +652,22 @@ class WorkstationSyncCoordinator:
             with self._lock:
                 store_ids = tuple(self._store_dbs.keys())
             had_error = False
+            total_remaining = 0
             for sid in store_ids:
                 if self._stop.is_set():
                     break
                 try:
                     self.push_store_once(sid)
+                    _, rem = self.backfill_media_batch(sid)
+                    total_remaining += rem
                 except Exception as exc:
                     had_error = True
                     logger.debug("Outbound push failed for %s: %s", sid, exc)
             if not had_error:
-                self._emit_status(True, "실시간 동기화 중")
+                if total_remaining > 0:
+                    self._emit_status(True, f"사진 자동 동기화 중 ({total_remaining}건 남음)")
+                else:
+                    self._emit_status(True, "실시간 동기화 중")
             self._stop.wait(self._push_interval_sec)
 
 

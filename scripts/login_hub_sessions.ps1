@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$DataRoot = "C:\OS\data",
     [string]$DamineRoot = "C:\OS\data_damine"
 )

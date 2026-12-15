@@ -1714,6 +1714,7 @@ class MultiStoreShellWindow(QMainWindow):
         master_win = self.ninety_nine_window or next(iter(self.store_windows.values()), None)
         store_secrets = getattr(master_win, "secure_store", None) if master_win else None
         if store_secrets is None or store_secrets.get("remote_hub_enabled") != "true":
+            self._sync_local_clockwork_delegation(False)
             self._broadcast_remote_hub_status(False, "사용 안 함")
             return
 
@@ -1733,17 +1734,45 @@ class MultiStoreShellWindow(QMainWindow):
             db = getattr(rt, "db", None) if rt is not None else None
             if db is not None:
                 store_dbs[pid] = db
+        state_path = self.master_storage.app_root / "security" / "hub_sync_state.json"
         client = RemoteHubSyncClient(url, token, timeout_sec=15.0)
         coordinator = WorkstationSyncCoordinator(
             client,
             store_dbs=store_dbs,
+            state_path=state_path,
             on_remote_change=self._on_remote_hub_event,
             on_status_change=lambda ok, msg: QTimer.singleShot(
                 0, lambda: self._broadcast_remote_hub_status(ok, msg)
             ),
         )
         self._remote_hub_coordinator = coordinator
+        self._sync_local_clockwork_delegation(True)
         coordinator.start(initial_pull=True)
+
+    def _sync_local_clockwork_delegation(self, delegated: bool) -> None:
+        """Pause Main PC local Clockwork when 24/7 Laptop Hub owns background automation."""
+        for win in self.store_windows.values():
+            engine = getattr(win, "_clockwork_engine", None)
+            if engine is None:
+                continue
+            if delegated:
+                pause_fn = getattr(engine, "pause", None)
+                if callable(pause_fn):
+                    pause_fn()
+                else:
+                    engine._paused = True
+                win._clockwork_status_text = "원격 노트북 서버 전담 중"
+            else:
+                resume_fn = getattr(engine, "resume", None)
+                if callable(resume_fn):
+                    resume_fn()
+                else:
+                    engine._paused = False
+                if getattr(win, "_clockwork_status_text", "") == "원격 노트북 서버 전담 중":
+                    win._clockwork_status_text = ""
+            sync_fn = getattr(win, "_sync_clockwork_dashboard_gauge", None)
+            if callable(sync_fn):
+                sync_fn()
 
     def _on_remote_hub_event(
         self,

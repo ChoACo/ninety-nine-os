@@ -29,6 +29,7 @@ from nnos.channels.band.shell_band.band_sold_scanner import (
     POST_COUNT_VIEW_SELECTOR,
     canonicalize_post_url,
 )
+from nnos.config.paths import default_app_root
 from nnos.domain.entities import KST, Sku, kst_now
 from nnos.gpu.visual_embedder import LocalSiglipVisualEmbedder
 from nnos.intelligence.brand_aliases import BRAND_ALIAS_TABLE, normalize_brand_key
@@ -40,7 +41,7 @@ from nnos.ledger.connection import LedgerDatabase
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_THUMB_ROOT = Path(r"D:\OS\data\band_learning_thumbs")
+DEFAULT_THUMB_ROOT = default_app_root() / "band_learning_thumbs"
 _LEADER_BID_PATTERN = re.compile(r"@[^\s@]+\s+(\d{1,3})(?!\d)")
 _SOLD_KEYWORDS = (
     "판매완료",

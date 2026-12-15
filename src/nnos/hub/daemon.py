@@ -1159,6 +1159,46 @@ class HeadlessHubDaemon:
         self._event_bus.publish("ledger_changed", store_id, event_payload)
         return event_payload
 
+    def sync_check_missing_media(
+        self,
+        store_id: str,
+        filenames: list[str],
+    ) -> dict[str, Any]:
+        """Return filenames from ``filenames`` that do not yet exist in store media_vault."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        roots = self._resolve_media_roots(runtime)
+        existing: set[str] = set()
+        for root in roots:
+            vault_dir = root / "media_vault"
+            if vault_dir.is_dir():
+                try:
+                    for entry in vault_dir.iterdir():
+                        if entry.is_file():
+                            existing.add(entry.name.lower())
+                except OSError:
+                    pass
+        missing: list[str] = []
+        seen: set[str] = set()
+        for raw in filenames[:5000]:
+            fname = Path(str(raw or "").replace("\\", "/")).name.strip()
+            if not fname or Path(fname).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+                continue
+            key = fname.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key not in existing:
+                missing.append(fname)
+        return {
+            "store_id": store_id,
+            "missing": missing,
+            "missing_count": len(missing),
+            "existing_count": len(seen) - len(missing),
+        }
+
     def sync_upload_media(
         self,
         store_id: str,
@@ -1171,6 +1211,7 @@ class HeadlessHubDaemon:
         media_role: str = "STUDIO_SHADOW",
         is_primary: bool = True,
         media_id: str = "",
+        target_folder: str = "",
     ) -> dict[str, Any]:
         """Store an uploaded photo from Main PC under store root and register in sku_media."""
         with self._lock:
@@ -1191,25 +1232,41 @@ class HeadlessHubDaemon:
         roots = self._resolve_media_roots(runtime)
         if not roots:
             raise RuntimeError("No writable store data root configured")
-        dest_dir = roots[0] / "synced_media" / clean_sku
-        dest_dir.mkdir(parents=True, exist_ok=True)
         sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(orig_name).stem)[:40] or "img"
-        dest_file = dest_dir / f"{safe_stem}_{sha256_hex[:10]}{ext}"
-        dest_file.write_bytes(raw_bytes)
+        norm_folder = str(target_folder or "").strip().lower()
+        if norm_folder == "media_vault":
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", orig_name)
+            dest_dir = roots[0] / "media_vault"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = dest_dir / safe_name
+            if not dest_file.is_file():
+                dest_file.write_bytes(raw_bytes)
+            reg = {
+                "sku_id": str(sku_id).strip(),
+                "media_id": str(media_id or "").strip() or safe_name,
+                "file_path": str(dest_file),
+                "sha256_hex": sha256_hex,
+                "backfilled": True,
+            }
+        else:
+            dest_dir = roots[0] / "synced_media" / clean_sku
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(orig_name).stem)[:40] or "img"
+            dest_file = dest_dir / f"{safe_stem}_{sha256_hex[:10]}{ext}"
+            dest_file.write_bytes(raw_bytes)
 
-        mid = str(media_id or "").strip() or f"sync-{uuid.uuid4().hex[:16]}"
-        reg = register_synced_media(
-            runtime.db,
-            sku_id=str(sku_id).strip(),
-            media_id=mid,
-            file_path=str(dest_file),
-            sha256_hex=sha256_hex,
-            sort_order=sort_order,
-            shot_type=shot_type,
-            media_role=media_role,
-            is_primary=is_primary,
-        )
+            mid = str(media_id or "").strip() or f"sync-{uuid.uuid4().hex[:16]}"
+            reg = register_synced_media(
+                runtime.db,
+                sku_id=str(sku_id).strip(),
+                media_id=mid,
+                file_path=str(dest_file),
+                sha256_hex=sha256_hex,
+                sort_order=sort_order,
+                shot_type=shot_type,
+                media_role=media_role,
+                is_primary=is_primary,
+            )
         event_payload = {"store_id": store_id, **reg}
         self._event_bus.publish("media_synced", store_id, event_payload)
         self._event_bus.publish("ledger_changed", store_id, event_payload)

@@ -531,6 +531,25 @@ class HubApiServer:
                 if (
                     len(parts) == 5
                     and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "media-check"]
+                ):
+                    store_id = unquote(parts[2])
+                    raw_names = body.get("filenames")
+                    filenames = [str(x) for x in raw_names] if isinstance(raw_names, list) else []
+                    try:
+                        self._send_json(
+                            200,
+                            daemon.sync_check_missing_media(store_id, filenames),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["sync", "media-upload"]
                 ):
                     store_id = unquote(parts[2])
@@ -545,6 +564,7 @@ class HubApiServer:
                             media_role=str(body.get("media_role") or "STUDIO_SHADOW"),
                             is_primary=bool(body.get("is_primary", True)),
                             media_id=str(body.get("media_id") or ""),
+                            target_folder=str(body.get("target_folder") or ""),
                         )
                         self._send_json(200, result)
                     except KeyError as exc:
