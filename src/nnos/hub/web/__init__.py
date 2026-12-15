@@ -13,6 +13,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/legacy": ("index.html", "text/html; charset=utf-8"),
     # v3 Modular Role-Separated Web Apps
     "/admin": ("admin/index.html", "text/html; charset=utf-8"),
+    "/admin/remote-login": ("admin/remote_login.html", "text/html; charset=utf-8"),
     "/admin/index.html": ("admin/index.html", "text/html; charset=utf-8"),
     "/admin/app.js": ("admin/app.js", "application/javascript; charset=utf-8"),
     "/admin/admin.css": ("admin/admin.css", "text/css; charset=utf-8"),

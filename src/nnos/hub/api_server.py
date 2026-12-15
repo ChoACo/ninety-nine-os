@@ -761,6 +761,41 @@ class HubApiServer:
                         },
                     )
                     return
+                if path == "/api/hub/remote-login/status":
+                    if not self._require_admin(principal):
+                        return
+                    self._send_json(200, daemon.get_remote_login_status())
+                    return
+                if (
+                    path.startswith("/api/hub/remote-login/")
+                    and path.endswith("/frame")
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    rparts = [p for p in path.split("/") if p]
+                    if len(rparts) == 5 and rparts[:3] == ["api", "hub", "remote-login"]:
+                        sid = unquote(rparts[3])
+                        try:
+                            frame = daemon.capture_remote_login_frame(sid)
+                            jpeg = frame["jpeg"]
+                            self.send_response(200)
+                            self.send_header("Content-Type", "image/jpeg")
+                            self.send_header("Cache-Control", "no-store")
+                            page_url_hdr = (
+                                str(frame.get("url") or "")
+                                .encode("ascii", "ignore")
+                                .decode("ascii")
+                            )
+                            self.send_header("X-Page-Url", page_url_hdr)
+                            self.send_header("Content-Length", str(len(jpeg)))
+                            self._send_security_headers()
+                            self.end_headers()
+                            self.wfile.write(jpeg)
+                        except KeyError as exc:
+                            self._send_json(404, {"error": str(exc)})
+                        except Exception as exc:
+                            self._send_json(500, {"error": str(exc)})
+                        return
                 if path == "/api/hub/sessions/health":
                     if not self._require_admin(principal):
                         return
@@ -1903,6 +1938,53 @@ class HubApiServer:
                         self._send_json(404, {"error": str(exc)})
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/hub/remote-login/start":
+                    if not self._require_admin(principal):
+                        return
+                    try:
+                        res = daemon.start_remote_login(
+                            str(body.get("store_id") or "ninety_nine"),
+                            str(body.get("channel") or "band"),
+                            str(body.get("account_id") or "default"),
+                        )
+                        self._send_json(200, res)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "hub", "remote-login"]
+                    and parts[4] in {"input", "stop"}
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    sid = unquote(parts[3])
+                    action_ep = parts[4]
+                    try:
+                        if action_ep == "stop":
+                            self._send_json(200, daemon.stop_remote_login(sid))
+                        else:
+                            self._send_json(
+                                200,
+                                daemon.dispatch_remote_login_input(
+                                    sid,
+                                    str(body.get("action") or ""),
+                                    body,
+                                ),
+                            )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
                     return
 
                 if path == "/api/hub/sessions/watchdog":

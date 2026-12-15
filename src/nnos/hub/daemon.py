@@ -162,6 +162,7 @@ class HeadlessHubDaemon:
         self._session_watchdog_last_alert_mono: float = 0.0
         self._session_watchdog_last_alert_key: str = ""
         self._session_watchdog_snapshot: dict[str, Any] = {}
+        self._remote_login_manager: Any = None
         self._workstation_state: dict[str, Any] = {
             "last_seen_mono": 0.0,
             "last_seen_at": "",
@@ -3715,6 +3716,42 @@ class HeadlessHubDaemon:
             self._session_watchdog_last_alert_key = ""
 
         return snapshot
+
+    def _get_remote_login_manager(self) -> Any:
+        if self._remote_login_manager is None:
+            from nnos.hub.remote_login_bridge import RemoteChromeLoginManager
+
+            self._remote_login_manager = RemoteChromeLoginManager(self)
+        return self._remote_login_manager
+
+    def start_remote_login(
+        self,
+        store_id: str,
+        channel: str,
+        account_id: str = "default",
+    ) -> dict[str, Any]:
+        return self._get_remote_login_manager().start_session(
+            store_id, channel, account_id
+        )
+
+    def capture_remote_login_frame(self, session_id: str) -> dict[str, Any]:
+        return self._get_remote_login_manager().capture_frame(session_id)
+
+    def dispatch_remote_login_input(
+        self,
+        session_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._get_remote_login_manager().dispatch_input(
+            session_id, action, payload or {}
+        )
+
+    def stop_remote_login(self, session_id: str) -> dict[str, Any]:
+        return self._get_remote_login_manager().stop_session(session_id)
+
+    def get_remote_login_status(self) -> dict[str, Any]:
+        return self._get_remote_login_manager().status()
 
     def _maybe_run_channel_session_watchdog(self) -> bool:
         """Run 1-hour channel session health check + Damine permission pin-tab keepalive."""

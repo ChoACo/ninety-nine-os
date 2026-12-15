@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import threading
+import webbrowser
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QImage, QPixmap
@@ -813,8 +816,65 @@ class SettingsView(QWidget):
         except Exception:
             return "연결 안 됨"
 
+    def _remote_hub_credentials(self) -> tuple[str, str] | None:
+        if self._secure_store.get("remote_hub_enabled") != "true":
+            return None
+        url = str(self._secure_store.get("remote_hub_url") or "").strip().rstrip("/")
+        token = str(self._secure_store.get("remote_hub_token") or "").strip()
+        if not url or not token:
+            return None
+        return url, token
+
+    def _fetch_remote_login_statuses(
+        self, hub_url: str, hub_token: str
+    ) -> dict[tuple[str, str], str] | None:
+        req = Request(
+            f"{hub_url}/api/hub/sessions/health",
+            headers={"Authorization": f"Bearer {hub_token}"},
+            method="GET",
+        )
+        try:
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(sessions, list):
+            return None
+        out: dict[tuple[str, str], str] = {}
+        for item in sessions:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("store_id") or "") != str(self._store_id or ""):
+                continue
+            ch = str(item.get("channel") or "")
+            acc = str(item.get("account_id") or "default")
+            if item.get("busy"):
+                txt = "서버 작업 중 (로그인 유지)"
+            elif item.get("logged_in"):
+                txt = "서버 로그인됨"
+                if "permission_tab_ready" in item:
+                    perm_txt = (
+                        " · 마감탭 정상"
+                        if item.get("permission_tab_ready")
+                        else " · 마감탭 복구대기"
+                    )
+                    txt += perm_txt
+            else:
+                txt = "서버 로그인 필요"
+            out[(ch, acc)] = txt
+        return out or None
+
     def collect_login_statuses(self) -> dict[tuple[str, str], str]:
-        """Query all channel login statuses (safe to run on a worker thread)."""
+        """Query all channel login statuses (Server PC Hub first when remote hub is enabled)."""
+        creds = self._remote_hub_credentials()
+        if creds is not None:
+            remote = self._fetch_remote_login_statuses(creds[0], creds[1])
+            if remote is not None:
+                return {
+                    (channel, account): remote.get((channel, account), "서버 상태 미확인")
+                    for channel, account, _label in _CHANNELS
+                }
         return {
             (channel, account): self._initial_login_status(channel, account)
             for channel, account, _label in _CHANNELS
@@ -879,6 +939,45 @@ class SettingsView(QWidget):
 
     def _login(self, channel: str, account: str) -> None:
         status = self.login_status[(channel, account)]
+        creds = self._remote_hub_credentials()
+        if creds is not None:
+            hub_url, hub_token = creds
+            status.setText("서버 PC 원격 Chrome 로그인 연결 중…")
+            try:
+                payload = json.dumps(
+                    {
+                        "store_id": self._store_id,
+                        "channel": channel,
+                        "account_id": account,
+                    }
+                ).encode("utf-8")
+                req = Request(
+                    f"{hub_url}/api/hub/remote-login/start",
+                    data=payload,
+                    headers={
+                        "Authorization": f"Bearer {hub_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urlopen(req, timeout=25) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                sid = str(res.get("session_id") or "").strip()
+                viewer_url = (
+                    f"{hub_url}/admin/remote-login"
+                    f"?session_id={quote(sid, safe='')}&token={quote(hub_token, safe='')}"
+                )
+                webbrowser.open(viewer_url)
+                status.setText("서버 원격 로그인 창 열림 (브라우저에서 로그인 후 완료 클릭)")
+                self.status_message.emit(
+                    f"서버 원격 로그인 시작: {self._store_id}/{channel}/{account}"
+                )
+                return
+            except Exception as exc:
+                status.setText(f"서버 원격 로그인 실패: {exc}")
+                self.status_message.emit(status.text())
+                return
+
         status.setText("Chrome 로그인 창 여는 중…")
         if self._login_command is None:
             status.setText("로그인 서비스가 연결되지 않았습니다.")
