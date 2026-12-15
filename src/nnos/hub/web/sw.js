@@ -1,0 +1,143 @@
+/**
+ * Ninety-Nine OS v3 Service Worker (PR-125 Step 4)
+ * - App-shell static asset caching (stale-while-revalidate)
+ * - LRU thumbnail image cache (max 180 entries)
+ * - Lock-screen Web Push notifications & click-to-focus routing
+ */
+
+const SHELL_CACHE = "nnos-shell-v3";
+const MEDIA_CACHE = "nnos-media-v3";
+const MAX_MEDIA_ENTRIES = 180;
+
+const SHELL_ASSETS = [
+  "/shared/tokens.css",
+  "/shared/layout.css",
+  "/shared/theme.js",
+  "/shared/api.js",
+  "/shared/hud.js",
+  "/shared/lightbox.js",
+  "/shared/pwa.js",
+  "/icons/admin-192.png",
+  "/icons/pickup-192.png",
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(SHELL_CACHE)
+      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((names) =>
+        Promise.all(
+          names
+            .filter((n) => n.startsWith("nnos-") && n !== SHELL_CACHE && n !== MEDIA_CACHE)
+            .map((n) => caches.delete(n)),
+        ),
+      )
+      .then(() => self.clients.claim()),
+  );
+});
+
+async function trimCache(cache, maxEntries) {
+  const keys = await cache.keys();
+  const overflow = keys.length - maxEntries;
+  if (overflow <= 0) return;
+  await Promise.all(keys.slice(0, overflow).map((req) => cache.delete(req)));
+}
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Static app-shell assets: stale-while-revalidate
+  if (
+    url.pathname.startsWith("/shared/") ||
+    url.pathname.startsWith("/icons/") ||
+    url.pathname.endsWith("/app.js")
+  ) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then(async (cache) => {
+        const cached = await cache.match(req);
+        const net = fetch(req)
+          .then((res) => {
+            if (res.ok) cache.put(req, res.clone());
+            return res;
+          })
+          .catch(() => null);
+        return cached || (await net) || Response.error();
+      }),
+    );
+    return;
+  }
+
+  // Thumbnail media cache (LRU)
+  if (url.pathname.includes("/media/") && !url.searchParams.get("size")?.includes("full")) {
+    event.respondWith(
+      caches.open(MEDIA_CACHE).then(async (cache) => {
+        const cached = await cache.match(req);
+        if (cached) return cached;
+        try {
+          const res = await fetch(req);
+          if (res.ok) {
+            await cache.put(req, res.clone());
+            await trimCache(cache, MAX_MEDIA_ENTRIES);
+          }
+          return res;
+        } catch {
+          return Response.error();
+        }
+      }),
+    );
+  }
+});
+
+self.addEventListener("push", (event) => {
+  const payload = (() => {
+    try {
+      return event.data?.json() || {};
+    } catch {
+      return { body: event.data?.text() || "" };
+    }
+  })();
+  const title = payload.title || "Ninety-Nine OS";
+  const icon = payload.icon || "/icons/admin-192.png";
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body: payload.body || "새로운 운영 알림이 도착했습니다.",
+      icon,
+      badge: icon,
+      tag: payload.tag || "nnos-alert",
+      renotify: true,
+      vibrate: [180, 90, 180],
+      lang: "ko",
+      timestamp: Date.now(),
+      data: { url: payload.url || "/admin" },
+    }),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = new URL(event.notification.data?.url || "/admin", self.location.origin).href;
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      for (const client of clients) {
+        if (new URL(client.url).origin === self.location.origin) {
+          if ("navigate" in client) await client.navigate(targetUrl);
+          return client.focus();
+        }
+      }
+      return self.clients.openWindow(targetUrl);
+    })(),
+  );
+});

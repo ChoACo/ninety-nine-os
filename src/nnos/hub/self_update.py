@@ -14,6 +14,7 @@ _VERIFY_FILES = (
     "src/nnos/hub/daemon.py",
     "src/nnos/hub/api_server.py",
     "src/nnos/hub/auth_tokens.py",
+    "src/nnos/hub/web_push.py",
     "src/nnos/hub/cli.py",
     "src/nnos/hub/self_update.py",
     "src/nnos/hub/media_proxy.py",
@@ -22,7 +23,7 @@ _VERIFY_FILES = (
 
 _VERIFY_IMPORT_SNIPPET = (
     "import nnos.hub.daemon, nnos.hub.api_server, "
-    "nnos.hub.auth_tokens, nnos.hub.cli, nnos.hub.self_update"
+    "nnos.hub.auth_tokens, nnos.hub.web_push, nnos.hub.cli, nnos.hub.self_update"
 )
 
 

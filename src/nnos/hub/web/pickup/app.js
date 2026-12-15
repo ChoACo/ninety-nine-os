@@ -6,6 +6,7 @@
 import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
+import { initPwaAndNotifications } from "/shared/pwa.js";
 import { initTheme } from "/shared/theme.js";
 
 const STORE_LABELS = {
@@ -16,6 +17,12 @@ const STORE_LABELS = {
 const client = createHubClient("pickup");
 const themeCtrl = initTheme("pickup", "light");
 const lightbox = createLightbox();
+const pwaNotif = initPwaAndNotifications({
+  client,
+  surface: "pickup",
+  hudBtn: document.getElementById("notifOpenBtn"),
+  toastHost: document.getElementById("toastHost"),
+});
 const toastHost = document.getElementById("toastHost");
 const hud = initHudBar({
   dotEl: document.getElementById("hudDot"),
@@ -281,6 +288,7 @@ async function bootstrap() {
           evt === "band_sold_detected" ||
           evt === "bunjang_sold_detected"
         ) {
+          pwaNotif.recordNotification("새 매장 픽업 목록이 갱신되었습니다.");
           void loadPickup();
         }
       },

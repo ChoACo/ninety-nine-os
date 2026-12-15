@@ -24,6 +24,7 @@ from nnos.hub.auth_tokens import (
 )
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
+from nnos.hub.web_push import HubWebPushManager
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ class HubApiServer:
         port: int = 8799,
         api_token: str = "",
         token_registry: HubTokenRegistry | None = None,
+        push_manager: HubWebPushManager | None = None,
         on_token_rotated: Callable[[str], None] | None = None,
         on_self_update: Callable[[bool], dict[str, Any]] | None = None,
         max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS,
@@ -138,6 +140,9 @@ class HubApiServer:
         )
         if self._api_token and self._token_registry.master_token != self._api_token:
             self._token_registry.set_master_token(self._api_token)
+        self._push_manager = (
+            push_manager if push_manager is not None else HubWebPushManager()
+        )
         self._on_token_rotated = on_token_rotated
         self._on_self_update = on_self_update
         self._max_sse_clients = max(1, int(max_sse_clients))
@@ -160,6 +165,10 @@ class HubApiServer:
     @property
     def token_registry(self) -> HubTokenRegistry:
         return self._token_registry
+
+    @property
+    def push_manager(self) -> HubWebPushManager:
+        return self._push_manager
 
     def rotate_token(self, new_token: str | None = None) -> str:
         """Rotate the live Bearer token atomically without restarting the HTTP server."""
@@ -418,6 +427,21 @@ class HubApiServer:
                     return
                 if path == "/api/auth/whoami":
                     self._send_json(200, principal.to_public_dict(daemon.store_ids))
+                    return
+                if path == "/api/push/vapid-public-key":
+                    self._send_json(
+                        200,
+                        {
+                            "public_key": server_ref._push_manager.vapid_public_key,
+                            "available": server_ref._push_manager.is_available,
+                        },
+                    )
+                    return
+                if path == "/api/push/preferences":
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.get_preferences(principal),
+                    )
                     return
                 if path == "/api/stores":
                     self._send_json(
@@ -723,7 +747,13 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["pickup", "toggle"]
                 )
-                if not is_pickup_toggle:
+                is_self_push_route = path in {
+                    "/api/push/preferences",
+                    "/api/push/subscribe",
+                    "/api/push/unsubscribe",
+                    "/api/push/test",
+                }
+                if not is_pickup_toggle and not is_self_push_route:
                     if not self._require_admin(principal):
                         return
                 is_media_upload = (
@@ -744,6 +774,41 @@ class HubApiServer:
                     return
                 except Exception as exc:
                     self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+                    return
+
+                if path == "/api/push/preferences":
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.update_preferences(principal, body),
+                    )
+                    return
+                if path == "/api/push/subscribe":
+                    raw_sub = body.get("subscription")
+                    sub = raw_sub if isinstance(raw_sub, dict) else body
+                    try:
+                        self._send_json(
+                            200,
+                            server_ref._push_manager.subscribe(principal, sub),
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if path == "/api/push/unsubscribe":
+                    try:
+                        self._send_json(
+                            200,
+                            server_ref._push_manager.unsubscribe(
+                                principal, str(body.get("endpoint") or "")
+                            ),
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if path == "/api/push/test":
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.send_test_push(principal),
+                    )
                     return
 
                 if (
@@ -1111,10 +1176,12 @@ class HubApiServer:
             daemon=True,
         )
         self._thread.start()
+        self._push_manager.start_event_listener(self._daemon.event_bus)
         return self.server_address
 
     def stop(self) -> None:
         self._shutdown_event.set()
+        self._push_manager.stop()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

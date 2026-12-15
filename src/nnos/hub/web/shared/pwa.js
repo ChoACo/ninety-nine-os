@@ -1,0 +1,305 @@
+/**
+ * PWA Install UX, Service Worker Registration & Per-Token Notification Center (PR-125 Step 4)
+ * Modeled on ninety-nine-vintage MobilePwaProvider + NotificationExperienceProvider.
+ */
+
+import { escapeHtml } from "/shared/api.js";
+import { showToast } from "/shared/hud.js";
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    output[i] = raw.charCodeAt(i);
+  }
+  return output;
+}
+
+export function initPwaAndNotifications({ client, surface, hudBtn, toastHost }) {
+  let deferredInstallPrompt = null;
+  let swReg = null;
+  const history = [];
+
+  // 1. Register Service Worker
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker
+      .register("/sw.js", { scope: "/" })
+      .then((reg) => {
+        swReg = reg;
+      })
+      .catch(() => {});
+  }
+
+  // 2. Capture Android install prompt
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
+
+  // 3. Build Notification & PWA Modal
+  let modal = document.getElementById("nnosNotifModal");
+  if (!modal) {
+    modal = document.createElement("div");
+    modal.id = "nnosNotifModal";
+    modal.className = "auth-overlay";
+    modal.innerHTML = `
+      <div class="auth-card" style="max-width:440px;max-height:86dvh;overflow-y:auto;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:16px;">🔔 알림 · 앱 설치 설정</strong>
+          <button type="button" id="notifCloseBtn" class="btn">닫기</button>
+        </div>
+        <div id="pwaInstallBox" class="kpi-tile" style="display:none;flex-direction:column;gap:8px;"></div>
+        <div id="pushControlBox" class="kpi-tile" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong style="font-size:13px;">잠금화면 백그라운드 푸시</strong>
+            <span id="pushStatusChip" class="chip">확인 중</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="pushEnableBtn" class="btn btn-primary">🔔 푸시 켜기</button>
+            <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 푸시 끄기</button>
+            <button type="button" id="pushTestBtn" class="btn">테스트 발송</button>
+          </div>
+        </div>
+        <div id="notifPrefsBox" class="kpi-tile" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
+          <strong style="font-size:12px;">최근 인앱 알림</strong>
+          <div id="notifHistoryList" style="display:flex;flex-direction:column;gap:4px;font-size:12px;"></div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+  }
+
+  const installBox = modal.querySelector("#pwaInstallBox");
+  const pushStatusChip = modal.querySelector("#pushStatusChip");
+  const pushEnableBtn = modal.querySelector("#pushEnableBtn");
+  const pushDisableBtn = modal.querySelector("#pushDisableBtn");
+  const pushTestBtn = modal.querySelector("#pushTestBtn");
+  const prefsBox = modal.querySelector("#notifPrefsBox");
+  const historyList = modal.querySelector("#notifHistoryList");
+
+  modal.querySelector("#notifCloseBtn")?.addEventListener("click", () => {
+    modal.classList.remove("open");
+  });
+
+  function renderInstallGuidance() {
+    const ua = navigator.userAgent || "";
+    const isStandalone =
+      window.matchMedia?.("(display-mode: standalone)")?.matches ||
+      Boolean(window.navigator.standalone);
+    const isInApp = /KAKAOTALK|NAVER|Instagram|FBAN|Line/i.test(ua);
+    const isIos = /iPhone|iPad|iPod/i.test(ua);
+
+    if (isStandalone) {
+      installBox.style.display = "none";
+      return;
+    }
+    installBox.style.display = "flex";
+    if (isInApp) {
+      installBox.innerHTML = `
+        <strong style="font-size:13px;">앱 설치 안내 (인앱 브라우저 감지)</strong>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));">
+          카카오톡/네이버 인앱 브라우저에서는 백그라운드 푸시와 홈 화면 앱 설치가 제한됩니다. 우측 메뉴에서 <b>외부 브라우저(Chrome/Safari)로 열기</b> 후 설치하세요.
+        </div>`;
+    } else if (deferredInstallPrompt) {
+      installBox.innerHTML = `
+        <strong style="font-size:13px;">홈 화면 앱으로 설치 (${surface === "pickup" ? "99 픽업" : "99 관제"})</strong>
+        <button type="button" id="pwaInstallNowBtn" class="btn btn-emerald">📲 지금 앱 설치</button>`;
+      installBox.querySelector("#pwaInstallNowBtn")?.addEventListener("click", async () => {
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        renderInstallGuidance();
+      });
+    } else if (isIos) {
+      installBox.innerHTML = `
+        <strong style="font-size:13px;">iPhone / iPad 홈 화면 설치 안내</strong>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));">
+          Safari 하단 <b>공유(□↑) → 홈 화면에 추가</b> 후 실행하면 잠금화면 푸시 알림을 받을 수 있습니다.
+        </div>`;
+    } else {
+      installBox.innerHTML = `
+        <strong style="font-size:13px;">홈 화면 앱 설치</strong>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));">
+          브라우저 메뉴(⋮)에서 <b>앱 설치 / 홈 화면에 추가</b>를 선택하면 전용 아이콘으로 바로 실행됩니다.
+        </div>`;
+    }
+  }
+
+  function renderHistory() {
+    if (!history.length) {
+      historyList.innerHTML = `<span style="color:rgb(var(--theme-muted));">아직 수신된 알림이 없습니다.</span>`;
+      return;
+    }
+    historyList.innerHTML = history
+      .slice(0, 20)
+      .map(
+        (h) => `<div style="display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:4px;">
+          <span>${escapeHtml(h.text)}</span>
+          <span style="font-family:var(--font-mono);font-size:10px;color:rgb(var(--theme-muted));">${escapeHtml(h.time)}</span>
+        </div>`,
+      )
+      .join("");
+  }
+
+  async function refreshPushAndPrefs() {
+    renderInstallGuidance();
+    renderHistory();
+    try {
+      const data = await client.apiFetch("/api/push/preferences");
+      const prefs = data.preferences || {};
+      const metas = data.categories_meta || [];
+      const subCount = Number(data.subscription_count || 0);
+      const perm = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+      const hasPush = "PushManager" in window && "serviceWorker" in navigator;
+
+      if (!hasPush) {
+        pushStatusChip.textContent = "미지원 브라우저";
+        pushStatusChip.className = "chip warn";
+      } else if (perm === "denied") {
+        pushStatusChip.textContent = "브라우저 차단됨";
+        pushStatusChip.className = "chip err";
+      } else if (subCount > 0 && perm === "granted") {
+        pushStatusChip.textContent = `활성 (${subCount}대)`;
+        pushStatusChip.className = "chip ok";
+        pushEnableBtn.style.display = "none";
+        pushDisableBtn.style.display = "";
+      } else {
+        pushStatusChip.textContent = "꺼짐";
+        pushStatusChip.className = "chip";
+        pushEnableBtn.style.display = "";
+        pushDisableBtn.style.display = "none";
+      }
+
+      prefsBox.innerHTML = `
+        <strong style="font-size:13px;">토큰별 알림 항목 설정 (${data.role === "pickup" ? "픽업 전용" : "관리자"})</strong>
+        ${metas
+          .map(
+            (m) => `<label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" class="pref-cat-chk" data-key="${escapeHtml(m.key)}" ${prefs.categories?.[m.key] ? "checked" : ""} />
+              <span><b>${escapeHtml(m.label)}</b><br/><span style="color:rgb(var(--theme-muted));font-size:11px;">${escapeHtml(m.description)}</span></span>
+            </label>`,
+          )
+          .join("")}
+        <div style="border-top:1px solid rgb(var(--theme-line));padding-top:8px;display:flex;flex-direction:column;gap:6px;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;">
+            <input type="checkbox" id="prefQuietEnabled" ${prefs.quiet_hours_enabled ? "checked" : ""} /> 야간 방해금지 (KST)
+          </label>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <input type="time" id="prefQuietStart" class="input" style="width:auto;" value="${escapeHtml(prefs.quiet_start || "23:00")}" />
+            <span>~</span>
+            <input type="time" id="prefQuietEnd" class="input" style="width:auto;" value="${escapeHtml(prefs.quiet_end || "08:00")}" />
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:rgb(var(--theme-muted));cursor:pointer;">
+            <input type="checkbox" id="prefQuietUrgent" ${prefs.quiet_allow_urgent !== false ? "checked" : ""} /> 긴급 경고(세션 만료·이중판매)는 방해금지 중에도 수신
+          </label>
+          <button type="button" id="savePrefsBtn" class="btn btn-primary">알림 설정 저장</button>
+        </div>
+      `;
+
+      prefsBox.querySelector("#savePrefsBtn")?.addEventListener("click", async () => {
+        const categories = {};
+        prefsBox.querySelectorAll(".pref-cat-chk").forEach((el) => {
+          categories[el.dataset.key] = Boolean(el.checked);
+        });
+        await client.apiFetch("/api/push/preferences", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: true,
+            categories,
+            quiet_hours_enabled: Boolean(prefsBox.querySelector("#prefQuietEnabled")?.checked),
+            quiet_start: prefsBox.querySelector("#prefQuietStart")?.value || "23:00",
+            quiet_end: prefsBox.querySelector("#prefQuietEnd")?.value || "08:00",
+            quiet_allow_urgent: Boolean(prefsBox.querySelector("#prefQuietUrgent")?.checked),
+          }),
+        });
+        showToast(toastHost, "알림 설정을 저장했습니다.");
+      });
+    } catch (err) {
+      prefsBox.innerHTML = `<div style="font-size:12px;color:rgb(var(--theme-muted));">알림 설정을 불러오지 못했습니다 (${escapeHtml(err.message)}).</div>`;
+    }
+  }
+
+  pushEnableBtn?.addEventListener("click", async () => {
+    try {
+      if (!("Notification" in window) || !("serviceWorker" in navigator)) {
+        showToast(toastHost, "이 브라우저는 백그라운드 푸시를 지원하지 않습니다.");
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        showToast(toastHost, "알림 권한이 허용되지 않았습니다.");
+        await refreshPushAndPrefs();
+        return;
+      }
+      const reg = swReg || (await navigator.serviceWorker.ready);
+      const { public_key: publicKey } = await client.apiFetch("/api/push/vapid-public-key");
+      if (!publicKey) {
+        showToast(toastHost, "서버에 VAPID 키가 준비되지 않았습니다.");
+        return;
+      }
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+      await client.apiFetch("/api/push/subscribe", {
+        method: "POST",
+        body: JSON.stringify({ subscription: sub.toJSON() }),
+      });
+      showToast(toastHost, "잠금화면 백그라운드 푸시를 활성화했습니다.");
+      await refreshPushAndPrefs();
+    } catch (err) {
+      showToast(toastHost, `푸시 등록 실패: ${err.message}`);
+    }
+  });
+
+  pushDisableBtn?.addEventListener("click", async () => {
+    try {
+      const reg = swReg || (await navigator.serviceWorker.ready);
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        await client.apiFetch("/api/push/unsubscribe", {
+          method: "POST",
+          body: JSON.stringify({ endpoint: sub.endpoint }),
+        });
+        await sub.unsubscribe();
+      }
+      showToast(toastHost, "백그라운드 푸시를 해제했습니다.");
+      await refreshPushAndPrefs();
+    } catch (err) {
+      showToast(toastHost, `푸시 해제 실패: ${err.message}`);
+    }
+  });
+
+  pushTestBtn?.addEventListener("click", async () => {
+    try {
+      const res = await client.apiFetch("/api/push/test", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      showToast(toastHost, res.ok ? "테스트 푸시를 발송했습니다." : res.error || "발송 실패");
+    } catch (err) {
+      showToast(toastHost, `테스트 실패: ${err.message}`);
+    }
+  });
+
+  hudBtn?.addEventListener("click", () => {
+    modal.classList.add("open");
+    void refreshPushAndPrefs();
+  });
+
+  return {
+    recordNotification: (text) => {
+      const now = new Date(Date.now() + 9 * 3600 * 1000);
+      const time = now.toISOString().slice(11, 19);
+      history.unshift({ text, time });
+      if (history.length > 40) history.pop();
+    },
+    openSettings: () => {
+      modal.classList.add("open");
+      void refreshPushAndPrefs();
+    },
+  };
+}

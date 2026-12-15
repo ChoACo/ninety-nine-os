@@ -26,6 +26,7 @@ from nnos.hub.api_server import HubApiServer
 from nnos.hub.auth_tokens import HubTokenRegistry
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.self_update import run_hub_self_update
+from nnos.hub.web_push import HubWebPushManager
 
 DEFAULT_STORE_ID = "ninety_nine"
 _MOBILE_TOKEN_SECRET_KEY = "mobile_hub_api_token"
@@ -208,6 +209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         master_token=api_token,
         storage_path=master_storage.app_root / "hub_tokens.json",
     )
+    push_manager = HubWebPushManager(data_dir=master_storage.app_root)
     daemon = HeadlessHubDaemon(runtimes=runtimes)
     server = HubApiServer(
         daemon,
@@ -215,6 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         port=args.port,
         api_token=api_token,
         token_registry=token_registry,
+        push_manager=push_manager,
         on_token_rotated=_persist_rotated_token,
         on_self_update=_handle_remote_self_update,
     )

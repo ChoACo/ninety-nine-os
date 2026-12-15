@@ -7,6 +7,7 @@
 import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
+import { initPwaAndNotifications } from "/shared/pwa.js";
 import { initTheme } from "/shared/theme.js";
 
 const STORE_LABELS = {
@@ -17,6 +18,12 @@ const STORE_LABELS = {
 const client = createHubClient("admin");
 const themeCtrl = initTheme("admin", "dark");
 const lightbox = createLightbox();
+const pwaNotif = initPwaAndNotifications({
+  client,
+  surface: "admin",
+  hudBtn: document.getElementById("notifOpenBtn"),
+  toastHost: document.getElementById("toastHost"),
+});
 const toastHost = document.getElementById("toastHost");
 const hud = initHudBar({
   dotEl: document.getElementById("hudDot"),
@@ -620,6 +627,7 @@ async function bootstrap() {
         } else if (evt === "band_scan_finished") {
           hud.setJob("");
           showToast(toastHost, "밴드 스캔이 완료되었습니다.");
+          pwaNotif.recordNotification("밴드 스캔 완료");
           void refreshActiveTab();
         } else if (evt === "rotation_publish_progress") {
           hud.setJob(`로테이션 발행 ${data.payload?.done ?? ""}/${data.payload?.total ?? ""}`);
