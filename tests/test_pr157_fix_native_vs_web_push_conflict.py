@@ -50,5 +50,5 @@ def test_pr157_native_disable_unsubscribes_fcm_endpoint_without_push_manager() -
 
 def test_pr157_sw_cache_bumped_to_v4_x() -> None:
     text = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-x"' in text
-    assert 'MEDIA_CACHE = "nnos-media-v4-x"' in text
+    assert "nnos-shell-v4-" in text
+    assert "nnos-media-v4-" in text

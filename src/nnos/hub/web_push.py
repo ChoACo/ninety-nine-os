@@ -693,6 +693,33 @@ class HubWebPushManager:
                 return {"ok": True, "removed": True, "endpoint_id": target_id}
         return {"ok": True, "removed": False, "endpoint_id": target_id}
 
+    def clear_all_subscriptions(
+        self,
+        principal: AuthPrincipal,
+        *,
+        web_only: bool = False,
+    ) -> dict[str, Any]:
+        """Admin-only reset: disconnect all (or only legacy web) push subscriptions."""
+        if not principal.is_admin:
+            raise PermissionError("admin role required")
+        with self._lock:
+            if web_only:
+                targets = [ep for ep in list(self._subscriptions.keys()) if not ep.startswith("fcm://")]
+                for ep in targets:
+                    self._subscriptions.pop(ep, None)
+                removed = len(targets)
+            else:
+                removed = len(self._subscriptions)
+                self._subscriptions.clear()
+            self._save_state()
+            remaining = len(self._subscriptions)
+        return {
+            "ok": True,
+            "removed": removed,
+            "remaining": remaining,
+            "web_only": bool(web_only),
+        }
+
     def _record_history(
         self,
         *,

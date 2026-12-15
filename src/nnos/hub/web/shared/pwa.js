@@ -101,6 +101,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
             <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 이 기기 푸시 끄기</button>
             <button type="button" id="pushTestBtn" class="btn">테스트 발송</button>
             <button type="button" id="pushTestDelayBtn" class="btn">⏱ 5초 뒤 백그라운드 테스트</button>
+            <button type="button" id="pushClearAllBtn" class="btn" style="display:none;color:#ef4444;border-color:rgba(239,68,68,.35);">🧹 전체 기기 푸시 초기화</button>
           </div>
           <div id="pushInlineHint" style="display:none;font-size:11px;line-height:1.45;padding:6px 8px;border-radius:8px;background:rgb(var(--theme-surface));color:rgb(var(--theme-fg));"></div>
           <div id="pushDevicesList" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
@@ -124,6 +125,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushDisableBtn = modal.querySelector("#pushDisableBtn");
   const pushTestBtn = modal.querySelector("#pushTestBtn");
   const pushTestDelayBtn = modal.querySelector("#pushTestDelayBtn");
+  const pushClearAllBtn = modal.querySelector("#pushClearAllBtn");
   const pushInlineHint = modal.querySelector("#pushInlineHint");
   const prefsBox = modal.querySelector("#notifPrefsBox");
   let localEndpoint = "";
@@ -836,6 +838,36 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   pushTestDelayBtn?.addEventListener("click", () => {
     void runPushTest(5, pushTestDelayBtn);
   });
+
+  if (pushClearAllBtn && surface === "admin") {
+    pushClearAllBtn.style.display = "";
+    pushClearAllBtn.addEventListener("click", async () => {
+      if (
+        !window.confirm(
+          "모든 토큰·기기의 기존 푸시 구독을 전부 해제할까요?\n해제 후 필요한 기기에서만 [🔔 푸시 켜기]를 다시 누르시면 됩니다.",
+        )
+      ) {
+        return;
+      }
+      pushClearAllBtn.disabled = true;
+      try {
+        const res = await client.apiFetch("/api/push/subscriptions/clear-all", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        localEndpoint = "";
+        if (isCapacitorNative()) nativeDisabledByUser = true;
+        showToast(toastHost, `전체 기기 푸시 구독 ${Number(res.removed || 0)}건을 모두 초기화했습니다.`, {
+          durationMs: 5500,
+        });
+        await refreshPushAndPrefs();
+      } catch (err) {
+        showToast(toastHost, `전체 초기화 실패: ${err?.message || err}`, { durationMs: 5000 });
+      } finally {
+        pushClearAllBtn.disabled = false;
+      }
+    });
+  }
 
   hudBtn?.addEventListener("click", () => {
     modal.classList.add("open");

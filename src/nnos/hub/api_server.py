@@ -1114,6 +1114,20 @@ class HubApiServer:
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                     return
+                if path == "/api/push/subscriptions/clear-all":
+                    if not self._require_admin(principal):
+                        return
+                    try:
+                        self._send_json(
+                            200,
+                            server_ref._push_manager.clear_all_subscriptions(
+                                principal,
+                                web_only=bool(body.get("web_only", False)),
+                            ),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    return
                 if path == "/api/push/unsubscribe":
                     try:
                         self._send_json(
