@@ -38,3 +38,21 @@ def test_post_winner_mention_in_card_scopes_editor_to_card() -> None:
     assert res.mention_selected is True
     assert res.comment_text == "@정수철 8"
     assert "보내기" in page.clicks
+
+
+def test_allow_seller_bids_for_single_post_test_only() -> None:
+    from nnos.channels.band.bid_parser import RawBandComment
+    from nnos.channels.band.shell_band.band_winner_mention import resolve_live_damine_winner
+
+    comments = [
+        RawBandComment(author="다미네_업로드전용(문의X)", body="6", sequence=0),
+        RawBandComment(author="다미네_업로드_전용(문의X)", body="6", sequence=1),
+    ]
+    prod = resolve_live_damine_winner(comments, allow_seller_bids=False)
+    assert prod["has_winner"] is False
+
+    test_res = resolve_live_damine_winner(comments, allow_seller_bids=True)
+    assert test_res["has_winner"] is True
+    assert test_res["buyer_nickname"] == "다미네_업로드전용(문의X)"
+    assert test_res["winning_price_krw"] == 6_000
+    assert test_res["amount_token"] == "6"

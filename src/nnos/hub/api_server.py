@@ -1559,6 +1559,7 @@ class HubApiServer:
                             dry_run=bool(body.get("dry_run", False)),
                             require_mention_tag=bool(body.get("require_mention_tag", True)),
                             skip_if_already_posted=bool(body.get("skip_if_already_posted", False)),
+                            allow_seller_bids=bool(body.get("allow_seller_bids", True)),
                         )
                         self._send_json(200, result)
                     except PermissionError as exc:

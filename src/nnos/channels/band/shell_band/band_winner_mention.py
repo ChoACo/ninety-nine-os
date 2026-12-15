@@ -118,6 +118,7 @@ def resolve_live_damine_winner(
     comments: Sequence[RawBandComment],
     *,
     seller_identities: Sequence[str] = (),
+    allow_seller_bids: bool = False,
 ) -> dict[str, Any]:
     """Resolve the highest valid bidder and detect whether the leader already posted a mention."""
     seller_keys = {
@@ -131,10 +132,12 @@ def resolve_live_damine_winner(
     for idx, comment in enumerate(comments):
         author = str(comment.author or "").strip()
         body = str(comment.body or "").strip()
-        if _is_seller_comment(comment, seller_keys):
+        is_seller = _is_seller_comment(comment, seller_keys)
+        if is_seller:
             if body:
                 seller_comments.append(body)
-            continue
+            if not allow_seller_bids or body.startswith("@"):
+                continue
         if not author or not body:
             continue
         if any(word in body for word in _CANCEL_WORDS):
@@ -179,10 +182,62 @@ def resolve_live_damine_winner(
     }
 
 
+def _extract_comments_structurally(scope: Any) -> list[RawBandComment]:
+    """Fallback comment extractor for BAND main-feed cards without DCommentListCollectionView."""
+    try:
+        rows = scope.evaluate(
+            """(root) => {
+                const container = (root && root.nodeType === 1) ? root : document.body;
+                if (!container) return [];
+                const timeRe = /(방금|초\s*전|분\s*전|시간\s*전|일\s*전|\d{4}\.\d{1,2}\.\d{1,2})/;
+                const candidates = Array.from(container.querySelectorAll(
+                    'li, [class*="commentItem" i], [class*="CommentItem" i], [data-viewname*="Comment" i]'
+                ));
+                const seen = new Set();
+                const out = [];
+                for (const el of candidates) {
+                    const raw = (el.innerText || '').trim();
+                    if (!raw || raw.length > 400) continue;
+                    if (raw.includes('표정짓기') || raw.includes('댓글을 남겨주세요')) continue;
+                    if (!timeRe.test(raw)) continue;
+                    // Skip outer wrapper that contains multiple child comment items.
+                    const nested = el.querySelectorAll('li, [class*="commentItem" i]');
+                    if (nested.length > 1) continue;
+                    const lines = raw
+                        .split(/\n+/)
+                        .map(s => s.trim())
+                        .filter(Boolean)
+                        .filter(s => !timeRe.test(s) && s !== '답글쓰기' && s !== '좋아요' && s !== '신고');
+                    if (lines.length < 2) continue;
+                    const author = lines[0];
+                    const body = lines.slice(1).join(' ').trim();
+                    const key = `${author}||${body}`;
+                    if (!author || !body || seen.has(key)) continue;
+                    seen.add(key);
+                    out.push({ author, body });
+                }
+                return out;
+            }"""
+        )
+    except Exception:
+        return []
+    comments: list[RawBandComment] = []
+    if isinstance(rows, list):
+        for idx, item in enumerate(rows):
+            if not isinstance(item, dict):
+                continue
+            author = str(item.get("author") or "").strip()
+            body = str(item.get("body") or "").strip()
+            if author and body:
+                comments.append(RawBandComment(author=author, body=body, sequence=idx))
+    return comments
+
+
 def extract_live_winner_from_scope(
     scope: Any,
     *,
     seller_identities: Sequence[str] = (),
+    allow_seller_bids: bool = False,
 ) -> dict[str, Any]:
     """Read the expanded comment collection from a BAND post card or page and resolve winner."""
     html = ""
@@ -210,16 +265,31 @@ def extract_live_winner_from_scope(
         html,
         seller_identities=seller_identities,
     )
-    return resolve_live_damine_winner(comments, seller_identities=seller_identities)
+    if not comments:
+        comments = _extract_comments_structurally(scope)
+    result = resolve_live_damine_winner(
+        comments,
+        seller_identities=seller_identities,
+        allow_seller_bids=allow_seller_bids,
+    )
+    result["extracted_comments"] = [
+        {"author": c.author, "body": c.body} for c in comments[:12]
+    ]
+    return result
 
 
 def extract_live_winner_from_post_page(
     page: Any,
     *,
     seller_identities: Sequence[str] = (),
+    allow_seller_bids: bool = False,
 ) -> dict[str, Any]:
     """Backwards-compatible alias for extracting the live winner from a page or card."""
-    return extract_live_winner_from_scope(page, seller_identities=seller_identities)
+    return extract_live_winner_from_scope(
+        page,
+        seller_identities=seller_identities,
+        allow_seller_bids=allow_seller_bids,
+    )
 
 
 def build_winner_mention_targets(

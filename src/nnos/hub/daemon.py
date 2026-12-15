@@ -1501,88 +1501,114 @@ class HeadlessHubDaemon:
         *,
         max_scrolls: int = 4,
     ) -> tuple[Any | None, str, dict[str, Any]]:
-        """Locate the newest post card matching ``title_query`` on BAND's main all-posts feed."""
-        needle = str(title_query or "").strip().casefold()
-        card_selectors = (
-            '[data-viewname="DPostLayoutView"]',
-            "article.cContentsCard._postMainWrap",
-            "article.cContentsCard",
-            "div.cCard",
-            "article",
-        )
-        # Wait up to ~7s for SPA feed cards to mount.
-        for _ in range(14):
-            found_any = False
-            for sel in card_selectors:
-                try:
-                    if page.locator(sel).count() > 0:
-                        found_any = True
-                        break
-                except Exception:
-                    continue
-            if found_any:
+        """Structurally locate the newest post card matching ``title_query`` on BAND main feed."""
+        needle = str(title_query or "").strip()
+
+        # Wait up to ~8s for BAND main-feed post cards (each has '표정짓기' / '댓글쓰기').
+        for _ in range(16):
+            try:
+                ready = page.evaluate(
+                    """() => {
+                        const txt = (document.body && document.body.innerText) || '';
+                        return txt.includes('표정짓기') || txt.includes('댓글쓰기');
+                    }"""
+                )
+                if ready:
+                    break
+            except Exception:
                 break
             try:
                 page.wait_for_timeout(500)
             except Exception:
                 break
 
-        sample_texts: list[str] = []
-        last_card_count = 0
-        for scroll_idx in range(max(1, max_scrolls)):
-            for sel in card_selectors:
-                try:
-                    cards = page.locator(sel)
-                    cnt = cards.count()
-                except Exception:
-                    continue
-                if cnt <= 0:
-                    continue
-                last_card_count = max(last_card_count, cnt)
-                for idx in range(min(cnt, 40)):
-                    card = cards.nth(idx)
-                    try:
-                        txt = " ".join((card.inner_text() or "").split())
-                    except Exception:
-                        continue
-                    if scroll_idx == 0 and len(sample_texts) < 5 and txt:
-                        sample_texts.append(txt[:90])
-                    if needle and needle not in txt.casefold():
-                        continue
-                    # Extract post URL if a link exists inside the card; otherwise use feed URL.
-                    card_url = ""
-                    try:
-                        link = card.locator('a[href*="/post/"]')
-                        if link.count() > 0:
-                            href = str(link.first.get_attribute("href") or "").strip()
-                            if href.startswith("/"):
-                                card_url = f"https://www.band.us{href}"
-                            elif href.startswith("http"):
-                                card_url = href
-                    except Exception:
-                        pass
-                    return card, card_url, {
-                        "matched_selector": sel,
-                        "matched_index": idx,
-                        "card_count": cnt,
-                    }
+        last_info: dict[str, Any] = {}
+        for _scroll_idx in range(max(1, max_scrolls)):
+            try:
+                info = page.evaluate(
+                    """(query) => {
+                        const q = String(query || '').trim().toLowerCase();
+                        document.querySelectorAll('[data-nnos-target-card]').forEach(
+                            el => el.removeAttribute('data-nnos-target-card')
+                        );
+                        // Every BAND main-feed post card has a '표정짓기' action control.
+                        const anchors = Array.from(
+                            document.querySelectorAll('button, a, span, div')
+                        ).filter(el => {
+                            if (el.children.length > 3) return false;
+                            const t = (el.innerText || '').trim();
+                            return t === '표정짓기';
+                        });
+
+                        const cards = [];
+                        const seen = new Set();
+                        for (const anchor of anchors) {
+                            let cur = anchor.parentElement;
+                            let best = null;
+                            let depth = 0;
+                            while (cur && cur !== document.body && depth < 12) {
+                                const txt = (cur.innerText || '');
+                                const reactionCount = (txt.match(/표정짓기/g) || []).length;
+                                if (reactionCount > 1) break;
+                                if (txt.includes('표정짓기') && txt.includes('댓글쓰기')) {
+                                    best = cur;
+                                }
+                                cur = cur.parentElement;
+                                depth += 1;
+                            }
+                            if (best && !seen.has(best)) {
+                                seen.add(best);
+                                cards.push(best);
+                            }
+                        }
+
+                        const samples = [];
+                        let matchedIndex = -1;
+                        let cardUrl = '';
+                        for (let i = 0; i < cards.length; i++) {
+                            const card = cards[i];
+                            const txt = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                            if (samples.length < 5 && txt) samples.push(txt.slice(0, 100));
+                            if (matchedIndex === -1 && (!q || txt.toLowerCase().includes(q))) {
+                                card.setAttribute('data-nnos-target-card', '1');
+                                matchedIndex = i;
+                                const link = card.querySelector('a[href*="/post/"]');
+                                if (link && link.href) cardUrl = link.href;
+                            }
+                        }
+                        return {
+                            matched: matchedIndex >= 0,
+                            matched_index: matchedIndex,
+                            card_url: cardUrl,
+                            card_count: cards.length,
+                            sample_card_texts: samples,
+                            current_url: location.href,
+                            page_title: document.title || '',
+                            body_snippet: ((document.body && document.body.innerText) || '')
+                                .replace(/\s+/g, ' ')
+                                .trim()
+                                .slice(0, 260),
+                        };
+                    }""",
+                    needle,
+                )
+            except Exception as exc:
+                last_info = {"eval_error": f"{type(exc).__name__}: {exc}"}
                 break
+
+            if isinstance(info, dict):
+                last_info = info
+                if info.get("matched"):
+                    loc = page.locator('[data-nnos-target-card="1"]')
+                    if loc.count() > 0:
+                        return loc.first, str(info.get("card_url") or ""), info
             try:
                 page.evaluate("window.scrollBy(0, 1200)")
                 page.wait_for_timeout(700)
             except Exception:
                 break
 
-        diag = {
-            "current_url": str(getattr(page, "url", "") or ""),
-            "card_count": last_card_count,
-            "sample_card_texts": sample_texts,
-        }
-        try:
-            diag["page_title"] = str(page.title() or "")
-        except Exception:
-            pass
-        return None, "", diag
+        return None, "", last_info
 
     def test_damine_winner_mention(
         self,
@@ -1595,6 +1621,7 @@ class HeadlessHubDaemon:
         dry_run: bool = False,
         require_mention_tag: bool = True,
         skip_if_already_posted: bool = False,
+        allow_seller_bids: bool = True,
     ) -> dict[str, Any]:
         """Run a single-post winner @mention test on Damine's main all-posts feed (Account 1)."""
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
@@ -1661,7 +1688,9 @@ class HeadlessHubDaemon:
                         pass
                     if not nick or price <= 0:
                         live_winner = extract_live_winner_from_scope(
-                            page, seller_identities=seller_identities
+                            page,
+                            seller_identities=seller_identities,
+                            allow_seller_bids=bool(allow_seller_bids),
                         )
                         if not nick:
                             nick = str(live_winner.get("buyer_nickname") or "").strip()
@@ -1730,7 +1759,9 @@ class HeadlessHubDaemon:
 
                     if not nick or price <= 0:
                         live_winner = extract_live_winner_from_scope(
-                            card, seller_identities=seller_identities
+                            card,
+                            seller_identities=seller_identities,
+                            allow_seller_bids=bool(allow_seller_bids),
                         )
                         if not nick:
                             nick = str(live_winner.get("buyer_nickname") or "").strip()
