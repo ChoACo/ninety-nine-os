@@ -25,11 +25,60 @@ def _naver_login_url(mode: str = "otp") -> str:
 
 
 def _is_band_logged_in_url(url: str) -> bool:
-    low = str(url or "").lower()
-    if "band.us" not in low:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower().rstrip("/")
+    if host not in {"band.us", "www.band.us"}:
         return False
-    if "auth.band.us" in low or "login" in low or "nid.naver.com" in low:
+    if "login" in path or "auth" in path:
         return False
+    # Unauthenticated visitors are redirected to band.us/ or band.us/home or /discover.
+    return path == "/feed" or path.startswith(("/feed/", "/band/", "/my", "/settings"))
+
+
+def _is_band_logged_in_page(page: Any) -> bool:
+    """Verify real Band authentication using URL path + absence of login CTA + session cookies."""
+    cur_url = str(getattr(page, "url", "") or "")
+    if not _is_band_logged_in_url(cur_url):
+        return False
+    # Reject if Band rendered an unauthenticated login button on the page.
+    for login_sel in (
+        "a[href*='auth.band.us/login']",
+        "a[href*='/login_page']",
+        "button:has-text('로그인')",
+    ):
+        try:
+            loc = page.locator(login_sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=250):
+                return False
+        except Exception:
+            continue
+    # Verify cookies when context.cookies() is available (real Playwright page).
+    ctx = getattr(page, "context", None)
+    cookies_fn = getattr(ctx, "cookies", None) if ctx is not None else None
+    if callable(cookies_fn):
+        try:
+            cookies = cookies_fn() or []
+            if cookies:
+                cookie_names = {str(c.get("name") or "") for c in cookies if isinstance(c, dict)}
+                has_auth_cookie = bool(
+                    cookie_names
+                    & {
+                        "NID_AUT",
+                        "NID_SES",
+                        "band_session",
+                        "BAND_SESSION",
+                        "user_no",
+                        "b_s",
+                        "B_S",
+                    }
+                ) or any("band" in n.lower() and "auth" in n.lower() for n in cookie_names)
+                if not has_auth_cookie:
+                    return False
+        except Exception:
+            pass
     return True
 
 
@@ -78,9 +127,25 @@ class BandRemoteLoginManager:
     @staticmethod
     def _ensure_naver_tab(page: Any, norm_mode: str) -> None:
         selectors = (
-            ("#qrcode", "a#qrcode", "li.menu_item a[href*='qrcode']", "a:has-text('QR코드')")
+            (
+                "#qrcode",
+                "a#qrcode",
+                "li.menu_item a[href*='qrcode']",
+                "a[href*='mode=qrcode']",
+                "a:has-text('QR 코드 로그인')",
+                "a:has-text('QR 코드')",
+                "button:has-text('QR 코드')",
+                "a:has-text('QR코드')",
+            )
             if norm_mode == "qr"
-            else ("#ones", "a#ones", "li.menu_item a[href*='number']", "a:has-text('일회용')")
+            else (
+                "#ones",
+                "a#ones",
+                "li.menu_item a[href*='number']",
+                "a[href*='mode=number']",
+                "a:has-text('일회용 번호')",
+                "a:has-text('일회용')",
+            )
         )
         for sel in selectors:
             try:
@@ -133,7 +198,7 @@ class BandRemoteLoginManager:
             "button:has-text('등록')",
         )
         url = str(getattr(page, "url", "") or "").lower()
-        if "nid.naver.com" not in url and "device" not in url:
+        if "device" not in url and "new_device" not in url and "finalize" not in url:
             return False
         for sel in selectors:
             try:
@@ -247,7 +312,7 @@ class BandRemoteLoginManager:
                 page.wait_for_timeout(1200)
             except Exception as exc:
                 logger.debug("Initial band.us check warning: %s", exc)
-            if _is_band_logged_in_url(page.url):
+            if _is_band_logged_in_page(page):
                 return {
                     "ok": True,
                     "account_id": account.id,
@@ -281,7 +346,7 @@ class BandRemoteLoginManager:
                 "account_id": account.id,
                 "label": _account_label(account),
                 "mode": norm_mode,
-                "logged_in": _is_band_logged_in_url(page.url),
+                "logged_in": _is_band_logged_in_page(page),
                 "qr_number": qr_number,
                 "url": str(page.url),
                 "screenshot_data_url": self._capture_screenshot_data_url(page),
@@ -363,18 +428,18 @@ class BandRemoteLoginManager:
                 page.wait_for_timeout(800)
                 self._try_auto_register_device(page)
                 self._try_click_naver_on_band_auth(page)
-                if _is_band_logged_in_url(page.url):
+                if _is_band_logged_in_page(page):
                     break
 
             cur_url = str(page.url or "").lower()
-            if not _is_band_logged_in_url(page.url) and "nid.naver.com" not in cur_url:
+            if not _is_band_logged_in_page(page) and "nid.naver.com" not in cur_url:
                 try:
                     page.goto(_BAND_HOME_URL, wait_until="domcontentloaded", timeout=15_000)
                     page.wait_for_timeout(1200)
                 except Exception:
                     pass
 
-            logged_in = _is_band_logged_in_url(page.url)
+            logged_in = _is_band_logged_in_page(page)
             return {
                 "ok": logged_in,
                 "account_id": account.id,
@@ -411,9 +476,11 @@ class BandRemoteLoginManager:
             else:
                 self._try_auto_register_device(page)
                 self._try_click_naver_on_band_auth(page)
+                cur_low = str(page.url or "").lower()
                 if (
-                    not _is_band_logged_in_url(page.url)
-                    and "nid.naver.com" not in str(page.url or "").lower()
+                    not _is_band_logged_in_page(page)
+                    and "nid.naver.com" not in cur_low
+                    and "auth.band.us" not in cur_low
                 ):
                     try:
                         page.goto(_BAND_HOME_URL, wait_until="domcontentloaded", timeout=12_000)
@@ -421,7 +488,7 @@ class BandRemoteLoginManager:
                     except Exception:
                         pass
 
-            logged_in = _is_band_logged_in_url(page.url)
+            logged_in = _is_band_logged_in_page(page)
             qr_number = "" if logged_in else self._extract_qr_confirm_number(page)
             return {
                 "ok": True,

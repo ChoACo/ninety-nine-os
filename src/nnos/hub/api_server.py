@@ -1288,6 +1288,11 @@ class HubApiServer:
                         )
                         return
                     server_ref._active_sse_clients += 1
+                ua_low = str(self.headers.get("User-Agent") or "").lower()
+                client_hdr = str(self.headers.get("X-NNOS-Client") or "").strip().lower()
+                is_desktop_os = client_hdr == "desktop-os" or "ninetynineos" in ua_low
+                if is_desktop_os and hasattr(daemon, "set_workstation_sse_delta"):
+                    daemon.set_workstation_sse_delta(+1)
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1315,9 +1320,15 @@ class HubApiServer:
                                     self.wfile.write(b": keepalive\n\n")
                                     self.wfile.flush()
                                     last_keepalive = now
+                                    if is_desktop_os and hasattr(
+                                        daemon, "touch_workstation_heartbeat"
+                                    ):
+                                        daemon.touch_workstation_heartbeat("sse_keepalive")
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     return
                 finally:
+                    if is_desktop_os and hasattr(daemon, "set_workstation_sse_delta"):
+                        daemon.set_workstation_sse_delta(-1)
                     with server_ref._sse_lock:
                         server_ref._active_sse_clients = max(0, server_ref._active_sse_clients - 1)
 

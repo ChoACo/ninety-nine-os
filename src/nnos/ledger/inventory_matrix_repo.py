@@ -408,7 +408,17 @@ class InventoryMatrixRepository:
                 "AND l.listing_status != 'RECONCILE_REQUIRED'"
             )
         elif options.operating_status == "SOLD":
-            clauses.append("(s.state = 'SOLD' OR l.listing_status = 'SOLD_HERE')")
+            if channel_mode == "BUNJANG":
+                clauses.append(
+                    "(l.listing_status = 'SOLD_HERE' "
+                    "OR (s.state = 'SOLD' AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang'))"
+                )
+            elif channel_mode == "BAND":
+                clauses.append(
+                    "(s.state = 'SOLD' AND LOWER(COALESCE(s.sold_channel, '')) = 'band')"
+                )
+            else:
+                clauses.append("(s.state = 'SOLD' OR l.listing_status = 'SOLD_HERE')")
 
         if options.season != "ALL":
             month = today.month

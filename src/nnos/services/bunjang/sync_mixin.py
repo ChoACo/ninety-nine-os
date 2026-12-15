@@ -523,6 +523,8 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                         current_sku = skus.get_sku(missing_listing.sku_id)
                         if current_listing is None or current_sku is None:
                             raise RuntimeError("판매완료 PID의 원장 상품/리스팅을 찾지 못했습니다.")
+                        if current_sku.state in {SkuState.SOLD, SkuState.LIQUIDATED}:
+                            continue
                         if current_listing.listing_status not in {
                             ListingStatus.ACTIVE,
                             ListingStatus.DELISTED,
@@ -1046,7 +1048,14 @@ class BunjangSyncMixin(RuntimeServiceMixin):
             pid = str(order.get("remote_listing_id") or "").strip()
             title = str(order.get("title") or "").strip() or f"번개 판매상품 {pid}"
             price_krw = int(order.get("price_krw") or 0)
-            sold_at = str(order.get("sold_at") or kst_now().isoformat(timespec="seconds"))
+            raw_sold_at = str(order.get("sold_at") or "").strip()
+            raw_sale_date = str(order.get("sale_date") or "").strip()[:10]
+            if len(raw_sold_at) >= 10 and raw_sold_at[4:5] == "-" and raw_sold_at[7:8] == "-":
+                sold_at = raw_sold_at
+            elif len(raw_sale_date) == 10 and raw_sale_date[4:5] == "-":
+                sold_at = f"{raw_sale_date}T12:00:00+09:00"
+            else:
+                sold_at = kst_now().isoformat(timespec="seconds")
             remote_url = str(
                 order.get("remote_url") or f"https://m.bunjang.co.kr/products/{pid}"
             )
@@ -1125,7 +1134,8 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                     failed_count += 1
                 continue
 
-            # Historical / post-reset sold order not yet in OS ledger -> import as SOLD SKU
+            # Historical / post-reset sold order not in OS inventory -> store ONLY in
+            # historical_sale_records (never create photo-less unregistered ghost SKUs).
             try:
                 title_brand, title_size = self._parse_title_brand_and_size(title)
                 inferred = infer_sku_metadata(
@@ -1134,91 +1144,60 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                     current_size=title_size,
                     price_krw=price_krw,
                 )
-                sku_id = skus.import_bunjang_recovery_sku(
-                    pid=pid,
-                    title=title,
-                    price_krw=price_krw,
-                    description="",
-                    images=(),
-                    account_id=adapter.account_id,
-                    bunjang_hidden=True,
-                    brand=inferred.brand,
-                    size=inferred.size,
-                    category=inferred.category,
-                    gender_target=inferred.gender_target,
-                    garment_season=inferred.garment_season,
-                    market_tier=inferred.market_tier,
-                    synced_now=True,
-                    allow_empty_images=True,
+                inferred_tier = getattr(
+                    inferred.market_tier,
+                    "value",
+                    str(inferred.market_tier or "MAINSTREAM"),
                 )
-                if sku_id is None:
-                    skipped_already_sold += 1
-                    continue
-                created_sku = skus.get_sku(sku_id)
-                if created_sku is not None:
-                    skus.update_sku(
-                        created_sku.sku_id,
-                        expected_lock_version=created_sku.lock_version,
-                        state=SkuState.SOLD,
-                        sold_channel=ChannelCode.BUNJANG,
-                        sold_account_id=adapter.account_id,
-                        sold_reference_url=remote_url,
-                        final_sold_price=price_krw,
-                        sold_at=sold_at,
-                    )
-                created_listing = listings.find_by_remote_listing(
-                    channel_code=ChannelCode.BUNJANG,
-                    account_id=adapter.account_id,
-                    remote_listing_id=pid,
+                inferred_season = getattr(
+                    inferred.garment_season,
+                    "value",
+                    str(inferred.garment_season or "ALL_SEASON"),
                 )
-                if (
-                    created_listing is not None
-                    and created_listing.listing_status != ListingStatus.SOLD_HERE
-                ):
-                    try:
-                        listings.transition_listing(
-                            created_listing.listing_id,
-                            ListingStatus.SOLD_HERE,
-                            expected_from=created_listing.listing_status,
-                            now=sold_at,
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "Ignored %s in import_bunjang_sold_orders: %s",
-                            type(exc).__name__, exc,
-                        )
-                if outcomes.get_for_sku(sku_id) is None and price_krw > 0:
-                    inferred_gender = getattr(
-                        inferred.gender_target,
-                        "value",
-                        str(inferred.gender_target or ""),
-                    )
-                    inferred_tier = getattr(
-                        inferred.market_tier,
-                        "value",
-                        str(inferred.market_tier or "MAINSTREAM"),
-                    )
-                    inferred_season = getattr(
-                        inferred.garment_season,
-                        "value",
-                        str(inferred.garment_season or "ALL_SEASON"),
-                    )
-                    outcomes.upsert_sale_outcome(
-                        sku_id=sku_id,
-                        channel_code=ChannelCode.BUNJANG.value,
-                        final_sold_price_krw=price_krw,
-                        initial_list_price_krw=price_krw,
-                        brand=inferred.brand,
-                        category=inferred.category,
-                        size=inferred.size,
-                        gender_target=inferred_gender,
-                        market_tier=inferred_tier,
-                        garment_season=inferred_season,
-                        sold_at=sold_at,
-                        source="BUNJANG_SYNC",
+                ext_order_id = str(order.get("order_id") or "").strip() or f"pid-{pid}"
+                sold_month = (
+                    int(sold_at[5:7])
+                    if len(sold_at) >= 7 and sold_at[5:7].isdigit()
+                    else 1
+                )
+                record_id = f"bj-hist-{pid}-{ext_order_id}"[:64]
+                now_iso = kst_now().isoformat(timespec="seconds")
+                with self.db.write_transaction() as conn:
+                    dup = conn.execute(
+                        "SELECT 1 FROM historical_sale_records "
+                        "WHERE UPPER(channel_code) = 'BUNJANG' "
+                        "  AND (remote_listing_id = ? OR external_order_id = ?) LIMIT 1;",
+                        (pid, ext_order_id),
+                    ).fetchone()
+                    if dup is not None:
+                        skipped_already_sold += 1
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO historical_sale_records (
+                            record_id, external_order_id, remote_listing_id,
+                            channel_code, raw_title, brand, category, size,
+                            market_tier, garment_season, sold_price_krw,
+                            sold_at, sold_month, source, imported_at
+                        ) VALUES (?, ?, ?, 'BUNJANG', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BUNJANG_SYNC', ?);
+                        """,
+                        (
+                            record_id,
+                            ext_order_id,
+                            pid,
+                            title,
+                            str(inferred.brand or ""),
+                            str(inferred.category or ""),
+                            str(inferred.size or ""),
+                            inferred_tier,
+                            inferred_season,
+                            price_krw,
+                            sold_at,
+                            sold_month,
+                            now_iso,
+                        ),
                     )
                 imported_new += 1
-                newly_sold_sku_ids.append(sku_id)
             except Exception as exc:
                 logger.warning("Failed to import Bunjang sold order %s: %s", pid, exc)
                 failed_count += 1

@@ -565,10 +565,95 @@ def read_local_outbound_changes(
     }
 
 
+
+
+def cleanup_ghost_bunjang_sold_skus(db: Any) -> int:
+    """Migrate photo-less unregistered BUNJANG_SYNC ghost SKUs to historical_sale_records."""
+    cleaned = 0
+    try:
+        with db.write_transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.sku_id, s.title, s.brand, s.category, s.size,
+                       s.final_sold_price, s.base_list_price_krw, s.sold_at,
+                       s.attributes_json,
+                       l.listing_id, l.remote_listing_id, l.channel_payload_json,
+                       so.final_sold_price_krw AS so_price, so.sold_at AS so_sold_at
+                FROM skus AS s
+                JOIN channel_listings AS l
+                  ON l.sku_id = s.sku_id AND LOWER(l.channel_code) = 'bunjang'
+                JOIN sale_outcomes AS so
+                  ON so.sku_id = s.sku_id AND UPPER(so.channel_code) = 'BUNJANG'
+                WHERE s.state = 'SOLD'
+                  AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang'
+                  AND UPPER(COALESCE(so.source, '')) = 'BUNJANG_SYNC'
+                  AND COALESCE(json_extract(s.attributes_json, '$.bunjang_registered_at'), '') = ''
+                  AND COALESCE(
+                      json_extract(l.channel_payload_json, '$.bunjang_registered_at'), ''
+                  ) = ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sku_media AS m WHERE m.sku_id = s.sku_id
+                  );
+                """
+            ).fetchall()
+            if not rows:
+                return 0
+            now_iso = kst_now().isoformat(timespec="seconds")
+            for row in rows:
+                sku_id = str(row["sku_id"] or "")
+                pid = str(row["remote_listing_id"] or "").strip()
+                title = str(row["title"] or "").strip() or f"번개 판매상품 {pid}"
+                price_krw = int(
+                    row["so_price"] or row["final_sold_price"] or row["base_list_price_krw"] or 0
+                )
+                sold_at = str(row["so_sold_at"] or row["sold_at"] or now_iso)
+                sold_month = (
+                    int(sold_at[5:7]) if len(sold_at) >= 7 and sold_at[5:7].isdigit() else 1
+                )
+                ext_id = f"ghost-pid-{pid or sku_id}"
+                rec_id = f"bj-hist-{pid or sku_id}"[:64]
+                if price_krw > 0:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO historical_sale_records (
+                            record_id, external_order_id, remote_listing_id,
+                            channel_code, raw_title, brand, category, size,
+                            market_tier, garment_season, sold_price_krw,
+                            sold_at, sold_month, source, imported_at
+                        ) VALUES (
+                            ?, ?, ?, 'BUNJANG', ?, ?, ?, ?,
+                            'MAINSTREAM', 'ALL_SEASON', ?, ?, ?, 'BUNJANG_SYNC_MIGRATED', ?
+                        );
+                        """,
+                        (
+                            rec_id,
+                            ext_id,
+                            pid,
+                            title,
+                            str(row["brand"] or ""),
+                            str(row["category"] or ""),
+                            str(row["size"] or ""),
+                            price_krw,
+                            sold_at,
+                            sold_month,
+                            now_iso,
+                        ),
+                    )
+                conn.execute("DELETE FROM sale_outcomes WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM channel_listings WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM cross_channel_links WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
+                cleaned += 1
+    except Exception:
+        return cleaned
+    return cleaned
+
+
 __all__ = [
     "apply_sync_delta",
     "read_local_outbound_changes",
     "read_sync_delta",
     "register_synced_media",
+    "cleanup_ghost_bunjang_sold_skus",
     "upsert_sku_from_workstation",
 ]

@@ -35,6 +35,7 @@ from nnos.ledger.dashboard_telemetry_repo import (
     read_platform_status_snapshots,
 )
 from nnos.ledger.hub_sync_repo import (
+    cleanup_ghost_bunjang_sold_skus,
     read_sync_delta,
     register_synced_media,
     upsert_sku_from_workstation,
@@ -153,7 +154,15 @@ class HeadlessHubDaemon:
             "last_detail": "",
             "total_sync_calls": 0,
             "total_media_uploads": 0,
+            "active_sse_clients": 0,
         }
+        for _sid, _rt in self._runtimes.items():
+            try:
+                _cleaned = cleanup_ghost_bunjang_sold_skus(_rt.db)
+                if _cleaned > 0:
+                    logger.info("Migrated %d ghost BUNJANG_SYNC SKUs for %s", _cleaned, _sid)
+            except Exception:
+                pass
         self._media_telemetry: dict[str, dict[str, Any]] = {}
         self._live_ops_feed: deque[dict[str, Any]] = deque(maxlen=40)
 
@@ -241,7 +250,10 @@ class HeadlessHubDaemon:
         now_iso = kst_now().isoformat(timespec="seconds")
         with self._lock:
             prev_mono = float(self._workstation_state.get("last_seen_mono") or 0.0)
-            was_connected = prev_mono > 0.0 and (now_mono - prev_mono) <= 45.0
+            active_sse = int(self._workstation_state.get("active_sse_clients") or 0)
+            was_connected = active_sse > 0 or (
+                prev_mono > 0.0 and (now_mono - prev_mono) <= 180.0
+            )
             self._workstation_state["last_seen_mono"] = now_mono
             self._workstation_state["last_seen_at"] = now_iso
             self._workstation_state["last_store_id"] = str(store_id or "")
@@ -268,6 +280,40 @@ class HeadlessHubDaemon:
                 message=detail,
                 store_id=store_id,
             )
+
+    def set_workstation_sse_delta(self, delta: int) -> None:
+        now_mono = time.monotonic()
+        now_iso = kst_now().isoformat(timespec="seconds")
+        with self._lock:
+            prev = int(self._workstation_state.get("active_sse_clients") or 0)
+            nxt = max(0, prev + int(delta))
+            self._workstation_state["active_sse_clients"] = nxt
+            if nxt > 0:
+                self._workstation_state["last_seen_mono"] = now_mono
+                self._workstation_state["last_seen_at"] = now_iso
+                self._workstation_state["last_action"] = "sse_connected"
+                self._workstation_state["last_detail"] = "메인 PC SSE 상시 채널 연결 유지"
+        if prev == 0 and nxt > 0:
+            self._append_live_op(
+                source="main_pc",
+                kind="os_connected",
+                message="메인 PC OS 상시 연결됨 (SSE 실시간 채널)",
+            )
+        elif prev > 0 and nxt == 0:
+            self._append_live_op(
+                source="main_pc",
+                kind="os_disconnected",
+                message="메인 PC OS SSE 연결 종료 · 서버 단독 모드 대기",
+            )
+
+    def touch_workstation_heartbeat(self, action: str = "sse_keepalive") -> None:
+        now_mono = time.monotonic()
+        now_iso = kst_now().isoformat(timespec="seconds")
+        with self._lock:
+            self._workstation_state["last_seen_mono"] = now_mono
+            self._workstation_state["last_seen_at"] = now_iso
+            if not self._workstation_state.get("last_action"):
+                self._workstation_state["last_action"] = action
 
     @property
     def event_bus(self) -> HubEventBus:
@@ -1599,10 +1645,15 @@ class HeadlessHubDaemon:
         now = kst_now()
         now_mono = time.monotonic()
         last_mono = float(ws_copy.get("last_seen_mono") or 0.0)
+        active_sse = int(ws_copy.get("active_sse_clients") or 0)
         seconds_ago = round(max(0.0, now_mono - last_mono), 1) if last_mono > 0.0 else None
-        connected = bool(last_mono > 0.0 and seconds_ago is not None and seconds_ago <= 45.0)
+        connected = bool(
+            active_sse > 0 or (last_mono > 0.0 and seconds_ago is not None and seconds_ago <= 180.0)
+        )
         if connected:
-            ws_mode_label = "메인 PC OS 실시간 연결됨"
+            ws_mode_label = (
+                "메인 PC OS 상시 연결됨" if active_sse > 0 else "메인 PC OS 실시간 연결됨"
+            )
         elif last_mono > 0.0:
             ws_mode_label = "메인 PC 오프라인 · 서버 단독 모드"
         else:

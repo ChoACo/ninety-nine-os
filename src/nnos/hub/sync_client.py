@@ -57,6 +57,7 @@ class RemoteHubSyncClient:
     def _headers(self, *, json_body: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {
             "User-Agent": _HUB_CLIENT_UA,
+            "X-NNOS-Client": "desktop-os",
             "Accept": "application/json",
         }
         if json_body:
@@ -312,7 +313,14 @@ class RemoteHubSseBridge:
         url = f"{self._client.hub_url}/api/events"
         if self._client.api_token:
             url += f"?token={quote(self._client.api_token, safe='')}"
-        req = Request(url, headers={"Accept": "text/event-stream", "User-Agent": _HUB_CLIENT_UA})
+        req = Request(
+                        url,
+                        headers={
+                            "Accept": "text/event-stream",
+                            "User-Agent": _HUB_CLIENT_UA,
+                            "X-NNOS-Client": "desktop-os",
+                        },
+                    )
         with urlopen(req, timeout=30.0) as resp:
             event_type = ""
             data_lines: list[str] = []

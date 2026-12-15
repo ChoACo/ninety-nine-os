@@ -111,10 +111,17 @@ def _read_bunjang_status(
             WHERE UPPER(channel_code) = 'BUNJANG'
               AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month')
             UNION ALL
-            SELECT sold_price_krw AS price_krw, sold_at
-            FROM historical_sale_records
-            WHERE UPPER(channel_code) = 'BUNJANG'
-              AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month')
+            SELECT h.sold_price_krw AS price_krw, h.sold_at
+            FROM historical_sale_records AS h
+            WHERE UPPER(h.channel_code) = 'BUNJANG'
+              AND date(substr(h.sold_at, 1, 10)) >= date(?, 'start of month')
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_listings AS cl
+                  JOIN sale_outcomes AS so ON so.sku_id = cl.sku_id
+                  WHERE LOWER(cl.channel_code) = 'bunjang'
+                    AND COALESCE(h.remote_listing_id, '') != ''
+                    AND cl.remote_listing_id = h.remote_listing_id
+              )
         )
         SELECT COUNT(*) AS cnt, COALESCE(SUM(price_krw), 0) AS rev
         FROM bunjang_sales;
