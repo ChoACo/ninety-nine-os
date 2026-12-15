@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from .proshop_common import (
     ALL_HIDDEN_STATUS_LABEL,
     BUNJANG_MANAGE_URL,
@@ -60,6 +62,9 @@ from .proshop_common import (
     urlsplit,
 )
 
+logger = logging.getLogger(__name__)
+
+
 # A successful bulk PATCH can re-sort the manage table by 상품 수정일 while the
 # DOM re-renders. Give that short transition a bounded moment before deciding a
 # saved row disappeared from the current pagination.
@@ -73,8 +78,8 @@ class ProshopEditMixin(ProshopCommonMixin):
         try:
             if cancel.count() == 1 and cancel.is_visible():
                 cancel.click()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("proshop_edit ignored error: %s", _exc)
 
     @staticmethod
     def _tag_button_values(tag_cell: Any) -> list[str]:
@@ -91,8 +96,8 @@ class ProshopEditMixin(ProshopCommonMixin):
                 if callable(wait_for):
                     try:
                         wait_for(state="visible", timeout=750)
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        logger.debug("proshop_edit ignored error: %s", _exc)
                 values = [
                     value
                     for raw_text in buttons.all_text_contents()
@@ -789,8 +794,8 @@ class ProshopEditMixin(ProshopCommonMixin):
             highest_emitted_units = clamped
             try:
                 progress_callback(clamped, total_progress_units, label)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("proshop_edit ignored error: %s", _exc)
 
         emit_edit_progress(0, f"프로상점 편집모드 진입 중 · 총 {total_prepared:,}벌")
         page: Any | None = None
@@ -1260,8 +1265,8 @@ class ProshopEditMixin(ProshopCommonMixin):
                             self._dismiss_proshop_save_confirmation(page)
                             try:
                                 page.goto(BUNJANG_MANAGE_URL)
-                            except Exception:
-                                pass
+                            except Exception as _exc:
+                                logger.debug("proshop_edit ignored error: %s", _exc)
                         attempted_text = "저장 후" if page_save_attempted else "저장 전"
                         error = (
                             f"번개장터 '{status_label}' 프로상점 페이지 일괄 수정 "
@@ -1302,8 +1307,8 @@ class ProshopEditMixin(ProshopCommonMixin):
                 # It never invokes the final 저장완료 action.
                 try:
                     page.goto(BUNJANG_MANAGE_URL)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("proshop_edit ignored error: %s", _exc)
             error = (
                 "번개장터 프로상점 연결 실패 "
                 f"(현재 URL={self._page_url(page)}): {exc}"
@@ -2127,8 +2132,8 @@ class ProshopEditMixin(ProshopCommonMixin):
                     timeout=1_200,
                 )
                 return
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("proshop_edit ignored error: %s", _exc)
         page.wait_for_timeout(250)
 
     def _restore_proshop_normal_view(self, page: Any) -> None:
@@ -2169,12 +2174,12 @@ class ProshopEditMixin(ProshopCommonMixin):
             close = page.locator(PROSHOP_MODAL_CLOSE_SELECTOR)
             if close.count() == 1 and close.is_visible():
                 close.click()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("proshop_edit ignored error: %s", _exc)
         try:
             leave = page.get_by_role("button", name="나가기", exact=True)
             if leave.count() == 1 and leave.is_visible():
                 leave.click()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("proshop_edit ignored error: %s", _exc)
         self._dismiss_proshop_save_confirmation(page)

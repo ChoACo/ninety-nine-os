@@ -13,6 +13,7 @@ from __future__ import annotations
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
 import json
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, time
@@ -96,6 +97,9 @@ from .cashflow_reconcile import (
     strict_brand_and_size_compatible,
 )
 
+logger = logging.getLogger(__name__)
+
+
 
 def _band_post_url_owners(
     db: Any, skus: Sequence[Sku]
@@ -123,8 +127,8 @@ def _band_post_url_owners(
                 reference = str(row["remote_url"] or "").strip()
                 if reference:
                     owners.setdefault(reference, set()).add(str(row["sku_id"]))
-    except Exception:
-        pass
+    except Exception as _exc:
+        logger.debug("cashflow_service ignored error: %s", _exc)
     return owners
 
 
@@ -457,8 +461,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         if callable(marker):
             try:
                 marker("band", "default")
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("cashflow_service ignored error: %s", _exc)
         return result
 
     def learn_band_market_history(
@@ -516,8 +520,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
             for account in ("default", "slot2"):
                 try:
                     marker("band", account)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("cashflow_service ignored error: %s", _exc)
         return candidates
 
     def scan_band_own_posts_with_matches(
@@ -620,8 +624,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                         "WHERE post_uid = ? AND COALESCE(sku_id, '') = '';",
                         matched_post_links,
                     )
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("cashflow_service ignored error: %s", _exc)
         order = {"낙찰 확정": 0, "입찰 후보": 1, "입찰중 (마감전)": 2, "진행중": 3}
         rows.sort(
             key=lambda row: (
@@ -639,8 +643,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
             ):
                 try:
                     marker("band", account)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("cashflow_service ignored error: %s", _exc)
         return {
             "rows": rows,
             "total": len(rows),
@@ -684,8 +688,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                 account_id = str(getattr(adapter, "account_id", "default") or "default")
                 try:
                     marker("band", account_id)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("cashflow_service ignored error: %s", _exc)
         return result
 
     def reconcile_band_sales_and_delete_bunjang(
@@ -741,8 +745,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                         if running_slot == planned_slot and running_pid > 0:
                             os.kill(running_pid, 0)
                             return {"skipped": True, "reason": "같은 회차가 이미 실행 중입니다."}
-                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                        pass
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError) as _exc:
+                        logger.debug("cashflow_service ignored error: %s", _exc)
                 conn.execute(
                     """INSERT INTO scheduler_checkpoints (
                            task_key, last_started_at, status, detail_json, updated_at
@@ -961,8 +965,8 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
             for account in shell_result.get("succeeded_accounts", ()):
                 try:
                     marker("band", str(account))
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("cashflow_service ignored error: %s", _exc)
         ok_ids = set(shell_result.get("succeeded_sku_ids", ()))
         result.update(
             planned_count=int(result.get("queued_count", 0)),

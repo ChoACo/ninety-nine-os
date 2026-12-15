@@ -244,8 +244,8 @@ class DefaultChromeProcessLauncher:
                     **self._win_no_window_kwargs(),
                 )
                 killed += 1
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
         return killed
 
 
@@ -418,8 +418,8 @@ class _PlaywrightBrowserAdapter:
         finally:
             try:
                 cdp.detach()
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
 
     def send_page_cdp(
         self,
@@ -436,8 +436,8 @@ class _PlaywrightBrowserAdapter:
         finally:
             try:
                 session.detach()
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
 
     def disconnect(self) -> None:
         if self._disconnected:
@@ -445,8 +445,8 @@ class _PlaywrightBrowserAdapter:
         self._disconnected = True
         try:
             self._pw.stop()
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("web_cdp ignored error: %s", _exc)
 
 
 class PlaywrightCdpConnector:
@@ -472,8 +472,8 @@ class PlaywrightCdpConnector:
         except Exception:
             try:
                 pw.stop()
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
             raise
         return _PlaywrightBrowserAdapter(endpoint=endpoint, pw_instance=pw, browser=browser)
 
@@ -880,8 +880,8 @@ class WebCDPTransport:
                             try:
                                 self._http_client.close_target(verified.port, target_id)
                                 closed_ids.append(target_id)
-                            except Exception:
-                                pass
+                            except Exception as _exc:
+                                logger.debug("web_cdp ignored error: %s", _exc)
 
                 # Also reconcile attached handle's open page objects if present
                 self._prune_handle_pages()
@@ -957,8 +957,8 @@ class WebCDPTransport:
             if self.is_owned_page_url(other.url) or is_blank_or_newtab_url(other.url):
                 try:
                     other.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("web_cdp ignored error: %s", _exc)
         return primary
 
     def register_role_tabs(self, role_urls: Mapping[str, str]) -> None:
@@ -1181,14 +1181,14 @@ class WebCDPTransport:
                 "background" if background else "foreground",
                 encoding="utf-8",
             )
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("web_cdp ignored error: %s", _exc)
 
     def _clear_persisted_chrome_mode(self) -> None:
         try:
             self._chrome_mode_marker().unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("web_cdp ignored error: %s", _exc)
 
     def open(self, *, background: bool | None = None) -> TransportHealth:
         """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
@@ -1237,8 +1237,8 @@ class WebCDPTransport:
         if stale_marker.exists():
             try:
                 stale_marker.unlink()
-            except OSError:
-                pass
+            except OSError as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
 
         chrome_exe = self._launcher.resolve_chrome_path()
         self._profile_dir.mkdir(parents=True, exist_ok=True)
@@ -1344,8 +1344,8 @@ class WebCDPTransport:
             try:
                 if active.is_connected():
                     return active
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
         self._discard_active_handle(count_as_stale=False)
         handle = self._resolve_connector().connect(
             verified.endpoint, ws_debugger_url=verified.ws_debugger_url
@@ -1476,8 +1476,8 @@ class WebCDPTransport:
         if handle is not None:
             try:
                 handle.send_browser_cdp("Storage.getCookies")
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("web_cdp ignored error: %s", _exc)
             try:
                 handle.send_browser_cdp("Browser.close")
             except Exception:
@@ -1486,8 +1486,8 @@ class WebCDPTransport:
             if temp_handle_created:
                 try:
                     handle.disconnect()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("web_cdp ignored error: %s", _exc)
 
         self._discard_active_handle(count_as_stale=False)
 

@@ -25,6 +25,7 @@ from nnos.hub.media_proxy import (
     render_media_bytes,
     resolve_safe_media_path,
 )
+from nnos.ledger.backup_verifier import verify_sqlite_backup
 from nnos.ledger.dashboard_telemetry_repo import (
     read_daily_platform_sales,
     read_ops_health_summary,
@@ -1372,6 +1373,36 @@ class HeadlessHubDaemon:
             disk_total_gb = round(usage.total / (1024**3), 1)
         except OSError:
             pass
+        latest_backups: dict[str, dict[str, Any]] = {}
+        band_session_alerts: list[dict[str, Any]] = []
+        for sid, rt in runtimes_copy.items():
+            roots = self._resolve_media_roots(rt)
+            if roots:
+                bdir = roots[0] / "backups" / "daily"
+                if bdir.is_dir():
+                    files = sorted(bdir.glob("nnos_*.sqlite3"), reverse=True)
+                    if files:
+                        latest = files[0]
+                        latest_backups[sid] = {
+                            "file": latest.name,
+                            "size_mb": round(latest.stat().st_size / (1024 * 1024), 2),
+                        }
+            for acc in self._probe_band_accounts(rt):
+                if not acc.get("connected"):
+                    band_session_alerts.append(
+                        {
+                            "store_id": sid,
+                            "account_id": acc.get("account_id", ""),
+                            "label": acc.get("label", ""),
+                            "status": acc.get("status", "미확인"),
+                        }
+                    )
+        if band_session_alerts:
+            self._event_bus.publish(
+                "band_session_alert",
+                "all",
+                {"alerts": band_session_alerts},
+            )
         return {
             "mode": self._mode,
             "uptime_sec": self.uptime_sec,
@@ -1380,6 +1411,8 @@ class HeadlessHubDaemon:
             "media_vault_counts": store_media,
             "thumb_cache_count": thumb_cache_count,
             "backup_mirror_dir": os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip(),
+            "latest_backups": latest_backups,
+            "band_session_alerts": band_session_alerts,
             "captured_at": kst_now().isoformat(timespec="seconds"),
         }
 
@@ -1463,6 +1496,16 @@ class HeadlessHubDaemon:
                     dst_conn.close()
                     src_conn.close()
                 tmp_file.replace(dest_file)
+                verify_res = verify_sqlite_backup(dest_file)
+                if not verify_res.get("ok"):
+                    results[sid] = {
+                        "ok": False,
+                        "path": str(dest_file),
+                        "integrity_ok": False,
+                        "quick_check": verify_res.get("quick_check", "failed"),
+                        "error": verify_res.get("error", "PRAGMA quick_check failed"),
+                    }
+                    continue
 
                 # Prune old daily backups beyond retention_days
                 existing = sorted(backup_dir.glob("nnos_*.sqlite3"), reverse=True)
@@ -1501,6 +1544,8 @@ class HeadlessHubDaemon:
                     "path": str(dest_file),
                     "size_mb": round(dest_file.stat().st_size / (1024 * 1024), 2),
                     "mirrored_to": mirrored_to,
+                    "integrity_ok": True,
+                    "quick_check": verify_res.get("quick_check", "ok"),
                     "wal_checkpoint_ok": wal_checkpoint_ok,
                     "thumb_cache_pruned": thumb_prune.get("removed_files", 0),
                 }

@@ -1,5 +1,6 @@
 """Dedicated Chrome profile; never attach to the user's ordinary Chrome."""
 from __future__ import annotations
+import logging
 
 import json
 import os
@@ -10,6 +11,9 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from ._profile_bridge import app_data_root
+
+logger = logging.getLogger(__name__)
+
 
 DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
 BAND_PERMISSION_PATH_MARKER = "/setting/member-permission"
@@ -68,8 +72,8 @@ def acquire_band_page(context, target_url: str = DEFAULT_BAND_URL):
         if is_band_page_url(other.url) or _is_blank_page_url(other.url):
             try:
                 other.close()
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("band_session ignored error: %s", _exc)
     return primary
 
 
@@ -104,14 +108,14 @@ class BandSession:
                 "background" if background else "foreground",
                 encoding="utf-8",
             )
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("band_session ignored error: %s", _exc)
 
     def _clear_persisted_mode(self) -> None:
         try:
             self._mode_marker.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("band_session ignored error: %s", _exc)
 
     def _read(self, port: int, route: str):
         with self._opener.open(f"http://127.0.0.1:{port}{route}", timeout=1) as response:
@@ -187,8 +191,8 @@ class BandSession:
                         self._opener.open(
                             f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=1
                         ).close()
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        logger.debug("band_session ignored error: %s", _exc)
 
     @staticmethod
     def chrome_path() -> Path:
@@ -214,14 +218,14 @@ class BandSession:
                 cdp = browser.new_browser_cdp_session()
                 try:
                     cdp.send("Storage.getCookies")
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("band_session ignored error: %s", _exc)
                 try:
                     cdp.send("Browser.close")
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as _exc:
+                    logger.debug("band_session ignored error: %s", _exc)
+        except Exception as _exc:
+            logger.debug("band_session ignored error: %s", _exc)
         lock_files = ("SingletonLock", "SingletonCookie", "lockfile")
         for attempt in range(70):
             if not self.status()["connected"] and not any(
@@ -239,8 +243,8 @@ class BandSession:
             for name in (*lock_files, "DevToolsActivePort"):
                 try:
                     (self.profile / name).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as _exc:
+                    logger.debug("band_session ignored error: %s", _exc)
             self._last_background = None
             _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
             self._clear_persisted_mode()
@@ -269,8 +273,8 @@ class BandSession:
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        except Exception:
-            pass
+        except Exception as _exc:
+            logger.debug("band_session ignored error: %s", _exc)
 
     def open(self, *, background: bool = False) -> dict:
         current = self.status()

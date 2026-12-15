@@ -348,8 +348,8 @@ class RemoteHubSseBridge:
         if callable(self._on_event):
             try:
                 self._on_event(event_type, store_id, parsed)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("sync_client ignored error: %s", _exc)
 
 
 
@@ -427,8 +427,8 @@ class WorkstationSyncCoordinator:
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self._state_path)
-        except OSError:
-            pass
+        except OSError as _exc:
+            logger.debug("sync_client ignored error: %s", _exc)
 
     @property
     def client(self) -> RemoteHubSyncClient:
@@ -460,8 +460,8 @@ class WorkstationSyncCoordinator:
         if callable(self._on_status_change):
             try:
                 self._on_status_change(connected, detail)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("sync_client ignored error: %s", _exc)
 
     def _start_sse_bridge(self) -> None:
         with self._lock:
@@ -483,8 +483,8 @@ class WorkstationSyncCoordinator:
         if callable(self._on_remote_change):
             try:
                 self._on_remote_change(store_id, event_type, payload)
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.debug("sync_client ignored error: %s", _exc)
 
     def start(self, *, initial_pull: bool = True) -> None:
         if self.is_running:
@@ -626,8 +626,8 @@ class WorkstationSyncCoordinator:
                                         ("http://", "https://")
                                     ):
                                         rows.append((f"band-{bpid}", sval))
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    logger.debug("sync_client ignored error: %s", _exc)
         except Exception as exc:
             logger.debug("Media backfill DB scan skipped for %s: %s", store_id, exc)
             return 0
@@ -790,8 +790,8 @@ class RemoteCdpCommandDelegate:
                             max(1, int(last_job.get("progress_total") or 100)),
                             str(last_job.get("message") or "원격 노트북 서버 작업 중..."),
                         )
-                    except Exception:
-                        pass
+                    except Exception as _exc:
+                        logger.debug("sync_client ignored error: %s", _exc)
                 if status in {"COMPLETED", "FAILED", "SKIPPED_LOCKOUT"}:
                     if status == "FAILED":
                         err_msg = last_job.get("error") or last_job.get("message")
