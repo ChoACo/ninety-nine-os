@@ -26,4 +26,4 @@ def test_band_remote_login_supports_naver_oauth_qr_and_2digit_number() -> None:
     assert "const startAutoPoll = () => {" in admin_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-l";' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js

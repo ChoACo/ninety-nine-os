@@ -21,6 +21,7 @@ from nnos.domain.enums import ChannelCode
 from nnos.hub.event_bus import HubEventBus
 from nnos.hub.media_proxy import (
     ALLOWED_IMAGE_EXTENSIONS,
+    fetch_and_cache_remote_image,
     prune_disk_thumb_cache,
     render_media_bytes,
     resolve_safe_media_path,
@@ -46,6 +47,7 @@ from nnos.ledger.mobile_band_repo import (
 from nnos.ledger.mobile_pickup_repo import (
     list_band_media_files,
     list_band_remote_urls,
+    list_sku_band_remote_urls,
     list_sku_media_candidates,
     list_sku_media_files,
     list_sold_pickup_items,
@@ -735,18 +737,12 @@ class HeadlessHubDaemon:
             if not slots:
                 paths = list_sku_media_files(runtime.db, entity_id)
                 slots = [[p] for p in paths]
-            if index < 0 or index >= len(slots):
-                raise FileNotFoundError(
-                    f"Media index out of range: {norm_kind}/{entity_id}/{index}"
-                )
-            candidate_paths = slots[index]
+            if 0 <= index < len(slots):
+                candidate_paths = slots[index]
         elif norm_kind == "band":
             paths = list_band_media_files(runtime.db, entity_id)
-            if index < 0 or index >= len(paths):
-                raise FileNotFoundError(
-                    f"Media index out of range: {norm_kind}/{entity_id}/{index}"
-                )
-            candidate_paths = [paths[index]]
+            if 0 <= index < len(paths):
+                candidate_paths = [paths[index]]
             # Band learning thumbnails are shared across stores under the primary Hub data_root.
             with self._lock:
                 other_runtimes = [rt for sid, rt in self._runtimes.items() if sid != store_id]
@@ -759,11 +755,27 @@ class HeadlessHubDaemon:
         else:
             raise ValueError(f"Unsupported media kind: {kind!r}")
 
+        # Priority 1: Local synced file from Main PC (highest quality, zero network)
         safe_path: Path | None = None
         for raw_cand in candidate_paths:
             safe_path = resolve_safe_media_path(raw_cand, allowed_roots)
             if safe_path is not None:
                 break
+
+        # Priority 2: Hub autonomous remote fetch & local cache (works when Main PC is offline)
+        if safe_path is None and allowed_roots:
+            remote_urls = (
+                list_band_remote_urls(runtime.db, entity_id)
+                if norm_kind == "band"
+                else list_sku_band_remote_urls(runtime.db, entity_id)
+            )
+            if remote_urls:
+                picked_url = (
+                    remote_urls[index] if 0 <= index < len(remote_urls) else remote_urls[0]
+                )
+                hub_cache_dir = allowed_roots[0] / "media_vault" / "hub_fetched"
+                safe_path = fetch_and_cache_remote_image(picked_url, hub_cache_dir)
+
         if safe_path is None:
             logger.warning(
                 "Media not accessible: kind=%s id=%s idx=%s raw=%r roots=%s",

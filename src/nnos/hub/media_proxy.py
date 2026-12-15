@@ -9,9 +9,11 @@ import mimetypes
 import re
 import threading
 import time
+import urllib.request
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageOps
 
@@ -236,7 +238,58 @@ def prune_disk_thumb_cache(
         "remaining_bytes": total_bytes,
     }
 
+
+
+_REMOTE_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://band.us/",
+}
+_MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def fetch_and_cache_remote_image(
+    remote_url: str,
+    cache_dir: Path,
+    *,
+    timeout_sec: float = 12.0,
+) -> Path | None:
+    """Autonomously fetch a remote HTTPS image on the Hub and cache it locally."""
+    url = str(remote_url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return None
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    if suffix not in ALLOWED_IMAGE_EXTENSIONS:
+        suffix = ".jpg"
+    cache_root = Path(cache_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+    target = cache_root / f"{digest}{suffix}"
+    try:
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+    except OSError:
+        pass
+
+    try:
+        req = urllib.request.Request(url, headers=_REMOTE_FETCH_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = resp.read(_MAX_REMOTE_IMAGE_BYTES + 1)
+        if not data or len(data) > _MAX_REMOTE_IMAGE_BYTES:
+            return None
+        tmp_path = cache_root / f".{digest}.{threading.get_ident()}.tmp"
+        tmp_path.write_bytes(data)
+        tmp_path.replace(target)
+        return target
+    except Exception as exc:
+        logger.debug("Hub autonomous media fetch failed for %s: %s", url, exc)
+        return None
+
+
 __all__ = [
+    "fetch_and_cache_remote_image",
     "ALLOWED_IMAGE_EXTENSIONS",
     "clear_media_cache",
     "prune_disk_thumb_cache",

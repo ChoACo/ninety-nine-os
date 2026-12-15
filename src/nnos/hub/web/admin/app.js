@@ -175,16 +175,17 @@ async function renderControlView() {
       <div class="kpi-tile">
         <div class="kpi-label">${escapeHtml(mc.month || "")}월 통합 매출</div>
         <div class="kpi-val" style="font-size:18px;">${formatKrw(mc.combined_month_revenue_krw)}</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">번장 활성 재고</div>
         <div class="kpi-val">${escapeHtml(bj.active_count ?? 0)}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김 ${bj.hidden_or_reserved_count || 0} · 30일 ${bj.sold_30d_count || 0}건</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김 ${bj.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bj.sold_30d_count || 0}건</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">밴드 활성 게시</div>
         <div class="kpi-val">${escapeHtml(bd.active_count ?? 0)}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">예약 ${bd.hidden_or_reserved_count || 0} · 30일 ${bd.sold_30d_count || 0}건</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">예약 ${bd.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bd.sold_30d_count || 0}건</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">예외 · 운영경고</div>

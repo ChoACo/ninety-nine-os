@@ -331,6 +331,56 @@ def list_band_remote_urls(db: Any, band_pid: str) -> list[str]:
     return remote_urls
 
 
+
+def list_sku_band_remote_urls(db: Any, sku_id: str) -> list[str]:
+    """Return remote Band CDN image URLs linked to a SKU (for Hub fallback when Main PC is off)."""
+    sid = str(sku_id or "").strip()
+    if not sid:
+        return []
+    with db.read_connection() as conn:
+        try:
+            rows = conn.execute(
+                """
+                SELECT bp.thumbnail_path, bp.photo_urls_json
+                FROM cross_channel_links AS ccl
+                JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid
+                WHERE ccl.sku_id = ?
+                  AND UPPER(ccl.channel_code) = 'BAND'
+                ORDER BY bp.updated_at DESC
+                LIMIT 3;
+                """,
+                (sid,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        if not rows:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT bp.thumbnail_path, bp.photo_urls_json
+                    FROM skus AS s
+                    JOIN band_ledger_posts AS bp
+                      ON LOWER(TRIM(bp.title)) = LOWER(TRIM(s.title))
+                    WHERE s.sku_id = ?
+                    ORDER BY bp.updated_at DESC
+                    LIMIT 3;
+                    """,
+                    (sid,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+    urls: list[str] = []
+    for row in rows:
+        _, remote_u = _split_band_paths(
+            str(row["thumbnail_path"] or ""),
+            row["photo_urls_json"],
+        )
+        for u in remote_u:
+            if u not in urls:
+                urls.append(u)
+    return urls
+
+
 def list_band_media_files(db: Any, band_pid: str) -> list[str]:
     """Return ordered local file paths for a Band post (backup thumb + linked SKU fallback)."""
     with db.read_connection() as conn:

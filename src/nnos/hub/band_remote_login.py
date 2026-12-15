@@ -175,6 +175,14 @@ class BandRemoteLoginManager:
                 if port:
                     cdp_url = f"http://127.0.0.1:{port}"
             if not cdp_url:
+                profile_dir = getattr(session, "profile", None)
+                if profile_dir is not None:
+                    dt_file = Path(profile_dir) / "DevToolsActivePort"
+                    if dt_file.is_file():
+                        lines = dt_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        if lines and lines[0].strip().isdigit():
+                            cdp_url = f"http://127.0.0.1:{lines[0].strip()}"
+            if not cdp_url:
                 raise RuntimeError("전용 크롬 CDP 주소를 찾지 못했습니다.")
 
             from playwright.sync_api import sync_playwright
