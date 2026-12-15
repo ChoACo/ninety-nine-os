@@ -507,9 +507,7 @@ class HubApiServer:
                     self._send_json(
                         200,
                         {
-                            "client_ip": raw_ip,
                             "web_allowed": allowed,
-                            "apk_download_url": "/download/99-os.apk",
                         },
                     )
                     return
