@@ -667,7 +667,14 @@ class HeadlessHubDaemon:
         roots: list[Path] = []
         storage = getattr(runtime, "storage", None)
         if storage is not None:
-            for attr in ("app_root", "hot_root", "cold_root", "data_root"):
+            for attr in (
+                "app_root",
+                "hot_media_root",
+                "cold_archive_root",
+                "hot_root",
+                "cold_root",
+                "data_root",
+            ):
                 val = getattr(storage, attr, None)
                 if val:
                     roots.append(Path(val))
@@ -716,6 +723,14 @@ class HeadlessHubDaemon:
         allowed_roots = self._resolve_media_roots(runtime)
         safe_path = resolve_safe_media_path(paths[index], allowed_roots)
         if safe_path is None:
+            logger.warning(
+                "Media not accessible: kind=%s id=%s idx=%s raw=%r roots=%s",
+                norm_kind,
+                entity_id,
+                index,
+                paths[index],
+                [str(r) for r in allowed_roots],
+            )
             raise FileNotFoundError(f"Media file not accessible: {norm_kind}/{entity_id}/{index}")
         return render_media_bytes(safe_path, size=size)
 
@@ -746,7 +761,11 @@ class HeadlessHubDaemon:
                     raw = str(open_fn("band", f"status:{account_id}") or "").strip()
                     if raw:
                         status_text = raw
-                        connected = ("로그인됨" in raw) or ("세션 저장" in raw)
+                        connected = (
+                            ("로그인됨" in raw)
+                            and ("미확인" not in raw)
+                            and ("필요" not in raw)
+                        )
                 except Exception as exc:
                     status_text = f"확인 불가 ({exc})"
             accounts.append(

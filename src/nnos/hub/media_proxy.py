@@ -50,6 +50,10 @@ def resolve_safe_media_path(
     norm_slash = cleaned.replace("\\", "/")
     lower_slash = norm_slash.lower()
     for anchor in (
+        "/media_vault/",
+        "/band_learning_thumbs/",
+        "/band_backup/",
+        "/bunjang_backup/",
         "/hot_media/",
         "/synced_media/",
         "/cold_archive/",
@@ -69,6 +73,12 @@ def resolve_safe_media_path(
                 candidates.append(root / rel_after_anchor)
                 if root.name.lower() != anchor.strip("/"):
                     candidates.append(root / anchor.strip("/") / rel_after_anchor)
+
+    # Filename fallback inside media_vault for cross-machine hash-named images
+    fname = norm_slash.rsplit("/", 1)[-1].strip()
+    if fname and Path(fname).suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+        for root in roots:
+            candidates.append(root / "media_vault" / fname)
 
     for cand in candidates:
         try:

@@ -771,7 +771,7 @@
       <button id="lbCloseBtn" class="btn btn-sm">닫기</button>
     </div>
     <div id="lbStage" class="lightbox-stage">
-      <img id="lbImg" src="" alt="원본 사진" />
+      <img id="lbImg" src="" alt="원본 사진" referrerpolicy="no-referrer" />
     </div>
     <div class="lightbox-nav">
       <button id="lbPrevBtn" class="btn btn-sm" style="min-width:80px;">◀ 이전</button>
@@ -1091,6 +1091,7 @@
       if (item.thumbnail_url) {
         const img = document.createElement("img");
         img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
         img.src = withTokenUrl(item.thumbnail_url);
         img.alt = item.title || "상품 사진";
         thumb.appendChild(img);
@@ -1298,6 +1299,7 @@
         if (it.thumbnail_url) {
           const img = document.createElement("img");
           img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
           img.src = withTokenUrl(it.thumbnail_url);
           img.alt = it.title || "밴드 사진";
           thumb.appendChild(img);
@@ -1439,6 +1441,7 @@
         if (it.thumbnail_url) {
           const img = document.createElement("img");
           img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
           img.src = withTokenUrl(it.thumbnail_url);
           img.alt = it.title || "상품 사진";
           thumb.appendChild(img);

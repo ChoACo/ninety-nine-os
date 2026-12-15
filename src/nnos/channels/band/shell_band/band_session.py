@@ -132,10 +132,32 @@ class BandSession:
                            and page.get("url", "").split("#")[0] == DEFAULT_BAND_URL), None)
             ua = f"{version.get('User-Agent', '')} {version.get('Browser', '')}".lower()
             is_headless = "headlesschrome" in ua
-            return {"connected": True, "target_ready": target is not None,
-                    "headless": is_headless,
-                    "endpoint": f"http://127.0.0.1:{port}",
-                    "profile": str(self.profile), "target_id": target.get("id") if target else None}
+            page_urls = [
+                str(page.get("url", "") or "").lower()
+                for page in pages
+                if page.get("type") == "page"
+            ]
+            auth_markers = (
+                "auth.band.us",
+                "/login",
+                "nid.naver.com",
+                "accounts.kakao.com",
+                "kauth.kakao.com",
+            )
+            auth_wall = any(any(m in url for m in auth_markers) for url in page_urls)
+            logged_in_page = (not auth_wall) and any(
+                is_band_page_url(url) and "/band/" in url for url in page_urls
+            )
+            return {
+                "connected": True,
+                "target_ready": target is not None,
+                "headless": is_headless,
+                "auth_wall": auth_wall,
+                "logged_in_page": logged_in_page,
+                "endpoint": f"http://127.0.0.1:{port}",
+                "profile": str(self.profile),
+                "target_id": target.get("id") if target else None,
+            }
         except (OSError, ValueError, KeyError, IndexError):
             return {"connected": False, "target_ready": False, "profile": str(self.profile)}
 
@@ -201,15 +223,54 @@ class BandSession:
         except Exception:
             pass
         lock_files = ("SingletonLock", "SingletonCookie", "lockfile")
-        for _ in range(100):
-            if not self.status()["connected"] and not any((self.profile / name).exists() for name in lock_files):
-                time.sleep(0.6)
+        for attempt in range(70):
+            if not self.status()["connected"] and not any(
+                (self.profile / name).exists() for name in lock_files
+            ):
+                time.sleep(0.4)
                 self._last_background = None
                 _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
                 self._clear_persisted_mode()
                 return
+            if attempt == 25:
+                self._force_terminate_profile_chrome()
             time.sleep(0.1)
+        if not self.status()["connected"]:
+            for name in (*lock_files, "DevToolsActivePort"):
+                try:
+                    (self.profile / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._last_background = None
+            _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
+            self._clear_persisted_mode()
+            return
         raise RuntimeError("전용 크롬 종료를 확인하지 못했습니다.")
+
+    def _force_terminate_profile_chrome(self) -> None:
+        """Kill only Chrome processes bound to this exact user-data-dir on Windows."""
+        if os.name != "nt":
+            return
+        profile_str = str(self.profile.resolve(strict=False)).replace("'", "''")
+        ps_cmd = (
+            "$target = '" + profile_str + "'; "
+            'Get-CimInstance Win32_Process -Filter "Name=\'chrome.exe\'" '
+            "| Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($target, "
+            "[System.StringComparison]::OrdinalIgnoreCase) -ge 0 } "
+            "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+            "-ErrorAction SilentlyContinue }"
+        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                check=False,
+                timeout=5,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
 
     def open(self, *, background: bool = False) -> dict:
         current = self.status()

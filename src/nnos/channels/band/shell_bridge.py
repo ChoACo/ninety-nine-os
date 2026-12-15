@@ -473,8 +473,7 @@ class ShellBandBridge:
         if account is None:
             return "로그인 필요"
         session = self.accounts_store.session(account)
-        if session.status().get("connected"):
-            return "로그인됨 · 전용 Chrome 실행 중"
+        live_status = session.status()
         profile = session.profile
         has_cookies = any(
             path.is_file()
@@ -486,10 +485,18 @@ class ShellBandBridge:
         timestamp = SecureStore(default_secure_store_path(self.storage)).get(
             f"session_verified:band:{account_id}"
         )
+        if live_status.get("connected"):
+            if live_status.get("auth_wall") or account.logged_in is False:
+                return "로그인 필요 (인증 화면 대기)"
+            if timestamp or account.logged_in is True or live_status.get("logged_in_page"):
+                return "로그인됨 · 전용 Chrome 실행 중"
+            return "로그인 미확인 (전용 Chrome 대기)"
         if timestamp and has_cookies:
             return f"로그인됨 ({timestamp})"
+        if account.logged_in is True and has_cookies:
+            return "로그인됨 (세션 저장)"
         if has_cookies:
-            return "세션 저장됨 (작업 시 자동 로그인)"
+            return "로그인 미확인 (세션 검증 필요)"
         return "로그인 필요"
 
     def publish_disposal_batch(
