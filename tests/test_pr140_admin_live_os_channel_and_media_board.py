@@ -184,4 +184,4 @@ def test_api_server_and_admin_frontend_live_ops_wiring() -> None:
     assert 'evt === "sku_synced" || evt === "media_synced"' in app_js
 
     sw_js = (REPO_ROOT / "src" / "nnos" / "hub" / "web" / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-n";' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js

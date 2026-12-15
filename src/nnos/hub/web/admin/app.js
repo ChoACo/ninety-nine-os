@@ -632,7 +632,16 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
       const modeQrBtn = bodyEl.querySelector("#rlModeQrBtn");
       const refreshBtn = bodyEl.querySelector("#rlRefreshBtn");
 
+      let actionBusy = false;
+      const setButtonsDisabled = (flag) => {
+        actionBusy = flag;
+        if (modeQrBtn) modeQrBtn.disabled = flag;
+        if (modeOtpBtn) modeOtpBtn.disabled = flag;
+        if (refreshBtn) refreshBtn.disabled = flag;
+      };
+
       const applyResult = (res) => {
+        if (res && res.busy) return;
         if (statusEl) {
           statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "자동 감지 중"}</span> ${escapeHtml(res.message || "")}`;
         }
@@ -663,7 +672,7 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
             stopPolling();
             return;
           }
-          if (pollBusy || activeMode !== "qr") return;
+          if (pollBusy || actionBusy || activeMode !== "qr") return;
           pollBusy = true;
           try {
             const res = await client.apiFetch(
@@ -679,6 +688,8 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
       };
 
       const runStart = async (mode) => {
+        if (actionBusy) return;
+        setButtonsDisabled(true);
         activeMode = mode;
         stopPolling();
         if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
@@ -697,12 +708,16 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
           }
         } catch (err) {
           if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+        } finally {
+          setButtonsDisabled(false);
         }
       };
 
       modeQrBtn?.addEventListener("click", () => void runStart("qr"));
       modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
       refreshBtn?.addEventListener("click", async () => {
+        if (actionBusy) return;
+        setButtonsDisabled(true);
         if (statusEl) statusEl.textContent = "화면 새로고침 중...";
         try {
           const res = await client.apiFetch(
@@ -711,6 +726,8 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
           applyResult(res);
         } catch (err) {
           if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+        } finally {
+          setButtonsDisabled(false);
         }
       });
       submitBtn?.addEventListener("click", async () => {
