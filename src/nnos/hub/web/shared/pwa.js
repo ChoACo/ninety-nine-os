@@ -24,6 +24,16 @@ export function initPwaAndNotifications({ client, surface, hudBtn, toastHost }) 
 
   // 1. Register Service Worker
   if ("serviceWorker" in navigator) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController && toastHost) {
+        showToast(toastHost, "새 버전이 적용되었습니다.", {
+          durationMs: 8000,
+          actionLabel: "지금 새로고침",
+          onAction: () => window.location.reload(),
+        });
+      }
+    });
     navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
       .then((reg) => {

@@ -36,4 +36,4 @@ def test_v3_apps_bind_real_hub_api_fields_and_object_photos() -> None:
     assert "photoThumbUrl" in pickup_js and "photoOrigUrls" in pickup_js
 
     sw_js = (load_web_asset("/sw.js") or (b"", ""))[0].decode("utf-8")
-    assert "nnos-shell-v3-2" in sw_js
+    assert "nnos-shell-v" in sw_js

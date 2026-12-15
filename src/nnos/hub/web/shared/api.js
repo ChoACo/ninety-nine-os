@@ -20,7 +20,7 @@ export function createHubClient(surface = "admin") {
   }
 
   function setToken(token) {
-    const cleaned = String(token || "").trim();
+    const cleaned = normalizeTokenInput(token);
     try {
       if (cleaned) {
         localStorage.setItem(tokenKey, cleaned);
@@ -235,4 +235,20 @@ export function photoOrigUrls(item, client) {
     urls.push(client.withTokenUrl(item.thumbnail_url));
   }
   return urls;
+}
+
+export function normalizeTokenInput(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s) || s.includes("token=")) {
+    try {
+      const url = new URL(s.startsWith("http") ? s : `https://local${s.startsWith("/") ? s : "/" + s}`);
+      const q = (url.searchParams.get("token") || "").trim();
+      if (q) return q;
+    } catch {
+      const m = s.match(/[?&]token=([^&#\s]+)/i);
+      if (m && m[1]) return decodeURIComponent(m[1]).trim();
+    }
+  }
+  return s.replace(/^Bearer\s+/i, "").trim();
 }

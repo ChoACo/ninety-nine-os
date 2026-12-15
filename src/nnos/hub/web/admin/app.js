@@ -5,6 +5,7 @@
  */
 
 import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { attachPullToRefresh } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
@@ -598,6 +599,7 @@ async function renderSystemView() {
                       data-sub="매장 픽업 전용 · ${escapeHtml(scopeLabel)} (/pickup)"
                       data-path="${escapeHtml(t.pairing_path)}">📱 QR 보기</button>
                     <button type="button" class="btn copy-tok-btn" data-url="${escapeHtml(fullUrl)}">링크 복사</button>
+                    <button type="button" class="btn copy-raw-tok-btn" data-token="${escapeHtml(t.token || "")}">토큰 복사</button>
                     <button type="button" class="btn rot-tok-btn" data-id="${escapeHtml(t.token_id)}">재발급</button>
                     <button type="button" class="btn btn-danger rev-tok-btn" data-id="${escapeHtml(t.token_id)}">폐기</button>
                   </div>
@@ -653,6 +655,18 @@ async function renderSystemView() {
         showToast(toastHost, "접속 링크를 복사했습니다.");
       } catch {
         showToast(toastHost, btn.dataset.url);
+      }
+    });
+  });
+  host.querySelectorAll(".copy-raw-tok-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const raw = btn.dataset.token || "";
+      if (!raw) return;
+      try {
+        await navigator.clipboard.writeText(raw);
+        showToast(toastHost, "픽업 토큰 값을 복사했습니다.");
+      } catch {
+        showToast(toastHost, raw);
       }
     });
   });
@@ -778,7 +792,9 @@ authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);
   authTokenInput.value = "";
-  await bootstrap();
+  await attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
+bootstrap();
 });
 
+attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
 bootstrap();

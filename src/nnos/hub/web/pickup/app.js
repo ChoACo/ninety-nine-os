@@ -4,6 +4,7 @@
  */
 
 import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { attachPullToRefresh, renderSkeletonCards } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
@@ -244,12 +245,27 @@ async function togglePickup(channel_code, item_key, picked_up) {
 
 async function loadPickup() {
   if (!state.activeStore) return;
+  if (!state.items.length) {
+    pickupListEl.innerHTML = renderSkeletonCards(6);
+  }
   const sid = encodeURIComponent(state.activeStore);
-  const res = await client.apiFetch(
-    `/api/stores/${sid}/pickup/sold?channel=${encodeURIComponent(state.channel)}&period=${encodeURIComponent(state.period)}`,
-  );
-  state.items = res.items || [];
-  renderList();
+  try {
+    const res = await client.apiFetch(
+      `/api/stores/${sid}/pickup/sold?channel=${encodeURIComponent(state.channel)}&period=${encodeURIComponent(state.period)}`,
+    );
+    state.items = res.items || [];
+    renderList();
+  } catch (err) {
+    if (err?.status === 401) {
+      openAuth("토큰이 만료되었거나 폐기되었습니다. 새 토큰을 입력하세요.");
+      return;
+    }
+    showToast(toastHost, `픽업 목록 불러오기 실패: ${err?.message || "네트워크 오류"}`, {
+      durationMs: 4000,
+      actionLabel: "다시 시도",
+      onAction: () => void loadPickup(),
+    });
+  }
 }
 
 async function bootstrap() {
@@ -275,7 +291,7 @@ async function bootstrap() {
     document.getElementById("kpiScope").textContent = scopeText;
     authOverlay.classList.remove("open");
     renderStoreTabs();
-    await loadPickup();
+    void loadPickup();
     state.sse?.close();
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
@@ -328,7 +344,9 @@ authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);
   authTokenInput.value = "";
-  await bootstrap();
+  await attachPullToRefresh(document.querySelector(".page-body"), () => loadPickup());
+bootstrap();
 });
 
+attachPullToRefresh(document.querySelector(".page-body"), () => loadPickup());
 bootstrap();
