@@ -38,7 +38,7 @@ from nnos.config.secure_store import SecureStore
 from nnos.gpu.studio.vton_catvton import default_vton_templates_dir
 from nnos.hub.api_server import detect_lan_ipv4
 from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT
-from nnos.hub.sync_client import RemoteHubSyncClient
+from nnos.hub.sync_client import _HUB_CLIENT_UA, RemoteHubSyncClient
 from nnos.hud.widgets.design_system import (
     PAGE_MARGINS,
     SECTION_SPACING,
@@ -830,7 +830,11 @@ class SettingsView(QWidget):
     ) -> dict[tuple[str, str], str] | None:
         req = Request(
             f"{hub_url}/api/hub/sessions/health",
-            headers={"Authorization": f"Bearer {hub_token}"},
+            headers={
+                "Authorization": f"Bearer {hub_token}",
+                "User-Agent": _HUB_CLIENT_UA,
+                "X-NNOS-Client": "desktop-os",
+            },
             method="GET",
         )
         try:
@@ -957,6 +961,8 @@ class SettingsView(QWidget):
                     headers={
                         "Authorization": f"Bearer {hub_token}",
                         "Content-Type": "application/json",
+                        "User-Agent": _HUB_CLIENT_UA,
+                        "X-NNOS-Client": "desktop-os",
                     },
                     method="POST",
                 )
