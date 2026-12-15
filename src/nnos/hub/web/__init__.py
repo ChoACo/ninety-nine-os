@@ -1,4 +1,4 @@
-"""PR-88 / PR-122: Zero-build static PWA assets for the Ninety-Nine OS Web Apps."""
+"""PR-88 / PR-122 / PR-123: Zero-build static modular PWA assets for Ninety-Nine OS."""
 
 from __future__ import annotations
 
@@ -7,12 +7,23 @@ from pathlib import Path
 _WEB_DIR = Path(__file__).resolve().parent
 
 _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
+    # Legacy root compatibility (preserves PR-88~PR-110 markers)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
-    "/admin": ("index.html", "text/html; charset=utf-8"),
-    "/admin/index.html": ("index.html", "text/html; charset=utf-8"),
-    "/pickup": ("index.html", "text/html; charset=utf-8"),
-    "/pickup/index.html": ("index.html", "text/html; charset=utf-8"),
+    # v3 Modular Role-Separated Web Apps
+    "/admin": ("admin/index.html", "text/html; charset=utf-8"),
+    "/admin/index.html": ("admin/index.html", "text/html; charset=utf-8"),
+    "/admin/app.js": ("admin/app.js", "application/javascript; charset=utf-8"),
+    "/pickup": ("pickup/index.html", "text/html; charset=utf-8"),
+    "/pickup/index.html": ("pickup/index.html", "text/html; charset=utf-8"),
+    "/pickup/app.js": ("pickup/app.js", "application/javascript; charset=utf-8"),
+    # Shared Design System & ES Modules
+    "/shared/tokens.css": ("shared/tokens.css", "text/css; charset=utf-8"),
+    "/shared/layout.css": ("shared/layout.css", "text/css; charset=utf-8"),
+    "/shared/theme.js": ("shared/theme.js", "application/javascript; charset=utf-8"),
+    "/shared/api.js": ("shared/api.js", "application/javascript; charset=utf-8"),
+    "/shared/hud.js": ("shared/hud.js", "application/javascript; charset=utf-8"),
+    # Role-specific PWA Manifests & Icons
     "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
     "/admin/manifest.json": ("manifest_admin.json", "application/manifest+json; charset=utf-8"),
     "/pickup/manifest.json": ("manifest_pickup.json", "application/manifest+json; charset=utf-8"),
@@ -21,32 +32,19 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/pickup/icon.svg": ("icon.svg", "image/svg+xml; charset=utf-8"),
 }
 
-_MANIFEST_OVERRIDES: dict[str, str] = {
-    "/admin": "/admin/manifest.json",
-    "/admin/index.html": "/admin/manifest.json",
-    "/pickup": "/pickup/manifest.json",
-    "/pickup/index.html": "/pickup/manifest.json",
-}
-
 
 def load_web_asset(path: str) -> tuple[bytes, str] | None:
     """Return ``(raw_bytes, content_type)`` for an allowed static PWA route, or ``None``."""
     spec = _ALLOWED_ASSETS.get(path)
     if spec is None:
         return None
-    filename, content_type = spec
-    asset_path = _WEB_DIR / filename
+    rel_path, content_type = spec
+    asset_path = (_WEB_DIR / rel_path).resolve()
+    if _WEB_DIR not in asset_path.parents and asset_path != _WEB_DIR:
+        return None
     if not asset_path.is_file():
         return None
-    raw = asset_path.read_bytes()
-    manifest_href = _MANIFEST_OVERRIDES.get(path)
-    if manifest_href and filename == "index.html":
-        raw = raw.replace(
-            b'href="/manifest.json"',
-            f'href="{manifest_href}"'.encode(),
-            1,
-        )
-    return raw, content_type
+    return asset_path.read_bytes(), content_type
 
 
 __all__ = ["load_web_asset"]

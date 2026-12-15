@@ -1,0 +1,128 @@
+/**
+ * Always-On Live HUD Ticker Bar & Toast Controller (PR-123 Step 2)
+ */
+
+export function initHudBar({
+  dotEl,
+  statusEl,
+  roleEl,
+  jobEl,
+  clockEl,
+  countdownEl,
+  themeBtn,
+  themeCtrl,
+  offlineBannerEl,
+}) {
+  const setStatus = (level, text) => {
+    if (dotEl) {
+      dotEl.className = `hud-dot ${level}`;
+    }
+    if (statusEl) {
+      statusEl.textContent = text;
+    }
+  };
+
+  const setRoleBadge = (label, role) => {
+    if (!roleEl) return;
+    roleEl.textContent = label;
+    roleEl.className = `hud-pill ${role === "pickup" ? "pickup" : "admin"}`;
+  };
+
+  const setJob = (text) => {
+    if (jobEl) {
+      jobEl.textContent = text || "";
+    }
+  };
+
+  const syncThemeBtn = () => {
+    if (!themeBtn || !themeCtrl) return;
+    const isDark = themeCtrl.get() === "dark";
+    themeBtn.textContent = isDark ? "☀ 라이트" : "🌙 다크";
+    themeBtn.setAttribute("aria-label", isDark ? "라이트 테마로 전환" : "다크 테마로 전환");
+  };
+
+  if (themeBtn && themeCtrl) {
+    syncThemeBtn();
+    themeBtn.addEventListener("click", () => {
+      themeCtrl.toggle();
+      syncThemeBtn();
+    });
+  }
+
+  const updateOffline = () => {
+    if (!offlineBannerEl) return;
+    offlineBannerEl.classList.toggle("show", !navigator.onLine);
+  };
+  window.addEventListener("online", updateOffline);
+  window.addEventListener("offline", updateOffline);
+  updateOffline();
+
+  const tick = () => {
+    const now = new Date();
+    const kstMs = now.getTime() + 9 * 3600 * 1000;
+    const kst = new Date(kstMs);
+    const hh = String(kst.getUTCHours()).padStart(2, "0");
+    const mm = String(kst.getUTCMinutes()).padStart(2, "0");
+    const ss = String(kst.getUTCSeconds()).padStart(2, "0");
+    if (clockEl) {
+      clockEl.textContent = `KST ${hh}:${mm}:${ss}`;
+    }
+    if (countdownEl) {
+      const secNow = kst.getUTCHours() * 3600 + kst.getUTCMinutes() * 60 + kst.getUTCSeconds();
+      const target21 = 21 * 3600;
+      const target2130 = 21 * 3600 + 30 * 60;
+      let label = "";
+      let cls = "hud-countdown";
+      if (secNow < target21) {
+        const diff = target21 - secNow;
+        const dh = Math.floor(diff / 3600);
+        const dm = Math.floor((diff % 3600) / 60);
+        const ds = diff % 60;
+        label = `21시 마감 -${String(dh).padStart(2, "0")}:${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
+        if (diff <= 300) cls = "hud-countdown urgent";
+        else if (diff <= 900) cls = "hud-countdown soon";
+      } else if (secNow < target2130) {
+        const diff = target2130 - secNow;
+        const dm = Math.floor(diff / 60);
+        const ds = diff % 60;
+        label = `21:30 열기 -${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
+        cls = "hud-countdown urgent";
+      } else {
+        label = "금일 마감 완료";
+      }
+      countdownEl.textContent = label;
+      countdownEl.className = cls;
+    }
+  };
+  tick();
+  const timerId = window.setInterval(tick, 1000);
+
+  return {
+    setStatus,
+    setRoleBadge,
+    setJob,
+    stop: () => window.clearInterval(timerId),
+  };
+}
+
+export function showToast(hostEl, message, { durationMs = 2800, actionLabel = "", onAction = null } = {}) {
+  if (!hostEl) return;
+  const item = document.createElement("div");
+  item.className = "toast-item";
+  const textSpan = document.createElement("span");
+  textSpan.textContent = message;
+  item.appendChild(textSpan);
+  if (actionLabel && typeof onAction === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hud-icon-btn";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", () => {
+      onAction();
+      item.remove();
+    });
+    item.appendChild(btn);
+  }
+  hostEl.appendChild(item);
+  window.setTimeout(() => item.remove(), durationMs);
+}

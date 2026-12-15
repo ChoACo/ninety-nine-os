@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#fbfaf7" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>99 매장 픽업</title>
+  <link rel="manifest" href="/pickup/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/shared/tokens.css" />
+  <link rel="stylesheet" href="/shared/layout.css" />
+</head>
+<body>
+  <aside class="hud-bar theme-invariant-dark" aria-label="매장 픽업 상단 바">
+    <div class="hud-group">
+      <span id="hudDot" class="hud-dot"></span>
+      <span id="hudStatus">연결 대기</span>
+      <span id="hudRole" class="hud-pill pickup">매장 픽업</span>
+    </div>
+    <div class="hud-group">
+      <span id="hudClock" class="hud-clock">KST --:--:--</span>
+      <button id="themeToggleBtn" type="button" class="hud-icon-btn">🌙 다크</button>
+    </div>
+  </aside>
+
+  <div id="offlineBanner" class="offline-banner">오프라인 상태입니다. 연결이 복구되면 픽업 목록을 자동 갱신합니다.</div>
+
+  <div class="app-shell">
+    <div class="app-main">
+      <header class="sub-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong style="font-size:15px;letter-spacing:-0.02em;">🛍️ 매장 픽업</strong>
+          <div id="storeTabs" class="store-tabs" role="tablist"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="refreshBtn" type="button" class="btn">↻ 새로고침</button>
+          <button id="logoutBtn" type="button" class="btn">토큰 변경</button>
+        </div>
+      </header>
+
+      <main class="page-body" style="padding-bottom:28px;">
+        <div class="card" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <div class="store-tabs">
+            <button type="button" class="store-tab active" data-ch="band">밴드</button>
+            <button type="button" class="store-tab" data-ch="bunjang">번장</button>
+          </div>
+          <select id="periodSelect" class="select" style="width:auto;min-width:96px;">
+            <option value="today">오늘</option>
+            <option value="3d">최근 3일</option>
+            <option value="7d" selected>최근 7일</option>
+            <option value="30d">최근 30일</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;cursor:pointer;">
+            <input id="unpickedOnly" type="checkbox" checked /> 미픽업만
+          </label>
+          <input id="searchInput" class="input" style="flex:1;min-width:160px;" placeholder="상품명 · 브랜드 · 구매자 검색..." />
+        </div>
+
+        <div class="grid-kpi">
+          <div class="kpi-tile"><div class="kpi-label">전체 판매완료</div><div id="kpiTotal" class="kpi-val">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">픽업 대기</div><div id="kpiPending" class="kpi-val" style="color:var(--accent-amber);">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">픽업 완료</div><div id="kpiDone" class="kpi-val" style="color:var(--accent-emerald);">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">현재 범위</div><div id="kpiScope" class="kpi-val" style="font-size:15px;">-</div></div>
+        </div>
+
+        <section id="pickupList" class="grid-cards"></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="authOverlay" class="auth-overlay">
+    <form id="authForm" class="auth-card">
+      <div style="font-size:18px;font-weight:800;">99 매장 픽업 로그인</div>
+      <div id="authMsg" style="font-size:12px;color:rgb(var(--theme-muted));">
+        관리자에게 전달받은 매장 픽업 전용 토큰을 입력하세요.
+      </div>
+      <input id="authTokenInput" class="input" type="password" placeholder="매장 픽업 토큰" autocomplete="off" required />
+      <button type="submit" class="btn btn-primary">픽업 화면 열기</button>
+    </form>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script type="module" src="/pickup/app.js"></script>
+</body>
+</html>
