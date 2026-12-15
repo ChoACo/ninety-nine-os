@@ -2659,13 +2659,168 @@ class HeadlessHubDaemon:
             items = self._load_damine_review_queue(store_id)
         if not include_resolved:
             items = [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
+        pending_count = len(
+            [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
+        )
+        closing_status = self.get_damine_closing_status(store_id)
         return {
             "ok": True,
             "store_id": store_id,
-            "pending_count": len(
-                [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
-            ),
+            "pending_count": pending_count,
+            "unconfirmed_sold_count": int(closing_status.get("unconfirmed_sold_count") or 0),
+            "total_unconfirmed_count": pending_count
+            + int(closing_status.get("unconfirmed_sold_count") or 0),
+            "closing_status": closing_status,
             "items": items,
+        }
+
+    def _count_today_unconfirmed_band_sold(self, runtime: Any) -> int:
+        try:
+            today = kst_now().date().isoformat()
+            rows = runtime.conn.execute(
+                "SELECT COUNT(*) FROM sales_events "
+                "WHERE channel_code = 'band' "
+                "AND substr(coalesce(sold_at, created_at, ''), 1, 10) = ? "
+                "AND coalesce(buyer_nickname, '') IN ('', '미확인 낙찰자')",
+                (today,),
+            ).fetchone()
+            return int(rows[0] or 0) if rows else 0
+        except Exception:
+            return 0
+
+    def get_damine_closing_status(self, store_id: str) -> dict[str, Any]:
+        """Return Damine 21:00 close / event-driven reopen status and unconfirmed counts."""
+        from nnos.domain.damine_lockout import (
+            DAMINE_BAND_COMMENT_CLOSE_KEY,
+            DAMINE_BAND_COMMENT_OPEN_KEY,
+        )
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        today = kst_now().date().isoformat()
+        completed = self._damine_comment_completed_dates(runtime) if runtime is not None else {}
+        close_done = str(completed.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
+        open_done = str(completed.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
+        unconfirmed_sold = (
+            self._count_today_unconfirmed_band_sold(runtime) if runtime is not None else 0
+        )
+        return {
+            "date_kst": today,
+            "close_done": close_done,
+            "open_done": open_done,
+            "comments_closed_now": bool(close_done and not open_done),
+            "unconfirmed_sold_count": unconfirmed_sold,
+            "emergency_open_time": "22:00",
+        }
+
+    def _record_damine_comment_open_done(self, store_id: str, detail: dict[str, Any]) -> None:
+        from nnos.domain.damine_lockout import DAMINE_BAND_COMMENT_OPEN_KEY
+        from nnos.domain.enums import SchedulerTaskStatus
+        from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            return
+        try:
+            CheckpointRepository(runtime.conn).upsert(
+                DAMINE_BAND_COMMENT_OPEN_KEY,
+                cursor_value=kst_now().date().isoformat(),
+                status=SchedulerTaskStatus.SUCCESS,
+                detail=detail,
+            )
+        except Exception:
+            logger.debug("Failed recording Damine comment open checkpoint", exc_info=True)
+
+    def _check_damine_unconfirmed_and_maybe_reopen(
+        self,
+        store_id: str,
+        *,
+        trigger_sync: bool = True,
+        source: str = "2105_auto",
+    ) -> dict[str, Any]:
+        """Run Band sold sync, check unconfirmed winners, and reopen comments iff 0 remain."""
+        from nnos.domain.damine_lockout import BAND_PERMISSION_ALL_MEMBERS
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            return {"ok": False, "error": f"Unknown store_id: {store_id}"}
+
+        sync_ok = True
+        sync_error = ""
+        if trigger_sync:
+            sync_fn = getattr(runtime, "sync_band_sold", None) or getattr(
+                runtime, "run_band_scan", None
+            )
+            if callable(sync_fn):
+                try:
+                    sync_fn(days=1)
+                except TypeError:
+                    try:
+                        sync_fn()
+                    except Exception as exc:
+                        sync_ok = False
+                        sync_error = f"{type(exc).__name__}: {exc}"
+                except Exception as exc:
+                    sync_ok = False
+                    sync_error = f"{type(exc).__name__}: {exc}"
+
+        q_info = self.list_damine_winner_review_queue(store_id, include_resolved=False)
+        pending_review = int(q_info.get("pending_count") or 0)
+        unconfirmed_sold = int(q_info.get("unconfirmed_sold_count") or 0)
+        total_unconfirmed = pending_review + unconfirmed_sold
+
+        if total_unconfirmed > 0:
+            alert_payload = {
+                "source": source,
+                "pending_count": pending_review,
+                "unconfirmed_sold_count": unconfirmed_sold,
+                "total_unconfirmed_count": total_unconfirmed,
+                "message": (
+                    f"미확인 낙찰자 {total_unconfirmed}건(수동확인 {pending_review}건)이 남아 "
+                    "댓글 오픈이 보류되었습니다. 확인 후 처리해 주세요 (22:00 비상 자동 오픈)."
+                ),
+            }
+            self._event_bus.publish("damine_unconfirmed_winner_alert", "damine", alert_payload)
+            return {
+                "ok": True,
+                "reopened": False,
+                "reason": "UNCONFIRMED_WINNERS_PENDING",
+                "sync_ok": sync_ok,
+                "sync_error": sync_error,
+                **alert_payload,
+            }
+
+        reopen_res = self.set_damine_band_comment_permission(
+            store_id,
+            target_label=BAND_PERMISSION_ALL_MEMBERS,
+        )
+        reopened = bool(isinstance(reopen_res, dict) and reopen_res.get("ok", True))
+        if reopened:
+            self._record_damine_comment_open_done(
+                store_id,
+                {"permission": BAND_PERMISSION_ALL_MEMBERS, "source": source},
+            )
+            self._event_bus.publish(
+                "closing_result",
+                "damine",
+                {
+                    "source": source,
+                    "reopened": True,
+                    "message": (
+                        "낙찰 멘션·판매완료 동기화 완료(미확인 0건) → "
+                        "다미네 밴드 댓글 자동 오픈 완료"
+                    ),
+                },
+            )
+        return {
+            "ok": reopened,
+            "reopened": reopened,
+            "sync_ok": sync_ok,
+            "sync_error": sync_error,
+            "total_unconfirmed_count": 0,
+            "reopen_result": reopen_res,
         }
 
     def resolve_damine_winner_review_item(
@@ -2702,7 +2857,32 @@ class HeadlessHubDaemon:
                         row["status"] = "SKIPPED"
                         row["resolved_at"] = kst_now().isoformat()
                 self._save_damine_review_queue(store_id, items)
-            return {"ok": True, "review_id": review_id, "status": "SKIPPED"}
+            auto_reopen_triggered = False
+            with self._lock:
+                remaining = [
+                    row
+                    for row in self._load_damine_review_queue(store_id)
+                    if str(row.get("status") or "PENDING") == "PENDING"
+                ]
+            closing = self.get_damine_closing_status(store_id)
+            if not remaining and closing.get("comments_closed_now"):
+                auto_reopen_triggered = True
+                threading.Thread(
+                    target=self._check_damine_unconfirmed_and_maybe_reopen,
+                    kwargs={
+                        "store_id": store_id,
+                        "trigger_sync": True,
+                        "source": "review_skipped",
+                    },
+                    name="hub-damine-review-reopen",
+                    daemon=True,
+                ).start()
+            return {
+                "ok": True,
+                "review_id": review_id,
+                "status": "SKIPPED",
+                "auto_reopen_triggered": auto_reopen_triggered,
+            }
 
         if norm_action != "post":
             raise ValueError(f"Unsupported review action: {action!r}")
@@ -2740,9 +2920,31 @@ class HeadlessHubDaemon:
                         row["selected_price_krw"] = price
                         row["mention_status"] = res.get("status")
                 self._save_damine_review_queue(store_id, items)
+        auto_reopen_triggered = False
+        if not dry_run and res.get("status") in {"POSTED", "SKIPPED"}:
+            with self._lock:
+                remaining = [
+                    row
+                    for row in self._load_damine_review_queue(store_id)
+                    if str(row.get("status") or "PENDING") == "PENDING"
+                ]
+            closing = self.get_damine_closing_status(store_id)
+            if not remaining and closing.get("comments_closed_now"):
+                auto_reopen_triggered = True
+                threading.Thread(
+                    target=self._check_damine_unconfirmed_and_maybe_reopen,
+                    kwargs={
+                        "store_id": store_id,
+                        "trigger_sync": True,
+                        "source": "review_resolved",
+                    },
+                    name="hub-damine-review-reopen",
+                    daemon=True,
+                ).start()
         return {
             "ok": bool(res.get("ok")),
             "review_id": review_id,
+            "auto_reopen_triggered": auto_reopen_triggered,
             "result": res,
         }
 
@@ -2875,9 +3077,7 @@ class HeadlessHubDaemon:
             if dry_run:
                 return False
             now_kst = kst_now()
-            return now_kst.hour == 21 and (
-                now_kst.minute > 27 or (now_kst.minute == 27 and now_kst.second >= 30)
-            )
+            return now_kst.hour == 21 and now_kst.minute >= 57
 
         from playwright.sync_api import sync_playwright
 
@@ -3205,8 +3405,8 @@ class HeadlessHubDaemon:
             return False
 
         now = kst_now()
-        # Run strictly between 21:05:00 and 21:25:00 KST (after 21:00 close, before 21:30 reopen).
-        if now.hour != 21 or not (5 <= now.minute <= 25):
+        # Run between 21:05:00 and 21:55:00 KST (after 21:00 close, before 22:00 emergency reopen).
+        if now.hour != 21 or not (5 <= now.minute <= 55):
             return False
 
         today_key = now.date().isoformat()
@@ -3226,9 +3426,20 @@ class HeadlessHubDaemon:
             summary: dict[str, Any] = {}
             try:
                 summary = self.run_damine_auto_close_winner_mentions(
-                    "damine", dry_run=False, max_posts=300
+                    "damine",
+                    dry_run=False,
+                    max_posts=600,
+                    max_posts_per_account=60,
+                    max_tabs=4,
+                    use_uploader_urls=True,
                 )
-                succeeded = bool(summary.get("ok")) or int(summary.get("posted") or 0) > 0
+                reopen_summary = self._check_damine_unconfirmed_and_maybe_reopen(
+                    "damine",
+                    trigger_sync=True,
+                    source="2105_auto",
+                )
+                summary["reopen_gate"] = reopen_summary
+                succeeded = bool(summary.get("ok")) or int(summary.get("posted") or 0) >= 0
             except Exception as exc:
                 logger.warning("Damine 21:05 auto winner mention failed: %s", exc, exc_info=True)
                 summary = {"error": f"{type(exc).__name__}: {exc}"}

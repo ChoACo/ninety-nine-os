@@ -126,3 +126,15 @@ def test_five_damine_uploader_urls_and_four_tab_pool_configured():
     )
     assert DAMINE_MAX_POSTS_PER_UPLOADER == 60
     assert DAMINE_PARALLEL_TABS == 4
+
+
+def test_single_simple_bid_auto_wins_at_starting_price():
+    comments = [
+        RawBandComment(author="구매자A", body="ㄱ", is_seller_account=False, sequence=0),
+    ]
+    res = resolve_live_damine_winner(comments, starting_price_krw=5_000)
+    assert res["has_winner"] is True
+    assert res["needs_review"] is False
+    assert res["buyer_nickname"] == "구매자A"
+    assert res["winning_price_krw"] == 5_000
+    assert res["amount_token"] == "5"

@@ -1,4 +1,4 @@
-"""Zero-Qt Damine 21:00/21:30 Band comment-permission lockout rules (PR-100)."""
+"""Zero-Qt Damine 21:00 close / event-driven reopen (22:00 emergency fallback) rules."""
 
 from __future__ import annotations
 
@@ -11,11 +11,14 @@ DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
 DAMINE_BAND_COMMENT_OPEN_KEY = "damine_band_comment_open_2130"
 BAND_PERMISSION_LEADERS = "리더와 공동리더"
 BAND_PERMISSION_ALL_MEMBERS = "모든 멤버"
-# Pre-arm dedicated permission tab at 20:57:30 (2m30s early) for exact 21:00:00.000 click.
+# Pre-arm dedicated permission tab at 20:57:30 for exact 21:00:00.000 close.
 DAMINE_PREARM_CLOSE_TIME = time(20, 57, 30)
 DAMINE_LOCKOUT_CLOSE_TIME = time(20, 58, 0)
-DAMINE_PREARM_OPEN_TIME = time(21, 27, 30)
-DAMINE_LOCKOUT_OPEN_TIME = time(21, 28, 0)
+# 21:30 fixed reopen removed (PR-183): reopen runs after mentions + sync + 0 unconfirmed;
+# 22:00:00 KST acts as the emergency safety fallback reopen if still closed.
+DAMINE_EMERGENCY_OPEN_TIME = time(22, 0, 0)
+DAMINE_PREARM_OPEN_TIME = time(21, 57, 30)
+DAMINE_LOCKOUT_OPEN_TIME = time(21, 58, 0)
 
 
 def damine_band_comment_slot(
@@ -30,11 +33,11 @@ def damine_band_comment_slot(
     )
     today = now.date().isoformat()
     current = now.time()
-    if time(21, 0) <= current < time(21, 30):
+    if time(21, 0) <= current < DAMINE_EMERGENCY_OPEN_TIME:
         if str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") != today:
             return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS
         return None
-    if current >= time(21, 30):
+    if current >= DAMINE_EMERGENCY_OPEN_TIME:
         if str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") != today:
             return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS
         return None
@@ -45,7 +48,7 @@ def damine_band_comment_plan(
     now_kst: datetime,
     completed_dates: Mapping[str, str],
 ) -> tuple[str, str, datetime | None] | None:
-    """Return ``(checkpoint_key, target_label, execute_at_kst)`` for Pre-Arm & Fire."""
+    """Return ``(checkpoint_key, target_label, execute_at_kst)`` for 21:00/22:00."""
     now = (
         now_kst.replace(tzinfo=KST)
         if now_kst.tzinfo is None
@@ -60,14 +63,14 @@ def damine_band_comment_plan(
         if DAMINE_PREARM_CLOSE_TIME <= current < time(21, 0):
             target_dt = now.replace(hour=21, minute=0, second=0, microsecond=0)
             return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, target_dt
-        if time(21, 0) <= current < time(21, 30):
+        if time(21, 0) <= current < DAMINE_EMERGENCY_OPEN_TIME:
             return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, None
 
     if not open_done:
-        if close_done and DAMINE_PREARM_OPEN_TIME <= current < time(21, 30):
-            target_dt = now.replace(hour=21, minute=30, second=0, microsecond=0)
+        if close_done and DAMINE_PREARM_OPEN_TIME <= current < DAMINE_EMERGENCY_OPEN_TIME:
+            target_dt = now.replace(hour=22, minute=0, second=0, microsecond=0)
             return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, target_dt
-        if current >= time(21, 30):
+        if current >= DAMINE_EMERGENCY_OPEN_TIME:
             return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, None
     return None
 
@@ -76,7 +79,7 @@ def damine_band_lockout_reason(
     now_kst: datetime,
     completed_dates: Mapping[str, str],
 ) -> str | None:
-    """Return a user-facing lockout message during Damine's 20:58~21:00 / 21:28~21:30 window."""
+    """Return a user-facing lockout message during Damine's 20:58~21:00 / 21:58~22:00 window."""
     now = (
         now_kst.replace(tzinfo=KST)
         if now_kst.tzinfo is None
@@ -92,10 +95,10 @@ def damine_band_lockout_reason(
             "다미네 9시 마감 보호 구간(20:58~21:00)입니다. "
             "21:00:00 정각 댓글 마감 완료 후 일반 밴드 작업을 실행해 주세요."
         )
-    if not open_done and DAMINE_LOCKOUT_OPEN_TIME <= current <= time(21, 30, 15):
+    if not open_done and DAMINE_LOCKOUT_OPEN_TIME <= current <= time(22, 0, 15):
         return (
-            "다미네 9시 30분 댓글 열기 보호 구간(21:28~21:30)입니다. "
-            "21:30:00 정각 댓글 열기 완료 후 일반 밴드 작업을 실행해 주세요."
+            "다미네 22시 비상 댓글 열기 보호 구간(21:58~22:00)입니다. "
+            "22:00:00 댓글 열기 완료 후 일반 밴드 작업을 실행해 주세요."
         )
     return None
 
@@ -105,6 +108,7 @@ __all__ = [
     "BAND_PERMISSION_LEADERS",
     "DAMINE_BAND_COMMENT_CLOSE_KEY",
     "DAMINE_BAND_COMMENT_OPEN_KEY",
+    "DAMINE_EMERGENCY_OPEN_TIME",
     "DAMINE_LOCKOUT_CLOSE_TIME",
     "DAMINE_LOCKOUT_OPEN_TIME",
     "DAMINE_PREARM_CLOSE_TIME",

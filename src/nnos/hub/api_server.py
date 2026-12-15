@@ -1073,7 +1073,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["band", "winner-mention", "review-queue"]
                 ):
-                    if not self._require_admin(principal):
+                    if not principal.can_access_consolidated:
+                        self._send_json(403, {"error": "관리자 또는 다미네 토큰 전용 기능입니다."})
                         return
                     store_id = unquote(parts[2])
                     qs = parse_qs(parsed.query)
@@ -1600,8 +1601,8 @@ class HubApiServer:
                     and parts[3:] == ["band", "permission"]
                 ):
                     store_id = unquote(parts[2])
-                    if not principal.is_admin:
-                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                    if not principal.can_access_consolidated:
+                        self._send_json(403, {"error": "관리자 또는 다미네 토큰 전용 기능입니다."})
                         return
                     target_label = str(body.get("target_label") or "").strip()
                     if not target_label:
@@ -1657,8 +1658,8 @@ class HubApiServer:
                 ):
                     store_id = unquote(parts[2])
                     review_id = unquote(parts[6])
-                    if not principal.is_admin:
-                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                    if not principal.can_access_consolidated:
+                        self._send_json(403, {"error": "관리자 또는 다미네 토큰 전용 기능입니다."})
                         return
                     raw_price = body.get("winning_price_krw")
                     try:

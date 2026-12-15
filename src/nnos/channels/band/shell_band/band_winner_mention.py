@@ -312,11 +312,11 @@ def resolve_live_damine_winner(
                 "숫자 입찰 이후 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 댓글이 있어 "
                 "수동 낙찰자 선택이 필요합니다."
             )
-        elif best_is_simple:
+        elif best_is_simple and len(active_bids) >= 2:
             needs_review = True
             review_reason = (
-                "비숫자 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 입찰 댓글이 포함되어 "
-                "수동 낙찰자 및 금액 확인이 필요합니다."
+                "단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 입찰 댓글이 여러 건 경합 중이라 "
+                "수동 낙찰자 확인이 필요합니다."
             )
 
     return {

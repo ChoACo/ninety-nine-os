@@ -36,9 +36,15 @@ ADMIN_CATEGORIES: tuple[dict[str, str], ...] = (
         "urgent": "1",
     },
     {
+        "key": "damine_unconfirmed_winner",
+        "label": "다미네 미확인 낙찰자 경고",
+        "description": "다미네 마감 후 수동 확인이 필요한 미확인 낙찰자 발생 시 즉시 알림",
+        "urgent": "1",
+    },
+    {
         "key": "closing_result",
         "label": "다미네 21시 마감 결과",
-        "description": "21:00 마감 / 21:30 열기 실행 결과 알림",
+        "description": "21:00 마감 / 낙찰·동기화 완료 후 댓글 오픈 결과 알림 (22:00 비상 오픈)",
         "urgent": "1",
     },
     {
@@ -62,6 +68,12 @@ PICKUP_CATEGORIES: tuple[dict[str, str], ...] = (
         "description": "허용된 매장에서 새 판매완료 상품이 들어오면 즉시 알림",
         "urgent": "0",
     },
+    {
+        "key": "damine_unconfirmed_winner",
+        "label": "다미네 미확인 낙찰자 경고",
+        "description": "다미네 마감 후 미확인 낙찰자가 남아 댓글 오픈이 보류될 때 즉시 알림",
+        "urgent": "1",
+    },
 )
 
 STORE_LABELS: dict[str, str] = {
@@ -79,7 +91,7 @@ def default_preferences_for_role(role: str) -> dict[str, Any]:
             "quiet_start": "23:00",
             "quiet_end": "08:00",
             "quiet_allow_urgent": True,
-            "categories": {"pickup_new": True},
+            "categories": {"pickup_new": True, "damine_unconfirmed_winner": True},
         }
     return {
         "enabled": True,
@@ -423,6 +435,24 @@ def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
             "body": detail,
             "url": "/admin",
             "tag": f"double-sale-{event.store_id}",
+        }
+    if et == "damine_unconfirmed_winner_alert":
+        pending_cnt = int(
+            payload.get("total_unconfirmed_count") or payload.get("pending_count") or 1
+        )
+        detail = str(
+            payload.get("message")
+            or f"미확인 낙찰자 {pending_cnt}건이 남아 댓글 오픈이 보류되었습니다. 확인해 주세요."
+        )
+        return {
+            "category": "damine_unconfirmed_winner",
+            "urgent": True,
+            "roles": (ROLE_ADMIN, ROLE_PICKUP),
+            "store_id": "damine",
+            "title": "[다미네옷가게] ⚠️ 미확인 낙찰자 확인 필요",
+            "body": detail,
+            "url": "/pickup#unconfirmed",
+            "tag": "damine-unconfirmed-winner",
         }
     if et == "closing_result":
         detail = str(payload.get("message") or "다미네 21시 마감 작업이 완료되었습니다.")

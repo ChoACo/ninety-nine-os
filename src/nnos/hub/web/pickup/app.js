@@ -1046,11 +1046,152 @@ async function loadPickup() {
 let consolidatedCtrl = null;
 let consolidatedHostEl = null;
 let consolidatedNavEl = null;
+let unconfirmedCtrl = null;
+let unconfirmedHostEl = null;
+let unconfirmedTabBtn = null;
+let unconfirmedPopupEl = null;
+let unconfirmedPopupShown = false;
+let unconfirmedPendingCount = 0;
+
+function removeUnconfirmedPopup() {
+  if (unconfirmedPopupEl) {
+    unconfirmedPopupEl.remove();
+    unconfirmedPopupEl = null;
+  }
+}
+
+function removeUnconfirmedSessionDom() {
+  removeUnconfirmedPopup();
+  if (unconfirmedTabBtn) {
+    unconfirmedTabBtn.remove();
+    unconfirmedTabBtn = null;
+  }
+  if (unconfirmedHostEl) {
+    unconfirmedHostEl.remove();
+    unconfirmedHostEl = null;
+  }
+  unconfirmedCtrl = null;
+  if (state.sessionMode === "unconfirmed") {
+    void switchPickupSession("pickup");
+  }
+}
+
+function showUnconfirmedWarningPopup(count) {
+  if (!state.canAccessConsolidated || count <= 0) return;
+  removeUnconfirmedPopup();
+  const overlay = document.createElement("div");
+  overlay.id = "unconfirmedWinnerPopup";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.style.cssText = [
+    "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;",
+    "padding:20px;background:rgba(10,12,16,0.72);backdrop-filter:blur(4px);",
+  ].join("");
+  overlay.innerHTML = `
+    <div class="card" style="max-width:440px;width:100%;padding:26px 22px;text-align:center;border:2px solid var(--accent-amber);box-shadow:0 24px 60px rgba(0,0,0,0.45);">
+      <div style="font-size:42px;line-height:1;margin-bottom:12px;">⚠️</div>
+      <div style="font-size:20px;font-weight:900;letter-spacing:-0.02em;margin-bottom:8px;">
+        미확인 낙찰자 ${escapeHtml(String(count))}건 확인 필요
+      </div>
+      <div style="font-size:13px;line-height:1.55;color:rgb(var(--theme-muted));margin-bottom:20px;">
+        숫자 입찰 이후 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ) 또는 수동 확인이 필요한 댓글이 있습니다.<br/>
+        확인 처리 완료 시 밴드 동기화 후 댓글이 자동 오픈됩니다.
+      </div>
+      <div style="display:flex;gap:10px;justify-content:center;">
+        <button type="button" id="unconfirmedPopupLaterBtn" class="btn" style="flex:1;padding:12px 14px;font-weight:700;">
+          나중에 보기
+        </button>
+        <button type="button" id="unconfirmedPopupGoBtn" class="btn btn-primary" style="flex:1.4;padding:12px 14px;font-weight:800;">
+          확인하기 →
+        </button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  unconfirmedPopupEl = overlay;
+  unconfirmedPopupShown = true;
+  overlay.querySelector("#unconfirmedPopupLaterBtn")?.addEventListener("click", () => {
+    removeUnconfirmedPopup();
+  });
+  overlay.querySelector("#unconfirmedPopupGoBtn")?.addEventListener("click", () => {
+    removeUnconfirmedPopup();
+    void switchPickupSession("unconfirmed");
+  });
+}
+
+function syncUnconfirmedSessionUi(data, { allowPopup = false } = {}) {
+  if (!state.canAccessConsolidated) {
+    removeUnconfirmedSessionDom();
+    return;
+  }
+  const count = Number(data?.pending_count || 0);
+  const prevCount = unconfirmedPendingCount;
+  unconfirmedPendingCount = count;
+
+  // Strict 0-DOM rule: when 0 unconfirmed winners remain, remove all related DOM nodes.
+  if (count <= 0) {
+    removeUnconfirmedSessionDom();
+    return;
+  }
+
+  if (consolidatedNavEl && !unconfirmedTabBtn) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "unconfirmedSessionBtn";
+    btn.className = "store-tab";
+    btn.dataset.session = "unconfirmed";
+    btn.addEventListener("click", () => void switchPickupSession("unconfirmed"));
+    consolidatedNavEl.appendChild(btn);
+    unconfirmedTabBtn = btn;
+  }
+  if (unconfirmedTabBtn) {
+    unconfirmedTabBtn.textContent = `⚠️ 미확인 낙찰자 (${count})`;
+    unconfirmedTabBtn.classList.toggle("active", state.sessionMode === "unconfirmed");
+  }
+
+  const mainEl = document.querySelector(".page-body");
+  if (mainEl && !unconfirmedHostEl) {
+    const host = document.createElement("section");
+    host.id = "unconfirmedSessionPane";
+    host.style.display = state.sessionMode === "unconfirmed" ? "" : "none";
+    mainEl.appendChild(host);
+    unconfirmedHostEl = host;
+  }
+
+  if (window.location.hash === "#unconfirmed" && state.sessionMode !== "unconfirmed") {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    void switchPickupSession("unconfirmed");
+    return;
+  }
+
+  if (allowPopup && state.sessionMode === "pickup" && (!unconfirmedPopupShown || prevCount === 0)) {
+    showUnconfirmedWarningPopup(count);
+  }
+}
+
+async function checkDamineUnconfirmedQueue({ allowPopup = false, force = false } = {}) {
+  if (!state.canAccessConsolidated) return;
+  try {
+    if (force) {
+      client.invalidateCache("/api/stores/damine/band/winner-mention/review-queue");
+    }
+    const res = await client.apiFetch(
+      "/api/stores/damine/band/winner-mention/review-queue",
+      { cacheMs: force ? 0 : 4000 }
+    );
+    syncUnconfirmedSessionUi(res, { allowPopup });
+  } catch {
+    // Non-admin/non-damine or offline: keep zero DOM.
+  }
+}
 
 function teardownConsolidatedSession() {
   state.canAccessConsolidated = false;
   state.sessionMode = "pickup";
   consolidatedCtrl = null;
+  unconfirmedPopupShown = false;
+  unconfirmedPendingCount = 0;
+  removeUnconfirmedSessionDom();
   if (consolidatedNavEl) {
     consolidatedNavEl.remove();
     consolidatedNavEl = null;
@@ -1071,7 +1212,9 @@ function teardownConsolidatedSession() {
 
 async function switchPickupSession(mode) {
   if (!state.canAccessConsolidated) mode = "pickup";
-  state.sessionMode = mode === "consolidated" ? "consolidated" : "pickup";
+  if (mode === "unconfirmed" && !unconfirmedHostEl) mode = "pickup";
+  state.sessionMode =
+    mode === "consolidated" || mode === "unconfirmed" ? mode : "pickup";
   if (consolidatedNavEl) {
     consolidatedNavEl.querySelectorAll("[data-session]").forEach((b) => {
       b.classList.toggle("active", b.dataset.session === state.sessionMode);
@@ -1098,13 +1241,34 @@ async function switchPickupSession(mode) {
       });
     }
     await consolidatedCtrl?.load({ force: false });
+  } else if (state.sessionMode === "unconfirmed") {
+    removeUnconfirmedPopup();
+    if (mainEl) {
+      Array.from(mainEl.children).forEach((el) => {
+        if (el !== unconfirmedHostEl) el.style.display = "none";
+      });
+    }
+    if (pill) pill.style.display = "none";
+    if (unconfirmedHostEl) unconfirmedHostEl.style.display = "";
+    if (!unconfirmedCtrl && unconfirmedHostEl) {
+      const mod = await import("/shared/unconfirmed_winner_view.js?v=183");
+      unconfirmedCtrl = mod.createUnconfirmedWinnerView({
+        container: unconfirmedHostEl,
+        client,
+        showToast: (msg, kind) =>
+          showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
+        onQueueChanged: (res) => syncUnconfirmedSessionUi(res, { allowPopup: false }),
+      });
+    }
+    await unconfirmedCtrl?.load({ force: true });
   } else {
     if (mainEl) {
       Array.from(mainEl.children).forEach((el) => {
-        if (el !== consolidatedHostEl) el.style.display = "";
+        if (el !== consolidatedHostEl && el !== unconfirmedHostEl) el.style.display = "";
       });
     }
     if (consolidatedHostEl) consolidatedHostEl.style.display = "none";
+    if (unconfirmedHostEl) unconfirmedHostEl.style.display = "none";
     if (pill) pill.style.display = "";
     void loadPickup();
   }
@@ -1166,12 +1330,20 @@ async function bootstrap() {
     authOverlay.classList.remove("open");
     state.whoami = me;
     mountConsolidatedSessionIfAllowed(me);
+    void checkDamineUnconfirmedQueue({ allowPopup: true, force: true });
     renderStoreTabs();
     void loadPickup();
     state.sse?.close();
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
       onEvent: (evt, data) => {
+        if (evt === "damine_unconfirmed_winner_alert") {
+          void checkDamineUnconfirmedQueue({ allowPopup: true, force: true });
+          if (state.sessionMode === "unconfirmed" && unconfirmedCtrl) {
+            void unconfirmedCtrl.refresh();
+          }
+          return;
+        }
         if (evt === "custom_alert") {
           const pl = data?.payload || data || {};
           const target = String(pl.target_token_id || "all_pickup");
@@ -1251,8 +1423,11 @@ document.getElementById("searchInput")?.addEventListener("input", (e) => {
 document.getElementById("refreshBtn")?.addEventListener("click", () => {
   if (state.sessionMode === "consolidated" && consolidatedCtrl) {
     void consolidatedCtrl.refresh();
+  } else if (state.sessionMode === "unconfirmed" && unconfirmedCtrl) {
+    void unconfirmedCtrl.refresh();
   } else {
     void loadPickup();
+    void checkDamineUnconfirmedQueue({ allowPopup: false, force: true });
   }
 });
 document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 픽업 토큰을 입력하세요."));
@@ -1279,7 +1454,9 @@ void enforceApkOrAllowedIpGate().then((allowed) => {
   attachPullToRefresh(document.querySelector(".page-body"), () =>
     state.sessionMode === "consolidated" && consolidatedCtrl
       ? consolidatedCtrl.refresh()
-      : loadPickup(),
+      : state.sessionMode === "unconfirmed" && unconfirmedCtrl
+        ? unconfirmedCtrl.refresh()
+        : loadPickup(),
   );
   void bootstrap();
 });
