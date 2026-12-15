@@ -15,6 +15,15 @@ from nnos.channels.band.bid_parser import BandBidParser, RawBandComment
 logger = logging.getLogger(__name__)
 
 DAMINE_MAIN_FEED_URL = "https://www.band.us/band/72376285/post"
+DAMINE_UPLOADER_POST_URLS: tuple[str, ...] = (
+    "https://www.band.us/band/72376285/member/ILKVHKTMUIHJSKGNDT53ENHKPA%3D%3D%3D%3D%3D%3D/post",
+    "https://www.band.us/band/72376285/member/TZYEJM22Q5NYH355HA33ZFM2TM%3D%3D%3D%3D%3D%3D/post",
+    "https://www.band.us/band/72376285/member/JFZ2RSN2F7LJQGRVDOYM4RMF7U%3D%3D%3D%3D%3D%3D/post",
+    "https://www.band.us/band/72376285/member/QFP3HU2WEQYAIOLVOPWLV2GNKM%3D%3D%3D%3D%3D%3D/post",
+    "https://www.band.us/band/72376285/member/RILC3RFS26V5MVSZPBJRRK3K7E%3D%3D%3D%3D%3D%3D/post",
+)
+DAMINE_MAX_POSTS_PER_UPLOADER = 60
+DAMINE_PARALLEL_TABS = 4
 
 _THOUSAND_UNIT_BID_RE = re.compile(
     r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
@@ -1124,6 +1133,9 @@ def post_winner_mentions_batch(
 
 __all__ = [
     "DAMINE_MAIN_FEED_URL",
+    "DAMINE_MAX_POSTS_PER_UPLOADER",
+    "DAMINE_PARALLEL_TABS",
+    "DAMINE_UPLOADER_POST_URLS",
     "WinnerMentionResult",
     "WinnerMentionTarget",
     "assert_damine_leader_scope",

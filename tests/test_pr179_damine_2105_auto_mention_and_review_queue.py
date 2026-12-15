@@ -109,3 +109,20 @@ def test_extract_band_card_date_supports_past_target_date_and_full_day_limit():
     daemon_src = Path("src/nnos/hub/daemon.py").read_text(encoding="utf-8")
     assert "max_posts: int = 300" in daemon_src
     assert 'target_date: str = ""' in daemon_src
+
+
+def test_five_damine_uploader_urls_and_four_tab_pool_configured():
+    from nnos.channels.band.shell_band.band_winner_mention import (
+        DAMINE_MAX_POSTS_PER_UPLOADER,
+        DAMINE_PARALLEL_TABS,
+        DAMINE_UPLOADER_POST_URLS,
+    )
+
+    assert len(DAMINE_UPLOADER_POST_URLS) == 5
+    assert len(set(DAMINE_UPLOADER_POST_URLS)) == 5
+    assert all(
+        u.startswith("https://www.band.us/band/72376285/member/")
+        for u in DAMINE_UPLOADER_POST_URLS
+    )
+    assert DAMINE_MAX_POSTS_PER_UPLOADER == 60
+    assert DAMINE_PARALLEL_TABS == 4

@@ -2752,15 +2752,20 @@ class HeadlessHubDaemon:
         *,
         dry_run: bool = False,
         max_posts: int = 300,
+        max_posts_per_account: int = 60,
         target_date: str = "",
+        max_tabs: int = 4,
+        use_uploader_urls: bool = True,
     ) -> dict[str, Any]:
-        """Scan today's Damine main-feed posts, post clean @mentions, and queue ambiguous ones."""
+        """Scan Damine uploader post URLs (up to 4 tabs in Account 1) and post @mentions."""
         import random
 
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
-        from nnos.channels.band.shell_band.band_session import acquire_band_page
         from nnos.channels.band.shell_band.band_winner_mention import (
             DAMINE_MAIN_FEED_URL,
+            DAMINE_MAX_POSTS_PER_UPLOADER,
+            DAMINE_PARALLEL_TABS,
+            DAMINE_UPLOADER_POST_URLS,
             WinnerMentionTarget,
             assert_damine_leader_scope,
             expand_all_card_comments,
@@ -2805,213 +2810,360 @@ class HeadlessHubDaemon:
             from datetime import date as _date
 
             target_day = _date.fromisoformat(str(target_date).strip())
-        limit = max(1, min(500, int(max_posts or 300)))
+
+        total_limit = max(1, min(500, int(max_posts or 300)))
+        per_uploader_limit = max(
+            1,
+            min(150, int(max_posts_per_account or DAMINE_MAX_POSTS_PER_UPLOADER)),
+        )
+        tab_pool_size = max(1, min(4, int(max_tabs or DAMINE_PARALLEL_TABS)))
+        feed_urls: list[str] = (
+            list(DAMINE_UPLOADER_POST_URLS)
+            if use_uploader_urls
+            else [DAMINE_MAIN_FEED_URL]
+        )
+
+        card_js = r"""() => {
+            const buttons = Array.from(document.querySelectorAll('button, a'));
+            const cards = [];
+            const seen = new Set();
+            for (const btn of buttons) {
+                const label = (btn.innerText || '').trim();
+                if (label !== '댓글쓰기' && label !== '표정짓기') continue;
+                let cur = btn.parentElement;
+                for (let depth = 0; cur && depth < 12; depth++) {
+                    const t = (cur.innerText || '');
+                    if (
+                        t.includes('표정짓기')
+                        && t.includes('댓글쓰기')
+                        && t.length < 15000
+                    ) {
+                        const rect = cur.getBoundingClientRect();
+                        if (rect.height >= 120 && rect.width >= 300) {
+                            if (!seen.has(cur)) {
+                                seen.add(cur);
+                                cards.push(cur);
+                            }
+                            break;
+                        }
+                    }
+                    cur = cur.parentElement;
+                }
+            }
+            return cards.map((card, idx) => {
+                card.setAttribute('data-nnos-batch-idx', String(idx));
+                const link = card.querySelector('a[href*="/post/"]');
+                return {
+                    idx,
+                    url: link && link.href ? link.href : '',
+                    text: (card.innerText || '')
+                        .replace(/\s+/g, ' ').trim().slice(0, 600),
+                };
+            });
+        }"""
+
         posted = 0
         skipped = 0
         queued_review = 0
         failed = 0
         cutoff_hit = False
-        seen_urls: set[str] = set()
+        global_seen_urls: set[str] = set()
         details: list[dict[str, Any]] = []
+        uploader_summaries: list[dict[str, Any]] = []
+
+        def _is_cutoff() -> bool:
+            if dry_run:
+                return False
+            now_kst = kst_now()
+            return now_kst.hour == 21 and (
+                now_kst.minute > 27 or (now_kst.minute == 27 and now_kst.second >= 30)
+            )
 
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            ctx = browser.contexts[0]
+            opened_tabs: list[Any] = []
             try:
-                page = acquire_band_page(browser.contexts[0], DAMINE_MAIN_FEED_URL)
-                page.set_default_timeout(15_000)
-                page.goto(DAMINE_MAIN_FEED_URL, wait_until="domcontentloaded")
-                try:
-                    page.wait_for_timeout(1400)
-                except Exception:
-                    pass
+                pending_urls = list(feed_urls)
+                active_slots: list[dict[str, Any]] = []
 
-                consecutive_old = 0
-                stagnant_scrolls = 0
-                last_card_count = 0
-                for _scroll in range(80):
-                    now_kst = kst_now()
-                    if (
-                        not dry_run
-                        and now_kst.hour == 21
-                        and (now_kst.minute > 27 or (now_kst.minute == 27 and now_kst.second >= 30))
-                    ):
+                def _launch_slot(feed_url: str, tab: Any | None = None) -> dict[str, Any]:
+                    page = tab if tab is not None else ctx.new_page()
+                    if tab is None:
+                        opened_tabs.append(page)
+                    page.set_default_timeout(15_000)
+                    page.goto(feed_url, wait_until="domcontentloaded")
+                    return {
+                        "feed_url": feed_url,
+                        "page": page,
+                        "initialized": False,
+                        "scrolls": 0,
+                        "consecutive_old": 0,
+                        "stagnant_scrolls": 0,
+                        "last_card_count": 0,
+                        "local_seen": set(),
+                        "first_post_date": "",
+                        "status": "ACTIVE",
+                        "posted": 0,
+                        "skipped": 0,
+                        "queued_review": 0,
+                        "failed": 0,
+                    }
+
+                def _record_summary(slot: dict[str, Any]) -> None:
+                    uploader_summaries.append(
+                        {
+                            "feed_url": slot["feed_url"],
+                            "status": slot["status"],
+                            "first_post_date": slot["first_post_date"],
+                            "scanned_posts": len(slot["local_seen"]),
+                            "posted": slot["posted"],
+                            "skipped": slot["skipped"],
+                            "queued_review": slot["queued_review"],
+                            "failed": slot["failed"],
+                        }
+                    )
+
+                while pending_urls and len(active_slots) < tab_pool_size:
+                    active_slots.append(_launch_slot(pending_urls.pop(0)))
+
+                if active_slots:
+                    try:
+                        active_slots[0]["page"].wait_for_timeout(1300)
+                    except Exception:
+                        pass
+
+                while active_slots:
+                    if _is_cutoff():
                         cutoff_hit = True
                         break
-
-                    card_meta = page.evaluate(
-                        r"""() => {
-                            const buttons = Array.from(document.querySelectorAll('button, a'));
-                            const cards = [];
-                            const seen = new Set();
-                            for (const btn of buttons) {
-                                const label = (btn.innerText || '').trim();
-                                if (label !== '댓글쓰기' && label !== '표정짓기') continue;
-                                let cur = btn.parentElement;
-                                for (let depth = 0; cur && depth < 12; depth++) {
-                                    const t = (cur.innerText || '');
-                                    if (
-                                        t.includes('표정짓기')
-                                        && t.includes('댓글쓰기')
-                                        && t.length < 15000
-                                    ) {
-                                        const rect = cur.getBoundingClientRect();
-                                        if (rect.height >= 120 && rect.width >= 300) {
-                                            if (!seen.has(cur)) {
-                                                seen.add(cur);
-                                                cards.push(cur);
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    cur = cur.parentElement;
-                                }
-                            }
-                            return cards.map((card, idx) => {
-                                card.setAttribute('data-nnos-batch-idx', String(idx));
-                                const link = card.querySelector('a[href*="/post/"]');
-                                return {
-                                    idx,
-                                    url: link && link.href ? link.href : '',
-                                    text: (card.innerText || '')
-                                        .replace(/\s+/g, ' ').trim().slice(0, 600),
-                                };
-                            });
-                        }"""
-                    )
-                    if not isinstance(card_meta, list) or not card_meta:
+                    if len(global_seen_urls) >= total_limit:
                         break
 
-                    for meta in card_meta:
-                        if len(seen_urls) >= limit:
-                            break
-                        url = str(meta.get("url") or "").strip()
-                        card_text = str(meta.get("text") or "").strip()
-                        key = url or f"idx:{meta.get('idx')}:{card_text[:40]}"
-                        if key in seen_urls:
-                            continue
-                        if is_damine_notice_card_text(card_text):
-                            seen_urls.add(key)
-                            continue
-                        card_day = extract_band_card_date(card_text, today_kst=today_kst)
-                        if card_day is not None and card_day > target_day:
-                            continue
-                        if card_day is None or card_day < target_day:
-                            consecutive_old += 1
-                            if consecutive_old >= 4:
-                                break
-                            continue
-                        consecutive_old = 0
-                        seen_urls.add(key)
-
-                        card = page.locator(f'[data-nnos-batch-idx="{meta["idx"]}"]').first
-                        expand_all_card_comments(page, card)
-                        start_price = parse_post_starting_price_krw(card_text, default_krw=5_000)
-                        live = extract_live_winner_from_scope(
-                            card,
-                            seller_identities=seller_identities,
-                            allow_seller_bids=False,
-                            starting_price_krw=start_price,
-                        )
-                        if not live.get("has_winner") or live.get("already_posted"):
-                            skipped += 1
-                            details.append(
-                                {
-                                    "post_url": url,
-                                    "status": "SKIPPED",
-                                    "reason": (
-                                        "이미 낙찰 댓글 완료"
-                                        if live.get("already_posted")
-                                        else "유효 입찰 없음"
-                                    ),
-                                }
-                            )
+                    next_round: list[dict[str, Any]] = []
+                    for slot in active_slots:
+                        if _is_cutoff():
+                            cutoff_hit = True
+                            slot["status"] = "CUTOFF"
+                            _record_summary(slot)
                             continue
 
-                        if live.get("needs_review"):
-                            queued_review += 1
-                            post_uid = (
-                                url.rstrip("/").rsplit("/", 1)[-1]
-                                if url
-                                else f"feed-{meta['idx']}"
-                            )
-                            review_id = f"{target_day.isoformat()}-{post_uid}"
-                            review_item = {
-                                "review_id": review_id,
-                                "status": "PENDING",
-                                "post_url": url,
-                                "title": card_text[:100],
-                                "starting_price_krw": start_price,
-                                "suggested_buyer": live.get("buyer_nickname") or "",
-                                "suggested_price_krw": int(
-                                    live.get("winning_price_krw") or start_price
-                                ),
-                                "review_reason": str(live.get("review_reason") or ""),
-                                "candidates": live.get("candidates") or [],
-                                "extracted_comments": live.get("extracted_comments") or [],
-                                "created_at": kst_now().isoformat(),
-                            }
-                            if not dry_run:
-                                self._upsert_damine_review_item(store_id, review_item)
-                            details.append(
-                                {
-                                    "post_url": url,
-                                    "status": "NEEDS_REVIEW",
-                                    "review_id": review_id,
-                                    "review_reason": review_item["review_reason"],
-                                    "candidates": review_item["candidates"],
-                                }
-                            )
-                            continue
+                        page = slot["page"]
+                        try:
+                            page.bring_to_front()
+                        except Exception:
+                            pass
+                        if not slot["initialized"]:
+                            try:
+                                page.wait_for_timeout(400)
+                            except Exception:
+                                pass
+                            slot["initialized"] = True
 
-                        target = WinnerMentionTarget(
-                            post_uid=url.rstrip("/").rsplit("/", 1)[-1] if url else "",
-                            post_url=url or DAMINE_MAIN_FEED_URL,
-                            title=card_text[:60],
-                            buyer_nickname=str(live["buyer_nickname"]),
-                            winning_price_krw=int(live["winning_price_krw"]),
-                        )
-                        res = post_winner_mention_in_card(
-                            page,
-                            card,
-                            target,
-                            require_mention_tag=True,
-                            dry_run=dry_run,
-                            skip_if_already_posted=True,
-                            seller_identities=seller_identities,
-                        )
-                        if res.status in {"POSTED", "DRY_RUN"}:
-                            posted += 1
-                        elif res.status == "SKIPPED":
-                            skipped += 1
-                        else:
+                        try:
+                            card_meta = page.evaluate(card_js)
+                        except Exception as exc:
+                            slot["status"] = f"ERROR: {type(exc).__name__}"
+                            slot["failed"] += 1
                             failed += 1
-                        details.append(
-                            {
-                                "post_url": res.post_url,
-                                "status": res.status,
-                                "buyer_nickname": res.buyer_nickname,
-                                "winning_price_krw": res.winning_price_krw,
-                                "comment_text": res.comment_text,
-                                "error": res.error,
-                            }
-                        )
-                        if not dry_run:
-                            page.wait_for_timeout(int(random.uniform(1200, 2200)))
+                            _record_summary(slot)
+                            if pending_urls:
+                                next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
+                            continue
 
-                    if consecutive_old >= 4 or len(seen_urls) >= limit:
-                        break
-                    if len(card_meta) == last_card_count:
-                        stagnant_scrolls += 1
-                        if stagnant_scrolls >= 4:
-                            break
-                    else:
-                        stagnant_scrolls = 0
-                        last_card_count = len(card_meta)
-                    page.mouse.wheel(0, 1800)
-                    page.wait_for_timeout(850)
+                        if not isinstance(card_meta, list) or not card_meta:
+                            slot["status"] = "SKIPPED_EMPTY"
+                            _record_summary(slot)
+                            if pending_urls:
+                                next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
+                            continue
+
+                        # Fast early-exit on first non-notice post date:
+                        # Skip immediately if newest post is already older than target_day.
+                        if slot["scrolls"] == 0:
+                            first_day = None
+                            for m in card_meta:
+                                txt = str(m.get("text") or "").strip()
+                                if is_damine_notice_card_text(txt):
+                                    continue
+                                first_day = extract_band_card_date(txt, today_kst=today_kst)
+                                if first_day is not None:
+                                    slot["first_post_date"] = first_day.isoformat()
+                                    break
+                            if first_day is not None and first_day < target_day:
+                                slot["status"] = "SKIPPED_NO_TARGET_POSTS"
+                                _record_summary(slot)
+                                if pending_urls:
+                                    next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
+                                continue
+
+                        done_slot = False
+                        for meta in card_meta:
+                            if (
+                                len(slot["local_seen"]) >= per_uploader_limit
+                                or len(global_seen_urls) >= total_limit
+                            ):
+                                done_slot = True
+                                break
+                            url = str(meta.get("url") or "").strip()
+                            card_text = str(meta.get("text") or "").strip()
+                            key = url or f"{slot['feed_url']}#{meta.get('idx')}:{card_text[:40]}"
+                            if key in slot["local_seen"] or key in global_seen_urls:
+                                continue
+                            if is_damine_notice_card_text(card_text):
+                                slot["local_seen"].add(key)
+                                continue
+
+                            card_day = extract_band_card_date(card_text, today_kst=today_kst)
+                            if card_day is not None and card_day > target_day:
+                                continue
+                            if card_day is None or card_day < target_day:
+                                slot["consecutive_old"] += 1
+                                if slot["consecutive_old"] >= 3:
+                                    done_slot = True
+                                    break
+                                continue
+
+                            slot["consecutive_old"] = 0
+                            slot["local_seen"].add(key)
+                            global_seen_urls.add(key)
+
+                            card = page.locator(f'[data-nnos-batch-idx="{meta["idx"]}"]').first
+                            expand_all_card_comments(page, card)
+                            start_price = parse_post_starting_price_krw(
+                                card_text, default_krw=5_000
+                            )
+                            live = extract_live_winner_from_scope(
+                                card,
+                                seller_identities=seller_identities,
+                                allow_seller_bids=False,
+                                starting_price_krw=start_price,
+                            )
+                            if not live.get("has_winner") or live.get("already_posted"):
+                                skipped += 1
+                                slot["skipped"] += 1
+                                details.append(
+                                    {
+                                        "post_url": url,
+                                        "status": "SKIPPED",
+                                        "reason": (
+                                            "이미 낙찰 댓글 완료"
+                                            if live.get("already_posted")
+                                            else "유효 입찰 없음"
+                                        ),
+                                    }
+                                )
+                                continue
+
+                            if live.get("needs_review"):
+                                queued_review += 1
+                                slot["queued_review"] += 1
+                                post_uid = (
+                                    url.rstrip("/").rsplit("/", 1)[-1]
+                                    if url
+                                    else f"feed-{meta['idx']}"
+                                )
+                                review_id = f"{target_day.isoformat()}-{post_uid}"
+                                review_item = {
+                                    "review_id": review_id,
+                                    "status": "PENDING",
+                                    "post_url": url,
+                                    "title": card_text[:100],
+                                    "starting_price_krw": start_price,
+                                    "suggested_buyer": live.get("buyer_nickname") or "",
+                                    "suggested_price_krw": int(
+                                        live.get("winning_price_krw") or start_price
+                                    ),
+                                    "review_reason": str(live.get("review_reason") or ""),
+                                    "candidates": live.get("candidates") or [],
+                                    "extracted_comments": live.get("extracted_comments") or [],
+                                    "created_at": kst_now().isoformat(),
+                                }
+                                if not dry_run:
+                                    self._upsert_damine_review_item(store_id, review_item)
+                                details.append(
+                                    {
+                                        "post_url": url,
+                                        "status": "NEEDS_REVIEW",
+                                        "review_id": review_id,
+                                        "review_reason": review_item["review_reason"],
+                                        "candidates": review_item["candidates"],
+                                    }
+                                )
+                                continue
+
+                            target = WinnerMentionTarget(
+                                post_uid=url.rstrip("/").rsplit("/", 1)[-1] if url else "",
+                                post_url=url or slot["feed_url"],
+                                title=card_text[:60],
+                                buyer_nickname=str(live["buyer_nickname"]),
+                                winning_price_krw=int(live["winning_price_krw"]),
+                            )
+                            res = post_winner_mention_in_card(
+                                page,
+                                card,
+                                target,
+                                require_mention_tag=True,
+                                dry_run=dry_run,
+                                skip_if_already_posted=True,
+                                seller_identities=seller_identities,
+                            )
+                            if res.status in {"POSTED", "DRY_RUN"}:
+                                posted += 1
+                                slot["posted"] += 1
+                            elif res.status == "SKIPPED":
+                                skipped += 1
+                                slot["skipped"] += 1
+                            else:
+                                failed += 1
+                                slot["failed"] += 1
+                            details.append(
+                                {
+                                    "post_url": res.post_url,
+                                    "status": res.status,
+                                    "buyer_nickname": res.buyer_nickname,
+                                    "winning_price_krw": res.winning_price_krw,
+                                    "comment_text": res.comment_text,
+                                    "error": res.error,
+                                }
+                            )
+                            if not dry_run:
+                                page.wait_for_timeout(int(random.uniform(1200, 2200)))
+
+                        slot["scrolls"] += 1
+                        if len(card_meta) == slot["last_card_count"]:
+                            slot["stagnant_scrolls"] += 1
+                        else:
+                            slot["stagnant_scrolls"] = 0
+                            slot["last_card_count"] = len(card_meta)
+
+                        if (
+                            done_slot
+                            or slot["scrolls"] >= 25
+                            or slot["stagnant_scrolls"] >= 3
+                            or len(slot["local_seen"]) >= per_uploader_limit
+                        ):
+                            slot["status"] = "DONE"
+                            _record_summary(slot)
+                            if pending_urls:
+                                next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
+                        else:
+                            try:
+                                page.mouse.wheel(0, 1800)
+                                page.wait_for_timeout(450)
+                            except Exception:
+                                pass
+                            next_round.append(slot)
+
+                    active_slots = next_round
             finally:
+                for tab in opened_tabs:
+                    try:
+                        tab.close()
+                    except Exception:
+                        pass
                 browser.close()
 
         return {
@@ -3019,12 +3171,17 @@ class HeadlessHubDaemon:
             "store_id": store_id,
             "date_kst": target_day.isoformat(),
             "dry_run": dry_run,
-            "scanned_today_posts": len(seen_urls),
+            "mode": "uploader_urls_4tab" if use_uploader_urls else "main_feed",
+            "uploader_count": len(feed_urls),
+            "parallel_tabs": tab_pool_size,
+            "max_posts_per_account": per_uploader_limit,
+            "scanned_today_posts": len(global_seen_urls),
             "posted": posted,
             "skipped": skipped,
             "queued_review": queued_review,
             "failed": failed,
             "cutoff_hit": cutoff_hit,
+            "uploader_summaries": uploader_summaries,
             "details": details[:300],
         }
 

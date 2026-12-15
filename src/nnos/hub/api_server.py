@@ -1635,7 +1635,10 @@ class HubApiServer:
                             store_id,
                             dry_run=bool(body.get("dry_run", False)),
                             max_posts=int(body.get("max_posts") or 300),
+                            max_posts_per_account=int(body.get("max_posts_per_account") or 60),
                             target_date=str(body.get("target_date") or ""),
+                            max_tabs=int(body.get("max_tabs") or 4),
+                            use_uploader_urls=bool(body.get("use_uploader_urls", True)),
                         )
                         self._send_json(200, result)
                     except PermissionError as exc:
