@@ -2,9 +2,11 @@
 from __future__ import annotations
 import logging
 
+from contextlib import contextmanager
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +20,27 @@ logger = logging.getLogger(__name__)
 DEFAULT_BAND_URL = "https://www.band.us/band/72376285/post"
 BAND_PERMISSION_PATH_MARKER = "/setting/member-permission"
 _LAST_BACKGROUND_BY_PROFILE: dict[str, bool] = {}
+_TAB_PRUNE_LOCK = threading.Lock()
+_TAB_PRUNE_SUPPRESS_COUNT = 0
+
+
+def is_band_tab_pruning_suppressed() -> bool:
+    """Return True while a multi-tab BAND scan is actively using sibling tabs."""
+    with _TAB_PRUNE_LOCK:
+        return _TAB_PRUNE_SUPPRESS_COUNT > 0
+
+
+@contextmanager
+def suppress_band_tab_pruning():
+    """Temporarily suspend automatic closing of extra BAND tabs across threads."""
+    global _TAB_PRUNE_SUPPRESS_COUNT
+    with _TAB_PRUNE_LOCK:
+        _TAB_PRUNE_SUPPRESS_COUNT += 1
+    try:
+        yield
+    finally:
+        with _TAB_PRUNE_LOCK:
+            _TAB_PRUNE_SUPPRESS_COUNT = max(0, _TAB_PRUNE_SUPPRESS_COUNT - 1)
 
 
 def is_band_page_url(url: str) -> bool:
@@ -66,14 +89,15 @@ def acquire_band_page(context, target_url: str = DEFAULT_BAND_URL):
     )
     if primary is None:
         primary = context.new_page()
-    for other in non_permission_pages:
-        if other is primary:
-            continue
-        if is_band_page_url(other.url) or _is_blank_page_url(other.url):
-            try:
-                other.close()
-            except Exception as _exc:
-                logger.debug("band_session ignored error: %s", _exc)
+    if not is_band_tab_pruning_suppressed():
+        for other in non_permission_pages:
+            if other is primary:
+                continue
+            if is_band_page_url(other.url) or _is_blank_page_url(other.url):
+                try:
+                    other.close()
+                except Exception as _exc:
+                    logger.debug("band_session ignored error: %s", _exc)
     return primary
 
 
@@ -166,6 +190,8 @@ class BandSession:
             return {"connected": False, "target_ready": False, "profile": str(self.profile)}
 
     def _prune_extra_http_tabs(self, port: int, pages: list[dict]) -> None:
+        if is_band_tab_pruning_suppressed():
+            return
         page_targets = [p for p in pages if p.get("type") == "page"]
         # Never prune the pinned 21:00 comment-permission tab.
         band_targets = [

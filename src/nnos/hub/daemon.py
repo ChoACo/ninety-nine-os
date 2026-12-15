@@ -2963,6 +2963,7 @@ class HeadlessHubDaemon:
         import random
 
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
+        from nnos.channels.band.shell_band.band_session import suppress_band_tab_pruning
         from nnos.channels.band.shell_band.band_winner_mention import (
             DAMINE_MAIN_FEED_URL,
             DAMINE_MAX_POSTS_PER_UPLOADER,
@@ -3081,7 +3082,7 @@ class HeadlessHubDaemon:
 
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
+        with suppress_band_tab_pruning(), sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             ctx = browser.contexts[0]
             opened_tabs: list[Any] = []
@@ -3398,10 +3399,14 @@ class HeadlessHubDaemon:
                                 next_round.append(_launch_slot(pending_urls.pop(0), tab=page))
                         else:
                             try:
-                                page.mouse.wheel(0, 1800)
-                                page.wait_for_timeout(450)
+                                page.evaluate("window.scrollBy(0, 2200)")
+                                page.wait_for_timeout(550)
                             except Exception:
-                                pass
+                                try:
+                                    page.mouse.wheel(0, 1800)
+                                    page.wait_for_timeout(450)
+                                except Exception:
+                                    pass
                             next_round.append(slot)
 
                     active_slots = next_round
