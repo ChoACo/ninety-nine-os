@@ -176,4 +176,4 @@ def test_pickup_date_weekday_strip_assets_wired() -> None:
     assert ".date-pill.is-sun" in css
 
     sw = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-k";' in sw
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw

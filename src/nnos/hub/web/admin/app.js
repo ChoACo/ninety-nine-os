@@ -391,25 +391,39 @@ function updateLiveRotJob(job) {
 function openBandRemoteLoginSheet(accountId, accountLabel) {
   const store = state.activeStore;
   const storeName = storeLabel(store);
-  let activeMode = "otp";
+  let activeMode = "qr";
+  let pollTimer = null;
+  let pollBusy = false;
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
   const bodyHtml = `
     <div style="display:flex;flex-direction:column;gap:12px;">
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" class="btn btn-primary" id="rlModeOtpBtn">🔢 일회용 번호 (폰 1대)</button>
-        <button type="button" class="btn" id="rlModeQrBtn">📷 QR 코드 (PC/보조폰)</button>
+        <button type="button" class="btn btn-primary" id="rlModeQrBtn">📷 네이버 QR 로그인</button>
+        <button type="button" class="btn" id="rlModeOtpBtn">🔢 일회용 번호 (폰 1대)</button>
         <button type="button" class="btn" id="rlRefreshBtn">🔄 화면 새로고침</button>
       </div>
-      <div id="rlStatusMsg" class="kpi-tile" style="font-size:12px;">서버 PC 백그라운드 크롬을 여는 중...</div>
-      <div id="rlOtpBox" style="display:flex;gap:6px;align-items:center;">
+      <div id="rlStatusMsg" class="kpi-tile" style="font-size:12px;">서버 PC 백그라운드 크롬으로 네이버 QR 로그인을 여는 중...</div>
+      <div id="rlQrNumBanner" class="kpi-tile" style="display:none;align-items:center;justify-content:space-between;background:rgba(16,185,129,0.12);border-color:rgba(16,185,129,0.35);">
+        <span style="font-size:12px;font-weight:700;">네이버 앱에서 누를 확인 번호</span>
+        <strong id="rlQrNumVal" style="font-size:26px;font-weight:900;letter-spacing:0.08em;color:#10b981;font-variant-numeric:tabular-nums;">--</strong>
+      </div>
+      <div id="rlOtpBox" style="display:none;gap:6px;align-items:center;">
         <input id="rlOtpInput" class="input" inputmode="numeric" maxlength="10" placeholder="네이버 앱 일회용 번호 8자리" style="flex:1;" />
         <button type="button" class="btn btn-emerald" id="rlSubmitOtpBtn">로그인 실행</button>
       </div>
-      <div style="border:1px solid rgb(var(--theme-line));border-radius:12px;overflow:hidden;background:#111;min-height:180px;display:grid;place-items:center;">
-        <img id="rlScreenImg" alt="서버 크롬 화면" style="width:100%;max-height:420px;object-fit:contain;display:none;" />
-        <span id="rlScreenPlaceholder" style="font-size:12px;color:rgb(var(--theme-muted));padding:20px;">화면 불러오는 중...</span>
+      <div style="border:1px solid rgb(var(--theme-line));border-radius:12px;overflow:hidden;background:#111;min-height:220px;display:grid;place-items:center;">
+        <img id="rlScreenImg" alt="서버 크롬 네이버 로그인 화면" style="width:100%;max-height:460px;object-fit:contain;display:none;" />
+        <span id="rlScreenPlaceholder" style="font-size:12px;color:rgb(var(--theme-muted));padding:20px;">네이버 QR 화면 불러오는 중...</span>
       </div>
       <div style="font-size:11px;color:rgb(var(--theme-muted));">
-        팁: 폰 1대일 때는 네이버 앱 → 메뉴(≡) → 설정 → 네이버 인증서/일회용 번호에서 8자리를 복사해 붙여넣으세요. 보안문자(CAPTCHA)가 뜨면 Chrome 원격 데스크톱으로 마무리할 수 있습니다.
+        사용법: 네이버 앱 카메라로 위 QR을 찍고 화면에 뜬 2자리 확인 번호를 누르면 2~3초 안에 자동 감지되어 서버 PC 크롬 프로필에 영구 저장됩니다.
       </div>
     </div>
   `;
@@ -419,6 +433,8 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
     html: bodyHtml,
     onMount: ({ bodyEl }) => {
       const statusEl = bodyEl.querySelector("#rlStatusMsg");
+      const qrNumBanner = bodyEl.querySelector("#rlQrNumBanner");
+      const qrNumVal = bodyEl.querySelector("#rlQrNumVal");
       const imgEl = bodyEl.querySelector("#rlScreenImg");
       const phEl = bodyEl.querySelector("#rlScreenPlaceholder");
       const otpBox = bodyEl.querySelector("#rlOtpBox");
@@ -430,7 +446,15 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
 
       const applyResult = (res) => {
         if (statusEl) {
-          statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "진행 중"}</span> ${escapeHtml(res.message || "")}`;
+          statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "자동 감지 중"}</span> ${escapeHtml(res.message || "")}`;
+        }
+        if (qrNumBanner && qrNumVal) {
+          if (res.qr_number && !res.logged_in) {
+            qrNumVal.textContent = String(res.qr_number);
+            qrNumBanner.style.display = "flex";
+          } else {
+            qrNumBanner.style.display = "none";
+          }
         }
         if (res.screenshot_data_url && imgEl && phEl) {
           imgEl.src = res.screenshot_data_url;
@@ -438,14 +462,39 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
           phEl.style.display = "none";
         }
         if (res.logged_in) {
+          stopPolling();
           showToast(toastHost, `${accountLabel} 원격 로그인 완료! 세션이 저장되었습니다.`);
           void renderBandView();
         }
       };
 
+      const startAutoPoll = () => {
+        stopPolling();
+        pollTimer = window.setInterval(async () => {
+          if (!document.body.contains(bodyEl)) {
+            stopPolling();
+            return;
+          }
+          if (pollBusy || activeMode !== "qr") return;
+          pollBusy = true;
+          try {
+            const res = await client.apiFetch(
+              `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
+            );
+            applyResult(res);
+          } catch {
+            // Keep polling quietly on transient hiccups.
+          } finally {
+            pollBusy = false;
+          }
+        }, 2500);
+      };
+
       const runStart = async (mode) => {
         activeMode = mode;
+        stopPolling();
         if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
+        if (qrNumBanner) qrNumBanner.style.display = "none";
         modeOtpBtn?.classList.toggle("btn-primary", mode === "otp");
         modeQrBtn?.classList.toggle("btn-primary", mode === "qr");
         if (statusEl) statusEl.textContent = "서버 PC 크롬 연결 중...";
@@ -455,13 +504,16 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
             { method: "POST", body: JSON.stringify({ mode }) },
           );
           applyResult(res);
+          if (mode === "qr" && !res.logged_in) {
+            startAutoPoll();
+          }
         } catch (err) {
           if (statusEl) statusEl.textContent = `오류: ${err.message}`;
         }
       };
 
-      modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
       modeQrBtn?.addEventListener("click", () => void runStart("qr"));
+      modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
       refreshBtn?.addEventListener("click", async () => {
         if (statusEl) statusEl.textContent = "화면 새로고침 중...";
         try {

@@ -69,6 +69,52 @@ class BandRemoteLoginManager:
             return ""
 
     @staticmethod
+    def _ensure_naver_tab(page: Any, norm_mode: str) -> None:
+        selectors = (
+            ("#qrcode", "a#qrcode", "li.menu_item a[href*='qrcode']", "a:has-text('QR코드')")
+            if norm_mode == "qr"
+            else ("#ones", "a#ones", "li.menu_item a[href*='number']", "a:has-text('일회용')")
+        )
+        for sel in selectors:
+            try:
+                tab = page.locator(sel).first
+                if tab.count() > 0 and tab.is_visible(timeout=500):
+                    tab.click(timeout=1500)
+                    page.wait_for_timeout(600)
+                    return
+            except Exception:
+                continue
+
+    @staticmethod
+    def _extract_qr_confirm_number(page: Any) -> str:
+        """Extract Naver QR 2-digit confirmation number if displayed on nid.naver.com."""
+        selectors = (
+            "#qrcode_number",
+            ".qr_number",
+            ".qrcode_number",
+            "span.num",
+            "em.num",
+            "strong.num",
+            "[class*='qr'] strong",
+            "[class*='qr'] em",
+        )
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = min(loc.count(), 4)
+                for idx in range(cnt):
+                    node = loc.nth(idx)
+                    if not node.is_visible(timeout=200):
+                        continue
+                    txt = str(node.inner_text(timeout=300) or "").strip()
+                    m = re.fullmatch(r"\d{2}", txt)
+                    if m:
+                        return m.group(0)
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
     def _try_auto_register_device(page: Any) -> bool:
         """Click Naver's '새로운 기기 등록 / 등록' button if shown after login."""
         selectors = (
@@ -174,21 +220,40 @@ class BandRemoteLoginManager:
                     "message": "이미 네이버밴드에 로그인된 상태입니다.",
                 }
 
-            target_url = _naver_login_url(norm_mode)
-            page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
-            page.wait_for_timeout(1200)
+            # Prefer official Band -> Naver OAuth login so QR/OTP redirects straight into band.us
+            if "nid.naver.com" not in str(page.url or "").lower():
+                if "auth.band.us" not in str(page.url or "").lower():
+                    page.goto(_BAND_LOGIN_URL, wait_until="domcontentloaded", timeout=20_000)
+                    page.wait_for_timeout(900)
+                if self._try_click_naver_on_band_auth(page):
+                    page.wait_for_timeout(1400)
+
+            if "nid.naver.com" not in str(page.url or "").lower():
+                page.goto(
+                    _naver_login_url(norm_mode), wait_until="domcontentloaded", timeout=20_000
+                )
+                page.wait_for_timeout(1000)
+
+            self._ensure_naver_tab(page, norm_mode)
+            page.wait_for_timeout(600)
+            qr_number = self._extract_qr_confirm_number(page) if norm_mode == "qr" else ""
             return {
                 "ok": True,
                 "account_id": account.id,
                 "label": account.label,
                 "mode": norm_mode,
                 "logged_in": _is_band_logged_in_url(page.url),
+                "qr_number": qr_number,
                 "url": str(page.url),
                 "screenshot_data_url": self._capture_screenshot_data_url(page),
                 "message": (
                     "네이버 앱에서 생성한 일회용 번호 8자리를 입력하세요."
                     if norm_mode == "otp"
-                    else "화면의 QR 코드를 네이버 앱으로 스캔한 뒤 [화면 새로고침]을 누르세요."
+                    else (
+                        f"QR 스캔 후 확인 번호 [{qr_number}]를 눌러주세요. (자동 감지 중)"
+                        if qr_number
+                        else "네이버 앱으로 QR 스캔 후 2자리 번호를 눌러주세요. (자동 감지 중)"
+                    )
                 ),
             }
 
@@ -318,11 +383,13 @@ class BandRemoteLoginManager:
                         pass
 
             logged_in = _is_band_logged_in_url(page.url)
+            qr_number = "" if logged_in else self._extract_qr_confirm_number(page)
             return {
                 "ok": True,
                 "account_id": account.id,
                 "label": account.label,
                 "logged_in": logged_in,
+                "qr_number": qr_number,
                 "url": str(page.url),
                 "screenshot_data_url": self._capture_screenshot_data_url(page),
                 "message": (

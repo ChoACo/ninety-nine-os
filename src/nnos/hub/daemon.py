@@ -1515,7 +1515,10 @@ class HeadlessHubDaemon:
         }
 
     def _resolve_store_band_root(self, store_id: str) -> Path:
-        rt = self.get_runtime(store_id)
+        with self._lock:
+            rt = self._runtimes.get(store_id)
+        if rt is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
         roots = self._resolve_media_roots(rt)
         if not roots:
             raise RuntimeError(f"Store data root not found for {store_id}")
@@ -1536,7 +1539,7 @@ class HeadlessHubDaemon:
         store_id: str,
         account_id: str,
         *,
-        mode: str = "otp",
+        mode: str = "qr",
     ) -> dict[str, Any]:
         self._guard_remote_login_lockout(store_id, account_id)
         band_root = self._resolve_store_band_root(store_id)
