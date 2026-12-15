@@ -48,6 +48,12 @@ const state = {
   stores: [],
   activeStore: "ninety_nine",
   activeTab: "control",
+  navSeq: 0,
+  tabAbort: null,
+  tabLastFetchedAt: {},
+  tabRenderedStore: {},
+  sseRefreshTimer: null,
+  liveOpsDebounceTimer: null,
   bandSubTab: "active",
   bandQuery: "",
   sse: null,
@@ -132,15 +138,17 @@ function renderStoreTabs() {
     .join("");
   storeTabsEl.querySelectorAll(".store-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.activeStore === btn.dataset.store) return;
       state.activeStore = btn.dataset.store;
       state.rotSelected.clear();
       renderStoreTabs();
-      void refreshActiveTab();
+      void refreshActiveTab({ force: true });
     });
   });
 }
 
 function switchTab(tab) {
+  const changed = state.activeTab !== tab;
   state.activeTab = tab;
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
@@ -148,7 +156,14 @@ function switchTab(tab) {
   document.querySelectorAll(".view-pane").forEach((el) => {
     el.style.display = el.id === `view-${tab}` ? "" : "none";
   });
-  void refreshActiveTab();
+  // Instant switch: keep already-rendered DOM for same store and revalidate in background if > 2.5s old
+  const key = `${state.activeStore}:${tab}`;
+  const renderedSameStore = state.tabRenderedStore[tab] === state.activeStore;
+  const ageMs = Date.now() - (state.tabLastFetchedAt[key] || 0);
+  if (changed && renderedSameStore && ageMs < 2500) {
+    return;
+  }
+  void refreshActiveTab({ force: !renderedSameStore });
 }
 
 function formatLiveSourceBadge(source) {
@@ -331,25 +346,27 @@ function ensureLiveOpsPolling() {
   }, 6000);
 }
 
-async function renderControlView() {
+async function renderControlView(signal) {
   const host = document.getElementById("view-control");
   const sid = encodeURIComponent(state.activeStore);
-  const [mc, excData, cw, liveOps] = await Promise.all([
-    client.apiFetch(`/api/stores/${sid}/mission-control`),
-    client.apiFetch(`/api/stores/${sid}/exceptions`),
-    client.apiFetch(`/api/stores/${sid}/clockwork?limit=12`),
-    client.apiFetch(`/api/stores/${sid}/live-ops`).catch(() => null),
+  const reqOpts = signal ? { signal } : {};
+  const [mc, liveOps] = await Promise.all([
+    client.apiFetch(`/api/stores/${sid}/mission-control`, reqOpts),
+    client.apiFetch(`/api/stores/${sid}/live-ops`, reqOpts).catch((e) => {
+      if (e?.name === "AbortError") throw e;
+      return null;
+    }),
   ]);
   const bj = mc.bunjang || {};
   const bd = mc.band || {};
   const ops = mc.ops_health || {};
   const mcCw = mc.clockwork || {};
-  const tel = mcCw.telemetry || cw.telemetry || {};
-  const cwState = String(tel.state || (cw.paused ? "PAUSED" : "IDLE")).toUpperCase();
-  const paused = cwState === "PAUSED" || Boolean(tel.paused) || Boolean(cw.paused);
+  const tel = mcCw.telemetry || {};
+  const cwState = String(tel.state || (mcCw.paused ? "PAUSED" : "IDLE")).toUpperCase();
+  const paused = cwState === "PAUSED" || Boolean(tel.paused) || Boolean(mcCw.paused);
   const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
-  const recentActivity = (cw.recent_activity && cw.recent_activity.length ? cw.recent_activity : mcCw.recent_activity) || [];
-  const exceptions = excData.items || [];
+  const recentActivity = Array.isArray(mcCw.recent_activity) ? mcCw.recent_activity : [];
+  const exceptions = Array.isArray(mc.exceptions_preview) ? mc.exceptions_preview : [];
 
   const badge = document.getElementById("excBadgeSide");
   if (badge) {
@@ -480,10 +497,13 @@ async function renderControlView() {
   });
 }
 
-async function renderPickupView() {
+async function renderPickupView(signal) {
   const host = document.getElementById("view-pickup");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(`/api/stores/${sid}/pickup/sold?channel=band&period=7d`);
+  const data = await client.apiFetch(
+    `/api/stores/${sid}/pickup/sold?channel=band&period=7d`,
+    signal ? { signal } : {},
+  );
   const items = data.items || [];
   host.innerHTML = `
     <div class="card">
@@ -630,10 +650,13 @@ function openBandDetailSheet(p) {
   });
 }
 
-async function renderBandView() {
+async function renderBandView(signal) {
   const host = document.getElementById("view-band");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(`/api/stores/${sid}/band/overview`);
+  const data = await client.apiFetch(
+    `/api/stores/${sid}/band/overview`,
+    signal ? { signal } : {},
+  );
   const accts = data.accounts || [];
   const dm = data.damine_closing || {};
   const counts = data.counts || {};
@@ -819,11 +842,12 @@ function openRotationDetailSheet(c) {
   });
 }
 
-async function renderRotationView() {
+async function renderRotationView(signal) {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
   const data = await client.apiFetch(
     `/api/stores/${sid}/rotation/candidates?limit=60&q=${encodeURIComponent(state.rotQuery)}`,
+    signal ? { signal } : {},
   );
   if (data.publish_job) state.rotPublishJob = data.publish_job;
   const rawItems = data.items || [];
@@ -1001,11 +1025,12 @@ async function renderRotationView() {
   });
 }
 
-async function renderSystemView() {
+async function renderSystemView(signal) {
   const host = document.getElementById("view-system");
+  const reqOpts = signal ? { signal } : {};
   const [diag, tokData] = await Promise.all([
-    client.apiFetch("/api/hub/diagnostics"),
-    client.apiFetch("/api/hub/tokens"),
+    client.apiFetch("/api/hub/diagnostics", reqOpts),
+    client.apiFetch("/api/hub/tokens", reqOpts),
   ]);
   const master = tokData.master || {};
   const tokens = tokData.tokens || [];
@@ -1310,21 +1335,58 @@ async function renderSystemView() {
   });
 }
 
-async function refreshActiveTab() {
+function scheduleSseRefresh(delayMs = 450) {
+  if (state.sseRefreshTimer) clearTimeout(state.sseRefreshTimer);
+  state.sseRefreshTimer = window.setTimeout(() => {
+    state.sseRefreshTimer = null;
+    if (!document.hidden) void refreshActiveTab({ force: true });
+  }, delayMs);
+}
+
+function scheduleLiveOpsRefresh(delayMs = 450) {
+  if (state.liveOpsDebounceTimer) clearTimeout(state.liveOpsDebounceTimer);
+  state.liveOpsDebounceTimer = window.setTimeout(() => {
+    state.liveOpsDebounceTimer = null;
+    if (!document.hidden) void refreshLiveOpsCardOnly();
+  }, delayMs);
+}
+
+async function refreshActiveTab({ force = false } = {}) {
+  const tab = state.activeTab;
+  const store = state.activeStore;
+  if (state.tabAbort) {
+    try {
+      state.tabAbort.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+  }
+  const ac = new AbortController();
+  state.tabAbort = ac;
+  const seq = ++state.navSeq;
   try {
-    if (state.activeTab === "control") await renderControlView();
-    else if (state.activeTab === "pickup") await renderPickupView();
-    else if (state.activeTab === "band") await renderBandView();
-    else if (state.activeTab === "rotation") await renderRotationView();
-    else if (state.activeTab === "system") await renderSystemView();
+    if (tab === "control") await renderControlView(ac.signal);
+    else if (tab === "pickup") await renderPickupView(ac.signal);
+    else if (tab === "band") await renderBandView(ac.signal);
+    else if (tab === "rotation") await renderRotationView(ac.signal);
+    else if (tab === "system") await renderSystemView(ac.signal);
+    if (seq === state.navSeq) {
+      state.tabRenderedStore[tab] = store;
+      state.tabLastFetchedAt[`${store}:${tab}`] = Date.now();
+    }
   } catch (err) {
+    if (err?.name === "AbortError" || ac.signal.aborted || seq !== state.navSeq) {
+      return;
+    }
     if (err.status === 401) {
       openAuth("토큰이 유효하지 않습니다. 다시 입력하세요.");
     } else if (err.status === 403) {
       openAuth("관리자 권한이 없는 토큰입니다. 픽업 전용 토큰은 /pickup을 이용해 주세요.");
-    } else {
+    } else if (force || !state.tabRenderedStore[tab]) {
       showToast(toastHost, `불러오기 실패: ${err.message}`);
     }
+  } finally {
+    if (state.tabAbort === ac) state.tabAbort = null;
   }
 }
 
@@ -1382,9 +1444,15 @@ async function bootstrap() {
           showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");
           void refreshActiveTab();
         } else if (evt === "sku_synced" || evt === "media_synced") {
-          void refreshLiveOpsCardOnly();
-        } else if (evt === "pickup_updated" || evt === "sale_confirmed") {
-          void refreshActiveTab();
+          scheduleLiveOpsRefresh(450);
+        } else if (
+          evt === "pickup_updated" ||
+          evt === "sale_confirmed" ||
+          evt === "band_posts_synced" ||
+          evt === "band_sold_detected" ||
+          evt === "bunjang_sold_detected"
+        ) {
+          scheduleSseRefresh(450);
         }
       },
     });

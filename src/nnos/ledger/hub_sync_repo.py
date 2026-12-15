@@ -333,9 +333,22 @@ def read_sync_delta(
         except sqlite3.OperationalError:
             band_rows = []
 
+    has_more = any(
+        len(rows) >= cap for rows in (sku_rows, listing_rows, pickup_rows, band_rows)
+    )
+    all_ts = [
+        str(r.get("updated_at") or "")
+        for rows in (sku_rows, listing_rows, pickup_rows, band_rows)
+        for r in rows
+        if r.get("updated_at")
+    ]
+    next_cursor = max(all_ts) if (has_more and all_ts) else server_time
+
     return {
         "since": since,
         "server_time": server_time,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
         "skus": sku_rows,
         "listings": listing_rows,
         "pickup_marks": pickup_rows,
@@ -557,12 +570,138 @@ def read_local_outbound_changes(
         except sqlite3.OperationalError:
             media_rows = []
 
+        try:
+            band_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT band_pid, post_uid, post_url, account_id, title, brand, size,
+                           list_price_krw, sold_price_krw, post_status, comment_count,
+                           buyer_name, winning_comment, comments_summary,
+                           thumbnail_path, photo_urls_json,
+                           posted_at, last_synced_at, updated_at
+                    FROM band_ledger_posts
+                    WHERE (? = '' OR updated_at > ?)
+                    ORDER BY updated_at ASC
+                    LIMIT ?;
+                    """,
+                    (since, since, cap),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            band_rows = []
+
     return {
         "since": since,
         "server_time": server_time,
         "skus": sku_rows,
         "media": media_rows,
+        "band_posts": band_rows,
     }
+
+
+def upsert_band_posts_from_workstation(
+    db: Any,
+    band_posts: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Merge band_ledger_posts pushed from the Main PC into the Hub DB (last-write-wins)."""
+    applied = 0
+    if not band_posts:
+        return {"applied": 0}
+    with db.write_connection() as conn:
+        for bp in band_posts:
+            if not isinstance(bp, dict) or not bp.get("band_pid"):
+                continue
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO band_ledger_posts (
+                        band_pid, post_uid, post_url, account_id, title, brand, size,
+                        list_price_krw, sold_price_krw, post_status, comment_count,
+                        buyer_name, winning_comment, comments_summary,
+                        thumbnail_path, photo_urls_json,
+                        posted_at, last_synced_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(band_pid) DO UPDATE SET
+                        post_uid = CASE
+                            WHEN excluded.post_uid <> '' THEN excluded.post_uid
+                            ELSE band_ledger_posts.post_uid END,
+                        post_url = CASE
+                            WHEN excluded.post_url <> '' THEN excluded.post_url
+                            ELSE band_ledger_posts.post_url END,
+                        account_id = CASE
+                            WHEN excluded.account_id <> '' THEN excluded.account_id
+                            ELSE band_ledger_posts.account_id END,
+                        title = CASE
+                            WHEN excluded.title <> '' THEN excluded.title
+                            ELSE band_ledger_posts.title END,
+                        brand = CASE
+                            WHEN excluded.brand <> '' THEN excluded.brand
+                            ELSE band_ledger_posts.brand END,
+                        size = CASE
+                            WHEN excluded.size <> '' THEN excluded.size
+                            ELSE band_ledger_posts.size END,
+                        list_price_krw = CASE
+                            WHEN excluded.list_price_krw > 0 THEN excluded.list_price_krw
+                            ELSE band_ledger_posts.list_price_krw END,
+                        sold_price_krw = CASE
+                            WHEN excluded.sold_price_krw > 0 THEN excluded.sold_price_krw
+                            ELSE band_ledger_posts.sold_price_krw END,
+                        post_status = excluded.post_status,
+                        comment_count = excluded.comment_count,
+                        buyer_name = CASE
+                            WHEN excluded.buyer_name <> '' THEN excluded.buyer_name
+                            ELSE band_ledger_posts.buyer_name END,
+                        winning_comment = CASE
+                            WHEN excluded.winning_comment <> '' THEN excluded.winning_comment
+                            ELSE band_ledger_posts.winning_comment END,
+                        comments_summary = CASE
+                            WHEN excluded.comments_summary <> '' THEN excluded.comments_summary
+                            ELSE band_ledger_posts.comments_summary END,
+                        thumbnail_path = CASE
+                            WHEN excluded.thumbnail_path <> '' THEN excluded.thumbnail_path
+                            ELSE band_ledger_posts.thumbnail_path END,
+                        photo_urls_json = CASE
+                            WHEN excluded.photo_urls_json NOT IN ('', '[]')
+                            THEN excluded.photo_urls_json
+                            ELSE band_ledger_posts.photo_urls_json END,
+                        posted_at = CASE
+                            WHEN excluded.posted_at <> '' THEN excluded.posted_at
+                            ELSE band_ledger_posts.posted_at END,
+                        last_synced_at = excluded.last_synced_at,
+                        updated_at = excluded.updated_at
+                    WHERE excluded.updated_at >= band_ledger_posts.updated_at;
+                    """,
+                    (
+                        str(bp.get("band_pid") or ""),
+                        str(bp.get("post_uid") or ""),
+                        str(bp.get("post_url") or ""),
+                        str(bp.get("account_id") or ""),
+                        str(bp.get("title") or ""),
+                        str(bp.get("brand") or ""),
+                        str(bp.get("size") or ""),
+                        int(bp.get("list_price_krw") or 0),
+                        int(bp.get("sold_price_krw") or 0),
+                        str(bp.get("post_status") or "ACTIVE"),
+                        int(bp.get("comment_count") or 0),
+                        str(bp.get("buyer_name") or ""),
+                        str(bp.get("winning_comment") or ""),
+                        str(bp.get("comments_summary") or ""),
+                        str(bp.get("thumbnail_path") or ""),
+                        str(bp.get("photo_urls_json") or "[]"),
+                        str(bp.get("posted_at") or ""),
+                        str(bp.get("last_synced_at") or ""),
+                        str(bp.get("updated_at") or kst_now().isoformat()),
+                    ),
+                )
+                applied += 1
+            except sqlite3.OperationalError as exc:
+                logger.debug(
+                    "Ignored %s in upsert_band_posts_from_workstation: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+    return {"applied": applied}
 
 
 

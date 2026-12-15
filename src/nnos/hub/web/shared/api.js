@@ -104,6 +104,9 @@ export function createHubClient(surface = "admin") {
         }
         return data;
       } catch (err) {
+        if (err?.name === "AbortError" || options.signal?.aborted) {
+          throw err;
+        }
         lastErr = err;
         if (attempt < maxRetries && !err?.status) {
           await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));

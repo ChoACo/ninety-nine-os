@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import ipaddress
 import json
 import logging
@@ -345,9 +346,15 @@ class HubApiServer:
                 extra_headers: dict[str, str] | None = None,
             ) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                accept_enc = str(self.headers.get("Accept-Encoding") or "").lower()
+                use_gzip = len(raw) >= 1024 and "gzip" in accept_enc
+                payload = gzip.compress(raw, compresslevel=5) if use_gzip else raw
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
                 self._send_security_headers()
@@ -355,7 +362,7 @@ class HubApiServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
-                self.wfile.write(raw)
+                self.wfile.write(payload)
 
             def _authenticate(self) -> AuthPrincipal | None:
                 if not server_ref._token_registry.is_auth_required():
@@ -1346,6 +1353,22 @@ class HubApiServer:
                     store_id = unquote(parts[2])
                     try:
                         self._send_json(200, daemon.sync_upsert_sku(store_id, body))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "band-posts"]
+                ):
+                    store_id = unquote(parts[2])
+                    raw_posts = body.get("band_posts")
+                    posts = raw_posts if isinstance(raw_posts, list) else []
+                    try:
+                        self._send_json(200, daemon.sync_upsert_band_posts(store_id, posts))
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except (ValueError, TypeError) as exc:

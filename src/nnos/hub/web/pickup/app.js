@@ -998,18 +998,44 @@ async function togglePickup(channel_code, item_key, picked_up) {
   }
 }
 
+let pickupLoadAbort = null;
+let pickupLoadSeq = 0;
+let pickupSseTimer = null;
+let pickupSearchTimer = null;
+
+function schedulePickupReload(delayMs = 450) {
+  if (pickupSseTimer) clearTimeout(pickupSseTimer);
+  pickupSseTimer = window.setTimeout(() => {
+    pickupSseTimer = null;
+    if (!document.hidden) void loadPickup();
+  }, delayMs);
+}
+
 async function loadPickup() {
   if (!state.activeStore) return;
+  if (pickupLoadAbort) {
+    try {
+      pickupLoadAbort.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+  }
+  const ac = new AbortController();
+  pickupLoadAbort = ac;
+  const seq = ++pickupLoadSeq;
   if (!state.items.length) {
     pickupListEl.innerHTML = renderSkeletonCards(6);
   }
   await flushOfflineQueue();
+  if (ac.signal.aborted || seq !== pickupLoadSeq) return;
   const sid = encodeURIComponent(state.activeStore);
   try {
     const dateParam = state.customDate ? `&date=${encodeURIComponent(state.customDate)}` : "";
     const res = await client.apiFetch(
       `/api/stores/${sid}/pickup/sold?channel=${encodeURIComponent(state.channel)}&period=${encodeURIComponent(state.period)}${dateParam}`,
+      { signal: ac.signal },
     );
+    if (ac.signal.aborted || seq !== pickupLoadSeq) return;
     const pendingMap = new Map(
       readOfflineQueue()
         .filter((q) => q.store_id === state.activeStore)
@@ -1020,6 +1046,9 @@ async function loadPickup() {
     );
     renderList();
   } catch (err) {
+    if (err?.name === "AbortError" || ac.signal.aborted || seq !== pickupLoadSeq) {
+      return;
+    }
     if (err?.status === 401) {
       openAuth("토큰이 만료되었거나 폐기되었습니다. 새 토큰을 입력하세요.");
       return;
@@ -1029,6 +1058,8 @@ async function loadPickup() {
       actionLabel: "다시 시도",
       onAction: () => void loadPickup(),
     });
+  } finally {
+    if (pickupLoadAbort === ac) pickupLoadAbort = null;
   }
 }
 
@@ -1079,10 +1110,11 @@ async function bootstrap() {
           evt === "pickup_updated" ||
           evt === "sale_confirmed" ||
           evt === "band_sold_detected" ||
-          evt === "bunjang_sold_detected"
+          evt === "bunjang_sold_detected" ||
+          evt === "band_posts_synced"
         ) {
           pwaNotif.recordNotification("새 매장 픽업 목록이 갱신되었습니다.");
-          void loadPickup();
+          schedulePickupReload(450);
         }
       },
     });
@@ -1130,7 +1162,11 @@ document.getElementById("buyerGroupToggle")?.addEventListener("change", (e) => {
 });
 document.getElementById("searchInput")?.addEventListener("input", (e) => {
   state.query = e.target.value;
-  renderList();
+  if (pickupSearchTimer) clearTimeout(pickupSearchTimer);
+  pickupSearchTimer = window.setTimeout(() => {
+    pickupSearchTimer = null;
+    renderList();
+  }, 120);
 });
 document.getElementById("refreshBtn")?.addEventListener("click", () => void loadPickup());
 document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 픽업 토큰을 입력하세요."));

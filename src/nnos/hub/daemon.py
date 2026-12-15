@@ -40,6 +40,7 @@ from nnos.ledger.hub_sync_repo import (
     deduplicate_historical_sale_records,
     read_sync_delta,
     register_synced_media,
+    upsert_band_posts_from_workstation,
     upsert_sku_from_workstation,
 )
 from nnos.ledger.listing_repo import ListingRepository
@@ -1486,6 +1487,30 @@ class HeadlessHubDaemon:
         self._event_bus.publish("sku_synced", store_id, event_payload)
         self._event_bus.publish("ledger_changed", store_id, event_payload)
         return event_payload
+
+    def sync_upsert_band_posts(
+        self,
+        store_id: str,
+        band_posts: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Apply band_ledger_posts updates pushed from the Main PC and broadcast SSE."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        result = upsert_band_posts_from_workstation(runtime.db, band_posts)
+        applied = int(result.get("applied") or 0)
+        if applied > 0:
+            self._record_workstation_activity(
+                store_id,
+                "band_sync",
+                f"메인 PC 밴드 장부 동기화 ({applied}건)",
+            )
+            event_payload = {"store_id": store_id, **result}
+            self._event_bus.publish("band_posts_synced", store_id, event_payload)
+            self._event_bus.publish("ledger_changed", store_id, event_payload)
+            return event_payload
+        return {"store_id": store_id, "applied": 0}
 
     def sync_check_missing_media(
         self,

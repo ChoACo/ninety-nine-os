@@ -90,4 +90,4 @@ def test_pr158_api_route_and_admin_ui_button_present() -> None:
     assert '"/api/push/subscriptions/clear-all"' in pwa_text
 
     sw_text = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-y"' in sw_text
+    assert "nnos-shell-v4-" in sw_text

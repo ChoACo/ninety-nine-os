@@ -127,6 +127,16 @@ class RemoteHubSyncClient:
             body=sku_payload,
         )
 
+    def push_band_posts(
+        self, store_id: str, band_posts: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        enc_store = quote(store_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/stores/{enc_store}/sync/band-posts",
+            body={"band_posts": band_posts},
+        )
+
     def check_missing_media(self, store_id: str, filenames: list[str]) -> list[str]:
         """Ask the 24/7 Hub which filenames are missing from its store media_vault."""
         if not filenames:
@@ -390,6 +400,7 @@ class WorkstationSyncCoordinator:
         self._push_cursors: dict[str, str] = {sid: now_iso for sid in self._store_dbs}
         self._pull_cursors: dict[str, str] = {sid: "" for sid in self._store_dbs}
         self._pulled_sku_stamps: dict[tuple[str, str], str] = {}
+        self._pulled_band_stamps: dict[tuple[str, str], str] = {}
         self._pushed_media_ids: set[str] = set()
         self._backfill_queues: dict[str, list[tuple[str, Path]]] = {}
         self._backfill_scanned: set[str] = set()
@@ -523,21 +534,38 @@ class WorkstationSyncCoordinator:
             since = self._pull_cursors.get(store_id, "")
         if db is None:
             return None
-        delta = self._client.pull_delta(store_id, since=since)
-        applied = apply_sync_delta(db, delta)
-        with self._lock:
-            for sku in delta.get("skus") or ():
-                if isinstance(sku, dict) and sku.get("sku_id") and sku.get("updated_at"):
-                    self._pulled_sku_stamps[(store_id, str(sku["sku_id"]))] = str(
-                        sku["updated_at"]
-                    )
-            server_time = str(delta.get("server_time") or "")
-            if server_time:
-                self._pull_cursors[store_id] = server_time
+        total_applied = {"skus": 0, "listings": 0, "pickup_marks": 0, "band_posts": 0}
+        last_server_time = ""
+        cur_since = since
+        for _ in range(5):
+            delta = self._client.pull_delta(store_id, since=cur_since)
+            applied = apply_sync_delta(db, delta)
+            for k in total_applied:
+                total_applied[k] += int(applied.get(k) or 0)
+            with self._lock:
+                for sku in delta.get("skus") or ():
+                    if isinstance(sku, dict) and sku.get("sku_id") and sku.get("updated_at"):
+                        self._pulled_sku_stamps[(store_id, str(sku["sku_id"]))] = str(
+                            sku["updated_at"]
+                        )
+                for bp in delta.get("band_posts") or ():
+                    if isinstance(bp, dict) and bp.get("band_pid") and bp.get("updated_at"):
+                        self._pulled_band_stamps[(store_id, str(bp["band_pid"]))] = str(
+                            bp["updated_at"]
+                        )
+            last_server_time = str(delta.get("server_time") or "")
+            next_cursor = str(delta.get("next_cursor") or last_server_time)
+            has_more = bool(delta.get("has_more"))
+            if next_cursor:
+                with self._lock:
+                    self._pull_cursors[store_id] = next_cursor
+            if not has_more or not next_cursor or next_cursor == cur_since:
+                break
+            cur_since = next_cursor
         return {
             "store_id": store_id,
-            "server_time": delta.get("server_time", ""),
-            "applied": applied,
+            "server_time": last_server_time,
+            "applied": total_applied,
         }
 
     def push_store_once(self, store_id: str) -> dict[str, int]:
@@ -589,11 +617,27 @@ class WorkstationSyncCoordinator:
                 self._pushed_media_ids.add(media_id)
             pushed_media += 1
 
+        band_batch: list[dict[str, Any]] = []
+        for bp in changes.get("band_posts") or ():
+            band_pid = str(bp.get("band_pid") or "")
+            updated_at = str(bp.get("updated_at") or "")
+            if updated_at > max_ts:
+                max_ts = updated_at
+            with self._lock:
+                pulled_bp = self._pulled_band_stamps.get((store_id, band_pid))
+            if pulled_bp and pulled_bp == updated_at:
+                continue
+            band_batch.append(bp)
+        pushed_band = 0
+        if band_batch:
+            self._client.push_band_posts(store_id, band_batch)
+            pushed_band = len(band_batch)
+
         if max_ts and max_ts != since:
             with self._lock:
                 self._push_cursors[store_id] = max_ts
             self._save_persisted_cursors()
-        return {"skus": pushed_skus, "media": pushed_media}
+        return {"skus": pushed_skus, "media": pushed_media, "band_posts": pushed_band}
 
     def _scan_store_missing_media(self, store_id: str) -> int:
         """Discover local sku_media files missing on the 24/7 Hub (newest SKUs first)."""
