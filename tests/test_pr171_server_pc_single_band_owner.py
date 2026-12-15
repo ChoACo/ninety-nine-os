@@ -70,8 +70,8 @@ def test_remote_cdp_delegate_blocks_main_pc_band_login_and_delegates_all_ops() -
     # Band status queries proxy to Server PC without opening local Chrome.
     st = runtime.open_channel_login("band", "status:default")
     assert "[서버PC]" in st
-    # Bunjang login still passes through to original handler if needed.
-    assert runtime.open_channel_login("bunjang", "status") == "local"
+    # PR-190: Bunjang login is also Server-PC owned (zero local Chrome on Main PC).
+    assert "24시간 서버 PC 전담" in runtime.open_channel_login("bunjang", "login")
 
     # 30d scan, comment permission, and winner mentions all delegate to Server PC.
     res_30d = runtime.import_band_30d_ledger(days=30)
@@ -84,7 +84,7 @@ def test_remote_cdp_delegate_blocks_main_pc_band_login_and_delegates_all_ops() -
     assert res_mentions[0].comment_text == "@정수철 8"
 
     # Zero local Band methods ever ran on Main PC.
-    assert local_called == ["bunjang:status"]
+    assert local_called == []
 
 
 def test_server_pc_owns_2100_scheduler_and_main_pc_skips_local_band() -> None:

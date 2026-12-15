@@ -150,6 +150,7 @@ class HeadlessHubDaemon:
         self._thread: threading.Thread | None = None
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
+        self._bunjang_publish_jobs: dict[str, dict[str, Any]] = {}
         self._last_backup_date: str = ""
         self._damine_permission_thread: threading.Thread | None = None
         self._damine_permission_retry_after: float = 0.0
@@ -2087,6 +2088,153 @@ class HeadlessHubDaemon:
         threading.Thread(
             target=_worker,
             name=f"nnos-band-rotation-{store_id}",
+            daemon=True,
+        ).start()
+        return dict(job)
+
+
+
+    @staticmethod
+    def _default_bunjang_publish_job(store_id: str) -> dict[str, Any]:
+        return {
+            "store_id": store_id,
+            "status": "IDLE",
+            "mode": "instant",
+            "requested_count": 0,
+            "progress_current": 0,
+            "progress_total": 0,
+            "progress_pct": 0,
+            "message": "",
+            "started_at": "",
+            "finished_at": "",
+            "result_summary": "",
+            "error": "",
+        }
+
+    def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:
+        """Return current or last Server-PC Bunjang publish job status for ``store_id``."""
+        with self._lock:
+            if store_id not in self._runtimes:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            job = self._bunjang_publish_jobs.get(store_id)
+            return dict(job) if job is not None else self._default_bunjang_publish_job(store_id)
+
+    def start_bunjang_publish(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str],
+        mode: str = "instant",
+        batch_size: int = 50,
+        submit: bool = True,
+    ) -> dict[str, Any]:
+        """Execute Bunjang instant/batch upload on the 24h Server PC under session lock."""
+        cleaned_ids = list(
+            dict.fromkeys(str(s).strip() for s in (sku_ids or []) if str(s or "").strip())
+        )
+        if not cleaned_ids:
+            raise ValueError("최소 1개 이상의 상품을 선택해 주세요.")
+        norm_mode = str(mode or "instant").strip().lower()
+        if norm_mode not in {"instant", "batch"}:
+            raise ValueError(f"Unsupported bunjang publish mode: {mode!r}")
+        chunk_size = max(1, min(100, int(batch_size or 50)))
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            if runtime is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            existing = self._bunjang_publish_jobs.get(store_id)
+            if existing is not None and existing.get("status") == "RUNNING":
+                return dict(existing)
+            job = {
+                "store_id": store_id,
+                "status": "RUNNING",
+                "mode": norm_mode,
+                "requested_count": len(cleaned_ids),
+                "progress_current": 0,
+                "progress_total": len(cleaned_ids),
+                "progress_pct": 5,
+                "message": (
+                    f"서버 PC 번개장터 {'즉시' if norm_mode == 'instant' else '일괄'}"
+                    f" 등록 준비 중 ({len(cleaned_ids)}건)..."
+                ),
+                "started_at": kst_now().isoformat(timespec="seconds"),
+                "finished_at": "",
+                "result_summary": "",
+                "error": "",
+            }
+            self._bunjang_publish_jobs[store_id] = job
+
+        self._event_bus.publish("bunjang_publish_progress", store_id, dict(job))
+
+        def _on_progress(current: int, total: int, message: str) -> None:
+            tot = max(1, int(total or len(cleaned_ids)))
+            cur = max(0, int(current or 0))
+            pct = min(99, max(5, int(round((cur / tot) * 100))))
+            with self._lock:
+                state = self._bunjang_publish_jobs.get(store_id)
+                if state is None:
+                    return
+                state["progress_current"] = cur
+                state["progress_total"] = tot
+                state["progress_pct"] = pct
+                state["message"] = str(message or f"번개장터 등록 진행 중 ({cur}/{tot})")
+                snap = dict(state)
+            self._event_bus.publish("bunjang_publish_progress", store_id, snap)
+
+        def _worker() -> None:
+            try:
+                with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
+                    if norm_mode == "instant":
+                        fn = getattr(runtime, "publish_bunjang_instant", None)
+                        if not callable(fn):
+                            raise RuntimeError("번개장터 즉시 등록 서비스가 연결되지 않았습니다.")
+                        summary = str(
+                            fn(
+                                cleaned_ids,
+                                submit=bool(submit),
+                                progress_callback=_on_progress,
+                            )
+                            or ""
+                        ).strip()
+                    else:
+                        fn = getattr(runtime, "publish_bunjang_batch", None)
+                        if not callable(fn):
+                            raise RuntimeError("번개장터 일괄 등록 서비스가 연결되지 않았습니다.")
+                        summary = str(
+                            fn(
+                                cleaned_ids,
+                                batch_size=chunk_size,
+                                submit=bool(submit),
+                                progress_callback=_on_progress,
+                            )
+                            or ""
+                        ).strip()
+                with self._lock:
+                    state = self._bunjang_publish_jobs[store_id]
+                    state["status"] = "COMPLETED"
+                    state["progress_current"] = len(cleaned_ids)
+                    state["progress_pct"] = 100
+                    state["message"] = summary or f"번개장터 등록 완료 ({len(cleaned_ids)}건)"
+                    state["result_summary"] = state["message"]
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("bunjang_publish_finished", store_id, snap)
+                self._event_bus.publish("ledger_changed", store_id, snap)
+            except Exception as exc:
+                logger.exception("Server PC Bunjang publish failed for store=%s", store_id)
+                with self._lock:
+                    state = self._bunjang_publish_jobs[store_id]
+                    state["status"] = "FAILED"
+                    state["error"] = str(exc)
+                    state["message"] = f"번개장터 등록 실패: {exc}"
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("bunjang_publish_finished", store_id, snap)
+
+        threading.Thread(
+            target=_worker,
+            name=f"nnos-bunjang-publish-{store_id}",
             daemon=True,
         ).start()
         return dict(job)

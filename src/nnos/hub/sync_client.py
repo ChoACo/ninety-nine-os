@@ -251,6 +251,34 @@ class RemoteHubSyncClient:
             body=body,
         )
 
+    def start_bunjang_publish(
+        self,
+        store_id: str,
+        sku_ids: list[str],
+        *,
+        mode: str = "instant",
+        batch_size: int = 50,
+        submit: bool = True,
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/api/stores/{quote(store_id, safe='')}/bunjang/publish",
+            payload={
+                "sku_ids": list(sku_ids),
+                "mode": mode,
+                "batch_size": int(batch_size or 50),
+                "submit": bool(submit),
+            },
+            timeout=30.0,
+        )
+
+    def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET",
+            f"/api/stores/{quote(store_id, safe='')}/bunjang/publish/status",
+            timeout=15.0,
+        )
+
     def get_rotation_publish_status(self, store_id: str) -> dict[str, Any]:
         enc_store = quote(store_id, safe="")
         return self._request_json("GET", f"/api/stores/{enc_store}/rotation/publish/status")
@@ -833,6 +861,8 @@ class RemoteCdpCommandDelegate:
         "import_band_30d_ledger",
         "reconcile_band_sales_and_hide_bunjang",
         "enqueue_band_channeling_reservations",
+        "publish_bunjang_instant",
+        "publish_bunjang_batch",
         "set_band_comment_permission",
         "post_band_winner_mentions",
         "open_channel_login",
@@ -1003,8 +1033,81 @@ class RemoteCdpCommandDelegate:
 
         orig_open_login = originals.get("open_channel_login")
 
+        def _remote_bunjang_publish(
+            sku_ids: Any,
+            *,
+            mode: str,
+            batch_size: int = 50,
+            submit: bool = True,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+        ) -> str:
+            cleaned = [str(s).strip() for s in (sku_ids or ()) if str(s or "").strip()]
+            if not cleaned:
+                return "번개장터 등록 대상이 없습니다."
+            if callable(progress_callback):
+                progress_callback(0, len(cleaned), "서버 PC로 번개장터 등록 위임 중...")
+            client.start_bunjang_publish(
+                store_id,
+                cleaned,
+                mode=mode,
+                batch_size=int(batch_size or 50),
+                submit=bool(submit),
+            )
+            job = _wait_job(
+                lambda: client.get_bunjang_publish_status(store_id),
+                progress_callback,
+            )
+            if str(job.get("status") or "").upper() == "FAILED":
+                raise RuntimeError(
+                    str(job.get("error") or job.get("message") or "서버 PC 번개장터 등록 실패")
+                )
+            return str(
+                job.get("result_summary")
+                or job.get("message")
+                or f"서버 PC 번개장터 등록 완료 ({len(cleaned)}건)"
+            )
+
+        def _remote_publish_bunjang_instant(
+            sku_ids: Any,
+            *,
+            submit: bool = True,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> str:
+            return _remote_bunjang_publish(
+                sku_ids,
+                mode="instant",
+                submit=submit,
+                progress_callback=progress_callback,
+            )
+
+        def _remote_publish_bunjang_batch(
+            sku_ids: Any,
+            *,
+            batch_size: int = 50,
+            submit: bool = True,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> str:
+            return _remote_bunjang_publish(
+                sku_ids,
+                mode="batch",
+                batch_size=batch_size,
+                submit=submit,
+                progress_callback=progress_callback,
+            )
+
         def _remote_open_channel_login(channel: str, action: str = "login") -> str:
-            if str(channel or "").strip().lower() == "band":
+            ch = str(channel or "").strip().lower()
+            if ch in {"band", "bunjang"}:
+                if ch == "bunjang":
+                    act = str(action or "login").strip().lower()
+                    if act.startswith("status:"):
+                        return "[서버PC] 번개장터 세션 전담 관리 중"
+                    return (
+                        "번개장터 로그인 세션은 24시간 서버 PC 전담입니다. "
+                        "메인 PC에서는 로컬 번개장터 크롬을 열지 않습니다."
+                    )
                 act = str(action or "login").strip().lower()
                 if act.startswith("status:"):
                     acct_id = act.split(":", 1)[1].strip() or "default"
@@ -1028,6 +1131,8 @@ class RemoteCdpCommandDelegate:
         runtime.import_band_30d_ledger = _remote_band_30d
         runtime.reconcile_band_sales_and_hide_bunjang = _remote_reconcile
         runtime.enqueue_band_channeling_reservations = _remote_publish
+        runtime.publish_bunjang_instant = _remote_publish_bunjang_instant
+        runtime.publish_bunjang_batch = _remote_publish_bunjang_batch
         runtime.set_band_comment_permission = _remote_set_band_permission
         runtime.post_band_winner_mentions = _remote_post_winner_mentions
         runtime.open_channel_login = _remote_open_channel_login

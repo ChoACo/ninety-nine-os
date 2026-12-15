@@ -1180,6 +1180,21 @@ class HubApiServer:
                 if (
                     len(parts) == 6
                     and parts[:2] == ["api", "stores"]
+                    and parts[3] == "bunjang"
+                    and parts[4] == "publish"
+                    and parts[5] == "status"
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    try:
+                        self._send_json(200, daemon.get_bunjang_publish_status(store_id))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["rotation", "publish", "status"]
                 ):
                     if not self._require_admin(principal):
@@ -1760,6 +1775,34 @@ class HubApiServer:
                         self._send_json(404, {"error": str(exc)})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3] == "bunjang"
+                    and parts[4] == "publish"
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    raw_ids = body.get("sku_ids")
+                    if not isinstance(raw_ids, list):
+                        self._send_json(400, {"error": "sku_ids must be a list"})
+                        return
+                    try:
+                        job = daemon.start_bunjang_publish(
+                            store_id,
+                            sku_ids=[str(x) for x in raw_ids],
+                            mode=str(body.get("mode") or "instant"),
+                            batch_size=int(body.get("batch_size", 50) or 50),
+                            submit=bool(body.get("submit", True)),
+                        )
+                        self._send_json(200, {"ok": True, "job": job})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
 
                 if (
