@@ -820,22 +820,41 @@ class RemoteCdpCommandDelegate:
             return {"delegated": True, "remote_job": job, "summary": job.get("result_summary", "")}
 
         def _remote_publish(
-            sku_ids: list[str] | tuple[str, ...],
+            sku_ids: Any,
             *,
             policy: Any = None,
             progress_callback: Callable[[int, int, str], None] | None = None,
             **_kwargs: Any,
         ) -> dict[str, Any]:
-            sched_date = str(getattr(policy, "cutoff_date_kst", "") or "")
+            normalized_ids: list[str] = []
+            for item in sku_ids or ():
+                if isinstance(item, str):
+                    sid_val = item.strip()
+                elif isinstance(item, dict):
+                    sid_val = str(item.get("sku_id") or "").strip()
+                else:
+                    sid_val = str(getattr(item, "sku_id", "") or "").strip()
+                if sid_val and sid_val not in normalized_ids:
+                    normalized_ids.append(sid_val)
             start_h = int(getattr(policy, "band_start_hour_kst", 10) or 10)
             start_m = int(getattr(policy, "band_start_minute_kst", 0) or 0)
             interval = int(getattr(policy, "band_interval_minutes", 10) or 10)
-            accts = tuple(getattr(policy, "band_accounts", (1, 2)) or (1, 2))
-            acct_mode = "both" if len(accts) >= 2 else ("slot2" if accts == (2,) else "default")
+            raw_accts = tuple(
+                str(a).strip().lower()
+                for a in (getattr(policy, "band_accounts", ("default", "slot2")) or ("default",))
+            )
+            if store_id == "damine":
+                acct_mode = "default"
+            elif len(raw_accts) >= 2:
+                acct_mode = "both"
+            elif raw_accts in {("slot2",), ("2",)}:
+                acct_mode = "slot2"
+            else:
+                acct_mode = "default"
             client.start_rotation_publish(
                 store_id,
-                sku_ids=list(sku_ids),
-                schedule_date=sched_date,
+                sku_ids=normalized_ids,
+                schedule_date="",
                 start_time=f"{start_h:02d}:{start_m:02d}",
                 interval_minutes=interval,
                 account_mode=acct_mode,
