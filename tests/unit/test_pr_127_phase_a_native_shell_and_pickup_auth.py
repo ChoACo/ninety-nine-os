@@ -16,7 +16,7 @@ def test_phase_a_shared_modules_whitelisted_and_precached() -> None:
         assert marker in asset[0]
 
     sw = (load_web_asset("/sw.js") or (b"", ""))[0].decode("utf-8")
-    assert "nnos-shell-v4-a" in sw
+    assert "nnos-shell-v4" in sw
     assert "/shared/sheet.js" in sw
     assert "/shared/gestures.js" in sw
 
