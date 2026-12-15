@@ -745,7 +745,7 @@
           <select id="rotAccount" class="input" style="padding:8px 10px;">
             <option value="both" selected>계정 1+2 교차</option>
             <option value="default">계정 1만</option>
-            <option value="slot2">계정 2만</option>
+            <option id="rotOptSlot2" value="slot2">계정 2만</option>
           </select>
         </div>
       </div>
@@ -941,7 +941,19 @@
       });
     }
 
+    function syncStoreAccountOptions() {
+      const opt2 = $("rotOptSlot2");
+      const sel = $("rotAccountSelect");
+      if (opt2) {
+        const isDamine = currentStore === "damine";
+        opt2.hidden = isDamine;
+        opt2.disabled = isDamine;
+        if (isDamine && sel && sel.value === "slot2") sel.value = "default";
+      }
+    }
+
     async function loadStoreData() {
+      syncStoreAccountOptions();
       const [mc, exc] = await Promise.all([
         apiFetch(`/api/stores/${currentStore}/mission-control`),
         apiFetch(`/api/stores/${currentStore}/exceptions`),

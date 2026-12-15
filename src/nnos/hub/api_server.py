@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import queue
 import secrets
 import socket
@@ -17,6 +18,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 from nnos.domain.entities import kst_now
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
+
+logger = logging.getLogger(__name__)
 
 MAX_DEFAULT_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_MEDIA_UPLOAD_BODY_BYTES = 24 * 1024 * 1024
@@ -327,6 +330,23 @@ class HubApiServer:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
+                try:
+                    self._dispatch_get()
+                except (
+                    ConnectionAbortedError,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    TimeoutError,
+                ):
+                    self.close_connection = True
+                except Exception as exc:
+                    logger.exception("Unhandled GET error on %s", self.path)
+                    try:
+                        self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                    except OSError:
+                        self.close_connection = True
+
+            def _dispatch_get(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
                 if path == "/health":
@@ -541,6 +561,23 @@ class HubApiServer:
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
+                try:
+                    self._dispatch_post()
+                except (
+                    ConnectionAbortedError,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    TimeoutError,
+                ):
+                    self.close_connection = True
+                except Exception as exc:
+                    logger.exception("Unhandled POST error on %s", self.path)
+                    try:
+                        self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                    except OSError:
+                        self.close_connection = True
+
+            def _dispatch_post(self) -> None:
                 if not self._check_auth():
                     return
                 path = urlparse(self.path).path.rstrip("/")

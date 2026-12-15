@@ -199,6 +199,12 @@ class LedgerDatabase:
                     except Exception:
                         logger.exception("Post-commit callback failed")
 
+    @contextmanager
+    def write_connection(self, *, max_retries: int = 8) -> Iterator[sqlite3.Connection]:
+        """Alias for ``write_transaction`` used by mobile/hub sync repositories (PR-111)."""
+        with self.write_transaction(max_retries=max_retries) as conn:
+            yield conn
+
     def migrate(self, migrations_dir: Path | None = None) -> list[str]:
         """Apply pending versioned SQL migrations idempotently and verify checksums."""
         source_dir = migrations_dir or MIGRATIONS_DIR

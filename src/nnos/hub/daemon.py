@@ -798,10 +798,21 @@ class HeadlessHubDaemon:
             "error": "",
         }
 
-    def _probe_band_accounts(self, runtime: Any) -> list[dict[str, Any]]:
+    def _probe_band_accounts(
+        self,
+        runtime: Any,
+        *,
+        store_id: str = "",
+    ) -> list[dict[str, Any]]:
         open_fn = getattr(runtime, "open_channel_login", None)
+        resolved_sid = str(store_id or getattr(runtime, "store_id", "") or "").strip().lower()
+        slots = (
+            (("default", "밴드 계정 1"),)
+            if resolved_sid == "damine"
+            else (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2"))
+        )
         accounts: list[dict[str, Any]] = []
-        for account_id, label in (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2")):
+        for account_id, label in slots:
             status_text = "상태 미확인"
             connected = False
             if callable(open_fn):
@@ -846,7 +857,7 @@ class HeadlessHubDaemon:
             captured_at=kst_now(),
             limit_per_bucket=limit,
         )
-        snapshot["accounts"] = self._probe_band_accounts(runtime)
+        snapshot["accounts"] = self._probe_band_accounts(runtime, store_id=store_id)
         snapshot["scan_job"] = self.get_band_scan_status(store_id)
         return snapshot
 
@@ -1053,7 +1064,9 @@ class HeadlessHubDaemon:
 
         norm_acct = str(account_mode or "both").strip().lower()
         if norm_acct == "both":
-            band_accounts: tuple[str, ...] = ("default", "slot2")
+            band_accounts: tuple[str, ...] = (
+                ("default",) if store_id == "damine" else ("default", "slot2")
+            )
         elif norm_acct in {"default", "slot2"}:
             band_accounts = (norm_acct,)
         else:
@@ -1387,7 +1400,7 @@ class HeadlessHubDaemon:
                             "file": latest.name,
                             "size_mb": round(latest.stat().st_size / (1024 * 1024), 2),
                         }
-            for acc in self._probe_band_accounts(rt):
+            for acc in self._probe_band_accounts(rt, store_id=sid):
                 if not acc.get("connected"):
                     band_session_alerts.append(
                         {
