@@ -630,6 +630,7 @@
       <div class="card-hd" style="flex-wrap:wrap;gap:6px;">
         <span class="card-title">24시간 노트북 허브 상태</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="hubSelfUpdateBtn" class="btn btn-sm">원격 업데이트</button>
           <button id="hubBackupRunBtn" class="btn btn-sm">지금 백업</button>
           <button id="hubLogsBtn" class="btn btn-sm">허브 로그</button>
           <button id="hubChromeCleanupBtn" class="btn btn-sm">전용 크롬 정리</button>
@@ -1665,6 +1666,35 @@
       } catch (err) {
         pre.textContent = `로그 조회 실패: ${err.message}`;
       }
+    }
+
+
+    if ($("hubSelfUpdateBtn")) {
+      $("hubSelfUpdateBtn").onclick = async () => {
+        if (!confirm("노트북 24시간 허브를 GitHub 최신 버전으로 원격 업데이트하고 재기동할까요?")) return;
+        const btn = $("hubSelfUpdateBtn");
+        btn.disabled = true;
+        btn.textContent = "업데이트 중...";
+        try {
+          const res = await apiFetch("/api/hub/self-update", {
+            method: "POST",
+            body: JSON.stringify({ force_restart: true }),
+          });
+          const before = res.before_commit || "?";
+          const after = res.after_commit || "?";
+          toast(
+            res.updated
+              ? `원격 업데이트 완료 (${before} → ${after}) · 서버 재기동 중...`
+              : `최신 버전(${after}) · 서버 재기동 중...`
+          );
+          setTimeout(() => { connectSse(); refreshActiveView(); }, 5000);
+        } catch (err) {
+          toast(`원격 업데이트 실패: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "원격 업데이트";
+        }
+      };
     }
 
     if ($("hubBackupRunBtn")) {

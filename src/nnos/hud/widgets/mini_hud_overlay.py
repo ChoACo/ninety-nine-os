@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 
-from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -130,6 +131,8 @@ class MiniHudOverlay(QWidget):
         self.details.setVisible(False)
         root.addWidget(self.details)
 
+
+
     def set_opacity_percent(self, percent: int) -> int:
         """Apply user-selected HUD opacity (30%–100%) immediately."""
         clamped = clamp_hud_opacity_pct(percent)
@@ -239,6 +242,8 @@ class ShellMiniHudOverlay(QWidget):
     open_maximized_requested = pyqtSignal(str, arguments=())
     stop_tasks_requested = pyqtSignal(arguments=())
     quit_requested = pyqtSignal(arguments=())
+    remote_update_requested = pyqtSignal()
+    _remote_update_done = pyqtSignal(bool, str)
 
     COMPACT_WIDTH = 408
     COMPACT_HEIGHT = 44
@@ -512,6 +517,14 @@ class ShellMiniHudOverlay(QWidget):
         )
         actions_row.addWidget(self.open_main_button, 1)
 
+        self.remote_update_button = QPushButton("🔄 원격 업데이트")
+        self.remote_update_button.setProperty("hudChip", True)
+        self.remote_update_button.setFixedHeight(26)
+        self.remote_update_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remote_update_button.clicked.connect(self._on_remote_update_clicked)
+        self._remote_update_done.connect(self._on_remote_update_finished)
+        actions_row.addWidget(self.remote_update_button)
+
         self.stop_button = QPushButton("⏹ 작업 중지")
         self.stop_button.setProperty("hudDanger", True)
         self.stop_button.setFixedHeight(26)
@@ -523,6 +536,41 @@ class ShellMiniHudOverlay(QWidget):
 
         self.details.setVisible(False)
         root.addWidget(self.details)
+
+    def _on_remote_update_clicked(self) -> None:
+        self.remote_update_requested.emit()
+        self.remote_update_button.setEnabled(False)
+        self.remote_update_button.setText("⏳ 업데이트 중...")
+
+        def _worker() -> None:
+            try:
+                from nnos.config.paths import StorageConfig
+                from nnos.config.secure_store import SecureStore, default_secure_store_path
+                from nnos.hub.sync_client import RemoteHubClient
+
+                store = SecureStore(default_secure_store_path(StorageConfig.load()))
+                url = str(store.get("remote_hub_url") or "").strip()
+                token = str(store.get("remote_hub_token") or "").strip()
+                if not url:
+                    self._remote_update_done.emit(False, "허브 주소 미설정")
+                    return
+                client = RemoteHubClient(url, api_token=token)
+                res = client.trigger_self_update(force_restart=True)
+                after = str(res.get("after_commit") or "").strip()
+                msg = f"✓ 완료 ({after})" if after else "✓ 업데이트 완료"
+                self._remote_update_done.emit(True, msg)
+            except Exception as exc:
+                self._remote_update_done.emit(False, f"실패: {type(exc).__name__}")
+
+        threading.Thread(target=_worker, name="nnos-minihud-update", daemon=True).start()
+
+    def _on_remote_update_finished(self, ok: bool, label: str) -> None:
+        self.remote_update_button.setText(label)
+        self.remote_update_button.setEnabled(True)
+        QTimer.singleShot(
+            4000,
+            lambda: self.remote_update_button.setText("🔄 원격 업데이트"),
+        )
 
     def set_opacity_percent(self, percent: int) -> int:
         """Apply user-selected HUD opacity (30%–100%) immediately."""

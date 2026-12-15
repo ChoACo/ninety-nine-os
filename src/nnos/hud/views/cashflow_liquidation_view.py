@@ -1413,13 +1413,30 @@ class CashflowLiquidationView(QWidget):
         if acc1 == 0 and acc2 == 0:
             acc1 = min(30, len(batch))
             acc2 = max(0, len(batch) - 30)
-        scheduled = self.band_time_edit.time().toString("HH:mm")
+        qtime = self.band_time_edit.time()
+        scheduled = qtime.toString("HH:mm")
+        from nnos.domain.entities import kst_now
+        from nnos.services.cashflow_models import _earliest_band_schedule
+
+        now_kst = kst_now()
+        resolved_dt = _earliest_band_schedule(
+            now_kst, hour=qtime.hour(), minute=qtime.minute()
+        )
+        day_tag = (
+            "오늘"
+            if resolved_dt.date() == now_kst.date()
+            else "내일 · 40분 여유 미만 자동 이월"
+        )
+        scheduled_display = (
+            f"{resolved_dt.strftime('%Y-%m-%d')} ({day_tag}) KST "
+            f"{resolved_dt.strftime('%H:%M')}"
+        )
         return (
             f"선택 {len(items)}건 중 이번 회차 상위 {len(batch)}건을 "
             "네이버밴드에 예약합니다.\n"
             f"계정 배분: 계정1(default) {acc1}건 + "
             f"계정2(slot2) {acc2}건\n"
-            f"예약 시각: KST {scheduled}\n"
+            f"예약 시각: {scheduled_display} (입력 {scheduled})\n"
             f"이번 회차 밴드 시작가 합계: ₩{band_batch_total:,}\n\n"
             "계속하시겠습니까?"
         )
