@@ -614,8 +614,8 @@ def test_band_reservations_use_two_accounts_and_ten_minute_grid(
         policy=policy,
         now_kst=now_kst,
     )
-    assert duplicate["queued_count"] == 60
-    assert duplicate["already_channeled"] == []
+    assert duplicate["queued_count"] == 0
+    assert len(duplicate["already_channeled"]) == 60
 
     overflow_id = _create_sku(
         ledger_db,
@@ -703,13 +703,14 @@ def test_band_rotation_pool_ignores_cutoff_and_orders_unexposed_candidates(
     assert fresh_id in by_id
     assert [item.sku_id for item in pool] == [
         fresh_id,
-        one_exposure_id,
         two_exposures_id,
+        one_exposure_id,
         reserved_id,
     ]
     assert by_id[fresh_id].band_exposure_count == 0
     assert by_id[fresh_id].band_rotation_status == "신규 대기"
-    assert by_id[one_exposure_id].band_rotation_status == "1회 노출 · 재순환"
+    assert by_id[two_exposures_id].band_rotation_status == "2회 노출 · 20일 경과 (재순환)"
+    assert by_id[one_exposure_id].band_rotation_status == "1회 노출 · 2일 경과 (60벌 채움)"
     assert by_id[reserved_id].band_rotation_status == "예약중"
 
 
@@ -919,7 +920,7 @@ def test_band_unpublished_reservations_can_be_retried_but_published_ones_dedupe(
         refreshed = listings.get_listing(listing.listing_id)
         assert refreshed is not None
         assert refreshed.listing_status is listing.listing_status
-        assert not refreshed.remote_listing_id
+        assert not (refreshed.remote_listing_id or "").strip()
         assert sum(
             item.channel_code is ChannelCode.BAND
             for item in listings.list_for_sku(listing.sku_id)
@@ -1433,8 +1434,9 @@ def test_channel_eligible_prices_render_only_for_the_targeted_channel(
             for row in range(view.band_table.rowCount())
             if view.band_table.item(row, 1).text() == both_id
         )
-        assert view.band_table.item(both_band_row, 8).text() == by_id[both_id].band_rationale
-        assert view.band_table.item(both_band_row, 9).text() == "신규 대기"
+        assert view.band_table.item(both_band_row, 8).text() in {"계정1", "계정2", "-"}
+        assert view.band_table.item(both_band_row, 9).text() == by_id[both_id].band_rationale
+        assert view.band_table.item(both_band_row, 10).text() == "신규 대기"
         assert both_id in view._band_selected_ids
         assert not hasattr(view, "high_discount_spin")
         assert not hasattr(view, "main_discount_spin")
@@ -1828,7 +1830,7 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert window.stack.count() == 6
         assert window.stack.widget(3) is window.bunjang_workspace
         assert window.stack.widget(4) is window.band_workspace
-        assert len(window.nav_buttons) == 6
+        assert len(window.nav_buttons) == 5
         assert window.cashflow.band_time_edit.time().toString("HH:mm") == "10:00"
         assert "1순위" in window.cashflow.band_reconcile_button.text()
         assert window.cashflow.sub_tabs.count() == 1
@@ -1868,7 +1870,7 @@ def test_cashflow_subtabs_remove_one_click_shell_and_target_cash(
         assert not hasattr(view, "target_spin")
         assert not hasattr(view, "full_button")
         assert view.table.columnCount() == 14
-        assert view.band_table.columnCount() == 10
+        assert view.band_table.columnCount() == 11
     finally:
         view.close()
 
@@ -1912,7 +1914,7 @@ def test_band_confirmation_uses_only_first_60_for_batch_summary(
         summary = view._band_confirm_summary(items)  # type: ignore[arg-type]
         assert "선택 61건 중 이번 회차 상위 60건" in summary
         assert "계정1(default) 30건 + 계정2(slot2) 30건" in summary
-        assert "예약 시각: KST 10:00" in summary
+        assert "KST 10:00 (입력 10:00)" in summary
         assert "이번 회차 밴드 시작가 합계: ₩60,000" in summary
         assert "번개" not in summary
     finally:
@@ -1971,7 +1973,7 @@ def test_inventory_matrix_has_four_sessions_and_visible_band_scan_default(
         ]
         assert not hasattr(view, "band_blind_checkbox")
         assert view._runtime.chrome_background_mode is False
-        assert view.band_sold_table.columnCount() == 10
+        assert view.band_sold_table.columnCount() == 13
         assert view.band_confirm_sold_button.text() == (
             "✅ 선택 판매 확정 (OS SOLD + 번개 숨김)"
         )

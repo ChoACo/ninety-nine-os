@@ -459,8 +459,8 @@ class CashflowBandMixin:
             )
             for item in batch
         )
-        acc1 = sum(1 for item in batch if item.band_planned_account == "계정1")
-        acc2 = sum(1 for item in batch if item.band_planned_account == "계정2")
+        acc1 = sum(1 for item in batch if getattr(item, "band_planned_account", "") == "계정1")
+        acc2 = sum(1 for item in batch if getattr(item, "band_planned_account", "") == "계정2")
         if acc1 == 0 and acc2 == 0:
             acc1 = min(30, len(batch))
             acc2 = max(0, len(batch) - 30)
