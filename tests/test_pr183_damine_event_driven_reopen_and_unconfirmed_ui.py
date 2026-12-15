@@ -57,11 +57,9 @@ def test_damine_lockout_removes_2130_and_uses_2200_emergency_fallback():
 
 def test_unconfirmed_winner_push_delivers_only_to_admin_and_damine_tokens(tmp_path):
     evt = HubEvent(
-        event_id=1,
         event_type="damine_unconfirmed_winner_alert",
         store_id="damine",
         payload={"pending_count": 2, "total_unconfirmed_count": 2},
-        created_at="2026-12-16T21:15:00+09:00",
     )
     spec = map_hub_event_to_push(evt)
     assert spec is not None
@@ -69,7 +67,7 @@ def test_unconfirmed_winner_push_delivers_only_to_admin_and_damine_tokens(tmp_pa
     assert spec["category"] == "damine_unconfirmed_winner"
     assert spec["url"] == "/pickup#unconfirmed"
 
-    mgr = HubWebPushManager(state_path=tmp_path / "push.json")
+    mgr = HubWebPushManager(data_dir=tmp_path)
     admin_sub = {"role": "admin", "store_scope": "all", "allowed_stores": [], "token_id": "adm"}
     damine_sub = {
         "role": "pickup",
