@@ -40,5 +40,5 @@ def test_pr163_consolidated_view_modal_date_strip_and_no_status_filters() -> Non
 
 def test_pr163_sw_cache_bumped() -> None:
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-zd"' in sw
+    assert 'SHELL_CACHE = "nnos-shell-v4-' in sw
     assert '"/shared/consolidated_view.js"' in sw

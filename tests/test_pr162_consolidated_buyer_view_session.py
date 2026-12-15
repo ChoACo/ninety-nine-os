@@ -458,11 +458,6 @@ def test_ui_assets_wiring_and_buyer_group_removed() -> None:
     assert "buyerGroupToggle" not in p_js
     assert "can_access_consolidated" in p_js
 
-    admin_html = load_web_asset("/admin/index.html")
-    assert admin_html is not None
-    a_html = admin_html[0].decode("utf-8")
-    assert 'data-tab="consolidated"' in a_html
-    assert 'id="view-consolidated"' in a_html
 
     cv_js = load_web_asset("/shared/consolidated_view.js")
     assert cv_js is not None

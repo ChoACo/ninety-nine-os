@@ -149,8 +149,6 @@ function renderStoreTabs() {
 
 const ADMIN_TAB_TITLES = {
   control: "관제 대시보드",
-  pickup: "매장 픽업",
-  consolidated: "구매자별 통합보기",
   band: "네이버 밴드",
   rotation: "로테이션 발행",
   system: "토큰 · 서버",
@@ -508,64 +506,6 @@ async function renderControlView(signal) {
   });
 }
 
-async function renderPickupView(signal) {
-  const host = document.getElementById("view-pickup");
-  const sid = encodeURIComponent(state.activeStore);
-  const url = `/api/stores/${sid}/pickup/sold?channel=band&period=7d`;
-  const data = await client.apiFetchCached(url, signal ? { signal } : {});
-  const items = data.items || [];
-  host.innerHTML = `
-    <div class="card">
-      <div class="card-title">
-        <span>매장 픽업 (${items.length}건 · 최근 7일 밴드)</span>
-        <a href="/pickup" class="btn btn-primary">픽업 전용 앱 ↗</a>
-      </div>
-      <div class="grid-cards">
-        ${
-          items
-            .slice(0, 30)
-            .map((it, idx) => {
-              const thumb = photoThumbUrl(it, client);
-              const picked = Boolean(it.picked_up);
-              return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
-                <button type="button" class="adm-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:56px;height:56px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
-                </button>
-                <div style="flex:1;min-width:0;">
-                  <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.title || it.item_key)}</div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_nickname || it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
-                </div>
-                <button type="button" class="btn ${picked ? "" : "btn-emerald"} adm-pickup-btn" data-ch="${escapeHtml(it.channel_code || "band")}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">${picked ? "완료" : "픽업"}</button>
-              </div>`;
-            })
-            .join("") || `<div style="color:rgb(var(--theme-muted));">표시할 픽업 항목이 없습니다.</div>`
-        }
-      </div>
-    </div>
-  `;
-  host.querySelectorAll(".adm-photo-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const it = items[Number(btn.dataset.idx)];
-      const urls = photoOrigUrls(it, client);
-      if (urls.length) lightbox.open(urls, it?.title || "");
-    });
-  });
-  host.querySelectorAll(".adm-pickup-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      await client.apiFetch(`/api/stores/${sid}/pickup/toggle`, {
-        method: "POST",
-        body: JSON.stringify({
-          channel_code: btn.dataset.ch,
-          item_key: btn.dataset.key,
-          picked_up: btn.dataset.next === "1",
-        }),
-      });
-      showToast(toastHost, "픽업 상태를 업데이트했습니다.");
-      void renderPickupView();
-    });
-  });
-}
-
 function renderJobCardHtml(job, titleLabel) {
   if (!job || !job.status || job.status === "IDLE") return "";
   const running = job.status === "RUNNING";
@@ -720,7 +660,7 @@ async function renderBandView(signal) {
         </div>
         <input id="bandSearchInput" class="input" style="flex:1;min-width:140px;" placeholder="게시물 · 브랜드 · 구매자 검색..." value="${escapeHtml(state.bandQuery)}" />
       </div>
-      <div class="grid-cards">
+      <div class="admin-item-grid">
         ${
           list
             .slice(0, 40)
@@ -739,13 +679,13 @@ async function renderBandView(signal) {
                     ? p.scheduled_at
                     : p.posted_at;
               const buyer = String(p.buyer_nickname || p.buyer_name || "").trim();
-              return `<div class="kpi-tile band-detail-card" data-idx="${idx}" style="display:flex;align-items:center;gap:10px;cursor:pointer;">
+              return `<div class="admin-item-card band-detail-card" data-idx="${idx}" style="cursor:pointer;">
                 <button type="button" class="band-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">📢</div>`}
+                  ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" />` : `<div class="admin-item-thumb-empty">📢</div>`}
                 </button>
-                <div style="flex:1;min-width:0;">
-                  <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.title || p.band_pid || "")}</div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">${formatKrw(priceVal)}${buyer ? ` · @${escapeHtml(buyer)}` : ""}${tsRaw ? ` · ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
+                <div class="admin-item-body">
+                  <div class="admin-item-title">${escapeHtml(p.title || p.band_pid || "")}</div>
+                  <div class="admin-item-meta">${formatKrw(priceVal)}${buyer ? ` · @${escapeHtml(buyer)}` : ""}${tsRaw ? ` · ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
                 </div>
               </div>`;
             })
@@ -883,22 +823,22 @@ async function renderRotationView(signal) {
         <button type="button" class="filter-chip-btn ${state.rotPriceBand === "over30" ? "active" : ""}" data-pband="over30">3만원+</button>
       </div>
     </div>
-    <div class="grid-cards">
+    <div class="admin-item-grid">
       ${
         items
           .map((c, idx) => {
             const checked = state.rotSelected.has(c.sku_id);
             const thumb = photoThumbUrl(c, client);
-            return `<div class="kpi-tile" style="display:flex;gap:10px;align-items:center;">
-              <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;" />
+            return `<div class="admin-item-card">
+              <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
               <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🔄</div>`}
+                ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" />` : `<div class="admin-item-thumb-empty">🔄</div>`}
               </button>
-              <label style="flex:1;min-width:0;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
-                <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.title || c.sku_code || "")}</div>
-                <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">번장 ${formatKrw(c.current_price_krw)} · <strong style="color:rgb(var(--theme-ink));">추천 ${formatKrw(c.suggested_band_price_krw)}</strong></div>
+              <label class="admin-item-body" style="cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
+                <div class="admin-item-title">${escapeHtml(c.title || c.sku_code || "")}</div>
+                <div class="admin-item-meta">번장 ${formatKrw(c.current_price_krw)} · <strong style="color:rgb(var(--theme-ink));">추천 ${formatKrw(c.suggested_band_price_krw)}</strong></div>
               </label>
-              <button type="button" class="btn rot-detail-btn" data-idx="${idx}" style="padding:0 8px;height:30px;font-size:11px;flex-shrink:0;">상세</button>
+              <button type="button" class="btn rot-detail-btn" data-idx="${idx}" style="padding:0 10px;height:32px;font-size:11.5px;flex-shrink:0;">상세</button>
             </div>`;
           })
           .join("") || `<div class="card" style="grid-column:1/-1;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</div>`
@@ -1342,24 +1282,6 @@ async function renderSystemView(signal) {
   });
 }
 
-let adminConsolidatedCtrl = null;
-
-async function renderConsolidatedView(signal, { force = false } = {}) {
-  const pane = document.getElementById("view-consolidated");
-  if (!pane) return;
-  if (!adminConsolidatedCtrl) {
-    const mod = await import("/shared/consolidated_view.js");
-    adminConsolidatedCtrl = mod.createConsolidatedBuyerView({
-      container: pane,
-      client,
-      lightbox,
-      showToast: (msg, kind) =>
-        showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
-    });
-  }
-  await adminConsolidatedCtrl.load({ force, signal });
-}
-
 function scheduleSseRefresh(delayMs = 450) {
   client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
   client.invalidateCache("/api/consolidated/");
@@ -1400,8 +1322,6 @@ async function refreshActiveTab({ force = false } = {}) {
   const seq = ++state.navSeq;
   try {
     if (tab === "control") await renderControlView(ac.signal);
-    else if (tab === "pickup") await renderPickupView(ac.signal);
-    else if (tab === "consolidated") await renderConsolidatedView(ac.signal, { force });
     else if (tab === "band") await renderBandView(ac.signal);
     else if (tab === "rotation") await renderRotationView(ac.signal);
     else if (tab === "system") await renderSystemView(ac.signal);
@@ -1450,7 +1370,6 @@ async function bootstrap() {
     const warmAdjacentTabs = () => {
       if (!state.activeStore || document.hidden) return;
       const enc = encodeURIComponent(state.activeStore);
-      client.prefetch(`/api/stores/${enc}/pickup/sold?channel=band&period=7d`);
       client.prefetch(`/api/stores/${enc}/band/overview`);
     };
     if (typeof window.requestIdleCallback === "function") {
@@ -1510,6 +1429,13 @@ async function bootstrap() {
 
 document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+document.querySelectorAll("[data-open-pickup='1']").forEach((link) => {
+  link.addEventListener("click", (e) => {
+    e.preventDefault();
+    const tok = client.getToken();
+    window.location.href = tok ? `/pickup?token=${encodeURIComponent(tok)}` : "/pickup";
+  });
 });
 document.getElementById("refreshBtn")?.addEventListener("click", () => void refreshActiveTab());
 document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 토큰을 입력하세요."));
