@@ -1837,7 +1837,7 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert window.cashflow.sub_tabs.tabText(0) == "⚡ 번개장터 급매"
         assert window.cashflow.sub_tabs.tabBar().isHidden()
 
-        window.nav_buttons[3].click()
+        window.nav_buttons[2].click()
         qapp.processEvents()  # type: ignore[attr-defined]
         assert window.stack.currentWidget() is window.bunjang_workspace
         window.bunjang_workspace.setCurrentIndex(3)
@@ -1852,7 +1852,7 @@ def test_offscreen_hud_renders_cashflow_tab_and_switches_sidebar(
         assert window.cashflow.band_table.rowCount() == sum(
             candidate.band_eligible for candidate in window.cashflow._candidates
         )
-        assert window.nav_buttons[3].property("navActive") is True
+        assert window.nav_buttons[2].property("navActive") is True
     finally:
         window.close()
 
