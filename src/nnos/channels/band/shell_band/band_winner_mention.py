@@ -18,6 +18,10 @@ DAMINE_MAIN_FEED_URL = "https://www.band.us/band/72376285/post"
 _THOUSAND_UNIT_BID_RE = re.compile(
     r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
 )
+_RELATIVE_TIME_TAIL_RE = re.compile(
+    r"(?:방금|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2}(?:\s*\d{1,2}:\d{2})?)"
+)
+_ROLE_BADGE_PREFIX_RE = re.compile(r"^(?:공동리더|리더|멤버)\s+")
 _CANCEL_WORDS: tuple[str, ...] = ("취소", "패스", "죄송")
 _DEFAULT_SELLER_PREFIXES: tuple[str, ...] = ("다미네",)
 
@@ -82,7 +86,8 @@ def format_winner_mention_comment(buyer_nickname: str, winning_price_krw: int) -
 
 def parse_damine_auction_bid_krw(body: str) -> int | None:
     """Parse both standard KRW bids and Damine thousand-unit shorthand (e.g. '8' -> 8000)."""
-    text = str(body or "").strip()
+    text = _RELATIVE_TIME_TAIL_RE.sub(" ", str(body or "")).strip()
+    text = " ".join(text.split())
     if not text:
         return None
     if any(word in text for word in _CANCEL_WORDS):
@@ -183,36 +188,69 @@ def resolve_live_damine_winner(
 
 
 def _extract_comments_structurally(scope: Any) -> list[RawBandComment]:
-    """Fallback comment extractor for BAND main-feed cards without DCommentListCollectionView."""
+    """Extract (author, body) pairs directly from BAND main-feed comment DOM items."""
     try:
         rows = scope.evaluate(
-            """(root) => {
+            r"""(root) => {
                 const container = (root && root.nodeType === 1) ? root : document.body;
                 if (!container) return [];
-                const timeRe = /(방금|초\s*전|분\s*전|시간\s*전|일\s*전|\d{4}\.\d{1,2}\.\d{1,2})/;
-                const candidates = Array.from(container.querySelectorAll(
-                    'li, [class*="commentItem" i], [class*="CommentItem" i], [data-viewname*="Comment" i]'
+                const commentRoot =
+                    container.querySelector('[data-viewname="DCommentListCollectionView"]')
+                    || container.querySelector('[data-viewname="DPostCommentMainView"]')
+                    || container;
+                const timeRe = /(방금|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2})/;
+                const roleSet = new Set(['공동리더', '리더', '멤버', '답글쓰기', '좋아요', '신고', '더보기']);
+                const candidates = Array.from(commentRoot.querySelectorAll(
+                    '[data-viewname="DCommentView"], [data-viewname="DCommentItemView"], '
+                    + 'li, [class*="commentItem" i], [class*="CommentItem" i]'
                 ));
-                const seen = new Set();
                 const out = [];
+                const seen = new Set();
                 for (const el of candidates) {
                     const raw = (el.innerText || '').trim();
                     if (!raw || raw.length > 400) continue;
                     if (raw.includes('표정짓기') || raw.includes('댓글을 남겨주세요')) continue;
                     if (!timeRe.test(raw)) continue;
-                    // Skip outer wrapper that contains multiple child comment items.
-                    const nested = el.querySelectorAll('li, [class*="commentItem" i]');
-                    if (nested.length > 1) continue;
-                    const lines = raw
-                        .split(/\n+/)
-                        .map(s => s.trim())
-                        .filter(Boolean)
-                        .filter(s => !timeRe.test(s) && s !== '답글쓰기' && s !== '좋아요' && s !== '신고');
-                    if (lines.length < 2) continue;
-                    const author = lines[0];
-                    const body = lines.slice(1).join(' ').trim();
-                    const key = `${author}||${body}`;
-                    if (!author || !body || seen.has(key)) continue;
+                    const nested = el.querySelectorAll(
+                        '[data-viewname="DCommentView"], [data-viewname="DCommentItemView"], '
+                        + 'li, [class*="commentItem" i]'
+                    );
+                    if (nested.length > 0) continue;
+
+                    // 1) Try explicit author / body child nodes inside the comment item.
+                    let author = '';
+                    const authorEl = el.querySelector(
+                        'strong.name, button.name, a.name, span.name, .name, '
+                        + '[class*="author" i], [class*="writer" i], [data-viewname*="Writer" i]'
+                    );
+                    if (authorEl) {
+                        author = (authorEl.innerText || '').replace(/\s+/g, ' ').trim();
+                    }
+                    let body = '';
+                    const bodyEl = el.querySelector(
+                        'p.txt, .txt, p._commentContent, [class*="commentBody" i], '
+                        + '[class*="commentText" i], [data-viewname*="Content" i]'
+                    );
+                    if (bodyEl) {
+                        body = (bodyEl.innerText || '').replace(/\s+/g, ' ').trim();
+                    }
+
+                    // 2) Line-based fallback when class names differ.
+                    if (!author || !body) {
+                        const lines = raw
+                            .split(/
++/)
+                            .map(s => s.trim())
+                            .filter(Boolean)
+                            .filter(s => !roleSet.has(s) && !timeRe.test(s));
+                        if (!author && lines.length >= 1) author = lines[0];
+                        if (!body && lines.length >= 2) body = lines.slice(1).join(' ').trim();
+                    }
+                    author = author.replace(/^(?:공동리더|리더|멤버)\s+/, '').trim();
+                    body = body.replace(timeRe, '').replace(/\s+/g, ' ').trim();
+                    if (!author || !body) continue;
+                    const key = `${author}||${body}||${out.length}`;
+                    if (seen.has(key)) continue;
                     seen.add(key);
                     out.push({ author, body });
                 }
@@ -226,8 +264,9 @@ def _extract_comments_structurally(scope: Any) -> list[RawBandComment]:
         for idx, item in enumerate(rows):
             if not isinstance(item, dict):
                 continue
-            author = str(item.get("author") or "").strip()
-            body = str(item.get("body") or "").strip()
+            author = _ROLE_BADGE_PREFIX_RE.sub("", str(item.get("author") or "").strip()).strip()
+            body = _RELATIVE_TIME_TAIL_RE.sub(" ", str(item.get("body") or "")).strip()
+            body = " ".join(body.split())
             if author and body:
                 comments.append(RawBandComment(author=author, body=body, sequence=idx))
     return comments
@@ -265,8 +304,11 @@ def extract_live_winner_from_scope(
         html,
         seller_identities=seller_identities,
     )
-    if not comments:
-        comments = _extract_comments_structurally(scope)
+    # Main-feed comment items often use <strong/button class="name"> instead of /profile links.
+    if not comments or all(not str(c.author or "").strip() for c in comments):
+        structural = _extract_comments_structurally(scope)
+        if structural:
+            comments = structural
     result = resolve_live_damine_winner(
         comments,
         seller_identities=seller_identities,

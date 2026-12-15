@@ -56,3 +56,11 @@ def test_allow_seller_bids_for_single_post_test_only() -> None:
     assert test_res["buyer_nickname"] == "다미네_업로드전용(문의X)"
     assert test_res["winning_price_krw"] == 6_000
     assert test_res["amount_token"] == "6"
+
+
+def test_parse_damine_bid_strips_relative_time_tail() -> None:
+    from nnos.channels.band.shell_band.band_winner_mention import parse_damine_auction_bid_krw
+
+    assert parse_damine_auction_bid_krw("6 5분 전") == 6_000
+    assert parse_damine_auction_bid_krw("12 방금") == 12_000
+    assert parse_damine_auction_bid_krw("8 1시간 전") == 8_000
