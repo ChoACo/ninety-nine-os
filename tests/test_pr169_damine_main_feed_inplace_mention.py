@@ -64,3 +64,47 @@ def test_parse_damine_bid_strips_relative_time_tail() -> None:
     assert parse_damine_auction_bid_krw("6 5분 전") == 6_000
     assert parse_damine_auction_bid_krw("12 방금") == 12_000
     assert parse_damine_auction_bid_krw("8 1시간 전") == 8_000
+
+
+def test_parse_comments_from_comment_view_html_time_anchored() -> None:
+    from nnos.channels.band.shell_band.band_winner_mention import (
+        parse_comments_from_comment_view_html,
+        resolve_live_damine_winner,
+    )
+
+    sample_html = """
+    <div data-viewname="DCommentListCollectionView">
+      <div class="cCommentItem">
+        <div class="authorBox">
+          <span class="badge">공동리더</span>
+          <strong class="uName">다미네_2 ~ 문의X</strong>
+        </div>
+        <div class="bodyBox">
+          <p class="txt">6</p>
+          <time class="time">12분 전</time>
+        </div>
+      </div>
+      <div class="cCommentItem">
+        <div class="authorBox">
+          <span class="badge">공동리더</span>
+          <strong class="uName">다미네_업로드_전용(문의X)</strong>
+        </div>
+        <div class="bodyBox">
+          <p class="txt">6</p>
+          <time class="time">12분 전</time>
+        </div>
+      </div>
+    </div>
+    """
+    comments = parse_comments_from_comment_view_html(sample_html)
+    assert len(comments) == 2
+    assert comments[0].author == "다미네_2 ~ 문의X"
+    assert comments[0].body == "6"
+    assert comments[1].author == "다미네_업로드_전용(문의X)"
+    assert comments[1].body == "6"
+
+    winner = resolve_live_damine_winner(comments, allow_seller_bids=True)
+    assert winner["has_winner"] is True
+    assert winner["buyer_nickname"] == "다미네_2 ~ 문의X"
+    assert winner["winning_price_krw"] == 6_000
+    assert winner["amount_token"] == "6"

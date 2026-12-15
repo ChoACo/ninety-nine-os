@@ -187,82 +187,118 @@ def resolve_live_damine_winner(
     }
 
 
-def _extract_comments_structurally(scope: Any) -> list[RawBandComment]:
-    """Extract (author, body) pairs directly from BAND main-feed comment DOM items."""
-    try:
-        rows = scope.evaluate(
-            r"""(root) => {
-                const container = (root && root.nodeType === 1) ? root : document.body;
-                if (!container) return [];
-                const commentRoot =
-                    container.querySelector('[data-viewname="DCommentListCollectionView"]')
-                    || container.querySelector('[data-viewname="DPostCommentMainView"]')
-                    || container;
-                const timeRe = /(방금|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2})/;
-                const noiseSet = new Set([
-                    '공동리더', '리더', '멤버', '답글쓰기', '답글', '좋아요',
-                    '표정짓기', '댓글쓰기', '신고', '더보기', '댓글 옵션', '글 옵션',
-                ]);
+_COMMENT_NOISE_LINES: frozenset[str] = frozenset(
+    {
+        "공동리더",
+        "리더",
+        "멤버",
+        "답글쓰기",
+        "답글",
+        "좋아요",
+        "표정짓기",
+        "댓글쓰기",
+        "신고",
+        "더보기",
+        "댓글 옵션",
+        "글 옵션",
+        "프로필",
+        "프로필 이미지",
+    }
+)
 
-                // Prefer direct children of DCommentListCollectionView (1 node = 1 comment).
-                let items = Array.from(commentRoot.children || []).filter(el => {
-                    const t = (el.innerText || '').trim();
-                    return t && !t.includes('댓글을 남겨주세요') && !t.includes('표정짓기');
-                });
-                if (items.length === 0) {
-                    items = Array.from(commentRoot.querySelectorAll(
-                        '[data-viewname="DCommentView"], [data-viewname="DCommentItemView"], '
-                        + '[class*="commentItem" i], [class*="CommentItem" i]'
-                    ));
-                }
 
-                const out = [];
-                for (const el of items) {
-                    const raw = (el.innerText || '').trim();
-                    if (!raw || raw.length > 600) continue;
-                    const lines = raw
-                        .split(/
-+/)
-                        .map(line => line.trim())
-                        .filter(Boolean)
-                        .filter(line => !noiseSet.has(line) && !timeRe.test(line));
-                    let author = '';
-                    let body = '';
-                    if (lines.length >= 2) {
-                        author = lines[0];
-                        body = lines.slice(1).join(' ').trim();
-                    } else if (lines.length === 1) {
-                        // Single-line fallback: try explicit author/body child selectors.
-                        const aEl = el.querySelector(
-                            'strong, button.name, a.name, .name, [class*="author" i], [class*="writer" i]'
-                        );
-                        const bEl = el.querySelector(
-                            'p.txt, .txt, p, [class*="body" i], [class*="content" i]'
-                        );
-                        if (aEl) author = (aEl.innerText || '').trim();
-                        if (bEl) body = (bEl.innerText || '').trim();
-                    }
-                    author = author.replace(/^(?:공동리더|리더|멤버)\s+/, '').trim();
-                    body = body.replace(timeRe, '').replace(/\s+/g, ' ').trim();
-                    if (author && body && author !== body) {
-                        out.push({ author, body });
-                    }
-                }
-                return out;
-            }"""
-        )
-    except Exception:
+def parse_comments_from_comment_view_html(
+    html: str,
+    *,
+    seller_identities: Sequence[str] = (),
+) -> list[RawBandComment]:
+    """Time-anchored BeautifulSoup comment extractor resilient to BAND main-feed DOM changes."""
+    from bs4 import BeautifulSoup, Tag
+
+    if not html:
         return []
+    soup = BeautifulSoup(str(html), "html.parser")
+    root = (
+        soup.select_one('[data-viewname="DCommentListCollectionView"]')
+        or soup.select_one('[data-viewname="DPostCommentMainView"]')
+        or soup
+    )
+    seller_keys = {
+        str(identity or "").strip().casefold()
+        for identity in seller_identities
+        if str(identity or "").strip()
+    }
+
+    # Find every leaf time element ('12분 전', '방금', '<time>', etc.) inside the comment list.
+    time_nodes: list[Tag] = []
+    for node in root.find_all(["time", "span", "em", "p", "a", "div"]):
+        if not isinstance(node, Tag):
+            continue
+        if node.find(["time"]):
+            continue
+        txt = " ".join(node.get_text(" ", strip=True).split())
+        if not txt or len(txt) > 32:
+            continue
+        if _RELATIVE_TIME_TAIL_RE.fullmatch(txt):
+            # Ensure it's a leaf-most node matching the timestamp.
+            child_match = any(
+                isinstance(ch, Tag)
+                and _RELATIVE_TIME_TAIL_RE.fullmatch(" ".join(ch.get_text(" ", strip=True).split()))
+                for ch in node.find_all(recursive=False)
+            )
+            if not child_match:
+                time_nodes.append(node)
+
     comments: list[RawBandComment] = []
-    if isinstance(rows, list):
-        for idx, item in enumerate(rows):
-            if not isinstance(item, dict):
-                continue
-            author = _ROLE_BADGE_PREFIX_RE.sub("", str(item.get("author") or "").strip()).strip()
-            body = _RELATIVE_TIME_TAIL_RE.sub(" ", str(item.get("body") or "")).strip()
-            body = " ".join(body.split())
-            if author and body:
-                comments.append(RawBandComment(author=author, body=body, sequence=idx))
+    seen_containers: set[int] = set()
+    for tnode in time_nodes:
+        # Walk up to the largest ancestor that still contains only ONE timestamp (1 comment item).
+        cur = tnode.parent
+        best: Tag | None = None
+        for _ in range(7):
+            if not isinstance(cur, Tag) or cur is root:
+                break
+            full_txt = cur.get_text("\n", strip=True)
+            if "표정짓기" in full_txt or "댓글을 남겨주세요" in full_txt:
+                break
+            time_hits = len(_RELATIVE_TIME_TAIL_RE.findall(full_txt))
+            if time_hits > 1:
+                break
+            lines = [
+                ln.strip()
+                for ln in full_txt.splitlines()
+                if ln.strip()
+                and ln.strip() not in _COMMENT_NOISE_LINES
+                and not _RELATIVE_TIME_TAIL_RE.fullmatch(ln.strip())
+            ]
+            if len(lines) >= 2:
+                best = cur
+            cur = cur.parent
+        if best is None or id(best) in seen_containers:
+            continue
+        seen_containers.add(id(best))
+        lines = [
+            ln.strip()
+            for ln in best.get_text("\n", strip=True).splitlines()
+            if ln.strip()
+            and ln.strip() not in _COMMENT_NOISE_LINES
+            and not _RELATIVE_TIME_TAIL_RE.fullmatch(ln.strip())
+        ]
+        if len(lines) < 2:
+            continue
+        author = _ROLE_BADGE_PREFIX_RE.sub("", lines[0]).strip()
+        body = _RELATIVE_TIME_TAIL_RE.sub(" ", " ".join(lines[1:])).strip()
+        body = " ".join(body.split())
+        if not author or not body:
+            continue
+        comments.append(
+            RawBandComment(
+                author=author,
+                body=body,
+                is_seller_account=author.casefold() in seller_keys,
+                sequence=len(comments),
+            )
+        )
     return comments
 
 
@@ -294,15 +330,19 @@ def extract_live_winner_from_scope(
                 html = scope.content()
             except Exception:
                 html = ""
+
     comments = BandBidParser.extract_comments_from_expanded_card_html(
         html,
         seller_identities=seller_identities,
     )
-    # Main-feed comment items often use <strong/button class="name"> instead of /profile links.
     if not comments or all(not str(c.author or "").strip() for c in comments):
-        structural = _extract_comments_structurally(scope)
-        if structural:
-            comments = structural
+        parsed = parse_comments_from_comment_view_html(
+            html,
+            seller_identities=seller_identities,
+        )
+        if parsed:
+            comments = parsed
+
     result = resolve_live_damine_winner(
         comments,
         seller_identities=seller_identities,
@@ -311,6 +351,8 @@ def extract_live_winner_from_scope(
     result["extracted_comments"] = [
         {"author": c.author, "body": c.body} for c in comments[:12]
     ]
+    if not result.get("has_winner") and html:
+        result["debug_comment_html"] = " ".join(html.split())[:600]
     return result
 
 
