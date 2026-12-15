@@ -560,6 +560,16 @@ def build_runtime(
     storage.ensure_directories()
     apply_model_cache_environment(storage)
     db = LedgerDatabase(storage.ledger_db_path)
+    try:
+        from nnos.ledger.hub_sync_repo import (
+            backfill_band_ledger_photos_from_market_posts,
+            cleanup_ghost_bunjang_sold_skus,
+        )
+
+        cleanup_ghost_bunjang_sold_skus(db)
+        backfill_band_ledger_photos_from_market_posts(db)
+    except Exception:
+        pass
     db.managed_media_roots = managed_media_roots(storage)
     db.managed_hot_media_root = storage.hot_media_root
     gpu: LocalGPUWorker | None = None

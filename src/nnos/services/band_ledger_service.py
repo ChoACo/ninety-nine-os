@@ -151,12 +151,22 @@ class BandLedgerServiceMixin:
                     sold_price_krw=sold_price,
                     post_status=post_status,
                     comment_count=max(0, int(row.get("comment_count") or 0)),
+                    comments_summary=str(row.get("comments_summary") or ""),
                     winning_comment=str(row.get("winning_or_last_comment") or ""),
+                    thumbnail_path=str(row.get("thumbnail_path") or ""),
+                    photo_urls=tuple(
+                        str(u).strip()
+                        for u in (row.get("photo_urls") or ())
+                        if str(u).strip()
+                    ),
                     posted_at=str(row.get("posted_at") or ""),
                 )
             )
         if standalone_posts:
             band_repo.upsert_posts(standalone_posts)
+        from nnos.ledger.hub_sync_repo import backfill_band_ledger_photos_from_market_posts
+
+        backfill_band_ledger_photos_from_market_posts(self.db)
         repaired_meta = (
             0 if incremental else band_repo.repair_all_metadata(days=max(days, 90))
         )

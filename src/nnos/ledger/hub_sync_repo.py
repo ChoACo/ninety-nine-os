@@ -649,11 +649,79 @@ def cleanup_ghost_bunjang_sold_skus(db: Any) -> int:
     return cleaned
 
 
+
+
+def backfill_band_ledger_photos_from_market_posts(db: Any) -> int:
+    """Restore missing Band photo fields in band_ledger_posts from band_market_posts."""
+    updated = 0
+    try:
+        with db.write_transaction() as conn:
+            missing = conn.execute(
+                """
+                SELECT band_pid, post_url, thumbnail_path, photo_urls_json
+                FROM band_ledger_posts
+                WHERE COALESCE(thumbnail_path, '') = ''
+                  AND (COALESCE(photo_urls_json, '') = '' OR photo_urls_json = '[]');
+                """
+            ).fetchall()
+            if not missing:
+                return 0
+            market_rows = conn.execute(
+                """
+                SELECT post_uid, post_url, thumbnail_path, photo_urls_json
+                FROM band_market_posts
+                WHERE COALESCE(thumbnail_path, '') != ''
+                   OR (COALESCE(photo_urls_json, '') != '' AND photo_urls_json != '[]');
+                """
+            ).fetchall()
+            by_url: dict[str, tuple[str, str]] = {}
+            by_pid: dict[str, tuple[str, str]] = {}
+            for mr in market_rows:
+                tp = str(mr["thumbnail_path"] or "").strip()
+                pu = str(mr["photo_urls_json"] or "[]").strip() or "[]"
+                url = str(mr["post_url"] or "").strip().rstrip("/")
+                if url:
+                    by_url[url] = (tp, pu)
+                    tail = url.rsplit("/", 1)[-1]
+                    if tail:
+                        by_pid[tail] = (tp, pu)
+                uid = str(mr["post_uid"] or "").strip()
+                if uid:
+                    by_pid[uid] = (tp, pu)
+            for row in missing:
+                bpid = str(row["band_pid"] or "").strip()
+                url = str(row["post_url"] or "").strip().rstrip("/")
+                hit = by_url.get(url) or by_pid.get(bpid)
+                if hit is None and url:
+                    hit = by_pid.get(url.rsplit("/", 1)[-1])
+                if hit is None:
+                    continue
+                tp, pu = hit
+                if not tp and (not pu or pu == "[]"):
+                    continue
+                conn.execute(
+                    """
+                    UPDATE band_ledger_posts
+                    SET thumbnail_path = CASE WHEN COALESCE(thumbnail_path, '') = ''
+                                              THEN ? ELSE thumbnail_path END,
+                        photo_urls_json = CASE WHEN COALESCE(photo_urls_json, '') IN ('', '[]')
+                                               THEN ? ELSE photo_urls_json END
+                    WHERE band_pid = ?;
+                    """,
+                    (tp, pu, bpid),
+                )
+                updated += 1
+    except Exception:
+        return updated
+    return updated
+
+
 __all__ = [
     "apply_sync_delta",
     "read_local_outbound_changes",
     "read_sync_delta",
     "register_synced_media",
+    "backfill_band_ledger_photos_from_market_posts",
     "cleanup_ghost_bunjang_sold_skus",
     "upsert_sku_from_workstation",
 ]

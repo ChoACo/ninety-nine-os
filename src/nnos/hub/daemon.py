@@ -35,6 +35,7 @@ from nnos.ledger.dashboard_telemetry_repo import (
     read_platform_status_snapshots,
 )
 from nnos.ledger.hub_sync_repo import (
+    backfill_band_ledger_photos_from_market_posts,
     cleanup_ghost_bunjang_sold_skus,
     read_sync_delta,
     register_synced_media,
@@ -161,6 +162,9 @@ class HeadlessHubDaemon:
                 _cleaned = cleanup_ghost_bunjang_sold_skus(_rt.db)
                 if _cleaned > 0:
                     logger.info("Migrated %d ghost BUNJANG_SYNC SKUs for %s", _cleaned, _sid)
+                _restored = backfill_band_ledger_photos_from_market_posts(_rt.db)
+                if _restored > 0:
+                    logger.info("Backfilled %d Band ledger photo rows for %s", _restored, _sid)
             except Exception:
                 pass
         self._media_telemetry: dict[str, dict[str, Any]] = {}
@@ -293,6 +297,9 @@ class HeadlessHubDaemon:
                 self._workstation_state["last_seen_at"] = now_iso
                 self._workstation_state["last_action"] = "sse_connected"
                 self._workstation_state["last_detail"] = "메인 PC SSE 상시 채널 연결 유지"
+            elif prev > 0 and nxt == 0:
+                self._workstation_state["last_action"] = "sse_disconnected"
+                self._workstation_state["last_detail"] = "메인 PC OS 연결 종료"
         if prev == 0 and nxt > 0:
             self._append_live_op(
                 source="main_pc",
@@ -1646,9 +1653,16 @@ class HeadlessHubDaemon:
         now_mono = time.monotonic()
         last_mono = float(ws_copy.get("last_seen_mono") or 0.0)
         active_sse = int(ws_copy.get("active_sse_clients") or 0)
+        last_action = str(ws_copy.get("last_action") or "")
         seconds_ago = round(max(0.0, now_mono - last_mono), 1) if last_mono > 0.0 else None
         connected = bool(
-            active_sse > 0 or (last_mono > 0.0 and seconds_ago is not None and seconds_ago <= 180.0)
+            active_sse > 0
+            or (
+                last_action != "sse_disconnected"
+                and last_mono > 0.0
+                and seconds_ago is not None
+                and seconds_ago <= 30.0
+            )
         )
         if connected:
             ws_mode_label = (

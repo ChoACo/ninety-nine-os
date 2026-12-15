@@ -607,7 +607,11 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
                     "size": str(post.size or ""),
                     "comment_count": max(0, int(post.comment_count or 0)),
                     "winning_or_last_comment": signal.winning_or_last_comment,
+                    "post_uid": str(post.post_uid or ""),
                     "post_url": post.post_url,
+                    "comments_summary": str(post.comments_summary or ""),
+                    "thumbnail_path": str(post.thumbnail_path or ""),
+                    "photo_urls": tuple(str(u) for u in (post.photo_urls or ()) if str(u).strip()),
                     "matched_sku_id": candidate.sku_id if candidate else "",
                     "matched_sku_title": candidate.sku_title if candidate else "",
                     "match_rationale": (
