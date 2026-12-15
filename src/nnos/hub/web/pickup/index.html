@@ -20,6 +20,7 @@
       <span id="hudRole" class="hud-pill pickup">매장 픽업</span>
     </div>
     <div class="hud-group">
+      <button id="wakeLockBtn" type="button" class="hud-icon-btn">💡 화면유지 꺼짐</button>
       <span id="hudClock" class="hud-clock">KST --:--:--</span>
       <button id="themeToggleBtn" type="button" class="hud-icon-btn">🌙 다크</button>
     </div>
@@ -46,14 +47,19 @@
             <button type="button" class="store-tab active" data-ch="band">밴드</button>
             <button type="button" class="store-tab" data-ch="bunjang">번장</button>
           </div>
-          <select id="periodSelect" class="select" style="width:auto;min-width:96px;">
+          <div class="store-tabs">
+            <button type="button" class="store-tab active" data-status="pending">미픽업</button>
+            <button type="button" class="store-tab" data-status="all">전체</button>
+            <button type="button" class="store-tab" data-status="done">완료</button>
+          </div>
+          <select id="periodSelect" class="select" style="width:auto;min-width:92px;">
             <option value="today">오늘</option>
             <option value="3d">최근 3일</option>
             <option value="7d" selected>최근 7일</option>
             <option value="30d">최근 30일</option>
           </select>
           <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;cursor:pointer;">
-            <input id="unpickedOnly" type="checkbox" checked /> 미픽업만
+            <input id="buyerGroupToggle" type="checkbox" /> 구매자별 묶기
           </label>
           <input id="searchInput" class="input" style="flex:1;min-width:160px;" placeholder="상품명 · 브랜드 · 구매자 검색..." />
         </div>

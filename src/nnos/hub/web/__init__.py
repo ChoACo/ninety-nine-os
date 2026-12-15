@@ -23,6 +23,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/shared/theme.js": ("shared/theme.js", "application/javascript; charset=utf-8"),
     "/shared/api.js": ("shared/api.js", "application/javascript; charset=utf-8"),
     "/shared/hud.js": ("shared/hud.js", "application/javascript; charset=utf-8"),
+    "/shared/lightbox.js": ("shared/lightbox.js", "application/javascript; charset=utf-8"),
     # Role-specific PWA Manifests & Icons
     "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
     "/admin/manifest.json": ("manifest_admin.json", "application/manifest+json; charset=utf-8"),

@@ -1,10 +1,11 @@
 /**
- * Ninety-Nine OS Store Pickup Dedicated App v3 (PR-123 Step 2)
- * Light-first, store-scoped, fast search, 3s Undo toast & haptic feedback.
+ * Ninety-Nine OS Store Pickup Dedicated App v3.1 (PR-124 Step 3)
+ * Pinch-Zoom Lightbox, Wake Lock, Buyer Grouping, 3s Undo Toast & Haptics.
  */
 
 import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
+import { createLightbox } from "/shared/lightbox.js";
 import { initTheme } from "/shared/theme.js";
 
 const STORE_LABELS = {
@@ -14,6 +15,7 @@ const STORE_LABELS = {
 
 const client = createHubClient("pickup");
 const themeCtrl = initTheme("pickup", "light");
+const lightbox = createLightbox();
 const toastHost = document.getElementById("toastHost");
 const hud = initHudBar({
   dotEl: document.getElementById("hudDot"),
@@ -30,10 +32,13 @@ const state = {
   activeStore: "",
   channel: "band",
   period: "7d",
-  unpickedOnly: true,
+  statusFilter: "pending",
+  buyerGroup: false,
   query: "",
   items: [],
   sse: null,
+  wakeLockEnabled: false,
+  wakeSentinel: null,
 };
 
 const authOverlay = document.getElementById("authOverlay");
@@ -42,6 +47,7 @@ const authTokenInput = document.getElementById("authTokenInput");
 const authMsg = document.getElementById("authMsg");
 const storeTabsEl = document.getElementById("storeTabs");
 const pickupListEl = document.getElementById("pickupList");
+const wakeLockBtn = document.getElementById("wakeLockBtn");
 
 function storeLabel(id) {
   return STORE_LABELS[id] || id;
@@ -52,6 +58,43 @@ function openAuth(msg = "") {
   authOverlay.classList.add("open");
   authTokenInput.focus();
 }
+
+async function syncWakeLock() {
+  if (!("wakeLock" in navigator)) {
+    if (wakeLockBtn) wakeLockBtn.style.display = "none";
+    return;
+  }
+  if (!state.wakeLockEnabled) {
+    if (state.wakeSentinel) {
+      try {
+        await state.wakeSentinel.release();
+      } catch {
+        // Ignore release errors.
+      }
+      state.wakeSentinel = null;
+    }
+    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 꺼짐";
+    return;
+  }
+  try {
+    state.wakeSentinel = await navigator.wakeLock.request("screen");
+    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 켜짐";
+  } catch {
+    state.wakeLockEnabled = false;
+    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 꺼짐";
+    showToast(toastHost, "이 브라우저에서는 화면 꺼짐 방지를 사용할 수 없습니다.");
+  }
+}
+
+wakeLockBtn?.addEventListener("click", () => {
+  state.wakeLockEnabled = !state.wakeLockEnabled;
+  void syncWakeLock();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.wakeLockEnabled) {
+    void syncWakeLock();
+  }
+});
 
 function renderStoreTabs() {
   if (state.stores.length <= 1) {
@@ -69,9 +112,41 @@ function renderStoreTabs() {
     btn.addEventListener("click", () => {
       state.activeStore = btn.dataset.store;
       renderStoreTabs();
-      loadPickup();
+      void loadPickup();
     });
   });
+}
+
+function buildItemCardHtml(it, idx) {
+  const photos = Array.isArray(it.photos) ? it.photos : [];
+  const thumbUrl = photos.length ? client.withTokenUrl(photos[0]) : "";
+  const picked = Boolean(it.picked_up);
+  const photoCountBadge =
+    photos.length > 1
+      ? `<span style="position:absolute;right:4px;bottom:4px;background:rgb(0 0 0 / 0.72);color:#fff;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;">+${photos.length - 1}</span>`
+      : "";
+  return `<article class="card" style="display:flex;gap:12px;align-items:center;">
+    <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
+      ${
+        thumbUrl
+          ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" style="width:80px;height:80px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
+          : `<div style="width:80px;height:80px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;">🧥</div>`
+      }
+    </button>
+    <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
+      <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(it.title || it.item_key)}</div>
+      <div style="font-size:12px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
+      <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
+        <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
+          data-ch="${escapeHtml(it.channel_code || state.channel)}"
+          data-key="${escapeHtml(it.item_key)}"
+          data-next="${picked ? "0" : "1"}">
+          ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
+        </button>
+        ${it.sold_at ? `<span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(String(it.sold_at).slice(5, 16))}</span>` : ""}
+      </div>
+    </div>
+  </article>`;
 }
 
 function renderList() {
@@ -84,50 +159,57 @@ function renderList() {
   document.getElementById("kpiDone").textContent = String(doneCount);
 
   const visible = state.items.filter((it) => {
-    if (state.unpickedOnly && it.picked_up) return false;
+    if (state.statusFilter === "pending" && it.picked_up) return false;
+    if (state.statusFilter === "done" && !it.picked_up) return false;
     if (!q) return true;
     const hay = `${it.title || ""} ${it.brand || ""} ${it.buyer_name || ""} ${it.sku_code || ""}`.toLowerCase();
     return hay.includes(q);
   });
 
   if (!visible.length) {
-    pickupListEl.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;color:rgb(var(--theme-muted));padding:28px;">표시할 픽업 대기 상품이 없습니다.</div>`;
+    pickupListEl.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;color:rgb(var(--theme-muted));padding:28px;">조건에 맞는 상품이 없습니다.</div>`;
     return;
   }
 
-  pickupListEl.innerHTML = visible
-    .map((it) => {
-      const photos = Array.isArray(it.photos) ? it.photos : [];
-      const thumbUrl = photos.length ? client.withTokenUrl(photos[0]) : "";
-      const picked = Boolean(it.picked_up);
-      return `<article class="card" style="display:flex;gap:12px;align-items:center;">
-        ${
-          thumbUrl
-            ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));flex-shrink:0;" />`
-            : `<div style="width:76px;height:76px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;flex-shrink:0;">🧥</div>`
-        }
-        <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
-          <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(it.title || it.item_key)}</div>
-          <div style="font-size:12px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
-          <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-            <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
-              data-ch="${escapeHtml(it.channel_code || state.channel)}"
-              data-key="${escapeHtml(it.item_key)}"
-              data-next="${picked ? "0" : "1"}">
-              ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
-            </button>
+  if (state.buyerGroup) {
+    const groups = new Map();
+    visible.forEach((it, idx) => {
+      const buyer = (it.buyer_name || "구매자 미상").trim() || "구매자 미상";
+      if (!groups.has(buyer)) groups.set(buyer, []);
+      groups.get(buyer).push({ it, idx });
+    });
+    pickupListEl.innerHTML = Array.from(groups.entries())
+      .map(([buyer, entries]) => {
+        const sumKrw = entries.reduce((acc, e) => acc + Number(e.it.sold_price_krw || 0), 0);
+        return `<div class="card" style="grid-column:1/-1;display:flex;flex-direction:column;gap:10px;">
+          <div class="card-title" style="margin-bottom:0;">
+            <span>👤 ${escapeHtml(buyer)} (${entries.length}건)</span>
+            <span class="chip sky">${formatKrw(sumKrw)}</span>
           </div>
-        </div>
-      </article>`;
-    })
-    .join("");
+          <div class="grid-cards">${entries.map((e) => buildItemCardHtml(e.it, e.idx)).join("")}</div>
+        </div>`;
+      })
+      .join("");
+  } else {
+    pickupListEl.innerHTML = visible.map((it, idx) => buildItemCardHtml(it, idx)).join("");
+  }
+
+  pickupListEl.querySelectorAll(".photo-open-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const item = visible[Number(btn.dataset.idx)];
+      if (!item) return;
+      const urls = (Array.isArray(item.photos) ? item.photos : []).map((u) =>
+        client.withTokenUrl(u.includes("size=") ? u.replace("size=thumb", "size=full") : `${u}${u.includes("?") ? "&" : "?"}size=full`),
+      );
+      if (urls.length) {
+        lightbox.open(urls, `${item.title || ""} · ${item.buyer_name || ""}`);
+      }
+    });
+  });
 
   pickupListEl.querySelectorAll(".toggle-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const ch = btn.dataset.ch;
-      const key = btn.dataset.key;
-      const nextVal = btn.dataset.next === "1";
-      await togglePickup(ch, key, nextVal);
+      await togglePickup(btn.dataset.ch, btn.dataset.key, btn.dataset.next === "1");
     });
   });
 }
@@ -193,7 +275,12 @@ async function bootstrap() {
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
       onEvent: (evt) => {
-        if (evt === "pickup_updated" || evt === "sale_confirmed" || evt === "band_sold_detected" || evt === "bunjang_sold_detected") {
+        if (
+          evt === "pickup_updated" ||
+          evt === "sale_confirmed" ||
+          evt === "band_sold_detected" ||
+          evt === "bunjang_sold_detected"
+        ) {
           void loadPickup();
         }
       },
@@ -210,12 +297,19 @@ document.querySelectorAll("[data-ch]").forEach((btn) => {
     void loadPickup();
   });
 });
+document.querySelectorAll("[data-status]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.statusFilter = btn.dataset.status;
+    document.querySelectorAll("[data-status]").forEach((b) => b.classList.toggle("active", b === btn));
+    renderList();
+  });
+});
 document.getElementById("periodSelect")?.addEventListener("change", (e) => {
   state.period = e.target.value;
   void loadPickup();
 });
-document.getElementById("unpickedOnly")?.addEventListener("change", (e) => {
-  state.unpickedOnly = Boolean(e.target.checked);
+document.getElementById("buyerGroupToggle")?.addEventListener("change", (e) => {
+  state.buyerGroup = Boolean(e.target.checked);
   renderList();
 });
 document.getElementById("searchInput")?.addEventListener("input", (e) => {

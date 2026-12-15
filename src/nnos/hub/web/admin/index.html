@@ -86,6 +86,20 @@
     </form>
   </div>
 
+  <div id="qrModal" class="auth-overlay">
+    <div class="auth-card" style="text-align:center;">
+      <div id="qrModalTitle" style="font-size:16px;font-weight:800;">QR 코드</div>
+      <div id="qrModalSub" style="font-size:12px;color:rgb(var(--theme-muted));"></div>
+      <img id="qrModalImg" class="qr-modal-img" alt="페어링 QR 코드" />
+      <div id="qrModalUrl" style="font-family:var(--font-mono);font-size:11px;color:rgb(var(--theme-muted));word-break:break-all;"></div>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" id="qrCopyBtn" class="btn btn-primary">링크 복사</button>
+        <button type="button" id="qrShareBtn" class="btn">공유하기</button>
+        <button type="button" id="qrCloseBtn" class="btn">닫기</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
   <script type="module" src="/admin/app.js"></script>

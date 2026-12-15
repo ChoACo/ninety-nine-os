@@ -542,3 +542,120 @@
   .hud-countdown { display: none; }
   .kpi-val { font-size: 17px; }
 }
+
+/* ===== 7. Pinch-Zoom Lightbox & QR Modal (PR-124 Step 3) ===== */
+.lb-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: none;
+  flex-direction: column;
+  background: rgb(10 12 16 / 0.96);
+}
+.lb-overlay.open { display: flex; }
+.lb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: max(10px, env(safe-area-inset-top)) 14px 10px;
+  border-bottom: 1px solid #262c35;
+}
+.lb-counter {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #e5e7eb;
+  white-space: nowrap;
+}
+.lb-caption {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lb-stage {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+}
+.lb-img {
+  max-width: 96vw;
+  max-height: 80dvh;
+  object-fit: contain;
+  transform-origin: center center;
+  transition: transform 80ms linear;
+  user-select: none;
+}
+.lb-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 42px;
+  height: 54px;
+  border-radius: 12px;
+  border: 1px solid rgb(255 255 255 / 0.2);
+  background: rgb(0 0 0 / 0.5);
+  color: #ffffff;
+  font-size: 26px;
+  cursor: pointer;
+}
+.lb-prev { left: 10px; }
+.lb-next { right: 10px; }
+.lb-hint {
+  text-align: center;
+  font-size: 11px;
+  color: #94a3b8;
+  padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+}
+
+.qr-modal-img {
+  width: 220px;
+  height: 220px;
+  margin: 0 auto;
+  border-radius: 12px;
+  background: #ffffff;
+  padding: 8px;
+  border: 1px solid rgb(var(--theme-line));
+  display: block;
+}
+
+.log-pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: #0e1116;
+  color: #d1d5db;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.float-bar {
+  position: sticky;
+  bottom: calc(var(--bottom-nav-h) + 8px + env(safe-area-inset-bottom));
+  z-index: 40;
+  background: rgb(var(--theme-elevated) / 0.96);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgb(var(--theme-line));
+  border-radius: var(--radius-lg);
+  padding: 12px;
+  box-shadow: var(--theme-lift-shadow);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+@media (min-width: 640px) {
+  .float-bar { bottom: 14px; }
+}

@@ -276,6 +276,17 @@ class HubTokenRegistry:
         items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
         return items
 
+
+    def get_token_info(self, token_id: str) -> dict[str, Any]:
+        tid = str(token_id or "").strip()
+        if tid == "master":
+            return self.master_info()
+        with self._lock:
+            rec = self._tokens.get(tid)
+            if rec is None:
+                raise KeyError(f"Unknown token_id: {tid}")
+            return self._export_record(rec)
+
     def master_info(self) -> dict[str, Any]:
         with self._lock:
             tok = self._master_token
@@ -347,7 +358,44 @@ class HubTokenRegistry:
             logger.error("Failed to persist hub token registry to %s: %s", self._storage_path, exc)
 
 
+
+
+def render_qr_svg(content: str) -> bytes:
+    """Render a crisp, scannable SVG QR code for a pairing URL (Zero-Qt)."""
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("QR content is required")
+    try:
+        import qrcode  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("qrcode package is not installed (pip install qrcode)") from exc
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=3,
+    )
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    size = len(matrix)
+    rects: list[str] = []
+    for y, row in enumerate(matrix):
+        for x, cell in enumerate(row):
+            if cell:
+                rects.append(f'<rect x="{x}" y="{y}" width="1" height="1"/>')
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+        f'shape-rendering="crispEdges">'
+        f'<rect width="{size}" height="{size}" fill="#ffffff"/>'
+        f'<g fill="#111111">{"".join(rects)}</g>'
+        f"</svg>"
+    )
+    return svg.encode("utf-8")
+
+
 __all__ = [
+    "render_qr_svg",
     "AuthPrincipal",
     "HubTokenRegistry",
     "PICKUP_SAFE_EVENT_TYPES",

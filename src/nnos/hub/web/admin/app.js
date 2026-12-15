@@ -1,9 +1,12 @@
 /**
- * Ninety-Nine OS Admin Command Center v3 (PR-123 Step 2)
+ * Ninety-Nine OS Admin Command Center v3.1 (PR-124 Step 3)
+ * Full practical OS control: Exception actions, Band scan, Rotation publisher,
+ * Scoped Token & QR Manager, Pinch-Zoom Lightbox, and Live Hub Log Viewer.
  */
 
 import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
+import { createLightbox } from "/shared/lightbox.js";
 import { initTheme } from "/shared/theme.js";
 
 const STORE_LABELS = {
@@ -13,6 +16,7 @@ const STORE_LABELS = {
 
 const client = createHubClient("admin");
 const themeCtrl = initTheme("admin", "dark");
+const lightbox = createLightbox();
 const toastHost = document.getElementById("toastHost");
 const hud = initHudBar({
   dotEl: document.getElementById("hudDot"),
@@ -31,6 +35,9 @@ const state = {
   activeStore: "ninety_nine",
   activeTab: "control",
   sse: null,
+  rotSelected: new Set(),
+  rotQuery: "",
+  qrUrl: "",
 };
 
 const authOverlay = document.getElementById("authOverlay");
@@ -38,6 +45,13 @@ const authForm = document.getElementById("authForm");
 const authTokenInput = document.getElementById("authTokenInput");
 const authMsg = document.getElementById("authMsg");
 const storeTabsEl = document.getElementById("storeTabs");
+
+const qrModal = document.getElementById("qrModal");
+const qrModalTitle = document.getElementById("qrModalTitle");
+const qrModalSub = document.getElementById("qrModalSub");
+const qrModalImg = document.getElementById("qrModalImg");
+const qrModalUrl = document.getElementById("qrModalUrl");
+const qrShareBtn = document.getElementById("qrShareBtn");
 
 function storeLabel(id) {
   return STORE_LABELS[id] || id;
@@ -53,6 +67,38 @@ function closeAuth() {
   authOverlay.classList.remove("open");
 }
 
+function openQrModal({ tokenId, title, subtitle, pairingPath }) {
+  const origin = window.location.origin;
+  const fullUrl = `${origin}${pairingPath}`;
+  state.qrUrl = fullUrl;
+  qrModalTitle.textContent = title;
+  qrModalSub.textContent = subtitle;
+  qrModalUrl.textContent = fullUrl;
+  const qrEndpoint = `/api/hub/tokens/${encodeURIComponent(tokenId)}/qr?origin=${encodeURIComponent(origin)}`;
+  qrModalImg.src = client.withTokenUrl(qrEndpoint);
+  if (qrShareBtn) {
+    qrShareBtn.style.display = typeof navigator.share === "function" ? "" : "none";
+  }
+  qrModal.classList.add("open");
+}
+
+document.getElementById("qrCloseBtn")?.addEventListener("click", () => qrModal.classList.remove("open"));
+document.getElementById("qrCopyBtn")?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(state.qrUrl);
+    showToast(toastHost, "페어링 링크를 복사했습니다.");
+  } catch {
+    showToast(toastHost, state.qrUrl);
+  }
+});
+qrShareBtn?.addEventListener("click", async () => {
+  try {
+    await navigator.share({ title: qrModalTitle.textContent, url: state.qrUrl });
+  } catch {
+    // Ignore share cancel.
+  }
+});
+
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores
     .map(
@@ -63,8 +109,9 @@ function renderStoreTabs() {
   storeTabsEl.querySelectorAll(".store-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.activeStore = btn.dataset.store;
+      state.rotSelected.clear();
       renderStoreTabs();
-      refreshActiveTab();
+      void refreshActiveTab();
     });
   });
 }
@@ -77,7 +124,7 @@ function switchTab(tab) {
   document.querySelectorAll(".view-pane").forEach((el) => {
     el.style.display = el.id === `view-${tab}` ? "" : "none";
   });
-  refreshActiveTab();
+  void refreshActiveTab();
 }
 
 async function renderControlView() {
@@ -86,7 +133,7 @@ async function renderControlView() {
   const [mc, excData, cw] = await Promise.all([
     client.apiFetch(`/api/stores/${sid}/mission-control`),
     client.apiFetch(`/api/stores/${sid}/exceptions`),
-    client.apiFetch(`/api/stores/${sid}/clockwork?limit=10`),
+    client.apiFetch(`/api/stores/${sid}/clockwork?limit=12`),
   ]);
   const summary = mc.summary || mc || {};
   const exceptions = excData.items || [];
@@ -99,7 +146,7 @@ async function renderControlView() {
   host.innerHTML = `
     <div class="grid-kpi">
       <div class="kpi-tile"><div class="kpi-label">판매중 재고</div><div class="kpi-val">${escapeHtml(summary.active_count ?? summary.listed_count ?? 0)}</div></div>
-      <div class="kpi-tile"><div class="kpi-label">예외 승인 대기</div><div class="kpi-val">${exceptions.length}</div></div>
+      <div class="kpi-tile"><div class="kpi-label">예외 승인 대기</div><div class="kpi-val" style="color:${exceptions.length ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div></div>
       <div class="kpi-tile"><div class="kpi-label">자율 톱니바퀴</div><div class="kpi-val">${paused ? "일시정지" : "가동 중"}</div></div>
       <div class="kpi-tile"><div class="kpi-label">활성 스토어</div><div class="kpi-val" style="font-size:16px;">${escapeHtml(storeLabel(state.activeStore))}</div></div>
     </div>
@@ -107,7 +154,7 @@ async function renderControlView() {
       <div class="card">
         <div class="card-title">
           <span>예외 승인함 (${exceptions.length})</span>
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn" id="cwToggleBtn">${paused ? "▶ 자율 재개" : "⏸ 일시정지"}</button>
             <button type="button" class="btn btn-primary" id="cwRunBtn">⚡ 지금 1회 실행</button>
           </div>
@@ -116,11 +163,16 @@ async function renderControlView() {
           exceptions.length === 0
             ? `<div style="color:rgb(var(--theme-muted));font-size:13px;">처리할 예외 항목이 없습니다.</div>`
             : `<div class="grid-cards">${exceptions
-                .slice(0, 12)
+                .slice(0, 18)
                 .map(
-                  (it) => `<div class="kpi-tile">
+                  (it) => `<div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
                     <div style="font-weight:700;font-size:13px;">${escapeHtml(it.title || it.sku_code || it.item_id)}</div>
-                    <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">${escapeHtml(it.reason || it.kind || "")}</div>
+                    <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.reason || it.kind || "")} ${it.price_krw ? `· ${formatKrw(it.price_krw)}` : ""}</div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+                      <button type="button" class="btn btn-emerald exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="approve" data-price="${escapeHtml(it.price_krw ?? "")}">✓ 승인</button>
+                      <button type="button" class="btn exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="hide">숨김</button>
+                      <button type="button" class="btn btn-danger exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="dismiss">무시</button>
+                    </div>
                   </div>`,
                 )
                 .join("")}</div>`
@@ -130,7 +182,7 @@ async function renderControlView() {
         <div class="card-title"><span>최근 자율 활동</span></div>
         <div style="display:flex;flex-direction:column;gap:6px;">
           ${(cw.recent_activity || [])
-            .slice(0, 8)
+            .slice(0, 10)
             .map(
               (act) => `<div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:6px;">
                 <span>${escapeHtml(act.message || act.gear_id || act.event || "활동")}</span>
@@ -148,7 +200,7 @@ async function renderControlView() {
       body: JSON.stringify({}),
     });
     showToast(toastHost, paused ? "자율 엔진을 재개했습니다." : "자율 엔진을 일시정지했습니다.");
-    refreshActiveTab();
+    void refreshActiveTab();
   });
   document.getElementById("cwRunBtn")?.addEventListener("click", async () => {
     await client.apiFetch(`/api/stores/${sid}/clockwork/run`, {
@@ -156,6 +208,18 @@ async function renderControlView() {
       body: JSON.stringify({}),
     });
     showToast(toastHost, "자율 1회 실행을 요청했습니다.");
+  });
+  host.querySelectorAll(".exc-act-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const payload = { item_id: btn.dataset.id, action: btn.dataset.act };
+      if (btn.dataset.price) payload.price_krw = Number(btn.dataset.price);
+      await client.apiFetch(`/api/stores/${sid}/exceptions/action`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(toastHost, `예외 항목(${btn.dataset.act})을 처리했습니다.`);
+      void refreshActiveTab();
+    });
   });
 }
 
@@ -173,21 +237,51 @@ async function renderPickupView() {
       <div class="grid-cards">
         ${
           items
-            .slice(0, 24)
-            .map(
-              (it) => `<div class="kpi-tile" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <div style="min-width:0;">
+            .slice(0, 30)
+            .map((it, idx) => {
+              const photos = Array.isArray(it.photos) ? it.photos : [];
+              const thumb = photos.length ? client.withTokenUrl(photos[0]) : "";
+              const picked = Boolean(it.picked_up);
+              return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
+                <button type="button" class="adm-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
+                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" style="width:56px;height:56px;object-fit:cover;border-radius:8px;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
+                </button>
+                <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.title || it.item_key)}</div>
                   <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "")} · ${formatKrw(it.sold_price_krw)}</div>
                 </div>
-                <span class="chip ${it.picked_up ? "ok" : "warn"}">${it.picked_up ? "픽업완료" : "대기"}</span>
-              </div>`,
-            )
+                <button type="button" class="btn ${picked ? "" : "btn-emerald"} adm-pickup-btn" data-ch="${escapeHtml(it.channel_code || "band")}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">${picked ? "완료" : "픽업"}</button>
+              </div>`;
+            })
             .join("") || `<div style="color:rgb(var(--theme-muted));">표시할 픽업 항목이 없습니다.</div>`
         }
       </div>
     </div>
   `;
+  host.querySelectorAll(".adm-photo-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const it = items[Number(btn.dataset.idx)];
+      if (!it || !Array.isArray(it.photos)) return;
+      lightbox.open(
+        it.photos.map((u) => client.withTokenUrl(u)),
+        it.title || "",
+      );
+    });
+  });
+  host.querySelectorAll(".adm-pickup-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await client.apiFetch(`/api/stores/${sid}/pickup/toggle`, {
+        method: "POST",
+        body: JSON.stringify({
+          channel_code: btn.dataset.ch,
+          item_key: btn.dataset.key,
+          picked_up: btn.dataset.next === "1",
+        }),
+      });
+      showToast(toastHost, "픽업 상태를 업데이트했습니다.");
+      void renderPickupView();
+    });
+  });
 }
 
 async function renderBandView() {
@@ -199,12 +293,15 @@ async function renderBandView() {
     <div class="card">
       <div class="card-title">
         <span>네이버밴드 현황 (${items.length})</span>
-        <button type="button" class="btn btn-primary" id="bandScanBtn">🔍 증분 스캔 (3일)</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="bandScanQuickBtn">🔍 3일 증분 스캔</button>
+          <button type="button" class="btn" id="bandScanFullBtn">📋 30일 전체 스캔</button>
+        </div>
       </div>
       <div class="grid-cards">
         ${
           items
-            .slice(0, 18)
+            .slice(0, 24)
             .map(
               (p) => `<div class="kpi-tile">
                 <div style="font-weight:700;font-size:13px;">${escapeHtml(p.title || p.band_pid || "")}</div>
@@ -216,39 +313,101 @@ async function renderBandView() {
       </div>
     </div>
   `;
-  document.getElementById("bandScanBtn")?.addEventListener("click", async () => {
+  const triggerScan = async (mode, days) => {
     await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
       method: "POST",
-      body: JSON.stringify({ mode: "incremental", days: 3 }),
+      body: JSON.stringify({ mode, days }),
     });
-    hud.setJob("밴드 3일 증분 스캔 진행 중...");
-    showToast(toastHost, "밴드 3일 증분 스캔을 시작했습니다.");
-  });
+    hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
+    showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
+  };
+  document.getElementById("bandScanQuickBtn")?.addEventListener("click", () => void triggerScan("incremental", 3));
+  document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));
 }
 
 async function renderRotationView() {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(`/api/stores/${sid}/rotation/candidates?limit=30`);
+  const data = await client.apiFetch(
+    `/api/stores/${sid}/rotation/candidates?limit=40&q=${encodeURIComponent(state.rotQuery)}`,
+  );
   const items = data.items || [];
+  const todayKst = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  const isDamine = state.activeStore === "damine";
+
   host.innerHTML = `
-    <div class="card">
-      <div class="card-title"><span>로테이션 후보 (${items.length})</span></div>
-      <div class="grid-cards">
+    <div class="card" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <input id="rotSearchInput" class="input" style="flex:1;min-width:160px;" placeholder="로테이션 후보 검색..." value="${escapeHtml(state.rotQuery)}" />
+      <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
+    </div>
+    <div class="grid-cards">
+      ${
+        items
+          .map((c) => {
+            const checked = state.rotSelected.has(c.sku_id);
+            return `<label class="kpi-tile" style="display:flex;gap:10px;align-items:center;cursor:pointer;">
+              <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} />
+              <div style="flex:1;min-width:0;">
+                <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.title || c.sku_code || "")}</div>
+                <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(c.brand || "")} · ${formatKrw(c.price_krw)}</div>
+              </div>
+            </label>`;
+          })
+          .join("") || `<div class="card" style="grid-column:1/-1;color:rgb(var(--theme-muted));">로테이션 후보가 없습니다.</div>`
+      }
+    </div>
+    <div class="float-bar">
+      <strong style="font-size:12px;">선택 ${state.rotSelected.size}건</strong>
+      <input id="rotDate" type="date" class="input" style="width:auto;" value="${todayKst}" />
+      <input id="rotTime" type="time" class="input" style="width:auto;" value="10:00" />
+      <input id="rotInterval" type="number" class="input" style="width:76px;" value="10" min="1" max="120" title="간격(분)" />
+      <select id="rotAccount" class="select" style="width:auto;">
         ${
-          items
-            .slice(0, 18)
-            .map(
-              (c) => `<div class="kpi-tile">
-                <div style="font-weight:700;font-size:13px;">${escapeHtml(c.title || c.sku_code || "")}</div>
-                <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:4px;">${escapeHtml(c.brand || "")} · ${formatKrw(c.price_krw)}</div>
-              </div>`,
-            )
-            .join("") || `<div style="color:rgb(var(--theme-muted));">로테이션 후보가 없습니다.</div>`
+          isDamine
+            ? `<option value="default">다미네 계정 1 (단일)</option>`
+            : `<option value="both">교차 (계정 1+2)</option><option value="default">계정 1</option><option value="slot2">계정 2</option>`
         }
-      </div>
+      </select>
+      <button type="button" id="rotPublishBtn" class="btn btn-primary" ${state.rotSelected.size === 0 ? "disabled" : ""}>🚀 예약 발행</button>
     </div>
   `;
+
+  document.getElementById("rotSearchInput")?.addEventListener("change", (e) => {
+    state.rotQuery = e.target.value;
+    void renderRotationView();
+  });
+  document.getElementById("rotClearSelBtn")?.addEventListener("click", () => {
+    state.rotSelected.clear();
+    void renderRotationView();
+  });
+  host.querySelectorAll(".rot-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      if (chk.checked) state.rotSelected.add(chk.dataset.sku);
+      else state.rotSelected.delete(chk.dataset.sku);
+      const btn = document.getElementById("rotPublishBtn");
+      if (btn) btn.disabled = state.rotSelected.size === 0;
+      const clr = document.getElementById("rotClearSelBtn");
+      if (clr) clr.textContent = `선택 해제 (${state.rotSelected.size})`;
+    });
+  });
+  document.getElementById("rotPublishBtn")?.addEventListener("click", async () => {
+    const skuIds = Array.from(state.rotSelected);
+    if (!skuIds.length) return;
+    await client.apiFetch(`/api/stores/${sid}/rotation/publish/start`, {
+      method: "POST",
+      body: JSON.stringify({
+        sku_ids: skuIds,
+        schedule_date: document.getElementById("rotDate").value,
+        start_time: document.getElementById("rotTime").value,
+        interval_minutes: Number(document.getElementById("rotInterval").value || 10),
+        account_mode: document.getElementById("rotAccount").value,
+      }),
+    });
+    hud.setJob(`로테이션 예약 발행 시작 (${skuIds.length}건)...`);
+    showToast(toastHost, `${skuIds.length}건 밴드 예약 발행을 시작했습니다.`);
+    state.rotSelected.clear();
+    void renderRotationView();
+  });
 }
 
 async function renderSystemView() {
@@ -257,33 +416,56 @@ async function renderSystemView() {
     client.apiFetch("/api/hub/diagnostics"),
     client.apiFetch("/api/hub/tokens"),
   ]);
+  const master = tokData.master || {};
   const tokens = tokData.tokens || [];
   const origin = window.location.origin;
+
   host.innerHTML = `
     <div class="grid-split">
       <div class="card">
-        <div class="card-title"><span>매장 픽업 토큰 발급 (스코프 분리)</span></div>
-        <form id="createTokForm" style="display:grid;gap:8px;">
-          <input id="tokLabel" class="input" placeholder="이름 (예: 다미네 매장 폰, 어머니 픽업용)" />
+        <div class="card-title"><span>🔐 관리자 마스터 토큰 & 매장 픽업 토큰 (QR 관리)</span></div>
+
+        <div class="kpi-tile" style="margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>관리자 마스터 토큰 (전체 OS 제어)</strong>
+            <span class="chip sky">ADMIN</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary open-qr-btn"
+              data-id="master" data-title="관리자 마스터 QR" data-sub="전체 권한 OS 관제 (/admin)"
+              data-path="${escapeHtml(master.pairing_path || "/admin")}">📱 QR 보기</button>
+            <button type="button" class="btn copy-tok-btn" data-url="${escapeHtml(origin + (master.pairing_path || "/admin"))}">링크 복사</button>
+          </div>
+        </div>
+
+        <form id="createTokForm" style="display:grid;gap:8px;margin-bottom:14px;">
+          <input id="tokLabel" class="input" placeholder="토큰 이름 (예: 다미네 매장 폰, 어머니 픽업용)" />
           <select id="tokScope" class="select">
-            <option value="all">전체 매장 (나인티나인 + 다미네)</option>
-            <option value="ninety_nine">나인티나인 전용</option>
-            <option value="damine">다미네옷가게 전용</option>
+            <option value="all">전체 매장 픽업 (나인티나인 + 다미네)</option>
+            <option value="ninety_nine">나인티나인 전용 픽업</option>
+            <option value="damine">다미네옷가게 전용 픽업</option>
           </select>
-          <button type="submit" class="btn btn-primary">+ 픽업 전용 토큰 발급</button>
+          <button type="submit" class="btn btn-emerald">+ 매장 픽업 전용 토큰 발급</button>
         </form>
-        <div style="margin-top:14px;display:flex;flex-direction:column;gap:8px;">
+
+        <div style="display:flex;flex-direction:column;gap:8px;">
           ${
             tokens
               .map((t) => {
                 const fullUrl = `${origin}${t.pairing_path}`;
+                const scopeLabel = t.store_scope === "all" ? "전체 매장" : storeLabel(t.store_scope);
                 return `<div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                     <strong>${escapeHtml(t.label)}</strong>
-                    <span class="chip ok">${escapeHtml(t.store_scope === "all" ? "전체" : storeLabel(t.store_scope))}</span>
+                    <span class="chip ok">${escapeHtml(scopeLabel)}</span>
                   </div>
                   <div style="font-family:var(--font-mono);font-size:11px;color:rgb(var(--theme-muted));word-break:break-all;">${escapeHtml(fullUrl)}</div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-primary open-qr-btn"
+                      data-id="${escapeHtml(t.token_id)}"
+                      data-title="${escapeHtml(t.label)} QR"
+                      data-sub="매장 픽업 전용 · ${escapeHtml(scopeLabel)} (/pickup)"
+                      data-path="${escapeHtml(t.pairing_path)}">📱 QR 보기</button>
                     <button type="button" class="btn copy-tok-btn" data-url="${escapeHtml(fullUrl)}">링크 복사</button>
                     <button type="button" class="btn rot-tok-btn" data-id="${escapeHtml(t.token_id)}">재발급</button>
                     <button type="button" class="btn btn-danger rev-tok-btn" data-id="${escapeHtml(t.token_id)}">폐기</button>
@@ -294,16 +476,19 @@ async function renderSystemView() {
           }
         </div>
       </div>
-      <div class="card">
-        <div class="card-title"><span>24시간 허브 서버 제어</span></div>
-        <div style="font-size:12px;color:rgb(var(--theme-muted));margin-bottom:10px;">
+
+      <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card-title" style="margin-bottom:0;"><span>🖥 24시간 허브 서버 제어 & 로그</span></div>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));">
           가동 스토어: ${escapeHtml((diag.stores || state.stores).join(", "))}
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn" id="hubBackupBtn">💾 지금 DB 백업</button>
           <button type="button" class="btn" id="hubChromeBtn">🧹 크롬 정리</button>
+          <button type="button" class="btn" id="hubLogsBtn">📄 실시간 로그 보기</button>
           <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 원격 업데이트</button>
         </div>
+        <pre id="hubLogsPre" class="log-pre" style="display:none;">로그 불러오는 중...</pre>
       </div>
     </div>
   `;
@@ -317,14 +502,24 @@ async function renderSystemView() {
       body: JSON.stringify({ label, role: "pickup", store_scope }),
     });
     showToast(toastHost, "새 매장 픽업 토큰을 발급했습니다.");
-    renderSystemView();
+    void renderSystemView();
   });
 
+  host.querySelectorAll(".open-qr-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openQrModal({
+        tokenId: btn.dataset.id,
+        title: btn.dataset.title,
+        subtitle: btn.dataset.sub,
+        pairingPath: btn.dataset.path,
+      });
+    });
+  });
   host.querySelectorAll(".copy-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(btn.dataset.url);
-        showToast(toastHost, "픽업 접속 링크를 복사했습니다.");
+        showToast(toastHost, "접속 링크를 복사했습니다.");
       } catch {
         showToast(toastHost, btn.dataset.url);
       }
@@ -337,7 +532,7 @@ async function renderSystemView() {
         body: JSON.stringify({}),
       });
       showToast(toastHost, "토큰을 재발급했습니다.");
-      renderSystemView();
+      void renderSystemView();
     });
   });
   host.querySelectorAll(".rev-tok-btn").forEach((btn) => {
@@ -347,7 +542,7 @@ async function renderSystemView() {
         body: JSON.stringify({}),
       });
       showToast(toastHost, "토큰을 즉시 폐기했습니다.");
-      renderSystemView();
+      void renderSystemView();
     });
   });
 
@@ -358,6 +553,15 @@ async function renderSystemView() {
   document.getElementById("hubChromeBtn")?.addEventListener("click", async () => {
     await client.apiFetch("/api/hub/chrome/cleanup", { method: "POST", body: JSON.stringify({}) });
     showToast(toastHost, "유휴 크롬 프로세스를 정리했습니다.");
+  });
+  document.getElementById("hubLogsBtn")?.addEventListener("click", async () => {
+    const pre = document.getElementById("hubLogsPre");
+    if (!pre) return;
+    pre.style.display = "block";
+    pre.textContent = "허브 로그 불러오는 중...";
+    const res = await client.apiFetch("/api/hub/logs/tail?lines=120");
+    pre.textContent = (res.lines || []).join("\n") || "로그가 비어 있습니다.";
+    pre.scrollTop = pre.scrollHeight;
   });
   document.getElementById("hubUpdateBtn")?.addEventListener("click", async () => {
     const res = await client.apiFetch("/api/hub/self-update", {
@@ -416,9 +620,15 @@ async function bootstrap() {
         } else if (evt === "band_scan_finished") {
           hud.setJob("");
           showToast(toastHost, "밴드 스캔이 완료되었습니다.");
-          refreshActiveTab();
+          void refreshActiveTab();
+        } else if (evt === "rotation_publish_progress") {
+          hud.setJob(`로테이션 발행 ${data.payload?.done ?? ""}/${data.payload?.total ?? ""}`);
+        } else if (evt === "rotation_publish_finished") {
+          hud.setJob("");
+          showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");
+          void refreshActiveTab();
         } else if (evt === "pickup_updated" || evt === "sale_confirmed") {
-          refreshActiveTab();
+          void refreshActiveTab();
         }
       },
     });
@@ -430,7 +640,7 @@ async function bootstrap() {
 document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
-document.getElementById("refreshBtn")?.addEventListener("click", () => refreshActiveTab());
+document.getElementById("refreshBtn")?.addEventListener("click", () => void refreshActiveTab());
 document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 토큰을 입력하세요."));
 authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();

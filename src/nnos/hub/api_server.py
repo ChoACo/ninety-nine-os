@@ -20,6 +20,7 @@ from nnos.hub.auth_tokens import (
     STORE_SCOPE_ALL,
     AuthPrincipal,
     HubTokenRegistry,
+    render_qr_svg,
 )
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
@@ -463,6 +464,44 @@ class HubApiServer:
                     self._stream_sse(principal)
                     return
                 parts = [p for p in path.split("/") if p]
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "hub", "tokens"]
+                    and parts[4] == "qr"
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    token_id = unquote(parts[3])
+                    qs = parse_qs(parsed.query)
+                    origin = str((qs.get("origin") or [""])[0] or "").strip().rstrip("/")
+                    if not origin or not origin.startswith(("http://", "https://")):
+                        host_hdr = str(self.headers.get("Host") or "").strip()
+                        proto = str(self.headers.get("X-Forwarded-Proto") or "https").strip()
+                        origin = f"{proto}://{host_hdr}" if host_hdr else server_ref.access_url
+                    try:
+                        info = server_ref._token_registry.get_token_info(token_id)
+                        if not info.get("active", True) or not info.get("token"):
+                            self._send_json(400, {"error": "Token is inactive or empty"})
+                            return
+                        full_url = f"{origin}{info['pairing_path']}"
+                        svg_bytes = render_qr_svg(full_url)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    except RuntimeError as exc:
+                        self._send_json(501, {"error": str(exc)})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Content-Length", str(len(svg_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.end_headers()
+                    self.wfile.write(svg_bytes)
+                    return
                 if len(parts) == 4 and parts[:2] == ["api", "stores"]:
                     if not self._require_admin(principal):
                         return
