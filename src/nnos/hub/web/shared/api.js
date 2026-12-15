@@ -233,29 +233,79 @@ export function createHubClient(surface = "admin") {
     }
   }
 
+  function wrapWithSignal(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function apiFetchCached(path, options = {}) {
     const method = String(options.method || "GET").toUpperCase();
     if (method !== "GET") {
       return apiFetch(path, options);
     }
-    // Deduplicate concurrent GETs without conflicting abort signals
-    if (!options.signal && inflightGets.has(path)) {
-      return inflightGets.get(path);
+    const { signal, ...restOptions } = options;
+    let shared = inflightGets.get(path);
+    if (!shared) {
+      shared = apiFetch(path, restOptions).then((data) => {
+        setCached(path, data);
+        return data;
+      });
+      inflightGets.set(path, shared);
+      shared.finally(() => inflightGets.delete(path));
     }
-    const p = apiFetch(path, options).then((data) => {
-      setCached(path, data);
-      return data;
-    });
-    if (!options.signal) {
-      inflightGets.set(path, p);
-      p.finally(() => inflightGets.delete(path));
-    }
-    return p;
+    return wrapWithSignal(shared, signal);
   }
 
   function prefetch(path) {
     if (getCached(path, 8000) || inflightGets.has(path)) return;
     void apiFetchCached(path).catch(() => {});
+  }
+
+  function startBuildVersionWatch(onUpdateDetected) {
+    let initialBuildId = "";
+    let lastCheckedAt = 0;
+    let notified = false;
+    const check = async () => {
+      if (notified || !getToken()) return;
+      const now = Date.now();
+      if (lastCheckedAt && now - lastCheckedAt < 60000) return;
+      lastCheckedAt = now;
+      try {
+        const data = await apiFetch("/api/hub/build-id");
+        const bid = String(data?.build_id || "").trim();
+        if (!bid) return;
+        if (!initialBuildId) {
+          initialBuildId = bid;
+        } else if (bid !== initialBuildId) {
+          notified = true;
+          onUpdateDetected?.(bid, initialBuildId);
+        }
+      } catch {
+        // Ignore transient version check errors.
+      }
+    };
+    void check();
+    const onVis = () => {
+      if (!document.hidden) void check();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   }
 
   return {
@@ -270,6 +320,7 @@ export function createHubClient(surface = "admin") {
     invalidateCache,
     prefetch,
     connectSse,
+    startBuildVersionWatch,
     whoami: () => apiFetch("/api/auth/whoami"),
   };
 }

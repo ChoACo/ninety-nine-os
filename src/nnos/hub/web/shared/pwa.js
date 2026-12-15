@@ -324,11 +324,20 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     }
     installBox.style.display = "flex";
     if (isInApp) {
+      const currentHref = String(window.location.href || "");
+      const chromeIntentUrl = isAndroid && /^https?:\/\//i.test(currentHref)
+        ? `intent://${currentHref.replace(/^https?:\/\//i, "")}#Intent;scheme=${window.location.protocol.replace(":", "")};package=com.android.chrome;end`
+        : "";
       installBox.innerHTML = `
         <strong style="font-size:13px;">앱 설치 안내 (인앱 브라우저 감지)</strong>
         <div style="font-size:12px;color:rgb(var(--theme-muted));">
-          카카오톡/네이버 인앱 브라우저에서는 백그라운드 푸시와 홈 화면 앱 설치가 제한됩니다. 우측 메뉴에서 <b>외부 브라우저(Chrome/Safari)로 열기</b> 후 설치하세요.
-        </div>`;
+          카카오톡/네이버 인앱 브라우저에서는 백그라운드 푸시와 홈 화면 앱 설치가 제한됩니다. 외부 브라우저(Chrome/Safari)로 열어 설치하세요.
+        </div>
+        ${
+          chromeIntentUrl
+            ? `<a href="${chromeIntentUrl}" class="btn btn-emerald" style="text-decoration:none;justify-content:center;">🌐 Chrome으로 바로 열기</a>`
+            : ""
+        }`;
     } else if (deferredInstallPrompt) {
       installBox.innerHTML = `
         <strong style="font-size:13px;">홈 화면 앱으로 설치 (${surface === "pickup" ? "99 픽업" : "99 관제"})</strong>

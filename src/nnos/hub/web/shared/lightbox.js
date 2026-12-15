@@ -1,4 +1,5 @@
 import { popOverlay, pushOverlay } from "/shared/backnav.js";
+import { lockBodyScroll } from "/shared/sheet.js";
 
 /**
  * Pinch-Zoom, Double-Tap & Smooth-Swipe Multi-Photo Lightbox (PR-124 / PR-129.1)
@@ -116,10 +117,15 @@ export function createLightbox() {
     }, 150);
   }
 
+  let releaseScroll = null;
+
   function close(fromPop = false) {
     if (!root.classList.contains("open")) return;
     root.classList.remove("open");
-    document.body.style.overflow = "";
+    if (releaseScroll) {
+      releaseScroll();
+      releaseScroll = null;
+    }
     if (!fromPop) popOverlay("lightbox");
   }
 
@@ -129,7 +135,7 @@ export function createLightbox() {
     index = startIndex;
     captionEl.textContent = caption || "";
     root.classList.add("open");
-    document.body.style.overflow = "hidden";
+    if (!releaseScroll) releaseScroll = lockBodyScroll();
     pushOverlay("lightbox", () => close(true));
     renderSlide();
   }

@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"})
 _CACHE_LOCK = threading.Lock()
-_THUMB_CACHE: OrderedDict[tuple[str, int, str, int], tuple[bytes, str]] = OrderedDict()
+_THUMB_CACHE: OrderedDict[tuple[str, int, str, int, str], tuple[bytes, str]] = OrderedDict()
 _MAX_CACHE_ENTRIES = 256
+_THUMB_RENDER_SEMAPHORE = threading.Semaphore(4)
+_REMOTE_FETCH_SEMAPHORE = threading.Semaphore(4)
 
 
 def _is_within_root(candidate: Path, root: Path) -> bool:
@@ -113,8 +115,9 @@ def render_media_bytes(
     size: str = "thumb",
     max_dim: int = 480,
     cache_dir: Path | None = None,
+    prefer_webp: bool = False,
 ) -> tuple[bytes, str]:
-    """Return (image_bytes, content_type) for either 'thumb' (resized JPEG) or 'orig'."""
+    """Return (image_bytes, content_type) for either 'thumb' (WebP/JPEG) or 'orig'."""
     norm_size = str(size or "thumb").strip().lower()
     if norm_size not in {"thumb", "orig"}:
         raise ValueError(f"Unsupported media size: {size!r}")
@@ -125,7 +128,10 @@ def render_media_bytes(
         return file_path.read_bytes(), (mime or "application/octet-stream")
 
     dim = max(64, min(1600, int(max_dim)))
-    cache_key = (str(file_path), int(stat.st_mtime_ns), norm_size, dim)
+    fmt_tag = "webp" if prefer_webp else "jpeg"
+    ext = ".webp" if prefer_webp else ".jpg"
+    target_mime = "image/webp" if prefer_webp else "image/jpeg"
+    cache_key = (str(file_path), int(stat.st_mtime_ns), norm_size, dim, fmt_tag)
     with _CACHE_LOCK:
         cached = _THUMB_CACHE.get(cache_key)
         if cached is not None:
@@ -137,10 +143,10 @@ def render_media_bytes(
         digest = hashlib.sha1(
             f"{file_path}|{stat.st_mtime_ns}|{dim}".encode("utf-8", errors="ignore")
         ).hexdigest()[:24]
-        disk_path = Path(cache_dir) / f"{digest}.jpg"
+        disk_path = Path(cache_dir) / f"{digest}{ext}"
         if disk_path.is_file():
             try:
-                disk_result = (disk_path.read_bytes(), "image/jpeg")
+                disk_result = (disk_path.read_bytes(), target_mime)
                 with _CACHE_LOCK:
                     _THUMB_CACHE[cache_key] = disk_result
                     _THUMB_CACHE.move_to_end(cache_key)
@@ -150,16 +156,28 @@ def render_media_bytes(
             except OSError as exc:
                 logger.debug("Ignored %s in render_media_bytes: %s", type(exc).__name__, exc)
 
-    with Image.open(file_path) as img:
-        img = ImageOps.exif_transpose(img)
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        elif img.mode == "L":
-            img = img.convert("RGB")
-        img.thumbnail((dim, dim), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=82, optimize=True)
-        result = (buf.getvalue(), "image/jpeg")
+    with _THUMB_RENDER_SEMAPHORE:
+        with Image.open(file_path) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            elif img.mode == "L":
+                img = img.convert("RGB")
+            img.thumbnail((dim, dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            if prefer_webp:
+                try:
+                    img.save(buf, format="WEBP", quality=76, method=4)
+                    result = (buf.getvalue(), "image/webp")
+                except Exception:
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=82, optimize=True)
+                    result = (buf.getvalue(), "image/jpeg")
+                    if disk_path is not None:
+                        disk_path = disk_path.with_suffix(".jpg")
+            else:
+                img.save(buf, format="JPEG", quality=82, optimize=True)
+                result = (buf.getvalue(), "image/jpeg")
 
     if disk_path is not None:
         try:
@@ -254,7 +272,7 @@ def fetch_and_cache_remote_image(
     remote_url: str,
     cache_dir: Path,
     *,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 5.0,
 ) -> Path | None:
     """Autonomously fetch a remote HTTPS image on the Hub and cache it locally."""
     url = str(remote_url or "").strip()
@@ -275,8 +293,9 @@ def fetch_and_cache_remote_image(
 
     try:
         req = urllib.request.Request(url, headers=_REMOTE_FETCH_HEADERS)
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            data = resp.read(_MAX_REMOTE_IMAGE_BYTES + 1)
+        with _REMOTE_FETCH_SEMAPHORE:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                data = resp.read(_MAX_REMOTE_IMAGE_BYTES + 1)
         if not data or len(data) > _MAX_REMOTE_IMAGE_BYTES:
             return None
         tmp_path = cache_root / f".{digest}.{threading.get_ident()}.tmp"

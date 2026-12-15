@@ -335,14 +335,17 @@ function renderLiveOpsCardHtml(live) {
 
 async function refreshLiveOpsCardOnly() {
   const card = document.getElementById("liveOpsBoardCard");
-  if (!card || state.activeTab !== "control" || document.hidden) return;
+  if (!card || state.activeTab !== "control" || document.hidden || state.liveOpsInFlight) return;
+  state.liveOpsInFlight = true;
   try {
     const sid = encodeURIComponent(state.activeStore);
-    const live = await client.apiFetch(`/api/stores/${sid}/live-ops`);
+    const live = await client.apiFetchCached(`/api/stores/${sid}/live-ops`);
     card.innerHTML = renderLiveOpsCardHtml(live);
     document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
   } catch {
     // Ignore transient background poll errors.
+  } finally {
+    state.liveOpsInFlight = false;
   }
 }
 
@@ -352,18 +355,20 @@ function ensureLiveOpsPolling() {
     if (state.activeTab === "control" && !document.hidden) {
       void refreshLiveOpsCardOnly();
     }
-  }, 6000);
+  }, 15000);
 }
 
 async function renderControlView(signal) {
   const host = document.getElementById("view-control");
   const sid = encodeURIComponent(state.activeStore);
   const reqOpts = signal ? { signal } : {};
+  const mcPath = `/api/stores/${sid}/mission-control`;
+  const livePath = `/api/stores/${sid}/live-ops`;
   const [mc, liveOps] = await Promise.all([
-    client.apiFetch(`/api/stores/${sid}/mission-control`, reqOpts),
-    client.apiFetch(`/api/stores/${sid}/live-ops`, reqOpts).catch((e) => {
+    client.apiFetchCached(mcPath, reqOpts),
+    client.apiFetchCached(livePath, reqOpts).catch((e) => {
       if (e?.name === "AbortError") throw e;
-      return null;
+      return client.getCached(livePath, 60000);
     }),
   ]);
   const bj = mc.bunjang || {};
@@ -681,7 +686,7 @@ async function renderBandView(signal) {
               const buyer = String(p.buyer_nickname || p.buyer_name || "").trim();
               return `<div class="admin-item-card band-detail-card" data-idx="${idx}" style="cursor:pointer;">
                 <button type="button" class="band-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" />` : `<div class="admin-item-thumb-empty">📢</div>`}
+                  ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" />` : `<div class="admin-item-thumb-empty">📢</div>`}
                 </button>
                 <div class="admin-item-body">
                   <div class="admin-item-title">${escapeHtml(p.title || p.band_pid || "")}</div>
@@ -836,7 +841,7 @@ async function renderRotationView(signal) {
             return `<div class="admin-item-card">
               <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
               <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" />` : `<div class="admin-item-thumb-empty">🔄</div>`}
+                ${thumb ? `<img class="admin-item-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" />` : `<div class="admin-item-thumb-empty">🔄</div>`}
               </button>
               <label class="admin-item-body" style="cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
                 <div class="admin-item-title">${escapeHtml(c.title || c.sku_code || "")}</div>
@@ -1301,6 +1306,15 @@ document.addEventListener("visibilitychange", () => {
     client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
     void refreshActiveTab({ force: false });
   }
+});
+
+client.startBuildVersionWatch((newBuild) => {
+  showToast(toastHost, `서버가 새 버전(${newBuild})으로 업데이트되었습니다.`, {
+    kind: "info",
+    durationMs: 0,
+    actionLabel: "새로고침",
+    onAction: () => window.location.reload(),
+  });
 });
 
 function scheduleLiveOpsRefresh(delayMs = 450) {

@@ -110,17 +110,36 @@ export function initHudBar({
   };
 }
 
-export function showToast(hostEl, message, { durationMs = 2800, actionLabel = "", onAction = null } = {}) {
+export function showToast(
+  hostEl,
+  message,
+  { durationMs = 3200, actionLabel = "", onAction = null, kind = "info" } = {},
+) {
   if (!hostEl) return;
+  while (hostEl.children.length >= 4) {
+    hostEl.firstElementChild?.remove();
+  }
   const item = document.createElement("div");
-  item.className = "toast-item";
+  const normKind = ["success", "error", "warning", "info"].includes(kind) ? kind : "info";
+  item.className = `toast-item toast-${normKind}`;
+  item.setAttribute("role", normKind === "error" ? "alert" : "status");
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "toast-icon";
+  iconSpan.setAttribute("aria-hidden", "true");
+  iconSpan.textContent =
+    normKind === "error" ? "✕" : normKind === "warning" ? "!" : normKind === "success" ? "✓" : "•";
+  item.appendChild(iconSpan);
+
   const textSpan = document.createElement("span");
+  textSpan.className = "toast-msg";
   textSpan.textContent = message;
   item.appendChild(textSpan);
+
   if (actionLabel && typeof onAction === "function") {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "hud-icon-btn";
+    btn.className = "toast-action-btn";
     btn.textContent = actionLabel;
     btn.addEventListener("click", () => {
       onAction();
@@ -128,6 +147,17 @@ export function showToast(hostEl, message, { durationMs = 2800, actionLabel = ""
     });
     item.appendChild(btn);
   }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close-btn";
+  closeBtn.setAttribute("aria-label", "알림 닫기");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => item.remove());
+  item.appendChild(closeBtn);
+
   hostEl.appendChild(item);
-  window.setTimeout(() => item.remove(), durationMs);
+  if (durationMs > 0) {
+    window.setTimeout(() => item.remove(), durationMs);
+  }
 }

@@ -89,7 +89,16 @@ class _StoreSnapshotCache:
     def __init__(self, *, max_entries: int = 128) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._inflight_locks: dict[tuple[str, str], threading.Lock] = {}
         self._max_entries = max(16, int(max_entries))
+
+    def _get_key_lock(self, cache_key: tuple[str, str]) -> threading.Lock:
+        with self._lock:
+            key_lock = self._inflight_locks.get(cache_key)
+            if key_lock is None:
+                key_lock = threading.Lock()
+                self._inflight_locks[cache_key] = key_lock
+            return key_lock
 
     def get_or_compute(
         self,
@@ -104,13 +113,21 @@ class _StoreSnapshotCache:
             hit = self._entries.get(cache_key)
             if hit is not None and (now - hit[0]) < ttl_sec:
                 return hit[1]
-        value = loader()
-        with self._lock:
-            if len(self._entries) >= self._max_entries:
-                oldest_key = min(self._entries.items(), key=lambda kv: kv[1][0])[0]
-                self._entries.pop(oldest_key, None)
-            self._entries[cache_key] = (time.monotonic(), value)
-        return value
+        # Single-Flight lock prevents cache stampede across concurrent threads
+        key_lock = self._get_key_lock(cache_key)
+        with key_lock:
+            now2 = time.monotonic()
+            with self._lock:
+                hit2 = self._entries.get(cache_key)
+                if hit2 is not None and (now2 - hit2[0]) < ttl_sec:
+                    return hit2[1]
+            value = loader()
+            with self._lock:
+                if len(self._entries) >= self._max_entries:
+                    oldest_key = min(self._entries.items(), key=lambda kv: kv[1][0])[0]
+                    self._entries.pop(oldest_key, None)
+                self._entries[cache_key] = (time.monotonic(), value)
+            return value
 
     def invalidate(self, store_id: str | None = None) -> None:
         with self._lock:
@@ -121,10 +138,25 @@ class _StoreSnapshotCache:
             for k in dead:
                 self._entries.pop(k, None)
 
+    def invalidate_keys(self, store_id: str | None, keys: tuple[str, ...]) -> None:
+        key_set = set(keys)
+        with self._lock:
+            if not store_id or store_id == "all":
+                dead = [k for k in self._entries if k[1] in key_set]
+            else:
+                dead = [k for k in self._entries if k[0] in (store_id, "all") and k[1] in key_set]
+            for k in dead:
+                self._entries.pop(k, None)
+
     def on_event(self, event: Any) -> None:
         etype = str(getattr(event, "event_type", "") or "")
+        sid = str(getattr(event, "store_id", "") or "all")
+        if etype == "media_synced":
+            # Photo uploads should only refresh live-ops, not wipe entire dashboard snapshots
+            self.invalidate_keys(sid, ("live-ops",))
+            return
         if etype in self._MUTATING_EVENTS:
-            self.invalidate(str(getattr(event, "store_id", "") or "all"))
+            self.invalidate(sid)
 
 
 class _AuthRateLimiter:
@@ -686,6 +718,15 @@ class HubApiServer:
                 principal = self._authenticate()
                 if principal is None:
                     return
+                if path == "/api/hub/build-id":
+                    self._send_json(
+                        200,
+                        {
+                            "build_id": daemon.get_build_id(),
+                            "mode": daemon.mode,
+                        },
+                    )
+                    return
                 if path == "/api/auth/whoami":
                     self._send_json(200, principal.to_public_dict(daemon.store_ids))
                     return
@@ -926,7 +967,7 @@ class HubApiServer:
                             data = server_ref._snapshot_cache.get_or_compute(
                                 store_id,
                                 "live-ops",
-                                2.5,
+                                10.0,
                                 lambda: daemon.get_live_ops_status(store_id),
                             )
                             self._send_json(200, data)
@@ -973,6 +1014,7 @@ class HubApiServer:
                     entity_id = unquote(parts[5])
                     qs = parse_qs(parsed.query)
                     size = str((qs.get("size") or ["thumb"])[0] or "thumb")
+                    accepts_webp = "image/webp" in str(self.headers.get("Accept") or "").lower()
                     try:
                         idx = int(parts[6])
                         raw_bytes, content_type = daemon.get_media_image(
@@ -981,6 +1023,7 @@ class HubApiServer:
                             entity_id=entity_id,
                             index=idx,
                             size=size,
+                            prefer_webp=accepts_webp,
                         )
                     except (KeyError, FileNotFoundError) as exc:
                         if media_kind.strip().lower() == "band":
@@ -1005,7 +1048,11 @@ class HubApiServer:
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(raw_bytes)))
-                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header(
+                        "Cache-Control",
+                        "private, max-age=3600, stale-while-revalidate=86400",
+                    )
+                    self.send_header("Vary", "Accept")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self._send_security_headers()
                     self.end_headers()
@@ -1053,6 +1100,7 @@ class HubApiServer:
                     entity_id = unquote(parts[5])
                     qs = parse_qs(parsed.query)
                     size = str((qs.get("size") or ["thumb"])[0] or "thumb")
+                    accepts_webp = "image/webp" in str(self.headers.get("Accept") or "").lower()
                     try:
                         idx = int(parts[6])
                         raw_bytes, content_type = daemon.get_media_image(
@@ -1061,6 +1109,7 @@ class HubApiServer:
                             entity_id=entity_id,
                             index=idx,
                             size=size,
+                            prefer_webp=accepts_webp,
                         )
                     except (KeyError, FileNotFoundError) as exc:
                         if media_kind.strip().lower() == "band":
@@ -1085,7 +1134,11 @@ class HubApiServer:
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(raw_bytes)))
-                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header(
+                        "Cache-Control",
+                        "private, max-age=3600, stale-while-revalidate=86400",
+                    )
+                    self.send_header("Vary", "Accept")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self._send_security_headers()
                     self.end_headers()

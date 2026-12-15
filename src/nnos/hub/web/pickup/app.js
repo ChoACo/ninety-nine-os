@@ -982,6 +982,15 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+client.startBuildVersionWatch((newBuild) => {
+  showToast(toastHost, `새 버전(${newBuild})이 반영되었습니다.`, {
+    kind: "info",
+    durationMs: 0,
+    actionLabel: "새로고침",
+    onAction: () => window.location.reload(),
+  });
+});
+
 async function loadPickup() {
   if (!state.activeStore) return;
   if (pickupLoadAbort) {

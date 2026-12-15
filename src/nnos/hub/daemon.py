@@ -129,6 +129,11 @@ class HeadlessHubDaemon:
             raise ValueError("HeadlessHubDaemon requires at least one store runtime")
         self._lock = threading.RLock()
         self._mode = str(mode or "headless_hub_v2_5")
+        self._band_probe_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._band_probe_refreshing: set[str] = set()
+        self._media_count_cache: dict[str, tuple[float, dict[str, int]]] = {}
+        self._media_count_refreshing: set[str] = set()
+        self._cached_build_id: str | None = None
         self._runtimes: dict[str, Any] = dict(runtimes)
         self._engines: dict[str, AutonomousClockworkEngine] = (
             dict(engines)
@@ -1160,6 +1165,7 @@ class HeadlessHubDaemon:
         entity_id: str,
         index: int = 0,
         size: str = "thumb",
+        prefer_webp: bool = False,
     ) -> tuple[bytes, str]:
         """Serve resized thumbnail or original image bytes for a SKU or Band post."""
         with self._lock:
@@ -1218,15 +1224,20 @@ class HeadlessHubDaemon:
                         remote_urls[index] if 0 <= index < len(remote_urls) else remote_urls[0]
                     )
                     hub_cache_dir = allowed_roots[0] / "media_vault" / "hub_fetched"
-                    before_files = (
-                        {p.name for p in hub_cache_dir.iterdir() if p.is_file()}
-                        if hub_cache_dir.is_dir()
-                        else set()
-                    )
+                    import hashlib as _hashlib
+                    from urllib.parse import urlsplit as _urlsplit
+
+                    _ext = Path(_urlsplit(str(picked_url or "").strip()).path).suffix.lower()
+                    if _ext not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}:
+                        _ext = ".jpg"
+                    _raw_u = str(picked_url or "").strip().encode("utf-8")
+                    _digest = _hashlib.sha256(_raw_u).hexdigest()[:32]
+                    _expected = hub_cache_dir / f"{_digest}{_ext}"
+                    existed_before = _expected.is_file()
                     safe_path = fetch_and_cache_remote_image(picked_url, hub_cache_dir)
                     if safe_path is not None:
                         served_via = "hub_fetched"
-                        fresh_download = safe_path.name not in before_files
+                        fresh_download = not existed_before
 
             now_hhmmss = kst_now().strftime("%H:%M:%S")
             if safe_path is None:
@@ -1268,6 +1279,7 @@ class HeadlessHubDaemon:
                 mt["last_kind"] = norm_kind
                 mt["last_entity_id"] = entity_id
             if served_via == "hub_fetched" and fresh_download:
+                self._invalidate_media_count_cache(store_id)
                 self._append_live_op(
                     source="media",
                     kind="hub_media_fetch",
@@ -1275,7 +1287,12 @@ class HeadlessHubDaemon:
                     store_id=store_id,
                 )
             thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
-            return render_media_bytes(safe_path, size=size, cache_dir=thumb_cache)
+            return render_media_bytes(
+                safe_path,
+                size=size,
+                cache_dir=thumb_cache,
+                prefer_webp=prefer_webp,
+            )
         finally:
             with self._lock:
                 mt["active_fetches"] = max(0, int(mt.get("active_fetches") or 0) - 1)
@@ -1315,11 +1332,9 @@ class HeadlessHubDaemon:
             "error": "",
         }
 
-    def _probe_band_accounts(
+    def _probe_band_accounts_uncached(
         self,
         runtime: Any,
-        *,
-        store_id: str = "",
     ) -> list[dict[str, Any]]:
         open_fn = getattr(runtime, "open_channel_login", None)
         slots = (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2"))
@@ -1348,6 +1363,170 @@ class HeadlessHubDaemon:
                 }
             )
         return accounts
+
+    def _probe_band_accounts(
+        self,
+        runtime: Any,
+        *,
+        store_id: str = "",
+        force_refresh: bool = False,
+        ttl_sec: float = 30.0,
+    ) -> list[dict[str, Any]]:
+        key = str(store_id or "").strip()
+        if not key or force_refresh:
+            fresh = self._probe_band_accounts_uncached(runtime)
+            if key:
+                with self._lock:
+                    self._band_probe_cache[key] = (time.monotonic(), [dict(a) for a in fresh])
+            return fresh
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._band_probe_cache.get(key)
+            if cached is not None:
+                age = now - cached[0]
+                if age < ttl_sec:
+                    return [dict(a) for a in cached[1]]
+                # Stale-while-revalidate: return stale immediately, refresh asynchronously
+                if key not in self._band_probe_refreshing:
+                    self._band_probe_refreshing.add(key)
+
+                    def _bg_probe() -> None:
+                        try:
+                            refreshed = self._probe_band_accounts_uncached(runtime)
+                            with self._lock:
+                                self._band_probe_cache[key] = (
+                                    time.monotonic(),
+                                    [dict(a) for a in refreshed],
+                                )
+                        except Exception as exc:
+                            logger.debug("Background band probe failed for %s: %s", key, exc)
+                        finally:
+                            with self._lock:
+                                self._band_probe_refreshing.discard(key)
+
+                    threading.Thread(
+                        target=_bg_probe,
+                        name=f"nnos-band-probe-{key}",
+                        daemon=True,
+                    ).start()
+                return [dict(a) for a in cached[1]]
+
+        # Cold start: probe once synchronously and populate cache
+        fresh = self._probe_band_accounts_uncached(runtime)
+        with self._lock:
+            self._band_probe_cache[key] = (time.monotonic(), [dict(a) for a in fresh])
+        return fresh
+
+    def _compute_media_inventory_counts(self, roots: list[Path]) -> dict[str, int]:
+        vault_files = 0
+        synced_files = 0
+        hub_fetched_files = 0
+        thumb_cache_files = 0
+        if roots:
+            vault_dir = roots[0] / "media_vault"
+            if vault_dir.is_dir():
+                try:
+                    vault_files = sum(1 for p in vault_dir.iterdir() if p.is_file())
+                except OSError:
+                    pass
+            synced_dir = roots[0] / "synced_media"
+            if synced_dir.is_dir():
+                try:
+                    synced_files = sum(1 for p in synced_dir.rglob("*") if p.is_file())
+                except OSError:
+                    pass
+            hub_dir = vault_dir / "hub_fetched"
+            if hub_dir.is_dir():
+                try:
+                    hub_fetched_files = sum(1 for p in hub_dir.iterdir() if p.is_file())
+                except OSError:
+                    pass
+            thumb_dir = roots[0] / ".thumb_cache"
+            if thumb_dir.is_dir():
+                try:
+                    thumb_cache_files = sum(1 for p in thumb_dir.iterdir() if p.is_file())
+                except OSError:
+                    pass
+        return {
+            "vault_files": vault_files,
+            "synced_files": synced_files,
+            "main_pc_vault_files": vault_files + synced_files,
+            "hub_fetched_files": hub_fetched_files,
+            "thumb_cache_files": thumb_cache_files,
+        }
+
+    def _invalidate_media_count_cache(self, store_id: str) -> None:
+        prefix = f"{store_id}:"
+        with self._lock:
+            dead = [k for k in self._media_count_cache if k.startswith(prefix)]
+            for k in dead:
+                self._media_count_cache.pop(k, None)
+
+    def _get_cached_media_inventory_counts(
+        self,
+        store_id: str,
+        roots: list[Path],
+        *,
+        ttl_sec: float = 90.0,
+    ) -> dict[str, int]:
+        key = f"{store_id}:{roots[0] if roots else ''}"
+        now = time.monotonic()
+        with self._lock:
+            cached = self._media_count_cache.get(key)
+            if cached is not None:
+                if (now - cached[0]) < ttl_sec:
+                    return dict(cached[1])
+                if key not in self._media_count_refreshing:
+                    self._media_count_refreshing.add(key)
+                    roots_copy = list(roots)
+
+                    def _bg_count() -> None:
+                        try:
+                            counts = self._compute_media_inventory_counts(roots_copy)
+                            with self._lock:
+                                self._media_count_cache[key] = (time.monotonic(), counts)
+                        except Exception as exc:
+                            logger.debug("Background media count failed for %s: %s", key, exc)
+                        finally:
+                            with self._lock:
+                                self._media_count_refreshing.discard(key)
+
+                    threading.Thread(
+                        target=_bg_count,
+                        name=f"nnos-media-count-{store_id}",
+                        daemon=True,
+                    ).start()
+                return dict(cached[1])
+
+        counts = self._compute_media_inventory_counts(roots)
+        with self._lock:
+            self._media_count_cache[key] = (time.monotonic(), counts)
+        return dict(counts)
+
+    def get_build_id(self) -> str:
+        """Return short git commit SHA for client cache/version mismatch detection."""
+        if self._cached_build_id is not None:
+            return self._cached_build_id
+        build_id = "dev"
+        try:
+            import subprocess as _subprocess
+
+            repo_root = Path(__file__).resolve().parents[3]
+            res = _subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                build_id = res.stdout.strip()
+        except Exception:
+            pass
+        self._cached_build_id = build_id
+        return build_id
 
     def get_band_scan_status(self, store_id: str) -> dict[str, Any]:
         """Return current or last Band scan job status for ``store_id``."""
@@ -2588,29 +2767,20 @@ class HeadlessHubDaemon:
 
         band_accounts = self._probe_band_accounts(runtime, store_id=store_id)
 
-        # Media vault inventory + live serving telemetry
+        # Media vault inventory + live serving telemetry (90s SWR cached — zero rglob on hot path)
         roots = self._resolve_media_roots(runtime)
-        main_pc_vault_files = 0
-        hub_fetched_files = 0
-        if roots:
-            vault_dir = roots[0] / "media_vault"
-            if vault_dir.is_dir():
-                try:
-                    main_pc_vault_files += sum(1 for p in vault_dir.iterdir() if p.is_file())
-                except OSError:
-                    pass
-            synced_dir = roots[0] / "synced_media"
-            if synced_dir.is_dir():
-                try:
-                    main_pc_vault_files += sum(1 for p in synced_dir.rglob("*") if p.is_file())
-                except OSError:
-                    pass
-            hub_dir = vault_dir / "hub_fetched"
-            if hub_dir.is_dir():
-                try:
-                    hub_fetched_files = sum(1 for p in hub_dir.iterdir() if p.is_file())
-                except OSError:
-                    pass
+        mt_peek = self._ensure_media_telemetry(store_id)
+        inv_counts = self._get_cached_media_inventory_counts(store_id, roots)
+        main_pc_vault_files = int(inv_counts.get("main_pc_vault_files") or 0)
+        hub_fetched_files = int(inv_counts.get("hub_fetched_files") or 0)
+        if (
+            (main_pc_vault_files == 0 and int(mt_peek.get("main_pc_served") or 0) > 0)
+            or (hub_fetched_files == 0 and int(mt_peek.get("hub_fetched_served") or 0) > 0)
+        ):
+            self._invalidate_media_count_cache(store_id)
+            inv_counts = self._get_cached_media_inventory_counts(store_id, roots)
+            main_pc_vault_files = int(inv_counts.get("main_pc_vault_files") or 0)
+            hub_fetched_files = int(inv_counts.get("hub_fetched_files") or 0)
 
         mt = dict(self._ensure_media_telemetry(store_id))
         active_fetches = int(mt.get("active_fetches") or 0)
@@ -2708,26 +2878,9 @@ class HeadlessHubDaemon:
             roots = self._resolve_media_roots(rt)
             if roots and primary_root is None:
                 primary_root = roots[0]
-            vault_cnt = 0
-            for root in roots:
-                vdir = root / "media_vault"
-                if vdir.is_dir():
-                    try:
-                        vault_cnt = sum(1 for p in vdir.iterdir() if p.is_file())
-                    except OSError:
-                        vault_cnt = 0
-                    break
-            store_media[sid] = vault_cnt
-            if roots:
-                tdir = roots[0] / ".thumb_cache"
-                if tdir.is_dir():
-                    try:
-                        thumb_cache_count += sum(1 for p in tdir.iterdir() if p.is_file())
-                    except OSError as exc:
-                        logger.debug(
-                            "Ignored %s in get_hub_diagnostics: %s",
-                            type(exc).__name__, exc,
-                        )
+            inv_counts = self._get_cached_media_inventory_counts(sid, roots)
+            store_media[sid] = int(inv_counts.get("vault_files") or 0)
+            thumb_cache_count += int(inv_counts.get("thumb_cache_files") or 0)
         disk_free_gb = 0.0
         disk_total_gb = 0.0
         try:
