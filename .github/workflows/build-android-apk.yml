@@ -11,6 +11,11 @@ on:
         options:
           - "/pickup"
           - "/admin"
+      version_name:
+        description: "앱 버전 표시 (예: 1.1.0)"
+        required: false
+        default: "1.1.0"
+        type: string
 
 jobs:
   build-apk:
@@ -56,8 +61,11 @@ jobs:
           fi
           echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android/app/google-services.json
 
-      - name: Patch AndroidManifest (FCM channel + 99 icons) and sync
+      - name: Patch AndroidManifest, MainActivity channel, versionCode, and 99 icons
         working-directory: mobile/android-app
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: ${{ inputs.version_name || '1.1.0' }}
         run: |
           node scripts/patch-android-manifest.mjs
           npx cap sync android

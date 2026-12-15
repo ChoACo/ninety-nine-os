@@ -514,7 +514,25 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     if (pushEnableBtn) pushEnableBtn.disabled = true;
     setPushHint("이 기기의 푸시 알림을 등록하는 중...");
     try {
-      if (isCapacitorNative() && getNativePushPlugin()) {
+      if (isCapacitorNative() && window.Capacitor?.Plugins?.App) {
+    window.Capacitor.Plugins.App.addListener?.("backButton", ({ canGoBack }) => {
+      const openOverlay = document.querySelector(".auth-overlay.open, #nnosQrScannerModal, #nnosPushOnboardModal");
+      if (openOverlay) {
+        const closeBtn = openOverlay.querySelector("#notifCloseBtn, #qrCloseBtn, #qrScanCloseBtn, #pushOnboardDenyBtn");
+        if (closeBtn) {
+          closeBtn.click();
+          return;
+        }
+      }
+      if (canGoBack) {
+        window.history.back();
+      } else {
+        window.Capacitor.Plugins.App.minimizeApp?.();
+      }
+    });
+  }
+
+  if (isCapacitorNative() && getNativePushPlugin()) {
         const plugin = await ensureNativePushChannelAndListeners();
         const permRes = await plugin.requestPermissions();
         if (permRes?.receive !== "granted") {

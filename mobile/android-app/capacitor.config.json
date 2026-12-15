@@ -2,6 +2,11 @@
   "appId": "store.ninetynine.os",
   "appName": "99 OS",
   "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
   "server": {
     "url": "https://os.ninety-nine-vintage.store/pickup",
     "cleartext": false,
@@ -12,6 +17,17 @@
   "plugins": {
     "PushNotifications": {
       "presentationOptions": ["badge", "sound", "alert"]
+    },
+    "SplashScreen": {
+      "launchShowDuration": 600,
+      "launchAutoHide": true,
+      "backgroundColor": "#111318",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "DARK",
+      "backgroundColor": "#111318"
     }
   }
 }

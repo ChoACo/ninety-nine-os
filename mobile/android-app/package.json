@@ -1,8 +1,8 @@
 {
   "name": "ninety-nine-os-android",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Ninety-Nine OS Android Native Wrapper with FCM High-Priority Popup Push",
+  "description": "Ninety-Nine OS Future-Proof Android Native App (FCM Popup Push, Camera, Haptics, Share, App Lifecycle)",
   "scripts": {
     "cap:add": "npx cap add android",
     "cap:sync": "npx cap sync android",
@@ -10,8 +10,15 @@
   },
   "dependencies": {
     "@capacitor/android": "^6.1.2",
+    "@capacitor/app": "^6.0.1",
+    "@capacitor/clipboard": "^6.0.1",
     "@capacitor/core": "^6.1.2",
-    "@capacitor/push-notifications": "^6.0.3"
+    "@capacitor/haptics": "^6.0.1",
+    "@capacitor/network": "^6.0.1",
+    "@capacitor/push-notifications": "^6.0.3",
+    "@capacitor/share": "^6.0.1",
+    "@capacitor/splash-screen": "^6.0.2",
+    "@capacitor/status-bar": "^6.0.1"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.1.2"
