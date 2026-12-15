@@ -222,10 +222,14 @@ def _strip_hidden_comment_nodes(root: Any) -> None:
         "style",
         '[aria-hidden="true"]',
     ):
-        for el in root.select(sel):
-            el.decompose()
+        for el in list(root.select(sel)):
+            if getattr(el, "attrs", None) is not None:
+                el.decompose()
     for el in list(root.find_all(style=True)):
-        if _DISPLAY_NONE_RE.search(str(el.get("style") or "")):
+        attrs = getattr(el, "attrs", None)
+        if not isinstance(attrs, dict):
+            continue
+        if _DISPLAY_NONE_RE.search(str(attrs.get("style") or "")):
             el.decompose()
 
 

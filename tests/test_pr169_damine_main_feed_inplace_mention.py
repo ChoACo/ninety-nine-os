@@ -178,3 +178,24 @@ def test_parse_comments_strips_gSrOnly_and_display_none_from_live_band_dom():
     assert winner["buyer_nickname"] == "다미네_2 ~ 문의X"
     assert winner["winning_price_krw"] == 6000
     assert winner["amount_token"] == "6"
+
+
+def test_parse_comments_handles_nested_display_none_without_none_attrs_error():
+    from nnos.channels.band.shell_band.band_winner_mention import (
+        parse_comments_from_comment_view_html,
+    )
+
+    nested_html = """
+    <div data-viewname="DCommentListCollectionView">
+      <div data-viewname="DCommentView">
+        <div style="display: none;">
+          <span style="color: red;">숨김 중첩 텍스트</span>
+        </div>
+        <button>다미네_2 ~ 문의X</button>
+        <p>6</p>
+        <time>3분 전</time>
+      </div>
+    </div>
+    """
+    comments = parse_comments_from_comment_view_html(nested_html)
+    assert [(c.author, c.body) for c in comments] == [("다미네_2 ~ 문의X", "6")]

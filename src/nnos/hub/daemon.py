@@ -1574,7 +1574,7 @@ class HeadlessHubDaemon:
                         let cardUrl = '';
                         for (let i = 0; i < cards.length; i++) {
                             const card = cards[i];
-                            const txt = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                            const txt = (card.innerText || '').replace(/\\s+/g, ' ').trim();
                             if (samples.length < 5 && txt) samples.push(txt.slice(0, 100));
                             if (matchedIndex === -1 && (!q || txt.toLowerCase().includes(q))) {
                                 card.setAttribute('data-nnos-target-card', '1');
