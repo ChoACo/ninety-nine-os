@@ -1,7 +1,9 @@
-param(
+﻿param(
     [string]$RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
     [string]$DataRoot = "C:\OS\data",
+    [string]$BindHost = "0.0.0.0",
     [int]$Port = 8799,
+    [string]$BackupMirrorDir = "",
     [switch]$RegisterStartupTask
 )
 
@@ -24,13 +26,15 @@ New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path $DataRoot -Pare
 
 if ($RegisterStartupTask) {
     $Launcher = Join-Path $RepoDir "scripts\start_headless_hub.ps1"
-    $Action = New-ScheduledTaskAction `
-        -Execute "powershell.exe" `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Launcher`" -DataRoot `"$DataRoot`" -Port $Port"
+    $TaskArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Launcher`" -DataRoot `"$DataRoot`" -BindHost `"$BindHost`" -Port $Port"
+    if ($BackupMirrorDir) {
+        $TaskArgs += " -BackupMirrorDir `"$BackupMirrorDir`""
+    }
+    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $TaskArgs
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
     $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName "NinetyNineOS_24x7_Hub" -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-    Write-Host "Registered Windows Startup Task: NinetyNineOS_24x7_Hub" -ForegroundColor Green
+    Write-Host "Registered Windows Startup Task: NinetyNineOS_24x7_Hub (BindHost=$BindHost, BackupMirrorDir=$BackupMirrorDir)" -ForegroundColor Green
 }
 
 Write-Host "Laptop 24/7 Hub installation complete!" -ForegroundColor Green

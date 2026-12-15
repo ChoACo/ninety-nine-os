@@ -6,6 +6,7 @@ import hashlib
 import io
 import mimetypes
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
@@ -172,9 +173,64 @@ def clear_media_cache() -> None:
         _THUMB_CACHE.clear()
 
 
+
+def prune_disk_thumb_cache(
+    cache_dir: Path,
+    *,
+    max_files: int = 5000,
+    max_bytes: int = 500 * 1024 * 1024,
+) -> dict[str, int]:
+    """Enforce bounded disk usage on ``.thumb_cache`` by evicting oldest thumbnails first."""
+    target = Path(cache_dir)
+    if not target.is_dir():
+        return {"removed_files": 0, "remaining_files": 0, "remaining_bytes": 0}
+
+    now = time.time()
+    entries: list[tuple[float, int, Path]] = []
+    removed = 0
+    for child in target.iterdir():
+        try:
+            if not child.is_file():
+                continue
+            st = child.stat()
+            if child.suffix.lower() == ".tmp" and (now - st.st_mtime) > 300.0:
+                child.unlink(missing_ok=True)
+                removed += 1
+                continue
+            entries.append((st.st_mtime, st.st_size, child))
+        except OSError:
+            continue
+
+    total_files = len(entries)
+    total_bytes = sum(sz for _, sz, _ in entries)
+    cap_files = max(1, int(max_files))
+    cap_bytes = max(1024, int(max_bytes))
+
+    if total_files > cap_files or total_bytes > cap_bytes:
+        target_files = max(1, int(cap_files * 0.9))
+        target_bytes = max(1024, int(cap_bytes * 0.9))
+        entries.sort(key=lambda item: item[0])
+        for _mtime, sz, fpath in entries:
+            if total_files <= target_files and total_bytes <= target_bytes:
+                break
+            try:
+                fpath.unlink(missing_ok=True)
+                removed += 1
+                total_files -= 1
+                total_bytes = max(0, total_bytes - sz)
+            except OSError:
+                continue
+
+    return {
+        "removed_files": removed,
+        "remaining_files": total_files,
+        "remaining_bytes": total_bytes,
+    }
+
 __all__ = [
     "ALLOWED_IMAGE_EXTENSIONS",
     "clear_media_cache",
+    "prune_disk_thumb_cache",
     "render_media_bytes",
     "resolve_safe_media_path",
 ]

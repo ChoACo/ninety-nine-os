@@ -1,13 +1,16 @@
-"""CLI entry point for the Ninety-Nine OS 24/7 Headless Hub (Zero-Qt, v2.5 / PR-93)."""
+"""CLI entry point for the Ninety-Nine OS 24/7 Headless Hub (Zero-Qt, v2.5 / PR-93 / PR-107)."""
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import secrets
 import signal
+import sys
 import threading
 from collections.abc import Sequence
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,44 @@ from nnos.hub.self_update import run_hub_self_update
 
 DEFAULT_STORE_ID = "ninety_nine"
 _MOBILE_TOKEN_SECRET_KEY = "mobile_hub_api_token"
+logger = logging.getLogger("nnos.hub.cli")
+
+
+def _configure_hub_logging(master_storage: StorageConfig) -> Path:
+    """Attach a persistent RotatingFileHandler (10MB x 5) and stdout stream handler."""
+    log_dir = Path(master_storage.app_root) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "hub.log"
+    os.environ["NNOS_HUB_LOG_FILE"] = str(log_file)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    has_file = any(
+        isinstance(h, RotatingFileHandler)
+        and Path(getattr(h, "baseFilename", "")) == log_file.resolve()
+        for h in root_logger.handlers
+    )
+    if not has_file:
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(fmt)
+        root_logger.addHandler(file_handler)
+
+    if not any(
+        isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler)
+        for h in root_logger.handlers
+    ):
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(fmt)
+        root_logger.addHandler(stream_handler)
+
+    return log_file
 
 
 def parse_hub_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -48,6 +89,11 @@ def parse_hub_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--token",
         default=os.environ.get("NNOS_HUB_API_TOKEN", ""),
         help="Bearer API token (defaults to NNOS_HUB_API_TOKEN or saved SecureStore token)",
+    )
+    parser.add_argument(
+        "--backup-mirror-dir",
+        default=os.environ.get("NNOS_GDRIVE_BACKUP_DIR", ""),
+        help="Optional off-site/Google Drive backup mirror directory on the Hub PC",
     )
     return parser.parse_args(list(argv) if argv is not None else None)
 
@@ -120,6 +166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     master_storage = StorageConfig.load(app_root=Path(app_root_arg) if app_root_arg else None)
     master_storage.ensure_directories()
 
+    backup_mirror = str(getattr(args, "backup_mirror_dir", "") or "").strip()
+    if backup_mirror:
+        os.environ["NNOS_GDRIVE_BACKUP_DIR"] = backup_mirror
+
+    log_file = _configure_hub_logging(master_storage)
+
     profiles = _resolve_store_profiles(master_storage, store_ids)
     api_token = _resolve_api_token(str(args.token or ""), master_storage)
     runtimes = _build_headless_runtimes(master_storage, profiles)
@@ -128,9 +180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             store = SecureStore(default_secure_store_path(master_storage))
             store.set(_MOBILE_TOKEN_SECRET_KEY, new_token)
-            print("[Ninety-Nine OS Hub v2.5] Mobile Pairing Token rotated via remote API.")
+            logger.info("Mobile Pairing Token rotated via remote API.")
         except Exception as exc:
-            print(f"[Ninety-Nine OS Hub v2.5] Failed to persist rotated token: {exc}")
+            logger.error("Failed to persist rotated token: %s", exc)
 
     stop_event = threading.Event()
     repo_dir = Path(__file__).resolve().parents[3]
@@ -141,10 +193,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             force_restart=force_restart,
             on_restart=stop_event.set,
         )
-        print(
-            f"[Ninety-Nine OS Hub v2.5] Remote self-update: "
-            f"{res.get('before_commit')} -> {res.get('after_commit')} "
-            f"(updated={res.get('updated')}, restarting={res.get('restarting')})"
+        logger.info(
+            "Remote self-update: %s -> %s (updated=%s, verified=%s, restarting=%s)",
+            res.get("before_commit"),
+            res.get("after_commit"),
+            res.get("updated"),
+            res.get("verified"),
+            res.get("restarting"),
         )
         return res
 
@@ -169,15 +224,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     daemon.start()
     host, port = server.start()
-    print(
-        f"[Ninety-Nine OS Hub v2.5] Listening on http://{host}:{port} "
-        f"(stores={store_ids}, data_root={master_storage.app_root})"
+    logger.info(
+        "Ninety-Nine OS Hub v2.5 listening on http://%s:%s "
+        "(stores=%s, data_root=%s, log=%s, mirror=%s)",
+        host,
+        port,
+        store_ids,
+        master_storage.app_root,
+        log_file,
+        os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip() or "disabled",
     )
     print(f"[Ninety-Nine OS Hub v2.5] Mobile Pairing Token: {api_token}")
     try:
         while not stop_event.is_set():
             stop_event.wait(1.0)
     finally:
+        logger.info("Shutting down Headless Hub cleanly...")
         server.stop()
         daemon.stop()
         for rt in runtimes.values():
@@ -193,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "DEFAULT_STORE_ID",
     "_build_headless_runtimes",
+    "_configure_hub_logging",
     "_resolve_api_token",
     "_resolve_store_profiles",
     "main",

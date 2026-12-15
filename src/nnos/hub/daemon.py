@@ -21,6 +21,7 @@ from nnos.domain.enums import ChannelCode
 from nnos.hub.event_bus import HubEventBus
 from nnos.hub.media_proxy import (
     ALLOWED_IMAGE_EXTENSIONS,
+    prune_disk_thumb_cache,
     render_media_bytes,
     resolve_safe_media_path,
 )
@@ -1341,6 +1342,7 @@ class HeadlessHubDaemon:
             "disk_total_gb": disk_total_gb,
             "media_vault_counts": store_media,
             "thumb_cache_count": thumb_cache_count,
+            "backup_mirror_dir": os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip(),
             "captured_at": kst_now().isoformat(timespec="seconds"),
         }
 
@@ -1444,11 +1446,26 @@ class HeadlessHubDaemon:
                     except OSError as exc:
                         logger.warning("Google Drive backup mirror failed (%s): %s", sid, exc)
 
+                wal_checkpoint_ok = False
+                try:
+                    cp_conn = sqlite3.connect(str(db_path), timeout=10.0)
+                    try:
+                        cp_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        wal_checkpoint_ok = True
+                    finally:
+                        cp_conn.close()
+                except Exception as cp_exc:
+                    logger.debug("SQLite WAL checkpoint skipped (%s): %s", sid, cp_exc)
+
+                thumb_prune = prune_disk_thumb_cache(base_root / ".thumb_cache")
+
                 results[sid] = {
                     "ok": True,
                     "path": str(dest_file),
                     "size_mb": round(dest_file.stat().st_size / (1024 * 1024), 2),
                     "mirrored_to": mirrored_to,
+                    "wal_checkpoint_ok": wal_checkpoint_ok,
+                    "thumb_cache_pruned": thumb_prune.get("removed_files", 0),
                 }
             except Exception as exc:
                 results[sid] = {"ok": False, "error": str(exc)}
@@ -1463,5 +1480,37 @@ class HeadlessHubDaemon:
         self._event_bus.publish("hub_backup_completed", "all", payload)
         return payload
 
+
+    def get_hub_logs_tail(self, *, lines: int = 120) -> dict[str, Any]:
+        """Return the last ``lines`` lines of the persistent rotating hub log file."""
+        limit = max(1, min(500, int(lines)))
+        candidates: list[Path] = []
+        env_log = os.environ.get("NNOS_HUB_LOG_FILE", "").strip()
+        if env_log:
+            candidates.append(Path(env_log))
+        with self._lock:
+            runtimes_copy = dict(self._runtimes)
+        for rt in runtimes_copy.values():
+            roots = self._resolve_media_roots(rt)
+            if roots:
+                candidates.append(roots[0] / "logs" / "hub.log")
+                break
+        candidates.append(Path.cwd() / "logs" / "hub.log")
+
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    text = cand.read_text(encoding="utf-8", errors="replace")
+                    all_lines = text.splitlines()
+                    tail = all_lines[-limit:]
+                    return {
+                        "ok": True,
+                        "log_file": str(cand),
+                        "total_lines": len(all_lines),
+                        "lines": tail,
+                    }
+                except OSError as exc:
+                    return {"ok": False, "log_file": str(cand), "error": str(exc), "lines": []}
+        return {"ok": True, "log_file": "", "total_lines": 0, "lines": []}
 
 __all__ = ["HeadlessHubDaemon"]

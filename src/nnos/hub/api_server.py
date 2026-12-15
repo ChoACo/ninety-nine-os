@@ -8,6 +8,7 @@ import queue
 import secrets
 import socket
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -16,6 +17,72 @@ from urllib.parse import parse_qs, unquote, urlparse
 from nnos.domain.entities import kst_now
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
+
+MAX_DEFAULT_JSON_BODY_BYTES = 2 * 1024 * 1024
+MAX_MEDIA_UPLOAD_BODY_BYTES = 24 * 1024 * 1024
+DEFAULT_MAX_SSE_CLIENTS = 32
+DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds the endpoint byte cap."""
+
+
+class _AuthRateLimiter:
+    """Thread-safe per-IP sliding-window rate limiter for failed Bearer auth attempts."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 15,
+        window_sec: float = 60.0,
+        block_sec: float = 120.0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_failures = max(1, int(max_failures))
+        self._window_sec = max(1.0, float(window_sec))
+        self._block_sec = max(1.0, float(block_sec))
+        self._failures: dict[str, list[float]] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    def check_blocked(self, client_ip: str) -> float:
+        """Return remaining block seconds (0.0 if not blocked)."""
+        now = time.monotonic()
+        with self._lock:
+            until = self._blocked_until.get(client_ip, 0.0)
+            if until > now:
+                return round(until - now, 1)
+            if client_ip in self._blocked_until:
+                self._blocked_until.pop(client_ip, None)
+            return 0.0
+
+    def record_failure(self, client_ip: str) -> float:
+        """Record an auth failure and return block duration if threshold was crossed."""
+        now = time.monotonic()
+        cutoff = now - self._window_sec
+        with self._lock:
+            # Periodic bound cleanup if many distinct IPs hit the public tunnel
+            if len(self._failures) > 2048:
+                stale = [
+                    ip
+                    for ip, ts_list in self._failures.items()
+                    if not ts_list or ts_list[-1] < cutoff
+                ]
+                for ip in stale:
+                    self._failures.pop(ip, None)
+            history = [t for t in self._failures.get(client_ip, []) if t >= cutoff]
+            history.append(now)
+            self._failures[client_ip] = history
+            if len(history) >= self._max_failures:
+                self._blocked_until[client_ip] = now + self._block_sec
+                self._failures.pop(client_ip, None)
+                return self._block_sec
+            return 0.0
+
+    def record_success(self, client_ip: str) -> None:
+        with self._lock:
+            self._failures.pop(client_ip, None)
+            self._blocked_until.pop(client_ip, None)
 
 
 def detect_lan_ipv4() -> str:
@@ -44,6 +111,10 @@ class HubApiServer:
         api_token: str = "",
         on_token_rotated: Callable[[str], None] | None = None,
         on_self_update: Callable[[bool], dict[str, Any]] | None = None,
+        max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS,
+        auth_max_failures: int = 15,
+        auth_window_sec: float = 60.0,
+        auth_block_sec: float = 120.0,
     ) -> None:
         self._daemon = daemon
         self._host = host
@@ -52,6 +123,15 @@ class HubApiServer:
         self._api_token = api_token.strip()
         self._on_token_rotated = on_token_rotated
         self._on_self_update = on_self_update
+        self._max_sse_clients = max(1, int(max_sse_clients))
+        self._sse_lock = threading.Lock()
+        self._active_sse_clients = 0
+        self._shutdown_event = threading.Event()
+        self._auth_limiter = _AuthRateLimiter(
+            max_failures=auth_max_failures,
+            window_sec=auth_window_sec,
+            block_sec=auth_block_sec,
+        )
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -99,6 +179,7 @@ class HubApiServer:
     def start(self) -> tuple[str, int]:
         if self._httpd is not None:
             return self.server_address
+        self._shutdown_event.clear()
 
         daemon = self._daemon
         server_ref = self
@@ -109,19 +190,57 @@ class HubApiServer:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
+            def setup(self) -> None:
+                super().setup()
+                try:
+                    self.request.settimeout(DEFAULT_REQUEST_TIMEOUT_SEC)
+                except OSError:
+                    pass
+
             def handle_one_request(self) -> None:
                 try:
                     super().handle_one_request()
-                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                except (
+                    ConnectionAbortedError,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    TimeoutError,
+                ):
                     self.close_connection = True
 
-            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            def _send_security_headers(self) -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+
+            def _client_ip(self) -> str:
+                cf_ip = str(self.headers.get("CF-Connecting-IP", "") or "").strip()
+                if cf_ip:
+                    return cf_ip
+                xff = str(self.headers.get("X-Forwarded-For", "") or "").strip()
+                if xff:
+                    return xff.split(",", 1)[0].strip() or "unknown"
+                if self.client_address:
+                    return str(self.client_address[0] or "unknown")
+                return "unknown"
+
+            def _send_json(
+                self,
+                status: int,
+                body: dict[str, Any],
+                *,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self._send_security_headers()
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -129,6 +248,18 @@ class HubApiServer:
                 expected_token = server_ref.api_token
                 if not expected_token:
                     return True
+                client_ip = self._client_ip()
+                retry_after = server_ref._auth_limiter.check_blocked(client_ip)
+                if retry_after > 0:
+                    self._send_json(
+                        429,
+                        {
+                            "error": "Too many failed authentication attempts",
+                            "retry_after_sec": retry_after,
+                        },
+                        extra_headers={"Retry-After": str(max(1, int(retry_after)))},
+                    )
+                    return False
                 header = self.headers.get("Authorization", "")
                 provided = ""
                 if header.startswith("Bearer "):
@@ -140,17 +271,49 @@ class HubApiServer:
                     if token_vals:
                         provided = str(token_vals[0] or "").strip()
                 if not provided:
-                    self._send_json(401, {"error": "Unauthorized"})
+                    blocked = server_ref._auth_limiter.record_failure(client_ip)
+                    if blocked > 0:
+                        self._send_json(
+                            429,
+                            {
+                                "error": "Too many failed authentication attempts",
+                                "retry_after_sec": blocked,
+                            },
+                            extra_headers={"Retry-After": str(max(1, int(blocked)))},
+                        )
+                    else:
+                        self._send_json(401, {"error": "Unauthorized"})
                     return False
                 if not hmac.compare_digest(provided, expected_token):
-                    self._send_json(401, {"error": "Invalid bearer token"})
+                    blocked = server_ref._auth_limiter.record_failure(client_ip)
+                    if blocked > 0:
+                        self._send_json(
+                            429,
+                            {
+                                "error": "Too many failed authentication attempts",
+                                "retry_after_sec": blocked,
+                            },
+                            extra_headers={"Retry-After": str(max(1, int(blocked)))},
+                        )
+                    else:
+                        self._send_json(401, {"error": "Invalid bearer token"})
                     return False
+                server_ref._auth_limiter.record_success(client_ip)
                 return True
 
-            def _read_json_body(self) -> dict[str, Any]:
-                raw_len = int(self.headers.get("Content-Length", "0") or "0")
+            def _read_json_body(
+                self,
+                *,
+                max_bytes: int = MAX_DEFAULT_JSON_BODY_BYTES,
+            ) -> dict[str, Any]:
+                raw_len_hdr = self.headers.get("Content-Length", "0") or "0"
+                raw_len = int(raw_len_hdr)
                 if raw_len <= 0:
                     return {}
+                if raw_len > max_bytes:
+                    raise _PayloadTooLargeError(
+                        f"Request body {raw_len} bytes exceeds limit of {max_bytes} bytes"
+                    )
                 raw = self.rfile.read(raw_len)
                 parsed = json.loads(raw.decode("utf-8"))
                 return parsed if isinstance(parsed, dict) else {}
@@ -176,6 +339,7 @@ class HubApiServer:
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(raw_bytes)))
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self._send_security_headers()
                     self.end_headers()
                     self.wfile.write(raw_bytes)
                     return
@@ -186,6 +350,14 @@ class HubApiServer:
                     return
                 if path == "/api/hub/diagnostics":
                     self._send_json(200, daemon.get_hub_diagnostics())
+                    return
+                if path == "/api/hub/logs/tail":
+                    qs = parse_qs(parsed.query)
+                    try:
+                        lines = int((qs.get("lines") or ["120"])[0])
+                    except ValueError:
+                        lines = 120
+                    self._send_json(200, daemon.get_hub_logs_tail(lines=lines))
                     return
                 if path == "/api/events":
                     self._stream_sse()
@@ -267,6 +439,7 @@ class HubApiServer:
                     self.send_header("Content-Length", str(len(raw_bytes)))
                     self.send_header("Cache-Control", "private, max-age=300")
                     self.send_header("Access-Control-Allow-Origin", "*")
+                    self._send_security_headers()
                     self.end_headers()
                     self.wfile.write(raw_bytes)
                     return
@@ -358,8 +531,22 @@ class HubApiServer:
                     return
                 path = urlparse(self.path).path.rstrip("/")
                 parts = [p for p in path.split("/") if p]
+                is_media_upload = (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "media"]
+                )
+                max_body = (
+                    MAX_MEDIA_UPLOAD_BODY_BYTES
+                    if is_media_upload
+                    else MAX_DEFAULT_JSON_BODY_BYTES
+                )
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(max_bytes=max_body)
+                except _PayloadTooLargeError as exc:
+                    self.close_connection = True
+                    self._send_json(413, {"error": str(exc), "max_bytes": max_body})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
                     return
@@ -620,27 +807,47 @@ class HubApiServer:
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
             def _stream_sse(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache, no-transform")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Connection", "keep-alive")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
+                with server_ref._sse_lock:
+                    if server_ref._active_sse_clients >= server_ref._max_sse_clients:
+                        self._send_json(
+                            503,
+                            {
+                                "error": "Too many active SSE streams",
+                                "max_sse_clients": server_ref._max_sse_clients,
+                            },
+                        )
+                        return
+                    server_ref._active_sse_clients += 1
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self._send_security_headers()
+                    self.end_headers()
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
+                    last_keepalive = time.monotonic()
                     with daemon.event_bus.subscribe() as sub_q:
-                        while True:
+                        while not server_ref._shutdown_event.is_set():
                             try:
-                                ev = sub_q.get(timeout=15.0)
+                                ev = sub_q.get(timeout=1.0)
                                 self.wfile.write(ev.to_sse_frame())
                                 self.wfile.flush()
+                                last_keepalive = time.monotonic()
                             except queue.Empty:
-                                self.wfile.write(b": keepalive\n\n")
-                                self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
+                                now = time.monotonic()
+                                if (now - last_keepalive) >= 15.0:
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                    last_keepalive = now
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     return
+                finally:
+                    with server_ref._sse_lock:
+                        server_ref._active_sse_clients = max(0, server_ref._active_sse_clients - 1)
 
         self._httpd = ThreadingHTTPServer((self._host, self._port), _Handler)
         self._httpd.daemon_threads = True
@@ -653,6 +860,7 @@ class HubApiServer:
         return self.server_address
 
     def stop(self) -> None:
+        self._shutdown_event.set()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
