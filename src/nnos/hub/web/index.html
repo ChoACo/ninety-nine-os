@@ -625,6 +625,14 @@
         <tbody id="dailySalesBody"></tbody>
       </table>
     </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <span class="card-title">24시간 노트북 허브 상태</span>
+        <button id="hubChromeCleanupBtn" class="btn btn-sm">전용 크롬 정리</button>
+      </div>
+      <div id="hubDiagText" style="font-size:12px;color:var(--muted);line-height:1.6;">상태 조회 중...</div>
+    </section>
   </main>
 
   <!-- TAB 2: 매장 픽업 · 판매완료 (PR-90) -->
@@ -927,6 +935,7 @@
       $("monthLabel").textContent = `${mc.month || ""}월 통합 매출`;
       $("capturedAt").textContent = (mc.captured_at || "").slice(11, 19) || "--:--";
       $("combinedRevenue").textContent = fmtKrw(mc.combined_month_revenue_krw);
+      loadHubDiagnostics().catch(() => {});
 
       const ops = mc.ops_health || {};
       $("opsNeedHide").textContent = ops.need_hide_count || 0;
@@ -1557,13 +1566,72 @@
       if (Math.abs(dx) > 40) stepLightbox(dx < 0 ? 1 : -1);
     }, { passive: true });
 
+    // ---- Hub Diagnostics & Active Tab Refresh ----
+    function refreshActiveView() {
+      if (activeTab === "pickup") loadPickupData().catch(() => {});
+      else if (activeTab === "band") loadBandData().catch(() => {});
+      else if (activeTab === "rotation") loadRotationData().catch(() => {});
+      else {
+        loadStoreData().catch(() => {});
+        loadHubDiagnostics().catch(() => {});
+      }
+    }
+
+    async function loadHubDiagnostics() {
+      const box = $("hubDiagText");
+      if (!box) return;
+      try {
+        const d = await apiFetch("/api/hub/diagnostics");
+        const upMin = Math.floor((Number(d.uptime_sec) || 0) / 60);
+        const upStr = upMin >= 60 ? `${Math.floor(upMin / 60)}시간 ${upMin % 60}분` : `${upMin}분`;
+        const vaults = d.media_vault_counts || {};
+        const vaultStr = Object.entries(vaults)
+          .map(([k, v]) => `${k === "damine" ? "다미네" : "나인티나인"} ${Number(v || 0).toLocaleString()}장`)
+          .join(" · ");
+        box.textContent =
+          `가동 ${upStr} · 여유 공간 ${d.disk_free_gb ?? "-"}GB / ${d.disk_total_gb ?? "-"}GB` +
+          ` · 썸네일 캐시 ${Number(d.thumb_cache_count || 0).toLocaleString()}건` +
+          (vaultStr ? ` · 동기화 사진: ${vaultStr}` : "");
+      } catch (_e) {
+        box.textContent = "허브 상태 조회 대기 중...";
+      }
+    }
+
+    if ($("hubChromeCleanupBtn")) {
+      $("hubChromeCleanupBtn").onclick = async () => {
+        const btn = $("hubChromeCleanupBtn");
+        btn.disabled = true;
+        btn.textContent = "정리 중...";
+        try {
+          const res = await apiFetch("/api/hub/chrome/cleanup", { method: "POST", body: "{}" });
+          const n = Number(res.closed_sessions || 0);
+          toast(n > 0 ? `전용 크롬 ${n}개 세션 정리 완료` : "실행 중인 전용 크롬 세션이 없습니다");
+        } catch (err) {
+          toast(`크롬 정리 실패: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "전용 크롬 정리";
+        }
+      };
+    }
+
     // ---- SSE Live Sync ----
+    let sseWasDisconnected = false;
     function connectSse() {
       if (sseSource) { sseSource.close(); sseSource = null; }
       const url = apiToken ? `/api/events?token=${encodeURIComponent(apiToken)}` : "/api/events";
       sseSource = new EventSource(url);
-      sseSource.onopen = () => { $("sseDot").className = "dot live"; };
-      sseSource.onerror = () => { $("sseDot").className = "dot err"; };
+      sseSource.onopen = () => {
+        $("sseDot").className = "dot live";
+        if (sseWasDisconnected) {
+          sseWasDisconnected = false;
+          refreshActiveView();
+        }
+      };
+      sseSource.onerror = () => {
+        $("sseDot").className = "dot err";
+        sseWasDisconnected = true;
+      };
       ["clockwork_finished", "ledger_changed", "exception_resolved", "clockwork_state_changed", "sale_confirmed"].forEach((ev) => {
         sseSource.addEventListener(ev, () => {
           if (activeTab === "control") loadStoreData().catch(() => {});
@@ -1768,6 +1836,12 @@
     };
 
     bootstrap();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && apiToken) {
+        if (!sseSource || sseSource.readyState === 2) connectSse();
+        refreshActiveView();
+      }
+    });
   </script>
 </body>
 </html>

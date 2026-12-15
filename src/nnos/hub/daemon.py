@@ -6,6 +6,7 @@ import base64
 import hashlib
 import logging
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -732,7 +733,8 @@ class HeadlessHubDaemon:
                 [str(r) for r in allowed_roots],
             )
             raise FileNotFoundError(f"Media file not accessible: {norm_kind}/{entity_id}/{index}")
-        return render_media_bytes(safe_path, size=size)
+        thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
+        return render_media_bytes(safe_path, size=size, cache_dir=thumb_cache)
 
 
     def _default_band_scan_job(self, store_id: str) -> dict[str, Any]:
@@ -1290,3 +1292,81 @@ class HeadlessHubDaemon:
 
 
 __all__ = ["HeadlessHubDaemon"]
+
+    def get_hub_diagnostics(self) -> dict[str, Any]:
+        """Return lightweight 24/7 hub disk, uptime, and synced media_vault diagnostics."""
+        with self._lock:
+            runtimes_copy = dict(self._runtimes)
+        store_media: dict[str, int] = {}
+        thumb_cache_count = 0
+        primary_root: Path | None = None
+        for sid, rt in runtimes_copy.items():
+            roots = self._resolve_media_roots(rt)
+            if roots and primary_root is None:
+                primary_root = roots[0]
+            vault_cnt = 0
+            for root in roots:
+                vdir = root / "media_vault"
+                if vdir.is_dir():
+                    try:
+                        vault_cnt = sum(1 for p in vdir.iterdir() if p.is_file())
+                    except OSError:
+                        vault_cnt = 0
+                    break
+            store_media[sid] = vault_cnt
+            if roots:
+                tdir = roots[0] / ".thumb_cache"
+                if tdir.is_dir():
+                    try:
+                        thumb_cache_count += sum(1 for p in tdir.iterdir() if p.is_file())
+                    except OSError:
+                        pass
+        disk_free_gb = 0.0
+        disk_total_gb = 0.0
+        try:
+            usage = shutil.disk_usage(primary_root or Path.cwd())
+            disk_free_gb = round(usage.free / (1024**3), 1)
+            disk_total_gb = round(usage.total / (1024**3), 1)
+        except OSError:
+            pass
+        return {
+            "mode": self._mode,
+            "uptime_sec": self.uptime_sec,
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
+            "media_vault_counts": store_media,
+            "thumb_cache_count": thumb_cache_count,
+            "captured_at": kst_now().isoformat(timespec="seconds"),
+        }
+
+    def cleanup_stale_chrome(self) -> dict[str, Any]:
+        """Safely close dedicated Band Chrome sessions across all mounted stores."""
+        from nnos.channels.band.shell_band.band_accounts import BandAccounts
+
+        with self._lock:
+            runtimes_copy = dict(self._runtimes)
+        closed = 0
+        errors: list[str] = []
+        for sid, rt in runtimes_copy.items():
+            roots = self._resolve_media_roots(rt)
+            if not roots:
+                continue
+            band_root = roots[0] / "band"
+            if not band_root.is_dir():
+                continue
+            store_accounts = BandAccounts(band_root)
+            for account in store_accounts.load():
+                session = store_accounts.session(account)
+                try:
+                    if session.status().get("connected"):
+                        session.close()
+                        closed += 1
+                except Exception as exc:
+                    errors.append(f"{sid}:{account.id}: {exc}")
+        payload = {
+            "ok": len(errors) == 0,
+            "closed_sessions": closed,
+            "errors": errors,
+        }
+        self._event_bus.publish("hub_chrome_cleaned", "all", payload)
+        return payload

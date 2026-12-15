@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import mimetypes
 import threading
@@ -99,6 +100,7 @@ def render_media_bytes(
     *,
     size: str = "thumb",
     max_dim: int = 480,
+    cache_dir: Path | None = None,
 ) -> tuple[bytes, str]:
     """Return (image_bytes, content_type) for either 'thumb' (resized JPEG) or 'orig'."""
     norm_size = str(size or "thumb").strip().lower()
@@ -118,6 +120,24 @@ def render_media_bytes(
             _THUMB_CACHE.move_to_end(cache_key)
             return cached
 
+    disk_path: Path | None = None
+    if cache_dir is not None:
+        digest = hashlib.sha1(
+            f"{file_path}|{stat.st_mtime_ns}|{dim}".encode("utf-8", errors="ignore")
+        ).hexdigest()[:24]
+        disk_path = Path(cache_dir) / f"{digest}.jpg"
+        if disk_path.is_file():
+            try:
+                disk_result = (disk_path.read_bytes(), "image/jpeg")
+                with _CACHE_LOCK:
+                    _THUMB_CACHE[cache_key] = disk_result
+                    _THUMB_CACHE.move_to_end(cache_key)
+                    while len(_THUMB_CACHE) > _MAX_CACHE_ENTRIES:
+                        _THUMB_CACHE.popitem(last=False)
+                return disk_result
+            except OSError:
+                pass
+
     with Image.open(file_path) as img:
         img = ImageOps.exif_transpose(img)
         if img.mode not in ("RGB", "L"):
@@ -128,6 +148,15 @@ def render_media_bytes(
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=82, optimize=True)
         result = (buf.getvalue(), "image/jpeg")
+
+    if disk_path is not None:
+        try:
+            disk_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = disk_path.with_suffix(".tmp")
+            tmp_path.write_bytes(result[0])
+            tmp_path.replace(disk_path)
+        except OSError:
+            pass
 
     with _CACHE_LOCK:
         _THUMB_CACHE[cache_key] = result

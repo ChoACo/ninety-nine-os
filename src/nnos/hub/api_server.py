@@ -184,6 +184,9 @@ class HubApiServer:
                 if path == "/api/stores":
                     self._send_json(200, {"stores": list(daemon.store_ids)})
                     return
+                if path == "/api/hub/diagnostics":
+                    self._send_json(200, daemon.get_hub_diagnostics())
+                    return
                 if path == "/api/events":
                     self._stream_sse()
                     return
@@ -588,6 +591,10 @@ class HubApiServer:
                         )
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
+                    return
+
+                if path == "/api/hub/chrome/cleanup":
+                    self._send_json(200, daemon.cleanup_stale_chrome())
                     return
 
                 if path == "/api/hub/self-update":
