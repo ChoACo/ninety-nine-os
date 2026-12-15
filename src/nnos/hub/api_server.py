@@ -1071,6 +1071,28 @@ class HubApiServer:
                 if (
                     len(parts) == 6
                     and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "winner-mention", "review-queue"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    include_resolved = str((qs.get("all") or [""])[0]).lower() in {"1", "true"}
+                    try:
+                        self._send_json(
+                            200,
+                            daemon.list_damine_winner_review_queue(
+                                store_id, include_resolved=include_resolved
+                            ),
+                        )
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["band", "scan", "status"]
                 ):
                     if not self._require_admin(principal):
@@ -1595,6 +1617,67 @@ class HubApiServer:
                         self._send_json(403, {"error": str(exc)})
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "winner-mention", "auto-close"]
+                ):
+                    store_id = unquote(parts[2])
+                    if not principal.is_admin:
+                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                        return
+                    try:
+                        result = daemon.run_damine_auto_close_winner_mentions(
+                            store_id,
+                            dry_run=bool(body.get("dry_run", False)),
+                            max_posts=int(body.get("max_posts") or 60),
+                        )
+                        self._send_json(200, result)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 8
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:6] == ["band", "winner-mention", "review-queue"]
+                    and parts[7] == "resolve"
+                ):
+                    store_id = unquote(parts[2])
+                    review_id = unquote(parts[6])
+                    if not principal.is_admin:
+                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                        return
+                    raw_price = body.get("winning_price_krw")
+                    try:
+                        price_val = (
+                            int(raw_price)
+                            if raw_price is not None and str(raw_price).strip() != ""
+                            else None
+                        )
+                        result = daemon.resolve_damine_winner_review_item(
+                            store_id,
+                            review_id,
+                            action=str(body.get("action") or "post"),
+                            buyer_nickname=str(body.get("buyer_nickname") or ""),
+                            winning_price_krw=price_val,
+                            dry_run=bool(body.get("dry_run", False)),
+                        )
+                        self._send_json(200, result)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
                     return

@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -18,12 +19,44 @@ DAMINE_MAIN_FEED_URL = "https://www.band.us/band/72376285/post"
 _THOUSAND_UNIT_BID_RE = re.compile(
     r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
 )
+_KST = timezone(timedelta(hours=9))
 _RELATIVE_TIME_TAIL_RE = re.compile(
-    r"(?:방금|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2}(?:\s*\d{1,2}:\d{2})?)"
+    r"(?:지금\s*막|방금(?:\s*전)?|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2}(?:\s*\d{1,2}:\d{2})?)"
 )
 _ROLE_BADGE_PREFIX_RE = re.compile(r"^(?:공동리더|리더|멤버)\s+")
 _CANCEL_WORDS: tuple[str, ...] = ("취소", "패스", "죄송")
 _DEFAULT_SELLER_PREFIXES: tuple[str, ...] = ("다미네",)
+_SIMPLE_BID_TOKENS: frozenset[str] = frozenset(
+    {
+        "ㄱ",
+        "ㄱㄱ",
+        "1",
+        "ㅈㅇ",
+        "저",
+        "저요",
+        "ㅁ",
+        "손",
+        "줄",
+        "줄요",
+        "줄서요",
+        "찜",
+        "ㅇ",
+        "ㅇㅇ",
+        "입찰",
+        "참여",
+    }
+)
+_SIMPLE_BID_STRIP_RE = re.compile(r"[\s!~.^❤️♡♥]+")
+_POST_PRICE_RE = re.compile(r"(?<!\d)([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
+_BAND_KOREAN_DATE_RE = re.compile(r"(20\d{2})년\s*(\d{1,2})월\s*(\d{1,2})일")
+_NOTICE_KEYWORDS: tuple[str, ...] = (
+    "마감했습니다",
+    "마감합니다",
+    "공지사항",
+    "입금안내",
+    "배송안내",
+    "당일 입금부탁",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +129,7 @@ def parse_damine_auction_bid_krw(body: str) -> int | None:
     m = _THOUSAND_UNIT_BID_RE.match(text)
     if m is not None:
         raw_num = float(m.group("num"))
-        if 1.0 <= raw_num <= 500.0:
+        if 2.0 <= raw_num <= 500.0:
             krw = int(round(raw_num * 1_000))
             if krw >= 1_000 and krw % 100 == 0:
                 return krw
@@ -119,20 +152,64 @@ def _is_seller_comment(
     return any(norm.startswith(prefix) for prefix in _DEFAULT_SELLER_PREFIXES)
 
 
+def is_simple_bid_comment(body: str) -> bool:
+    """Return True for non-numeric shorthand bid comments ('ㄱ', '1', 'ㅈㅇ', '저', 'ㅁ', etc.)."""
+    cleaned = _RELATIVE_TIME_TAIL_RE.sub(" ", str(body or "")).strip()
+    if not cleaned or any(word in cleaned for word in _CANCEL_WORDS):
+        return False
+    token = _SIMPLE_BID_STRIP_RE.sub("", cleaned)
+    return token in _SIMPLE_BID_TOKENS
+
+
+def parse_post_starting_price_krw(post_text: str, *, default_krw: int = 5_000) -> int:
+    """Extract Damine product starting price (e.g. '5,000') from post card text."""
+    for match in _POST_PRICE_RE.finditer(str(post_text or "")):
+        raw = int(match.group(1).replace(",", ""))
+        if 1_000 <= raw <= 500_000 and raw % 100 == 0:
+            return raw
+    return int(default_krw)
+
+
+def is_today_band_card_text(card_text: str, *, today_kst: date | None = None) -> bool:
+    """Return True if a BAND main-feed card's timestamp header belongs to today (KST)."""
+    target_day = today_kst or datetime.now(_KST).date()
+    head = " ".join(str(card_text or "").split())[:120]
+    m = _BAND_KOREAN_DATE_RE.search(head)
+    if m is not None:
+        try:
+            card_day = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return card_day == target_day
+        except ValueError:
+            return False
+    return bool(re.search(r"(?:지금\s*막|방금|\d+\s*(?:초|분|시간)\s*전)", head))
+
+
+def is_damine_notice_card_text(card_text: str) -> bool:
+    """Return True if a BAND card is a closing/shipping notice rather than a product post."""
+    head = " ".join(str(card_text or "").split())[:220]
+    return any(kw in head for kw in _NOTICE_KEYWORDS)
+
+
 def resolve_live_damine_winner(
     comments: Sequence[RawBandComment],
     *,
     seller_identities: Sequence[str] = (),
     allow_seller_bids: bool = False,
+    starting_price_krw: int = 5_000,
 ) -> dict[str, Any]:
-    """Resolve the highest valid bidder and detect whether the leader already posted a mention."""
+    """Resolve highest valid bidder, or flag ambiguous simple-bid posts for manual review."""
     seller_keys = {
         str(identity or "").strip().casefold()
         for identity in seller_identities
         if str(identity or "").strip()
     }
-    active_bids: list[tuple[str, int, int, str]] = []
+    start_price = max(1_000, int(starting_price_krw or 5_000))
+    # (author, bid_krw, seq, body, is_simple)
+    active_bids: list[tuple[str, int, int, str, bool]] = []
+    candidates: list[dict[str, Any]] = []
     seller_comments: list[str] = []
+    max_numeric_seen = 0
+    simple_after_numeric = False
 
     for idx, comment in enumerate(comments):
         author = str(comment.author or "").strip()
@@ -151,9 +228,38 @@ def resolve_live_damine_winner(
                     active_bids.pop(rev_i)
                     break
             continue
+
         bid_krw = parse_damine_auction_bid_krw(body)
         if bid_krw is not None and bid_krw > 0:
-            active_bids.append((author, bid_krw, idx, body))
+            active_bids.append((author, bid_krw, idx, body, False))
+            if bid_krw > max_numeric_seen:
+                max_numeric_seen = bid_krw
+            candidates.append(
+                {
+                    "author": author,
+                    "body": body,
+                    "parsed_bid_krw": bid_krw,
+                    "is_simple_bid": False,
+                    "suggested_price_krw": bid_krw,
+                    "sequence": idx,
+                }
+            )
+            continue
+
+        if is_simple_bid_comment(body):
+            if max_numeric_seen > 0:
+                simple_after_numeric = True
+            active_bids.append((author, start_price, idx, body, True))
+            candidates.append(
+                {
+                    "author": author,
+                    "body": body,
+                    "parsed_bid_krw": None,
+                    "is_simple_bid": True,
+                    "suggested_price_krw": max(start_price, max_numeric_seen),
+                    "sequence": idx,
+                }
+            )
 
     if not active_bids:
         return {
@@ -162,11 +268,15 @@ def resolve_live_damine_winner(
             "winning_price_krw": 0,
             "amount_token": "",
             "already_posted": False,
+            "needs_review": False,
+            "review_reason": "",
+            "starting_price_krw": start_price,
+            "candidates": candidates,
             "comment_count": len(comments),
             "bid_count": 0,
         }
 
-    best_author, best_krw, _best_seq, best_body = max(
+    best_author, best_krw, _best_seq, best_body, best_is_simple = max(
         active_bids,
         key=lambda item: (item[1], -item[2]),
     )
@@ -175,6 +285,24 @@ def resolve_live_damine_winner(
         f"@{best_author}" in text or (best_author in text and amount_token in text)
         for text in seller_comments
     )
+    # Require manual confirmation whenever a simple-bid token ('ㄱ','1','ㅈㅇ','저','ㅁ')
+    # would win OR appeared after a numeric bid so the operator can choose the exact winner.
+    needs_review = False
+    review_reason = ""
+    if not already_posted:
+        if simple_after_numeric:
+            needs_review = True
+            review_reason = (
+                "숫자 입찰 이후 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 댓글이 있어 "
+                "수동 낙찰자 선택이 필요합니다."
+            )
+        elif best_is_simple:
+            needs_review = True
+            review_reason = (
+                "비숫자 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 입찰 댓글이 포함되어 "
+                "수동 낙찰자 및 금액 확인이 필요합니다."
+            )
+
     return {
         "has_winner": True,
         "buyer_nickname": best_author,
@@ -182,6 +310,10 @@ def resolve_live_damine_winner(
         "amount_token": amount_token,
         "winning_comment_body": best_body,
         "already_posted": already_posted,
+        "needs_review": needs_review,
+        "review_reason": review_reason,
+        "starting_price_krw": start_price,
+        "candidates": candidates,
         "comment_count": len(comments),
         "bid_count": len(active_bids),
     }
@@ -433,6 +565,7 @@ def extract_live_winner_from_scope(
     *,
     seller_identities: Sequence[str] = (),
     allow_seller_bids: bool = False,
+    starting_price_krw: int = 5_000,
 ) -> dict[str, Any]:
     """Read the expanded comment collection from a BAND post card or page and resolve winner."""
     html = ""
@@ -471,6 +604,7 @@ def extract_live_winner_from_scope(
         comments,
         seller_identities=seller_identities,
         allow_seller_bids=allow_seller_bids,
+        starting_price_krw=starting_price_krw,
     )
     result["extracted_comments"] = [
         {"author": c.author, "body": c.body} for c in comments[:12]
@@ -991,6 +1125,10 @@ __all__ = [
     "extract_live_winner_from_post_page",
     "extract_live_winner_from_scope",
     "format_bid_amount_token",
+    "is_damine_notice_card_text",
+    "is_simple_bid_comment",
+    "is_today_band_card_text",
+    "parse_post_starting_price_krw",
     "format_winner_mention_comment",
     "parse_damine_auction_bid_krw",
     "post_winner_mention_comment",

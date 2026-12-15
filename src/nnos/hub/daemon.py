@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -151,6 +152,8 @@ class HeadlessHubDaemon:
         self._last_backup_date: str = ""
         self._damine_permission_thread: threading.Thread | None = None
         self._damine_permission_retry_after: float = 0.0
+        self._damine_mention_thread: threading.Thread | None = None
+        self._damine_mention_retry_after: float = 0.0
         self._workstation_state: dict[str, Any] = {
             "last_seen_mono": 0.0,
             "last_seen_at": "",
@@ -379,6 +382,11 @@ class HeadlessHubDaemon:
                     self._maybe_run_damine_comment_permission()
                 except Exception as exc:
                     logger.debug("Damine 21:00/21:30 permission check failed: %s", exc)
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_damine_2105_winner_mentions()
+                except Exception as exc:
+                    logger.debug("Damine 21:05 winner mention check failed: %s", exc)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -2601,6 +2609,476 @@ class HeadlessHubDaemon:
             if cp is not None and cp.last_planned_for_date:
                 completed[key] = str(cp.last_planned_for_date)
         return completed
+
+    def _damine_review_queue_path(self, store_id: str) -> Path:
+        return self._resolve_store_band_root(store_id) / "damine_winner_review_queue.json"
+
+    def _load_damine_review_queue(self, store_id: str) -> list[dict[str, Any]]:
+        path = self._damine_review_queue_path(store_id)
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+        except Exception:
+            logger.debug("Failed reading damine review queue: %s", path, exc_info=True)
+        return []
+
+    def _save_damine_review_queue(
+        self, store_id: str, items: list[dict[str, Any]]
+    ) -> None:
+        path = self._damine_review_queue_path(store_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(items, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _upsert_damine_review_item(
+        self, store_id: str, item: dict[str, Any]
+    ) -> dict[str, Any]:
+        with self._lock:
+            items = self._load_damine_review_queue(store_id)
+            rid = str(item.get("review_id") or "")
+            items = [row for row in items if str(row.get("review_id") or "") != rid]
+            items.insert(0, item)
+            self._save_damine_review_queue(store_id, items[:200])
+        return item
+
+    def list_damine_winner_review_queue(
+        self, store_id: str, *, include_resolved: bool = False
+    ) -> dict[str, Any]:
+        """Return Damine posts flagged for manual winner selection."""
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            assert_damine_leader_scope,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            items = self._load_damine_review_queue(store_id)
+        if not include_resolved:
+            items = [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
+        return {
+            "ok": True,
+            "store_id": store_id,
+            "pending_count": len(
+                [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
+            ),
+            "items": items,
+        }
+
+    def resolve_damine_winner_review_item(
+        self,
+        store_id: str,
+        review_id: str,
+        *,
+        action: str = "post",
+        buyer_nickname: str = "",
+        winning_price_krw: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve one manual-review post by posting @winner price or skipping."""
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            assert_damine_leader_scope,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            items = self._load_damine_review_queue(store_id)
+            target_item = next(
+                (row for row in items if str(row.get("review_id") or "") == str(review_id)),
+                None,
+            )
+        if target_item is None:
+            raise KeyError(f"Review item not found: {review_id}")
+
+        norm_action = str(action or "post").strip().lower()
+        if norm_action == "skip":
+            with self._lock:
+                items = self._load_damine_review_queue(store_id)
+                for row in items:
+                    if str(row.get("review_id") or "") == str(review_id):
+                        row["status"] = "SKIPPED"
+                        row["resolved_at"] = kst_now().isoformat()
+                self._save_damine_review_queue(store_id, items)
+            return {"ok": True, "review_id": review_id, "status": "SKIPPED"}
+
+        if norm_action != "post":
+            raise ValueError(f"Unsupported review action: {action!r}")
+
+        nick = str(buyer_nickname or target_item.get("suggested_buyer") or "").strip().lstrip("@")
+        price = (
+            int(winning_price_krw)
+            if winning_price_krw is not None and int(winning_price_krw) > 0
+            else int(target_item.get("suggested_price_krw") or 0)
+        )
+        if not nick or price <= 0:
+            raise ValueError("수동 확정 시 buyer_nickname과 winning_price_krw(>0)가 필요합니다.")
+
+        post_url = str(target_item.get("post_url") or "").strip()
+        title_query = str(target_item.get("title") or "").strip()[:30]
+        res = self.test_damine_winner_mention(
+            store_id,
+            post_url=post_url,
+            title_query=title_query,
+            buyer_nickname=nick,
+            winning_price_krw=price,
+            dry_run=dry_run,
+            require_mention_tag=True,
+            skip_if_already_posted=True,
+            allow_seller_bids=False,
+        )
+        if res.get("status") in {"POSTED", "SKIPPED"} and not dry_run:
+            with self._lock:
+                items = self._load_damine_review_queue(store_id)
+                for row in items:
+                    if str(row.get("review_id") or "") == str(review_id):
+                        row["status"] = "RESOLVED"
+                        row["resolved_at"] = kst_now().isoformat()
+                        row["selected_buyer"] = nick
+                        row["selected_price_krw"] = price
+                        row["mention_status"] = res.get("status")
+                self._save_damine_review_queue(store_id, items)
+        return {
+            "ok": bool(res.get("ok")),
+            "review_id": review_id,
+            "result": res,
+        }
+
+    def run_damine_auto_close_winner_mentions(
+        self,
+        store_id: str,
+        *,
+        dry_run: bool = False,
+        max_posts: int = 60,
+    ) -> dict[str, Any]:
+        """Scan today's Damine main-feed posts, post clean @mentions, and queue ambiguous ones."""
+        import random
+
+        from nnos.channels.band.shell_band.band_accounts import BandAccounts
+        from nnos.channels.band.shell_band.band_session import acquire_band_page
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            DAMINE_MAIN_FEED_URL,
+            WinnerMentionTarget,
+            assert_damine_leader_scope,
+            expand_all_card_comments,
+            extract_live_winner_from_scope,
+            is_damine_notice_card_text,
+            is_today_band_card_text,
+            parse_post_starting_price_krw,
+            post_winner_mention_in_card,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        if is_damine_lockout_now(store_id) and not dry_run:
+            return {
+                "ok": False,
+                "status": "SKIPPED_LOCKOUT",
+                "error": "다미네 21:00/21:30 마감 락아웃 보호 구간입니다.",
+            }
+
+        band_root = self._resolve_store_band_root(store_id)
+        accounts_store = BandAccounts(band_root)
+        loaded_accounts = accounts_store.load()
+        account = next((item for item in loaded_accounts if item.id == "default"), None)
+        if account is None:
+            raise RuntimeError("다미네 밴드 계정 1(default) 프로필을 찾을 수 없습니다.")
+        seller_identities = [
+            str(item.identity or "").strip()
+            for item in loaded_accounts
+            if str(item.identity or "").strip()
+        ]
+        session = accounts_store.session(account)
+        state = session.open(background=True)
+        if not state.get("connected"):
+            raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
+
+        today_kst = kst_now().date()
+        limit = max(1, min(150, int(max_posts or 60)))
+        posted = 0
+        skipped = 0
+        queued_review = 0
+        failed = 0
+        cutoff_hit = False
+        seen_urls: set[str] = set()
+        details: list[dict[str, Any]] = []
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            try:
+                page = acquire_band_page(browser.contexts[0], DAMINE_MAIN_FEED_URL)
+                page.set_default_timeout(15_000)
+                page.goto(DAMINE_MAIN_FEED_URL, wait_until="domcontentloaded")
+                try:
+                    page.wait_for_timeout(1400)
+                except Exception:
+                    pass
+
+                consecutive_old = 0
+                for _scroll in range(18):
+                    now_kst = kst_now()
+                    if (
+                        not dry_run
+                        and now_kst.hour == 21
+                        and (now_kst.minute > 27 or (now_kst.minute == 27 and now_kst.second >= 30))
+                    ):
+                        cutoff_hit = True
+                        break
+
+                    card_meta = page.evaluate(
+                        r"""() => {
+                            const buttons = Array.from(document.querySelectorAll('button, a'));
+                            const cards = [];
+                            const seen = new Set();
+                            for (const btn of buttons) {
+                                const label = (btn.innerText || '').trim();
+                                if (label !== '댓글쓰기' && label !== '표정짓기') continue;
+                                let cur = btn.parentElement;
+                                for (let depth = 0; cur && depth < 12; depth++) {
+                                    const t = (cur.innerText || '');
+                                    if (
+                                        t.includes('표정짓기')
+                                        && t.includes('댓글쓰기')
+                                        && t.length < 15000
+                                    ) {
+                                        const rect = cur.getBoundingClientRect();
+                                        if (rect.height >= 120 && rect.width >= 300) {
+                                            if (!seen.has(cur)) {
+                                                seen.add(cur);
+                                                cards.push(cur);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            }
+                            return cards.map((card, idx) => {
+                                card.setAttribute('data-nnos-batch-idx', String(idx));
+                                const link = card.querySelector('a[href*="/post/"]');
+                                return {
+                                    idx,
+                                    url: link && link.href ? link.href : '',
+                                    text: (card.innerText || '')
+                                        .replace(/\s+/g, ' ').trim().slice(0, 600),
+                                };
+                            });
+                        }"""
+                    )
+                    if not isinstance(card_meta, list) or not card_meta:
+                        break
+
+                    for meta in card_meta:
+                        if len(seen_urls) >= limit:
+                            break
+                        url = str(meta.get("url") or "").strip()
+                        card_text = str(meta.get("text") or "").strip()
+                        key = url or f"idx:{meta.get('idx')}:{card_text[:40]}"
+                        if key in seen_urls:
+                            continue
+                        if is_damine_notice_card_text(card_text):
+                            seen_urls.add(key)
+                            continue
+                        if not is_today_band_card_text(card_text, today_kst=today_kst):
+                            consecutive_old += 1
+                            if consecutive_old >= 4:
+                                break
+                            continue
+                        consecutive_old = 0
+                        seen_urls.add(key)
+
+                        card = page.locator(f'[data-nnos-batch-idx="{meta["idx"]}"]').first
+                        expand_all_card_comments(page, card)
+                        start_price = parse_post_starting_price_krw(card_text, default_krw=5_000)
+                        live = extract_live_winner_from_scope(
+                            card,
+                            seller_identities=seller_identities,
+                            allow_seller_bids=False,
+                            starting_price_krw=start_price,
+                        )
+                        if not live.get("has_winner") or live.get("already_posted"):
+                            skipped += 1
+                            details.append(
+                                {
+                                    "post_url": url,
+                                    "status": "SKIPPED",
+                                    "reason": (
+                                        "이미 낙찰 댓글 완료"
+                                        if live.get("already_posted")
+                                        else "유효 입찰 없음"
+                                    ),
+                                }
+                            )
+                            continue
+
+                        if live.get("needs_review"):
+                            queued_review += 1
+                            post_uid = (
+                                url.rstrip("/").rsplit("/", 1)[-1]
+                                if url
+                                else f"feed-{meta['idx']}"
+                            )
+                            review_id = f"{today_kst.isoformat()}-{post_uid}"
+                            review_item = {
+                                "review_id": review_id,
+                                "status": "PENDING",
+                                "post_url": url,
+                                "title": card_text[:100],
+                                "starting_price_krw": start_price,
+                                "suggested_buyer": live.get("buyer_nickname") or "",
+                                "suggested_price_krw": int(
+                                    live.get("winning_price_krw") or start_price
+                                ),
+                                "review_reason": str(live.get("review_reason") or ""),
+                                "candidates": live.get("candidates") or [],
+                                "extracted_comments": live.get("extracted_comments") or [],
+                                "created_at": kst_now().isoformat(),
+                            }
+                            if not dry_run:
+                                self._upsert_damine_review_item(store_id, review_item)
+                            details.append(
+                                {
+                                    "post_url": url,
+                                    "status": "NEEDS_REVIEW",
+                                    "review_id": review_id,
+                                    "review_reason": review_item["review_reason"],
+                                    "candidates": review_item["candidates"],
+                                }
+                            )
+                            continue
+
+                        target = WinnerMentionTarget(
+                            post_uid=url.rstrip("/").rsplit("/", 1)[-1] if url else "",
+                            post_url=url or DAMINE_MAIN_FEED_URL,
+                            title=card_text[:60],
+                            buyer_nickname=str(live["buyer_nickname"]),
+                            winning_price_krw=int(live["winning_price_krw"]),
+                        )
+                        res = post_winner_mention_in_card(
+                            page,
+                            card,
+                            target,
+                            require_mention_tag=True,
+                            dry_run=dry_run,
+                            skip_if_already_posted=True,
+                            seller_identities=seller_identities,
+                        )
+                        if res.status in {"POSTED", "DRY_RUN"}:
+                            posted += 1
+                        elif res.status == "SKIPPED":
+                            skipped += 1
+                        else:
+                            failed += 1
+                        details.append(
+                            {
+                                "post_url": res.post_url,
+                                "status": res.status,
+                                "buyer_nickname": res.buyer_nickname,
+                                "winning_price_krw": res.winning_price_krw,
+                                "comment_text": res.comment_text,
+                                "error": res.error,
+                            }
+                        )
+                        if not dry_run:
+                            page.wait_for_timeout(int(random.uniform(1200, 2200)))
+
+                    if consecutive_old >= 4 or len(seen_urls) >= limit:
+                        break
+                    page.mouse.wheel(0, 1200)
+                    page.wait_for_timeout(800)
+            finally:
+                browser.close()
+
+        return {
+            "ok": failed == 0,
+            "store_id": store_id,
+            "date_kst": today_kst.isoformat(),
+            "dry_run": dry_run,
+            "scanned_today_posts": len(seen_urls),
+            "posted": posted,
+            "skipped": skipped,
+            "queued_review": queued_review,
+            "failed": failed,
+            "cutoff_hit": cutoff_hit,
+            "details": details[:60],
+        }
+
+    def _maybe_run_damine_2105_winner_mentions(self) -> bool:
+        """Server-owned 21:05 KST automatic closing winner-mention scheduler for Damine."""
+        with self._lock:
+            runtime = self._runtimes.get("damine")
+            active_thread = self._damine_mention_thread
+            retry_after = self._damine_mention_retry_after
+        if runtime is None:
+            return False
+        if active_thread is not None and active_thread.is_alive():
+            return False
+        if time.monotonic() < retry_after:
+            return False
+
+        now = kst_now()
+        # Run strictly between 21:05:00 and 21:25:00 KST (after 21:00 close, before 21:30 reopen).
+        if now.hour != 21 or not (5 <= now.minute <= 25):
+            return False
+
+        today_key = now.date().isoformat()
+        from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+        try:
+            cp = CheckpointRepository(runtime.conn).get("damine_winner_mention_2105")
+            if cp is not None and cp.cursor_value == today_key:
+                return False
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            from nnos.domain.enums import SchedulerTaskStatus
+
+            succeeded = False
+            summary: dict[str, Any] = {}
+            try:
+                summary = self.run_damine_auto_close_winner_mentions(
+                    "damine", dry_run=False, max_posts=60
+                )
+                succeeded = bool(summary.get("ok")) or int(summary.get("posted") or 0) > 0
+            except Exception as exc:
+                logger.warning("Damine 21:05 auto winner mention failed: %s", exc, exc_info=True)
+                summary = {"error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                with self._lock:
+                    self._damine_mention_thread = None
+                    if not succeeded:
+                        self._damine_mention_retry_after = time.monotonic() + 180.0
+                    else:
+                        self._damine_mention_retry_after = 0.0
+                if succeeded:
+                    try:
+                        CheckpointRepository(runtime.conn).upsert(
+                            "damine_winner_mention_2105",
+                            cursor_value=today_key,
+                            status=SchedulerTaskStatus.SUCCESS,
+                            detail=summary,
+                        )
+                    except Exception:
+                        logger.debug("Failed to record 21:05 mention checkpoint", exc_info=True)
+                self._event_bus.publish("damine_winner_mention_finished", "damine", summary)
+
+        thread = threading.Thread(
+            target=_worker,
+            name="hub-damine-2105-mentions",
+            daemon=True,
+        )
+        with self._lock:
+            self._damine_mention_thread = thread
+        thread.start()
+        return True
 
     def _maybe_run_damine_comment_permission(self) -> bool:
         """Server-owned Damine 21:00 close / 21:30 reopen Pre-Arm & Fire scheduler."""
