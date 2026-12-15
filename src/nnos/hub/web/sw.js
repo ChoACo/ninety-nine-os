@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-r";
-const MEDIA_CACHE = "nnos-media-v4-r";
+const SHELL_CACHE = "nnos-shell-v4-s";
+const MEDIA_CACHE = "nnos-media-v4-s";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [
@@ -126,22 +126,42 @@ self.addEventListener("push", (event) => {
     }
   })();
   const title = payload.title || "Ninety-Nine OS";
+  const body = payload.body || "새로운 운영 알림이 도착했습니다.";
   const icon = payload.icon || "/icons/admin-192.png";
   const badge = payload.badge || "/icons/badge-96.png";
+  const targetUrl = payload.url || "/admin";
   const uniqueTag = payload.tag || `nnos-${Date.now()}`;
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body: payload.body || "새로운 운영 알림이 도착했습니다.",
-      icon,
-      badge,
-      tag: uniqueTag,
-      renotify: true,
-      requireInteraction: Boolean(payload.urgent),
-      vibrate: [180, 90, 180],
-      lang: "ko",
-      timestamp: Date.now(),
-      data: { url: payload.url || "/admin" },
-    }),
+    Promise.all([
+      self.registration.showNotification(title, {
+        body,
+        icon,
+        badge,
+        tag: uniqueTag,
+        renotify: true,
+        silent: false,
+        requireInteraction: true,
+        vibrate: [220, 100, 220, 100, 280],
+        actions: [{ action: "open", title: "바로 확인" }],
+        lang: "ko",
+        timestamp: Date.now(),
+        data: { url: targetUrl },
+      }),
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            client.postMessage({
+              type: "nnos_push_received",
+              title,
+              body,
+              url: targetUrl,
+              urgent: Boolean(payload.urgent),
+            });
+          }
+        })
+        .catch(() => {}),
+    ]),
   );
 });
 

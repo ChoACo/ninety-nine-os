@@ -394,22 +394,38 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     }
   }
 
-  pushEnableBtn?.addEventListener("click", async () => {
-    pushEnableBtn.disabled = true;
+  const promptChoiceKey = `nnos_push_prompt_choice_${surface}`;
+  const getPromptChoice = () => {
+    try {
+      return localStorage.getItem(promptChoiceKey) || "";
+    } catch {
+      return "";
+    }
+  };
+  const setPromptChoice = (val) => {
+    try {
+      localStorage.setItem(promptChoiceKey, val);
+    } catch {
+      // Ignore storage errors.
+    }
+  };
+
+  async function enablePushOnThisDevice() {
+    if (pushEnableBtn) pushEnableBtn.disabled = true;
     setPushHint("이 기기의 푸시 알림을 등록하는 중...");
     try {
       if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
         const msg = "이 브라우저는 백그라운드 푸시를 지원하지 않습니다. Chrome으로 열어주세요.";
         setPushHint(msg, true);
         showToast(toastHost, msg);
-        return;
+        return false;
       }
       if (Notification.permission === "denied") {
         const msg = "이 폰의 알림 권한이 차단되어 있습니다. 폰 설정 → 앱 → Chrome 알림 허용 및 사이트 알림 허용 후 다시 누르세요.";
         setPushHint(msg, true);
         showToast(toastHost, msg, { durationMs: 5500 });
         await refreshPushAndPrefs();
-        return;
+        return false;
       }
       const perm = await Notification.requestPermission();
       if (perm !== "granted") {
@@ -417,7 +433,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         setPushHint(msg, true);
         showToast(toastHost, msg);
         await refreshPushAndPrefs();
-        return;
+        return false;
       }
       const reg = swReg || (await navigator.serviceWorker.ready);
       swReg = reg;
@@ -426,7 +442,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         const msg = "서버에 VAPID 키가 준비되지 않았습니다.";
         setPushHint(msg, true);
         showToast(toastHost, msg);
-        return;
+        return false;
       }
       const appKey = urlBase64ToUint8Array(publicKey);
       let sub = await reg.pushManager.getSubscription();
@@ -436,8 +452,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
             userVisibleOnly: true,
             applicationServerKey: appKey,
           });
-        } catch (subErr) {
-          // Recover from stale/mismatched PushSubscription automatically
+        } catch {
           const stale = await reg.pushManager.getSubscription().catch(() => null);
           if (stale) await stale.unsubscribe().catch(() => {});
           sub = await reg.pushManager.subscribe({
@@ -454,17 +469,143 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
           device_label: detectDeviceLabel(),
         }),
       });
+      setPromptChoice("allowed");
       setPushHint("");
-      showToast(toastHost, "이 기기의 잠금화면 백그라운드 푸시를 활성화했습니다.");
+      showToast(toastHost, "이 기기의 팝업 푸시 알림을 활성화했습니다.");
       await refreshPushAndPrefs();
+      return true;
     } catch (err) {
       const msg = `푸시 등록 실패: ${err?.message || err}`;
       setPushHint(msg, true);
       showToast(toastHost, msg, { durationMs: 5500 });
+      return false;
     } finally {
-      pushEnableBtn.disabled = false;
+      if (pushEnableBtn) pushEnableBtn.disabled = false;
     }
+  }
+
+  pushEnableBtn?.addEventListener("click", () => {
+    void enablePushOnThisDevice();
   });
+
+  // Foreground mobile heads-up popup banner when SW receives a push while app is open
+  let headsUpTimer = null;
+  function showHeadsUpBanner({ title, body, url, urgent }) {
+    document.getElementById("nnosHeadsUpBanner")?.remove();
+    if (headsUpTimer) {
+      window.clearTimeout(headsUpTimer);
+      headsUpTimer = null;
+    }
+    try {
+      navigator.vibrate?.([180, 80, 180]);
+    } catch {
+      // Ignore vibrate restrictions.
+    }
+    const el = document.createElement("div");
+    el.id = "nnosHeadsUpBanner";
+    el.style.cssText = [
+      "position:fixed",
+      "top:max(12px, env(safe-area-inset-top))",
+      "left:50%",
+      "transform:translateX(-50%)",
+      "width:min(92vw, 420px)",
+      "z-index:9999",
+      "background:rgb(var(--theme-card, 24 28 36))",
+      "color:rgb(var(--theme-fg, 245 247 250))",
+      `border:2px solid ${urgent ? "#ef4444" : "#10b981"}`,
+      "border-radius:14px",
+      "padding:12px 14px",
+      "box-shadow:0 14px 36px rgba(0,0,0,0.45)",
+      "display:flex",
+      "align-items:flex-start",
+      "gap:10px",
+      "cursor:pointer",
+    ].join(";");
+    el.innerHTML = `
+      <div style="font-size:20px;line-height:1;flex-shrink:0;">🔔</div>
+      <div style="flex:1;min-width:0;">
+        <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(title || "Ninety-Nine OS")}</div>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));margin-top:3px;line-height:1.4;">${escapeHtml(body || "")}</div>
+      </div>
+      <button type="button" id="nnosHeadsUpClose" class="btn" style="padding:2px 7px;font-size:11px;flex-shrink:0;">✕</button>
+    `;
+    el.querySelector("#nnosHeadsUpClose")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      el.remove();
+    });
+    el.addEventListener("click", () => {
+      el.remove();
+      if (url && new URL(url, window.location.origin).pathname !== window.location.pathname) {
+        window.location.href = url;
+      }
+    });
+    document.body.appendChild(el);
+    headsUpTimer = window.setTimeout(() => el.remove(), 8000);
+  }
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (msg && msg.type === "nnos_push_received") {
+        showHeadsUpBanner(msg);
+        void refreshHistoryAndDevices();
+      }
+    });
+  }
+
+  // First-visit onboarding popup when user has never chosen Allow / Deny on this device
+  async function maybeShowPushOnboardingPopup() {
+    if (getPromptChoice()) return;
+    if (!client.getToken || !client.getToken()) return;
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      return;
+    }
+    if (Notification.permission === "denied") return;
+    const localSub = await getLocalSubscriptionSafe();
+    if (localSub && Notification.permission === "granted") {
+      setPromptChoice("allowed");
+      return;
+    }
+    if (document.getElementById("nnosPushOnboardModal")) return;
+    const onboard = document.createElement("div");
+    onboard.id = "nnosPushOnboardModal";
+    onboard.className = "auth-overlay open";
+    const desc =
+      surface === "pickup"
+        ? "새 판매완료 · 매장 픽업 대기 상품과 긴급 안내를 상단 팝업 알림으로 바로 받아보실 수 있어요."
+        : "판매완료 · 세션 경고 · 운영 알림을 잠금화면과 상단 팝업 알림으로 바로 받아보실 수 있어요.";
+    onboard.innerHTML = `
+      <div class="auth-card" style="max-width:360px;text-align:center;gap:12px;">
+        <div style="font-size:34px;line-height:1;">🔔</div>
+        <strong style="font-size:17px;">실시간 팝업 알림을 켜시겠어요?</strong>
+        <div style="font-size:13px;color:rgb(var(--theme-muted));line-height:1.5;">${desc}</div>
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <button type="button" id="pushOnboardDenyBtn" class="btn" style="flex:1;">허용 안 함</button>
+          <button type="button" id="pushOnboardAllowBtn" class="btn btn-primary" style="flex:1.3;">🔔 알림 허용</button>
+        </div>
+      </div>
+    `;
+    const closeOnboard = () => onboard.remove();
+    onboard.querySelector("#pushOnboardDenyBtn")?.addEventListener("click", () => {
+      setPromptChoice("dismissed");
+      closeOnboard();
+    });
+    onboard.querySelector("#pushOnboardAllowBtn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn) btn.disabled = true;
+      const ok = await enablePushOnThisDevice();
+      if (ok) {
+        closeOnboard();
+      } else if (btn) {
+        btn.disabled = false;
+      }
+    });
+    document.body.appendChild(onboard);
+  }
+
+  window.setTimeout(() => {
+    void maybeShowPushOnboardingPopup();
+  }, 900);
 
   pushDisableBtn?.addEventListener("click", async () => {
     try {

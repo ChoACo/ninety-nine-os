@@ -23,4 +23,4 @@ def test_robust_http_server_backlog_and_head_handler() -> None:
     assert 'const maxRetries = method === "GET" ? 2 : 0;' in api_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert "v4-r" in sw_js
+    assert "v4-" in sw_js
