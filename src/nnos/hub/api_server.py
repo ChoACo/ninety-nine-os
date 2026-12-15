@@ -1537,6 +1537,43 @@ class HubApiServer:
                 if (
                     len(parts) == 6
                     and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "winner-mention", "test"]
+                ):
+                    store_id = unquote(parts[2])
+                    if not principal.is_admin:
+                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                        return
+                    raw_price = body.get("winning_price_krw")
+                    try:
+                        price_val = (
+                            int(raw_price)
+                            if raw_price is not None and str(raw_price).strip() != ""
+                            else None
+                        )
+                        result = daemon.test_damine_winner_mention(
+                            store_id,
+                            post_url=str(body.get("post_url") or ""),
+                            title_query=str(body.get("title_query") or "Test"),
+                            buyer_nickname=str(body.get("buyer_nickname") or ""),
+                            winning_price_krw=price_val,
+                            dry_run=bool(body.get("dry_run", False)),
+                            require_mention_tag=bool(body.get("require_mention_tag", True)),
+                            skip_if_already_posted=bool(body.get("skip_if_already_posted", False)),
+                        )
+                        self._send_json(200, result)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["rotation", "publish", "start"]
                 ):
                     store_id = unquote(parts[2])

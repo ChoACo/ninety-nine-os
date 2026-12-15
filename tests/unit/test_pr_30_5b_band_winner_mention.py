@@ -68,7 +68,7 @@ def test_targets_exclude_unknown_zero_price_and_unconfirmed_rows() -> None:
         12_000,
     )
     comment = format_winner_mention_comment("buyer", 12_000)
-    assert comment == "@buyer 12,000원 낙찰 축하드립니다!"
+    assert comment == "@buyer 12"
     assert "나인티나인" not in comment
     assert "Ninety-Nine" not in comment
 
@@ -148,7 +148,7 @@ def test_preview_dialog_countdown_and_cancel_guarantee_no_execution(
     assert dialog.countdown_label.text() == "5초 후 자동 실행"
     assert dialog.timer.isActive()
     assert dialog.preview_table.item(0, 3).text() == (
-        "@buyer 8,000원 낙찰 축하드립니다!"
+        "@buyer 8"
     )
     dialog.cancel_button.click()
     qapp.processEvents()

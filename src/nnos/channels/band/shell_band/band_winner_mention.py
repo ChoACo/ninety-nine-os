@@ -1,14 +1,23 @@
-"""Post winner acknowledgements to confirmed BAND auction posts."""
+"""Post winner acknowledgements to confirmed BAND auction posts (Damine account 1)."""
 
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from nnos.channels.band.bid_parser import BandBidParser, RawBandComment
+
 logger = logging.getLogger(__name__)
+
+_THOUSAND_UNIT_BID_RE = re.compile(
+    r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
+)
+_CANCEL_WORDS: tuple[str, ...] = ("취소", "패스", "죄송")
+_DEFAULT_SELLER_PREFIXES: tuple[str, ...] = ("다미네",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,8 +35,11 @@ class WinnerMentionResult:
     buyer_nickname: str
     winning_price_krw: int
     mention_selected: bool
-    status: Literal["POSTED", "SKIPPED", "FAILED"]
+    status: Literal["POSTED", "SKIPPED", "FAILED", "DRY_RUN"]
     error: str = ""
+    amount_token: str = ""
+    comment_text: str = ""
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 def assert_damine_leader_scope(store_profile_id: str, account_id: str) -> None:
@@ -44,6 +56,161 @@ def _price_from_row(row: Mapping[str, Any]) -> int:
         return int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def format_bid_amount_token(winning_price_krw: int) -> str:
+    """Format a KRW or thousand-unit bid into Damine's short numeric token (e.g. 12000 -> '12')."""
+    price = int(winning_price_krw or 0)
+    if price <= 0:
+        raise ValueError("낙찰 금액은 0보다 커야 합니다.")
+    if price < 1_000:
+        return str(price)
+    if price % 1_000 == 0:
+        return str(price // 1_000)
+    return f"{price / 1_000:g}"
+
+
+def format_winner_mention_comment(buyer_nickname: str, winning_price_krw: int) -> str:
+    """Format Damine's compact ``@닉네임 금액`` winner mention without extra text or '원'."""
+    nickname = str(buyer_nickname or "").strip().lstrip("@")
+    if not nickname:
+        raise ValueError("낙찰자 닉네임이 비어 있습니다.")
+    return f"@{nickname} {format_bid_amount_token(winning_price_krw)}"
+
+
+def parse_damine_auction_bid_krw(body: str) -> int | None:
+    """Parse both standard KRW bids and Damine thousand-unit shorthand (e.g. '8' -> 8000, '12' -> 12000)."""
+    text = str(body or "").strip()
+    if not text:
+        return None
+    if any(word in text for word in _CANCEL_WORDS):
+        return None
+
+    # First check Damine's compact thousand-unit shorthand (e.g. "5", "8", "12", "12.5", "12요").
+    m = _THOUSAND_UNIT_BID_RE.match(text)
+    if m is not None:
+        raw_num = float(m.group("num"))
+        if 1.0 <= raw_num <= 500.0:
+            krw = int(round(raw_num * 1_000))
+            if krw >= 1_000 and krw % 100 == 0:
+                return krw
+
+    return BandBidParser.normalize_bid_amount(text, listed_price_krw=5_000)
+
+
+def _is_seller_comment(
+    comment: RawBandComment,
+    seller_keys: set[str],
+) -> bool:
+    if comment.is_seller_account:
+        return True
+    author = str(comment.author or "").strip()
+    if not author:
+        return False
+    norm = author.casefold()
+    if norm in seller_keys:
+        return True
+    return any(norm.startswith(prefix) for prefix in _DEFAULT_SELLER_PREFIXES)
+
+
+def resolve_live_damine_winner(
+    comments: Sequence[RawBandComment],
+    *,
+    seller_identities: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Resolve the highest valid bidder and detect whether the leader already posted a mention."""
+    seller_keys = {
+        str(identity or "").strip().casefold()
+        for identity in seller_identities
+        if str(identity or "").strip()
+    }
+    active_bids: list[tuple[str, int, int, str]] = []
+    seller_comments: list[str] = []
+
+    for idx, comment in enumerate(comments):
+        author = str(comment.author or "").strip()
+        body = str(comment.body or "").strip()
+        if _is_seller_comment(comment, seller_keys):
+            if body:
+                seller_comments.append(body)
+            continue
+        if not author or not body:
+            continue
+        if any(word in body for word in _CANCEL_WORDS):
+            # Withdraw the most recent bid by the same author if present.
+            for rev_i in range(len(active_bids) - 1, -1, -1):
+                if active_bids[rev_i][0] == author:
+                    active_bids.pop(rev_i)
+                    break
+            continue
+        bid_krw = parse_damine_auction_bid_krw(body)
+        if bid_krw is not None and bid_krw > 0:
+            active_bids.append((author, bid_krw, idx, body))
+
+    if not active_bids:
+        return {
+            "has_winner": False,
+            "buyer_nickname": "",
+            "winning_price_krw": 0,
+            "amount_token": "",
+            "already_posted": False,
+            "comment_count": len(comments),
+            "bid_count": 0,
+        }
+
+    # Highest bid wins; tie-break by earliest sequence (first-come-first-served).
+    best_author, best_krw, _best_seq, best_body = max(
+        active_bids,
+        key=lambda item: (item[1], -item[2]),
+    )
+    amount_token = format_bid_amount_token(best_krw)
+    already_posted = any(
+        f"@{best_author}" in text or (best_author in text and amount_token in text)
+        for text in seller_comments
+    )
+    return {
+        "has_winner": True,
+        "buyer_nickname": best_author,
+        "winning_price_krw": best_krw,
+        "amount_token": amount_token,
+        "winning_comment_body": best_body,
+        "already_posted": already_posted,
+        "comment_count": len(comments),
+        "bid_count": len(active_bids),
+    }
+
+
+def extract_live_winner_from_post_page(
+    page: Any,
+    *,
+    seller_identities: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Read the expanded comment collection from a live BAND post page and resolve the winner."""
+    html = ""
+    for selector in (
+        '[data-viewname="DPostCommentMainView"]',
+        '[data-viewname="DCommentListCollectionView"]',
+        "main",
+        "body",
+    ):
+        try:
+            loc = page.locator(selector)
+            if loc.count() > 0:
+                html = loc.first.inner_html()
+                if html and "DCommentListCollectionView" in html:
+                    break
+        except Exception:
+            continue
+    if not html:
+        try:
+            html = page.content()
+        except Exception:
+            html = ""
+    comments = BandBidParser.extract_comments_from_expanded_card_html(
+        html,
+        seller_identities=seller_identities,
+    )
+    return resolve_live_damine_winner(comments, seller_identities=seller_identities)
 
 
 def build_winner_mention_targets(
@@ -85,17 +252,14 @@ def build_winner_mention_targets(
     return tuple(targets)
 
 
-def format_winner_mention_comment(buyer_nickname: str, winning_price_krw: int) -> str:
-    """Format a short Damine-only acknowledgement without other-store branding."""
-    return f"@{buyer_nickname} {winning_price_krw:,}원 낙찰 축하드립니다!"
-
-
 def _first_visible_editor(page: Any) -> Any:
     selectors = (
         '[data-viewname="DPostCommentMainView"] textarea',
         '[data-viewname="DPostCommentMainView"] [contenteditable="true"]',
         'textarea[placeholder*="댓글"]',
+        '[contenteditable="true"][placeholder*="댓글"]',
         '[contenteditable="true"][aria-label*="댓글"]',
+        '[data-placeholder*="댓글"]',
         "textarea",
         '[contenteditable="true"]',
     )
@@ -108,15 +272,45 @@ def _first_visible_editor(page: Any) -> Any:
     raise RuntimeError("밴드 댓글 입력창을 찾을 수 없습니다.")
 
 
+def _ensure_comment_editor_visible(page: Any) -> Any:
+    """Return the visible comment editor, clicking '댓글쓰기' only if it is collapsed."""
+    try:
+        return _first_visible_editor(page)
+    except RuntimeError:
+        pass
+    for label in ("댓글쓰기", "댓글 쓰기"):
+        try:
+            btns = page.get_by_role("button", name=label, exact=True)
+            for idx in range(btns.count()):
+                btn = btns.nth(idx)
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click()
+                    try:
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    return _first_visible_editor(page)
+        except Exception:
+            continue
+    return _first_visible_editor(page)
+
+
 def _select_mention_suggestion(page: Any, nickname: str) -> bool:
-    """Click an exact nickname in the visible autocomplete popup if it appears."""
+    """Click an exact nickname in the visible BAND @mention autocomplete popup."""
+    clean_nick = str(nickname or "").strip().lstrip("@")
+    if not clean_nick:
+        return False
+
     selectors = (
         "[role='listbox'] [role='option']",
         "[role='option']",
-        ".mentionLayer li",
-        ".mentionList li",
-        ".suggestList li",
-        ".autocomplete li",
+        ".mentionLayer li, .mentionLayer button, .mentionLayer a",
+        ".mentionList li, .mentionList button, .mentionList a",
+        ".cMentionList li, .uMentionList li, .lyMention li, .ly_mention li",
+        ".suggestList li, .suggestList button",
+        ".autocomplete li, .autoComplete li",
+        '[data-viewname*="Mention"] li, [data-viewname*="Mention"] button, [data-viewname*="Mention"] a',
+        '[data-viewname*="Suggest"] li, [data-viewname*="Suggest"] button',
     )
     for selector in selectors:
         options = page.locator(selector)
@@ -125,22 +319,30 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
             if not option.is_visible():
                 continue
             text = " ".join(option.inner_text().split()).lstrip("@")
-            if text == nickname or text.startswith(f"{nickname} "):
+            if text == clean_nick or text.startswith(f"{clean_nick} "):
                 option.click()
                 return True
 
-    # BAND may render the popup without semantic option roles. Require an exact,
-    # visible match and prefer the last instance, which is the newly opened list.
-    for label in (f"@{nickname}", nickname):
+    # BAND may render the mention popup without semantic option roles. Require an exact,
+    # visible match inside a mention/suggest/popup ancestor and strictly exclude comment lists.
+    for label in (f"@{clean_nick}", clean_nick):
         matches = page.get_by_text(label, exact=True)
         for index in reversed(range(matches.count())):
             match = matches.nth(index)
             if not match.is_visible():
                 continue
+            # Never click an existing comment's author link inside DCommentListCollectionView.
+            in_comment_list = match.locator(
+                "xpath=ancestor::*[@data-viewname='DCommentListCollectionView'][1]"
+            )
+            if in_comment_list.count():
+                continue
             popup_item = match.locator(
                 "xpath=ancestor::*[@role='option' or @role='listbox' or "
-                "contains(@class,'mention') or contains(@class,'suggest') or "
-                "contains(@class,'autoComplete')][1]"
+                "contains(@class,'mention') or contains(@class,'Mention') or "
+                "contains(@class,'suggest') or contains(@class,'Suggest') or "
+                "contains(@class,'autoComplete') or contains(@class,'autocomplete') or "
+                "contains(@data-viewname,'Mention') or contains(@data-viewname,'Suggest')][1]"
             )
             if popup_item.count():
                 popup_item.first.click()
@@ -148,12 +350,58 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
     return False
 
 
+def _wait_and_select_mention(page: Any, nickname: str, *, attempts: int = 12) -> bool:
+    for _ in range(max(1, attempts)):
+        if _select_mention_suggestion(page, nickname):
+            return True
+        try:
+            page.wait_for_timeout(180)
+        except Exception:
+            break
+    return False
+
+
+def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:
+    """Capture lightweight DOM clues when @mention popup selection fails."""
+    try:
+        info = page.evaluate(
+            """() => {
+                const nodes = Array.from(document.querySelectorAll(
+                    '[role="listbox"], [role="option"], [class*="mention" i], [class*="suggest" i], [data-viewname*="Mention" i]'
+                ));
+                return nodes.slice(0, 8).map(el => ({
+                    tag: el.tagName,
+                    cls: (el.className || '').toString().slice(0, 80),
+                    viewname: el.getAttribute('data-viewname') || '',
+                    visible: !!(el.offsetWidth || el.offsetHeight),
+                    text: (el.innerText || '').trim().slice(0, 80),
+                }));
+            }"""
+        )
+        return {"mention_dom_candidates": info}
+    except Exception:
+        return {}
+
+
 def _comment_submit_button(page: Any, editor: Any) -> Any:
     form = editor.locator("xpath=ancestor::form[1]")
     scopes = (form.first, page) if form.count() else (page,)
-    for label in ("등록", "댓글 등록", "게시"):
+    for label in ("보내기", "등록", "댓글 등록", "게시"):
         for scope in scopes:
             buttons = scope.get_by_role("button", name=label, exact=True)
+            for index in range(buttons.count()):
+                button = buttons.nth(index)
+                if button.is_visible() and button.is_enabled():
+                    return button
+    for selector in (
+        'button[type="submit"]',
+        'button[aria-label*="보내기"]',
+        'button[aria-label*="등록"]',
+        ".btnSubmit",
+        "._sendBtn",
+    ):
+        for scope in scopes:
+            buttons = scope.locator(selector)
             for index in range(buttons.count()):
                 button = buttons.nth(index)
                 if button.is_visible() and button.is_enabled():
@@ -161,11 +409,49 @@ def _comment_submit_button(page: Any, editor: Any) -> Any:
     raise RuntimeError("밴드 댓글 등록 버튼을 찾을 수 없습니다.")
 
 
+def _clear_editor(editor: Any) -> None:
+    try:
+        editor.click()
+        editor.press("Control+A")
+        editor.press("Backspace")
+    except Exception:
+        try:
+            editor.fill("")
+        except Exception:
+            pass
+
+
+def _editor_text_value(editor: Any) -> str:
+    try:
+        val = editor.input_value()
+        if isinstance(val, str):
+            return val
+    except Exception:
+        pass
+    try:
+        txt = editor.inner_text()
+        if isinstance(txt, str):
+            return txt
+    except Exception:
+        pass
+    return ""
+
+
 def post_winner_mention_comment(
-    page: Any, target: WinnerMentionTarget
+    page: Any,
+    target: WinnerMentionTarget,
+    *,
+    require_mention_tag: bool = True,
+    dry_run: bool = False,
+    skip_if_already_posted: bool = False,
+    seller_identities: Sequence[str] = (),
 ) -> WinnerMentionResult:
-    """Navigate to one post, select the real BAND mention when available, and post."""
+    """Navigate to one post, select the real BAND @mention tag, append amount, and post."""
     mention_selected = False
+    amount_token = format_bid_amount_token(target.winning_price_krw)
+    comment_text = format_winner_mention_comment(
+        target.buyer_nickname, target.winning_price_krw
+    )
     try:
         parts = urlsplit(target.post_url)
         if (
@@ -174,27 +460,88 @@ def post_winner_mention_comment(
         ):
             raise ValueError("밴드 게시물 URL이 올바르지 않습니다.")
         page.goto(target.post_url, wait_until="domcontentloaded")
-        editor = _first_visible_editor(page)
-        editor.click()
-        editor.fill(f"@{target.buyer_nickname}")
         try:
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(900)
         except Exception:
             pass
-        mention_selected = _select_mention_suggestion(page, target.buyer_nickname)
+
+        if skip_if_already_posted:
+            live = extract_live_winner_from_post_page(
+                page, seller_identities=seller_identities
+            )
+            if live.get("already_posted"):
+                return WinnerMentionResult(
+                    target.post_url,
+                    target.buyer_nickname,
+                    target.winning_price_krw,
+                    False,
+                    "SKIPPED",
+                    "이미 낙찰 댓글이 등록되어 있어 건너뛰었습니다.",
+                    amount_token=amount_token,
+                    comment_text=comment_text,
+                )
+
+        editor = _ensure_comment_editor_visible(page)
+        _clear_editor(editor)
+
+        # Type character-by-character so BAND's @mention autocomplete reliably triggers.
+        mention_trigger = f"@{target.buyer_nickname}"
+        try:
+            editor.type(mention_trigger, delay=55)
+        except Exception:
+            editor.fill(mention_trigger)
+
+        mention_selected = _wait_and_select_mention(page, target.buyer_nickname)
+        if require_mention_tag and not mention_selected:
+            diag = _collect_mention_diagnostics(page)
+            _clear_editor(editor)
+            return WinnerMentionResult(
+                target.post_url,
+                target.buyer_nickname,
+                target.winning_price_krw,
+                False,
+                "FAILED",
+                "밴드 @멘션 태그 자동완성을 선택하지 못해 등록을 중단했습니다.",
+                amount_token=amount_token,
+                comment_text=comment_text,
+                diagnostics=diag,
+            )
+
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            pass
         editor = _first_visible_editor(page)
         editor.press("End")
-        editor.type(
-            f" {target.winning_price_krw:,}원 낙찰 축하드립니다!",
-            delay=15,
-        )
+        current_text = _editor_text_value(editor)
+        suffix = amount_token if current_text.endswith(" ") else f" {amount_token}"
+        editor.type(suffix, delay=30)
+
+        if dry_run:
+            _clear_editor(editor)
+            return WinnerMentionResult(
+                target.post_url,
+                target.buyer_nickname,
+                target.winning_price_krw,
+                mention_selected,
+                "DRY_RUN",
+                amount_token=amount_token,
+                comment_text=comment_text,
+            )
+
         _comment_submit_button(page, editor).click()
+        try:
+            page.wait_for_timeout(900)
+        except Exception:
+            pass
         return WinnerMentionResult(
             target.post_url,
             target.buyer_nickname,
             target.winning_price_krw,
             mention_selected,
             "POSTED",
+            amount_token=amount_token,
+            comment_text=comment_text,
         )
     except Exception as exc:
         logger.warning("BAND winner comment failed for %s", target.post_url, exc_info=True)
@@ -205,6 +552,8 @@ def post_winner_mention_comment(
             mention_selected,
             "FAILED",
             f"{type(exc).__name__}: {exc}",
+            amount_token=amount_token,
+            comment_text=comment_text,
         )
 
 
@@ -272,7 +621,11 @@ __all__ = [
     "WinnerMentionTarget",
     "assert_damine_leader_scope",
     "build_winner_mention_targets",
+    "extract_live_winner_from_post_page",
+    "format_bid_amount_token",
     "format_winner_mention_comment",
+    "parse_damine_auction_bid_krw",
     "post_winner_mention_comment",
     "post_winner_mentions_batch",
+    "resolve_live_damine_winner",
 ]

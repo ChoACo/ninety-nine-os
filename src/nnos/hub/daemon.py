@@ -1494,6 +1494,255 @@ class HeadlessHubDaemon:
             job = self._rotation_jobs.get(store_id)
             return dict(job) if job is not None else self._default_rotation_job(store_id)
 
+    def _lookup_damine_band_urls(
+        self,
+        runtime: Any,
+        *,
+        title_query: str = "",
+    ) -> tuple[str, str]:
+        """Return ``(matched_post_url, band_home_url)`` from Damine's SQLite ledger."""
+        matched_url = ""
+        band_home_url = ""
+        query_norm = str(title_query or "").strip()
+        try:
+            with runtime.db.read_connection() as conn:
+                if query_norm:
+                    row = conn.execute(
+                        """
+                        SELECT post_url
+                        FROM band_market_posts
+                        WHERE COALESCE(post_url, '') != ''
+                          AND (
+                              LOWER(COALESCE(title, '')) LIKE LOWER(?)
+                              OR LOWER(COALESCE(raw_text, '')) LIKE LOWER(?)
+                          )
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (f"%{query_norm}%", f"%{query_norm}%"),
+                    ).fetchone()
+                    if row is not None and row[0]:
+                        matched_url = str(row[0]).strip()
+                latest = conn.execute(
+                    """
+                    SELECT post_url
+                    FROM band_market_posts
+                    WHERE COALESCE(post_url, '') LIKE '%band.us/band/%'
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if latest is not None and latest[0]:
+                    raw = str(latest[0]).strip()
+                    idx = raw.find("/post/")
+                    band_home_url = raw[:idx] if idx > 0 else raw
+        except Exception:
+            logger.debug("Damine band URL lookup failed", exc_info=True)
+        return matched_url, band_home_url
+
+    @staticmethod
+    def _find_live_post_url_on_feed(
+        page: Any,
+        band_home_url: str,
+        title_query: str,
+    ) -> str:
+        """Scan the live BAND feed for the newest post matching ``title_query``."""
+        if not band_home_url or not title_query:
+            return ""
+        page.goto(band_home_url, wait_until="domcontentloaded")
+        try:
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        try:
+            found = page.evaluate(
+                """(needle) => {
+                    const q = String(needle || '').trim().toLowerCase();
+                    if (!q) return '';
+                    const cards = Array.from(document.querySelectorAll(
+                        'article, [data-viewname*="Post"], .cPostCard, .postLayoutView'
+                    ));
+                    for (const card of cards) {
+                        const txt = (card.innerText || '').toLowerCase();
+                        if (!txt.includes(q)) continue;
+                        const link = card.querySelector('a[href*="/post/"]');
+                        if (link && link.href) return link.href;
+                        const postNo = card.getAttribute('data-post-no')
+                            || card.getAttribute('data-post_no')
+                            || '';
+                        if (postNo) {
+                            const m = location.pathname.match(/\/band\/(\d+)/);
+                            if (m) return `${location.origin}/band/${m[1]}/post/${postNo}`;
+                        }
+                    }
+                    return '';
+                }""",
+                title_query,
+            )
+            return str(found or "").strip()
+        except Exception:
+            return ""
+
+    def test_damine_winner_mention(
+        self,
+        store_id: str,
+        *,
+        post_url: str = "",
+        title_query: str = "Test",
+        buyer_nickname: str = "",
+        winning_price_krw: int | None = None,
+        dry_run: bool = False,
+        require_mention_tag: bool = True,
+        skip_if_already_posted: bool = False,
+    ) -> dict[str, Any]:
+        """Run a single-post winner @mention comment test using Damine Account 1 on the 24h hub."""
+        from nnos.channels.band.shell_band.band_accounts import BandAccounts
+        from nnos.channels.band.shell_band.band_session import (
+            DEFAULT_BAND_URL,
+            acquire_band_page,
+        )
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            WinnerMentionTarget,
+            assert_damine_leader_scope,
+            extract_live_winner_from_post_page,
+            post_winner_mention_comment,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        if is_damine_lockout_now(store_id):
+            return {
+                "ok": False,
+                "status": "SKIPPED_LOCKOUT",
+                "error": "다미네 21:00/21:30 마감 락아웃 보호 구간입니다.",
+            }
+
+        band_root = self._resolve_store_band_root(store_id)
+        accounts_store = BandAccounts(band_root)
+        loaded_accounts = accounts_store.load()
+        account = next((item for item in loaded_accounts if item.id == "default"), None)
+        if account is None:
+            raise RuntimeError("다미네 밴드 계정 1(default) 프로필을 찾을 수 없습니다.")
+        seller_identities = [
+            str(item.identity or "").strip()
+            for item in loaded_accounts
+            if str(item.identity or "").strip()
+        ]
+
+        session = accounts_store.session(account)
+        state = session.open(background=True)
+        if not state.get("connected"):
+            raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
+
+        resolved_url = str(post_url or "").strip()
+        db_matched_url, band_home_url = self._lookup_damine_band_urls(
+            runtime, title_query=title_query
+        )
+        if not resolved_url and db_matched_url:
+            resolved_url = db_matched_url
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            try:
+                page = acquire_band_page(
+                    browser.contexts[0],
+                    resolved_url or band_home_url or DEFAULT_BAND_URL,
+                )
+                page.set_default_timeout(15_000)
+
+                if not resolved_url:
+                    resolved_url = self._find_live_post_url_on_feed(
+                        page,
+                        band_home_url or DEFAULT_BAND_URL,
+                        title_query,
+                    )
+                if not resolved_url:
+                    return {
+                        "ok": False,
+                        "status": "FAILED",
+                        "error": (
+                            f"'{title_query}' 테스트 게시물 URL을 찾지 못했습니다. "
+                            "post_url을 직접 전달해 주세요."
+                        ),
+                    }
+
+                nick = str(buyer_nickname or "").strip().lstrip("@")
+                price = int(winning_price_krw) if winning_price_krw is not None else 0
+                live_winner: dict[str, Any] = {}
+
+                if not nick or price <= 0:
+                    page.goto(resolved_url, wait_until="domcontentloaded")
+                    try:
+                        page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
+                    live_winner = extract_live_winner_from_post_page(
+                        page, seller_identities=seller_identities
+                    )
+                    if not nick:
+                        nick = str(live_winner.get("buyer_nickname") or "").strip()
+                    if price <= 0:
+                        price = int(live_winner.get("winning_price_krw") or 0)
+
+                if not nick or price <= 0:
+                    return {
+                        "ok": True,
+                        "status": "SKIPPED",
+                        "post_url": resolved_url,
+                        "buyer_nickname": nick,
+                        "winning_price_krw": price,
+                        "error": "유효한 입찰 댓글이 없어 건너뛰었습니다.",
+                        "live_winner": live_winner,
+                    }
+
+                target = WinnerMentionTarget(
+                    post_uid=resolved_url.rstrip("/").rsplit("/", 1)[-1],
+                    post_url=resolved_url,
+                    title=title_query or "단건 테스트",
+                    buyer_nickname=nick,
+                    winning_price_krw=price,
+                )
+                result = post_winner_mention_comment(
+                    page,
+                    target,
+                    require_mention_tag=bool(require_mention_tag),
+                    dry_run=bool(dry_run),
+                    skip_if_already_posted=bool(skip_if_already_posted),
+                    seller_identities=seller_identities,
+                )
+            finally:
+                browser.close()
+
+        ok = result.status in {"POSTED", "DRY_RUN", "SKIPPED"}
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "status": result.status,
+            "post_url": result.post_url,
+            "buyer_nickname": result.buyer_nickname,
+            "winning_price_krw": result.winning_price_krw,
+            "amount_token": result.amount_token,
+            "comment_text": result.comment_text,
+            "mention_selected": result.mention_selected,
+            "error": result.error,
+            "diagnostics": result.diagnostics,
+            "live_winner": live_winner,
+        }
+        self._append_live_op(
+            source="band",
+            kind="damine_winner_mention_test",
+            message=(
+                f"다미네 낙찰 댓글 테스트 [{result.status}] "
+                f"{result.comment_text or result.buyer_nickname}"
+            ),
+            store_id=store_id,
+        )
+        return payload
+
     def get_rotation_candidates(
         self,
         store_id: str,
