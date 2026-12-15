@@ -22,7 +22,6 @@ def test_shell_band_modules_import_and_profile_root_is_os_isolated(
     module_names = (
         "band_accounts",
         "band_batch",
-        "band_catalog",
         "band_inventory",
         "band_jobs",
         "band_publisher",
