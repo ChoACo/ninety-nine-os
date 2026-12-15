@@ -72,11 +72,15 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
             <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 푸시 끄기</button>
             <button type="button" id="pushTestBtn" class="btn">테스트 발송</button>
           </div>
+          <div id="pushDevicesList" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
         </div>
         <div id="notifPrefsBox" class="kpi-tile" style="display:flex;flex-direction:column;gap:8px;"></div>
         <div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
-          <strong style="font-size:12px;">최근 인앱 알림</strong>
-          <div id="notifHistoryList" style="display:flex;flex-direction:column;gap:4px;font-size:12px;"></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong style="font-size:12px;">최근 운영 알림 히스토리</strong>
+            <button type="button" id="notifMarkAllReadBtn" class="btn" style="padding:3px 8px;font-size:11px;">모두 읽음</button>
+          </div>
+          <div id="notifHistoryList" style="display:flex;flex-direction:column;gap:6px;font-size:12px;"></div>
         </div>
       </div>
     `;
@@ -89,7 +93,50 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushDisableBtn = modal.querySelector("#pushDisableBtn");
   const pushTestBtn = modal.querySelector("#pushTestBtn");
   const prefsBox = modal.querySelector("#notifPrefsBox");
+  const pushDevicesList = modal.querySelector("#pushDevicesList");
+  const markAllReadBtn = modal.querySelector("#notifMarkAllReadBtn");
   const historyList = modal.querySelector("#notifHistoryList");
+  let serverHistory = [];
+
+  function detectDeviceLabel() {
+    const ua = navigator.userAgent || "";
+    const os = /Android/i.test(ua)
+      ? "Android"
+      : /iPhone|iPad|iPod/i.test(ua)
+        ? "iOS"
+        : /Windows/i.test(ua)
+          ? "Windows"
+          : /Mac/i.test(ua)
+            ? "macOS"
+            : "Web";
+    const br = /Edg\//i.test(ua)
+      ? "Edge"
+      : /Chrome/i.test(ua)
+        ? "Chrome"
+        : /Safari/i.test(ua)
+          ? "Safari"
+          : "Browser";
+    return `${os} ${br}`;
+  }
+
+  function updateUnreadBadge(unreadCount) {
+    if (!hudBtn) return;
+    const count = Math.max(0, Number(unreadCount || 0));
+    const existing = hudBtn.querySelector(".notif-unread-badge");
+    if (count > 0) {
+      if (existing) {
+        existing.textContent = count > 99 ? "99+" : String(count);
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "notif-unread-badge chip err";
+        badge.style.cssText = "padding:1px 5px;font-size:10px;margin-left:2px;line-height:1.2;";
+        badge.textContent = count > 99 ? "99+" : String(count);
+        hudBtn.appendChild(badge);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
 
   const closeNotifModal = (fromPop = false) => {
     if (!modal.classList.contains("open")) return;
@@ -143,24 +190,90 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   }
 
   function renderHistory() {
-    if (!history.length) {
+    const merged = serverHistory.length
+      ? serverHistory
+      : history.map((h) => ({ title: h.text, body: "", created_at: h.time, read: true, urgent: false }));
+    if (!merged.length) {
       historyList.innerHTML = `<span style="color:rgb(var(--theme-muted));">아직 수신된 알림이 없습니다.</span>`;
       return;
     }
-    historyList.innerHTML = history
-      .slice(0, 20)
-      .map(
-        (h) => `<div style="display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:4px;">
-          <span>${escapeHtml(h.text)}</span>
-          <span style="font-family:var(--font-mono);font-size:10px;color:rgb(var(--theme-muted));">${escapeHtml(h.time)}</span>
-        </div>`,
-      )
+    historyList.innerHTML = merged
+      .slice(0, 30)
+      .map((h) => {
+        const ts = String(h.created_at || "").replace("T", " ").slice(5, 16);
+        const dot = h.read ? "" : `<span style="display:inline-block;width:6px;height:6px;border-radius:99px;background:rgb(var(--theme-accent));margin-right:5px;"></span>`;
+        const borderStyle = h.urgent ? "border-left:3px solid #ef4444;padding-left:6px;" : "";
+        return `<div style="display:flex;flex-direction:column;gap:2px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:6px;${borderStyle}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+            <span style="font-weight:${h.read ? "500" : "700"};">${dot}${escapeHtml(h.title || "")}</span>
+            <span style="font-family:var(--font-mono);font-size:10px;color:rgb(var(--theme-muted));flex-shrink:0;">${escapeHtml(ts)}</span>
+          </div>
+          ${h.body ? `<div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(h.body)}</div>` : ""}
+        </div>`;
+      })
       .join("");
   }
 
+  async function refreshHistoryAndDevices() {
+    try {
+      const [histRes, subRes] = await Promise.all([
+        client.apiFetch("/api/push/history?limit=30"),
+        client.apiFetch("/api/push/subscriptions"),
+      ]);
+      serverHistory = Array.isArray(histRes.items) ? histRes.items : [];
+      updateUnreadBadge(histRes.unread_count || 0);
+      renderHistory();
+      if (pushDevicesList) {
+        const subs = Array.isArray(subRes.items) ? subRes.items : [];
+        if (!subs.length) {
+          pushDevicesList.innerHTML = `<span style="color:rgb(var(--theme-muted));">등록된 푸시 기기가 없습니다.</span>`;
+        } else {
+          pushDevicesList.innerHTML = subs
+            .map(
+              (s) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-top:1px solid rgb(var(--theme-line));">
+                <div style="min-width:0;">
+                  <div style="font-weight:700;">${escapeHtml(s.device_label || s.role)}</div>
+                  <div style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:10px;">${escapeHtml(s.host || "")} · ${escapeHtml(String(s.updated_at || "").slice(5, 16).replace("T", " "))}</div>
+                </div>
+                <button type="button" class="btn remove-sub-btn" data-id="${escapeHtml(s.endpoint_id)}" style="padding:3px 8px;font-size:11px;">해제</button>
+              </div>`,
+            )
+            .join("");
+          pushDevicesList.querySelectorAll(".remove-sub-btn").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              await client.apiFetch("/api/push/subscriptions/remove", {
+                method: "POST",
+                body: JSON.stringify({ endpoint_id: btn.dataset.id }),
+              });
+              showToast(toastHost, "선택한 기기의 푸시 구독을 해제했습니다.");
+              await refreshPushAndPrefs();
+            });
+          });
+        }
+      }
+    } catch {
+      renderHistory();
+    }
+  }
+
+  markAllReadBtn?.addEventListener("click", async () => {
+    try {
+      await client.apiFetch("/api/push/history/read", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      serverHistory = serverHistory.map((h) => ({ ...h, read: true }));
+      updateUnreadBadge(0);
+      renderHistory();
+      showToast(toastHost, "모든 알림을 읽음 처리했습니다.");
+    } catch (err) {
+      showToast(toastHost, `읽음 처리 실패: ${err.message}`);
+    }
+  });
+
   async function refreshPushAndPrefs() {
     renderInstallGuidance();
-    renderHistory();
+    void refreshHistoryAndDevices();
     try {
       const data = await client.apiFetch("/api/push/preferences");
       const prefs = data.preferences || {};
@@ -260,7 +373,10 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       });
       await client.apiFetch("/api/push/subscribe", {
         method: "POST",
-        body: JSON.stringify({ subscription: sub.toJSON() }),
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          device_label: detectDeviceLabel(),
+        }),
       });
       showToast(toastHost, "잠금화면 백그라운드 푸시를 활성화했습니다.");
       await refreshPushAndPrefs();

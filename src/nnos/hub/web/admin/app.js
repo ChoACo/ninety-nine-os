@@ -388,6 +388,116 @@ function updateLiveRotJob(job) {
   if (host) host.innerHTML = renderJobCardHtml(job, "🚀 밴드 예약 발행 작업");
 }
 
+function openBandRemoteLoginSheet(accountId, accountLabel) {
+  const store = state.activeStore;
+  const storeName = storeLabel(store);
+  let activeMode = "otp";
+  const bodyHtml = `
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="rlModeOtpBtn">🔢 일회용 번호 (폰 1대)</button>
+        <button type="button" class="btn" id="rlModeQrBtn">📷 QR 코드 (PC/보조폰)</button>
+        <button type="button" class="btn" id="rlRefreshBtn">🔄 화면 새로고침</button>
+      </div>
+      <div id="rlStatusMsg" class="kpi-tile" style="font-size:12px;">서버 PC 백그라운드 크롬을 여는 중...</div>
+      <div id="rlOtpBox" style="display:flex;gap:6px;align-items:center;">
+        <input id="rlOtpInput" class="input" inputmode="numeric" maxlength="10" placeholder="네이버 앱 일회용 번호 8자리" style="flex:1;" />
+        <button type="button" class="btn btn-emerald" id="rlSubmitOtpBtn">로그인 실행</button>
+      </div>
+      <div style="border:1px solid rgb(var(--theme-line));border-radius:12px;overflow:hidden;background:#111;min-height:180px;display:grid;place-items:center;">
+        <img id="rlScreenImg" alt="서버 크롬 화면" style="width:100%;max-height:420px;object-fit:contain;display:none;" />
+        <span id="rlScreenPlaceholder" style="font-size:12px;color:rgb(var(--theme-muted));padding:20px;">화면 불러오는 중...</span>
+      </div>
+      <div style="font-size:11px;color:rgb(var(--theme-muted));">
+        팁: 폰 1대일 때는 네이버 앱 → 메뉴(≡) → 설정 → 네이버 인증서/일회용 번호에서 8자리를 복사해 붙여넣으세요. 보안문자(CAPTCHA)가 뜨면 Chrome 원격 데스크톱으로 마무리할 수 있습니다.
+      </div>
+    </div>
+  `;
+  openSheet({
+    title: `🔑 ${storeName} · ${accountLabel} 원격 로그인`,
+    subtitle: `서버 PC 전용 크롬 프로필(${accountId}) 세션 저장`,
+    bodyHtml,
+  });
+
+  const statusEl = document.getElementById("rlStatusMsg");
+  const imgEl = document.getElementById("rlScreenImg");
+  const phEl = document.getElementById("rlScreenPlaceholder");
+  const otpBox = document.getElementById("rlOtpBox");
+  const otpInput = document.getElementById("rlOtpInput");
+  const submitBtn = document.getElementById("rlSubmitOtpBtn");
+  const modeOtpBtn = document.getElementById("rlModeOtpBtn");
+  const modeQrBtn = document.getElementById("rlModeQrBtn");
+  const refreshBtn = document.getElementById("rlRefreshBtn");
+
+  const applyResult = (res) => {
+    if (statusEl) {
+      statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "진행 중"}</span> ${escapeHtml(res.message || "")}`;
+    }
+    if (res.screenshot_data_url && imgEl && phEl) {
+      imgEl.src = res.screenshot_data_url;
+      imgEl.style.display = "block";
+      phEl.style.display = "none";
+    }
+    if (res.logged_in) {
+      showToast(toastHost, `${accountLabel} 원격 로그인 완료! 세션이 저장되었습니다.`);
+      void renderBandView();
+    }
+  };
+
+  const runStart = async (mode) => {
+    activeMode = mode;
+    if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
+    modeOtpBtn?.classList.toggle("btn-primary", mode === "otp");
+    modeQrBtn?.classList.toggle("btn-primary", mode === "qr");
+    if (statusEl) statusEl.textContent = "서버 PC 크롬 연결 중...";
+    try {
+      const res = await client.apiFetch(
+        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/start`,
+        { method: "POST", body: JSON.stringify({ mode }) },
+      );
+      applyResult(res);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+    }
+  };
+
+  modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
+  modeQrBtn?.addEventListener("click", () => void runStart("qr"));
+  refreshBtn?.addEventListener("click", async () => {
+    if (statusEl) statusEl.textContent = "화면 새로고침 중...";
+    try {
+      const res = await client.apiFetch(
+        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
+      );
+      applyResult(res);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+    }
+  });
+  submitBtn?.addEventListener("click", async () => {
+    const code = String(otpInput?.value || "").trim();
+    if (!code) {
+      showToast(toastHost, "일회용 번호 8자리를 입력하세요.");
+      return;
+    }
+    submitBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "일회용 번호 제출 및 세션 확인 중...";
+    try {
+      const res = await client.apiFetch(
+        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/otp`,
+        { method: "POST", body: JSON.stringify({ otp_code: code }) },
+      );
+      applyResult(res);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  void runStart(activeMode);
+}
+
 function openBandDetailSheet(p) {
   if (!p) return;
   const urls = photoOrigUrls(p, client);
@@ -482,10 +592,13 @@ async function renderBandView() {
         </div>
         <span class="chip ${dm.lockout_active ? "rose" : "emerald"}">${dm.lockout_active ? "🔒 락아웃 보호 중" : dm.is_damine ? "✓ 정상 대기" : "상시 운영"}</span>
       </div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center;">
         ${accts
           .map(
-            (a) => `<span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>`,
+            (a) => `<div style="display:inline-flex;align-items:center;gap:4px;">
+              <span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>
+              <button type="button" class="btn band-remote-login-btn" data-acct="${escapeHtml(a.account_id || "default")}" data-label="${escapeHtml(a.label || a.account_id || "계정")}" style="padding:3px 8px;font-size:11px;">🔑 로그인</button>
+            </div>`,
           )
           .join("")}
       </div>
@@ -564,6 +677,12 @@ async function renderBandView() {
     hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
     showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
   };
+  host.querySelectorAll(".band-remote-login-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openBandRemoteLoginSheet(btn.dataset.acct || "default", btn.dataset.label || "밴드 계정");
+    });
+  });
+
   document.getElementById("bandScanQuickBtn")?.addEventListener("click", () => void triggerScan("incremental", 3));
   document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));
 }
@@ -865,7 +984,8 @@ async function renderSystemView() {
                       data-sub="매장 픽업 전용 · ${escapeHtml(scopeLabel)} (/pickup)"
                       data-path="${escapeHtml(t.pairing_path)}">📱 QR 보기</button>
                     <button type="button" class="btn copy-tok-btn" data-url="${escapeHtml(fullUrl)}">링크 복사</button>
-                    <button type="button" class="btn copy-raw-tok-btn" data-token="${escapeHtml(t.token || "")}">토큰 복사</button>
+                    <button type="button" class="btn copy-raw-tok-btn" data-id="${escapeHtml(t.token_id)}">토큰 복사</button>
+                    <button type="button" class="btn alert-tok-btn" data-id="${escapeHtml(t.token_id)}" data-label="${escapeHtml(t.label)}">🔔 알림</button>
                     <button type="button" class="btn rot-tok-btn" data-id="${escapeHtml(t.token_id)}">재발급</button>
                     <button type="button" class="btn btn-danger rev-tok-btn" data-id="${escapeHtml(t.token_id)}">폐기</button>
                   </div>
@@ -873,6 +993,73 @@ async function renderSystemView() {
               })
               .join("") || `<div style="color:rgb(var(--theme-muted));font-size:12px;">발급된 픽업 전용 토큰이 없습니다.</div>`
           }
+        </div>
+      </div>
+
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card-title" style="margin-bottom:0;"><span>📢 픽업 기기 커스텀 알림 발송</span></div>
+        <form id="customPushForm" style="display:grid;gap:8px;">
+          <select id="customPushTarget" class="select">
+            <option value="all_pickup">전체 매장 픽업 기기</option>
+            ${tokens
+              .map(
+                (t) => `<option value="${escapeHtml(t.token_id)}">${escapeHtml(t.label)} (${t.store_scope === "all" ? "전체" : storeLabel(t.store_scope)})</option>`,
+              )
+              .join("")}
+          </select>
+          <input id="customPushTitle" class="input" placeholder="알림 제목 (기본: 매장 안내)" value="매장 안내" />
+          <input id="customPushBody" class="input" placeholder="픽업 기기에 울릴 메시지를 입력하세요 (예: 랄프로렌 니트 택배 보류)" />
+          <button type="submit" id="customPushSubmitBtn" class="btn btn-primary">🔔 지금 알림 발송</button>
+        </form>
+      </div>
+
+      <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card-title" style="margin-bottom:0;">
+          <span>🩺 24시간 허브 헬스 대시보드</span>
+          <span class="chip ${diag.band_session_alerts?.length ? "warn" : "ok"}">
+            ${diag.band_session_alerts?.length ? `세션 주의 ${diag.band_session_alerts.length}` : "정상 가동"}
+          </span>
+        </div>
+        <div class="kpi-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">
+          <div class="kpi-tile">
+            <div style="font-size:11px;color:rgb(var(--theme-muted));">가동 시간</div>
+            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(Math.floor(Number(diag.uptime_sec || 0) / 3600) + "시간 " + Math.floor((Number(diag.uptime_sec || 0) % 3600) / 60) + "분")}</div>
+          </div>
+          <div class="kpi-tile">
+            <div style="font-size:11px;color:rgb(var(--theme-muted));">디스크 여유</div>
+            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.disk_free_gb ?? "-"))} / ${escapeHtml(String(diag.disk_total_gb ?? "-"))} GB</div>
+          </div>
+          <div class="kpi-tile">
+            <div style="font-size:11px;color:rgb(var(--theme-muted));">실시간 SSE / 푸시</div>
+            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.sse_clients ?? 0))}/${escapeHtml(String(diag.max_sse_clients ?? 32))} · 🔔${escapeHtml(String(diag.push_subscriptions_total ?? 0))}</div>
+          </div>
+          <div class="kpi-tile">
+            <div style="font-size:11px;color:rgb(var(--theme-muted));">Google Drive 미러</div>
+            <div style="font-weight:800;">${diag.backup_mirror_exists ? "✅ 연결됨" : diag.backup_mirror_dir ? "⚠ 경로 확인" : "미설정"}</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${Object.entries(diag.store_health || {})
+            .map(([sid, sh]) => {
+              const bkChip =
+                sh.backup_ok === true
+                  ? `<span class="chip ok">백업 정상${sh.backup_fk_ok ? " · FK OK" : ""}</span>`
+                  : sh.backup_ok === false
+                    ? `<span class="chip err">백업 오류</span>`
+                    : `<span class="chip">백업 없음</span>`;
+              const bandChip =
+                Number(sh.band_total || 0) > 0 && Number(sh.band_connected || 0) === Number(sh.band_total || 0)
+                  ? `<span class="chip ok">밴드 ${sh.band_connected}/${sh.band_total}</span>`
+                  : `<span class="chip warn">밴드 ${sh.band_connected || 0}/${sh.band_total || 0}</span>`;
+              return `<div class="kpi-tile" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <strong>${escapeHtml(storeLabel(sid))}</strong>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">DB ${escapeHtml(String(sh.db_size_mb ?? 0))}MB (WAL ${escapeHtml(String(sh.wal_size_mb ?? 0))}MB)</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">${bkChip}${bandChip}</div>
+              </div>`;
+            })
+            .join("")}
         </div>
       </div>
 
@@ -924,9 +1111,10 @@ async function renderSystemView() {
       }
     });
   });
+  const rawTokenById = new Map(tokens.map((t) => [String(t.token_id || ""), String(t.token || "")]));
   host.querySelectorAll(".copy-raw-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const raw = btn.dataset.token || "";
+      const raw = rawTokenById.get(String(btn.dataset.id || "")) || "";
       if (!raw) return;
       try {
         await navigator.clipboard.writeText(raw);
@@ -936,6 +1124,45 @@ async function renderSystemView() {
       }
     });
   });
+  host.querySelectorAll(".alert-tok-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sel = document.getElementById("customPushTarget");
+      const bodyInp = document.getElementById("customPushBody");
+      if (sel) sel.value = btn.dataset.id || "all_pickup";
+      bodyInp?.scrollIntoView({ behavior: "smooth", block: "center" });
+      bodyInp?.focus();
+      showToast(toastHost, `[${btn.dataset.label || "픽업"}] 대상이 선택되었습니다.`);
+    });
+  });
+
+  document.getElementById("customPushForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const target_token_id = document.getElementById("customPushTarget")?.value || "all_pickup";
+    const title = (document.getElementById("customPushTitle")?.value || "").trim() || "매장 안내";
+    const bodyText = (document.getElementById("customPushBody")?.value || "").trim();
+    if (!bodyText) {
+      showToast(toastHost, "알림 메시지 내용을 입력하세요.");
+      return;
+    }
+    const submitBtn = document.getElementById("customPushSubmitBtn");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/push/send-custom", {
+        method: "POST",
+        body: JSON.stringify({ target_token_id, title, body: bodyText, urgent: true }),
+      });
+      const pushSummary =
+        res.total > 0 ? `푸시 ${res.sent}/${res.total}대 + 실시간 알림` : "실시간 인앱 알림 & 히스토리 기록";
+      showToast(toastHost, `📢 알림 발송 완료 (${pushSummary})`);
+      const bodyInp = document.getElementById("customPushBody");
+      if (bodyInp) bodyInp.value = "";
+    } catch (err) {
+      showToast(toastHost, `알림 발송 실패: ${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
   host.querySelectorAll(".rot-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/rotate`, {

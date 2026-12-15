@@ -405,12 +405,11 @@ def _query_band_sold_items(
                        bp.comments_summary,
                        bp.thumbnail_path,
                        bp.photo_urls_json,
-                       CASE
-                           WHEN NULLIF(bp.updated_at, '') IS NOT NULL
-                            AND bp.updated_at > COALESCE(bp.posted_at, '')
-                           THEN bp.updated_at
-                           ELSE COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
-                       END AS sold_at,
+                       COALESCE(
+                           NULLIF(so.sold_at, ''),
+                           NULLIF(bp.posted_at, ''),
+                           bp.updated_at
+                       ) AS sold_at,
                        ccl.sku_id AS linked_sku_id,
                        COALESCE(s.sku_code, '') AS sku_code,
                        COALESCE(s.title, '') AS sku_title,
@@ -422,13 +421,25 @@ def _query_band_sold_items(
                  AND UPPER(ccl.channel_code) = 'BAND'
                 LEFT JOIN skus AS s
                   ON s.sku_id = ccl.sku_id
+                LEFT JOIN (
+                    SELECT sku_id, MAX(sold_at) AS sold_at
+                    FROM sale_outcomes
+                    WHERE LOWER(channel_code) = 'band'
+                    GROUP BY sku_id
+                ) AS so
+                  ON so.sku_id = ccl.sku_id
                 WHERE UPPER(bp.post_status) = 'SOLD'
-                  AND (
-                      date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
-                          >= date(?)
-                      OR date(substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at), 1, 10))
-                          >= date(?)
-                  )
+                  AND date(
+                      substr(
+                          COALESCE(
+                              NULLIF(so.sold_at, ''),
+                              NULLIF(bp.posted_at, ''),
+                              bp.updated_at
+                          ),
+                          1,
+                          10
+                      )
+                  ) >= date(?)
                   AND NOT EXISTS (
                       SELECT 1 FROM cross_channel_links AS c2
                       JOIN skus AS s2 ON s2.sku_id = c2.sku_id
@@ -438,7 +449,7 @@ def _query_band_sold_items(
                   )
                 ORDER BY sold_at DESC;
                 """,
-                (start_date, start_date),
+                (start_date,),
             ).fetchall()
         )
     except sqlite3.OperationalError:
@@ -484,11 +495,39 @@ def _query_band_sold_items(
         if sid:
             linked_sku_ids.append(sid)
 
+    # Title-based SKU fallback for unlinked Band posts missing local/remote thumbnails
+    unlinked_titles: list[str] = []
+    for row in raw_band_rows:
+        if not str(row["linked_sku_id"] or "").strip():
+            title_norm = str(row["title"] or "").strip().lower()
+            if title_norm:
+                unlinked_titles.append(title_norm)
+    title_to_sku_id: dict[str, str] = {}
+    if unlinked_titles:
+        uniq_titles = list(dict.fromkeys(unlinked_titles))
+        placeholders = ",".join("?" for _ in uniq_titles)
+        try:
+            matched_rows = conn.execute(
+                f"SELECT sku_id, LOWER(TRIM(title)) AS norm_title FROM skus "  # noqa: S608
+                f"WHERE LOWER(TRIM(title)) IN ({placeholders});",
+                uniq_titles,
+            ).fetchall()
+            for mr in matched_rows:
+                nt = str(mr["norm_title"] or "").strip()
+                sid_m = str(mr["sku_id"] or "").strip()
+                if nt and sid_m and nt not in title_to_sku_id:
+                    title_to_sku_id[nt] = sid_m
+                    linked_sku_ids.append(sid_m)
+        except sqlite3.OperationalError:
+            pass
+
     sku_media_map = _load_sku_media_map(conn, list(dict.fromkeys(linked_sku_ids)))
 
     for row in raw_band_rows:
         band_pid = str(row["band_pid"])
         sku_id = str(row["linked_sku_id"] or "").strip()
+        if not sku_id:
+            sku_id = title_to_sku_id.get(str(row["title"] or "").strip().lower(), "")
         sold_price = int(row["sold_price_krw"] or row["list_price_krw"] or 0)
         buyer_nickname = extract_winner_nickname(
             str(row["comments_summary"] or row["winning_comment"] or ""),

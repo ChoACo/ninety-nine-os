@@ -148,6 +148,7 @@ export function createHubClient(surface = "admin") {
         "hub_token_rotated",
         "hub_token_revoked",
         "token_rotated",
+        "custom_alert",
       ];
       for (const evt of eventTypes) {
         es.addEventListener(evt, (e) => {

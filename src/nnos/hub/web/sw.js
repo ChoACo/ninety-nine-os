@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-f";
-const MEDIA_CACHE = "nnos-media-v4-f";
+const SHELL_CACHE = "nnos-shell-v4-i";
+const MEDIA_CACHE = "nnos-media-v4-i";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [
@@ -20,15 +20,27 @@ const SHELL_ASSETS = [
   "/shared/sheet.js",
   "/shared/gestures.js",
   "/shared/backnav.js",
+  "/admin/app.js",
+  "/pickup/app.js",
   "/icons/admin-192.png",
   "/icons/pickup-192.png",
 ];
+
+function normalizedMediaCacheKey(reqUrl) {
+  const clean = new URL(reqUrl.href);
+  clean.searchParams.delete("token");
+  return clean.href;
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then((cache) =>
+        Promise.allSettled(
+          SHELL_ASSETS.map((asset) => cache.add(asset)),
+        ),
+      )
       .then(() => self.skipWaiting()),
   );
 });
@@ -82,16 +94,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Thumbnail media cache (LRU)
+  // Thumbnail media cache (LRU, normalized key without ?token= so token rotation keeps cache warm)
   if (url.pathname.includes("/media/") && !url.searchParams.get("size")?.includes("full")) {
+    const cacheKey = normalizedMediaCacheKey(url);
     event.respondWith(
       caches.open(MEDIA_CACHE).then(async (cache) => {
-        const cached = await cache.match(req);
+        const cached = await cache.match(cacheKey);
         if (cached) return cached;
         try {
           const res = await fetch(req);
           if (res.ok) {
-            await cache.put(req, res.clone());
+            await cache.put(cacheKey, res.clone());
             await trimCache(cache, MAX_MEDIA_ENTRIES);
           }
           return res;

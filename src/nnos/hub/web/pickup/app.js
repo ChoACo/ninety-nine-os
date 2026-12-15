@@ -884,7 +884,20 @@ async function bootstrap() {
     state.sse?.close();
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
-      onEvent: (evt) => {
+      onEvent: (evt, data) => {
+        if (evt === "custom_alert") {
+          const pl = data?.payload || data || {};
+          const target = String(pl.target_token_id || "all_pickup");
+          const myTid = String(state.whoami?.token_id || "");
+          if (target === "all_pickup" || (myTid && target === myTid)) {
+            const title = String(pl.title || "매장 안내");
+            const msg = String(pl.body || "");
+            haptic([120, 60, 120]);
+            showToast(toastHost, `📢 ${title}: ${msg}`, { durationMs: 8000 });
+            pwaNotif.recordNotification(`${title}: ${msg}`);
+          }
+          return;
+        }
         if (
           evt === "pickup_updated" ||
           evt === "sale_confirmed" ||

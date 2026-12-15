@@ -80,6 +80,12 @@ class _AuthRateLimiter:
                 ]
                 for ip in stale:
                     self._failures.pop(ip, None)
+            if len(self._blocked_until) > 512:
+                expired_blocks = [
+                    ip for ip, until in self._blocked_until.items() if until <= now
+                ]
+                for ip in expired_blocks:
+                    self._blocked_until.pop(ip, None)
             history = [t for t in self._failures.get(client_ip, []) if t >= cutoff]
             history.append(now)
             self._failures[client_ip] = history
@@ -411,6 +417,15 @@ class HubApiServer:
                 if path == "/health":
                     self._send_json(200, daemon.health_snapshot())
                     return
+                if path == "/":
+                    target = f"/admin?{parsed.query}" if parsed.query else "/admin"
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
                 asset = load_web_asset(path)
                 if asset is not None:
                     raw_bytes, content_type = asset
@@ -443,6 +458,23 @@ class HubApiServer:
                         server_ref._push_manager.get_preferences(principal),
                     )
                     return
+                if path == "/api/push/history":
+                    qs = parse_qs(parsed.query)
+                    try:
+                        limit = int((qs.get("limit") or ["40"])[0])
+                    except ValueError:
+                        limit = 40
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.list_history(principal, limit=limit),
+                    )
+                    return
+                if path == "/api/push/subscriptions":
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.list_subscriptions(principal),
+                    )
+                    return
                 if path == "/api/stores":
                     self._send_json(
                         200,
@@ -472,7 +504,13 @@ class HubApiServer:
                 if path == "/api/hub/diagnostics":
                     if not self._require_admin(principal):
                         return
-                    self._send_json(200, daemon.get_hub_diagnostics())
+                    diag = daemon.get_hub_diagnostics()
+                    diag["sse_clients"] = server_ref._active_sse_clients
+                    diag["max_sse_clients"] = server_ref._max_sse_clients
+                    diag["push_subscriptions_total"] = (
+                        server_ref._push_manager.total_subscription_count
+                    )
+                    self._send_json(200, diag)
                     return
                 if path == "/api/hub/logs/tail":
                     if not self._require_admin(principal):
@@ -525,6 +563,30 @@ class HubApiServer:
                     self._send_security_headers()
                     self.end_headers()
                     self.wfile.write(svg_bytes)
+                    return
+                if (
+                    len(parts) == 8
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3] == "band"
+                    and parts[4] == "accounts"
+                    and parts[6] == "remote-login"
+                    and parts[7] == "status"
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    account_id = unquote(parts[5])
+                    qs = parse_qs(parsed.query)
+                    switch_mode = str((qs.get("mode") or [""])[0] or "").strip()
+                    try:
+                        result = daemon.poll_band_remote_login(
+                            store_id, account_id, switch_mode=switch_mode
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, RuntimeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
                 if len(parts) == 4 and parts[:2] == ["api", "stores"]:
                     if not self._require_admin(principal):
@@ -785,10 +847,35 @@ class HubApiServer:
                 if path == "/api/push/subscribe":
                     raw_sub = body.get("subscription")
                     sub = raw_sub if isinstance(raw_sub, dict) else body
+                    device_label = str(body.get("device_label") or "").strip()
                     try:
                         self._send_json(
                             200,
-                            server_ref._push_manager.subscribe(principal, sub),
+                            server_ref._push_manager.subscribe(
+                                principal,
+                                sub,
+                                device_label=device_label,
+                            ),
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if path == "/api/push/history/read":
+                    raw_ids = body.get("ids")
+                    ids = list(raw_ids) if isinstance(raw_ids, list) else None
+                    self._send_json(
+                        200,
+                        server_ref._push_manager.mark_history_read(principal, item_ids=ids),
+                    )
+                    return
+                if path == "/api/push/subscriptions/remove":
+                    try:
+                        self._send_json(
+                            200,
+                            server_ref._push_manager.remove_subscription_by_id(
+                                principal,
+                                str(body.get("endpoint_id") or ""),
+                            ),
                         )
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
@@ -809,6 +896,63 @@ class HubApiServer:
                         200,
                         server_ref._push_manager.send_test_push(principal),
                     )
+                    return
+                if path == "/api/push/send-custom":
+                    if not self._require_admin(principal):
+                        return
+                    try:
+                        res = server_ref._push_manager.send_custom_push(
+                            str(body.get("target_token_id") or "all_pickup"),
+                            title=str(body.get("title") or ""),
+                            body=str(body.get("body") or ""),
+                            urgent=bool(body.get("urgent", True)),
+                            url=str(body.get("url") or "/pickup"),
+                        )
+                        daemon.publish_event(
+                            "custom_alert",
+                            "all",
+                            {
+                                "target_token_id": res["target_token_id"],
+                                "title": res["title"],
+                                "body": res["body"],
+                                "urgent": bool(body.get("urgent", True)),
+                            },
+                        )
+                        self._send_json(200, res)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 8
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3] == "band"
+                    and parts[4] == "accounts"
+                    and parts[6] == "remote-login"
+                    and parts[7] in {"start", "otp"}
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    account_id = unquote(parts[5])
+                    action = parts[7]
+                    try:
+                        if action == "start":
+                            res = daemon.start_band_remote_login(
+                                store_id,
+                                account_id,
+                                mode=str(body.get("mode") or "otp"),
+                            )
+                        else:
+                            res = daemon.submit_band_remote_login_otp(
+                                store_id,
+                                account_id,
+                                str(body.get("otp_code") or ""),
+                            )
+                        self._send_json(200, res)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, RuntimeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
 
                 if (

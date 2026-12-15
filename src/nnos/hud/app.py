@@ -639,6 +639,7 @@ class MissionControlWindow(
             self.intake_nav_button = intake_button
         self._set_optimization_pending_count(self.optimization.optimization_pending_count)
 
+        self._inactive_telemetry_ticks: int = 0
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(5_000)
         self._refresh_timer.timeout.connect(self._refresh_telemetry)
@@ -883,11 +884,16 @@ class MissionControlWindow(
         if succeeded and isinstance(result, dict):
             self.settings.apply_login_statuses(result)
 
-    def _refresh_telemetry(self) -> None:
-        """Ask the reader worker for a snapshot; in-flight ticks are dropped."""
+    def _refresh_telemetry(self, *, force: bool = False) -> None:
+        """Ask the reader worker for a snapshot; throttle hidden store windows to save CPU."""
         self._sync_force_stop_button()
+        if not force and not self.isVisible():
+            self._inactive_telemetry_ticks = getattr(self, "_inactive_telemetry_ticks", 0) + 1
+            if self._inactive_telemetry_ticks % 6 != 0:
+                return
+        else:
+            self._inactive_telemetry_ticks = 0
         self.view_model.refresh()
-        QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
 
     def _bulk_work_running(self) -> bool:
         bunjang_task = self._bunjang_task
@@ -1664,8 +1670,12 @@ class MultiStoreShellWindow(QMainWindow):
         if not self._prewarm_cdp:
             return
         store_secrets = getattr(window, "secure_store", None)
-        if store_secrets is not None and store_secrets.get("mobile_web_enabled") == "false":
-            return
+        if store_secrets is not None:
+            mobile_flag = store_secrets.get("mobile_web_enabled")
+            if mobile_flag == "false":
+                return
+            if store_secrets.get("remote_hub_enabled") == "true" and mobile_flag != "true":
+                return
         if self._mobile_hub_bridge is None:
             port = DEFAULT_MOBILE_WEB_PORT
             token = ""
@@ -1864,6 +1874,7 @@ class MultiStoreShellWindow(QMainWindow):
         self._apply_store_accent(profile_id)
         self.store_badge.setText(self._store_badge_text(profile_id))
         self.setWindowTitle(_STORE_TITLES[profile_id])
+        window._refresh_telemetry(force=True)
 
     def _apply_store_accent(self, profile_id: str) -> None:
         accent, bar_background, checked_background = _STORE_ACCENTS[profile_id]

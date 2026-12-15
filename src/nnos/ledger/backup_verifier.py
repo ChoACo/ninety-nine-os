@@ -52,13 +52,24 @@ def verify_sqlite_backup(backup_path: Path) -> dict[str, Any]:
                 if tbl in existing_tables:
                     cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl};").fetchone()  # noqa: S608
                     table_counts[tbl] = int(cnt[0]) if cnt else 0
+            fk_rows = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            fk_issues = len(fk_rows)
+            fk_ok = fk_issues == 0
+            overall_ok = quick_ok and fk_ok
+            err_parts: list[str] = []
+            if not quick_ok:
+                err_parts.append("; ".join(checks[:5]))
+            if not fk_ok:
+                err_parts.append(f"foreign_key_check failed ({fk_issues} violations)")
             return {
-                "ok": quick_ok,
+                "ok": overall_ok,
                 "path": str(target),
                 "size_bytes": size_bytes,
                 "quick_check": checks[0] if checks else "unknown",
+                "foreign_key_ok": fk_ok,
+                "foreign_key_issues": fk_issues,
                 "tables": table_counts,
-                "error": "" if quick_ok else "; ".join(checks[:5]),
+                "error": "; ".join(err_parts),
             }
         finally:
             conn.close()

@@ -10,6 +10,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     # Legacy root compatibility (preserves PR-88~PR-110 markers)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/legacy": ("index.html", "text/html; charset=utf-8"),
     # v3 Modular Role-Separated Web Apps
     "/admin": ("admin/index.html", "text/html; charset=utf-8"),
     "/admin/index.html": ("admin/index.html", "text/html; charset=utf-8"),

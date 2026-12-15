@@ -70,6 +70,8 @@ class RemoteHubSyncClient:
         method: str,
         path: str,
         body: dict[str, Any] | None = None,
+        *,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.hub_url}{path}"
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -79,7 +81,10 @@ class RemoteHubSyncClient:
             headers=self._headers(json_body=body is not None),
             method=method,
         )
-        with urlopen(req, timeout=self.timeout_sec) as resp:
+        effective_timeout = (
+            max(1.0, float(timeout_sec)) if timeout_sec is not None else self.timeout_sec
+        )
+        with urlopen(req, timeout=effective_timeout) as resp:
             raw = resp.read().decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             return parsed if isinstance(parsed, dict) else {"data": parsed}
@@ -106,16 +111,12 @@ class RemoteHubSyncClient:
 
     def trigger_remote_self_update(self, *, force_restart: bool = False) -> dict[str, Any]:
         """Instruct the 24/7 Laptop Hub to git pull and restart cleanly."""
-        prev_timeout = self.timeout_sec
-        self.timeout_sec = max(prev_timeout, 60.0)
-        try:
-            return self._request_json(
-                "POST",
-                "/api/hub/self-update",
-                body={"force_restart": bool(force_restart)},
-            )
-        finally:
-            self.timeout_sec = prev_timeout
+        return self._request_json(
+            "POST",
+            "/api/hub/self-update",
+            body={"force_restart": bool(force_restart)},
+            timeout_sec=max(self.timeout_sec, 60.0),
+        )
 
     def push_sku(self, store_id: str, sku_payload: dict[str, Any]) -> dict[str, Any]:
         enc_store = quote(store_id, safe="")

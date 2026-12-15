@@ -122,6 +122,17 @@ def test_pickup_includes_old_band_post_sold_today(tmp_path: Path) -> None:
     db = _TempDb(tmp_path / "test.db")
     with db.write_connection() as conn:
         conn.execute(
+            "INSERT INTO skus (sku_id, sku_code, title) VALUES ('sku-1', '1001', '폴로 니트');"
+        )
+        conn.execute(
+            "INSERT INTO cross_channel_links (link_id, sku_id, channel_code, remote_pid) "
+            "VALUES ('l1', 'sku-1', 'BAND', 'bp-old-1');"
+        )
+        conn.execute(
+            "INSERT INTO sale_outcomes (sku_id, channel_code, final_sold_price_krw, sold_at) "
+            "VALUES ('sku-1', 'band', 12000, '2026-12-15T21:51:00+09:00');"
+        )
+        conn.execute(
             """
             INSERT INTO band_ledger_posts (
                 band_pid, post_url, title, sold_price_krw, post_status,
@@ -136,6 +147,25 @@ def test_pickup_includes_old_band_post_sold_today(tmp_path: Path) -> None:
                 "루이",
                 "2026-11-30T10:00:00+09:00",
                 "2026-12-15T21:51:00+09:00",
+            ),
+        )
+        # Old post touched by today's 30-day scan (updated_at=today, no sale_outcomes)
+        # must NOT leak into "today" or "7d" filters!
+        conn.execute(
+            """
+            INSERT INTO band_ledger_posts (
+                band_pid, post_url, title, sold_price_krw, post_status,
+                buyer_name, posted_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'SOLD', ?, ?, ?);
+            """,
+            (
+                "bp-old-rescanned",
+                "https://band.us/band/1/post/2",
+                "15일전 판매 스캔갱신 상품",
+                15000,
+                "케인",
+                "2026-11-30T10:00:00+09:00",
+                "2026-12-15T22:00:00+09:00",
             ),
         )
 

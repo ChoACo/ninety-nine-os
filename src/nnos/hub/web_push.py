@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -383,6 +384,9 @@ class HubWebPushManager:
         self._preferences: dict[str, dict[str, Any]] = {}
         # endpoint -> subscription record
         self._subscriptions: dict[str, dict[str, Any]] = {}
+        # bounded persisted notification history (newest first)
+        self._history: list[dict[str, Any]] = []
+        self._max_history_items = 120
         self._stop_event = threading.Event()
         self._bus_thread: threading.Thread | None = None
         self._load_or_init_vapid()
@@ -396,6 +400,15 @@ class HubWebPushManager:
     @property
     def is_available(self) -> bool:
         return bool(self.vapid_public_key)
+
+    @property
+    def total_subscription_count(self) -> int:
+        with self._lock:
+            return len(self._subscriptions)
+
+    @staticmethod
+    def _endpoint_id(endpoint: str) -> str:
+        return hashlib.sha256(endpoint.encode("utf-8")).hexdigest()[:12]
 
     def get_preferences(self, principal: AuthPrincipal) -> dict[str, Any]:
         with self._lock:
@@ -455,6 +468,8 @@ class HubWebPushManager:
         self,
         principal: AuthPrincipal,
         subscription: dict[str, Any],
+        *,
+        device_label: str = "",
     ) -> dict[str, Any]:
         endpoint = str(subscription.get("endpoint") or "").strip()
         keys = subscription.get("keys")
@@ -464,19 +479,172 @@ class HubWebPushManager:
         auth = str(keys.get("auth") or "").strip()
         if not p256dh or not auth:
             raise ValueError("PushSubscription keys.p256dh and keys.auth are required")
+        cleaned_label = str(device_label or "").strip()[:80]
         rec = {
             "endpoint": endpoint,
+            "endpoint_id": self._endpoint_id(endpoint),
             "keys": {"p256dh": p256dh, "auth": auth},
             "token_id": principal.token_id,
             "role": principal.role,
             "store_scope": principal.store_scope,
             "allowed_stores": list(principal.allowed_stores),
+            "device_label": cleaned_label or principal.label or principal.role,
             "updated_at": kst_now().isoformat(),
         }
         with self._lock:
             self._subscriptions[endpoint] = rec
             self._save_state()
-        return {"ok": True, "endpoint": endpoint, "token_id": principal.token_id}
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "endpoint_id": rec["endpoint_id"],
+            "token_id": principal.token_id,
+        }
+
+    def list_subscriptions(self, principal: AuthPrincipal) -> dict[str, Any]:
+        """List sanitized per-device push subscriptions owned by the caller (or all for admin)."""
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            for ep, rec in self._subscriptions.items():
+                if not principal.is_admin and rec.get("token_id") != principal.token_id:
+                    continue
+                host = urlparse(ep).netloc or "push-endpoint"
+                items.append(
+                    {
+                        "endpoint_id": str(rec.get("endpoint_id") or self._endpoint_id(ep)),
+                        "host": host,
+                        "device_label": str(rec.get("device_label") or rec.get("role") or "기기"),
+                        "token_id": str(rec.get("token_id") or ""),
+                        "role": str(rec.get("role") or ROLE_PICKUP),
+                        "updated_at": str(rec.get("updated_at") or ""),
+                        "is_own_token": rec.get("token_id") == principal.token_id,
+                    }
+                )
+        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        return {"items": items, "count": len(items)}
+
+    def remove_subscription_by_id(
+        self,
+        principal: AuthPrincipal,
+        endpoint_id: str,
+    ) -> dict[str, Any]:
+        target_id = str(endpoint_id or "").strip()
+        if not target_id:
+            raise ValueError("endpoint_id is required")
+        with self._lock:
+            matched_ep = ""
+            for ep, rec in self._subscriptions.items():
+                cur_id = str(rec.get("endpoint_id") or self._endpoint_id(ep))
+                if cur_id == target_id:
+                    if principal.is_admin or rec.get("token_id") == principal.token_id:
+                        matched_ep = ep
+                    break
+            if matched_ep:
+                self._subscriptions.pop(matched_ep, None)
+                self._save_state()
+                return {"ok": True, "removed": True, "endpoint_id": target_id}
+        return {"ok": True, "removed": False, "endpoint_id": target_id}
+
+    def _record_history(
+        self,
+        *,
+        category: str,
+        title: str,
+        body: str,
+        url: str,
+        store_id: str,
+        roles: tuple[str, ...],
+        urgent: bool = False,
+        target_token_id: str = "",
+    ) -> dict[str, Any]:
+        now_iso = kst_now().isoformat(timespec="seconds")
+        entry_id = hashlib.sha256(
+            f"{now_iso}|{category}|{store_id}|{title}|{body}|{len(self._history)}".encode()
+        ).hexdigest()[:14]
+        entry: dict[str, Any] = {
+            "id": entry_id,
+            "category": category,
+            "title": title,
+            "body": body,
+            "url": url,
+            "store_id": store_id,
+            "roles": list(roles),
+            "target_token_id": str(target_token_id or "").strip(),
+            "urgent": bool(urgent),
+            "created_at": now_iso,
+            "read_by": [],
+        }
+        with self._lock:
+            self._history.insert(0, entry)
+            if len(self._history) > self._max_history_items:
+                self._history = self._history[: self._max_history_items]
+            self._save_state()
+        return entry
+
+    def _history_visible_to(self, entry: dict[str, Any], principal: AuthPrincipal) -> bool:
+        target_tid = str(entry.get("target_token_id") or "").strip()
+        if target_tid and target_tid != "all_pickup":
+            if not principal.is_admin and principal.token_id != target_tid:
+                return False
+        roles = entry.get("roles") or []
+        if roles and principal.role not in roles:
+            return False
+        store_id = str(entry.get("store_id") or "")
+        if (
+            not principal.is_admin
+            and store_id
+            and store_id not in {"all", "hub"}
+            and principal.store_scope != "all"
+            and principal.allowed_stores
+            and store_id not in principal.allowed_stores
+        ):
+            return False
+        return True
+
+    def list_history(self, principal: AuthPrincipal, *, limit: int = 40) -> dict[str, Any]:
+        cap = max(1, min(100, int(limit)))
+        tid = principal.token_id
+        with self._lock:
+            visible = [e for e in self._history if self._history_visible_to(e, principal)]
+            unread_count = sum(1 for e in visible if tid not in (e.get("read_by") or []))
+            items = [
+                {
+                    "id": str(e.get("id") or ""),
+                    "category": str(e.get("category") or ""),
+                    "title": str(e.get("title") or ""),
+                    "body": str(e.get("body") or ""),
+                    "url": str(e.get("url") or "/admin"),
+                    "store_id": str(e.get("store_id") or ""),
+                    "urgent": bool(e.get("urgent", False)),
+                    "created_at": str(e.get("created_at") or ""),
+                    "read": tid in (e.get("read_by") or []),
+                }
+                for e in visible[:cap]
+            ]
+        return {"items": items, "unread_count": unread_count, "total": len(visible)}
+
+    def mark_history_read(
+        self,
+        principal: AuthPrincipal,
+        item_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        tid = principal.token_id
+        target_ids = {str(x).strip() for x in item_ids if str(x).strip()} if item_ids else None
+        marked = 0
+        with self._lock:
+            for e in self._history:
+                if not self._history_visible_to(e, principal):
+                    continue
+                if target_ids is not None and str(e.get("id") or "") not in target_ids:
+                    continue
+                read_by = list(e.get("read_by") or [])
+                if tid not in read_by:
+                    read_by.append(tid)
+                    e["read_by"] = read_by
+                    marked += 1
+            if marked > 0:
+                self._save_state()
+        return {"ok": True, "marked": marked}
 
     def unsubscribe(self, principal: AuthPrincipal, endpoint: str) -> dict[str, Any]:
         ep = str(endpoint or "").strip()
@@ -522,6 +690,15 @@ class HubWebPushManager:
         spec = map_hub_event_to_push(event)
         if spec is None:
             return 0
+        self._record_history(
+            category=str(spec["category"]),
+            title=str(spec["title"]),
+            body=str(spec["body"]),
+            url=str(spec["url"]),
+            store_id=str(spec.get("store_id") or ""),
+            roles=tuple(spec["roles"]),
+            urgent=bool(spec.get("urgent", False)),
+        )
         with self._lock:
             targets = [s for s in self._subscriptions.values() if self.should_deliver(s, spec)]
         if not targets:
@@ -535,6 +712,68 @@ class HubWebPushManager:
             "icon": "/icons/pickup-192.png" if spec["url"] == "/pickup" else "/icons/admin-192.png",
         }
         return self._send_to_targets(targets, payload)
+
+    def send_custom_push(
+        self,
+        target_token_id: str,
+        *,
+        title: str,
+        body: str,
+        urgent: bool = True,
+        url: str = "/pickup",
+    ) -> dict[str, Any]:
+        """Send an admin-authored custom push alert to a specific pickup token or all pickup."""
+        target = str(target_token_id or "all_pickup").strip() or "all_pickup"
+        clean_title = str(title or "").strip()[:80] or "99 OS 매장 안내"
+        clean_body = str(body or "").strip()[:400]
+        if not clean_body:
+            raise ValueError("알림 메시지 내용을 입력해 주세요.")
+
+        entry = self._record_history(
+            category="custom_alert",
+            title=clean_title,
+            body=clean_body,
+            url=url,
+            store_id="all",
+            roles=(ROLE_ADMIN, ROLE_PICKUP),
+            urgent=bool(urgent),
+            target_token_id=target,
+        )
+
+        with self._lock:
+            if target == "all_pickup":
+                targets = [
+                    s for s in self._subscriptions.values() if s.get("role") == ROLE_PICKUP
+                ]
+            else:
+                targets = [
+                    s for s in self._subscriptions.values() if s.get("token_id") == target
+                ]
+
+        payload = {
+            "title": clean_title,
+            "body": clean_body,
+            "url": url,
+            "tag": f"custom-{entry['id']}",
+            "category": "custom_alert",
+            "icon": "/icons/pickup-192.png",
+        }
+        sent = 0
+        errors: list[str] = []
+        stale_count = 0
+        if targets:
+            sent, errors, stale_count = self._send_to_targets_detailed(targets, payload)
+        return {
+            "ok": True,
+            "target_token_id": target,
+            "history_id": entry["id"],
+            "sent": sent,
+            "total": len(targets),
+            "stale_removed": stale_count,
+            "errors": errors[:3],
+            "title": clean_title,
+            "body": clean_body,
+        }
 
     def send_test_push(self, principal: AuthPrincipal) -> dict[str, Any]:
         with self._lock:
@@ -694,6 +933,10 @@ class HubWebPushManager:
                 self._preferences = dict(data["preferences"])
             if isinstance(data.get("subscriptions"), dict):
                 self._subscriptions = dict(data["subscriptions"])
+            if isinstance(data.get("history"), list):
+                self._history = [
+                    x for x in data["history"] if isinstance(x, dict)
+                ][: self._max_history_items]
         except Exception as exc:
             logger.warning("Failed to load push state: %s", exc)
 
@@ -707,9 +950,10 @@ class HubWebPushManager:
             tmp.write_text(
                 json.dumps(
                     {
-                        "version": 1,
+                        "version": 2,
                         "preferences": self._preferences,
                         "subscriptions": self._subscriptions,
+                        "history": self._history[: self._max_history_items],
                     },
                     ensure_ascii=False,
                     indent=2,

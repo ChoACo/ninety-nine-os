@@ -138,6 +138,9 @@ class HeadlessHubDaemon:
         self._thread: threading.Thread | None = None
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
+        from nnos.hub.band_remote_login import BandRemoteLoginManager
+
+        self._band_remote_login = BandRemoteLoginManager()
         self._last_backup_date: str = ""
 
     def register_store(
@@ -1428,22 +1431,45 @@ class HeadlessHubDaemon:
             disk_total_gb = round(usage.total / (1024**3), 1)
         except OSError as exc:
             logger.debug("Ignored %s in get_hub_diagnostics: %s", type(exc).__name__, exc)
+        from nnos.ledger.backup_verifier import verify_sqlite_backup
+
         latest_backups: dict[str, dict[str, Any]] = {}
         band_session_alerts: list[dict[str, Any]] = []
+        store_health: dict[str, dict[str, Any]] = {}
         for sid, rt in runtimes_copy.items():
             roots = self._resolve_media_roots(rt)
+            db_size_mb = 0.0
+            wal_size_mb = 0.0
+            db_obj = getattr(rt, "db", None)
+            db_path_raw = getattr(db_obj, "db_path", None)
+            if db_path_raw:
+                db_path = Path(db_path_raw)
+                if db_path.is_file():
+                    db_size_mb = round(db_path.stat().st_size / (1024 * 1024), 2)
+                wal_path = Path(f"{db_path}-wal")
+                if wal_path.is_file():
+                    wal_size_mb = round(wal_path.stat().st_size / (1024 * 1024), 2)
+            backup_info: dict[str, Any] = {}
             if roots:
                 bdir = roots[0] / "backups" / "daily"
                 if bdir.is_dir():
                     files = sorted(bdir.glob("nnos_*.sqlite3"), reverse=True)
                     if files:
                         latest = files[0]
-                        latest_backups[sid] = {
+                        verify = verify_sqlite_backup(latest)
+                        backup_info = {
                             "file": latest.name,
                             "size_mb": round(latest.stat().st_size / (1024 * 1024), 2),
+                            "ok": bool(verify.get("ok")),
+                            "foreign_key_ok": bool(verify.get("foreign_key_ok", True)),
                         }
-            for acc in self._probe_band_accounts(rt, store_id=sid):
-                if not acc.get("connected"):
+                        latest_backups[sid] = backup_info
+            accounts = self._probe_band_accounts(rt, store_id=sid)
+            connected_cnt = 0
+            for acc in accounts:
+                if acc.get("connected"):
+                    connected_cnt += 1
+                else:
                     band_session_alerts.append(
                         {
                             "store_id": sid,
@@ -1452,12 +1478,25 @@ class HeadlessHubDaemon:
                             "status": acc.get("status", "미확인"),
                         }
                     )
+            store_health[sid] = {
+                "db_size_mb": db_size_mb,
+                "wal_size_mb": wal_size_mb,
+                "backup_file": backup_info.get("file", ""),
+                "backup_size_mb": backup_info.get("size_mb", 0.0),
+                "backup_ok": bool(backup_info.get("ok", False)) if backup_info else None,
+                "backup_fk_ok": bool(backup_info.get("foreign_key_ok", True))
+                if backup_info
+                else None,
+                "band_connected": connected_cnt,
+                "band_total": len(accounts),
+            }
         if band_session_alerts:
             self._event_bus.publish(
                 "band_session_alert",
                 "all",
                 {"alerts": band_session_alerts},
             )
+        mirror_dir = os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip()
         return {
             "mode": self._mode,
             "uptime_sec": self.uptime_sec,
@@ -1465,11 +1504,78 @@ class HeadlessHubDaemon:
             "disk_total_gb": disk_total_gb,
             "media_vault_counts": store_media,
             "thumb_cache_count": thumb_cache_count,
-            "backup_mirror_dir": os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip(),
+            "backup_mirror_dir": mirror_dir,
+            "backup_mirror_exists": bool(mirror_dir and Path(mirror_dir).is_dir()),
             "latest_backups": latest_backups,
+            "store_health": store_health,
             "band_session_alerts": band_session_alerts,
             "captured_at": kst_now().isoformat(timespec="seconds"),
         }
+
+    def _resolve_store_band_root(self, store_id: str) -> Path:
+        rt = self.get_runtime(store_id)
+        roots = self._resolve_media_roots(rt)
+        if not roots:
+            raise RuntimeError(f"Store data root not found for {store_id}")
+        band_root = roots[0] / "band"
+        band_root.mkdir(parents=True, exist_ok=True)
+        return band_root
+
+    def _guard_remote_login_lockout(self, store_id: str, account_id: str) -> None:
+        norm_acct = str(account_id or "default").strip() or "default"
+        if norm_acct == "default" and is_damine_lockout_now(store_id):
+            raise RuntimeError(
+                "다미네 21:00 마감 락아웃 보호 시간(20:57:30~21:01:00)에는 "
+                "계정 1 원격 로그인을 실행할 수 없습니다."
+            )
+
+    def start_band_remote_login(
+        self,
+        store_id: str,
+        account_id: str,
+        *,
+        mode: str = "otp",
+    ) -> dict[str, Any]:
+        self._guard_remote_login_lockout(store_id, account_id)
+        band_root = self._resolve_store_band_root(store_id)
+        return self._band_remote_login.start_login(band_root, account_id, mode=mode)
+
+    def submit_band_remote_login_otp(
+        self,
+        store_id: str,
+        account_id: str,
+        otp_code: str,
+    ) -> dict[str, Any]:
+        self._guard_remote_login_lockout(store_id, account_id)
+        band_root = self._resolve_store_band_root(store_id)
+        res = self._band_remote_login.submit_otp(band_root, account_id, otp_code)
+        if res.get("logged_in"):
+            self._event_bus.publish(
+                "update",
+                store_id,
+                {"kind": "band_remote_login", "account_id": account_id},
+            )
+        return res
+
+    def poll_band_remote_login(
+        self,
+        store_id: str,
+        account_id: str,
+        *,
+        switch_mode: str = "",
+    ) -> dict[str, Any]:
+        self._guard_remote_login_lockout(store_id, account_id)
+        band_root = self._resolve_store_band_root(store_id)
+        res = self._band_remote_login.poll_status(
+            band_root, account_id, switch_mode=switch_mode
+        )
+        if res.get("logged_in"):
+            self._event_bus.publish(
+                "update",
+                store_id,
+                {"kind": "band_remote_login", "account_id": account_id},
+            )
+        return res
 
     def cleanup_stale_chrome(self) -> dict[str, Any]:
         """Safely close dedicated Band Chrome sessions across all mounted stores."""
@@ -1490,11 +1596,20 @@ class HeadlessHubDaemon:
             for account in store_accounts.load():
                 session = store_accounts.session(account)
                 try:
-                    if session.status().get("connected"):
+                    status = session.status()
+                    if status.get("connected") or status.get("pid"):
                         session.close()
                         closed += 1
                 except Exception as exc:
                     errors.append(f"{sid}:{account.id}: {exc}")
+            # Also safely close any open Bunjang ProShop CDP transport on this store
+            try:
+                close_transports = getattr(rt, "close_transports", None)
+                if callable(close_transports):
+                    close_transports()
+                    closed += 1
+            except Exception as exc:
+                errors.append(f"{sid}:transports: {exc}")
         payload = {
             "ok": len(errors) == 0,
             "closed_sessions": closed,
