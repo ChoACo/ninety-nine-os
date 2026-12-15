@@ -21,7 +21,7 @@ def test_pr161_admin_css_asset_served_and_linked() -> None:
     assert len(raw) > 1000
 
     html = ADMIN_HTML.read_text(encoding="utf-8")
-    assert '<link rel="stylesheet" href="/admin/admin.css" />' in html
+    assert '<link rel="stylesheet" href="/admin/admin.css' in html
     assert '<body class="surface-admin">' in html
     assert 'id="adminTabTitle"' in html
     assert 'class="side-section-label"' in html

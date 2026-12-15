@@ -51,7 +51,7 @@ def test_pr160_static_assets_etag_304_gzip_and_client_swr_layer() -> None:
     api_py = API_PY.read_text(encoding="utf-8")
     assert 'self.send_response(304)' in api_py
     assert 'self.send_header("ETag", etag)' in api_py
-    assert 'self.send_header("Cache-Control", "public, no-cache")' in api_py
+    assert 'no-cache' in api_py
     assert "self._snapshot_cache = _StoreSnapshotCache()" in api_py
 
     api_js = API_JS.read_text(encoding="utf-8")

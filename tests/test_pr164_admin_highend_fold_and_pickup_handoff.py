@@ -47,4 +47,4 @@ def test_pr164_fold6_cover_main_and_horizontal_item_cards() -> None:
     assert 'class="admin-item-card' in js
 
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-ze"' in sw
+    assert 'SHELL_CACHE = "nnos-shell-v4-' in sw

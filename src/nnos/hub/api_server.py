@@ -655,7 +655,10 @@ class HubApiServer:
                     if inm and (inm == etag or etag in inm):
                         self.send_response(304)
                         self.send_header("ETag", etag)
-                        self.send_header("Cache-Control", "public, no-cache")
+                        self.send_header(
+                            "Cache-Control",
+                            "private, no-cache, max-age=0, must-revalidate",
+                        )
                         self._send_security_headers()
                         self.end_headers()
                         return
@@ -668,7 +671,10 @@ class HubApiServer:
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
                     self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "public, no-cache")
+                    self.send_header(
+                        "Cache-Control",
+                        "private, no-cache, max-age=0, must-revalidate",
+                    )
                     if use_gzip:
                         self.send_header("Content-Encoding", "gzip")
                         self.send_header("Vary", "Accept-Encoding")
