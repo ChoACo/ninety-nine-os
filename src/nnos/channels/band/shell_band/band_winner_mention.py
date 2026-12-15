@@ -199,60 +199,54 @@ def _extract_comments_structurally(scope: Any) -> list[RawBandComment]:
                     || container.querySelector('[data-viewname="DPostCommentMainView"]')
                     || container;
                 const timeRe = /(방금|\d+\s*(?:초|분|시간|일)\s*전|\d{4}\.\d{1,2}\.\d{1,2})/;
-                const roleSet = new Set(['공동리더', '리더', '멤버', '답글쓰기', '좋아요', '신고', '더보기']);
-                const candidates = Array.from(commentRoot.querySelectorAll(
-                    '[data-viewname="DCommentView"], [data-viewname="DCommentItemView"], '
-                    + 'li, [class*="commentItem" i], [class*="CommentItem" i]'
-                ));
-                const out = [];
-                const seen = new Set();
-                for (const el of candidates) {
-                    const raw = (el.innerText || '').trim();
-                    if (!raw || raw.length > 400) continue;
-                    if (raw.includes('표정짓기') || raw.includes('댓글을 남겨주세요')) continue;
-                    if (!timeRe.test(raw)) continue;
-                    const nested = el.querySelectorAll(
+                const noiseSet = new Set([
+                    '공동리더', '리더', '멤버', '답글쓰기', '답글', '좋아요',
+                    '표정짓기', '댓글쓰기', '신고', '더보기', '댓글 옵션', '글 옵션',
+                ]);
+
+                // Prefer direct children of DCommentListCollectionView (1 node = 1 comment).
+                let items = Array.from(commentRoot.children || []).filter(el => {
+                    const t = (el.innerText || '').trim();
+                    return t && !t.includes('댓글을 남겨주세요') && !t.includes('표정짓기');
+                });
+                if (items.length === 0) {
+                    items = Array.from(commentRoot.querySelectorAll(
                         '[data-viewname="DCommentView"], [data-viewname="DCommentItemView"], '
-                        + 'li, [class*="commentItem" i]'
-                    );
-                    if (nested.length > 0) continue;
+                        + '[class*="commentItem" i], [class*="CommentItem" i]'
+                    ));
+                }
 
-                    // 1) Try explicit author / body child nodes inside the comment item.
-                    let author = '';
-                    const authorEl = el.querySelector(
-                        'strong.name, button.name, a.name, span.name, .name, '
-                        + '[class*="author" i], [class*="writer" i], [data-viewname*="Writer" i]'
-                    );
-                    if (authorEl) {
-                        author = (authorEl.innerText || '').replace(/\s+/g, ' ').trim();
-                    }
-                    let body = '';
-                    const bodyEl = el.querySelector(
-                        'p.txt, .txt, p._commentContent, [class*="commentBody" i], '
-                        + '[class*="commentText" i], [data-viewname*="Content" i]'
-                    );
-                    if (bodyEl) {
-                        body = (bodyEl.innerText || '').replace(/\s+/g, ' ').trim();
-                    }
-
-                    // 2) Line-based fallback when class names differ.
-                    if (!author || !body) {
-                        const lines = raw
-                            .split(/
+                const out = [];
+                for (const el of items) {
+                    const raw = (el.innerText || '').trim();
+                    if (!raw || raw.length > 600) continue;
+                    const lines = raw
+                        .split(/
 +/)
-                            .map(s => s.trim())
-                            .filter(Boolean)
-                            .filter(s => !roleSet.has(s) && !timeRe.test(s));
-                        if (!author && lines.length >= 1) author = lines[0];
-                        if (!body && lines.length >= 2) body = lines.slice(1).join(' ').trim();
+                        .map(line => line.trim())
+                        .filter(Boolean)
+                        .filter(line => !noiseSet.has(line) && !timeRe.test(line));
+                    let author = '';
+                    let body = '';
+                    if (lines.length >= 2) {
+                        author = lines[0];
+                        body = lines.slice(1).join(' ').trim();
+                    } else if (lines.length === 1) {
+                        // Single-line fallback: try explicit author/body child selectors.
+                        const aEl = el.querySelector(
+                            'strong, button.name, a.name, .name, [class*="author" i], [class*="writer" i]'
+                        );
+                        const bEl = el.querySelector(
+                            'p.txt, .txt, p, [class*="body" i], [class*="content" i]'
+                        );
+                        if (aEl) author = (aEl.innerText || '').trim();
+                        if (bEl) body = (bEl.innerText || '').trim();
                     }
                     author = author.replace(/^(?:공동리더|리더|멤버)\s+/, '').trim();
                     body = body.replace(timeRe, '').replace(/\s+/g, ' ').trim();
-                    if (!author || !body) continue;
-                    const key = `${author}||${body}||${out.length}`;
-                    if (seen.has(key)) continue;
-                    seen.add(key);
-                    out.push({ author, body });
+                    if (author && body && author !== body) {
+                        out.push({ author, body });
+                    }
                 }
                 return out;
             }"""
