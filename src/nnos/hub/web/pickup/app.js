@@ -1,7 +1,11 @@
 /**
- * Ninety-Nine OS Store Pickup Floor App v4.0 (PR-128 Phase B)
- * Large Photo Card / Compact List toggle, Swipe-to-Pickup, Buyer Batch Packing,
- * Detail Bottom Sheet, Progress & Revenue Bar, and Offline Optimistic Retry Queue.
+ * Ninety-Nine OS Store Pickup Floor App v4.1 (PR-129)
+ * - Real buyer_nickname binding + brand/size/SKU tags
+ * - Bidirectional infinite-loop photo swipe carousel on Large Cards
+ * - Dopamine progress bar (animated stripe, combo streak, confetti burst, milestones)
+ * - Floating bottom-center Band/Bunjang channel switcher pill
+ * - Native Back-button stack & double-back-to-exit guard
+ * - Browser-only PWA install button & popup (hidden in installed Web App)
  */
 
 import {
@@ -11,6 +15,7 @@ import {
   photoOrigUrls,
   photoThumbUrl,
 } from "/shared/api.js";
+import { initBackNav } from "/shared/backnav.js";
 import { attachPullToRefresh, renderSkeletonCards } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
@@ -34,6 +39,7 @@ const pwaNotif = initPwaAndNotifications({
   client,
   surface: "pickup",
   hudBtn: document.getElementById("notifOpenBtn"),
+  installBtn: document.getElementById("installAppBtn"),
   toastHost,
 });
 const hud = initHudBar({
@@ -82,6 +88,10 @@ const state = {
   buyerGroup: false,
   query: "",
   items: [],
+  carouselIndexMap: new Map(),
+  comboCount: 0,
+  lastComboAt: 0,
+  lastPct: 0,
   sse: null,
   wakeLockEnabled: false,
   wakeSentinel: null,
@@ -100,12 +110,34 @@ function storeLabel(id) {
   return STORE_LABELS[id] || id;
 }
 
-function haptic(ms = 22) {
+function buyerLabel(it) {
+  return String(it?.buyer_nickname || it?.buyer_name || "").trim() || "구매자 미상";
+}
+
+function haptic(ms = 24) {
   try {
     navigator.vibrate?.(ms);
   } catch {
-    // Ignore unsupported vibration.
+    // Ignore unsupported vibration (or OS silent mode).
   }
+}
+
+function getCardPhotoUrls(item) {
+  const photos = Array.isArray(item?.photos) ? item.photos : [];
+  const list = photos
+    .map((entry) => {
+      if (typeof entry === "string") return client.withTokenUrl(entry);
+      if (entry && typeof entry === "object") {
+        return client.withTokenUrl(entry.thumb_url || entry.orig_url || entry.url || "");
+      }
+      return "";
+    })
+    .filter(Boolean);
+  if (!list.length) {
+    const fallback = photoThumbUrl(item, client);
+    if (fallback) list.push(fallback);
+  }
+  return list;
 }
 
 function syncOfflineQueueBadge() {
@@ -229,10 +261,61 @@ function renderStoreTabs() {
   });
 }
 
+function triggerProgressCelebration(pct, isMilestone = false) {
+  const wrap = document.getElementById("pickupProgressWrap");
+  const burstHost = document.getElementById("progressBurstHost");
+  if (wrap) {
+    wrap.classList.remove("milestone-glow");
+    void wrap.offsetWidth;
+    wrap.classList.add("milestone-glow");
+    window.setTimeout(() => wrap.classList.remove("milestone-glow"), 900);
+  }
+  if (!burstHost) return;
+  const colors = ["#10b981", "#34d399", "#f59e0b", "#38bdf8", "#f43f5e", "#a855f7"];
+  const count = isMilestone ? 18 : 10;
+  const originX = Math.max(8, Math.min(92, pct));
+  for (let i = 0; i < count; i += 1) {
+    const dot = document.createElement("span");
+    dot.className = "confetti-dot";
+    dot.style.left = `${originX}%`;
+    dot.style.top = "60%";
+    dot.style.background = colors[i % colors.length];
+    const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+    const dist = (isMilestone ? 48 : 28) + Math.random() * 28;
+    dot.style.setProperty("--dx", `${Math.round(Math.cos(angle) * dist)}px`);
+    dot.style.setProperty("--dy", `${Math.round(Math.sin(angle) * dist - 14)}px`);
+    burstHost.appendChild(dot);
+    window.setTimeout(() => dot.remove(), 760);
+  }
+}
+
+function bumpComboStreak(addedCount = 1) {
+  const now = Date.now();
+  if (now - state.lastComboAt > 45000) {
+    state.comboCount = 0;
+  }
+  state.comboCount += addedCount;
+  state.lastComboAt = now;
+  const badge = document.getElementById("comboBadge");
+  if (badge) {
+    if (state.comboCount >= 2) {
+      const icon = state.comboCount >= 10 ? "👑" : state.comboCount >= 5 ? "⚡" : "🔥";
+      badge.textContent = `${icon} ${state.comboCount}연속!`;
+      badge.style.display = "inline-flex";
+      badge.style.animation = "none";
+      void badge.offsetWidth;
+      badge.style.animation = "";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+}
+
 function openItemDetailSheet(item) {
   if (!item) return;
   const origUrls = photoOrigUrls(item, client);
   const picked = Boolean(item.picked_up);
+  const buyer = buyerLabel(item);
   const chLabel = (item.channel_code || state.channel) === "bunjang" ? "번개장터" : "네이버밴드";
   const galleryHtml = origUrls.length
     ? `<div class="pickup-gallery-strip">${origUrls
@@ -248,12 +331,13 @@ function openItemDetailSheet(item) {
     <div style="display:flex;flex-direction:column;gap:12px;">
       ${galleryHtml}
       <div class="kpi-tile" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;">
-        <div><span style="color:rgb(var(--theme-muted));">구매자</span><div style="font-weight:800;margin-top:2px;">${escapeHtml(item.buyer_name || "구매자 미상")}</div></div>
+        <div><span style="color:rgb(var(--theme-muted));">구매자</span><div style="font-weight:800;margin-top:2px;">@${escapeHtml(buyer)}</div></div>
         <div><span style="color:rgb(var(--theme-muted));">판매가</span><div style="font-weight:800;margin-top:2px;font-variant-numeric:tabular-nums;">${formatKrw(item.sold_price_krw)}</div></div>
         <div><span style="color:rgb(var(--theme-muted));">판매 채널</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(chLabel)}</div></div>
         <div><span style="color:rgb(var(--theme-muted));">판매 일시</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(String(item.sold_at || "-").replace("T", " ").slice(0, 16))}</div></div>
         ${item.sku_code ? `<div><span style="color:rgb(var(--theme-muted));">SKU</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(item.sku_code)}</div></div>` : ""}
         ${item.brand ? `<div><span style="color:rgb(var(--theme-muted));">브랜드</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(item.brand)}</div></div>` : ""}
+        ${item.size ? `<div><span style="color:rgb(var(--theme-muted));">사이즈</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(item.size)}</div></div>` : ""}
       </div>
     </div>
   `;
@@ -273,14 +357,14 @@ function openItemDetailSheet(item) {
     onMount: ({ bodyEl, footerEl, close }) => {
       bodyEl.querySelectorAll(".sheet-gallery-thumb").forEach((btn) => {
         btn.addEventListener("click", () => {
-          lightbox.open(origUrls, `${item.title || ""} · ${item.buyer_name || ""}`);
+          lightbox.open(origUrls, `${item.title || ""} · @${buyer}`, Number(btn.dataset.gidx || 0));
         });
       });
       footerEl.querySelector("#sheetZoomAllBtn")?.addEventListener("click", () => {
-        lightbox.open(origUrls, `${item.title || ""} · ${item.buyer_name || ""}`);
+        lightbox.open(origUrls, `${item.title || ""} · @${buyer}`, 0);
       });
       footerEl.querySelector("#sheetTogglePickupBtn")?.addEventListener("click", async () => {
-        close();
+        close(false);
         await togglePickup(item.channel_code || state.channel, item.item_key, !picked);
       });
     },
@@ -288,143 +372,155 @@ function openItemDetailSheet(item) {
 }
 
 function buildCompactCardHtml(it, idx) {
-  const photos = Array.isArray(it.photos) ? it.photos : [];
-  const thumbUrl = photoThumbUrl(it, client);
+  const photos = getCardPhotoUrls(it);
+  const thumbUrl = photos[0] || "";
   const picked = Boolean(it.picked_up);
+  const buyer = buyerLabel(it);
   const photoCountBadge =
-    photos.length > 1
-      ? `<span class="photo-count-pill">+${photos.length - 1}</span>`
-      : "";
-  return `<div class="pickup-swipe-shell" data-idx="${idx}" data-ch="${escapeHtml(it.channel_code || state.channel)}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">
-    <div class="pickup-swipe-bg ${picked ? "undo" : "done"}">${picked ? "↩ 밀어서 픽업 취소" : "✓ 밀어서 픽업 완료"}</div>
-    <article class="card pickup-card-swipe" style="display:flex;gap:12px;align-items:center;margin:0;">
-      <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
-        ${
-          thumbUrl
-            ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
-            : `<div style="width:76px;height:76px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;">🧥</div>`
-        }
-      </button>
-      <div class="detail-open-hit" data-idx="${idx}" style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer;">
-        <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(it.title || it.item_key)}</div>
-        <div style="font-size:12px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "구매자 미상")} · <strong style="color:rgb(var(--theme-ink));font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong></div>
-        <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
-          <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
-            data-ch="${escapeHtml(it.channel_code || state.channel)}"
-            data-key="${escapeHtml(it.item_key)}"
-            data-next="${picked ? "0" : "1"}">
-            ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
-          </button>
-          ${it.sold_at ? `<span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(String(it.sold_at).slice(5, 16))}</span>` : ""}
-        </div>
+    photos.length > 1 ? `<span class="photo-count-pill">+${photos.length - 1}</span>` : "";
+  return `<article class="card" style="display:flex;gap:12px;align-items:center;margin:0;${picked ? "opacity:0.74;" : ""}">
+    <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
+      ${
+        thumbUrl
+          ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
+          : `<div style="width:76px;height:76px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;">🧥</div>`
+      }
+    </button>
+    <div class="detail-open-hit" data-idx="${idx}" style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer;">
+      <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(it.title || it.item_key)}</div>
+      <div style="font-size:12px;color:rgb(var(--theme-muted));">@${escapeHtml(buyer)} · <strong style="color:rgb(var(--theme-ink));font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong></div>
+      <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
+        <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
+          data-ch="${escapeHtml(it.channel_code || state.channel)}"
+          data-key="${escapeHtml(it.item_key)}"
+          data-next="${picked ? "0" : "1"}">
+          ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
+        </button>
+        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
       </div>
-    </article>
-  </div>`;
+    </div>
+  </article>`;
 }
 
 function buildLargeCardHtml(it, idx) {
-  const photos = Array.isArray(it.photos) ? it.photos : [];
-  const thumbUrl = photoThumbUrl(it, client);
+  const photos = getCardPhotoUrls(it);
+  const curIdx = ((state.carouselIndexMap.get(it.item_key) || 0) % Math.max(1, photos.length) + Math.max(1, photos.length)) % Math.max(1, photos.length);
+  const currentUrl = photos[curIdx] || "";
   const picked = Boolean(it.picked_up);
-  const photoCountBadge =
-    photos.length > 1
-      ? `<span class="photo-count-pill">+${photos.length - 1}장</span>`
-      : "";
-  return `<div class="pickup-swipe-shell" data-idx="${idx}" data-ch="${escapeHtml(it.channel_code || state.channel)}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">
-    <div class="pickup-swipe-bg ${picked ? "undo" : "done"}">${picked ? "↩ 밀어서 픽업 취소" : "✓ 밀어서 픽업 완료"}</div>
-    <article class="card pickup-card-large pickup-card-swipe ${picked ? "is-picked" : ""}">
-      <button type="button" class="photo-open-btn pickup-large-photo-btn" data-idx="${idx}" aria-label="사진 확대 보기">
-        ${
-          thumbUrl
-            ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img" />`
-            : `<div class="pickup-large-empty">🧥</div>`
-        }
-        ${photoCountBadge}
-        <span class="pickup-status-pill ${picked ? "done" : "pending"}">${picked ? "완료" : "대기"}</span>
-      </button>
-      <div class="detail-open-hit pickup-large-body" data-idx="${idx}">
-        <div class="pickup-large-title">${escapeHtml(it.title || it.item_key)}</div>
-        <div class="pickup-large-meta">
-          <span>👤 ${escapeHtml(it.buyer_name || "구매자 미상")}</span>
-          <strong style="font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong>
-        </div>
-        ${it.sold_at ? `<div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(String(it.sold_at).replace("T", " ").slice(5, 16))}</div>` : ""}
+  const buyer = buyerLabel(it);
+  const multi = photos.length > 1;
+  const dotsHtml = multi
+    ? `<div class="carousel-dots">${photos
+        .slice(0, 8)
+        .map((_, d) => `<span class="carousel-dot ${d === curIdx % 8 ? "active" : ""}"></span>`)
+        .join("")}</div>`
+    : "";
+
+  return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}">
+    <div class="pickup-carousel-wrap" data-idx="${idx}" data-key="${escapeHtml(it.item_key)}" data-total="${photos.length}">
+      ${
+        currentUrl
+          ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" class="pickup-large-img carousel-img" />`
+          : `<div class="pickup-large-empty">🧥</div>`
+      }
+      ${multi ? `<button type="button" class="carousel-arrow prev" data-dir="-1" aria-label="이전 사진">‹</button><button type="button" class="carousel-arrow next" data-dir="1" aria-label="다음 사진">›</button>` : ""}
+      ${multi ? `<span class="photo-count-pill carousel-counter">${curIdx + 1} / ${photos.length}</span>` : ""}
+      ${dotsHtml}
+      <span class="pickup-status-pill ${picked ? "done" : "pending"}">${picked ? "완료" : "대기"}</span>
+    </div>
+    <div class="detail-open-hit pickup-large-body" data-idx="${idx}">
+      <div class="pickup-large-title">${escapeHtml(it.title || it.item_key)}</div>
+      <div class="pickup-large-meta">
+        <span>👤 @${escapeHtml(buyer)}</span>
+        <strong style="font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong>
       </div>
-      <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn pickup-large-cta"
-        data-ch="${escapeHtml(it.channel_code || state.channel)}"
-        data-key="${escapeHtml(it.item_key)}"
-        data-next="${picked ? "0" : "1"}">
-        ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
-      </button>
-    </article>
-  </div>`;
+      <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+        ${it.brand ? `<span class="chip">${escapeHtml(it.brand)}</span>` : ""}
+        ${it.size ? `<span class="chip">${escapeHtml(it.size)}</span>` : ""}
+        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
+        ${it.sold_at ? `<span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);margin-left:auto;">${escapeHtml(String(it.sold_at).replace("T", " ").slice(5, 16))}</span>` : ""}
+      </div>
+    </div>
+    <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn pickup-large-cta"
+      data-ch="${escapeHtml(it.channel_code || state.channel)}"
+      data-key="${escapeHtml(it.item_key)}"
+      data-next="${picked ? "0" : "1"}">
+      ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
+    </button>
+  </article>`;
 }
 
 function buildItemCardHtml(it, idx) {
   return state.viewMode === "compact" ? buildCompactCardHtml(it, idx) : buildLargeCardHtml(it, idx);
 }
 
-function bindSwipeGestures() {
-  const THRESHOLD = 84;
-  pickupListEl.querySelectorAll(".pickup-swipe-shell").forEach((shell) => {
-    const card = shell.querySelector(".pickup-card-swipe");
-    if (!card) return;
-    let startX = 0;
-    let startY = 0;
-    let tracking = false;
-    let lockedAxis = "";
-    let currentDx = 0;
+function bindPhotoCarousels(visibleItems) {
+  pickupListEl.querySelectorAll(".pickup-carousel-wrap").forEach((wrap) => {
+    const idx = Number(wrap.dataset.idx);
+    const item = visibleItems[idx];
+    if (!item) return;
+    const photos = getCardPhotoUrls(item);
+    const total = photos.length;
+    const imgEl = wrap.querySelector(".carousel-img");
+    const counterEl = wrap.querySelector(".carousel-counter");
+    const dots = Array.from(wrap.querySelectorAll(".carousel-dot"));
 
-    card.addEventListener(
+    const step = (delta) => {
+      if (total <= 1) return;
+      const cur = state.carouselIndexMap.get(item.item_key) || 0;
+      const next = ((cur + delta) % total + total) % total;
+      state.carouselIndexMap.set(item.item_key, next);
+      if (imgEl) imgEl.src = photos[next];
+      if (counterEl) counterEl.textContent = `${next + 1} / ${total}`;
+      dots.forEach((d, i) => d.classList.toggle("active", i === next % 8));
+      haptic(10);
+    };
+
+    wrap.querySelectorAll(".carousel-arrow").forEach((arrow) => {
+      arrow.addEventListener("click", (e) => {
+        e.stopPropagation();
+        step(Number(arrow.dataset.dir || 1));
+      });
+    });
+
+    let sx = 0;
+    let sy = 0;
+    let swiped = false;
+    wrap.addEventListener(
       "touchstart",
       (e) => {
         if (!e.touches || e.touches.length !== 1) return;
-        startX = e.touches[0].clientX;
-        startY = e.touches[0].clientY;
-        tracking = true;
-        lockedAxis = "";
-        currentDx = 0;
-        card.style.transition = "none";
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        swiped = false;
       },
       { passive: true },
     );
-
-    card.addEventListener(
-      "touchmove",
+    wrap.addEventListener(
+      "touchend",
       (e) => {
-        if (!tracking || !e.touches || e.touches.length !== 1) return;
-        const dx = e.touches[0].clientX - startX;
-        const dy = e.touches[0].clientY - startY;
-        if (!lockedAxis) {
-          if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-          lockedAxis = Math.abs(dx) > Math.abs(dy) * 1.25 ? "x" : "y";
+        if (!e.changedTouches || e.changedTouches.length !== 1 || total <= 1) return;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          swiped = true;
+          step(dx < 0 ? 1 : -1);
         }
-        if (lockedAxis !== "x") return;
-        currentDx = Math.max(0, Math.min(130, dx));
-        card.style.transform = `translateX(${currentDx}px)`;
-        shell.classList.toggle("swipe-armed", currentDx >= THRESHOLD);
       },
       { passive: true },
     );
-
-    const finish = () => {
-      if (!tracking) return;
-      tracking = false;
-      const triggered = lockedAxis === "x" && currentDx >= THRESHOLD;
-      card.style.transition = "transform 180ms ease";
-      card.style.transform = "translateX(0px)";
-      shell.classList.remove("swipe-armed");
-      if (triggered) {
-        void togglePickup(shell.dataset.ch, shell.dataset.key, shell.dataset.next === "1");
+    wrap.addEventListener("click", (e) => {
+      if (swiped || e.target.closest(".carousel-arrow")) return;
+      const origUrls = photoOrigUrls(item, client);
+      const cur = state.carouselIndexMap.get(item.item_key) || 0;
+      if (origUrls.length) {
+        lightbox.open(origUrls, `${item.title || ""} · @${buyerLabel(item)}`, cur);
       }
-    };
-
-    card.addEventListener("touchend", finish, { passive: true });
-    card.addEventListener("touchcancel", finish, { passive: true });
+    });
   });
 }
 
-function updateSummaryBar() {
+function updateSummaryBar({ celebrate = false } = {}) {
   const total = state.items.length;
   const doneItems = state.items.filter((i) => Boolean(i.picked_up));
   const pendingItems = state.items.filter((i) => !i.picked_up);
@@ -439,16 +535,44 @@ function updateSummaryBar() {
   document.getElementById("kpiPending").textContent = String(pendingCount);
   document.getElementById("kpiDone").textContent = String(doneCount);
 
+  const wrapEl = document.getElementById("pickupProgressWrap");
   const labelEl = document.getElementById("pickupProgressLabel");
   const amtEl = document.getElementById("pickupAmountSummary");
   const fillEl = document.getElementById("pickupProgressFill");
-  if (labelEl) labelEl.textContent = `진행률 ${pct}% (${doneCount} / ${total})`;
+
+  if (wrapEl) wrapEl.classList.toggle("all-clear", total > 0 && pct === 100);
+  if (labelEl) {
+    labelEl.textContent =
+      total > 0 && pct === 100
+        ? `🎉 올클리어 100% (${doneCount} / ${total})`
+        : `진행률 ${pct}% (${doneCount} / ${total})`;
+  }
   if (amtEl) amtEl.textContent = `대기 ${formatKrw(pendingSum)} · 완료 ${formatKrw(doneSum)}`;
   if (fillEl) fillEl.style.width = `${pct}%`;
+
+  if (celebrate && total > 0) {
+    const prev = state.lastPct;
+    const hitMilestone =
+      (prev < 25 && pct >= 25) ||
+      (prev < 50 && pct >= 50) ||
+      (prev < 75 && pct >= 75) ||
+      (prev < 100 && pct === 100);
+    triggerProgressCelebration(pct, hitMilestone);
+    if (prev < 100 && pct === 100) {
+      showToast(toastHost, "🎉 오늘 픽업 100% 올클리어! 수고하셨습니다!", { durationMs: 4200 });
+    } else if (prev < 75 && pct >= 75) {
+      showToast(toastHost, "⚡ 75% 돌파! 거의 다 끝났어요!", { durationMs: 2600 });
+    } else if (prev < 50 && pct >= 50) {
+      showToast(toastHost, "🔥 절반 돌파! 페이스 좋아요!", { durationMs: 2600 });
+    } else if (prev < 25 && pct >= 25) {
+      showToast(toastHost, "✨ 25% 달성! 순조롭게 출발!", { durationMs: 2400 });
+    }
+  }
+  state.lastPct = pct;
 }
 
-function renderList() {
-  updateSummaryBar();
+function renderList({ celebrate = false } = {}) {
+  updateSummaryBar({ celebrate });
   syncOfflineQueueBadge();
 
   const q = state.query.trim().toLowerCase();
@@ -456,7 +580,7 @@ function renderList() {
     if (state.statusFilter === "pending" && it.picked_up) return false;
     if (state.statusFilter === "done" && !it.picked_up) return false;
     if (!q) return true;
-    const hay = `${it.title || ""} ${it.brand || ""} ${it.buyer_name || ""} ${it.sku_code || ""}`.toLowerCase();
+    const hay = `${it.title || ""} ${it.brand || ""} ${buyerLabel(it)} ${it.sku_code || ""}`.toLowerCase();
     return hay.includes(q);
   });
 
@@ -468,7 +592,7 @@ function renderList() {
   if (state.buyerGroup) {
     const groups = new Map();
     visible.forEach((it, idx) => {
-      const buyer = (it.buyer_name || "구매자 미상").trim() || "구매자 미상";
+      const buyer = buyerLabel(it);
       if (!groups.has(buyer)) groups.set(buyer, []);
       groups.get(buyer).push({ it, idx });
     });
@@ -479,7 +603,7 @@ function renderList() {
         return `<div class="card" style="grid-column:1/-1;display:flex;flex-direction:column;gap:10px;">
           <div class="buyer-group-header">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong>👤 ${escapeHtml(buyer)} (${entries.length}건)</strong>
+              <strong>👤 @${escapeHtml(buyer)} (${entries.length}건)</strong>
               <span class="chip sky" style="font-variant-numeric:tabular-nums;">${formatKrw(sumKrw)}</span>
             </div>
             ${
@@ -514,7 +638,7 @@ function renderList() {
       if (!item) return;
       const urls = photoOrigUrls(item, client);
       if (urls.length) {
-        lightbox.open(urls, `${item.title || ""} · ${item.buyer_name || ""}`);
+        lightbox.open(urls, `${item.title || ""} · @${buyerLabel(item)}`, 0);
       }
     });
   });
@@ -534,7 +658,7 @@ function renderList() {
     });
   });
 
-  bindSwipeGestures();
+  bindPhotoCarousels(visible);
 }
 
 async function batchTogglePickup(itemsList, picked_up) {
@@ -544,7 +668,8 @@ async function batchTogglePickup(itemsList, picked_up) {
   for (const it of itemsList) {
     it.picked_up = picked_up;
   }
-  renderList();
+  if (picked_up) bumpComboStreak(itemsList.length);
+  renderList({ celebrate: picked_up });
 
   for (const it of itemsList) {
     const ch = it.channel_code || state.channel;
@@ -571,15 +696,21 @@ async function togglePickup(channel_code, item_key, picked_up) {
   const target = state.items.find((x) => x.item_key === item_key);
   if (target) target.picked_up = picked_up;
   haptic(25);
-  renderList();
+  if (picked_up) bumpComboStreak(1);
+  renderList({ celebrate: picked_up });
+
+  const cardEl = pickupListEl.querySelector(`[data-card-key="${CSS.escape(item_key)}"]`);
+  if (cardEl && picked_up) {
+    cardEl.classList.add("just-completed");
+  }
 
   try {
     await client.apiFetch(`/api/stores/${encodeURIComponent(storeId)}/pickup/toggle`, {
       method: "POST",
       body: JSON.stringify({ channel_code, item_key, picked_up }),
     });
-    showToast(toastHost, picked_up ? "픽업 완료로 처리했습니다." : "픽업 대기로 되돌렸습니다.", {
-      durationMs: 3200,
+    showToast(toastHost, picked_up ? "픽업 완료! (+1)" : "픽업 대기로 되돌렸습니다.", {
+      durationMs: 3000,
       actionLabel: "되돌리기",
       onAction: () => {
         void togglePickup(channel_code, item_key, !picked_up);
@@ -678,6 +809,7 @@ document.querySelectorAll("[data-ch]").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.channel = btn.dataset.ch;
     document.querySelectorAll("[data-ch]").forEach((b) => b.classList.toggle("active", b === btn));
+    haptic(14);
     void loadPickup();
   });
 });
@@ -721,5 +853,6 @@ authForm?.addEventListener("submit", async (e) => {
   await bootstrap();
 });
 
+initBackNav({ toastHost });
 attachPullToRefresh(document.querySelector(".page-body"), () => loadPickup());
 bootstrap();

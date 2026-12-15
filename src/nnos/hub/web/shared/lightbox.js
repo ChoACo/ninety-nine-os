@@ -1,3 +1,5 @@
+import { popOverlay, pushOverlay } from "/shared/backnav.js";
+
 /**
  * Pinch-Zoom, Double-Tap & Multi-Photo Lightbox (PR-124 Step 3)
  * Inspired by ninety-nine-vintage panZoomMath for garment label inspection.
@@ -74,9 +76,11 @@ export function createLightbox() {
     nextBtn.style.display = multi ? "" : "none";
   }
 
-  function close() {
+  function close(fromPop = false) {
+    if (!root.classList.contains("open")) return;
     root.classList.remove("open");
     document.body.style.overflow = "";
+    if (!fromPop) popOverlay("lightbox");
   }
 
   function open(urlList, caption = "", startIndex = 0) {
@@ -86,6 +90,7 @@ export function createLightbox() {
     captionEl.textContent = caption || "";
     root.classList.add("open");
     document.body.style.overflow = "hidden";
+    pushOverlay("lightbox", () => close(true));
     renderSlide();
   }
 
@@ -105,7 +110,7 @@ export function createLightbox() {
     ty = 0;
     applyTransform();
   });
-  closeBtn.addEventListener("click", close);
+  closeBtn.addEventListener("click", () => close(false));
 
   img.addEventListener("dblclick", () => {
     scale = scale > 1.2 ? 1 : 2.5;

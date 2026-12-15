@@ -28,5 +28,5 @@ def test_phase_b_pickup_js_capabilities() -> None:
     assert "OFFLINE_QUEUE_KEY" in js
     assert "flushOfflineQueue" in js
     assert "batchTogglePickup" in js
-    assert "bindSwipeGestures" in js
+    assert "bindPhotoCarousels" in js
     assert "openItemDetailSheet" in js

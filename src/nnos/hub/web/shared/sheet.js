@@ -1,3 +1,5 @@
+import { popOverlay, pushOverlay } from "/shared/backnav.js";
+
 /**
  * Reusable Native Bottom Sheet (Mobile) / Centered Dialog (Tablet/Fold/Desktop) (PR-127 Phase A)
  */
@@ -32,17 +34,19 @@ export function createBottomSheet() {
   const footerEl = backdrop.querySelector("#nnosSheetFooter");
   const closeBtn = backdrop.querySelector("#nnosSheetClose");
 
-  const close = () => {
+  const close = (fromPop = false) => {
+    if (!backdrop.classList.contains("open")) return;
     backdrop.classList.remove("open");
     backdrop.setAttribute("aria-hidden", "true");
+    if (!fromPop) popOverlay("sheet");
   };
 
-  closeBtn?.addEventListener("click", close);
+  closeBtn?.addEventListener("click", () => close(false));
   backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) close();
+    if (e.target === backdrop) close(false);
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && backdrop.classList.contains("open")) close();
+    if (e.key === "Escape" && backdrop.classList.contains("open")) close(false);
   });
 
   function open({ title = "", subtitle = "", html = "", footerHtml = "", onMount = null } = {}) {
@@ -58,6 +62,7 @@ export function createBottomSheet() {
     }
     backdrop.classList.add("open");
     backdrop.setAttribute("aria-hidden", "false");
+    pushOverlay("sheet", () => close(true));
     if (typeof onMount === "function") {
       onMount({ bodyEl, footerEl, close });
     }

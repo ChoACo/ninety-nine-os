@@ -1,3 +1,4 @@
+import { popOverlay, pushOverlay } from "/shared/backnav.js";
 /**
  * PWA Install UX, Service Worker Registration & Per-Token Notification Center (PR-125 Step 4)
  * Modeled on ninety-nine-vintage MobilePwaProvider + NotificationExperienceProvider.
@@ -17,7 +18,7 @@ function urlBase64ToUint8Array(base64String) {
   return output;
 }
 
-export function initPwaAndNotifications({ client, surface, hudBtn, toastHost }) {
+export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = null, toastHost }) {
   let deferredInstallPrompt = null;
   let swReg = null;
   const history = [];
@@ -90,9 +91,12 @@ export function initPwaAndNotifications({ client, surface, hudBtn, toastHost }) 
   const prefsBox = modal.querySelector("#notifPrefsBox");
   const historyList = modal.querySelector("#notifHistoryList");
 
-  modal.querySelector("#notifCloseBtn")?.addEventListener("click", () => {
+  const closeNotifModal = (fromPop = false) => {
+    if (!modal.classList.contains("open")) return;
     modal.classList.remove("open");
-  });
+    if (!fromPop) popOverlay("notif-modal");
+  };
+  modal.querySelector("#notifCloseBtn")?.addEventListener("click", () => closeNotifModal(false));
 
   function renderInstallGuidance() {
     const ua = navigator.userAgent || "";
@@ -297,8 +301,91 @@ export function initPwaAndNotifications({ client, surface, hudBtn, toastHost }) 
 
   hudBtn?.addEventListener("click", () => {
     modal.classList.add("open");
+    pushOverlay("notif-modal", () => closeNotifModal(true));
     void refreshPushAndPrefs();
   });
+
+  // Browser-only PWA Install Button & Floating Popup (completely hidden inside installed Web App)
+  const isStandalone = () =>
+    window.matchMedia("(display-mode: standalone)").matches ||
+    window.navigator.standalone === true;
+
+  const ua = navigator.userAgent || "";
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isKakao = /KAKAOTALK/i.test(ua);
+
+  const triggerInstallFlow = async () => {
+    if (isStandalone()) return;
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice.catch(() => null);
+      deferredInstallPrompt = null;
+      if (choice && choice.outcome === "accepted") {
+        if (installBtn) installBtn.style.display = "none";
+        document.getElementById("pwaInstallBanner")?.remove();
+        showToast(toastHost, "홈 화면에 앱 설치를 시작합니다!");
+      }
+      return;
+    }
+    if (isKakao) {
+      showToast(toastHost, "우측 상단 ⋮ → 다른 브라우저(크롬/사파리)로 열기 후 설치해 주세요.", { durationMs: 5000 });
+      return;
+    }
+    if (isIos) {
+      showToast(toastHost, "Safari 하단 공유(↑) → '홈 화면에 추가'를 눌러 앱으로 설치하세요.", { durationMs: 5000 });
+      return;
+    }
+    showToast(toastHost, "브라우저 우측 상단 메뉴(⋮) → '앱 설치' 또는 '홈 화면에 추가'를 눌러주세요.", { durationMs: 5000 });
+  };
+
+  const syncInstallUi = () => {
+    const installed = isStandalone();
+    if (installBtn) {
+      installBtn.style.display = installed ? "none" : "inline-flex";
+    }
+    const existingBanner = document.getElementById("pwaInstallBanner");
+    if (installed) {
+      existingBanner?.remove();
+      return;
+    }
+    const dismissKey = `nnos_install_banner_dismissed_${surface}`;
+    let dismissed = false;
+    try {
+      dismissed = sessionStorage.getItem(dismissKey) === "1";
+    } catch {
+      dismissed = false;
+    }
+    if (!existingBanner && !dismissed) {
+      const banner = document.createElement("div");
+      banner.id = "pwaInstallBanner";
+      banner.className = "pwa-install-banner";
+      banner.innerHTML = `
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:800;font-size:13px;">📲 ${surface === "pickup" ? "99 매장 픽업 앱" : "99 OS 관제 앱"} 설치</div>
+          <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">홈 화면에 설치하면 전체화면 · 잠금화면 푸시 · 빠른 실행을 쓸 수 있어요.</div>
+        </div>
+        <button type="button" id="pwaBannerInstallBtn" class="btn btn-primary" style="flex-shrink:0;">앱 설치</button>
+        <button type="button" id="pwaBannerCloseBtn" class="btn" style="padding:0 8px;flex-shrink:0;" aria-label="닫기">✕</button>
+      `;
+      document.body.appendChild(banner);
+      banner.querySelector("#pwaBannerInstallBtn")?.addEventListener("click", () => void triggerInstallFlow());
+      banner.querySelector("#pwaBannerCloseBtn")?.addEventListener("click", () => {
+        try {
+          sessionStorage.setItem(dismissKey, "1");
+        } catch {
+          // Ignore storage error.
+        }
+        banner.remove();
+      });
+    }
+  };
+
+  installBtn?.addEventListener("click", () => void triggerInstallFlow());
+  window.addEventListener("appinstalled", () => {
+    if (installBtn) installBtn.style.display = "none";
+    document.getElementById("pwaInstallBanner")?.remove();
+  });
+  syncInstallUi();
 
   return {
     recordNotification: (text) => {

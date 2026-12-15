@@ -27,6 +27,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/shared/pwa.js": ("shared/pwa.js", "application/javascript; charset=utf-8"),
     "/shared/sheet.js": ("shared/sheet.js", "application/javascript; charset=utf-8"),
     "/shared/gestures.js": ("shared/gestures.js", "application/javascript; charset=utf-8"),
+    "/shared/backnav.js": ("shared/backnav.js", "application/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
     "/icons/admin-192.png": ("icons/admin-192.png", "image/png"),
     "/icons/admin-512.png": ("icons/admin-512.png", "image/png"),

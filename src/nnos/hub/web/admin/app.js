@@ -5,6 +5,7 @@
  */
 
 import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { initBackNav, popOverlay, pushOverlay } from "/shared/backnav.js";
 import { attachPullToRefresh } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
@@ -23,6 +24,7 @@ const pwaNotif = initPwaAndNotifications({
   client,
   surface: "admin",
   hudBtn: document.getElementById("notifOpenBtn"),
+  installBtn: document.getElementById("installAppBtn"),
   toastHost: document.getElementById("toastHost"),
 });
 const toastHost = document.getElementById("toastHost");
@@ -89,9 +91,10 @@ function openQrModal({ tokenId, title, subtitle, pairingPath }) {
     qrShareBtn.style.display = typeof navigator.share === "function" ? "" : "none";
   }
   qrModal.classList.add("open");
+  pushOverlay("qr-modal", () => qrModal.classList.remove("open"));
 }
 
-document.getElementById("qrCloseBtn")?.addEventListener("click", () => qrModal.classList.remove("open"));
+document.getElementById("qrCloseBtn")?.addEventListener("click", () => { qrModal.classList.remove("open"); popOverlay("qr-modal"); });
 document.getElementById("qrCopyBtn")?.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(state.qrUrl);
@@ -302,7 +305,7 @@ async function renderPickupView() {
                 </button>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.title || it.item_key)}</div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_nickname || it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
                 </div>
                 <button type="button" class="btn ${picked ? "" : "btn-emerald"} adm-pickup-btn" data-ch="${escapeHtml(it.channel_code || "band")}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">${picked ? "완료" : "픽업"}</button>
               </div>`;
@@ -792,9 +795,11 @@ authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);
   authTokenInput.value = "";
-  await attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
+  await initBackNav({ toastHost });
+attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
 bootstrap();
 });
 
+initBackNav({ toastHost });
 attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
 bootstrap();

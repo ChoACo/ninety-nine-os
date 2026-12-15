@@ -39,17 +39,14 @@
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
           <span id="offlineQueueBadge" class="chip warn" style="display:none;">대기 0건</span>
+          <button id="installAppBtn" type="button" class="btn btn-primary" style="display:none;">📲 앱 설치</button>
           <button id="refreshBtn" type="button" class="btn">↻ 새로고침</button>
           <button id="logoutBtn" type="button" class="btn">토큰 변경</button>
         </div>
       </header>
 
-      <main class="page-body" style="padding-bottom:28px;">
+      <main class="page-body" style="padding-bottom:88px;">
         <div class="card" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-          <div class="store-tabs">
-            <button type="button" class="store-tab active" data-ch="band">밴드</button>
-            <button type="button" class="store-tab" data-ch="bunjang">번장</button>
-          </div>
           <div class="store-tabs">
             <button type="button" class="store-tab active" data-status="pending">미픽업</button>
             <button type="button" class="store-tab" data-status="all">전체</button>
@@ -78,19 +75,28 @@
           <div class="kpi-tile"><div class="kpi-label">현재 범위</div><div id="kpiScope" class="kpi-val" style="font-size:15px;">-</div></div>
         </div>
 
-        <div class="pickup-progress-wrap">
+        <div id="pickupProgressWrap" class="pickup-progress-wrap">
+          <div id="progressBurstHost" class="progress-burst-host" aria-hidden="true"></div>
           <div class="pickup-progress-meta">
-            <span id="pickupProgressLabel">진행률 0% (0 / 0)</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span id="pickupProgressLabel">진행률 0% (0 / 0)</span>
+              <span id="comboBadge" class="combo-badge" style="display:none;">🔥 2연속!</span>
+            </div>
             <span id="pickupAmountSummary" class="pickup-amount-meta">대기 0원 · 완료 0원</span>
           </div>
           <div class="pickup-progress-track">
-            <div id="pickupProgressFill" class="pickup-progress-fill" style="width:0%;"></div>
+            <div id="pickupProgressFill" class="pickup-progress-fill animated-stripe" style="width:0%;"></div>
           </div>
         </div>
 
         <section id="pickupList" class="grid-cards"></section>
       </main>
     </div>
+  </div>
+
+  <div class="floating-channel-pill" role="tablist" aria-label="판매 채널 전환">
+    <button type="button" class="floating-ch-btn active" data-ch="band">📢 밴드</button>
+    <button type="button" class="floating-ch-btn" data-ch="bunjang">⚡ 번장</button>
   </div>
 
   <div id="authOverlay" class="auth-overlay">
