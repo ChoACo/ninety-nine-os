@@ -51,3 +51,5 @@ forensics/
 Thumbs.db
 .vscode/
 .idea/
+
+logs/
