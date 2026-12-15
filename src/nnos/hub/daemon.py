@@ -742,6 +742,15 @@ class HeadlessHubDaemon:
                     f"Media index out of range: {norm_kind}/{entity_id}/{index}"
                 )
             candidate_paths = [paths[index]]
+            # Band learning thumbnails are shared across stores under the primary Hub data_root.
+            with self._lock:
+                other_runtimes = [rt for sid, rt in self._runtimes.items() if sid != store_id]
+            for other_rt in other_runtimes:
+                other_root = getattr(getattr(other_rt, "storage", None), "app_root", None)
+                if other_root is not None:
+                    resolved_other = Path(other_root).expanduser().resolve(strict=False)
+                    if resolved_other not in allowed_roots:
+                        allowed_roots.append(resolved_other)
         else:
             raise ValueError(f"Unsupported media kind: {kind!r}")
 

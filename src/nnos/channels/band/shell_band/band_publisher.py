@@ -8,6 +8,28 @@ from .band_jobs import BandJob, KST, save_jobs
 from .band_session import DEFAULT_BAND_URL, BandSession, acquire_band_page
 
 
+
+def _assert_band_logged_in(page) -> None:
+    """Fail fast with a clear Korean message if Band redirected to auth.band.us/login."""
+    url = str(getattr(page, "url", "") or "").lower()
+    if "auth.band.us" in url or "/login" in url:
+        raise RuntimeError(
+            "네이버밴드 로그인이 만료되었습니다. "
+            "노트북 허브에서 login_hub_sessions.ps1로 다시 로그인해 주세요."
+        )
+
+
+def _wait_for_band_write_button(page) -> None:
+    _assert_band_logged_in(page)
+    try:
+        page.get_by_role("complementary").get_by_role(
+            "button", name="글쓰기", exact=True
+        ).wait_for()
+    except Exception:
+        _assert_band_logged_in(page)
+        raise
+
+
 class BandPublisher:
     def __init__(self, session: BandSession) -> None:
         self.session = session
@@ -36,7 +58,7 @@ class BandPublisher:
             page = acquire_band_page(context, DEFAULT_BAND_URL)
             page.set_default_timeout(15000)
             page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
-            page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
+            _wait_for_band_write_button(page)
             completed = 0
             capacity_full = False
             remaining = None
@@ -51,7 +73,7 @@ class BandPublisher:
                         job.validate()
                         # Count server-side pending posts before composing another.
                         page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
-                        page.get_by_role("complementary").get_by_role("button", name="글쓰기", exact=True).wait_for()
+                        _wait_for_band_write_button(page)
                         reserved = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
                         previous_count = 0
                         previous_rows = []

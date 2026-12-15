@@ -16,10 +16,10 @@ if (-not $ChromeExe) {
 
 $Targets = @(
     @{ Id = "1"; Label = "나인티나인 - 번개장터 (default)"; Dir = "$DataRoot\profiles\bunjang\default\chrome-profile"; Url = "https://m.bunjang.co.kr/" },
-    @{ Id = "2"; Label = "나인티나인 - 네이버밴드 계정 1 (default)"; Dir = "$DataRoot\profiles\band\default\chrome-profile"; Url = "https://band.us/" },
-    @{ Id = "3"; Label = "나인티나인 - 네이버밴드 계정 2 (slot2)"; Dir = "$DataRoot\profiles\band\slot2\chrome-profile"; Url = "https://band.us/" },
+    @{ Id = "2"; Label = "나인티나인 - 네이버밴드 계정 1 (default)"; Dir = "$DataRoot\band\default\chrome-profile"; Url = "https://band.us/" },
+    @{ Id = "3"; Label = "나인티나인 - 네이버밴드 계정 2 (slot2)"; Dir = "$DataRoot\band\slot2\chrome-profile"; Url = "https://band.us/" },
     @{ Id = "4"; Label = "다미네옷가게 - 번개장터 (default)"; Dir = "$DamineRoot\profiles\bunjang\default\chrome-profile"; Url = "https://m.bunjang.co.kr/" },
-    @{ Id = "5"; Label = "다미네옷가게 - 네이버밴드 계정 1 (default)"; Dir = "$DamineRoot\profiles\band\default\chrome-profile"; Url = "https://band.us/" }
+    @{ Id = "5"; Label = "다미네옷가게 - 네이버밴드 계정 1 (default)"; Dir = "$DamineRoot\band\default\chrome-profile"; Url = "https://band.us/" }
 )
 
 while ($true) {
