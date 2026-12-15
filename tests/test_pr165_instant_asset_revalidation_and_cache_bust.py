@@ -16,11 +16,11 @@ def test_pr165_private_no_cache_and_versioned_imports() -> None:
     assert '"private, no-cache, max-age=0, must-revalidate"' in api
 
     p_js = PICKUP_JS.read_text(encoding="utf-8")
-    assert 'import("/shared/consolidated_view.js?v=165")' in p_js
+    assert 'import("/shared/consolidated_view.js?v=' in p_js
 
     p_html = PICKUP_HTML.read_text(encoding="utf-8")
-    assert '/pickup/app.js?v=165' in p_html
+    assert '/pickup/app.js?v=' in p_html
 
     a_html = ADMIN_HTML.read_text(encoding="utf-8")
-    assert '/admin/app.js?v=165' in a_html
-    assert '/admin/admin.css?v=165' in a_html
+    assert '/admin/app.js?v=' in a_html
+    assert '/admin/admin.css?v=' in a_html

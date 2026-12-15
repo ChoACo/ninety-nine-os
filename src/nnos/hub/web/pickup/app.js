@@ -18,7 +18,7 @@ import {
 import { initBackNav } from "/shared/backnav.js";
 import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js";
 import { openQrScanner } from "/shared/qr_scanner.js";
-import { attachPullToRefresh, renderSkeletonCards } from "/shared/gestures.js";
+import { attachPullToRefresh, renderSkeletonCards } from "/shared/gestures.js?v=167";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
@@ -1088,7 +1088,7 @@ async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (consolidatedHostEl) consolidatedHostEl.style.display = "";
     if (!consolidatedCtrl && consolidatedHostEl) {
-      const mod = await import("/shared/consolidated_view.js?v=165");
+      const mod = await import("/shared/consolidated_view.js?v=167");
       consolidatedCtrl = mod.createConsolidatedBuyerView({
         container: consolidatedHostEl,
         client,
@@ -1276,6 +1276,10 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
 void enforceApkOrAllowedIpGate().then((allowed) => {
   if (!allowed) return;
   initBackNav({ toastHost });
-  attachPullToRefresh(document.querySelector(".page-body"), () => loadPickup());
+  attachPullToRefresh(document.querySelector(".page-body"), () =>
+    state.sessionMode === "consolidated" && consolidatedCtrl
+      ? consolidatedCtrl.refresh()
+      : loadPickup(),
+  );
   void bootstrap();
 });

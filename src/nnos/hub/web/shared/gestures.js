@@ -1,11 +1,27 @@
 /**
- * Touch Pull-to-Refresh & Skeleton Loader Helpers (PR-127 Phase A / PR-166)
- * - Deliberate long-pull threshold (155px) + 32px dead-zone + vertical-dominant angle guard
- * - Ignores touches inside horizontal scrollers (date strip) and open modals/lightboxes
+ * Touch Pull-to-Refresh & Skeleton Loader Helpers (PR-127 Phase A / PR-166 / PR-167)
+ * - Deep, deliberate pull-to-refresh across ALL tabs & sessions (56px dead-zone, 220px threshold)
+ * - Strict vertical-only angle guard (dy >= |dx| * 3) + dynamic horizontal-scroller & modal exclusion
  */
 
 const PTR_IGNORE_SELECTOR =
   ".date-strip-track, .cv-modal-backdrop, .sheet-backdrop, .lightbox-overlay, .auth-overlay, input, select, textarea";
+
+function isInsideHorizontalScroller(el, stopAt) {
+  let cur = el;
+  while (cur && cur !== stopAt && cur !== document.body && cur !== document.documentElement) {
+    if (cur.scrollWidth > cur.clientWidth + 4) {
+      try {
+        const ox = window.getComputedStyle(cur).overflowX;
+        if (ox === "auto" || ox === "scroll") return true;
+      } catch {
+        // Ignore style lookup errors.
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
 
 export function attachPullToRefresh(scrollHost, onRefresh) {
   if (!scrollHost || typeof onRefresh !== "function") return () => {};
@@ -15,7 +31,7 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     indicator = document.createElement("div");
     indicator.id = "nnosPtrIndicator";
     indicator.className = "ptr-indicator";
-    indicator.textContent = "↓ 길게 당겨서 새로고침";
+    indicator.textContent = "↓ 깊게 당겨서 새로고침";
     scrollHost.parentElement?.insertBefore(indicator, scrollHost);
   }
 
@@ -25,8 +41,8 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
   let lockedVertical = false;
   let ready = false;
   let busy = false;
-  const DEAD_ZONE = 32;
-  const THRESHOLD = 155;
+  const DEAD_ZONE = 56;
+  const THRESHOLD = 220;
 
   const reset = () => {
     pulling = false;
@@ -38,10 +54,11 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
 
   const onStart = (e) => {
     if (busy || !e.touches || e.touches.length !== 1) return;
-    if (window.scrollY > 2 || scrollHost.scrollTop > 2) return;
+    if (window.scrollY > 1 || scrollHost.scrollTop > 1) return;
     const target = e.target;
-    if (target && typeof target.closest === "function" && target.closest(PTR_IGNORE_SELECTOR)) {
-      return;
+    if (target && typeof target.closest === "function") {
+      if (target.closest(PTR_IGNORE_SELECTOR)) return;
+      if (isInsideHorizontalScroller(target, scrollHost)) return;
     }
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
@@ -52,7 +69,7 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
 
   const onMove = (e) => {
     if (!pulling || busy || !e.touches || e.touches.length !== 1) return;
-    if (window.scrollY > 2 || scrollHost.scrollTop > 2) {
+    if (window.scrollY > 1 || scrollHost.scrollTop > 1) {
       reset();
       return;
     }
@@ -60,7 +77,7 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     const dy = e.touches[0].clientY - startY;
 
     if (dy <= DEAD_ZONE) {
-      if (Math.abs(dx) > 14 && Math.abs(dx) >= dy) {
+      if (Math.abs(dx) > 12 && Math.abs(dx) >= dy * 0.7) {
         reset();
       } else {
         indicator.style.height = "0px";
@@ -69,8 +86,7 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     }
 
     if (!lockedVertical) {
-      // Cancel immediately if user is swiping horizontally or diagonally
-      if (Math.abs(dx) > 14 && dy < Math.abs(dx) * 2.2) {
+      if (Math.abs(dx) > 12 && dy < Math.abs(dx) * 3.0) {
         reset();
         return;
       }
@@ -78,13 +94,13 @@ export function attachPullToRefresh(scrollHost, onRefresh) {
     }
 
     const effectiveDy = dy - DEAD_ZONE;
-    const h = Math.min(54, Math.round(effectiveDy * 0.36));
+    const h = Math.min(54, Math.round(effectiveDy * 0.28));
     indicator.style.height = `${h}px`;
     const isReady = dy >= THRESHOLD;
     if (isReady !== ready) {
       ready = isReady;
       indicator.classList.toggle("ready", ready);
-      indicator.textContent = ready ? "↻ 놓으면 새로고침" : "↓ 더 당겨서 새로고침";
+      indicator.textContent = ready ? "↻ 놓으면 새로고침" : "↓ 더 깊게 당겨서 새로고침";
       if (ready) {
         try {
           navigator.vibrate?.(12);

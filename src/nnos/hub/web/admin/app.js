@@ -8,7 +8,7 @@ import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } 
 import { initBackNav, popOverlay, pushOverlay } from "/shared/backnav.js";
 import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js";
 import { openQrScanner } from "/shared/qr_scanner.js";
-import { attachPullToRefresh } from "/shared/gestures.js";
+import { attachPullToRefresh } from "/shared/gestures.js?v=167";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";

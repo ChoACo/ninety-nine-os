@@ -1359,13 +1359,20 @@ html, body {
   gap: 10px;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
 }
+html,
+body {
+  overscroll-behavior-y: none;
+}
 .date-strip-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: nowrap;
-  min-height: 32px;
+  height: 34px;
+  min-height: 34px;
+  max-height: 34px;
+  overflow: hidden;
 }
 .date-strip-summary {
   flex: 1;
