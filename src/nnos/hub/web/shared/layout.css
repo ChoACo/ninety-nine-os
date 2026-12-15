@@ -1244,3 +1244,106 @@ html, body {
 .lb-img.lb-sliding {
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
 }
+
+/* ===== Phase C (PR-130): /admin Command Center (Live Job Bars, Damine Closing Card, Rotation Pro) ===== */
+.admin-job-card {
+  background: rgb(var(--theme-surface));
+  border: 1px solid rgb(var(--theme-line));
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.admin-job-card.is-running {
+  border-color: rgb(16 185 129 / 0.55);
+  box-shadow: 0 0 0 2px rgb(16 185 129 / 0.14);
+}
+.admin-job-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.admin-job-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgb(var(--theme-paper));
+  overflow: hidden;
+}
+.admin-job-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-image: linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.22) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.22) 75%,
+    transparent 75%,
+    transparent
+  ), linear-gradient(90deg, #10b981, #38bdf8);
+  background-size: 20px 20px, 100% 100%;
+  animation: progressStripeMove 1s linear infinite;
+  transition: width 260ms ease;
+}
+.damine-closing-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  background: rgb(var(--theme-surface));
+  border: 1px solid rgb(var(--theme-line));
+}
+.damine-closing-card.lockout {
+  border-color: rgb(244 63 94 / 0.65);
+  background: rgb(244 63 94 / 0.08);
+}
+.filter-chips-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.filter-chip-btn {
+  appearance: none;
+  border: 1px solid rgb(var(--theme-line));
+  background: rgb(var(--theme-surface));
+  color: rgb(var(--theme-muted));
+  border-radius: 999px;
+  height: 30px;
+  padding: 0 11px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.filter-chip-btn.active {
+  background: rgb(var(--theme-inverse));
+  color: rgb(var(--theme-inverse-ink));
+  border-color: transparent;
+}
+.rot-preview-strip {
+  width: 100%;
+  font-size: 11px;
+  font-weight: 700;
+  color: rgb(var(--theme-ink));
+  background: rgb(var(--theme-surface));
+  border: 1px solid rgb(var(--theme-line));
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}

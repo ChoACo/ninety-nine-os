@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-e";
-const MEDIA_CACHE = "nnos-media-v4-e";
+const SHELL_CACHE = "nnos-shell-v4-f";
+const MEDIA_CACHE = "nnos-media-v4-f";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [

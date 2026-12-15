@@ -10,6 +10,7 @@ import { attachPullToRefresh } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
+import { createBottomSheet } from "/shared/sheet.js";
 import { initTheme } from "/shared/theme.js";
 
 const STORE_LABELS = {
@@ -20,6 +21,7 @@ const STORE_LABELS = {
 const client = createHubClient("admin");
 const themeCtrl = initTheme("admin", "dark");
 const lightbox = createLightbox();
+const sheet = createBottomSheet();
 const pwaNotif = initPwaAndNotifications({
   client,
   surface: "admin",
@@ -45,9 +47,13 @@ const state = {
   activeStore: "ninety_nine",
   activeTab: "control",
   bandSubTab: "active",
+  bandQuery: "",
   sse: null,
   rotSelected: new Set(),
   rotQuery: "",
+  rotPriceBand: "all",
+  bandScanJob: null,
+  rotPublishJob: null,
   qrUrl: "",
 };
 
@@ -338,6 +344,99 @@ async function renderPickupView() {
   });
 }
 
+function renderJobCardHtml(job, titleLabel) {
+  if (!job || !job.status || job.status === "IDLE") return "";
+  const running = job.status === "RUNNING";
+  const cur = Number(job.completed_count ?? job.progress_current ?? job.done ?? 0);
+  const tot = Number(job.requested_count ?? job.progress_total ?? job.total ?? 0);
+  const pct =
+    job.progress_pct != null
+      ? Math.max(0, Math.min(100, Number(job.progress_pct)))
+      : tot > 0
+        ? Math.min(100, Math.round((cur / tot) * 100))
+        : running
+          ? 25
+          : 100;
+  const chipCls = running ? "emerald" : job.status === "FAILED" ? "rose" : "sky";
+  const statusText = running
+    ? `진행 중 ${tot > 0 ? `${cur}/${tot} (${pct}%)` : `${pct}%`}`
+    : job.status === "FAILED"
+      ? "오류"
+      : job.status === "SKIPPED_LOCKOUT"
+        ? "락아웃 보호"
+        : "완료";
+  const msg = job.result_summary || job.error || job.message || "";
+  return `<div class="admin-job-card ${running ? "is-running" : ""}">
+    <div class="admin-job-head">
+      <span>${escapeHtml(titleLabel)}</span>
+      <span class="chip ${chipCls}">${escapeHtml(statusText)}</span>
+    </div>
+    ${running ? `<div class="admin-job-track"><div class="admin-job-fill" style="width:${pct}%"></div></div>` : ""}
+    ${msg ? `<div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(msg)}</div>` : ""}
+  </div>`;
+}
+
+function updateLiveBandJob(job) {
+  state.bandScanJob = job;
+  const host = document.getElementById("bandJobHost");
+  if (host) host.innerHTML = renderJobCardHtml(job, "🔍 밴드 동기화 작업");
+}
+
+function updateLiveRotJob(job) {
+  state.rotPublishJob = job;
+  const host = document.getElementById("rotJobHost");
+  if (host) host.innerHTML = renderJobCardHtml(job, "🚀 밴드 예약 발행 작업");
+}
+
+function openBandDetailSheet(p) {
+  if (!p) return;
+  const urls = photoOrigUrls(p, client);
+  const galleryHtml = urls.length
+    ? `<div class="pickup-gallery-strip">${urls
+        .map(
+          (u, i) => `<button type="button" class="sheet-gallery-thumb" data-gidx="${i}">
+            <img src="${escapeHtml(u)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
+          </button>`,
+        )
+        .join("")}</div>`
+    : `<div style="padding:18px;text-align:center;color:rgb(var(--theme-muted));background:rgb(var(--theme-surface));border-radius:12px;">등록된 사진이 없습니다.</div>`;
+  const priceVal = p.sold_price_krw ?? p.listed_price_krw ?? p.list_price_krw;
+  const buyer = String(p.buyer_nickname || p.buyer_name || "").trim();
+  const postUrl = String(p.post_url || p.remote_url || "").trim();
+  const bodyHtml = `
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      ${galleryHtml}
+      <div class="kpi-tile" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;">
+        <div><span style="color:rgb(var(--theme-muted));">가격</span><div style="font-weight:800;margin-top:2px;">${formatKrw(priceVal)}</div></div>
+        <div><span style="color:rgb(var(--theme-muted));">상태</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(p.post_status || p.rotation_status || state.bandSubTab)}</div></div>
+        ${buyer ? `<div><span style="color:rgb(var(--theme-muted));">구매자</span><div style="font-weight:800;margin-top:2px;">@${escapeHtml(buyer)}</div></div>` : ""}
+        ${p.account_id ? `<div><span style="color:rgb(var(--theme-muted));">계정</span><div style="font-weight:700;margin-top:2px;">${p.account_id === "slot2" ? "계정 2" : "계정 1"}</div></div>` : ""}
+        ${p.brand ? `<div><span style="color:rgb(var(--theme-muted));">브랜드</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(p.brand)}</div></div>` : ""}
+        ${p.size ? `<div><span style="color:rgb(var(--theme-muted));">사이즈</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(p.size)}</div></div>` : ""}
+      </div>
+      ${p.comments_summary ? `<div class="kpi-tile" style="font-size:12px;"><div style="color:rgb(var(--theme-muted));margin-bottom:4px;">댓글 요약</div><div>${escapeHtml(p.comments_summary)}</div></div>` : ""}
+    </div>
+  `;
+  const footerHtml = `
+    ${urls.length ? `<button type="button" id="bandSheetZoomBtn" class="btn btn-primary" style="flex:1;">🔍 사진 확대 (${urls.length})</button>` : ""}
+    ${postUrl ? `<a class="btn" href="${escapeHtml(postUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">밴드 원글 ↗</a>` : ""}
+  `;
+  sheet.open({
+    title: p.title || p.band_pid || "밴드 게시물",
+    subtitle: `${storeLabel(state.activeStore)} · ${p.sku_code ? `SKU ${p.sku_code}` : "밴드 게시물"}`,
+    html: bodyHtml,
+    footerHtml,
+    onMount: ({ bodyEl, footerEl }) => {
+      bodyEl.querySelectorAll(".sheet-gallery-thumb").forEach((b) => {
+        b.addEventListener("click", () => lightbox.open(urls, p.title || "밴드 사진", Number(b.dataset.gidx || 0)));
+      });
+      footerEl.querySelector("#bandSheetZoomBtn")?.addEventListener("click", () => {
+        lightbox.open(urls, p.title || "밴드 사진", 0);
+      });
+    },
+  });
+}
+
 async function renderBandView() {
   const host = document.getElementById("view-band");
   const sid = encodeURIComponent(state.activeStore);
@@ -345,12 +444,26 @@ async function renderBandView() {
   const accts = data.accounts || [];
   const dm = data.damine_closing || {};
   const counts = data.counts || {};
-  const list =
+  if (data.scan_job) state.bandScanJob = data.scan_job;
+
+  const rawList =
     state.bandSubTab === "scheduled"
       ? data.scheduled_queue || []
       : state.bandSubTab === "sold"
         ? data.sold_posts || []
         : data.active_posts || [];
+  const q = state.bandQuery.trim().toLowerCase();
+  const list = q
+    ? rawList.filter((p) =>
+        `${p.title || ""} ${p.brand || ""} ${p.buyer_nickname || p.buyer_name || ""} ${p.sku_code || ""}`
+          .toLowerCase()
+          .includes(q),
+      )
+    : rawList;
+
+  const dmLast = dm.last_succeeded_at
+    ? `최근 완료: ${String(dm.last_succeeded_at).replace("T", " ").slice(5, 16)} (${dm.last_status || "OK"})`
+    : `상태: ${dm.last_status || "대기"}`;
 
   host.innerHTML = `
     <div class="card">
@@ -361,23 +474,33 @@ async function renderBandView() {
           <button type="button" class="btn" id="bandScanFullBtn">📋 30일 전체 스캔</button>
         </div>
       </div>
+      <div id="bandJobHost">${renderJobCardHtml(state.bandScanJob, "🔍 밴드 동기화 작업")}</div>
+      <div class="damine-closing-card ${dm.lockout_active ? "lockout" : ""}">
+        <div>
+          <div style="font-weight:800;font-size:12px;">${escapeHtml(dm.window_label || (state.activeStore === "damine" ? "다미네 21:00 마감 / 21:30 열기" : "상시 운영 (나인티나인)"))}</div>
+          <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">${escapeHtml(dmLast)}</div>
+        </div>
+        <span class="chip ${dm.lockout_active ? "rose" : "emerald"}">${dm.lockout_active ? "🔒 락아웃 보호 중" : dm.is_damine ? "✓ 정상 대기" : "상시 운영"}</span>
+      </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
         ${accts
           .map(
             (a) => `<span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>`,
           )
           .join("")}
-        ${dm.window_label ? `<span class="chip ${dm.lockout_active ? "rose" : "sky"}">${escapeHtml(dm.window_label)}</span>` : ""}
       </div>
-      <div class="store-tabs" style="margin-bottom:12px;">
-        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "active" ? "active" : ""}" data-sub="active">게시중 (${counts.active || 0})</button>
-        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "scheduled" ? "active" : ""}" data-sub="scheduled">예약 대기 (${counts.scheduled || 0})</button>
-        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "sold" ? "active" : ""}" data-sub="sold">판매확정 (${counts.sold_14d || 0})</button>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+        <div class="store-tabs">
+          <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "active" ? "active" : ""}" data-sub="active">게시중 (${counts.active || 0})</button>
+          <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "scheduled" ? "active" : ""}" data-sub="scheduled">예약 대기 (${counts.scheduled || 0})</button>
+          <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "sold" ? "active" : ""}" data-sub="sold">판매확정 (${counts.sold_14d || 0})</button>
+        </div>
+        <input id="bandSearchInput" class="input" style="flex:1;min-width:140px;" placeholder="게시물 · 브랜드 · 구매자 검색..." value="${escapeHtml(state.bandQuery)}" />
       </div>
       <div class="grid-cards">
         ${
           list
-            .slice(0, 30)
+            .slice(0, 40)
             .map((p, idx) => {
               const thumb = photoThumbUrl(p, client);
               const priceVal =
@@ -392,13 +515,14 @@ async function renderBandView() {
                   : state.bandSubTab === "scheduled"
                     ? p.scheduled_at
                     : p.posted_at;
-              return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
+              const buyer = String(p.buyer_nickname || p.buyer_name || "").trim();
+              return `<div class="kpi-tile band-detail-card" data-idx="${idx}" style="display:flex;align-items:center;gap:10px;cursor:pointer;">
                 <button type="button" class="band-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
                   ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">📢</div>`}
                 </button>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.title || p.band_pid || "")}</div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">${formatKrw(priceVal)} ${tsRaw ? `· ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">${formatKrw(priceVal)}${buyer ? ` · @${escapeHtml(buyer)}` : ""}${tsRaw ? ` · ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
                 </div>
               </div>`;
             })
@@ -413,18 +537,30 @@ async function renderBandView() {
       void renderBandView();
     });
   });
+  document.getElementById("bandSearchInput")?.addEventListener("change", (e) => {
+    state.bandQuery = e.target.value;
+    void renderBandView();
+  });
   host.querySelectorAll(".band-photo-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       const p = list[Number(btn.dataset.idx)];
       const urls = photoOrigUrls(p, client);
       if (urls.length) lightbox.open(urls, p?.title || "밴드 사진");
     });
   });
+  host.querySelectorAll(".band-detail-card").forEach((card) => {
+    card.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openBandDetailSheet(list[Number(card.dataset.idx)]);
+    });
+  });
   const triggerScan = async (mode, days) => {
-    await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
+    const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
       method: "POST",
       body: JSON.stringify({ mode, days }),
     });
+    updateLiveBandJob(res || { status: "RUNNING", progress_pct: 5, message: `밴드 ${days}일 스캔 시작...` });
     hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
     showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
   };
@@ -432,20 +568,96 @@ async function renderBandView() {
   document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));
 }
 
+function buildRotationTimelineText(count, dateStr, timeStr, intervalMin, accountMode, customPrice) {
+  if (count <= 0) return "";
+  const [hh, mm] = String(timeStr || "10:00").split(":").map((n) => Number(n || 0));
+  const startTotal = hh * 60 + mm;
+  const iv = Math.max(10, Number(intervalMin || 10));
+  const endTotal = startTotal + Math.max(0, count - 1) * iv;
+  const fmt = (mins) =>
+    `${String(Math.floor(mins / 60) % 24).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+  const acctText =
+    accountMode === "both"
+      ? `계정 1↔2 교차 (${Math.ceil(count / 2)}+${Math.floor(count / 2)}건)`
+      : accountMode === "slot2"
+        ? "계정 2 단독"
+        : "계정 1 단독";
+  const priceText = customPrice > 0 ? ` · 일괄 시작가 ${formatKrw(customPrice)}` : " · 추천가 자동";
+  return `📅 ${String(dateStr || "").slice(5)} ${fmt(startTotal)} ~ ${fmt(endTotal)} · ${count}건 (${iv}분 간격) · ${acctText}${priceText}`;
+}
+
+function openRotationDetailSheet(c) {
+  if (!c) return;
+  const urls = photoOrigUrls(c, client);
+  const selected = state.rotSelected.has(c.sku_id);
+  const galleryHtml = urls.length
+    ? `<div class="pickup-gallery-strip">${urls
+        .map(
+          (u, i) => `<button type="button" class="sheet-gallery-thumb" data-gidx="${i}">
+            <img src="${escapeHtml(u)}" alt="" referrerpolicy="no-referrer" loading="lazy" />
+          </button>`,
+        )
+        .join("")}</div>`
+    : `<div style="padding:18px;text-align:center;color:rgb(var(--theme-muted));background:rgb(var(--theme-surface));border-radius:12px;">등록된 사진이 없습니다.</div>`;
+  sheet.open({
+    title: c.title || c.sku_code || "로테이션 후보",
+    subtitle: `${storeLabel(state.activeStore)} · SKU ${c.sku_code || c.sku_id}`,
+    html: `<div style="display:flex;flex-direction:column;gap:12px;">
+      ${galleryHtml}
+      <div class="kpi-tile" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;">
+        <div><span style="color:rgb(var(--theme-muted));">번장 현재가</span><div style="font-weight:800;margin-top:2px;">${formatKrw(c.current_price_krw)}</div></div>
+        <div><span style="color:rgb(var(--theme-muted));">추천 밴드가</span><div style="font-weight:800;margin-top:2px;color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</div></div>
+        ${c.brand ? `<div><span style="color:rgb(var(--theme-muted));">브랜드</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(c.brand)}</div></div>` : ""}
+        ${c.size ? `<div><span style="color:rgb(var(--theme-muted));">사이즈</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(c.size)}</div></div>` : ""}
+      </div>
+    </div>`,
+    footerHtml: `<button type="button" id="rotSheetSelectBtn" class="btn ${selected ? "" : "btn-primary"}" style="flex:1;height:42px;">${selected ? "선택 해제" : "✓ 예약 발행 목록에 담기"}</button>`,
+    onMount: ({ bodyEl, footerEl, close }) => {
+      bodyEl.querySelectorAll(".sheet-gallery-thumb").forEach((b) => {
+        b.addEventListener("click", () => lightbox.open(urls, c.title || "", Number(b.dataset.gidx || 0)));
+      });
+      footerEl.querySelector("#rotSheetSelectBtn")?.addEventListener("click", () => {
+        if (state.rotSelected.has(c.sku_id)) state.rotSelected.delete(c.sku_id);
+        else state.rotSelected.add(c.sku_id);
+        close(false);
+        void renderRotationView();
+      });
+    },
+  });
+}
+
 async function renderRotationView() {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
   const data = await client.apiFetch(
-    `/api/stores/${sid}/rotation/candidates?limit=40&q=${encodeURIComponent(state.rotQuery)}`,
+    `/api/stores/${sid}/rotation/candidates?limit=60&q=${encodeURIComponent(state.rotQuery)}`,
   );
-  const items = data.items || [];
+  if (data.publish_job) state.rotPublishJob = data.publish_job;
+  const rawItems = data.items || [];
+  const items = rawItems.filter((c) => {
+    const price = Number(c.current_price_krw || 0);
+    if (state.rotPriceBand === "under15") return price > 0 && price <= 15000;
+    if (state.rotPriceBand === "15to30") return price > 15000 && price <= 30000;
+    if (state.rotPriceBand === "over30") return price > 30000;
+    return true;
+  });
   const todayKst = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
-  const isDamine = state.activeStore === "damine";
 
   host.innerHTML = `
-    <div class="card" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-      <input id="rotSearchInput" class="input" style="flex:1;min-width:160px;" placeholder="로테이션 후보 검색..." value="${escapeHtml(state.rotQuery)}" />
-      <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
+    <div id="rotJobHost">${renderJobCardHtml(state.rotPublishJob, "🚀 밴드 예약 발행 작업")}</div>
+    ${data.damine_lockout ? `<div class="damine-closing-card lockout"><strong>🔒 다미네 21:00/21:30 마감 락아웃 보호 중 — 예약 발행 일시 차단</strong></div>` : ""}
+    <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input id="rotSearchInput" class="input" style="flex:1;min-width:150px;" placeholder="로테이션 후보 검색..." value="${escapeHtml(state.rotQuery)}" />
+        <button type="button" class="btn" id="rotSelectAllBtn">현재 목록 전체 선택 (${items.length})</button>
+        <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
+      </div>
+      <div class="filter-chips-row">
+        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "all" ? "active" : ""}" data-pband="all">전체 (${rawItems.length})</button>
+        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "under15" ? "active" : ""}" data-pband="under15">~1.5만원</button>
+        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "15to30" ? "active" : ""}" data-pband="15to30">1.5~3만원</button>
+        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "over30" ? "active" : ""}" data-pband="over30">3만원+</button>
+      </div>
     </div>
     <div class="grid-cards">
       ${
@@ -462,16 +674,19 @@ async function renderRotationView() {
                 <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.title || c.sku_code || "")}</div>
                 <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">번장 ${formatKrw(c.current_price_krw)} · <strong style="color:rgb(var(--theme-ink));">추천 ${formatKrw(c.suggested_band_price_krw)}</strong></div>
               </label>
+              <button type="button" class="btn rot-detail-btn" data-idx="${idx}" style="padding:0 8px;height:30px;font-size:11px;flex-shrink:0;">상세</button>
             </div>`;
           })
-          .join("") || `<div class="card" style="grid-column:1/-1;color:rgb(var(--theme-muted));">로테이션 후보가 없습니다.</div>`
+          .join("") || `<div class="card" style="grid-column:1/-1;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</div>`
       }
     </div>
     <div class="float-bar">
+      <div id="rotTimelinePreview" class="rot-preview-strip" style="display:${state.rotSelected.size > 0 ? "flex" : "none"};"></div>
       <strong id="rotSelCount" style="font-size:12px;">선택 ${state.rotSelected.size}건</strong>
       <input id="rotDate" type="date" class="input" style="width:auto;" value="${todayKst}" />
       <input id="rotTime" type="time" class="input" style="width:auto;" value="10:00" />
-      <input id="rotInterval" type="number" class="input" style="width:68px;" value="10" min="1" max="120" title="간격(분)" />
+      <input id="rotInterval" type="number" class="input" style="width:66px;" value="10" min="10" max="120" title="간격(분)" />
+      <input id="rotStartPrice" type="number" class="input" style="width:104px;" placeholder="시작가(선택)" min="1000" step="1000" title="비우면 추천가 자동" />
       <select id="rotAccount" class="select" style="width:auto;">
         <option value="both">교차 (계정 1+2)</option>
         <option value="default">계정 1</option>
@@ -481,22 +696,62 @@ async function renderRotationView() {
     </div>
   `;
 
+  const syncRotSelUi = () => {
+    const count = state.rotSelected.size;
+    const btn = document.getElementById("rotPublishBtn");
+    if (btn) btn.disabled = count === 0;
+    const clr = document.getElementById("rotClearSelBtn");
+    if (clr) clr.textContent = `선택 해제 (${count})`;
+    const cnt = document.getElementById("rotSelCount");
+    if (cnt) cnt.textContent = `선택 ${count}건`;
+    const preview = document.getElementById("rotTimelinePreview");
+    if (preview) {
+      if (count > 0) {
+        preview.style.display = "flex";
+        preview.textContent = buildRotationTimelineText(
+          count,
+          document.getElementById("rotDate")?.value,
+          document.getElementById("rotTime")?.value,
+          document.getElementById("rotInterval")?.value,
+          document.getElementById("rotAccount")?.value,
+          Number(document.getElementById("rotStartPrice")?.value || 0),
+        );
+      } else {
+        preview.style.display = "none";
+      }
+    }
+  };
+
+  syncRotSelUi();
+
   document.getElementById("rotSearchInput")?.addEventListener("change", (e) => {
     state.rotQuery = e.target.value;
     void renderRotationView();
   });
+  host.querySelectorAll("[data-pband]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.rotPriceBand = btn.dataset.pband;
+      void renderRotationView();
+    });
+  });
+  document.getElementById("rotSelectAllBtn")?.addEventListener("click", () => {
+    items.slice(0, 60).forEach((c) => state.rotSelected.add(c.sku_id));
+    host.querySelectorAll(".rot-chk").forEach((chk) => {
+      chk.checked = state.rotSelected.has(chk.dataset.sku);
+    });
+    syncRotSelUi();
+  });
   document.getElementById("rotClearSelBtn")?.addEventListener("click", () => {
     state.rotSelected.clear();
-    void renderRotationView();
+    host.querySelectorAll(".rot-chk").forEach((chk) => {
+      chk.checked = false;
+    });
+    syncRotSelUi();
   });
-  const syncRotSelUi = () => {
-    const btn = document.getElementById("rotPublishBtn");
-    if (btn) btn.disabled = state.rotSelected.size === 0;
-    const clr = document.getElementById("rotClearSelBtn");
-    if (clr) clr.textContent = `선택 해제 (${state.rotSelected.size})`;
-    const cnt = document.getElementById("rotSelCount");
-    if (cnt) cnt.textContent = `선택 ${state.rotSelected.size}건`;
-  };
+  ["rotDate", "rotTime", "rotInterval", "rotAccount", "rotStartPrice"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", syncRotSelUi);
+    document.getElementById(id)?.addEventListener("change", syncRotSelUi);
+  });
   host.querySelectorAll(".rot-chk").forEach((chk) => {
     chk.addEventListener("change", () => {
       if (chk.checked) state.rotSelected.add(chk.dataset.sku);
@@ -523,19 +778,29 @@ async function renderRotationView() {
       if (urls.length) lightbox.open(urls, c?.title || "");
     });
   });
+  host.querySelectorAll(".rot-detail-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openRotationDetailSheet(items[Number(btn.dataset.idx)]);
+    });
+  });
   document.getElementById("rotPublishBtn")?.addEventListener("click", async () => {
     const skuIds = Array.from(state.rotSelected);
     if (!skuIds.length) return;
-    await client.apiFetch(`/api/stores/${sid}/rotation/publish/start`, {
+    const rawPrice = Number(document.getElementById("rotStartPrice")?.value || 0);
+    const body = {
+      sku_ids: skuIds,
+      schedule_date: document.getElementById("rotDate").value,
+      start_time: document.getElementById("rotTime").value,
+      interval_minutes: Math.max(10, Number(document.getElementById("rotInterval").value || 10)),
+      account_mode: document.getElementById("rotAccount").value,
+    };
+    if (rawPrice >= 1000) body.start_price_krw = rawPrice;
+    const res = await client.apiFetch(`/api/stores/${sid}/rotation/publish/start`, {
       method: "POST",
-      body: JSON.stringify({
-        sku_ids: skuIds,
-        schedule_date: document.getElementById("rotDate").value,
-        start_time: document.getElementById("rotTime").value,
-        interval_minutes: Number(document.getElementById("rotInterval").value || 10),
-        account_mode: document.getElementById("rotAccount").value,
-      }),
+      body: JSON.stringify(body),
     });
+    updateLiveRotJob(res || { status: "RUNNING", requested_count: skuIds.length, completed_count: 0 });
     hud.setJob(`로테이션 예약 발행 시작 (${skuIds.length}건)...`);
     showToast(toastHost, `${skuIds.length}건 밴드 예약 발행을 시작했습니다.`);
     state.rotSelected.clear();
@@ -771,8 +1036,10 @@ async function bootstrap() {
               ? `밴드 스캔 ${cur ?? 0}/${tot}${pct != null ? ` (${pct}%)` : ""}`
               : `밴드 스캔 ${p.message || "진행 중"}`;
           hud.setJob(label);
+          updateLiveBandJob(p);
         } else if (evt === "band_scan_finished") {
           hud.setJob("");
+          updateLiveBandJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "밴드 스캔 완료" });
           showToast(toastHost, "밴드 스캔이 완료되었습니다.");
           pwaNotif.recordNotification("밴드 스캔 완료");
           void refreshActiveTab();
@@ -781,8 +1048,10 @@ async function bootstrap() {
           const cur = p.completed_count ?? p.progress_current ?? p.done;
           const tot = p.requested_count ?? p.progress_total ?? p.total;
           hud.setJob(tot > 0 ? `로테이션 발행 ${cur ?? 0}/${tot}` : "로테이션 발행 진행 중");
+          updateLiveRotJob(p);
         } else if (evt === "rotation_publish_finished") {
           hud.setJob("");
+          updateLiveRotJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" });
           showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");
           void refreshActiveTab();
         } else if (evt === "pickup_updated" || evt === "sale_confirmed") {
