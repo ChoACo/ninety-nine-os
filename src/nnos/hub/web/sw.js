@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-p";
-const MEDIA_CACHE = "nnos-media-v4-p";
+const SHELL_CACHE = "nnos-shell-v4-q";
+const MEDIA_CACHE = "nnos-media-v4-q";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [
@@ -24,6 +24,7 @@ const SHELL_ASSETS = [
   "/pickup/app.js",
   "/icons/admin-192.png",
   "/icons/pickup-192.png",
+  "/icons/badge-96.png",
 ];
 
 function normalizedMediaCacheKey(reqUrl) {
@@ -126,13 +127,16 @@ self.addEventListener("push", (event) => {
   })();
   const title = payload.title || "Ninety-Nine OS";
   const icon = payload.icon || "/icons/admin-192.png";
+  const badge = payload.badge || "/icons/badge-96.png";
+  const uniqueTag = payload.tag || `nnos-${Date.now()}`;
   event.waitUntil(
     self.registration.showNotification(title, {
       body: payload.body || "새로운 운영 알림이 도착했습니다.",
       icon,
-      badge: icon,
-      tag: payload.tag || "nnos-alert",
+      badge,
+      tag: uniqueTag,
       renotify: true,
+      requireInteraction: Boolean(payload.urgent),
       vibrate: [180, 90, 180],
       lang: "ko",
       timestamp: Date.now(),
@@ -147,9 +151,15 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil(
     (async () => {
       const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const targetPath = new URL(targetUrl).pathname;
       for (const client of clients) {
-        if (new URL(client.url).origin === self.location.origin) {
-          if ("navigate" in client) await client.navigate(targetUrl);
+        const cur = new URL(client.url);
+        if (cur.origin === self.location.origin) {
+          if (cur.pathname !== targetPath && "navigate" in client) {
+            await client.navigate(targetUrl);
+          } else {
+            client.postMessage({ type: "nnos_push_focus", url: targetUrl });
+          }
           return client.focus();
         }
       }

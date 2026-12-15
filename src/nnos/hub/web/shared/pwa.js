@@ -69,9 +69,10 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" id="pushEnableBtn" class="btn btn-primary">🔔 푸시 켜기</button>
-            <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 푸시 끄기</button>
+            <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 이 기기 푸시 끄기</button>
             <button type="button" id="pushTestBtn" class="btn">테스트 발송</button>
           </div>
+          <div id="pushInlineHint" style="display:none;font-size:11px;line-height:1.45;padding:6px 8px;border-radius:8px;background:rgb(var(--theme-surface));color:rgb(var(--theme-fg));"></div>
           <div id="pushDevicesList" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
         </div>
         <div id="notifPrefsBox" class="kpi-tile" style="display:flex;flex-direction:column;gap:8px;"></div>
@@ -92,7 +93,35 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushEnableBtn = modal.querySelector("#pushEnableBtn");
   const pushDisableBtn = modal.querySelector("#pushDisableBtn");
   const pushTestBtn = modal.querySelector("#pushTestBtn");
+  const pushInlineHint = modal.querySelector("#pushInlineHint");
   const prefsBox = modal.querySelector("#notifPrefsBox");
+  let localEndpoint = "";
+
+  function setPushHint(msg, isError = false) {
+    if (!pushInlineHint) return;
+    if (!msg) {
+      pushInlineHint.style.display = "none";
+      pushInlineHint.textContent = "";
+      return;
+    }
+    pushInlineHint.style.display = "block";
+    pushInlineHint.style.color = isError ? "#ef4444" : "rgb(var(--theme-muted))";
+    pushInlineHint.textContent = msg;
+  }
+
+  async function getLocalSubscriptionSafe() {
+    try {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) return null;
+      const reg = swReg || (await navigator.serviceWorker.ready);
+      swReg = reg;
+      const sub = await reg.pushManager.getSubscription();
+      localEndpoint = sub?.endpoint || "";
+      return sub;
+    } catch {
+      localEndpoint = "";
+      return null;
+    }
+  }
   const pushDevicesList = modal.querySelector("#pushDevicesList");
   const markAllReadBtn = modal.querySelector("#notifMarkAllReadBtn");
   const historyList = modal.querySelector("#notifHistoryList");
@@ -232,7 +261,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
             .map(
               (s) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-top:1px solid rgb(var(--theme-line));">
                 <div style="min-width:0;">
-                  <div style="font-weight:700;">${escapeHtml(s.device_label || s.role)}</div>
+                  <div style="font-weight:700;">${escapeHtml(s.device_label || s.role)}${localEndpoint && s.endpoint_suffix && localEndpoint.endsWith(s.endpoint_suffix) ? ' <span class="chip ok" style="font-size:9px;padding:1px 5px;">현재 기기</span>' : ""}</div>
                   <div style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:10px;">${escapeHtml(s.host || "")} · ${escapeHtml(String(s.updated_at || "").slice(5, 16).replace("T", " "))}</div>
                 </div>
                 <button type="button" class="btn remove-sub-btn" data-id="${escapeHtml(s.endpoint_id)}" style="padding:3px 8px;font-size:11px;">해제</button>
@@ -281,23 +310,39 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       const subCount = Number(data.subscription_count || 0);
       const perm = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
       const hasPush = "PushManager" in window && "serviceWorker" in navigator;
+      const localSub = hasPush ? await getLocalSubscriptionSafe() : null;
+      const thisDeviceActive = Boolean(localSub && perm === "granted");
 
       if (!hasPush) {
         pushStatusChip.textContent = "미지원 브라우저";
         pushStatusChip.className = "chip warn";
+        pushEnableBtn.style.display = "none";
+        pushDisableBtn.style.display = "none";
+        setPushHint("크롬(Chrome) 브라우저에서 열거나 홈 화면에 '앱 설치' 후 푸시를 켜주세요.", true);
       } else if (perm === "denied") {
-        pushStatusChip.textContent = "브라우저 차단됨";
+        pushStatusChip.textContent = "알림 차단됨";
         pushStatusChip.className = "chip err";
-      } else if (subCount > 0 && perm === "granted") {
-        pushStatusChip.textContent = `활성 (${subCount}대)`;
+        pushEnableBtn.style.display = "";
+        pushDisableBtn.style.display = "none";
+        setPushHint("이 폰의 알림 권한이 차단되어 있습니다. 크롬 주소창 왼쪽 자물쇠/설정 → 권한 → 알림 허용 후 다시 누르세요.", true);
+      } else if (thisDeviceActive && subCount > 0) {
+        pushStatusChip.textContent = `이 기기 활성 (총 ${subCount}대)`;
         pushStatusChip.className = "chip ok";
         pushEnableBtn.style.display = "none";
         pushDisableBtn.style.display = "";
+        setPushHint("");
+      } else if (subCount > 0) {
+        pushStatusChip.textContent = `이 기기 꺼짐 (다른 기기 ${subCount}대)`;
+        pushStatusChip.className = "chip warn";
+        pushEnableBtn.style.display = "";
+        pushDisableBtn.style.display = "none";
+        setPushHint("같은 토큰의 다른 폰만 등록되어 있습니다. 이 폰에서도 [🔔 푸시 켜기]를 눌러 추가 등록하세요.");
       } else {
         pushStatusChip.textContent = "꺼짐";
         pushStatusChip.className = "chip";
         pushEnableBtn.style.display = "";
         pushDisableBtn.style.display = "none";
+        setPushHint("");
       }
 
       prefsBox.innerHTML = `
@@ -350,27 +395,58 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   }
 
   pushEnableBtn?.addEventListener("click", async () => {
+    pushEnableBtn.disabled = true;
+    setPushHint("이 기기의 푸시 알림을 등록하는 중...");
     try {
-      if (!("Notification" in window) || !("serviceWorker" in navigator)) {
-        showToast(toastHost, "이 브라우저는 백그라운드 푸시를 지원하지 않습니다.");
+      if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+        const msg = "이 브라우저는 백그라운드 푸시를 지원하지 않습니다. Chrome으로 열어주세요.";
+        setPushHint(msg, true);
+        showToast(toastHost, msg);
+        return;
+      }
+      if (Notification.permission === "denied") {
+        const msg = "이 폰의 알림 권한이 차단되어 있습니다. 폰 설정 → 앱 → Chrome 알림 허용 및 사이트 알림 허용 후 다시 누르세요.";
+        setPushHint(msg, true);
+        showToast(toastHost, msg, { durationMs: 5500 });
+        await refreshPushAndPrefs();
         return;
       }
       const perm = await Notification.requestPermission();
       if (perm !== "granted") {
-        showToast(toastHost, "알림 권한이 허용되지 않았습니다.");
+        const msg = "알림 권한이 허용되지 않았습니다. 팝업에서 '허용'을 눌러주세요.";
+        setPushHint(msg, true);
+        showToast(toastHost, msg);
         await refreshPushAndPrefs();
         return;
       }
       const reg = swReg || (await navigator.serviceWorker.ready);
+      swReg = reg;
       const { public_key: publicKey } = await client.apiFetch("/api/push/vapid-public-key");
       if (!publicKey) {
-        showToast(toastHost, "서버에 VAPID 키가 준비되지 않았습니다.");
+        const msg = "서버에 VAPID 키가 준비되지 않았습니다.";
+        setPushHint(msg, true);
+        showToast(toastHost, msg);
         return;
       }
-      const sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
-      });
+      const appKey = urlBase64ToUint8Array(publicKey);
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        try {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appKey,
+          });
+        } catch (subErr) {
+          // Recover from stale/mismatched PushSubscription automatically
+          const stale = await reg.pushManager.getSubscription().catch(() => null);
+          if (stale) await stale.unsubscribe().catch(() => {});
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appKey,
+          });
+        }
+      }
+      localEndpoint = sub.endpoint || "";
       await client.apiFetch("/api/push/subscribe", {
         method: "POST",
         body: JSON.stringify({
@@ -378,10 +454,15 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
           device_label: detectDeviceLabel(),
         }),
       });
-      showToast(toastHost, "잠금화면 백그라운드 푸시를 활성화했습니다.");
+      setPushHint("");
+      showToast(toastHost, "이 기기의 잠금화면 백그라운드 푸시를 활성화했습니다.");
       await refreshPushAndPrefs();
     } catch (err) {
-      showToast(toastHost, `푸시 등록 실패: ${err.message}`);
+      const msg = `푸시 등록 실패: ${err?.message || err}`;
+      setPushHint(msg, true);
+      showToast(toastHost, msg, { durationMs: 5500 });
+    } finally {
+      pushEnableBtn.disabled = false;
     }
   });
 

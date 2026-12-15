@@ -512,6 +512,7 @@ class HubWebPushManager:
                 items.append(
                     {
                         "endpoint_id": str(rec.get("endpoint_id") or self._endpoint_id(ep)),
+                        "endpoint_suffix": ep[-8:] if len(ep) >= 8 else ep,
                         "host": host,
                         "device_label": str(rec.get("device_label") or rec.get("role") or "기기"),
                         "token_id": str(rec.get("token_id") or ""),

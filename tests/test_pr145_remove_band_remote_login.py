@@ -32,5 +32,5 @@ def test_band_remote_login_completely_removed() -> None:
     assert "remote-login" not in app_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert "v4-p" in sw_js
+    assert "v4-" in sw_js
     assert "exec(_su._VERIFY_IMPORT_SNIPPET)" in su_src

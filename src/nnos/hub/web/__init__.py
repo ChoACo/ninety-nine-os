@@ -36,6 +36,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/icons/pickup-192.png": ("icons/pickup-192.png", "image/png"),
     "/icons/pickup-512.png": ("icons/pickup-512.png", "image/png"),
     "/icons/pickup-maskable-512.png": ("icons/pickup-maskable-512.png", "image/png"),
+    "/icons/badge-96.png": ("icons/badge-96.png", "image/png"),
     # Role-specific PWA Manifests & Icons
     "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
     "/admin/manifest.json": ("manifest_admin.json", "application/manifest+json; charset=utf-8"),
