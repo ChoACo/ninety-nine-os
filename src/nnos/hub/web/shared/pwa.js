@@ -230,13 +230,46 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   };
   modal.querySelector("#notifCloseBtn")?.addEventListener("click", () => closeNotifModal(false));
 
+  let apkStatusCache = null;
+  async function fetchApkStatusOnce() {
+    if (apkStatusCache !== null) return apkStatusCache;
+    try {
+      const res = await fetch("/download/99-os.apk/status", { cache: "no-store" });
+      apkStatusCache = res.ok ? await res.json() : { available: false };
+    } catch {
+      apkStatusCache = { available: false };
+    }
+    return apkStatusCache;
+  }
+
   function renderInstallGuidance() {
     const ua = navigator.userAgent || "";
     const isStandalone =
+      isCapacitorNative() ||
       window.matchMedia?.("(display-mode: standalone)")?.matches ||
       Boolean(window.navigator.standalone);
     const isInApp = /KAKAOTALK|NAVER|Instagram|FBAN|Line/i.test(ua);
     const isIos = /iPhone|iPad|iPod/i.test(ua);
+    const isAndroid = /Android/i.test(ua);
+
+    if (isCapacitorNative()) {
+      installBox.style.display = "none";
+      return;
+    }
+
+    if (isAndroid) {
+      void fetchApkStatusOnce().then((st) => {
+        if (!st?.available) return;
+        const sizeTxt = st.size_mb ? ` (${st.size_mb}MB)` : "";
+        installBox.style.display = "flex";
+        installBox.innerHTML = `
+          <strong style="font-size:13px;">📲 Android 전용 앱(.apk) 직접 다운로드</strong>
+          <div style="font-size:11px;color:rgb(var(--theme-muted));line-height:1.45;">
+            크롬 로고 없이 99 전용 아이콘과 상단 팝업 알림이 바로 작동하는 안드로이드 앱입니다.
+          </div>
+          <a href="/download/99-os.apk" download="99-os.apk" class="btn btn-emerald" style="text-align:center;text-decoration:none;">⬇ 99 OS 앱 다운로드${escapeHtml(sizeTxt)}</a>`;
+      });
+    }
 
     if (isStandalone) {
       installBox.style.display = "none";

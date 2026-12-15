@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 MAX_DEFAULT_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_MEDIA_UPLOAD_BODY_BYTES = 24 * 1024 * 1024
+MAX_APK_UPLOAD_BODY_BYTES = 60 * 1024 * 1024
 DEFAULT_MAX_SSE_CLIENTS = 32
 DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
@@ -183,6 +185,12 @@ class HubApiServer:
     @property
     def push_manager(self) -> HubWebPushManager:
         return self._push_manager
+
+    def apk_download_path(self) -> Path:
+        base_dir = getattr(self._push_manager, "_data_dir", None)
+        if base_dir is None:
+            base_dir = Path.cwd()
+        return Path(base_dir) / "downloads" / "99-os.apk"
 
     def rotate_token(self, new_token: str | None = None) -> str:
         """Rotate the live Bearer token atomically without restarting the HTTP server."""
@@ -430,6 +438,53 @@ class HubApiServer:
                 path = parsed.path.rstrip("/") or "/"
                 if path == "/health":
                     self._send_json(200, daemon.health_snapshot())
+                    return
+                if path == "/download/99-os.apk/status":
+                    apk_path = server_ref.apk_download_path()
+                    if apk_path.is_file():
+                        st = apk_path.stat()
+                        self._send_json(
+                            200,
+                            {
+                                "available": True,
+                                "size_bytes": st.st_size,
+                                "size_mb": round(st.st_size / (1024 * 1024), 2),
+                                "download_url": "/download/99-os.apk",
+                            },
+                        )
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "available": False,
+                                "size_bytes": 0,
+                                "size_mb": 0.0,
+                                "download_url": "/download/99-os.apk",
+                            },
+                        )
+                    return
+                if path == "/download/99-os.apk":
+                    apk_path = server_ref.apk_download_path()
+                    if not apk_path.is_file():
+                        self._send_json(
+                            404,
+                            {"error": "APK 파일이 아직 허브에 업로드되지 않았습니다."},
+                        )
+                        return
+                    size = apk_path.stat().st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.android.package-archive")
+                    self.send_header("Content-Disposition", 'attachment; filename="99-os.apk"')
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.end_headers()
+                    with apk_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
                     return
                 if path == "/":
                     target = f"/admin?{parsed.query}" if parsed.query else "/admin"
@@ -818,6 +873,39 @@ class HubApiServer:
                 if not is_pickup_toggle and not is_self_push_route:
                     if not self._require_admin(principal):
                         return
+                if path == "/api/hub/upload-apk":
+                    if not self._require_admin(principal):
+                        return
+                    try:
+                        raw_len = int(self.headers.get("Content-Length", "0") or "0")
+                    except ValueError:
+                        self._send_json(400, {"error": "Invalid Content-Length"})
+                        return
+                    if raw_len <= 0 or raw_len > MAX_APK_UPLOAD_BODY_BYTES:
+                        self._send_json(
+                            413 if raw_len > MAX_APK_UPLOAD_BODY_BYTES else 400,
+                            {"error": f"APK size invalid ({raw_len} bytes)"},
+                        )
+                        return
+                    raw_apk = self.rfile.read(raw_len)
+                    if len(raw_apk) < 4 or raw_apk[:4] != b"PK\x03\x04":
+                        self._send_json(400, {"error": "유효한 APK(ZIP) 파일이 아닙니다."})
+                        return
+                    apk_path = server_ref.apk_download_path()
+                    apk_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = apk_path.with_suffix(".apk.tmp")
+                    tmp_path.write_bytes(raw_apk)
+                    tmp_path.replace(apk_path)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "size_bytes": len(raw_apk),
+                            "size_mb": round(len(raw_apk) / (1024 * 1024), 2),
+                            "download_url": "/download/99-os.apk",
+                        },
+                    )
+                    return
                 is_media_upload = (
                     len(parts) == 5
                     and parts[:2] == ["api", "stores"]
