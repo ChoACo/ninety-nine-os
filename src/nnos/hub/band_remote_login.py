@@ -33,6 +33,13 @@ def _is_band_logged_in_url(url: str) -> bool:
     return True
 
 
+
+def _account_label(account: Any) -> str:
+    return str(
+        getattr(account, "name", "") or getattr(account, "label", "") or getattr(account, "id", "")
+    ).strip() or "계정"
+
+
 def _sanitize_otp(code: str) -> str:
     digits = re.sub(r"\D+", "", str(code or ""))
     if len(digits) != 8:
@@ -140,11 +147,11 @@ class BandRemoteLoginManager:
         return False
 
     @staticmethod
-    def _try_click_naver_on_band_auth(page: Any) -> None:
+    def _try_click_naver_on_band_auth(page: Any) -> bool:
         """If Band auth page is shown, click '네이버로 로그인' to reach nid.naver.com."""
         url = str(getattr(page, "url", "") or "").lower()
         if "auth.band.us" not in url:
-            return
+            return False
         for sel in (
             "a.uBtn.-naver",
             "a[href*='naver']",
@@ -156,9 +163,30 @@ class BandRemoteLoginManager:
                 if loc.count() > 0 and loc.is_visible(timeout=500):
                     loc.click(timeout=2000)
                     page.wait_for_timeout(1200)
-                    return
+                    return True
             except Exception:
                 continue
+        return False
+
+
+    @staticmethod
+    def _mark_account_logged_in(band_root: Path, account_id: str) -> None:
+        try:
+            from nnos.channels.band.shell_band.band_accounts import BandAccounts
+            from nnos.domain.entities import kst_now
+
+            mgr = BandAccounts(band_root)
+            accounts = mgr.load()
+            changed = False
+            for acc in accounts:
+                if acc.id == account_id:
+                    acc.logged_in = True
+                    acc.checked_at = kst_now().isoformat(timespec="seconds")
+                    changed = True
+            if changed:
+                mgr.save(accounts)
+        except Exception as exc:
+            logger.debug("Remote login accounts.json update skipped: %s", exc)
 
     def _with_cdp_page(
         self,
@@ -193,7 +221,10 @@ class BandRemoteLoginManager:
                     context = browser.contexts[0] if browser.contexts else browser.new_context()
                     page = context.pages[0] if context.pages else context.new_page()
                     page.set_viewport_size({"width": 520, "height": 740})
-                    return fn(account, page)
+                    result = fn(account, page)
+                    if isinstance(result, dict) and result.get("logged_in"):
+                        self._mark_account_logged_in(band_root, account.id)
+                    return result
                 finally:
                     try:
                         browser.close()
@@ -205,7 +236,7 @@ class BandRemoteLoginManager:
         band_root: Path,
         account_id: str,
         *,
-        mode: str = "otp",
+        mode: str = "qr",
     ) -> dict[str, Any]:
         norm_mode = "qr" if str(mode or "").strip().lower() in {"qr", "qrcode"} else "otp"
 
@@ -220,7 +251,7 @@ class BandRemoteLoginManager:
                 return {
                     "ok": True,
                     "account_id": account.id,
-                    "label": account.label,
+                    "label": _account_label(account),
                     "mode": norm_mode,
                     "logged_in": True,
                     "url": str(page.url),
@@ -248,7 +279,7 @@ class BandRemoteLoginManager:
             return {
                 "ok": True,
                 "account_id": account.id,
-                "label": account.label,
+                "label": _account_label(account),
                 "mode": norm_mode,
                 "logged_in": _is_band_logged_in_url(page.url),
                 "qr_number": qr_number,
@@ -306,7 +337,7 @@ class BandRemoteLoginManager:
                 return {
                     "ok": False,
                     "account_id": account.id,
-                    "label": account.label,
+                    "label": _account_label(account),
                     "logged_in": False,
                     "url": str(page.url),
                     "screenshot_data_url": self._capture_screenshot_data_url(page),
@@ -347,7 +378,7 @@ class BandRemoteLoginManager:
             return {
                 "ok": logged_in,
                 "account_id": account.id,
-                "label": account.label,
+                "label": _account_label(account),
                 "logged_in": logged_in,
                 "url": str(page.url),
                 "screenshot_data_url": self._capture_screenshot_data_url(page),
@@ -395,7 +426,7 @@ class BandRemoteLoginManager:
             return {
                 "ok": True,
                 "account_id": account.id,
-                "label": account.label,
+                "label": _account_label(account),
                 "logged_in": logged_in,
                 "qr_number": qr_number,
                 "url": str(page.url),

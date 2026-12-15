@@ -946,7 +946,7 @@ class HubApiServer:
                             res = daemon.start_band_remote_login(
                                 store_id,
                                 account_id,
-                                mode=str(body.get("mode") or "otp"),
+                                mode=str(body.get("mode") or "qr"),
                             )
                         else:
                             res = daemon.submit_band_remote_login_otp(
