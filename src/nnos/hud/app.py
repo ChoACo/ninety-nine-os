@@ -10,7 +10,6 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, time
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -40,7 +39,20 @@ from nnos.config.store_profiles import (
     get_store_profiles,
     initialize_store_profile,
 )
-from nnos.domain.entities import KST, kst_now
+from nnos.domain.damine_lockout import BAND_PERMISSION_ALL_MEMBERS as BAND_PERMISSION_ALL_MEMBERS
+from nnos.domain.damine_lockout import BAND_PERMISSION_LEADERS as BAND_PERMISSION_LEADERS
+from nnos.domain.damine_lockout import (
+    DAMINE_BAND_COMMENT_CLOSE_KEY as DAMINE_BAND_COMMENT_CLOSE_KEY,
+)
+from nnos.domain.damine_lockout import DAMINE_BAND_COMMENT_OPEN_KEY as DAMINE_BAND_COMMENT_OPEN_KEY
+from nnos.domain.damine_lockout import DAMINE_LOCKOUT_CLOSE_TIME as DAMINE_LOCKOUT_CLOSE_TIME
+from nnos.domain.damine_lockout import DAMINE_LOCKOUT_OPEN_TIME as DAMINE_LOCKOUT_OPEN_TIME
+from nnos.domain.damine_lockout import DAMINE_PREARM_CLOSE_TIME as DAMINE_PREARM_CLOSE_TIME
+from nnos.domain.damine_lockout import DAMINE_PREARM_OPEN_TIME as DAMINE_PREARM_OPEN_TIME
+from nnos.domain.damine_lockout import damine_band_comment_plan as damine_band_comment_plan
+from nnos.domain.damine_lockout import damine_band_comment_slot as damine_band_comment_slot
+from nnos.domain.damine_lockout import damine_band_lockout_reason as damine_band_lockout_reason
+from nnos.domain.entities import kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
 from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT, EmbeddedMobileHubBridge
 from nnos.hub.sync_client import (
@@ -116,108 +128,6 @@ logger = logging.getLogger(__name__)
 
 
 
-DAMINE_BAND_COMMENT_CLOSE_KEY = "damine_band_comment_close_2100"
-DAMINE_BAND_COMMENT_OPEN_KEY = "damine_band_comment_open_2130"
-BAND_PERMISSION_LEADERS = "리더와 공동리더"
-BAND_PERMISSION_ALL_MEMBERS = "모든 멤버"
-# Pre-arm dedicated permission tab at 20:57:30 (2m30s early) for exact 21:00:00.000 click.
-DAMINE_PREARM_CLOSE_TIME = time(20, 57, 30)
-DAMINE_LOCKOUT_CLOSE_TIME = time(20, 58, 0)
-DAMINE_PREARM_OPEN_TIME = time(21, 27, 30)
-DAMINE_LOCKOUT_OPEN_TIME = time(21, 28, 0)
-
-
-def damine_band_comment_slot(
-    now_kst: datetime,
-    completed_dates: Mapping[str, str],
-) -> tuple[str, str] | None:
-    """Return the due Damine comment-permission checkpoint for ``now_kst``.
-
-    The 21:00~21:29 KST window closes comments to leaders only; the
-    21:30~23:59 window reopens them to every member.  A checkpoint already
-    holding today's ``YYYY-MM-DD`` suppresses the second run.
-    """
-    now = (
-        now_kst.replace(tzinfo=KST)
-        if now_kst.tzinfo is None
-        else now_kst.astimezone(KST)
-    )
-    today = now.date().isoformat()
-    current = now.time()
-    if time(21, 0) <= current < time(21, 30):
-        if str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") != today:
-            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS
-        return None
-    if current >= time(21, 30):
-        if str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") != today:
-            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS
-        return None
-    return None
-
-
-def damine_band_comment_plan(
-    now_kst: datetime,
-    completed_dates: Mapping[str, str],
-) -> tuple[str, str, datetime | None] | None:
-    """Return ``(checkpoint_key, target_label, execute_at_kst)`` for Pre-Arm & Fire.
-
-    * 20:57:30 ~ 20:59:59 -> pre-arm and fire at exact ``21:00:00.000 KST``.
-    * 21:00:00 ~ 21:29:59 -> immediate close fallback (``execute_at_kst=None``).
-    * 21:27:30 ~ 21:29:59 (once close is done) -> pre-arm and fire at ``21:30:00.000 KST``.
-    * 21:30:00 ~ 23:59:59 -> immediate reopen fallback (``execute_at_kst=None``).
-    """
-    now = (
-        now_kst.replace(tzinfo=KST)
-        if now_kst.tzinfo is None
-        else now_kst.astimezone(KST)
-    )
-    today = now.date().isoformat()
-    current = now.time()
-    close_done = str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
-    open_done = str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
-
-    if not close_done:
-        if DAMINE_PREARM_CLOSE_TIME <= current < time(21, 0):
-            target_dt = now.replace(hour=21, minute=0, second=0, microsecond=0)
-            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, target_dt
-        if time(21, 0) <= current < time(21, 30):
-            return DAMINE_BAND_COMMENT_CLOSE_KEY, BAND_PERMISSION_LEADERS, None
-
-    if not open_done:
-        if close_done and DAMINE_PREARM_OPEN_TIME <= current < time(21, 30):
-            target_dt = now.replace(hour=21, minute=30, second=0, microsecond=0)
-            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, target_dt
-        if current >= time(21, 30):
-            return DAMINE_BAND_COMMENT_OPEN_KEY, BAND_PERMISSION_ALL_MEMBERS, None
-    return None
-
-
-def damine_band_lockout_reason(
-    now_kst: datetime,
-    completed_dates: Mapping[str, str],
-) -> str | None:
-    """Return a user-facing lockout message during Damine's 20:58~21:00 / 21:28~21:30 window."""
-    now = (
-        now_kst.replace(tzinfo=KST)
-        if now_kst.tzinfo is None
-        else now_kst.astimezone(KST)
-    )
-    today = now.date().isoformat()
-    current = now.time()
-    close_done = str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
-    open_done = str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
-
-    if not close_done and DAMINE_LOCKOUT_CLOSE_TIME <= current <= time(21, 0, 15):
-        return (
-            "다미네 9시 마감 보호 구간(20:58~21:00)입니다. "
-            "21:00:00 정각 댓글 마감 완료 후 일반 밴드 작업을 실행해 주세요."
-        )
-    if not open_done and DAMINE_LOCKOUT_OPEN_TIME <= current <= time(21, 30, 15):
-        return (
-            "다미네 9시 30분 댓글 열기 보호 구간(21:28~21:30)입니다. "
-            "21:30:00 정각 댓글 열기 완료 후 일반 밴드 작업을 실행해 주세요."
-        )
-    return None
 
 
 class MissionControlWindow(
@@ -783,6 +693,8 @@ class MissionControlWindow(
     ) -> None:
         if self._prewarm_thread is not None and self._prewarm_thread.isRunning():
             return
+        if getattr(runtime, "_remote_cdp_delegated", False):
+            return
         warm_cmd = getattr(runtime, "warm_bunjang_role_tabs", None)
         warm_band_cmd = getattr(runtime, "warm_band_sessions", None)
         store_label = "다미네옷가게" if self.store_profile_id == "damine" else "나인티나인"
@@ -909,6 +821,8 @@ class MissionControlWindow(
 
     def _refresh_matrix_if_idle(self) -> None:
         """Avoid reloading the large matrix while hidden or while work is active."""
+        if not self.isVisible():
+            return
         if self.stack.currentWidget() is not self.inventory_matrix:
             return
         if self._bulk_work_running() or self.inventory_matrix.has_running_task():
@@ -1634,7 +1548,10 @@ class MultiStoreShellWindow(QMainWindow):
             runtime=runtime,
             storage=storage,
             shared_secrets_path=profile.shared_secrets_path,
-            prewarm_cdp=self._prewarm_cdp,
+            prewarm_cdp=(
+                self._prewarm_cdp
+                and not self._is_remote_hub_configured()
+            ),
             store_profile_id=profile_id,
             window_flags=Qt.WindowType.Widget,
         )
@@ -1721,6 +1638,25 @@ class MultiStoreShellWindow(QMainWindow):
         if store_secrets is not None and store_secrets.get("remote_hub_enabled") == "true":
             self._configure_remote_hub_sync()
 
+    def _is_remote_hub_configured(self) -> bool:
+        """Return True when the 24h Server PC Hub is enabled, skipping local CDP prewarm."""
+        try:
+            store_secrets = SecureStore(
+                self.master_storage.app_root / "security" / "secrets.json"
+            )
+            enabled = (
+                str(store_secrets.get("remote_hub_enabled") or "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+            url = str(
+                store_secrets.get("remote_hub_url")
+                or store_secrets.get("mobile_web_public_url")
+                or ""
+            ).strip()
+            return enabled and bool(url)
+        except Exception:
+            return False
+
     def _configure_remote_hub_sync(self) -> None:
         """Start, reconfigure, or stop the 24/7 Laptop Hub bidirectional sync coordinator."""
         if self._remote_hub_coordinator is not None:
@@ -1775,6 +1711,28 @@ class MultiStoreShellWindow(QMainWindow):
                 RemoteCdpCommandDelegate.attach(rt, client, pid)
             elif rt is not None:
                 RemoteCdpCommandDelegate.detach(rt)
+            # Stop/cancel redundant Main PC timers when 24h Server PC owns CDP & backups.
+            for timer_attr in (
+                "_prewarm_delay_timer",
+                "_damine_comment_timer",
+                "_clockwork_timer",
+                "_db_backup_delay_timer",
+            ):
+                t = getattr(win, timer_attr, None)
+                if t is None:
+                    continue
+                if delegated:
+                    try:
+                        t.stop()
+                    except Exception:
+                        pass
+                elif timer_attr in {"_damine_comment_timer", "_clockwork_timer"}:
+                    try:
+                        if not t.isActive():
+                            t.start()
+                    except Exception:
+                        pass
+
             engine = getattr(win, "_clockwork_engine", None)
             if engine is None:
                 continue
@@ -1784,14 +1742,16 @@ class MultiStoreShellWindow(QMainWindow):
                     pause_fn()
                 else:
                     engine._paused = True
-                win._clockwork_status_text = "원격 노트북 서버 전담 중"
+                win._clockwork_status_text = "24시간 서버 PC 전담 중 (메인 PC 경량 모드)"
             else:
                 resume_fn = getattr(engine, "resume", None)
                 if callable(resume_fn):
                     resume_fn()
                 else:
                     engine._paused = False
-                if getattr(win, "_clockwork_status_text", "") == "원격 노트북 서버 전담 중":
+                if "서버 PC 전담" in getattr(win, "_clockwork_status_text", "") or getattr(
+                    win, "_clockwork_status_text", ""
+                ) == "원격 노트북 서버 전담 중":
                     win._clockwork_status_text = ""
             sync_fn = getattr(win, "_sync_clockwork_dashboard_gauge", None)
             if callable(sync_fn):
@@ -1803,20 +1763,33 @@ class MultiStoreShellWindow(QMainWindow):
         _event_type: str,
         _payload: dict[str, Any],
     ) -> None:
-        def _refresh() -> None:
-            win = self.store_windows.get(store_id)
-            if win is None:
-                return
-            refresh_fn = getattr(win, "refresh_all", None) or getattr(
-                win, "_refresh_dashboard", None
-            )
-            if callable(refresh_fn):
-                try:
-                    refresh_fn()
-                except Exception:
-                    pass
+        def _schedule_coalesced() -> None:
+            timers: dict[str, QTimer] = getattr(self, "_remote_refresh_timers", None) or {}
+            self._remote_refresh_timers = timers
+            timer = timers.get(store_id)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(800)
 
-        QTimer.singleShot(0, _refresh)
+                def _do_refresh(sid: str = store_id) -> None:
+                    win = self.store_windows.get(sid)
+                    if win is None or not win.isVisible():
+                        return
+                    refresh_fn = getattr(win, "refresh_all", None) or getattr(
+                        win, "_refresh_dashboard", None
+                    )
+                    if callable(refresh_fn):
+                        try:
+                            refresh_fn()
+                        except Exception:
+                            pass
+
+                timer.timeout.connect(_do_refresh)
+                timers[store_id] = timer
+            timer.start()
+
+        QTimer.singleShot(0, _schedule_coalesced)
 
     def _broadcast_remote_hub_status(self, connected: bool, detail: str) -> None:
         for win in self.store_windows.values():
