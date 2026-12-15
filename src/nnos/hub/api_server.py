@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import queue
@@ -16,6 +15,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from nnos.domain.entities import kst_now
+from nnos.hub.auth_tokens import (
+    ROLE_ADMIN,
+    STORE_SCOPE_ALL,
+    AuthPrincipal,
+    HubTokenRegistry,
+)
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.web import load_web_asset
 
@@ -112,6 +117,7 @@ class HubApiServer:
         host: str = "127.0.0.1",
         port: int = 8799,
         api_token: str = "",
+        token_registry: HubTokenRegistry | None = None,
         on_token_rotated: Callable[[str], None] | None = None,
         on_self_update: Callable[[bool], dict[str, Any]] | None = None,
         max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS,
@@ -124,6 +130,13 @@ class HubApiServer:
         self._port = int(port)
         self._token_lock = threading.RLock()
         self._api_token = api_token.strip()
+        self._token_registry = (
+            token_registry
+            if token_registry is not None
+            else HubTokenRegistry(master_token=self._api_token)
+        )
+        if self._api_token and self._token_registry.master_token != self._api_token:
+            self._token_registry.set_master_token(self._api_token)
         self._on_token_rotated = on_token_rotated
         self._on_self_update = on_self_update
         self._max_sse_clients = max(1, int(max_sse_clients))
@@ -143,6 +156,10 @@ class HubApiServer:
         with self._token_lock:
             return self._api_token
 
+    @property
+    def token_registry(self) -> HubTokenRegistry:
+        return self._token_registry
+
     def rotate_token(self, new_token: str | None = None) -> str:
         """Rotate the live Bearer token atomically without restarting the HTTP server."""
         candidate = str(new_token or "").strip()
@@ -154,6 +171,7 @@ class HubApiServer:
             updated = secrets.token_urlsafe(24)
         with self._token_lock:
             self._api_token = updated
+            self._token_registry.set_master_token(updated)
         if callable(self._on_token_rotated):
             try:
                 self._on_token_rotated(updated)
@@ -247,10 +265,15 @@ class HubApiServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _check_auth(self) -> bool:
-                expected_token = server_ref.api_token
-                if not expected_token:
-                    return True
+            def _authenticate(self) -> AuthPrincipal | None:
+                if not server_ref._token_registry.is_auth_required():
+                    return AuthPrincipal(
+                        token_id="open",
+                        role=ROLE_ADMIN,
+                        label="로컬 오픈 모드",
+                        store_scope=STORE_SCOPE_ALL,
+                        allowed_stores=(),
+                    )
                 client_ip = self._client_ip()
                 retry_after = server_ref._auth_limiter.check_blocked(client_ip)
                 if retry_after > 0:
@@ -262,7 +285,7 @@ class HubApiServer:
                         },
                         extra_headers={"Retry-After": str(max(1, int(retry_after)))},
                     )
-                    return False
+                    return None
                 header = self.headers.get("Authorization", "")
                 provided = ""
                 if header.startswith("Bearer "):
@@ -286,8 +309,9 @@ class HubApiServer:
                         )
                     else:
                         self._send_json(401, {"error": "Unauthorized"})
-                    return False
-                if not hmac.compare_digest(provided, expected_token):
+                    return None
+                principal = server_ref._token_registry.authenticate(provided)
+                if principal is None:
                     blocked = server_ref._auth_limiter.record_failure(client_ip)
                     if blocked > 0:
                         self._send_json(
@@ -300,9 +324,34 @@ class HubApiServer:
                         )
                     else:
                         self._send_json(401, {"error": "Invalid bearer token"})
-                    return False
+                    return None
                 server_ref._auth_limiter.record_success(client_ip)
-                return True
+                return principal
+
+            def _require_admin(self, principal: AuthPrincipal) -> bool:
+                if principal.is_admin:
+                    return True
+                self._send_json(
+                    403,
+                    {
+                        "error": "Admin privileges required",
+                        "required_role": ROLE_ADMIN,
+                        "role": principal.role,
+                    },
+                )
+                return False
+
+            def _require_store_access(self, principal: AuthPrincipal, store_id: str) -> bool:
+                if principal.can_access_store(store_id):
+                    return True
+                self._send_json(
+                    403,
+                    {
+                        "error": f"Store access denied: {store_id}",
+                        "store_scope": principal.store_scope,
+                    },
+                )
+                return False
 
             def _read_json_body(
                 self,
@@ -363,15 +412,46 @@ class HubApiServer:
                     self.end_headers()
                     self.wfile.write(raw_bytes)
                     return
-                if not self._check_auth():
+                principal = self._authenticate()
+                if principal is None:
+                    return
+                if path == "/api/auth/whoami":
+                    self._send_json(200, principal.to_public_dict(daemon.store_ids))
                     return
                 if path == "/api/stores":
-                    self._send_json(200, {"stores": list(daemon.store_ids)})
+                    self._send_json(
+                        200,
+                        {"stores": principal.filter_stores(daemon.store_ids)},
+                    )
+                    return
+                if path == "/api/hub/tokens":
+                    if not self._require_admin(principal):
+                        return
+                    qs = parse_qs(parsed.query)
+                    include_revoked = (qs.get("include_revoked") or ["0"])[0].lower() in {
+                        "1",
+                        "true",
+                        "yes",
+                    }
+                    self._send_json(
+                        200,
+                        {
+                            "master": server_ref._token_registry.master_info(),
+                            "tokens": server_ref._token_registry.list_tokens(
+                                include_revoked=include_revoked
+                            ),
+                            "available_stores": list(daemon.store_ids),
+                        },
+                    )
                     return
                 if path == "/api/hub/diagnostics":
+                    if not self._require_admin(principal):
+                        return
                     self._send_json(200, daemon.get_hub_diagnostics())
                     return
                 if path == "/api/hub/logs/tail":
+                    if not self._require_admin(principal):
+                        return
                     qs = parse_qs(parsed.query)
                     try:
                         lines = int((qs.get("lines") or ["120"])[0])
@@ -380,10 +460,12 @@ class HubApiServer:
                     self._send_json(200, daemon.get_hub_logs_tail(lines=lines))
                     return
                 if path == "/api/events":
-                    self._stream_sse()
+                    self._stream_sse(principal)
                     return
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 4 and parts[:2] == ["api", "stores"]:
+                    if not self._require_admin(principal):
+                        return
                     store_id = parts[2]
                     resource = parts[3]
                     try:
@@ -416,6 +498,8 @@ class HubApiServer:
                     and parts[3:] == ["pickup", "sold"]
                 ):
                     store_id = unquote(parts[2])
+                    if not self._require_store_access(principal, store_id):
+                        return
                     qs = parse_qs(parsed.query)
                     channel = str((qs.get("channel") or ["band"])[0] or "band")
                     period = str((qs.get("period") or ["7d"])[0] or "7d")
@@ -435,6 +519,8 @@ class HubApiServer:
                     and parts[3] == "media"
                 ):
                     store_id = unquote(parts[2])
+                    if not self._require_store_access(principal, store_id):
+                        return
                     media_kind = unquote(parts[4])
                     entity_id = unquote(parts[5])
                     qs = parse_qs(parsed.query)
@@ -482,6 +568,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["band", "overview"]
                 ):
+                    if not self._require_admin(principal):
+                        return
                     store_id = unquote(parts[2])
                     qs = parse_qs(parsed.query)
                     try:
@@ -497,6 +585,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["band", "scan", "status"]
                 ):
+                    if not self._require_admin(principal):
+                        return
                     store_id = unquote(parts[2])
                     try:
                         self._send_json(200, daemon.get_band_scan_status(store_id))
@@ -508,6 +598,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["rotation", "candidates"]
                 ):
+                    if not self._require_admin(principal):
+                        return
                     store_id = unquote(parts[2])
                     qs = parse_qs(parsed.query)
                     sort_by = str((qs.get("sort") or ["ai"])[0] or "ai")
@@ -533,6 +625,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["rotation", "publish", "status"]
                 ):
+                    if not self._require_admin(principal):
+                        return
                     store_id = unquote(parts[2])
                     try:
                         self._send_json(200, daemon.get_rotation_publish_status(store_id))
@@ -544,6 +638,8 @@ class HubApiServer:
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["sync", "delta"]
                 ):
+                    if not self._require_admin(principal):
+                        return
                     store_id = unquote(parts[2])
                     qs = parse_qs(parsed.query)
                     since = str((qs.get("since") or [""])[0] or "")
@@ -578,10 +674,19 @@ class HubApiServer:
                         self.close_connection = True
 
             def _dispatch_post(self) -> None:
-                if not self._check_auth():
+                principal = self._authenticate()
+                if principal is None:
                     return
                 path = urlparse(self.path).path.rstrip("/")
                 parts = [p for p in path.split("/") if p]
+                is_pickup_toggle = (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["pickup", "toggle"]
+                )
+                if not is_pickup_toggle:
+                    if not self._require_admin(principal):
+                        return
                 is_media_upload = (
                     len(parts) == 5
                     and parts[:2] == ["api", "stores"]
@@ -689,6 +794,8 @@ class HubApiServer:
                     and parts[3:] == ["pickup", "toggle"]
                 ):
                     store_id = unquote(parts[2])
+                    if not self._require_store_access(principal, store_id):
+                        return
                     channel_code = str(body.get("channel_code") or "").strip()
                     item_key = str(body.get("item_key") or "").strip()
                     picked_up = bool(body.get("picked_up", False))
@@ -831,6 +938,61 @@ class HubApiServer:
                         self._send_json(400, {"error": str(exc)})
                     return
 
+                if path == "/api/hub/tokens":
+                    try:
+                        rec = server_ref._token_registry.create_token(
+                            label=str(body.get("label") or ""),
+                            role=str(body.get("role") or "pickup"),
+                            store_scope=str(body.get("store_scope") or "all"),
+                            valid_stores=daemon.store_ids,
+                            explicit_token=str(body.get("token") or ""),
+                        )
+                        daemon.publish_event(
+                            "hub_token_created",
+                            "hub",
+                            {
+                                "token_id": rec["token_id"],
+                                "role": rec["role"],
+                                "store_scope": rec["store_scope"],
+                            },
+                        )
+                        self._send_json(200, {"ok": True, "item": rec})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:3] == ["api", "hub", "tokens"]
+                    and parts[4] in {"rotate", "revoke"}
+                ):
+                    token_id = unquote(parts[3])
+                    action = parts[4]
+                    try:
+                        if action == "rotate":
+                            rec = server_ref._token_registry.rotate_sub_token(
+                                token_id,
+                                new_token=str(body.get("new_token") or "").strip() or None,
+                            )
+                            daemon.publish_event(
+                                "hub_token_rotated",
+                                "hub",
+                                {"token_id": rec["token_id"]},
+                            )
+                        else:
+                            rec = server_ref._token_registry.revoke_token(token_id)
+                            daemon.publish_event(
+                                "hub_token_revoked",
+                                "hub",
+                                {"token_id": rec["token_id"]},
+                            )
+                        self._send_json(200, {"ok": True, "item": rec})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+
                 if path == "/api/hub/chrome/cleanup":
                     self._send_json(200, daemon.cleanup_stale_chrome())
                     return
@@ -857,7 +1019,7 @@ class HubApiServer:
 
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
-            def _stream_sse(self) -> None:
+            def _stream_sse(self, principal: AuthPrincipal) -> None:
                 with server_ref._sse_lock:
                     if server_ref._active_sse_clients >= server_ref._max_sse_clients:
                         self._send_json(
@@ -885,6 +1047,8 @@ class HubApiServer:
                         while not server_ref._shutdown_event.is_set():
                             try:
                                 ev = sub_q.get(timeout=1.0)
+                                if not principal.can_receive_event(ev.event_type, ev.store_id):
+                                    continue
                                 self.wfile.write(ev.to_sse_frame())
                                 self.wfile.flush()
                                 last_keepalive = time.monotonic()

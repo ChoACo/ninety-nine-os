@@ -3,10 +3,11 @@
   "short_name": "99 OS",
   "description": "나인티나인 · 다미네 멀티채널 자율 운영 OS 모바일 관제 및 원격 조작 PWA",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#0b0f17",
-  "theme_color": "#0b0f17",
+  "orientation": "any",
+  "background_color": "#15181c",
+  "theme_color": "#15181c",
   "icons": [
     {
       "src": "/icon.svg",

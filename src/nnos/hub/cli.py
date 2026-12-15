@@ -23,6 +23,7 @@ from nnos.config.store_profiles import (
     initialize_store_profile,
 )
 from nnos.hub.api_server import HubApiServer
+from nnos.hub.auth_tokens import HubTokenRegistry
 from nnos.hub.daemon import HeadlessHubDaemon
 from nnos.hub.self_update import run_hub_self_update
 
@@ -203,12 +204,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return res
 
+    token_registry = HubTokenRegistry(
+        master_token=api_token,
+        storage_path=master_storage.app_root / "hub_tokens.json",
+    )
     daemon = HeadlessHubDaemon(runtimes=runtimes)
     server = HubApiServer(
         daemon,
         host=args.host,
         port=args.port,
         api_token=api_token,
+        token_registry=token_registry,
         on_token_rotated=_persist_rotated_token,
         on_self_update=_handle_remote_self_update,
     )
