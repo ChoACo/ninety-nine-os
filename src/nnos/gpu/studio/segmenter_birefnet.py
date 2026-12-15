@@ -27,6 +27,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from PIL import Image, ImageOps
 
+from nnos.gpu.cuda_guard import PROCESS_GPU_LOCK
 from nnos.gpu.telemetry import (
     current_process_gpu_allocated_mb,
     is_external_gpu_busy,
@@ -343,6 +344,10 @@ class RmbgBiRefNetBackend:
         return self._model_name
 
     def load(self) -> None:
+        with PROCESS_GPU_LOCK:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         if self._session is not None:
             return
         try:
@@ -393,22 +398,24 @@ class RmbgBiRefNetBackend:
         self._session = session
 
     def unload(self) -> None:
-        self._session = None
-        self._rembg = None
-        gc.collect()
+        with PROCESS_GPU_LOCK:
+            self._session = None
+            self._rembg = None
+            gc.collect()
 
     def segment_rgba(self, image: Image.Image) -> Image.Image:
-        if self._session is None or self._rembg is None:
-            self.load()
-        assert self._session is not None
-        assert self._rembg is not None
-        work = _downscale_for_segmentation(image)
-        raw_mask = self._rembg.remove(
-            work,
-            session=self._session,
-            only_mask=True,
-            post_process_mask=True,
-        )
+        with PROCESS_GPU_LOCK:
+            if self._session is None or self._rembg is None:
+                self._load_locked()
+            assert self._session is not None
+            assert self._rembg is not None
+            work = _downscale_for_segmentation(image)
+            raw_mask = self._rembg.remove(
+                work,
+                session=self._session,
+                only_mask=True,
+                post_process_mask=True,
+            )
         if not isinstance(raw_mask, Image.Image):
             raise GpuError(
                 f"rembg returned an unexpected mask type: {type(raw_mask).__name__}"

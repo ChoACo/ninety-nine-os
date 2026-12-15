@@ -5,10 +5,10 @@ from __future__ import annotations
 import importlib
 import logging
 import re
-import threading
 from collections.abc import Sequence
 from typing import Any
 
+from nnos.gpu.cuda_guard import PROCESS_GPU_LOCK
 from nnos.gpu.model_loading import prepare_model_loading
 from nnos.gpu.telemetry import (
     current_process_gpu_allocated_mb,
@@ -51,7 +51,7 @@ class LocalSemanticReranker:
         self._torch: Any = None
         self._tokenizer: Any = None
         self._model: Any = None
-        self._lock = threading.RLock()
+        self._lock = PROCESS_GPU_LOCK
 
     def score(self, query: str, documents: Sequence[str]) -> list[float]:
         if not documents:

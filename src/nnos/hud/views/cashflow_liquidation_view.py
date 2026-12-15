@@ -1879,7 +1879,20 @@ class CashflowLiquidationView(QWidget):
                     if unique_reasons
                     else f"실패 {failed_count}건"
                 )
-                if self._runtime is not None:
+                if result.get("delegated"):
+                    dialog_title = (
+                        "원격 허브 밴드 예약 실패"
+                        if int(result.get("queued_count", 0) or 0) == 0
+                        else "원격 허브 밴드 예약 일부 실패"
+                    )
+                    QMessageBox.warning(
+                        self,
+                        dialog_title,
+                        f"24시간 노트북 허브 실행 결과: 실패 {failed_count}건\n\n"
+                        f"원인:\n{error_text}\n\n"
+                        "상세 로그는 모바일 PWA → 관제 → [허브 로그]에서 확인할 수 있습니다.",
+                    )
+                elif self._runtime is not None:
                     prompt_open_failed_session(
                         self,
                         self._runtime,

@@ -1171,9 +1171,39 @@ class HeadlessHubDaemon:
                 data = result if isinstance(result, dict) else {}
                 queued_cnt = int(data.get("queued_count", 0) or 0)
                 failed_cnt = int(data.get("failed_count", 0) or 0)
+                raw_failed = data.get("failed") or ()
+                failed_entries = [
+                    {
+                        "sku_id": str(entry.get("sku_id") or ""),
+                        "error": str(entry.get("error") or entry.get("reason") or "").strip(),
+                    }
+                    if isinstance(entry, dict)
+                    else {"sku_id": "", "error": str(entry).strip()}
+                    for entry in (raw_failed if isinstance(raw_failed, (list, tuple)) else ())[:30]
+                ]
+                raw_messages = data.get("messages") or ()
+                msg_entries = [
+                    str(m).strip()
+                    for m in (raw_messages if isinstance(raw_messages, (list, tuple)) else ())[:20]
+                    if str(m).strip()
+                ]
+                raw_queued = data.get("queued") or ()
+                queued_entries = [
+                    {
+                        "sku_id": str(q.get("sku_id") or ""),
+                        "account_id": str(q.get("account_id") or "default"),
+                    }
+                    for q in (raw_queued if isinstance(raw_queued, (list, tuple)) else ())[:60]
+                    if isinstance(q, dict)
+                ]
+                first_reason = next(
+                    (e["error"] for e in failed_entries if e.get("error")),
+                    msg_entries[0] if msg_entries else "",
+                )
                 summary = (
                     f"밴드 예약 발행 완료: 성공 {queued_cnt}건"
                     + (f" · 실패 {failed_cnt}건" if failed_cnt > 0 else "")
+                    + (f" ({first_reason[:120]})" if failed_cnt > 0 and first_reason else "")
                 )
 
                 with self._lock:
@@ -1181,6 +1211,10 @@ class HeadlessHubDaemon:
                     state["status"] = "COMPLETED"
                     state["queued_count"] = queued_cnt
                     state["failed_count"] = failed_cnt
+                    state["failed"] = failed_entries
+                    state["messages"] = msg_entries
+                    state["queued"] = queued_entries
+                    state["error"] = first_reason if failed_cnt > 0 else ""
                     state["progress_current"] = len(cleaned_ids)
                     state["progress_pct"] = 100
                     state["message"] = summary

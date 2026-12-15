@@ -862,10 +862,19 @@ class RemoteCdpCommandDelegate:
             job = _wait_job(
                 lambda: client.get_rotation_publish_status(store_id), progress_callback
             )
+            remote_failed = list(job.get("failed") or ())
+            remote_messages = list(job.get("messages") or ())
+            remote_error = str(job.get("error") or "").strip()
+            if remote_error and not remote_failed and not remote_messages:
+                remote_messages.append(remote_error)
             return {
                 "delegated": True,
                 "queued_count": int(job.get("queued_count", 0) or 0),
                 "failed_count": int(job.get("failed_count", 0) or 0),
+                "failed": remote_failed,
+                "messages": remote_messages,
+                "queued": list(job.get("queued") or ()),
+                "error": remote_error,
                 "remote_job": job,
             }
 

@@ -5,13 +5,13 @@ from __future__ import annotations
 import importlib
 import logging
 import os
-import threading
 from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from nnos.gpu.cuda_guard import PROCESS_GPU_LOCK
 from nnos.gpu.model_loading import prepare_model_loading
 from nnos.gpu.telemetry import (
     current_process_gpu_allocated_mb,
@@ -124,7 +124,7 @@ class LocalSiglipVisualEmbedder:
         self._device = "cpu"
         self._load_attempted = False
         self._yielding_to_external_gpu = False
-        self._lock = threading.RLock()
+        self._lock = PROCESS_GPU_LOCK
 
     @property
     def model_id(self) -> str:

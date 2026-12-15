@@ -475,7 +475,14 @@ class StudioAiMediaMixin:
             self._finish_studio,
         )
 
-    def _call_studio_command(self, command: StudioCommand, sku_id: str, mode: str) -> object:
+    def _call_studio_command(
+        self,
+        command: StudioCommand,
+        sku_id: str,
+        mode: str,
+        *,
+        background_preset: str | None = None,
+    ) -> object:
         """Pass the selected background when supported, preserving older injected callbacks."""
         try:
             parameters = inspect.signature(command).parameters.values()
@@ -485,7 +492,12 @@ class StudioAiMediaMixin:
         except (TypeError, ValueError):
             accepts_background = False
         if mode == "shadow" and accepts_background:
-            return command(sku_id, mode, str(self.studio_background_combo.currentData()))
+            preset = (
+                background_preset
+                if background_preset is not None
+                else str(self.studio_background_combo.currentData())
+            )
+            return command(sku_id, mode, preset)
         return command(sku_id, mode)
 
     def _run_analyze_and_cutout(self, *_args: object) -> None:
@@ -499,8 +511,12 @@ class StudioAiMediaMixin:
             return
         analyze_command = self._analyze_command
         studio_command = self._studio_command
+        # Capture Qt combo value on the GUI thread before spawning worker threads.
+        background_preset = str(self.studio_background_combo.currentData())
 
         def combined(progress: ProgressReporter) -> dict[str, object]:
+            from nnos.gpu.cuda_guard import release_cuda_cache_safely
+
             total_steps = len(sku_ids) * 2
             done_steps = 0
             step_lock = threading.Lock()
@@ -516,23 +532,25 @@ class StudioAiMediaMixin:
                     cur = done_steps
                 progress(cur, total_steps, detail)
 
-            progress(0, total_steps, f"AI 분석+누끼 동시 시작 · {len(sku_ids):,}벌")
+            progress(0, total_steps, f"1단계 AI 분석 시작 · {len(sku_ids):,}벌")
 
-            def run_ai_branch() -> None:
+            def run_ai_stage() -> None:
                 try:
                     workers = max(
-                        1, min(20, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "12")))
+                        1, min(6, int(os.environ.get("NNOS_AI_ANALYSIS_WORKERS", "6")))
                     )
                 except ValueError:
-                    workers = 12
+                    workers = 6
 
                 def one_ai(sku_id: str) -> tuple[str, str | None]:
-                    self._emit_sku_progress(sku_id, "AI+누끼 병렬 중...")
+                    self._emit_sku_progress(sku_id, "AI 분석 중...")
                     try:
                         analyze_command((sku_id,))
                         return sku_id, None
                     except Exception as exc:
                         return sku_id, f"{type(exc).__name__}: {exc}"
+                    finally:
+                        self._emit_sku_progress(sku_id, "")
 
                 with ThreadPoolExecutor(
                     max_workers=min(workers, max(1, len(sku_ids))),
@@ -548,14 +566,20 @@ class StudioAiMediaMixin:
                             ai_fail.append((sid, err))
                         tick(f"AI 분석 완료 · {sid}")
 
-            def run_cutout_branch() -> None:
+            def run_cutout_stage() -> None:
                 for sid in sku_ids:
                     if self._has_studio_shadow(sid):
                         cutout_ok.append(sid)
                         tick(f"누끼 기존 유지 · {sid}")
                         continue
+                    self._emit_sku_progress(sid, "누끼 처리 중...")
                     try:
-                        self._call_studio_command(studio_command, sid, "shadow")
+                        self._call_studio_command(
+                            studio_command,
+                            sid,
+                            "shadow",
+                            background_preset=background_preset,
+                        )
                         cutout_ok.append(sid)
                         self.sku_studio_completed.emit(sid)
                     except Exception as exc:
@@ -564,11 +588,11 @@ class StudioAiMediaMixin:
                         self._emit_sku_progress(sid, "")
                     tick(f"누끼 완료 · {sid}")
 
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="nnos-dual") as dual:
-                f_ai = dual.submit(run_ai_branch)
-                f_gpu = dual.submit(run_cutout_branch)
-                f_ai.result()
-                f_gpu.result()
+            # Run AI analysis and GPU studio cutout in separate stages to prevent
+            # PyTorch CUDA <-> ONNXRuntime-GPU CUDA native crashes and SQLite SKU races.
+            run_ai_stage()
+            release_cuda_cache_safely()
+            run_cutout_stage()
 
             for sid in sku_ids:
                 self._emit_sku_progress(sid, "")
@@ -616,6 +640,7 @@ class StudioAiMediaMixin:
             return
         sku_id = self._current_sku.sku_id
         command = self._studio_command
+        background_preset = str(self.studio_background_combo.currentData())
         title = (
             "CatVTON 착샷 작업 중... (1/1)"
             if mode == "vton"
@@ -627,7 +652,9 @@ class StudioAiMediaMixin:
             self._with_sku_progress(
                 sku_id,
                 stage_label,
-                lambda progress: self._call_studio_command(command, sku_id, mode),
+                lambda progress: self._call_studio_command(
+                    command, sku_id, mode, background_preset=background_preset
+                ),
             ),
             self._finish_studio,
         )
@@ -702,6 +729,7 @@ class StudioAiMediaMixin:
             self.status_message.emit("스튜디오 서비스가 연결되지 않았습니다.")
             return
         command = self._studio_command
+        background_preset = str(self.studio_background_combo.currentData())
         total = len(sku_ids) + len(skipped_sku_ids)
 
         def cutout(progress: ProgressReporter) -> _StudioBatchResult:
@@ -718,7 +746,9 @@ class StudioAiMediaMixin:
                 progress(index - 1, total, f"누끼 처리 중... ({index}/{total})")
                 succeeded = False
                 try:
-                    self._call_studio_command(command, sku_id, "shadow")
+                    self._call_studio_command(
+                        command, sku_id, "shadow", background_preset=background_preset
+                    )
                     completed.append(sku_id)
                     succeeded = True
                 except Exception as exc:

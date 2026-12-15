@@ -170,9 +170,19 @@ class ShellBandBridge:
             self._cleanup_staging(staging, staged_paths)
             return {"queued_count": 0, "failed_count": len(failed), "failed": failed}
 
+        requested_account_ids = {
+            str(item.get("account_id") or "").strip()
+            for item in selected
+            if str(item.get("account_id") or "").strip()
+        }
+        allowed_account_ids = (
+            requested_account_ids & {"default", "slot2"}
+            if requested_account_ids
+            else {"default", "slot2"}
+        ) or {"default"}
         accounts = [
             account for account in self.accounts_store.load()
-            if account.enabled and account.id in {"default", "slot2"}
+            if account.enabled and account.id in allowed_account_ids
         ]
         accounts.sort(key=lambda account: 0 if account.id == "default" else 1)
         if not accounts:
@@ -839,6 +849,17 @@ class ShellBandBridge:
             media_rows = effective_media(repo.list_media(sku_id))
         except Exception:
             return None
+        from nnos.hub.media_proxy import resolve_safe_media_path
+
+        allowed_roots = [
+            root
+            for root in (
+                getattr(self.storage, "app_root", None),
+                getattr(self.storage, "hot_media_root", None),
+                getattr(self.storage, "cold_archive_root", None),
+            )
+            if root is not None
+        ]
         local_sources: list[Path] = []
         seen_paths: set[Path] = set()
         for media in media_rows:
@@ -846,6 +867,10 @@ class ShellBandBridge:
                 if not raw:
                     continue
                 candidate = Path(raw).expanduser().resolve(strict=False)
+                if not candidate.is_file() and allowed_roots:
+                    rebased = resolve_safe_media_path(str(raw), allowed_roots)
+                    if rebased is not None:
+                        candidate = rebased
                 if (
                     candidate in seen_paths
                     or not candidate.is_file()

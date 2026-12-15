@@ -385,10 +385,8 @@ class CashflowChannelingMixin:
             if str(account).strip()
         ) or ("default",)
         if direct_shell:
-            accounts = ("default", "slot2")
-        if direct_shell:
             per_account = 30
-            round_capacity = 60
+            round_capacity = min(60, per_account * len(accounts))
         else:
             per_account = max(1, int(active_policy.band_per_account_limit))
             requested_round_limit = max(1, int(active_policy.band_daily_limit))
@@ -478,25 +476,28 @@ class CashflowChannelingMixin:
                     continue
 
                 if direct_shell:
-                    default_used = sum(
-                        1 for q in queued if q.get("account_id") == "default"
-                    )
-                    slot2_used = sum(
-                        1 for q in queued if q.get("account_id") == "slot2"
-                    )
-                    preferred = (
-                        "slot2"
-                        if candidate.band_planned_account == "계정2"
-                        else "default"
-                    )
-                    if preferred == "default" and default_used < 30:
-                        account_id = "default"
-                    elif preferred == "slot2" and slot2_used < 30:
-                        account_id = "slot2"
-                    elif default_used < 30:
-                        account_id = "default"
+                    if len(accounts) == 1:
+                        account_id = str(accounts[0])
                     else:
-                        account_id = "slot2"
+                        default_used = sum(
+                            1 for q in queued if q.get("account_id") == "default"
+                        )
+                        slot2_used = sum(
+                            1 for q in queued if q.get("account_id") == "slot2"
+                        )
+                        preferred = (
+                            "slot2"
+                            if candidate.band_planned_account == "계정2"
+                            else "default"
+                        )
+                        if preferred == "default" and default_used < 30:
+                            account_id = "default"
+                        elif preferred == "slot2" and slot2_used < 30:
+                            account_id = "slot2"
+                        elif default_used < 30:
+                            account_id = "default"
+                        else:
+                            account_id = "slot2"
                     scheduled = base_start
                 else:
                     day_offset = schedule_index // round_capacity
