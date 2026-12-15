@@ -147,9 +147,19 @@ function renderStoreTabs() {
   });
 }
 
+const ADMIN_TAB_TITLES = {
+  control: "관제 대시보드",
+  pickup: "매장 픽업",
+  band: "네이버 밴드",
+  rotation: "로테이션 발행",
+  system: "토큰 · 서버",
+};
+
 function switchTab(tab) {
   const changed = state.activeTab !== tab;
   state.activeTab = tab;
+  const titleEl = document.getElementById("adminTabTitle");
+  if (titleEl) titleEl.textContent = ADMIN_TAB_TITLES[tab] || "관제 대시보드";
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   });
@@ -238,8 +248,8 @@ function renderLiveOpsCardHtml(live) {
       </div>
     </div>
 
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-bottom:12px;">
-      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+    <div class="live-ops-grid" style="margin-bottom:14px;">
+      <div class="live-ops-step">
         <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">1. 메인 PC OS ↔ 서버 허브 연결</div>
         <div style="font-size:13px;font-weight:700;color:${wsDotColor};">
           ${wsConnected ? "🟢 메인 PC 연결됨" : "⚪ 메인 PC 오프라인 (서버 단독)"}
@@ -250,7 +260,7 @@ function renderLiveOpsCardHtml(live) {
         ${ws.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근 작업: ${escapeHtml(ws.last_detail)}</div>` : ""}
       </div>
 
-      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+      <div class="live-ops-step">
         <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">2. 채널링 연결 상태</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:1px;">
           <span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:8px;background:${bj.connected ? "rgba(16,185,129,0.14)" : "rgba(148,163,184,0.12)"};color:${bj.connected ? "#34d399" : "#94a3b8"};">
@@ -269,7 +279,7 @@ function renderLiveOpsCardHtml(live) {
         </div>
       </div>
 
-      <div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+      <div class="live-ops-step">
         <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">3. 사진 공급 경로 &amp; 수집 현황</div>
         <div>
           <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;padding:3px 9px;border-radius:8px;background:${mpBadgeBg};color:${mpBadgeColor};">
@@ -379,22 +389,22 @@ async function renderControlView(signal) {
       <div class="kpi-tile">
         <div class="kpi-label">${escapeHtml(mc.month || "")}월 통합 매출</div>
         <div class="kpi-val" style="font-size:18px;">${formatKrw(mc.combined_month_revenue_krw)}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
+        <div class="kpi-meta">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">번장 활성 재고</div>
         <div class="kpi-val">${escapeHtml(bj.active_count ?? 0)}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김 ${bj.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bj.sold_30d_count || 0}건</div>
+        <div class="kpi-meta">숨김 ${bj.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bj.sold_30d_count || 0}건</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">밴드 활성 게시</div>
         <div class="kpi-val">${escapeHtml(bd.active_count ?? 0)}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">예약 ${bd.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bd.sold_30d_count || 0}건</div>
+        <div class="kpi-meta">예약 ${bd.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bd.sold_30d_count || 0}건</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">예외 · 운영경고</div>
         <div class="kpi-val" style="color:${exceptions.length || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div>
-        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
+        <div class="kpi-meta">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
       </div>
     </div>
     <div class="card" id="liveOpsBoardCard" style="margin-bottom:14px;">
@@ -435,7 +445,7 @@ async function renderControlView(signal) {
         <div class="card-title"><span>자율 톱니바퀴 · 최근 활동</span></div>
         ${
           gears.length
-            ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">${gears
+            ? `<div class="gear-grid">${gears
                 .map(
                   (g) => `<button type="button" class="btn gear-run-btn" data-gear="${escapeHtml(g.gear_id)}" title="${escapeHtml(g.channel_scope || "")}">▶ ${escapeHtml(g.label)}</button>`,
                 )
@@ -690,7 +700,7 @@ async function renderBandView(signal) {
       <div class="damine-closing-card ${dm.lockout_active ? "lockout" : ""}">
         <div>
           <div style="font-weight:800;font-size:12px;">${escapeHtml(dm.window_label || (state.activeStore === "damine" ? "다미네 21:00 마감 / 21:30 열기" : "상시 운영 (나인티나인)"))}</div>
-          <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">${escapeHtml(dmLast)}</div>
+          <div class="kpi-meta">${escapeHtml(dmLast)}</div>
         </div>
         <span class="chip ${dm.lockout_active ? "rose" : "emerald"}">${dm.lockout_active ? "🔒 락아웃 보호 중" : dm.is_damine ? "✓ 정상 대기" : "상시 운영"}</span>
       </div>

@@ -15,6 +15,7 @@ _ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "/admin": ("admin/index.html", "text/html; charset=utf-8"),
     "/admin/index.html": ("admin/index.html", "text/html; charset=utf-8"),
     "/admin/app.js": ("admin/app.js", "application/javascript; charset=utf-8"),
+    "/admin/admin.css": ("admin/admin.css", "text/css; charset=utf-8"),
     "/pickup": ("pickup/index.html", "text/html; charset=utf-8"),
     "/pickup/index.html": ("pickup/index.html", "text/html; charset=utf-8"),
     "/pickup/app.js": ("pickup/app.js", "application/javascript; charset=utf-8"),

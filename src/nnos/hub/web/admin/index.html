@@ -12,8 +12,9 @@
   <link rel="apple-touch-icon" href="/icons/admin-192.png" />
   <link rel="stylesheet" href="/shared/tokens.css" />
   <link rel="stylesheet" href="/shared/layout.css" />
+  <link rel="stylesheet" href="/admin/admin.css" />
 </head>
-<body>
+<body class="surface-admin">
   <aside class="hud-bar theme-invariant-dark" aria-label="실시간 운영 HUD">
     <div class="hud-group">
       <span id="hudDot" class="hud-dot"></span>
@@ -40,6 +41,7 @@
           <div class="side-brand-sub">Admin Command v3</div>
         </div>
       </div>
+      <div class="side-section-label">운영 메뉴</div>
       <button class="nav-item active" data-tab="control"><span class="nav-ico">📡</span><span class="nav-label">관제</span><span id="excBadgeSide" class="nav-badge" style="display:none">0</span></button>
       <button class="nav-item" data-tab="pickup"><span class="nav-ico">🛍️</span><span class="nav-label">매장 픽업</span></button>
       <button class="nav-item" data-tab="band"><span class="nav-ico">📢</span><span class="nav-label">밴드</span></button>
@@ -49,9 +51,12 @@
 
     <div class="app-main">
       <header class="sub-header">
-        <div id="storeTabs" class="store-tabs" role="tablist"></div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <button id="installAppBtn" type="button" class="btn btn-primary" style="display:none;">📲 앱 설치</button>
+        <div class="sub-header-left">
+          <div id="storeTabs" class="store-tabs" role="tablist"></div>
+          <span id="adminTabTitle" class="sub-header-title">관제 대시보드</span>
+        </div>
+        <div class="sub-header-actions">
+          <button id="installAppBtn" type="button" class="btn" style="display:none;">📲 앱 설치</button>
           <button id="refreshBtn" type="button" class="btn">↻ 새로고침</button>
           <button id="logoutBtn" type="button" class="btn">토큰 변경</button>
         </div>

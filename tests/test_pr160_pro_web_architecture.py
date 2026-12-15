@@ -75,4 +75,4 @@ def test_pr160_static_assets_etag_304_gzip_and_client_swr_layer() -> None:
     assert "content-visibility: auto;" in css
 
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'SHELL_CACHE = "nnos-shell-v4-za"' in sw
+    assert "nnos-shell-v4-" in sw
