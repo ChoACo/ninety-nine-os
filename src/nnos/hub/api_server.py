@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import queue
@@ -32,6 +33,18 @@ logger = logging.getLogger(__name__)
 MAX_DEFAULT_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_MEDIA_UPLOAD_BODY_BYTES = 24 * 1024 * 1024
 MAX_APK_UPLOAD_BODY_BYTES = 60 * 1024 * 1024
+
+
+def is_private_or_loopback_ip(ip_str: str) -> bool:
+    """Return True for localhost and private LAN IPv4/IPv6 addresses."""
+    raw = str(ip_str or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+        return bool(addr.is_loopback or addr.is_private)
+    except ValueError:
+        return False
 DEFAULT_MAX_SSE_CLIENTS = 32
 DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 
@@ -191,6 +204,53 @@ class HubApiServer:
         if base_dir is None:
             base_dir = Path.cwd()
         return Path(base_dir) / "downloads" / "99-os.apk"
+
+    def web_ip_allowlist_path(self) -> Path:
+        base_dir = getattr(self._push_manager, "_data_dir", None)
+        if base_dir is None:
+            base_dir = Path.cwd()
+        return Path(base_dir) / "web_ip_allowlist.json"
+
+    def load_web_ip_allowlist(self) -> list[str]:
+        import os
+
+        ips: list[str] = []
+        env_raw = os.environ.get("NNOS_ALLOWED_WEB_IPS", "").strip()
+        if env_raw:
+            for item in env_raw.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in ips:
+                    ips.append(cleaned)
+        path = self.web_ip_allowlist_path()
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                for item in data.get("allowed_ips") or []:
+                    cleaned = str(item or "").strip()
+                    if cleaned and cleaned not in ips:
+                        ips.append(cleaned)
+            except Exception:
+                pass
+        return ips
+
+    def save_web_ip_allowlist(self, ips: list[str]) -> list[str]:
+        cleaned_list: list[str] = []
+        for item in ips:
+            val = str(item or "").strip()
+            if val and val not in cleaned_list:
+                cleaned_list.append(val)
+        path = self.web_ip_allowlist_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"allowed_ips": cleaned_list}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return cleaned_list
+
+    def is_web_ip_allowed(self, client_ip: str) -> bool:
+        if is_private_or_loopback_ip(client_ip):
+            return True
+        return str(client_ip or "").strip() in set(self.load_web_ip_allowlist())
 
     def rotate_token(self, new_token: str | None = None) -> str:
         """Rotate the live Bearer token atomically without restarting the HTTP server."""
@@ -439,6 +499,20 @@ class HubApiServer:
                 if path == "/health":
                     self._send_json(200, daemon.health_snapshot())
                     return
+                if path == "/api/client/access-check":
+                    cf_ip = str(self.headers.get("CF-Connecting-IP") or "").strip()
+                    xff = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                    raw_ip = cf_ip or xff or str(self.client_address[0] or "").strip()
+                    allowed = server_ref.is_web_ip_allowed(raw_ip)
+                    self._send_json(
+                        200,
+                        {
+                            "client_ip": raw_ip,
+                            "web_allowed": allowed,
+                            "apk_download_url": "/download/99-os.apk",
+                        },
+                    )
+                    return
                 if path == "/download/99-os.apk/status":
                     apk_path = server_ref.apk_download_path()
                     if apk_path.is_file():
@@ -567,6 +641,20 @@ class HubApiServer:
                                 include_revoked=include_revoked
                             ),
                             "available_stores": list(daemon.store_ids),
+                        },
+                    )
+                    return
+                if path == "/api/hub/web-ip-allowlist":
+                    if not self._require_admin(principal):
+                        return
+                    cf_ip = str(self.headers.get("CF-Connecting-IP") or "").strip()
+                    xff = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                    raw_ip = cf_ip or xff or str(self.client_address[0] or "").strip()
+                    self._send_json(
+                        200,
+                        {
+                            "client_ip": raw_ip,
+                            "allowed_ips": server_ref.load_web_ip_allowlist(),
                         },
                     )
                     return
@@ -949,6 +1037,29 @@ class HubApiServer:
                     self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
                     return
 
+                if path == "/api/hub/web-ip-allowlist":
+                    if not self._require_admin(principal):
+                        return
+                    cf_ip = str(self.headers.get("CF-Connecting-IP") or "").strip()
+                    xff = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                    cur_ip = cf_ip or xff or str(self.client_address[0] or "").strip()
+                    if isinstance(body.get("allowed_ips"), list):
+                        updated = [str(x or "").strip() for x in body["allowed_ips"]]
+                    else:
+                        updated = server_ref.load_web_ip_allowlist()
+                    if body.get("add_current_ip") and cur_ip:
+                        updated.append(cur_ip)
+                    if body.get("add_ip"):
+                        updated.append(str(body["add_ip"]).strip())
+                    if body.get("remove_ip"):
+                        rem = str(body["remove_ip"]).strip()
+                        updated = [x for x in updated if x != rem]
+                    saved = server_ref.save_web_ip_allowlist(updated)
+                    self._send_json(
+                        200,
+                        {"ok": True, "client_ip": cur_ip, "allowed_ips": saved},
+                    )
+                    return
                 if path == "/api/push/preferences":
                     self._send_json(
                         200,

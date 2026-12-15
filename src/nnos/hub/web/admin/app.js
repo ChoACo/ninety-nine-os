@@ -6,6 +6,7 @@
 
 import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
 import { initBackNav, popOverlay, pushOverlay } from "/shared/backnav.js";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js";
 import { openQrScanner } from "/shared/qr_scanner.js";
 import { attachPullToRefresh } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
@@ -1414,6 +1415,9 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
   });
 });
 
-initBackNav({ toastHost });
-attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
-bootstrap();
+void enforceApkOrAllowedIpGate().then((allowed) => {
+  if (!allowed) return;
+  initBackNav({ toastHost });
+  attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
+  void bootstrap();
+});
