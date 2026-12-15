@@ -1066,9 +1066,10 @@ async function renderSystemView() {
       </div>
 
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="card-title" style="margin-bottom:0;"><span>📢 픽업 기기 커스텀 알림 발송</span></div>
+        <div class="card-title" style="margin-bottom:0;"><span>📢 토큰별 커스텀 · 테스트 알림 발송</span></div>
         <form id="customPushForm" style="display:grid;gap:8px;">
           <select id="customPushTarget" class="select">
+            <option value="admin_self">관리자 토큰 (내 기기만 테스트)</option>
             <option value="all_pickup">전체 매장 픽업 기기</option>
             ${tokens
               .map(

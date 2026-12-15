@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-s";
-const MEDIA_CACHE = "nnos-media-v4-s";
+const SHELL_CACHE = "nnos-shell-v4-t";
+const MEDIA_CACHE = "nnos-media-v4-t";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [
@@ -152,11 +152,7 @@ self.addEventListener("push", (event) => {
         .then((clients) => {
           for (const client of clients) {
             client.postMessage({
-              type: "nnos_push_received",
-              title,
-              body,
-              url: targetUrl,
-              urgent: Boolean(payload.urgent),
+              type: "nnos_push_history_sync",
             });
           }
         })

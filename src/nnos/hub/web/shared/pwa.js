@@ -71,6 +71,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
             <button type="button" id="pushEnableBtn" class="btn btn-primary">🔔 푸시 켜기</button>
             <button type="button" id="pushDisableBtn" class="btn" style="display:none;">🔕 이 기기 푸시 끄기</button>
             <button type="button" id="pushTestBtn" class="btn">테스트 발송</button>
+            <button type="button" id="pushTestDelayBtn" class="btn">⏱ 5초 뒤 백그라운드 테스트</button>
           </div>
           <div id="pushInlineHint" style="display:none;font-size:11px;line-height:1.45;padding:6px 8px;border-radius:8px;background:rgb(var(--theme-surface));color:rgb(var(--theme-fg));"></div>
           <div id="pushDevicesList" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
@@ -93,6 +94,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushEnableBtn = modal.querySelector("#pushEnableBtn");
   const pushDisableBtn = modal.querySelector("#pushDisableBtn");
   const pushTestBtn = modal.querySelector("#pushTestBtn");
+  const pushTestDelayBtn = modal.querySelector("#pushTestDelayBtn");
   const pushInlineHint = modal.querySelector("#pushInlineHint");
   const prefsBox = modal.querySelector("#notifPrefsBox");
   let localEndpoint = "";
@@ -488,66 +490,11 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     void enablePushOnThisDevice();
   });
 
-  // Foreground mobile heads-up popup banner when SW receives a push while app is open
-  let headsUpTimer = null;
-  function showHeadsUpBanner({ title, body, url, urgent }) {
-    document.getElementById("nnosHeadsUpBanner")?.remove();
-    if (headsUpTimer) {
-      window.clearTimeout(headsUpTimer);
-      headsUpTimer = null;
-    }
-    try {
-      navigator.vibrate?.([180, 80, 180]);
-    } catch {
-      // Ignore vibrate restrictions.
-    }
-    const el = document.createElement("div");
-    el.id = "nnosHeadsUpBanner";
-    el.style.cssText = [
-      "position:fixed",
-      "top:max(12px, env(safe-area-inset-top))",
-      "left:50%",
-      "transform:translateX(-50%)",
-      "width:min(92vw, 420px)",
-      "z-index:9999",
-      "background:rgb(var(--theme-card, 24 28 36))",
-      "color:rgb(var(--theme-fg, 245 247 250))",
-      `border:2px solid ${urgent ? "#ef4444" : "#10b981"}`,
-      "border-radius:14px",
-      "padding:12px 14px",
-      "box-shadow:0 14px 36px rgba(0,0,0,0.45)",
-      "display:flex",
-      "align-items:flex-start",
-      "gap:10px",
-      "cursor:pointer",
-    ].join(";");
-    el.innerHTML = `
-      <div style="font-size:20px;line-height:1;flex-shrink:0;">🔔</div>
-      <div style="flex:1;min-width:0;">
-        <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(title || "Ninety-Nine OS")}</div>
-        <div style="font-size:12px;color:rgb(var(--theme-muted));margin-top:3px;line-height:1.4;">${escapeHtml(body || "")}</div>
-      </div>
-      <button type="button" id="nnosHeadsUpClose" class="btn" style="padding:2px 7px;font-size:11px;flex-shrink:0;">✕</button>
-    `;
-    el.querySelector("#nnosHeadsUpClose")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      el.remove();
-    });
-    el.addEventListener("click", () => {
-      el.remove();
-      if (url && new URL(url, window.location.origin).pathname !== window.location.pathname) {
-        window.location.href = url;
-      }
-    });
-    document.body.appendChild(el);
-    headsUpTimer = window.setTimeout(() => el.remove(), 8000);
-  }
-
+  // Sync notification history silently when SW delivers a real OS notification
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", (event) => {
       const msg = event.data;
-      if (msg && msg.type === "nnos_push_received") {
-        showHeadsUpBanner(msg);
+      if (msg && msg.type === "nnos_push_history_sync") {
         void refreshHistoryAndDevices();
       }
     });
@@ -625,15 +572,21 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     }
   });
 
-  pushTestBtn?.addEventListener("click", async () => {
-    pushTestBtn.disabled = true;
+  async function runPushTest(delaySeconds = 0, btn = pushTestBtn) {
+    if (btn) btn.disabled = true;
     try {
       const res = await client.apiFetch("/api/push/test", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify(delaySeconds > 0 ? { delay_seconds: delaySeconds } : {}),
       });
-      if (res.ok) {
-        showToast(toastHost, `테스트 푸시 발송 완료 (${res.sent || 1}대)`);
+      if (res.ok && res.scheduled) {
+        showToast(
+          toastHost,
+          `${res.delay_seconds || delaySeconds}초 뒤 실제 OS 백그라운드 알림이 발송됩니다. 지금 홈 화면으로 나가거나 화면을 잠가보세요!`,
+          { durationMs: 6500 },
+        );
+      } else if (res.ok) {
+        showToast(toastHost, `실제 OS 푸시 발송 완료 (${res.sent || 1}대)`);
       } else {
         showToast(toastHost, res.error || "발송 실패", { durationMs: 5500 });
         if (res.stale_removed > 0) {
@@ -643,8 +596,16 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     } catch (err) {
       showToast(toastHost, `테스트 실패: ${err.message}`, { durationMs: 5000 });
     } finally {
-      pushTestBtn.disabled = false;
+      if (btn) btn.disabled = false;
     }
+  }
+
+  pushTestBtn?.addEventListener("click", () => {
+    void runPushTest(0, pushTestBtn);
+  });
+
+  pushTestDelayBtn?.addEventListener("click", () => {
+    void runPushTest(5, pushTestDelayBtn);
   });
 
   hudBtn?.addEventListener("click", () => {

@@ -891,32 +891,45 @@ class HubApiServer:
                         self._send_json(400, {"error": str(exc)})
                     return
                 if path == "/api/push/test":
+                    try:
+                        delay_sec = int(body.get("delay_seconds") or 0)
+                    except (TypeError, ValueError):
+                        delay_sec = 0
                     self._send_json(
                         200,
-                        server_ref._push_manager.send_test_push(principal),
+                        server_ref._push_manager.send_test_push(
+                            principal,
+                            delay_seconds=delay_sec,
+                        ),
                     )
                     return
                 if path == "/api/push/send-custom":
                     if not self._require_admin(principal):
                         return
                     try:
+                        target_tid = str(body.get("target_token_id") or "all_pickup")
                         res = server_ref._push_manager.send_custom_push(
-                            str(body.get("target_token_id") or "all_pickup"),
+                            target_tid,
                             title=str(body.get("title") or ""),
                             body=str(body.get("body") or ""),
                             urgent=bool(body.get("urgent", True)),
-                            url=str(body.get("url") or "/pickup"),
+                            url=str(
+                                body.get("url")
+                                or ("/admin" if target_tid == "admin_self" else "/pickup")
+                            ),
+                            caller_token_id=principal.token_id,
                         )
-                        daemon.publish_event(
-                            "custom_alert",
-                            "all",
-                            {
-                                "target_token_id": res["target_token_id"],
-                                "title": res["title"],
-                                "body": res["body"],
-                                "urgent": bool(body.get("urgent", True)),
-                            },
-                        )
+                        if target_tid != "admin_self":
+                            daemon.publish_event(
+                                "custom_alert",
+                                "all",
+                                {
+                                    "target_token_id": res["target_token_id"],
+                                    "title": res["title"],
+                                    "body": res["body"],
+                                    "urgent": bool(body.get("urgent", True)),
+                                },
+                            )
                         self._send_json(200, res)
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})

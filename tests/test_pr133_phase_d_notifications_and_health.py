@@ -112,7 +112,8 @@ def test_per_device_push_subscription_list_and_remove(tmp_path: Path) -> None:
     assert mgr.total_subscription_count == 2
 
     # Admin can see both and remove pickup's device.
-    assert mgr.list_subscriptions(admin)["count"] == 2
+    assert mgr.list_subscriptions(admin)["count"] == 1
+    assert mgr.list_subscriptions(admin, include_all=True)["count"] == 2
     removed = mgr.remove_subscription_by_id(admin, sub_b["endpoint_id"])
     assert removed["removed"] is True
     assert mgr.total_subscription_count == 1

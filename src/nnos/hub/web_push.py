@@ -501,13 +501,19 @@ class HubWebPushManager:
             "token_id": principal.token_id,
         }
 
-    def list_subscriptions(self, principal: AuthPrincipal) -> dict[str, Any]:
-        """List sanitized per-device push subscriptions owned by the caller (or all for admin)."""
+    def list_subscriptions(
+        self,
+        principal: AuthPrincipal,
+        *,
+        include_all: bool = False,
+    ) -> dict[str, Any]:
+        """List sanitized per-device push subscriptions owned by the caller's token."""
         with self._lock:
             items: list[dict[str, Any]] = []
             for ep, rec in self._subscriptions.items():
-                if not principal.is_admin and rec.get("token_id") != principal.token_id:
-                    continue
+                if not (include_all and principal.is_admin):
+                    if rec.get("token_id") != principal.token_id:
+                        continue
                 host = urlparse(ep).netloc or "push-endpoint"
                 items.append(
                     {
@@ -722,27 +728,44 @@ class HubWebPushManager:
         body: str,
         urgent: bool = True,
         url: str = "/pickup",
+        caller_token_id: str = "",
     ) -> dict[str, Any]:
-        """Send an admin-authored custom push alert to a specific pickup token or all pickup."""
+        """Send an admin-authored custom push alert to admin_self, pickup token, or all pickup."""
         target = str(target_token_id or "all_pickup").strip() or "all_pickup"
         clean_title = str(title or "").strip()[:80] or "99 OS 매장 안내"
         clean_body = str(body or "").strip()[:400]
         if not clean_body:
             raise ValueError("알림 메시지 내용을 입력해 주세요.")
 
+        is_admin_only = target == "admin_self"
+        resolved_url = "/admin" if is_admin_only else url
+        resolved_roles = (ROLE_ADMIN,) if is_admin_only else (ROLE_ADMIN, ROLE_PICKUP)
+        resolved_target_id = (caller_token_id or "admin_self") if is_admin_only else target
+
         entry = self._record_history(
             category="custom_alert",
             title=clean_title,
             body=clean_body,
-            url=url,
+            url=resolved_url,
             store_id="all",
-            roles=(ROLE_ADMIN, ROLE_PICKUP),
+            roles=resolved_roles,
             urgent=bool(urgent),
-            target_token_id=target,
+            target_token_id=resolved_target_id,
         )
 
         with self._lock:
-            if target == "all_pickup":
+            if is_admin_only:
+                if caller_token_id:
+                    targets = [
+                        s
+                        for s in self._subscriptions.values()
+                        if s.get("token_id") == caller_token_id
+                    ]
+                else:
+                    targets = [
+                        s for s in self._subscriptions.values() if s.get("role") == ROLE_ADMIN
+                    ]
+            elif target == "all_pickup":
                 targets = [
                     s for s in self._subscriptions.values() if s.get("role") == ROLE_PICKUP
                 ]
@@ -754,10 +777,10 @@ class HubWebPushManager:
         payload = {
             "title": clean_title,
             "body": clean_body,
-            "url": url,
+            "url": resolved_url,
             "tag": f"custom-{entry['id']}",
             "category": "custom_alert",
-            "icon": "/icons/pickup-192.png",
+            "icon": "/icons/admin-192.png" if is_admin_only else "/icons/pickup-192.png",
         }
         sent = 0
         errors: list[str] = []
@@ -776,10 +799,17 @@ class HubWebPushManager:
             "body": clean_body,
         }
 
-    def send_test_push(self, principal: AuthPrincipal) -> dict[str, Any]:
+    def send_test_push(
+        self,
+        principal: AuthPrincipal,
+        *,
+        delay_seconds: int = 0,
+    ) -> dict[str, Any]:
         with self._lock:
             targets = [
-                s for s in self._subscriptions.values() if s.get("token_id") == principal.token_id
+                dict(s)
+                for s in self._subscriptions.values()
+                if s.get("token_id") == principal.token_id
             ]
         if not targets:
             return {
@@ -788,15 +818,32 @@ class HubWebPushManager:
                 "total": 0,
                 "error": "등록된 푸시 기기가 없습니다. 먼저 [🔔 푸시 켜기]를 눌러주세요.",
             }
+        delay = max(0, min(30, int(delay_seconds or 0)))
         payload = {
             "title": "99 OS 테스트 알림",
             "body": f"{principal.label or principal.role} 기기 백그라운드 푸시가 정상 작동합니다.",
             "url": principal.entry_path,
-            "tag": f"test-{principal.token_id}",
+            "tag": f"test-{principal.token_id}-{int(time.time())}",
             "icon": "/icons/pickup-192.png"
             if principal.role == ROLE_PICKUP
             else "/icons/admin-192.png",
         }
+        if delay > 0:
+            timer = threading.Timer(
+                delay,
+                self._send_to_targets_detailed,
+                args=(targets, payload),
+            )
+            timer.daemon = True
+            timer.start()
+            return {
+                "ok": True,
+                "scheduled": True,
+                "delay_seconds": delay,
+                "sent": 0,
+                "total": len(targets),
+                "stale_removed": 0,
+            }
         sent, errors, stale_count = self._send_to_targets_detailed(targets, payload)
         result: dict[str, Any] = {
             "ok": sent > 0,
