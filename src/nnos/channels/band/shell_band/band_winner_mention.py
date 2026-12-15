@@ -583,6 +583,9 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
         return False
 
     selectors = (
+        ".mentions-autocomplete-list li",
+        ".mentions-autocomplete-list button",
+        ".mentions-autocomplete-list a",
         "[role='listbox'] [role='option']",
         "[role='option']",
         ".mentionLayer li, .mentionLayer button, .mentionLayer a",
@@ -601,29 +604,40 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
                 continue
             text = " ".join(option.inner_text().split()).lstrip("@")
             if text == clean_nick or text.startswith(f"{clean_nick} "):
-                option.click()
+                try:
+                    option.click(timeout=3000)
+                except TypeError:
+                    option.click()
                 return True
 
-    for label in (f"@{clean_nick}", clean_nick):
+    for label in (clean_nick, f"@{clean_nick}"):
         matches = page.get_by_text(label, exact=True)
         for index in reversed(range(matches.count())):
             match = matches.nth(index)
             if not match.is_visible():
                 continue
-            in_comment_list = match.locator(
-                "xpath=ancestor::*[@data-viewname='DCommentListCollectionView'][1]"
+            # Never click inside the comment list OR the textarea's background mirror <div class="mentions">.
+            in_excluded = match.locator(
+                "xpath=ancestor::*["
+                "@data-viewname='DCommentListCollectionView' or "
+                "contains(concat(' ', normalize-space(@class), ' '), ' mentions ')"
+                "][1]"
             )
-            if in_comment_list.count():
+            if in_excluded.count():
                 continue
             popup_item = match.locator(
-                "xpath=ancestor::*[@role='option' or @role='listbox' or "
-                "contains(@class,'mention') or contains(@class,'Mention') or "
-                "contains(@class,'suggest') or contains(@class,'Suggest') or "
-                "contains(@class,'autoComplete') or contains(@class,'autocomplete') or "
-                "contains(@data-viewname,'Mention') or contains(@data-viewname,'Suggest')][1]"
+                "xpath=ancestor::*["
+                "self::li or self::button or self::a or @role='option' or "
+                "contains(@class,'autocomplete') or contains(@class,'autoComplete') or "
+                "contains(@class,'mentionList') or contains(@class,'mentionLayer') or "
+                "contains(@class,'MentionList') or contains(@class,'suggestList')"
+                "][1]"
             )
             if popup_item.count():
-                popup_item.first.click()
+                try:
+                    popup_item.first.click(timeout=3000)
+                except TypeError:
+                    popup_item.first.click()
                 return True
     return False
 
@@ -645,7 +659,7 @@ def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:
         info = page.evaluate(
             """() => {
                 const nodes = Array.from(document.querySelectorAll(
-                    '[role="listbox"], [role="option"], [class*="mention" i], '
+                    '.mentions-autocomplete-list, .mentions-autocomplete-list li, [role="listbox"], [role="option"], [class*="mention" i], '
                     + '[class*="suggest" i], [data-viewname*="Mention" i]'
                 ));
                 return nodes.slice(0, 8).map(el => ({
@@ -767,7 +781,21 @@ def _submit_mention_within_scope(
         except Exception:
             editor.fill(mention_trigger)
 
-        mention_selected = _wait_and_select_mention(page, target.buyer_nickname)
+        mention_selected = _wait_and_select_mention(
+            page, target.buyer_nickname, attempts=6
+        )
+        if not mention_selected and " " in target.buyer_nickname.strip():
+            # Some BAND mention inputs close the autocomplete popup after a space; retry with first token.
+            first_token = target.buyer_nickname.strip().split()[0]
+            if first_token:
+                _clear_editor(editor)
+                try:
+                    editor.type(f"@{first_token}", delay=55)
+                except Exception:
+                    editor.fill(f"@{first_token}")
+                mention_selected = _wait_and_select_mention(
+                    page, target.buyer_nickname, attempts=8
+                )
         if require_mention_tag and not mention_selected:
             diag = _collect_mention_diagnostics(page)
             _clear_editor(editor)
