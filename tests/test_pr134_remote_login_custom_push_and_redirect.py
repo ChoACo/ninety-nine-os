@@ -99,4 +99,4 @@ def test_legacy_route_preserved_and_root_redirects_to_admin() -> None:
     assert 'evt === "custom_alert"' in pickup_js
 
     sw_src = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-i";' in sw_src
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_src

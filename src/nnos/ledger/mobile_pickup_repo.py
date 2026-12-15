@@ -70,6 +70,116 @@ def _load_pickup_marks(conn: sqlite3.Connection, channel_code: str) -> dict[str,
     }
 
 
+
+_BAND_NOTICE_KEYWORDS: tuple[str, ...] = (
+    "마감",
+    "업뎃",
+    "업데이트",
+    "고맙",
+    "감사",
+    "공지",
+    "안내",
+    "휴무",
+    "택배",
+    "발송",
+    "배송",
+    "입금",
+    "정산",
+    "이벤트",
+    "추첨",
+    "당첨",
+    "안녕하세요",
+    "수고",
+    "죄송",
+    "문의",
+    "채팅",
+    "라이브",
+    "방송",
+    "예고",
+    "잠시뒤",
+    "잠시 후",
+    "오늘 오후",
+    "오전.",
+)
+
+
+def is_non_product_band_notice(
+    title: str,
+    *,
+    list_price_krw: int = 0,
+    sold_price_krw: int = 0,
+    linked_sku_id: str = "",
+) -> bool:
+    """Return True for unlinked 0-KRW Band chatter/notice posts (closing, update, thanks)."""
+    if str(linked_sku_id or "").strip():
+        return False
+    if int(list_price_krw or 0) > 0 or int(sold_price_krw or 0) > 0:
+        return False
+    norm = str(title or "").strip().lower()
+    if not norm:
+        return True
+    return any(kw in norm for kw in _BAND_NOTICE_KEYWORDS)
+
+
+def _extract_band_title_lookup_keys(title: str) -> list[str]:
+    """Return normalized exact & category-stripped lookup keys for SKU title matching."""
+    norm = str(title or "").strip().lower()
+    if not norm:
+        return []
+    keys = [norm]
+    bracket_idx = norm.find("[")
+    if bracket_idx > 0:
+        stripped = norm[bracket_idx:].strip()
+        if stripped and stripped not in keys:
+            keys.append(stripped)
+    if ">" in norm:
+        after_cat = norm.rsplit(">", 1)[-1].strip()
+        if after_cat and after_cat not in keys:
+            keys.append(after_cat)
+    return keys
+
+
+def _load_title_to_sku_id_map(
+    conn: sqlite3.Connection,
+    titles: list[str],
+) -> dict[str, str]:
+    """Resolve normalized Band post titles (exact or category-stripped) to SKU IDs."""
+    lookup_keys: list[str] = []
+    for raw in titles:
+        for key in _extract_band_title_lookup_keys(raw):
+            if key not in lookup_keys:
+                lookup_keys.append(key)
+    if not lookup_keys:
+        return {}
+    placeholders = ",".join("?" for _ in lookup_keys)
+    out: dict[str, str] = {}
+    try:
+        rows = conn.execute(
+            f"SELECT sku_id, LOWER(TRIM(title)) AS norm_title FROM skus "  # noqa: S608
+            f"WHERE LOWER(TRIM(title)) IN ({placeholders});",
+            lookup_keys,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    for row in rows:
+        nt = str(row["norm_title"] or "").strip()
+        sid = str(row["sku_id"] or "").strip()
+        if nt and sid and nt not in out:
+            out[nt] = sid
+    return out
+
+
+def _resolve_title_fallback_sku_id(
+    title: str,
+    title_to_sku_id: dict[str, str],
+) -> str:
+    for key in _extract_band_title_lookup_keys(title):
+        sid = title_to_sku_id.get(key)
+        if sid:
+            return sid
+    return ""
+
+
 def _load_sku_media_map(
     conn: sqlite3.Connection,
     sku_ids: list[str],
@@ -496,30 +606,14 @@ def _query_band_sold_items(
             linked_sku_ids.append(sid)
 
     # Title-based SKU fallback for unlinked Band posts missing local/remote thumbnails
-    unlinked_titles: list[str] = []
-    for row in raw_band_rows:
-        if not str(row["linked_sku_id"] or "").strip():
-            title_norm = str(row["title"] or "").strip().lower()
-            if title_norm:
-                unlinked_titles.append(title_norm)
-    title_to_sku_id: dict[str, str] = {}
-    if unlinked_titles:
-        uniq_titles = list(dict.fromkeys(unlinked_titles))
-        placeholders = ",".join("?" for _ in uniq_titles)
-        try:
-            matched_rows = conn.execute(
-                f"SELECT sku_id, LOWER(TRIM(title)) AS norm_title FROM skus "  # noqa: S608
-                f"WHERE LOWER(TRIM(title)) IN ({placeholders});",
-                uniq_titles,
-            ).fetchall()
-            for mr in matched_rows:
-                nt = str(mr["norm_title"] or "").strip()
-                sid_m = str(mr["sku_id"] or "").strip()
-                if nt and sid_m and nt not in title_to_sku_id:
-                    title_to_sku_id[nt] = sid_m
-                    linked_sku_ids.append(sid_m)
-        except sqlite3.OperationalError:
-            pass
+    unlinked_titles = [
+        str(row["title"] or "")
+        for row in raw_band_rows
+        if not str(row["linked_sku_id"] or "").strip()
+    ]
+    title_to_sku_id = _load_title_to_sku_id_map(conn, unlinked_titles)
+    for sid_m in title_to_sku_id.values():
+        linked_sku_ids.append(sid_m)
 
     sku_media_map = _load_sku_media_map(conn, list(dict.fromkeys(linked_sku_ids)))
 
@@ -527,7 +621,7 @@ def _query_band_sold_items(
         band_pid = str(row["band_pid"])
         sku_id = str(row["linked_sku_id"] or "").strip()
         if not sku_id:
-            sku_id = title_to_sku_id.get(str(row["title"] or "").strip().lower(), "")
+            sku_id = _resolve_title_fallback_sku_id(str(row["title"] or ""), title_to_sku_id)
         sold_price = int(row["sold_price_krw"] or row["list_price_krw"] or 0)
         buyer_nickname = extract_winner_nickname(
             str(row["comments_summary"] or row["winning_comment"] or ""),

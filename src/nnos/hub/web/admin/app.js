@@ -413,89 +413,90 @@ function openBandRemoteLoginSheet(accountId, accountLabel) {
       </div>
     </div>
   `;
-  openSheet({
+  sheet.open({
     title: `🔑 ${storeName} · ${accountLabel} 원격 로그인`,
     subtitle: `서버 PC 전용 크롬 프로필(${accountId}) 세션 저장`,
-    bodyHtml,
+    html: bodyHtml,
+    onMount: ({ bodyEl }) => {
+      const statusEl = bodyEl.querySelector("#rlStatusMsg");
+      const imgEl = bodyEl.querySelector("#rlScreenImg");
+      const phEl = bodyEl.querySelector("#rlScreenPlaceholder");
+      const otpBox = bodyEl.querySelector("#rlOtpBox");
+      const otpInput = bodyEl.querySelector("#rlOtpInput");
+      const submitBtn = bodyEl.querySelector("#rlSubmitOtpBtn");
+      const modeOtpBtn = bodyEl.querySelector("#rlModeOtpBtn");
+      const modeQrBtn = bodyEl.querySelector("#rlModeQrBtn");
+      const refreshBtn = bodyEl.querySelector("#rlRefreshBtn");
+
+      const applyResult = (res) => {
+        if (statusEl) {
+          statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "진행 중"}</span> ${escapeHtml(res.message || "")}`;
+        }
+        if (res.screenshot_data_url && imgEl && phEl) {
+          imgEl.src = res.screenshot_data_url;
+          imgEl.style.display = "block";
+          phEl.style.display = "none";
+        }
+        if (res.logged_in) {
+          showToast(toastHost, `${accountLabel} 원격 로그인 완료! 세션이 저장되었습니다.`);
+          void renderBandView();
+        }
+      };
+
+      const runStart = async (mode) => {
+        activeMode = mode;
+        if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
+        modeOtpBtn?.classList.toggle("btn-primary", mode === "otp");
+        modeQrBtn?.classList.toggle("btn-primary", mode === "qr");
+        if (statusEl) statusEl.textContent = "서버 PC 크롬 연결 중...";
+        try {
+          const res = await client.apiFetch(
+            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/start`,
+            { method: "POST", body: JSON.stringify({ mode }) },
+          );
+          applyResult(res);
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+        }
+      };
+
+      modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
+      modeQrBtn?.addEventListener("click", () => void runStart("qr"));
+      refreshBtn?.addEventListener("click", async () => {
+        if (statusEl) statusEl.textContent = "화면 새로고침 중...";
+        try {
+          const res = await client.apiFetch(
+            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
+          );
+          applyResult(res);
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+        }
+      });
+      submitBtn?.addEventListener("click", async () => {
+        const code = String(otpInput?.value || "").trim();
+        if (!code) {
+          showToast(toastHost, "일회용 번호 8자리를 입력하세요.");
+          return;
+        }
+        submitBtn.disabled = true;
+        if (statusEl) statusEl.textContent = "일회용 번호 제출 및 세션 확인 중...";
+        try {
+          const res = await client.apiFetch(
+            `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/otp`,
+            { method: "POST", body: JSON.stringify({ otp_code: code }) },
+          );
+          applyResult(res);
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `오류: ${err.message}`;
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      void runStart(activeMode);
+    },
   });
-
-  const statusEl = document.getElementById("rlStatusMsg");
-  const imgEl = document.getElementById("rlScreenImg");
-  const phEl = document.getElementById("rlScreenPlaceholder");
-  const otpBox = document.getElementById("rlOtpBox");
-  const otpInput = document.getElementById("rlOtpInput");
-  const submitBtn = document.getElementById("rlSubmitOtpBtn");
-  const modeOtpBtn = document.getElementById("rlModeOtpBtn");
-  const modeQrBtn = document.getElementById("rlModeQrBtn");
-  const refreshBtn = document.getElementById("rlRefreshBtn");
-
-  const applyResult = (res) => {
-    if (statusEl) {
-      statusEl.innerHTML = `<span class="chip ${res.logged_in ? "emerald" : "sky"}">${res.logged_in ? "로그인 완료" : "진행 중"}</span> ${escapeHtml(res.message || "")}`;
-    }
-    if (res.screenshot_data_url && imgEl && phEl) {
-      imgEl.src = res.screenshot_data_url;
-      imgEl.style.display = "block";
-      phEl.style.display = "none";
-    }
-    if (res.logged_in) {
-      showToast(toastHost, `${accountLabel} 원격 로그인 완료! 세션이 저장되었습니다.`);
-      void renderBandView();
-    }
-  };
-
-  const runStart = async (mode) => {
-    activeMode = mode;
-    if (otpBox) otpBox.style.display = mode === "otp" ? "flex" : "none";
-    modeOtpBtn?.classList.toggle("btn-primary", mode === "otp");
-    modeQrBtn?.classList.toggle("btn-primary", mode === "qr");
-    if (statusEl) statusEl.textContent = "서버 PC 크롬 연결 중...";
-    try {
-      const res = await client.apiFetch(
-        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/start`,
-        { method: "POST", body: JSON.stringify({ mode }) },
-      );
-      applyResult(res);
-    } catch (err) {
-      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-    }
-  };
-
-  modeOtpBtn?.addEventListener("click", () => void runStart("otp"));
-  modeQrBtn?.addEventListener("click", () => void runStart("qr"));
-  refreshBtn?.addEventListener("click", async () => {
-    if (statusEl) statusEl.textContent = "화면 새로고침 중...";
-    try {
-      const res = await client.apiFetch(
-        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/status`,
-      );
-      applyResult(res);
-    } catch (err) {
-      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-    }
-  });
-  submitBtn?.addEventListener("click", async () => {
-    const code = String(otpInput?.value || "").trim();
-    if (!code) {
-      showToast(toastHost, "일회용 번호 8자리를 입력하세요.");
-      return;
-    }
-    submitBtn.disabled = true;
-    if (statusEl) statusEl.textContent = "일회용 번호 제출 및 세션 확인 중...";
-    try {
-      const res = await client.apiFetch(
-        `/api/stores/${encodeURIComponent(store)}/band/accounts/${encodeURIComponent(accountId)}/remote-login/otp`,
-        { method: "POST", body: JSON.stringify({ otp_code: code }) },
-      );
-      applyResult(res);
-    } catch (err) {
-      if (statusEl) statusEl.textContent = `오류: ${err.message}`;
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
-
-  void runStart(activeMode);
 }
 
 function openBandDetailSheet(p) {

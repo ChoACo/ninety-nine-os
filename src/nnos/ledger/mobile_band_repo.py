@@ -12,7 +12,10 @@ from nnos.ledger.mobile_pickup_repo import (
     _build_band_photo_entries,
     _build_sku_photo_entries,
     _load_sku_media_map,
+    _load_title_to_sku_id_map,
+    _resolve_title_fallback_sku_id,
     _split_band_paths,
+    is_non_product_band_notice,
 )
 from nnos.services.band_settlement_service import extract_winner_nickname
 
@@ -170,12 +173,23 @@ def read_band_monitor_snapshot(
                     WHERE UPPER(bp.post_status) IN ('ACTIVE', 'BIDDING', 'BID_CANDIDATE')
                     ORDER BY CASE WHEN UPPER(bp.post_status) IN ('BIDDING', 'BID_CANDIDATE')
                                   THEN 0 ELSE 1 END,
-                             posted_at DESC
-                    LIMIT ?;
-                    """,
-                    (limit,),
+                             posted_at DESC;
+                    """
                 ).fetchall()
             )
+            active_rows = [
+                r
+                for r in active_rows
+                if not is_non_product_band_notice(
+                    str(r["title"] or ""),
+                    list_price_krw=int(r["list_price_krw"] or 0),
+                    sold_price_krw=int(r["sold_price_krw"] or 0),
+                    linked_sku_id=str(r["linked_sku_id"] or ""),
+                )
+            ]
+            total_active_count = len(active_rows)
+            active_rows = active_rows[:limit]
+
             sold_rows = list(
                 conn.execute(
                     """
@@ -223,44 +237,23 @@ def read_band_monitor_snapshot(
                             AND UPPER(c2.channel_code) = 'BAND'
                             AND LOWER(COALESCE(s2.sold_channel, '')) = 'bunjang'
                       )
-                    ORDER BY sold_at DESC
-                    LIMIT ?;
-                    """,
-                    (sold_start, sold_start, limit),
-                ).fetchall()
-            )
-            total_active_count = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt
-                    FROM band_ledger_posts
-                    WHERE UPPER(post_status) IN ('ACTIVE', 'BIDDING', 'BID_CANDIDATE');
-                    """
-                ).fetchone()["cnt"]
-            )
-            total_sold_14d_count = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt
-                    FROM band_ledger_posts AS bp
-                    WHERE UPPER(bp.post_status) = 'SOLD'
-                      AND (
-                          date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at), 1, 10))
-                              >= date(?)
-                          OR date(substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at), 1, 10))
-                              >= date(?)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM cross_channel_links AS c2
-                          JOIN skus AS s2 ON s2.sku_id = c2.sku_id
-                          WHERE c2.remote_pid = bp.band_pid
-                            AND UPPER(c2.channel_code) = 'BAND'
-                            AND LOWER(COALESCE(s2.sold_channel, '')) = 'bunjang'
-                      );
+                    ORDER BY sold_at DESC;
                     """,
                     (sold_start, sold_start),
-                ).fetchone()["cnt"]
+                ).fetchall()
             )
+            sold_rows = [
+                r
+                for r in sold_rows
+                if not is_non_product_band_notice(
+                    str(r["title"] or ""),
+                    list_price_krw=int(r["list_price_krw"] or 0),
+                    sold_price_krw=int(r["sold_price_krw"] or 0),
+                    linked_sku_id=str(r["linked_sku_id"] or ""),
+                )
+            ]
+            total_sold_14d_count = len(sold_rows)
+            sold_rows = sold_rows[:limit]
         except sqlite3.OperationalError:
             active_rows = []
             sold_rows = []
@@ -319,6 +312,14 @@ def read_band_monitor_snapshot(
         for r in reserved_rows:
             if r["sku_id"]:
                 sku_ids.append(str(r["sku_id"]))
+        unlinked_titles = [
+            str(r["title"] or "")
+            for r in (*active_rows, *sold_rows)
+            if not str(r["linked_sku_id"] or "").strip()
+        ]
+        title_to_sku_id = _load_title_to_sku_id_map(conn, unlinked_titles)
+        for sid_m in title_to_sku_id.values():
+            sku_ids.append(sid_m)
         sku_media_map = _load_sku_media_map(conn, list(dict.fromkeys(sku_ids)))
 
         damine_closing = _read_damine_closing_status(conn, store_id, now)
@@ -327,7 +328,9 @@ def read_band_monitor_snapshot(
     bidding_count = 0
     for row in active_rows:
         band_pid = str(row["band_pid"])
-        sku_id = str(row["linked_sku_id"] or "").strip()
+        sku_id = str(row["linked_sku_id"] or "").strip() or _resolve_title_fallback_sku_id(
+            str(row["title"] or ""), title_to_sku_id
+        )
         status = str(row["post_status"] or "ACTIVE").upper()
         if status in {"BIDDING", "BID_CANDIDATE"}:
             bidding_count += 1
@@ -393,7 +396,9 @@ def read_band_monitor_snapshot(
     sold_revenue = 0
     for row in sold_rows:
         band_pid = str(row["band_pid"])
-        sku_id = str(row["linked_sku_id"] or "").strip()
+        sku_id = str(row["linked_sku_id"] or "").strip() or _resolve_title_fallback_sku_id(
+            str(row["title"] or ""), title_to_sku_id
+        )
         sold_price = int(row["sold_price_krw"] or row["list_price_krw"] or 0)
         sold_revenue += sold_price
         buyer = extract_winner_nickname(

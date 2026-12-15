@@ -320,6 +320,7 @@ def read_sync_delta(
                     SELECT band_pid, post_uid, post_url, account_id, title, brand, size,
                            list_price_krw, sold_price_krw, post_status, comment_count,
                            buyer_name, winning_comment, comments_summary,
+                           thumbnail_path, photo_urls_json,
                            posted_at, last_synced_at, updated_at
                     FROM band_ledger_posts
                     WHERE (? = '' OR updated_at >= ?)
@@ -435,8 +436,9 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                         band_pid, post_uid, post_url, account_id, title, brand, size,
                         list_price_krw, sold_price_krw, post_status, comment_count,
                         buyer_name, winning_comment, comments_summary,
+                        thumbnail_path, photo_urls_json,
                         posted_at, last_synced_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(band_pid) DO UPDATE SET
                         title = excluded.title,
                         brand = excluded.brand,
@@ -448,6 +450,19 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                         buyer_name = excluded.buyer_name,
                         winning_comment = excluded.winning_comment,
                         comments_summary = excluded.comments_summary,
+                        thumbnail_path = CASE
+                            WHEN excluded.thumbnail_path != '' THEN excluded.thumbnail_path
+                            ELSE band_ledger_posts.thumbnail_path
+                        END,
+                        photo_urls_json = CASE
+                            WHEN excluded.photo_urls_json NOT IN ('', '[]')
+                            THEN excluded.photo_urls_json
+                            ELSE band_ledger_posts.photo_urls_json
+                        END,
+                        posted_at = CASE
+                            WHEN excluded.posted_at != '' THEN excluded.posted_at
+                            ELSE band_ledger_posts.posted_at
+                        END,
                         last_synced_at = excluded.last_synced_at,
                         updated_at = excluded.updated_at
                     WHERE excluded.updated_at >= band_ledger_posts.updated_at;
@@ -467,6 +482,8 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                         str(bp.get("buyer_name") or ""),
                         str(bp.get("winning_comment") or ""),
                         str(bp.get("comments_summary") or ""),
+                        str(bp.get("thumbnail_path") or ""),
+                        str(bp.get("photo_urls_json") or "[]"),
                         str(bp.get("posted_at") or ""),
                         str(bp.get("last_synced_at") or ""),
                         str(bp.get("updated_at") or kst_now().isoformat()),
