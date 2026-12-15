@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -170,6 +171,54 @@ class RemoteHubSyncClient:
             f"/api/stores/{enc_store}/sync/media-upload",
             body=body,
         )
+
+    def start_band_scan(
+        self, store_id: str, *, mode: str = "incremental", days: int = 3
+    ) -> dict[str, Any]:
+        enc_store = quote(store_id, safe="")
+        return self._request_json(
+            "POST",
+            f"/api/stores/{enc_store}/band/scan/start",
+            body={"mode": str(mode or "incremental"), "days": int(days)},
+        )
+
+    def get_band_scan_status(self, store_id: str) -> dict[str, Any]:
+        enc_store = quote(store_id, safe="")
+        return self._request_json("GET", f"/api/stores/{enc_store}/band/scan/status")
+
+    def start_rotation_publish(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str],
+        schedule_date: str = "",
+        start_time: str = "10:00",
+        interval_minutes: int = 10,
+        start_price_krw: int | None = None,
+        account_mode: str = "both",
+    ) -> dict[str, Any]:
+        enc_store = quote(store_id, safe="")
+        body: dict[str, Any] = {
+            "sku_ids": list(sku_ids),
+            "schedule_date": str(schedule_date or ""),
+            "start_time": str(start_time or "10:00"),
+            "interval_minutes": int(interval_minutes),
+            "account_mode": str(account_mode or "both"),
+        }
+        if start_price_krw is not None:
+            body["start_price_krw"] = int(start_price_krw)
+        return self._request_json(
+            "POST",
+            f"/api/stores/{enc_store}/rotation/publish/start",
+            body=body,
+        )
+
+    def get_rotation_publish_status(self, store_id: str) -> dict[str, Any]:
+        enc_store = quote(store_id, safe="")
+        return self._request_json("GET", f"/api/stores/{enc_store}/rotation/publish/status")
+
+    def trigger_daily_backup(self) -> dict[str, Any]:
+        return self._request_json("POST", "/api/hub/backup/run", body={})
 
     def pull_delta(
         self,
@@ -671,7 +720,129 @@ class WorkstationSyncCoordinator:
             self._stop.wait(self._push_interval_sec)
 
 
+
+
+class RemoteCdpCommandDelegate:
+    """Delegates Main PC HUD Chrome-CDP actions to the 24/7 Hub API (Single CDP Owner)."""
+
+    _METHODS = (
+        "import_band_incremental_ledger",
+        "reconcile_band_sales_and_hide_bunjang",
+        "enqueue_band_channeling_reservations",
+    )
+
+    @classmethod
+    def attach(
+        cls,
+        runtime: Any,
+        client: RemoteHubSyncClient,
+        store_id: str,
+        *,
+        poll_interval_sec: float = 1.5,
+        timeout_sec: float = 600.0,
+    ) -> None:
+        if runtime is None:
+            return
+        originals: dict[str, Any] = getattr(runtime, "_local_cdp_methods", None) or {}
+        if not originals:
+            for name in cls._METHODS:
+                if hasattr(runtime, name):
+                    originals[name] = getattr(runtime, name)
+            runtime._local_cdp_methods = originals
+
+        def _wait_job(
+            poll_fn: Callable[[], dict[str, Any]],
+            progress_callback: Callable[[int, int, str], None] | None,
+        ) -> dict[str, Any]:
+            deadline = time.monotonic() + max(5.0, float(timeout_sec))
+            last_job: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                last_job = poll_fn()
+                status = str(last_job.get("status") or "").upper()
+                if callable(progress_callback):
+                    try:
+                        progress_callback(
+                            int(last_job.get("progress_current") or 0),
+                            max(1, int(last_job.get("progress_total") or 100)),
+                            str(last_job.get("message") or "원격 노트북 서버 작업 중..."),
+                        )
+                    except Exception:
+                        pass
+                if status in {"COMPLETED", "FAILED", "SKIPPED_LOCKOUT"}:
+                    if status == "FAILED":
+                        err_msg = last_job.get("error") or last_job.get("message")
+                        raise RuntimeError(str(err_msg or "원격 작업 실패"))
+                    return last_job
+                time.sleep(poll_interval_sec)
+            return last_job
+
+        def _remote_band_scan(
+            *,
+            days: int = 3,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            client.start_band_scan(store_id, mode="incremental", days=int(days))
+            job = _wait_job(lambda: client.get_band_scan_status(store_id), progress_callback)
+            return {"delegated": True, "remote_job": job, "summary": job.get("result_summary", "")}
+
+        def _remote_reconcile(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            client.start_band_scan(store_id, mode="reconcile")
+            job = _wait_job(lambda: client.get_band_scan_status(store_id), progress_callback)
+            return {"delegated": True, "remote_job": job, "summary": job.get("result_summary", "")}
+
+        def _remote_publish(
+            sku_ids: list[str] | tuple[str, ...],
+            *,
+            policy: Any = None,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            sched_date = str(getattr(policy, "cutoff_date_kst", "") or "")
+            start_h = int(getattr(policy, "band_start_hour_kst", 10) or 10)
+            start_m = int(getattr(policy, "band_start_minute_kst", 0) or 0)
+            interval = int(getattr(policy, "band_interval_minutes", 10) or 10)
+            accts = tuple(getattr(policy, "band_accounts", (1, 2)) or (1, 2))
+            acct_mode = "both" if len(accts) >= 2 else ("slot2" if accts == (2,) else "default")
+            client.start_rotation_publish(
+                store_id,
+                sku_ids=list(sku_ids),
+                schedule_date=sched_date,
+                start_time=f"{start_h:02d}:{start_m:02d}",
+                interval_minutes=interval,
+                account_mode=acct_mode,
+            )
+            job = _wait_job(
+                lambda: client.get_rotation_publish_status(store_id), progress_callback
+            )
+            return {
+                "delegated": True,
+                "queued_count": int(job.get("queued_count", 0) or 0),
+                "failed_count": int(job.get("failed_count", 0) or 0),
+                "remote_job": job,
+            }
+
+        runtime.import_band_incremental_ledger = _remote_band_scan
+        runtime.reconcile_band_sales_and_hide_bunjang = _remote_reconcile
+        runtime.enqueue_band_channeling_reservations = _remote_publish
+        runtime._remote_cdp_delegated = True
+
+    @classmethod
+    def detach(cls, runtime: Any) -> None:
+        if runtime is None:
+            return
+        originals: dict[str, Any] = getattr(runtime, "_local_cdp_methods", None) or {}
+        for name, fn in originals.items():
+            setattr(runtime, name, fn)
+        runtime._remote_cdp_delegated = False
+
+
 __all__ = [
+    "RemoteCdpCommandDelegate",
     "RemoteHubSseBridge",
     "RemoteHubSyncClient",
     "WorkstationSyncCoordinator",

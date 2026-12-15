@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -132,6 +134,7 @@ class HeadlessHubDaemon:
         self._thread: threading.Thread | None = None
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
+        self._last_backup_date: str = ""
 
     def register_store(
         self,
@@ -203,6 +206,11 @@ class HeadlessHubDaemon:
                 if self._stop_event.is_set():
                     break
                 self.tick_store_once(store_id)
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_daily_backup()
+                except Exception as exc:
+                    logger.debug("Daily SQLite backup check failed: %s", exc)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -1290,9 +1298,6 @@ class HeadlessHubDaemon:
         data["store_id"] = store_id
         return data
 
-
-__all__ = ["HeadlessHubDaemon"]
-
     def get_hub_diagnostics(self) -> dict[str, Any]:
         """Return lightweight 24/7 hub disk, uptime, and synced media_vault diagnostics."""
         with self._lock:
@@ -1370,3 +1375,93 @@ __all__ = ["HeadlessHubDaemon"]
         }
         self._event_bus.publish("hub_chrome_cleaned", "all", payload)
         return payload
+
+    def _maybe_run_daily_backup(self) -> dict[str, Any] | None:
+        now = kst_now()
+        today = now.strftime("%Y%m%d")
+        if now.hour < 4 or self._last_backup_date == today:
+            return None
+        return self.run_daily_sqlite_backup(force=False)
+
+    def run_daily_sqlite_backup(
+        self,
+        *,
+        force: bool = False,
+        retention_days: int = 14,
+    ) -> dict[str, Any]:
+        """Create safe online SQLite WAL backups for all mounted stores and prune old copies."""
+        now = kst_now()
+        today = now.strftime("%Y%m%d")
+        if not force and self._last_backup_date == today:
+            return {"ok": True, "skipped": True, "date": today, "stores": {}}
+
+        gdrive_root_raw = os.environ.get("NNOS_GDRIVE_BACKUP_DIR", "").strip()
+        gdrive_root = Path(gdrive_root_raw) if gdrive_root_raw else None
+        keep = max(1, int(retention_days))
+
+        with self._lock:
+            runtimes_copy = dict(self._runtimes)
+
+        results: dict[str, Any] = {}
+        for sid, rt in runtimes_copy.items():
+            db = getattr(rt, "db", None)
+            db_path = Path(str(getattr(db, "db_path", "") or ""))
+            if not db_path.is_file():
+                results[sid] = {"ok": False, "error": "db_path not found"}
+                continue
+            roots = self._resolve_media_roots(rt)
+            base_root = roots[0] if roots else db_path.parent
+            backup_dir = base_root / "backups" / "daily"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = backup_dir / f"nnos_{today}.sqlite3"
+            tmp_file = backup_dir / f"nnos_{today}.sqlite3.tmp"
+            try:
+                src_conn = sqlite3.connect(str(db_path), timeout=15.0)
+                dst_conn = sqlite3.connect(str(tmp_file))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                tmp_file.replace(dest_file)
+
+                # Prune old daily backups beyond retention_days
+                existing = sorted(backup_dir.glob("nnos_*.sqlite3"), reverse=True)
+                for stale in existing[keep:]:
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                mirrored_to = ""
+                if gdrive_root is not None:
+                    try:
+                        mirror_dir = gdrive_root / sid
+                        mirror_dir.mkdir(parents=True, exist_ok=True)
+                        mirror_dest = mirror_dir / dest_file.name
+                        shutil.copy2(dest_file, mirror_dest)
+                        mirrored_to = str(mirror_dest)
+                    except OSError as exc:
+                        logger.warning("Google Drive backup mirror failed (%s): %s", sid, exc)
+
+                results[sid] = {
+                    "ok": True,
+                    "path": str(dest_file),
+                    "size_mb": round(dest_file.stat().st_size / (1024 * 1024), 2),
+                    "mirrored_to": mirrored_to,
+                }
+            except Exception as exc:
+                results[sid] = {"ok": False, "error": str(exc)}
+
+        self._last_backup_date = today
+        payload = {
+            "ok": all(v.get("ok") for v in results.values()) if results else False,
+            "date": today,
+            "stores": results,
+            "captured_at": now.isoformat(timespec="seconds"),
+        }
+        self._event_bus.publish("hub_backup_completed", "all", payload)
+        return payload
+
+
+__all__ = ["HeadlessHubDaemon"]

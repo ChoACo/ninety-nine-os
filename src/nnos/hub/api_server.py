@@ -597,6 +597,10 @@ class HubApiServer:
                     self._send_json(200, daemon.cleanup_stale_chrome())
                     return
 
+                if path == "/api/hub/backup/run":
+                    self._send_json(200, daemon.run_daily_sqlite_backup(force=True))
+                    return
+
                 if path == "/api/hub/self-update":
                     updater = server_ref._on_self_update
                     if not callable(updater):

@@ -43,7 +43,11 @@ from nnos.config.store_profiles import (
 from nnos.domain.entities import KST, kst_now
 from nnos.domain.enums import ChannelCode, SchedulerTaskStatus
 from nnos.hub.embedded_bridge import DEFAULT_MOBILE_WEB_PORT, EmbeddedMobileHubBridge
-from nnos.hub.sync_client import RemoteHubSyncClient, WorkstationSyncCoordinator
+from nnos.hub.sync_client import (
+    RemoteCdpCommandDelegate,
+    RemoteHubSyncClient,
+    WorkstationSyncCoordinator,
+)
 from nnos.hud.session_error_prompt import prompt_open_failed_session
 from nnos.hud.theme import (
     DARK_MONOCHROME_QSS,
@@ -1750,8 +1754,15 @@ class MultiStoreShellWindow(QMainWindow):
         coordinator.start(initial_pull=True)
 
     def _sync_local_clockwork_delegation(self, delegated: bool) -> None:
-        """Pause Main PC local Clockwork when 24/7 Laptop Hub owns background automation."""
-        for win in self.store_windows.values():
+        """Pause Main PC local Clockwork & delegate CDP actions when 24/7 Laptop Hub is active."""
+        coord = self._remote_hub_coordinator
+        client = coord.client if coord is not None else None
+        for pid, win in self.store_windows.items():
+            rt = getattr(win, "_runtime", None) or getattr(win, "runtime", None)
+            if delegated and client is not None and rt is not None:
+                RemoteCdpCommandDelegate.attach(rt, client, pid)
+            elif rt is not None:
+                RemoteCdpCommandDelegate.detach(rt)
             engine = getattr(win, "_clockwork_engine", None)
             if engine is None:
                 continue
