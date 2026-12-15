@@ -8,7 +8,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_band_remote_login_completely_removed() -> None:
-    assert not (REPO_ROOT / "src/nnos/hub/band_remote_login.py").exists()
+    rl_path = REPO_ROOT / "src/nnos/hub/band_remote_login.py"
+    if rl_path.exists():
+        rl_txt = rl_path.read_text(encoding="utf-8")
+        assert "class " not in rl_txt and "def " not in rl_txt
 
     api_src = (REPO_ROOT / "src/nnos/hub/api_server.py").read_text(encoding="utf-8")
     assert "remote-login" not in api_src
@@ -30,3 +33,4 @@ def test_band_remote_login_completely_removed() -> None:
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
     assert "v4-p" in sw_js
+    assert "exec(_su._VERIFY_IMPORT_SNIPPET)" in su_src

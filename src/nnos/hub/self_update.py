@@ -95,7 +95,7 @@ def _verify_updated_hub_code(repo_dir: Path, python_exe: Path) -> tuple[bool, st
     prev_pypath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_pypath}" if prev_pypath else src_path
     import_res = _run_cmd(
-        [py, "-c", _VERIFY_IMPORT_SNIPPET],
+        [py, "-c", "import nnos.hub.self_update as _su; exec(_su._VERIFY_IMPORT_SNIPPET)"],
         cwd=repo_dir,
         timeout_sec=30.0,
         env=env,
