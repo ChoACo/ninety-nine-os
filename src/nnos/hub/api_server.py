@@ -811,6 +811,7 @@ class HubApiServer:
                 is_self_push_route = path in {
                     "/api/push/preferences",
                     "/api/push/subscribe",
+                    "/api/push/subscribe-native",
                     "/api/push/unsubscribe",
                     "/api/push/test",
                 }
@@ -854,6 +855,20 @@ class HubApiServer:
                                 principal,
                                 sub,
                                 device_label=device_label,
+                            ),
+                        )
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if path == "/api/push/subscribe-native":
+                    try:
+                        self._send_json(
+                            200,
+                            server_ref._push_manager.subscribe_native(
+                                principal,
+                                fcm_token=str(body.get("fcm_token") or ""),
+                                platform=str(body.get("platform") or "android"),
+                                device_label=str(body.get("device_label") or ""),
                             ),
                         )
                     except ValueError as exc:

@@ -1,0 +1,76 @@
+name: Build 99 OS Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_path:
+        description: "앱 시작 경로 (/pickup 또는 /admin)"
+        required: true
+        default: "/pickup"
+        type: choice
+        options:
+          - "/pickup"
+          - "/admin"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Configure start URL and install Capacitor dependencies
+        working-directory: mobile/android-app
+        env:
+          START_PATH: ${{ inputs.start_path || '/pickup' }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+            cfg.server.url = "https://os.ninety-nine-vintage.store" + process.env.START_PATH;
+            cfg.appName = process.env.START_PATH === "/admin" ? "99 관제" : "99 OS";
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+          '
+          npm install
+          npx cap add android
+
+      - name: Inject google-services.json from GitHub Secret
+        working-directory: mobile/android-app
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -z "$GOOGLE_SERVICES_JSON_B64" ]; then
+            echo "ERROR: Repository Secret GOOGLE_SERVICES_JSON_B64 is not set."
+            exit 1
+          fi
+          echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > android/app/google-services.json
+
+      - name: Patch AndroidManifest (FCM channel + 99 icons) and sync
+        working-directory: mobile/android-app
+        run: |
+          node scripts/patch-android-manifest.mjs
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: mobile/android-app/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload 99-os-android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: 99-os-android-apk
+          path: mobile/android-app/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14

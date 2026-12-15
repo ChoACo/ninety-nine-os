@@ -98,6 +98,60 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushInlineHint = modal.querySelector("#pushInlineHint");
   const prefsBox = modal.querySelector("#notifPrefsBox");
   let localEndpoint = "";
+  const isCapacitorNative = () =>
+    Boolean(window.Capacitor?.isNativePlatform && window.Capacitor.isNativePlatform());
+  const getNativePushPlugin = () => window.Capacitor?.Plugins?.PushNotifications || null;
+  let nativeListenersBound = false;
+
+  async function ensureNativePushChannelAndListeners() {
+    const plugin = getNativePushPlugin();
+    if (!plugin || nativeListenersBound) return plugin;
+    nativeListenersBound = true;
+    try {
+      await plugin.createChannel?.({
+        id: "nnos_urgent_popup",
+        name: "99 OS 실시간 팝업 알림",
+        description: "판매완료 · 픽업 대기 · 긴급 운영 알림 (상단 팝업 및 소리)",
+        importance: 5,
+        visibility: 1,
+        sound: "default",
+        vibration: true,
+        lights: true,
+      });
+    } catch {
+      // Channel creation is Android 8+ only.
+    }
+    plugin.addListener?.("registration", async (tok) => {
+      const fcmToken = String(tok?.value || "").trim();
+      if (!fcmToken) return;
+      localEndpoint = `fcm://${fcmToken}`;
+      try {
+        await client.apiFetch("/api/push/subscribe-native", {
+          method: "POST",
+          body: JSON.stringify({
+            fcm_token: fcmToken,
+            platform: "android",
+            device_label: "Android 99 앱",
+          }),
+        });
+        setPromptChoice("allowed");
+        setPushHint("");
+        await refreshPushAndPrefs();
+      } catch (err) {
+        setPushHint(`네이티브 푸시 서버 등록 실패: ${err?.message || err}`, true);
+      }
+    });
+    plugin.addListener?.("registrationError", (err) => {
+      setPushHint(`FCM 등록 오류: ${JSON.stringify(err)}`, true);
+    });
+    plugin.addListener?.("pushNotificationActionPerformed", (action) => {
+      const targetUrl = action?.notification?.data?.url;
+      if (targetUrl && new URL(targetUrl, window.location.origin).pathname !== window.location.pathname) {
+        window.location.href = targetUrl;
+      }
+    });
+    return plugin;
+  }
 
   function setPushHint(msg, isError = false) {
     if (!pushInlineHint) return;
@@ -310,9 +364,20 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       const prefs = data.preferences || {};
       const metas = data.categories_meta || [];
       const subCount = Number(data.subscription_count || 0);
-      const perm = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
-      const hasPush = "PushManager" in window && "serviceWorker" in navigator;
-      const localSub = hasPush ? await getLocalSubscriptionSafe() : null;
+      const nativeMode = isCapacitorNative() && Boolean(getNativePushPlugin());
+      const perm = nativeMode
+        ? "granted"
+        : typeof Notification !== "undefined"
+          ? Notification.permission
+          : "unsupported";
+      const hasPush = nativeMode || ("PushManager" in window && "serviceWorker" in navigator);
+      const localSub = nativeMode
+        ? localEndpoint
+          ? { endpoint: localEndpoint }
+          : null
+        : hasPush
+          ? await getLocalSubscriptionSafe()
+          : null;
       const thisDeviceActive = Boolean(localSub && perm === "granted");
 
       if (!hasPush) {
@@ -416,6 +481,20 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     if (pushEnableBtn) pushEnableBtn.disabled = true;
     setPushHint("이 기기의 푸시 알림을 등록하는 중...");
     try {
+      if (isCapacitorNative() && getNativePushPlugin()) {
+        const plugin = await ensureNativePushChannelAndListeners();
+        const permRes = await plugin.requestPermissions();
+        if (permRes?.receive !== "granted") {
+          const msg = "안드로이드 알림 권한이 허용되지 않았습니다. 폰 설정에서 99 OS 앱 알림을 켜주세요.";
+          setPushHint(msg, true);
+          showToast(toastHost, msg, { durationMs: 5500 });
+          return false;
+        }
+        await plugin.register();
+        setPromptChoice("allowed");
+        showToast(toastHost, "안드로이드 네이티브 팝업 알림을 등록했습니다.");
+        return true;
+      }
       if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
         const msg = "이 브라우저는 백그라운드 푸시를 지원하지 않습니다. Chrome으로 열어주세요.";
         setPushHint(msg, true);
@@ -550,6 +629,19 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     document.body.appendChild(onboard);
   }
 
+  if (isCapacitorNative() && getNativePushPlugin()) {
+    void ensureNativePushChannelAndListeners().then(async (plugin) => {
+      try {
+        const status = await plugin?.checkPermissions?.();
+        if (status?.receive === "granted") {
+          await plugin.register();
+        }
+      } catch {
+        // Ignore startup check errors.
+      }
+    });
+  }
+
   window.setTimeout(() => {
     void maybeShowPushOnboardingPopup();
   }, 900);
@@ -616,6 +708,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
 
   // Browser-only PWA Install Button & Floating Popup (completely hidden inside installed Web App)
   const isStandalone = () =>
+    isCapacitorNative() ||
     window.matchMedia("(display-mode: standalone)").matches ||
     window.navigator.standalone === true;
 

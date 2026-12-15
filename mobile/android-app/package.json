@@ -1,0 +1,19 @@
+{
+  "name": "ninety-nine-os-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ninety-Nine OS Android Native Wrapper with FCM High-Priority Popup Push",
+  "scripts": {
+    "cap:add": "npx cap add android",
+    "cap:sync": "npx cap sync android",
+    "patch:android": "node scripts/patch-android-manifest.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/push-notifications": "^6.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}

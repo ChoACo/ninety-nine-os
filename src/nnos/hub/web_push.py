@@ -285,6 +285,102 @@ def _send_webpush_native(
     return False, resp.status_code, f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
 
 
+FCM_CHANNEL_ID = "nnos_urgent_popup"
+
+
+def _build_fcm_v1_payload(fcm_token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Build an Android high-priority heads-up popup FCM HTTP v1 payload."""
+    title = str(payload.get("title") or "Ninety-Nine OS")
+    body = str(payload.get("body") or "새로운 운영 알림이 도착했습니다.")
+    url = str(payload.get("url") or "/pickup")
+    tag = str(payload.get("tag") or f"nnos-{int(time.time())}")
+    category = str(payload.get("category") or "general")
+    urgent = "1" if payload.get("urgent") else "0"
+    return {
+        "message": {
+            "token": fcm_token,
+            "notification": {
+                "title": title,
+                "body": body,
+            },
+            "data": {
+                "title": title,
+                "body": body,
+                "url": url,
+                "tag": tag,
+                "category": category,
+                "urgent": urgent,
+            },
+            "android": {
+                "priority": "HIGH",
+                "notification": {
+                    "channel_id": FCM_CHANNEL_ID,
+                    "sound": "default",
+                    "default_vibrate_timings": True,
+                    "notification_priority": "PRIORITY_MAX",
+                    "visibility": "PUBLIC",
+                    "icon": "ic_stat_nnos",
+                    "tag": tag,
+                },
+            },
+        }
+    }
+
+
+def _mint_fcm_access_token(sa_info: dict[str, Any]) -> tuple[str, float]:
+    """Mint a Google OAuth2 bearer token for FCM HTTP v1 using cryptography RS256."""
+    import httpx
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    client_email = str(sa_info.get("client_email") or "").strip()
+    private_key_pem = str(sa_info.get("private_key") or "").strip()
+    token_uri = str(sa_info.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    if not client_email or not private_key_pem:
+        raise ValueError("Firebase service account JSON missing client_email or private_key")
+
+    now = int(time.time())
+    header_b64 = _b64url_encode(
+        json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+    )
+    claims_b64 = _b64url_encode(
+        json.dumps(
+            {
+                "iss": client_email,
+                "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                "aud": token_uri,
+                "iat": now,
+                "exp": now + 3600,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signing_input = f"{header_b64}.{claims_b64}".encode("ascii")
+    private_key = serialization.load_pem_private_key(
+        private_key_pem.encode("utf-8"),
+        password=None,
+    )
+    if not isinstance(private_key, rsa.RSAPrivateKey):
+        raise ValueError("Firebase service account private_key must be RSA")
+    sig = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    assertion = f"{header_b64}.{claims_b64}.{_b64url_encode(sig)}"
+    resp = httpx.post(
+        token_uri,
+        data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": assertion,
+        },
+        timeout=12.0,
+    )
+    resp.raise_for_status()
+    tok_data = resp.json()
+    access_token = str(tok_data.get("access_token") or "")
+    expires_in = int(tok_data.get("expires_in") or 3600)
+    if not access_token:
+        raise ValueError("OAuth2 token response missing access_token")
+    return access_token, time.time() + max(60, expires_in - 180)
+
+
 def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
     """Convert an internal ``HubEvent`` into a push notification spec, or ``None``."""
     et = event.event_type
@@ -387,6 +483,8 @@ class HubWebPushManager:
         # bounded persisted notification history (newest first)
         self._history: list[dict[str, Any]] = []
         self._max_history_items = 120
+        self._fcm_access_token: str = ""
+        self._fcm_token_expiry: float = 0.0
         self._stop_event = threading.Event()
         self._bus_thread: threading.Thread | None = None
         self._load_or_init_vapid()
@@ -501,6 +599,45 @@ class HubWebPushManager:
             "token_id": principal.token_id,
         }
 
+    def subscribe_native(
+        self,
+        principal: AuthPrincipal,
+        *,
+        fcm_token: str,
+        platform: str = "android",
+        device_label: str = "",
+    ) -> dict[str, Any]:
+        """Register a native Android/iOS FCM device token alongside Web Push subscriptions."""
+        clean_tok = str(fcm_token or "").strip()
+        if not clean_tok:
+            raise ValueError("fcm_token is required")
+        endpoint = f"fcm://{clean_tok}"
+        cleaned_label = str(device_label or "").strip()[:64]
+        rec = {
+            "endpoint": endpoint,
+            "endpoint_id": self._endpoint_id(endpoint),
+            "kind": "fcm",
+            "fcm_token": clean_tok,
+            "platform": str(platform or "android").strip().lower()[:16],
+            "keys": {},
+            "token_id": principal.token_id,
+            "role": principal.role,
+            "store_scope": principal.store_scope,
+            "allowed_stores": list(principal.allowed_stores),
+            "device_label": cleaned_label or "Android 99 앱",
+            "updated_at": kst_now().isoformat(),
+        }
+        with self._lock:
+            self._subscriptions[endpoint] = rec
+            self._save_state()
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "endpoint_id": rec["endpoint_id"],
+            "token_id": principal.token_id,
+            "kind": "fcm",
+        }
+
     def list_subscriptions(
         self,
         principal: AuthPrincipal,
@@ -514,7 +651,11 @@ class HubWebPushManager:
                 if not (include_all and principal.is_admin):
                     if rec.get("token_id") != principal.token_id:
                         continue
-                host = urlparse(ep).netloc or "push-endpoint"
+                host = (
+                    "FCM 네이티브 앱"
+                    if ep.startswith("fcm://")
+                    else (urlparse(ep).netloc or "push-endpoint")
+                )
                 items.append(
                     {
                         "endpoint_id": str(rec.get("endpoint_id") or self._endpoint_id(ep)),
@@ -866,19 +1007,83 @@ class HubWebPushManager:
         sent, _errors, _stale = self._send_to_targets_detailed(targets, payload)
         return sent
 
+    def _load_firebase_service_account(self) -> dict[str, Any] | None:
+        env_path = os.environ.get("NNOS_FIREBASE_SERVICE_ACCOUNT", "").strip()
+        candidates: list[Path] = []
+        if env_path:
+            candidates.append(Path(env_path))
+        if self._data_dir is not None:
+            candidates.append(self._data_dir / "firebase_service_account.json")
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    return json.loads(cand.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Failed to parse Firebase service account %s: %s", cand, exc)
+        return None
+
+    def _send_fcm_v1(self, fcm_token: str, payload: dict[str, Any]) -> tuple[bool, int, str]:
+        import httpx
+
+        sa_info = self._load_firebase_service_account()
+        if not sa_info:
+            return False, 503, "firebase_service_account.json 미설정"
+        project_id = str(sa_info.get("project_id") or "").strip()
+        if not project_id:
+            return False, 500, "Firebase project_id 누락"
+        if not self._fcm_access_token or time.time() >= self._fcm_token_expiry:
+            tok, exp = _mint_fcm_access_token(sa_info)
+            self._fcm_access_token = tok
+            self._fcm_token_expiry = exp
+        url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+        resp = httpx.post(
+            url,
+            json=_build_fcm_v1_payload(fcm_token, payload),
+            headers={
+                "Authorization": f"Bearer {self._fcm_access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            timeout=12.0,
+        )
+        if 200 <= resp.status_code < 300:
+            return True, resp.status_code, ""
+        detail = (resp.text or "").strip().replace("\n", " ")[:180]
+        return False, resp.status_code, f"FCM HTTP {resp.status_code}" + (
+            f": {detail}" if detail else ""
+        )
+
     def _send_to_targets_detailed(
         self,
         targets: list[dict[str, Any]],
         payload: dict[str, Any],
     ) -> tuple[int, list[str], int]:
-        if not self._vapid_private_pem or not self._vapid_public_key:
-            return 0, ["VAPID 키가 초기화되지 않았습니다"], 0
         raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         sent = 0
         stale: list[str] = []
         errors: list[str] = []
         for sub in targets:
             endpoint = str(sub.get("endpoint") or "")
+            is_fcm = sub.get("kind") == "fcm" or endpoint.startswith("fcm://")
+            if is_fcm:
+                fcm_token = str(sub.get("fcm_token") or endpoint.removeprefix("fcm://"))
+                try:
+                    ok, status, err_msg = self._send_fcm_v1(fcm_token, payload)
+                    if ok:
+                        sent += 1
+                    elif status == 404 or "UNREGISTERED" in err_msg.upper():
+                        stale.append(endpoint)
+                        errors.append("FCM 만료 토큰 정리")
+                    else:
+                        logger.warning("FCM delivery failed (%s): %s", status, err_msg)
+                        errors.append(err_msg or f"FCM HTTP {status}")
+                except Exception as exc:
+                    logger.warning("FCM unexpected error: %s", exc)
+                    errors.append(str(exc)[:140])
+                continue
+
+            if not self._vapid_private_pem or not self._vapid_public_key:
+                errors.append("VAPID 키가 초기화되지 않았습니다")
+                continue
             keys = sub.get("keys") or {}
             p256dh = str(keys.get("p256dh") or "")
             auth = str(keys.get("auth") or "")

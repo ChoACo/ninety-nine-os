@@ -1,0 +1,17 @@
+{
+  "appId": "store.ninetynine.os",
+  "appName": "99 OS",
+  "webDir": "www",
+  "server": {
+    "url": "https://os.ninety-nine-vintage.store/pickup",
+    "cleartext": false,
+    "allowNavigation": [
+      "os.ninety-nine-vintage.store"
+    ]
+  },
+  "plugins": {
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
+    }
+  }
+}
