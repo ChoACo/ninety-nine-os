@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 # Methods are composed onto NnosRuntime; cross-mixin attribute references are
 # intentionally checked by the concrete composition and covered by runtime tests.
 # mypy: disable-error-code=attr-defined
@@ -31,6 +33,8 @@ from .. import (
     season_status_for_month,
 )
 from .common import kst_now
+
+logger = logging.getLogger(__name__)
 
 
 class BunjangLifecycleMixin(RuntimeServiceMixin):
@@ -395,8 +399,11 @@ class BunjangLifecycleMixin(RuntimeServiceMixin):
                                 expected_from=listing.listing_status,
                                 error_detail=outcome.error_detail or outcome.detail,
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Ignored %s in commit_deleted_page: %s",
+                            type(exc).__name__, exc,
+                        )
             outcomes.update(page_outcomes)
             outcomes.update(replacements)
             if progress_callback is not None and selected:
@@ -635,8 +642,11 @@ class BunjangLifecycleMixin(RuntimeServiceMixin):
                                 expected_from=listing.listing_status,
                                 error_detail=outcome.error_detail or outcome.detail,
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Ignored %s in commit_hidden_page: %s",
+                            type(exc).__name__, exc,
+                        )
             outcomes.update(page_outcomes)
             outcomes.update(replacements)
             if progress_callback is not None and selected:
@@ -987,8 +997,11 @@ class BunjangLifecycleMixin(RuntimeServiceMixin):
             CoreSyncOrchestrator(self.db).reconcile_band_sold_to_os(
                 grace_days=grace_days
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s in list_band_sold_bunjang_cleanup_targets: %s",
+                type(exc).__name__, exc,
+            )
 
         current_now = now or kst_now()
         repository = SkuRepository(self.db)
@@ -1011,8 +1024,11 @@ class BunjangLifecycleMixin(RuntimeServiceMixin):
                 pat = str(row["posted_at"] or "").strip()
                 if sid and pat and sid not in band_posted_by_sku:
                     band_posted_by_sku[sid] = pat
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s in list_band_sold_bunjang_cleanup_targets: %s",
+                type(exc).__name__, exc,
+            )
 
         targets: list[dict[str, Any]] = []
         for sku in repository.list_by_state(SkuState.SOLD):

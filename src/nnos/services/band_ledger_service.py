@@ -7,6 +7,7 @@ cohesive service module.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -14,6 +15,8 @@ from nnos.domain.entities import kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.sku_repo import SkuRepository
+
+logger = logging.getLogger(__name__)
 
 
 class BandLedgerServiceMixin:
@@ -304,8 +307,11 @@ class BandLedgerServiceMixin:
                         confidence=1.0,
                         match_rationale="판매확정 (영구 1:1 연결)",
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Ignored %s in confirm_band_sold_match_candidates: %s",
+                        type(exc).__name__, exc,
+                    )
             for listing in listings.list_for_sku(sku_id):
                 if (
                     listing.channel_code == ChannelCode.BAND
@@ -319,8 +325,11 @@ class BandLedgerServiceMixin:
                             expected_from=listing.listing_status,
                             now=now_iso,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Ignored %s in confirm_band_sold_match_candidates: %s",
+                            type(exc).__name__, exc,
+                        )
             service._emit_progress(
                 progress_callback,
                 index,

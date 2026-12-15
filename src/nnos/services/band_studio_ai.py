@@ -103,8 +103,8 @@ def resolve_band_gender(
     if brand_override:
         try:
             return GenderTarget(brand_override)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.debug("Ignored %s in resolve_band_gender: %s", type(exc).__name__, exc)
     key = str(raw_gender or "").strip().upper()
     mapping = {
         "MEN": GenderTarget.MEN,
@@ -211,8 +211,11 @@ def analyze_band_studio_skus(
                     if val is not None:
                         try:
                             item = repository.update_media(item.media_id, shot_type=ShotType(val))
-                        except ValueError:
-                            pass
+                        except ValueError as exc:
+                            logger.debug(
+                                "Ignored %s in analyze_band_studio_skus: %s",
+                                type(exc).__name__, exc,
+                            )
                     refreshed.append(item)
                 ordered = sort_media_standard(refreshed)
                 front = next((i for i in ordered if i.shot_type == ShotType.FRONT), None)

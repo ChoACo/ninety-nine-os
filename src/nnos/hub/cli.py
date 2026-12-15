@@ -219,8 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             signal.signal(sig, _handle_signal)
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError) as exc:
+            logger.debug("Ignored %s in main: %s", type(exc).__name__, exc)
 
     daemon.start()
     host, port = server.start()
@@ -247,8 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Ignored %s in main: %s", type(exc).__name__, exc)
     return 0
 
 

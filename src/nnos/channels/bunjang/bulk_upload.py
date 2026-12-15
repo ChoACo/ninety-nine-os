@@ -601,8 +601,11 @@ class BulkUploadMixin(ProshopCommonMixin):
         if callable(wait_load):
             try:
                 wait_load("domcontentloaded", timeout=10_000)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in read_registration_queue_snapshot: %s",
+                    type(exc).__name__, exc,
+                )
 
         wait_fn = getattr(page, "wait_for_timeout", None)
 
@@ -755,8 +758,11 @@ class BulkUploadMixin(ProshopCommonMixin):
                     }"""
                 )
                 _ingest_rows(collected)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in read_registration_queue_snapshot: %s",
+                    type(exc).__name__, exc,
+                )
 
         today_pair = re.search(r"오늘\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)
         month_pair = re.search(r"이번달\s*등록\s*완료\s*([\d,]+)\s*/\s*([\d,]+)", body)

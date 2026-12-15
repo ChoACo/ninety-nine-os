@@ -69,8 +69,11 @@ class BunjangCommonMixin(RuntimeServiceMixin):
         if callable(marker):
             try:
                 marker("bunjang", "default")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in _mark_bunjang_session_verified: %s",
+                    type(exc).__name__, exc,
+                )
 
     @staticmethod
     def _minimum_bunjang_markdown_price(sku: Sku) -> int:
@@ -493,8 +496,8 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                     ):
                         existing.verify()
                         return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignored %s in _download_bunjang_image: %s", type(exc).__name__, exc)
 
         resize_keys = {
             "w",

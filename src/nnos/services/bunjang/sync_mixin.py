@@ -1088,8 +1088,11 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                                 expected_from=existing_listing.listing_status,
                                 now=sold_at,
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(
+                                "Ignored %s in import_bunjang_sold_orders: %s",
+                                type(exc).__name__, exc,
+                            )
                     if outcomes.get_for_sku(existing_sku.sku_id) is None and price_krw > 0:
                         existing_gender = getattr(
                             existing_sku.gender_target,
@@ -1179,8 +1182,11 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                             expected_from=created_listing.listing_status,
                             now=sold_at,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "Ignored %s in import_bunjang_sold_orders: %s",
+                            type(exc).__name__, exc,
+                        )
                 if outcomes.get_for_sku(sku_id) is None and price_krw > 0:
                     inferred_gender = getattr(
                         inferred.gender_target,

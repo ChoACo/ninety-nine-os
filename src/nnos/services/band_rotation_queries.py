@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from datetime import datetime
 
@@ -15,6 +16,8 @@ from nnos.domain.entities import Sku
 from nnos.domain.enums import SkuState
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
+
+logger = logging.getLogger(__name__)
 
 
 def load_sold_or_unavailable_sku_ids(
@@ -46,8 +49,11 @@ def load_sold_or_unavailable_sku_ids(
                         val = str(row["sku_id"] or "").strip()
                         if val:
                             sold_ids.add(val)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in load_sold_or_unavailable_sku_ids: %s",
+                    type(exc).__name__, exc,
+                )
         for sql, params in (
             (
                 "SELECT DISTINCT sku_id FROM skus WHERE state IN ('SOLD', 'LIQUIDATED');",
@@ -69,8 +75,11 @@ def load_sold_or_unavailable_sku_ids(
                     val = str(row["sku_id"] or "").strip()
                     if val:
                         sold_ids.add(val)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in load_sold_or_unavailable_sku_ids: %s",
+                    type(exc).__name__, exc,
+                )
         # Standalone Band ledger (cross_channel_links + channel_listings joined by PID or URL)
         for ledger_sql in (
             """
@@ -110,8 +119,11 @@ def load_sold_or_unavailable_sku_ids(
                     val = str(row["sku_id"] or "").strip()
                     if val:
                         sold_ids.add(val)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignored %s in load_sold_or_unavailable_sku_ids: %s",
+                    type(exc).__name__, exc,
+                )
         # Historical band_market_posts matched sold records
         try:
             rows = conn.execute(
@@ -127,8 +139,11 @@ def load_sold_or_unavailable_sku_ids(
                 val = str(row["sku_id"] or "").strip()
                 if val:
                     sold_ids.add(val)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s in load_sold_or_unavailable_sku_ids: %s",
+                type(exc).__name__, exc,
+            )
     return sold_ids
 
 
@@ -158,8 +173,11 @@ def load_band_ledger_exposure_history(
                 cnt = int(row["post_cnt"] or 0)
                 latest_dt = parse_kst_datetime(row["latest_posted"])
                 history[sku_id] = (cnt, latest_dt)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Ignored %s in load_band_ledger_exposure_history: %s",
+                type(exc).__name__, exc,
+            )
     return history
 
 

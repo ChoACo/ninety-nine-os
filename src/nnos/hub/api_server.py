@@ -97,8 +97,8 @@ def detect_lan_ipv4() -> str:
             ip = str(sock.getsockname()[0] or "").strip()
             if ip and not ip.startswith("127."):
                 return ip
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("Ignored %s in detect_lan_ipv4: %s", type(exc).__name__, exc)
     return "127.0.0.1"
 
 
@@ -157,8 +157,8 @@ class HubApiServer:
         if callable(self._on_token_rotated):
             try:
                 self._on_token_rotated(updated)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignored %s in rotate_token: %s", type(exc).__name__, exc)
         self._daemon.publish_event(
             "token_rotated",
             "hub",
@@ -197,8 +197,8 @@ class HubApiServer:
                 super().setup()
                 try:
                     self.request.settimeout(DEFAULT_REQUEST_TIMEOUT_SEC)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug("Ignored %s in setup: %s", type(exc).__name__, exc)
 
             def handle_one_request(self) -> None:
                 try:

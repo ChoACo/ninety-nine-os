@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from nnos.domain.band_rotation_planner import parse_kst_datetime
 from nnos.domain.entities import KST
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,8 +218,8 @@ def _read_band_status(
             sold_30d_count = int(row["sold_cnt"] or 0)
             sold_30d_revenue_krw = int(row["sold_rev"] or 0)
             last_synced_at = str(row["last_synced_at"] or "")
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        logger.debug("Ignored %s in _read_band_status: %s", type(exc).__name__, exc)
 
     reserved_count = 0
     try:
@@ -241,8 +244,8 @@ def _read_band_status(
             )
         }
         reserved_count = len(live_reserved_skus)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        logger.debug("Ignored %s in _read_band_status: %s", type(exc).__name__, exc)
 
     linked_count = 0
     try:
@@ -255,8 +258,8 @@ def _read_band_status(
         ).fetchone()
         if link_row is not None:
             linked_count = int(link_row["cnt"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        logger.debug("Ignored %s in _read_band_status: %s", type(exc).__name__, exc)
 
     return PlatformStatusSnapshot(
         channel_code="band",
@@ -439,8 +442,8 @@ def read_other_channel_month_sales(
         ).fetchone()
         if row is not None:
             return int(row["cnt"] or 0), int(row["rev"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        logger.debug("Ignored %s in read_other_channel_month_sales: %s", type(exc).__name__, exc)
     return 0, 0
 
 
@@ -497,8 +500,8 @@ def read_ops_health_summary(
             need_hide = int(row["need_hide"] or 0)
             double_warn = int(row["double_warn"] or 0)
             grace_7d = int(row["grace_7d"] or 0)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        logger.debug("Ignored %s in read_ops_health_summary: %s", type(exc).__name__, exc)
     return {
         "need_hide_count": need_hide,
         "double_sale_warning_count": double_warn,

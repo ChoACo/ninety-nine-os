@@ -119,8 +119,8 @@ class LedgerDatabase:
                 if self._closed:
                     try:
                         conn.close()
-                    except sqlite3.Error:
-                        pass
+                    except sqlite3.Error as exc:
+                        logger.debug("Ignored %s in read_connection: %s", type(exc).__name__, exc)
                     if getattr(self._local, "conn", None) is conn:
                         delattr(self._local, "conn")
 
@@ -356,12 +356,12 @@ class LedgerDatabase:
                     try:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK;")
-                    except sqlite3.Error:
-                        pass
+                    except sqlite3.Error as exc:
+                        logger.debug("Ignored %s in close: %s", type(exc).__name__, exc)
                     try:
                         conn.close()
-                    except sqlite3.Error:
-                        pass
+                    except sqlite3.Error as exc:
+                        logger.debug("Ignored %s in close: %s", type(exc).__name__, exc)
                 finally:
                     if conn_lock is not None:
                         conn_lock.release()

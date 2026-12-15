@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import mimetypes
 import re
 import threading
@@ -13,6 +14,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"})
 _CACHE_LOCK = threading.Lock()
@@ -142,8 +145,8 @@ def render_media_bytes(
                     while len(_THUMB_CACHE) > _MAX_CACHE_ENTRIES:
                         _THUMB_CACHE.popitem(last=False)
                 return disk_result
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Ignored %s in render_media_bytes: %s", type(exc).__name__, exc)
 
     with Image.open(file_path) as img:
         img = ImageOps.exif_transpose(img)
@@ -162,8 +165,8 @@ def render_media_bytes(
             tmp_path = disk_path.with_suffix(".tmp")
             tmp_path.write_bytes(result[0])
             tmp_path.replace(disk_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Ignored %s in render_media_bytes: %s", type(exc).__name__, exc)
 
     with _CACHE_LOCK:
         _THUMB_CACHE[cache_key] = result

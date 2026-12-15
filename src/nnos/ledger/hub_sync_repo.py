@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Any
 
 from nnos.domain.entities import kst_now
+
+logger = logging.getLogger(__name__)
 
 _SKU_COLUMNS = (
     "sku_id",
@@ -419,8 +422,8 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                     ),
                 )
                 applied["pickup_marks"] += 1
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                logger.debug("Ignored %s in apply_sync_delta: %s", type(exc).__name__, exc)
 
         for bp in delta.get("band_posts") or ():
             if not isinstance(bp, dict) or not bp.get("band_pid") or not bp.get("post_url"):
@@ -470,8 +473,8 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                     ),
                 )
                 applied["band_posts"] += 1
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                logger.debug("Ignored %s in apply_sync_delta: %s", type(exc).__name__, exc)
 
     return applied
 

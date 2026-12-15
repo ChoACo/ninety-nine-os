@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
@@ -22,6 +23,8 @@ from nnos.services.cashflow_reconcile import (
     normalized_brand_evidence,
     strict_brand_and_size_compatible,
 )
+
+logger = logging.getLogger(__name__)
 
 _SAME_DAY_RE = re.compile(r"\[\s*당일\s*발송\s*\]", re.IGNORECASE)
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
@@ -478,8 +481,11 @@ class ChannelCrossLinker:
                             "WHERE post_uid = ?;",
                             (cand.sku_id, post.post_uid),
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Ignored %s in reconcile_band_to_skus: %s",
+                        type(exc).__name__, exc,
+                    )
             existing_listings = [
                 item
                 for item in self._listing_repo.list_for_sku(cand.sku_id)
@@ -511,8 +517,11 @@ class ChannelCrossLinker:
                         published_at=post.posted_at or None,
                     )
                     created_listings += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "Ignored %s in reconcile_band_to_skus: %s",
+                        type(exc).__name__, exc,
+                    )
 
         return {
             "total_band_posts": len(posts),

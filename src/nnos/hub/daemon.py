@@ -1239,8 +1239,11 @@ class HeadlessHubDaemon:
                     for entry in vault_dir.iterdir():
                         if entry.is_file():
                             existing.add(entry.name.lower())
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug(
+                        "Ignored %s in sync_check_missing_media: %s",
+                        type(exc).__name__, exc,
+                    )
         missing: list[str] = []
         seen: set[str] = set()
         for raw in filenames[:5000]:
@@ -1376,16 +1379,19 @@ class HeadlessHubDaemon:
                 if tdir.is_dir():
                     try:
                         thumb_cache_count += sum(1 for p in tdir.iterdir() if p.is_file())
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.debug(
+                            "Ignored %s in get_hub_diagnostics: %s",
+                            type(exc).__name__, exc,
+                        )
         disk_free_gb = 0.0
         disk_total_gb = 0.0
         try:
             usage = shutil.disk_usage(primary_root or Path.cwd())
             disk_free_gb = round(usage.free / (1024**3), 1)
             disk_total_gb = round(usage.total / (1024**3), 1)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Ignored %s in get_hub_diagnostics: %s", type(exc).__name__, exc)
         latest_backups: dict[str, dict[str, Any]] = {}
         band_session_alerts: list[dict[str, Any]] = []
         for sid, rt in runtimes_copy.items():
@@ -1525,8 +1531,11 @@ class HeadlessHubDaemon:
                 for stale in existing[keep:]:
                     try:
                         stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.debug(
+                            "Ignored %s in run_daily_sqlite_backup: %s",
+                            type(exc).__name__, exc,
+                        )
 
                 mirrored_to = ""
                 if gdrive_root is not None:

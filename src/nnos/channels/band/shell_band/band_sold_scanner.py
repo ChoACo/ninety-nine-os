@@ -10,6 +10,9 @@ from bs4 import BeautifulSoup
 from .band_inventory import ACTIVE, BandInventoryStore
 from .band_jobs import KST, load_jobs, save_jobs
 from .band_session import DEFAULT_BAND_URL, acquire_band_page
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 MY_POSTS_URL = "https://www.band.us/my/post"
@@ -209,16 +212,16 @@ class BandSoldScanner:
                 if tab.count() and "active" not in (tab.get_attribute("class") or "").split():
                     tab.click()
                     page.locator(MY_POST_LIST_SELECTOR).wait_for(timeout=timeout)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignored %s in wait_for_view: %s", type(exc).__name__, exc)
             return BandSoldScanner._page_has_my_posts(page)
 
         try:
             page.goto(MY_POSTS_URL)
             if wait_for_view():
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ignored %s in _open_my_posts_page: %s", type(exc).__name__, exc)
 
         # Fallback for sessions that need to establish the BAND shell first.
         try:
@@ -235,8 +238,8 @@ class BandSoldScanner:
                 direct_link.click()
                 if wait_for_view():
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ignored %s in _open_my_posts_page: %s", type(exc).__name__, exc)
         try:
             profile = page.get_by_role("button", name=re.compile(r"내 정보|프로필|내 메뉴"))
             if profile.count():
@@ -244,8 +247,8 @@ class BandSoldScanner:
                 page.get_by_role("link", name=re.compile(r"내가 쓴 글")).click()
                 if wait_for_view():
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ignored %s in _open_my_posts_page: %s", type(exc).__name__, exc)
         try:
             page.goto(MY_POSTS_URL)
             return wait_for_view()
