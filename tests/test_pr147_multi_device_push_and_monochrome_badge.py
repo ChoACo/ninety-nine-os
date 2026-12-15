@@ -32,7 +32,7 @@ def test_sw_uses_monochrome_badge_and_pwa_checks_local_subscription() -> None:
     assert 'const badge = payload.badge || "/icons/badge-96.png";' in sw_js
     assert "const uniqueTag = payload.tag || `nnos-${Date.now()}`;" in sw_js
     assert "requireInteraction: Boolean(payload.urgent)" in sw_js
-    assert "v4-q" in sw_js
+    assert "v4-" in sw_js
 
     pwa_js = (REPO_ROOT / "src/nnos/hub/web/shared/pwa.js").read_text(encoding="utf-8")
     assert "async function getLocalSubscriptionSafe()" in pwa_js

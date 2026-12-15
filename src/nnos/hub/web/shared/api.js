@@ -66,31 +66,53 @@ export function createHubClient(surface = "admin") {
 
   async function apiFetch(path, options = {}) {
     const tok = getToken();
+    const method = String(options.method || "GET").toUpperCase();
+    const maxRetries = method === "GET" ? 2 : 0;
     const headers = {
       Accept: "application/json",
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
       ...(options.headers || {}),
     };
-    const resp = await fetch(path, {
-      ...options,
-      headers,
-      cache: "no-store",
-    });
-    const text = await resp.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = { raw: text };
+    let lastErr = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        const resp = await fetch(path, {
+          ...options,
+          headers,
+          cache: "no-store",
+        });
+        const text = await resp.text();
+        let data = {};
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          data = { raw: text };
+        }
+        if (!resp.ok) {
+          if (
+            attempt < maxRetries &&
+            (resp.status === 502 || resp.status === 503 || resp.status === 504)
+          ) {
+            await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));
+            continue;
+          }
+          const err = new Error(data.error || `HTTP ${resp.status}`);
+          err.status = resp.status;
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxRetries && !err?.status) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));
+          continue;
+        }
+        throw err;
+      }
     }
-    if (!resp.ok) {
-      const err = new Error(data.error || `HTTP ${resp.status}`);
-      err.status = resp.status;
-      err.payload = data;
-      throw err;
-    }
-    return data;
+    throw lastErr || new Error("요청에 실패했습니다.");
   }
 
   function connectSse({ onStatus, onEvent } = {}) {

@@ -38,6 +38,14 @@ class _PayloadTooLargeError(ValueError):
     """Raised when an HTTP request body exceeds the endpoint byte cap."""
 
 
+class _RobustThreadingHTTPServer(ThreadingHTTPServer):
+    """High-backlog ThreadingHTTPServer to prevent 502/503 drops during parallel bursts."""
+
+    request_queue_size = 128
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class _AuthRateLimiter:
     """Thread-safe per-IP sliding-window rate limiter for failed Bearer auth attempts."""
 
@@ -389,9 +397,15 @@ class HubApiServer:
             def do_OPTIONS(self) -> None:  # noqa: N802
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
                 self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self._send_security_headers()
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
@@ -1275,8 +1289,7 @@ class HubApiServer:
                     with server_ref._sse_lock:
                         server_ref._active_sse_clients = max(0, server_ref._active_sse_clients - 1)
 
-        self._httpd = ThreadingHTTPServer((self._host, self._port), _Handler)
-        self._httpd.daemon_threads = True
+        self._httpd = _RobustThreadingHTTPServer((self._host, self._port), _Handler)
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             name="nnos-hub-http",
