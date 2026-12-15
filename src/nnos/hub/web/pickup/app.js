@@ -16,6 +16,7 @@ import {
   photoThumbUrl,
 } from "/shared/api.js";
 import { initBackNav } from "/shared/backnav.js";
+import { openQrScanner } from "/shared/qr_scanner.js";
 import { attachPullToRefresh, renderSkeletonCards } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
@@ -1137,6 +1138,16 @@ authForm?.addEventListener("submit", async (e) => {
   client.setToken(authTokenInput.value);
   authTokenInput.value = "";
   await bootstrap();
+});
+document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
+  openQrScanner({
+    toastHost,
+    onDetected: async (token) => {
+      client.setToken(token);
+      if (authTokenInput) authTokenInput.value = "";
+      await bootstrap();
+    },
+  });
 });
 
 initBackNav({ toastHost });

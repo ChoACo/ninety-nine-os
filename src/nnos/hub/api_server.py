@@ -595,6 +595,29 @@ class HubApiServer:
                     self._stream_sse(principal)
                     return
                 parts = [p for p in path.split("/") if p]
+                if path == "/api/hub/apk-qr":
+                    if not self._require_admin(principal):
+                        return
+                    qs = parse_qs(parsed.query)
+                    origin = str((qs.get("origin") or [""])[0] or "").strip().rstrip("/")
+                    if not origin or not origin.startswith(("http://", "https://")):
+                        host_hdr = str(self.headers.get("Host") or "").strip()
+                        proto = str(self.headers.get("X-Forwarded-Proto") or "https").strip()
+                        origin = f"{proto}://{host_hdr}" if host_hdr else server_ref.access_url
+                    apk_url = f"{origin}/download/99-os.apk"
+                    try:
+                        svg_bytes = render_qr_svg(apk_url)
+                    except RuntimeError as exc:
+                        self._send_json(501, {"error": str(exc)})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Content-Length", str(len(svg_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.end_headers()
+                    self.wfile.write(svg_bytes)
+                    return
                 if (
                     len(parts) == 5
                     and parts[:3] == ["api", "hub", "tokens"]
@@ -614,8 +637,8 @@ class HubApiServer:
                         if not info.get("active", True) or not info.get("token"):
                             self._send_json(400, {"error": "Token is inactive or empty"})
                             return
-                        full_url = f"{origin}{info['pairing_path']}"
-                        svg_bytes = render_qr_svg(full_url)
+                        raw_token = str(info["token"]).strip()
+                        svg_bytes = render_qr_svg(raw_token)
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                         return

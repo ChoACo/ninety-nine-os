@@ -17,6 +17,12 @@ if (!xml.includes("android.permission.POST_NOTIFICATIONS")) {
     '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n\n    <application',
   );
 }
+if (!xml.includes("android.permission.CAMERA")) {
+  xml = xml.replace(
+    "<application",
+    '    <uses-permission android:name="android.permission.CAMERA" />\n\n    <application',
+  );
+}
 if (!xml.includes("default_notification_channel_id")) {
   xml = xml.replace(
     "</application>",

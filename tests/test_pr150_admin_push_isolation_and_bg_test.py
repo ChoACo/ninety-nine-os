@@ -79,7 +79,7 @@ def test_pr150_frontend_pure_os_push_and_admin_target_option() -> None:
     assert "delay_seconds: delaySeconds" in pwa_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert "v4-t" in sw_js
+    assert "nnos-shell-v4-" in sw_js
     assert "nnos_push_received" not in sw_js
     assert "nnos_push_history_sync" in sw_js
 

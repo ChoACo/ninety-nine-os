@@ -5,8 +5,8 @@
  * - Lock-screen Web Push notifications & click-to-focus routing
  */
 
-const SHELL_CACHE = "nnos-shell-v4-t";
-const MEDIA_CACHE = "nnos-media-v4-t";
+const SHELL_CACHE = "nnos-shell-v4-u";
+const MEDIA_CACHE = "nnos-media-v4-u";
 const MAX_MEDIA_ENTRIES = 180;
 
 const SHELL_ASSETS = [
@@ -20,6 +20,7 @@ const SHELL_ASSETS = [
   "/shared/sheet.js",
   "/shared/gestures.js",
   "/shared/backnav.js",
+  "/shared/qr_scanner.js",
   "/admin/app.js",
   "/pickup/app.js",
   "/icons/admin-192.png",

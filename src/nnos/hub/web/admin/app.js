@@ -6,6 +6,7 @@
 
 import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
 import { initBackNav, popOverlay, pushOverlay } from "/shared/backnav.js";
+import { openQrScanner } from "/shared/qr_scanner.js";
 import { attachPullToRefresh } from "/shared/gestures.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
@@ -85,17 +86,20 @@ function closeAuth() {
   authOverlay.classList.remove("open");
 }
 
-function openQrModal({ tokenId, title, subtitle, pairingPath }) {
+function openQrModal({ tokenId, title, subtitle, rawToken = "", qrUrlOverride = "", displayValue = "", isApk = false }) {
   const origin = window.location.origin;
-  const fullUrl = `${origin}${pairingPath}`;
-  state.qrUrl = fullUrl;
+  const copyVal = isApk ? displayValue || `${origin}/download/99-os.apk` : rawToken || displayValue;
+  state.qrUrl = copyVal;
   qrModalTitle.textContent = title;
   qrModalSub.textContent = subtitle;
-  qrModalUrl.textContent = fullUrl;
-  const qrEndpoint = `/api/hub/tokens/${encodeURIComponent(tokenId)}/qr?origin=${encodeURIComponent(origin)}`;
+  qrModalUrl.textContent = isApk ? copyVal : "앱 로그인 화면 → [📷 QR코드 스캔하기]로 스캔하세요";
+  const qrEndpoint =
+    qrUrlOverride || `/api/hub/tokens/${encodeURIComponent(tokenId)}/qr?origin=${encodeURIComponent(origin)}`;
   qrModalImg.src = client.withTokenUrl(qrEndpoint);
+  const copyBtn = document.getElementById("qrCopyBtn");
+  if (copyBtn) copyBtn.textContent = isApk ? "다운로드 링크 복사" : "토큰 복사";
   if (qrShareBtn) {
-    qrShareBtn.style.display = typeof navigator.share === "function" ? "" : "none";
+    qrShareBtn.style.display = isApk && typeof navigator.share === "function" ? "" : "none";
   }
   qrModal.classList.add("open");
   pushOverlay("qr-modal", () => qrModal.classList.remove("open"));
@@ -1013,6 +1017,18 @@ async function renderSystemView() {
 
         <div class="kpi-tile" style="margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>📲 Android 전용 앱(.apk) 직접 다운로드 QR</strong>
+            <span class="chip ok">APK</span>
+          </div>
+          <div style="font-size:11px;color:rgb(var(--theme-muted));">폰 기본 카메라로 스캔하면 99 OS 안드로이드 앱(.apk)이 바로 다운로드됩니다.</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-emerald" id="openApkQrBtn">📱 앱 다운로드 QR 보기</button>
+            <button type="button" class="btn copy-tok-btn" data-url="${escapeHtml(origin + "/download/99-os.apk")}">다운로드 링크 복사</button>
+          </div>
+        </div>
+
+        <div class="kpi-tile" style="margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong>관리자 마스터 토큰 (전체 OS 제어)</strong>
             <span class="chip sky">ADMIN</span>
           </div>
@@ -1161,13 +1177,26 @@ async function renderSystemView() {
     void renderSystemView();
   });
 
+  document.getElementById("openApkQrBtn")?.addEventListener("click", () => {
+    openQrModal({
+      tokenId: "apk",
+      title: "📲 99 OS Android 앱 다운로드 QR",
+      subtitle: "폰 기본 카메라로 스캔하면 앱(.apk) 다운로드로 바로 연결됩니다.",
+      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(origin)}`,
+      displayValue: `${origin}/download/99-os.apk`,
+      isApk: true,
+    });
+  });
   host.querySelectorAll(".open-qr-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const tid = String(btn.dataset.id || "");
+      const matched = tokens.find((t) => String(t.token_id || "") === tid);
+      const rawTok = tid === "master" ? String(master.token || "") : String(matched?.token || "");
       openQrModal({
-        tokenId: btn.dataset.id,
+        tokenId: tid,
         title: btn.dataset.title,
-        subtitle: btn.dataset.sub,
-        pairingPath: btn.dataset.path,
+        subtitle: `${btn.dataset.sub} · 순수 토큰 전용 QR`,
+        rawToken: rawTok,
       });
     });
   });
@@ -1372,9 +1401,17 @@ authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);
   authTokenInput.value = "";
-  await initBackNav({ toastHost });
-attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
-bootstrap();
+  await bootstrap();
+});
+document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
+  openQrScanner({
+    toastHost,
+    onDetected: async (token) => {
+      client.setToken(token);
+      if (authTokenInput) authTokenInput.value = "";
+      await bootstrap();
+    },
+  });
 });
 
 initBackNav({ toastHost });
