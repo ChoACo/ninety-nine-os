@@ -628,10 +628,16 @@ class HubApiServer:
                     qs = parse_qs(parsed.query)
                     channel = str((qs.get("channel") or ["band"])[0] or "band")
                     period = str((qs.get("period") or ["7d"])[0] or "7d")
+                    target_date = str((qs.get("date") or [""])[0] or "").strip()
                     try:
                         self._send_json(
                             200,
-                            daemon.get_pickup_sold(store_id, channel=channel, period=period),
+                            daemon.get_pickup_sold(
+                                store_id,
+                                channel=channel,
+                                period=period,
+                                target_date=target_date,
+                            ),
                         )
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})

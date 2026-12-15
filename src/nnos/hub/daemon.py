@@ -642,6 +642,7 @@ class HeadlessHubDaemon:
         *,
         channel: str = "band",
         period: str = "7d",
+        target_date: str = "",
     ) -> dict[str, Any]:
         """Return sold items for mobile in-store pickup with photo URLs and buyer groups."""
         with self._lock:
@@ -653,6 +654,7 @@ class HeadlessHubDaemon:
             store_id=store_id,
             channel=channel,
             period=period,
+            target_date=target_date,
             captured_at=kst_now(),
         )
 

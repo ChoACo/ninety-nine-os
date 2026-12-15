@@ -1347,3 +1347,187 @@ html, body {
   flex-wrap: wrap;
   font-variant-numeric: tabular-nums;
 }
+
+/* PR-136: Pickup Date & Weekday Pill Strip */
+.date-strip-card {
+  background: rgb(var(--theme-card));
+  border: 1px solid rgb(var(--theme-line));
+  border-radius: 16px;
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}
+.date-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.date-strip-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  color: rgb(var(--theme-text));
+}
+.date-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.date-picker-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--theme-line));
+  background: rgb(var(--theme-surface));
+  color: rgb(var(--theme-text));
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.date-picker-label:hover {
+  border-color: var(--accent-sky, #0ea5e9);
+  transform: translateY(-1px);
+}
+.date-picker-label input[type="date"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+  width: 100%;
+  height: 100%;
+}
+.date-strip-track {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.date-strip-track::-webkit-scrollbar {
+  display: none;
+}
+.date-pill {
+  flex: 0 0 auto;
+  min-width: 66px;
+  padding: 8px 10px 7px;
+  border-radius: 14px;
+  border: 1px solid rgb(var(--theme-line));
+  background: rgb(var(--theme-surface));
+  color: rgb(var(--theme-text));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  scroll-snap-align: start;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+  user-select: none;
+}
+.date-pill:hover {
+  transform: translateY(-1px);
+  border-color: rgba(14, 165, 233, 0.55);
+  box-shadow: 0 4px 12px rgba(14, 165, 233, 0.12);
+}
+.date-pill:active {
+  transform: scale(0.97);
+}
+.date-pill.is-empty:not(.active) {
+  opacity: 0.52;
+}
+.date-pill-top {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 800;
+  color: rgb(var(--theme-muted));
+}
+.date-pill.is-sat .date-pill-top {
+  color: #0284c7;
+}
+.date-pill.is-sun .date-pill-top {
+  color: #e11d48;
+}
+.date-pill-today-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #10b981;
+  display: inline-block;
+}
+.date-pill-day {
+  font-size: 17px;
+  font-weight: 900;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.date-pill-month {
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0.72;
+  margin-right: 1px;
+}
+.date-pill-badge {
+  margin-top: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.date-pill-badge.pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+[data-theme="dark"] .date-pill-badge.pending {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+.date-pill-badge.done {
+  background: rgba(16, 185, 129, 0.16);
+  color: #047857;
+}
+[data-theme="dark"] .date-pill-badge.done {
+  background: rgba(16, 185, 129, 0.22);
+  color: #34d399;
+}
+.date-pill-badge.zero {
+  background: transparent;
+  color: rgb(var(--theme-muted));
+}
+.date-pill.active {
+  background: linear-gradient(135deg, #0ea5e9 0%, #10b981 100%);
+  border-color: transparent;
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(14, 165, 233, 0.28);
+}
+.date-pill.active .date-pill-top,
+.date-pill.active.is-sat .date-pill-top,
+.date-pill.active.is-sun .date-pill-top {
+  color: rgba(255, 255, 255, 0.92);
+}
+.date-pill.active .date-pill-today-dot {
+  background: #fef08a;
+}
+.date-pill.active .date-pill-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}

@@ -12,7 +12,7 @@ from nnos.domain.entities import kst_now
 from nnos.services.band_settlement_service import extract_winner_nickname
 
 VALID_PICKUP_CHANNELS = frozenset({"band", "bunjang"})
-VALID_PICKUP_PERIODS = frozenset({"today", "3d", "7d", "month"})
+VALID_PICKUP_PERIODS = frozenset({"today", "3d", "7d", "30d", "month"})
 
 _ENSURE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS mobile_pickup_marks (
@@ -37,6 +37,8 @@ def resolve_period_start_date(period: str, captured_at: datetime) -> str:
         return (today - timedelta(days=2)).isoformat()
     if norm == "7d":
         return (today - timedelta(days=6)).isoformat()
+    if norm == "30d":
+        return (today - timedelta(days=29)).isoformat()
     return today.replace(day=1).isoformat()
 
 
@@ -450,6 +452,7 @@ def list_sold_pickup_items(
     store_id: str,
     channel: str = "band",
     period: str = "7d",
+    target_date: str = "",
     captured_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Query sold items for mobile in-store pickup with photo URLs, buyer groups, and marks."""
@@ -457,16 +460,32 @@ def list_sold_pickup_items(
     if norm_channel not in VALID_PICKUP_CHANNELS:
         raise ValueError(f"Unsupported channel: {channel!r}")
     now = captured_at or kst_now()
-    start_date = resolve_period_start_date(period, now)
+    norm_target_date = str(target_date or "").strip()
+    if norm_target_date:
+        try:
+            norm_target_date = datetime.strptime(norm_target_date, "%Y-%m-%d").date().isoformat()
+        except ValueError as exc:
+            raise ValueError(f"Invalid target_date (expected YYYY-MM-DD): {target_date!r}") from exc
+        start_date = norm_target_date
+    else:
+        start_date = resolve_period_start_date(period, now)
 
     with db.read_connection() as conn:
         marks = _load_pickup_marks(conn, norm_channel)
         if norm_channel == "band":
             items = _query_band_sold_items(conn, store_id, start_date, marks)
+            if norm_target_date:
+                items = [
+                    it for it in items if str(it.get("sold_at") or "")[:10] == norm_target_date
+                ]
             ordered_items = _sort_pickup_items_desc(items)
             buyer_groups = _build_band_buyer_groups(ordered_items)
         else:
             items = _query_bunjang_sold_items(conn, store_id, start_date, marks)
+            if norm_target_date:
+                items = [
+                    it for it in items if str(it.get("sold_at") or "")[:10] == norm_target_date
+                ]
             ordered_items = _sort_pickup_items_desc(items)
             buyer_groups = []
 

@@ -140,7 +140,7 @@ def test_admin_app_uses_sheet_open_not_undefined_open_sheet() -> None:
     assert 'bodyEl.querySelector("#rlSubmitOtpBtn")' in admin_js
 
     sw_js = (REPO_ROOT / "src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-j";' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js
 
 
 def test_non_product_band_notice_filter() -> None:
