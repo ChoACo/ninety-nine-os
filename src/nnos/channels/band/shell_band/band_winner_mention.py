@@ -207,12 +207,135 @@ _COMMENT_NOISE_LINES: frozenset[str] = frozenset(
 )
 
 
+_DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none", re.IGNORECASE)
+
+
+def _strip_hidden_comment_nodes(root: Any) -> None:
+    """Remove screen-reader (.gSrOnly), avatar badge, and display:none elements before reading text."""
+    for sel in (
+        ".gSrOnly",
+        ".blind",
+        ".screen_out",
+        "._newProfileIcon",
+        '[data-viewname="DProfileImageView"]',
+        "script",
+        "style",
+        '[aria-hidden="true"]',
+    ):
+        for el in root.select(sel):
+            el.decompose()
+    for el in list(root.find_all(style=True)):
+        if _DISPLAY_NONE_RE.search(str(el.get("style") or "")):
+            el.decompose()
+
+
+def _extract_comment_from_container(
+    container: Any,
+    *,
+    seller_keys: set[str],
+    sequence: int,
+) -> RawBandComment | None:
+    lines = [
+        ln.strip()
+        for ln in container.get_text("\n", strip=True).splitlines()
+        if ln.strip()
+        and ln.strip() not in _COMMENT_NOISE_LINES
+        and not _RELATIVE_TIME_TAIL_RE.fullmatch(ln.strip())
+    ]
+    if len(lines) < 2:
+        return None
+    author = _ROLE_BADGE_PREFIX_RE.sub("", lines[0]).strip()
+    body = _RELATIVE_TIME_TAIL_RE.sub(" ", " ".join(lines[1:])).strip()
+    body = " ".join(body.split())
+    if not author or not body:
+        return None
+    return RawBandComment(
+        author=author,
+        body=body,
+        is_seller_account=author.casefold() in seller_keys,
+        sequence=sequence,
+    )
+
+
+def expand_all_card_comments(page: Any, card: Any, *, max_clicks: int = 10) -> int:
+    """Expand compact '-commentSimple' previews and '이전 댓글 더보기' buttons inside a feed card."""
+    clicks = 0
+    try:
+        needs_expand = (
+            card.locator(".cComment.-commentSimple").count() > 0
+            or card.locator('[data-viewname="DCommentListCollectionView"]').count() == 0
+        )
+    except Exception:
+        needs_expand = True
+
+    if needs_expand:
+        expanded = False
+        for label in ("댓글쓰기", "댓글 쓰기"):
+            try:
+                btns = card.get_by_role("button", name=label, exact=True)
+                for idx in range(btns.count()):
+                    btn = btns.nth(idx)
+                    if btn.is_visible() and btn.is_enabled():
+                        btn.click()
+                        clicks += 1
+                        expanded = True
+                        try:
+                            page.wait_for_timeout(650)
+                        except Exception:
+                            pass
+                        break
+                if expanded:
+                    break
+            except Exception:
+                continue
+        if not expanded:
+            try:
+                toggle = card.locator("button._commentToggleBtn, button._commentCountBtn")
+                if toggle.count() > 0 and toggle.first.is_visible():
+                    toggle.first.click()
+                    clicks += 1
+                    try:
+                        page.wait_for_timeout(650)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    more_selectors = (
+        'button:has-text("이전 댓글")',
+        'a:has-text("이전 댓글")',
+        'button:has-text("댓글 더보기")',
+        'button:has-text("댓글 모두 보기")',
+        "button._moreCommentBtn",
+        "._btnMoreComment",
+    )
+    for _ in range(max_clicks):
+        clicked_more = False
+        for sel in more_selectors:
+            try:
+                loc = card.locator(sel)
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click()
+                    clicks += 1
+                    clicked_more = True
+                    try:
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    break
+            except Exception:
+                continue
+        if not clicked_more:
+            break
+    return clicks
+
+
 def parse_comments_from_comment_view_html(
     html: str,
     *,
     seller_identities: Sequence[str] = (),
 ) -> list[RawBandComment]:
-    """Time-anchored BeautifulSoup comment extractor resilient to BAND main-feed DOM changes."""
+    """DCommentView-first & time-anchored BeautifulSoup comment extractor for BAND main-feed DOM."""
     from bs4 import BeautifulSoup, Tag
 
     if not html:
@@ -223,13 +346,29 @@ def parse_comments_from_comment_view_html(
         or soup.select_one('[data-viewname="DPostCommentMainView"]')
         or soup
     )
+    _strip_hidden_comment_nodes(root)
     seller_keys = {
         str(identity or "").strip().casefold()
         for identity in seller_identities
         if str(identity or "").strip()
     }
 
-    # Find every leaf time element ('12분 전', '방금', '<time>', etc.) inside the comment list.
+    # Primary: explicit BAND comment view containers ([data-viewname="DCommentView"]).
+    comment_views = root.select('[data-viewname="DCommentView"]')
+    if comment_views:
+        comments: list[RawBandComment] = []
+        for view in comment_views:
+            parsed = _extract_comment_from_container(
+                view,
+                seller_keys=seller_keys,
+                sequence=len(comments),
+            )
+            if parsed is not None:
+                comments.append(parsed)
+        if comments:
+            return comments
+
+    # Fallback: locate every leaf relative-time node ('12분 전', '방금', '<time>', etc.).
     time_nodes: list[Tag] = []
     for node in root.find_all(["time", "span", "em", "p", "a", "div"]):
         if not isinstance(node, Tag):
@@ -240,7 +379,6 @@ def parse_comments_from_comment_view_html(
         if not txt or len(txt) > 32:
             continue
         if _RELATIVE_TIME_TAIL_RE.fullmatch(txt):
-            # Ensure it's a leaf-most node matching the timestamp.
             child_match = any(
                 isinstance(ch, Tag)
                 and _RELATIVE_TIME_TAIL_RE.fullmatch(" ".join(ch.get_text(" ", strip=True).split()))
@@ -249,10 +387,9 @@ def parse_comments_from_comment_view_html(
             if not child_match:
                 time_nodes.append(node)
 
-    comments: list[RawBandComment] = []
+    comments = []
     seen_containers: set[int] = set()
     for tnode in time_nodes:
-        # Walk up to the largest ancestor that still contains only ONE timestamp (1 comment item).
         cur = tnode.parent
         best: Tag | None = None
         for _ in range(7):
@@ -277,28 +414,13 @@ def parse_comments_from_comment_view_html(
         if best is None or id(best) in seen_containers:
             continue
         seen_containers.add(id(best))
-        lines = [
-            ln.strip()
-            for ln in best.get_text("\n", strip=True).splitlines()
-            if ln.strip()
-            and ln.strip() not in _COMMENT_NOISE_LINES
-            and not _RELATIVE_TIME_TAIL_RE.fullmatch(ln.strip())
-        ]
-        if len(lines) < 2:
-            continue
-        author = _ROLE_BADGE_PREFIX_RE.sub("", lines[0]).strip()
-        body = _RELATIVE_TIME_TAIL_RE.sub(" ", " ".join(lines[1:])).strip()
-        body = " ".join(body.split())
-        if not author or not body:
-            continue
-        comments.append(
-            RawBandComment(
-                author=author,
-                body=body,
-                is_seller_account=author.casefold() in seller_keys,
-                sequence=len(comments),
-            )
+        parsed = _extract_comment_from_container(
+            best,
+            seller_keys=seller_keys,
+            sequence=len(comments),
         )
+        if parsed is not None:
+            comments.append(parsed)
     return comments
 
 
@@ -331,17 +453,15 @@ def extract_live_winner_from_scope(
             except Exception:
                 html = ""
 
-    comments = BandBidParser.extract_comments_from_expanded_card_html(
+    comments = parse_comments_from_comment_view_html(
         html,
         seller_identities=seller_identities,
     )
-    if not comments or all(not str(c.author or "").strip() for c in comments):
-        parsed = parse_comments_from_comment_view_html(
+    if not comments:
+        comments = BandBidParser.extract_comments_from_expanded_card_html(
             html,
             seller_identities=seller_identities,
         )
-        if parsed:
-            comments = parsed
 
     result = resolve_live_damine_winner(
         comments,
@@ -835,6 +955,7 @@ __all__ = [
     "WinnerMentionTarget",
     "assert_damine_leader_scope",
     "build_winner_mention_targets",
+    "expand_all_card_comments",
     "extract_live_winner_from_post_page",
     "extract_live_winner_from_scope",
     "format_bid_amount_token",

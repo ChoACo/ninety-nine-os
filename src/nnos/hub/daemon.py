@@ -1637,6 +1637,7 @@ class HeadlessHubDaemon:
             DAMINE_MAIN_FEED_URL,
             WinnerMentionTarget,
             assert_damine_leader_scope,
+            expand_all_card_comments,
             extract_live_winner_from_scope,
             post_winner_mention_comment,
             post_winner_mention_in_card,
@@ -1762,21 +1763,8 @@ class HeadlessHubDaemon:
                             "diagnostics": feed_diag,
                         }
 
-                    # Expand comments inside the matched card if a toggle button is collapsed.
-                    try:
-                        toggle = card.locator(
-                            'button._commentToggleBtn, button._commentCountBtn'
-                        )
-                        if (
-                            toggle.count() > 0
-                            and card.locator(
-                                '[data-viewname="DCommentListCollectionView"]'
-                            ).count() == 0
-                        ):
-                            toggle.first.click()
-                            page.wait_for_timeout(600)
-                    except Exception:
-                        pass
+                    # Expand compact comment previews and load-more buttons before parsing.
+                    expand_all_card_comments(page, card)
 
                     if not nick or price <= 0:
                         live_winner = extract_live_winner_from_scope(

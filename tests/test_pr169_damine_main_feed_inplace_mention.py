@@ -108,3 +108,73 @@ def test_parse_comments_from_comment_view_html_time_anchored() -> None:
     assert winner["buyer_nickname"] == "다미네_2 ~ 문의X"
     assert winner["winning_price_krw"] == 6_000
     assert winner["amount_token"] == "6"
+
+
+def test_parse_comments_strips_gSrOnly_and_display_none_from_live_band_dom():
+    from nnos.channels.band.shell_band.band_winner_mention import (
+        parse_comments_from_comment_view_html,
+        resolve_live_damine_winner,
+    )
+
+    live_html = """
+    <div data-viewname="DCommentListCollectionView" class="sCommentList">
+      <div data-viewname="DCommentLayoutView" class="cComment -commentSimple">
+        <div data-viewname="DCommentView">
+          <div class="itemWrap">
+            <div class="writeInfo">
+              <a data-viewname="DProfileImageView" href="#">
+                <span class="profileInner"><span class="gSrOnly">공동리더</span></span>
+                <span class="gNewIcon _newProfileIcon" style="display: none;">
+                  <span class="gSrOnly">프로필 업데이트한 멤버</span>
+                </span>
+              </a>
+              <button type="button">다미네_업로드_전용(문의X)</button>
+            </div>
+            <p class="txt">5</p>
+            <time>1시간 전</time>
+          </div>
+        </div>
+        <div data-viewname="DCommentView">
+          <div class="itemWrap">
+            <div class="writeInfo">
+              <a data-viewname="DProfileImageView" href="#">
+                <span class="profileInner"><span class="gSrOnly">공동리더</span></span>
+                <span class="gNewIcon _newProfileIcon" style="display: none;">
+                  <span class="gSrOnly">프로필 업데이트한 멤버</span>
+                </span>
+              </a>
+              <button type="button">다미네_2 ~ 문의X</button>
+            </div>
+            <p class="txt">6</p>
+            <time>12분 전</time>
+          </div>
+        </div>
+        <div data-viewname="DCommentView">
+          <div class="itemWrap">
+            <div class="writeInfo">
+              <a data-viewname="DProfileImageView" href="#">
+                <span class="profileInner"><span class="gSrOnly">공동리더</span></span>
+                <span class="gNewIcon _newProfileIcon" style="display: none;">
+                  <span class="gSrOnly">프로필 업데이트한 멤버</span>
+                </span>
+              </a>
+              <button type="button">다미네_업로드_전용(문의X)</button>
+            </div>
+            <p class="txt">6</p>
+            <time>12분 전</time>
+          </div>
+        </div>
+      </div>
+    </div>
+    """
+    comments = parse_comments_from_comment_view_html(live_html)
+    assert [(c.author, c.body) for c in comments] == [
+        ("다미네_업로드_전용(문의X)", "5"),
+        ("다미네_2 ~ 문의X", "6"),
+        ("다미네_업로드_전용(문의X)", "6"),
+    ]
+    winner = resolve_live_damine_winner(comments, allow_seller_bids=True)
+    assert winner["has_winner"] is True
+    assert winner["buyer_nickname"] == "다미네_2 ~ 문의X"
+    assert winner["winning_price_krw"] == 6000
+    assert winner["amount_token"] == "6"
