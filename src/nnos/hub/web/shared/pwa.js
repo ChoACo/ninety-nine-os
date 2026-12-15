@@ -22,25 +22,54 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   let deferredInstallPrompt = null;
   let swReg = null;
   const history = [];
+  const isCapacitorNative = () =>
+    Boolean(window.Capacitor?.isNativePlatform && window.Capacitor.isNativePlatform());
+  const getNativePushPlugin = () => window.Capacitor?.Plugins?.PushNotifications || null;
 
-  // 1. Register Service Worker
+  // 1. Register Service Worker (web browsers only; unregister stale SW inside Capacitor native APK to prevent Web Push conflict)
   if ("serviceWorker" in navigator) {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (hadController && toastHost) {
-        showToast(toastHost, "새 버전이 적용되었습니다.", {
-          durationMs: 8000,
-          actionLabel: "지금 새로고침",
-          onAction: () => window.location.reload(),
-        });
+    if (isCapacitorNative()) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+    } else {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (hadController && toastHost) {
+          showToast(toastHost, "새 버전이 적용되었습니다.", {
+            durationMs: 8000,
+            actionLabel: "지금 새로고침",
+            onAction: () => window.location.reload(),
+          });
+        }
+      });
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then((reg) => {
+          swReg = reg;
+        })
+        .catch(() => {});
+    }
+  }
+
+  // Bind Android hardware back button once inside Capacitor native APK
+  if (isCapacitorNative() && window.Capacitor?.Plugins?.App) {
+    window.Capacitor.Plugins.App.addListener?.("backButton", ({ canGoBack }) => {
+      const openOverlay = document.querySelector(".auth-overlay.open, #nnosQrScannerModal, #nnosPushOnboardModal");
+      if (openOverlay) {
+        const closeBtn = openOverlay.querySelector("#notifCloseBtn, #qrCloseBtn, #qrScanCloseBtn, #pushOnboardDenyBtn");
+        if (closeBtn) {
+          closeBtn.click();
+          return;
+        }
+      }
+      if (canGoBack) {
+        window.history.back();
+      } else {
+        window.Capacitor.Plugins.App.minimizeApp?.();
       }
     });
-    navigator.serviceWorker
-      .register("/sw.js", { scope: "/" })
-      .then((reg) => {
-        swReg = reg;
-      })
-      .catch(() => {});
   }
 
   // 2. Capture Android install prompt
@@ -98,10 +127,36 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const pushInlineHint = modal.querySelector("#pushInlineHint");
   const prefsBox = modal.querySelector("#notifPrefsBox");
   let localEndpoint = "";
-  const isCapacitorNative = () =>
-    Boolean(window.Capacitor?.isNativePlatform && window.Capacitor.isNativePlatform());
-  const getNativePushPlugin = () => window.Capacitor?.Plugins?.PushNotifications || null;
+  let pendingNativeFcmToken = "";
+  let nativeDisabledByUser = false;
   let nativeListenersBound = false;
+
+  async function registerNativeFcmTokenWithServer(fcmToken) {
+    const clean = String(fcmToken || "").trim();
+    if (!clean) return false;
+    pendingNativeFcmToken = clean;
+    if (!client.getToken || !client.getToken()) {
+      return false;
+    }
+    try {
+      await client.apiFetch("/api/push/subscribe-native", {
+        method: "POST",
+        body: JSON.stringify({
+          fcm_token: clean,
+          platform: "android",
+          device_label: "Android 99 앱",
+        }),
+      });
+      localEndpoint = `fcm://${clean}`;
+      nativeDisabledByUser = false;
+      setPromptChoice("allowed");
+      setPushHint("");
+      return true;
+    } catch (err) {
+      setPushHint(`네이티브 푸시 서버 등록 실패: ${err?.message || err}`, true);
+      return false;
+    }
+  }
 
   async function ensureNativePushChannelAndListeners() {
     const plugin = getNativePushPlugin();
@@ -124,21 +179,11 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     plugin.addListener?.("registration", async (tok) => {
       const fcmToken = String(tok?.value || "").trim();
       if (!fcmToken) return;
-      localEndpoint = `fcm://${fcmToken}`;
-      try {
-        await client.apiFetch("/api/push/subscribe-native", {
-          method: "POST",
-          body: JSON.stringify({
-            fcm_token: fcmToken,
-            platform: "android",
-            device_label: "Android 99 앱",
-          }),
-        });
-        setPromptChoice("allowed");
-        setPushHint("");
+      pendingNativeFcmToken = fcmToken;
+      if (nativeDisabledByUser) return;
+      const ok = await registerNativeFcmTokenWithServer(fcmToken);
+      if (ok) {
         await refreshPushAndPrefs();
-      } catch (err) {
-        setPushHint(`네이티브 푸시 서버 등록 실패: ${err?.message || err}`, true);
       }
     });
     plugin.addListener?.("registrationError", (err) => {
@@ -341,8 +386,8 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       serverHistory = Array.isArray(histRes.items) ? histRes.items : [];
       updateUnreadBadge(histRes.unread_count || 0);
       renderHistory();
+      const subs = Array.isArray(subRes.items) ? subRes.items : [];
       if (pushDevicesList) {
-        const subs = Array.isArray(subRes.items) ? subRes.items : [];
         if (!subs.length) {
           pushDevicesList.innerHTML = `<span style="color:rgb(var(--theme-muted));">등록된 푸시 기기가 없습니다.</span>`;
         } else {
@@ -353,24 +398,31 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
                   <div style="font-weight:700;">${escapeHtml(s.device_label || s.role)}${localEndpoint && s.endpoint_suffix && localEndpoint.endsWith(s.endpoint_suffix) ? ' <span class="chip ok" style="font-size:9px;padding:1px 5px;">현재 기기</span>' : ""}</div>
                   <div style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:10px;">${escapeHtml(s.host || "")} · ${escapeHtml(String(s.updated_at || "").slice(5, 16).replace("T", " "))}</div>
                 </div>
-                <button type="button" class="btn remove-sub-btn" data-id="${escapeHtml(s.endpoint_id)}" style="padding:3px 8px;font-size:11px;">해제</button>
+                <button type="button" class="btn remove-sub-btn" data-id="${escapeHtml(s.endpoint_id)}" data-suffix="${escapeHtml(s.endpoint_suffix || "")}" style="padding:3px 8px;font-size:11px;">해제</button>
               </div>`,
             )
             .join("");
           pushDevicesList.querySelectorAll(".remove-sub-btn").forEach((btn) => {
             btn.addEventListener("click", async () => {
+              const suf = btn.dataset.suffix || "";
               await client.apiFetch("/api/push/subscriptions/remove", {
                 method: "POST",
                 body: JSON.stringify({ endpoint_id: btn.dataset.id }),
               });
+              if (localEndpoint && suf && localEndpoint.endsWith(suf)) {
+                localEndpoint = "";
+                if (isCapacitorNative()) nativeDisabledByUser = true;
+              }
               showToast(toastHost, "선택한 기기의 푸시 구독을 해제했습니다.");
               await refreshPushAndPrefs();
             });
           });
         }
       }
+      return subs;
     } catch {
       renderHistory();
+      return [];
     }
   }
 
@@ -391,18 +443,26 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
 
   async function refreshPushAndPrefs() {
     renderInstallGuidance();
-    void refreshHistoryAndDevices();
     try {
-      const data = await client.apiFetch("/api/push/preferences");
+      const nativeMode = isCapacitorNative() && Boolean(getNativePushPlugin());
+      let perm = "unsupported";
+      if (nativeMode) {
+        const st = await getNativePushPlugin()?.checkPermissions?.().catch(() => null);
+        perm = st?.receive === "granted" ? "granted" : st?.receive === "denied" ? "denied" : "prompt";
+        if (perm === "granted" && !localEndpoint && pendingNativeFcmToken && !nativeDisabledByUser) {
+          await registerNativeFcmTokenWithServer(pendingNativeFcmToken);
+        }
+      } else if (typeof Notification !== "undefined") {
+        perm = Notification.permission;
+      }
+
+      const [data, subs] = await Promise.all([
+        client.apiFetch("/api/push/preferences"),
+        refreshHistoryAndDevices(),
+      ]);
       const prefs = data.preferences || {};
       const metas = data.categories_meta || [];
-      const subCount = Number(data.subscription_count || 0);
-      const nativeMode = isCapacitorNative() && Boolean(getNativePushPlugin());
-      const perm = nativeMode
-        ? "granted"
-        : typeof Notification !== "undefined"
-          ? Notification.permission
-          : "unsupported";
+      const subCount = Number(data.subscription_count || subs.length || 0);
       const hasPush = nativeMode || ("PushManager" in window && "serviceWorker" in navigator);
       const localSub = nativeMode
         ? localEndpoint
@@ -411,7 +471,12 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         : hasPush
           ? await getLocalSubscriptionSafe()
           : null;
-      const thisDeviceActive = Boolean(localSub && perm === "granted");
+      const isRegisteredOnServer = Boolean(
+        localEndpoint &&
+          Array.isArray(subs) &&
+          subs.some((s) => s.endpoint_suffix && localEndpoint.endsWith(s.endpoint_suffix)),
+      );
+      const thisDeviceActive = Boolean(localSub && perm === "granted" && isRegisteredOnServer);
 
       if (!hasPush) {
         pushStatusChip.textContent = "미지원 브라우저";
@@ -424,7 +489,12 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         pushStatusChip.className = "chip err";
         pushEnableBtn.style.display = "";
         pushDisableBtn.style.display = "none";
-        setPushHint("이 폰의 알림 권한이 차단되어 있습니다. 크롬 주소창 왼쪽 자물쇠/설정 → 권한 → 알림 허용 후 다시 누르세요.", true);
+        setPushHint(
+          nativeMode
+            ? "안드로이드 알림 권한이 차단되어 있습니다. 폰 설정 → 애플리케이션 → 99 OS → 알림 허용 후 다시 누르세요."
+            : "이 폰의 알림 권한이 차단되어 있습니다. 크롬 주소창 왼쪽 자물쇠/설정 → 권한 → 알림 허용 후 다시 누르세요.",
+          true,
+        );
       } else if (thisDeviceActive && subCount > 0) {
         pushStatusChip.textContent = `이 기기 활성 (총 ${subCount}대)`;
         pushStatusChip.className = "chip ok";
@@ -436,7 +506,11 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         pushStatusChip.className = "chip warn";
         pushEnableBtn.style.display = "";
         pushDisableBtn.style.display = "none";
-        setPushHint("같은 토큰의 다른 폰만 등록되어 있습니다. 이 폰에서도 [🔔 푸시 켜기]를 눌러 추가 등록하세요.");
+        setPushHint(
+          nativeMode
+            ? "기존 웹 브라우저 등 다른 기기만 등록되어 있습니다. [🔔 푸시 켜기]를 눌러 이 안드로이드 앱을 등록하세요."
+            : "같은 토큰의 다른 폰만 등록되어 있습니다. 이 폰에서도 [🔔 푸시 켜기]를 눌러 추가 등록하세요.",
+        );
       } else {
         pushStatusChip.textContent = "꺼짐";
         pushStatusChip.className = "chip";
@@ -514,36 +588,24 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     if (pushEnableBtn) pushEnableBtn.disabled = true;
     setPushHint("이 기기의 푸시 알림을 등록하는 중...");
     try {
-      if (isCapacitorNative() && window.Capacitor?.Plugins?.App) {
-    window.Capacitor.Plugins.App.addListener?.("backButton", ({ canGoBack }) => {
-      const openOverlay = document.querySelector(".auth-overlay.open, #nnosQrScannerModal, #nnosPushOnboardModal");
-      if (openOverlay) {
-        const closeBtn = openOverlay.querySelector("#notifCloseBtn, #qrCloseBtn, #qrScanCloseBtn, #pushOnboardDenyBtn");
-        if (closeBtn) {
-          closeBtn.click();
-          return;
-        }
-      }
-      if (canGoBack) {
-        window.history.back();
-      } else {
-        window.Capacitor.Plugins.App.minimizeApp?.();
-      }
-    });
-  }
-
-  if (isCapacitorNative() && getNativePushPlugin()) {
+      if (isCapacitorNative() && getNativePushPlugin()) {
+        nativeDisabledByUser = false;
         const plugin = await ensureNativePushChannelAndListeners();
         const permRes = await plugin.requestPermissions();
         if (permRes?.receive !== "granted") {
           const msg = "안드로이드 알림 권한이 허용되지 않았습니다. 폰 설정에서 99 OS 앱 알림을 켜주세요.";
           setPushHint(msg, true);
           showToast(toastHost, msg, { durationMs: 5500 });
+          await refreshPushAndPrefs();
           return false;
+        }
+        if (pendingNativeFcmToken) {
+          await registerNativeFcmTokenWithServer(pendingNativeFcmToken);
         }
         await plugin.register();
         setPromptChoice("allowed");
         showToast(toastHost, "안드로이드 네이티브 팝업 알림을 등록했습니다.");
+        await refreshPushAndPrefs();
         return true;
       }
       if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
@@ -634,14 +696,24 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   async function maybeShowPushOnboardingPopup() {
     if (getPromptChoice()) return;
     if (!client.getToken || !client.getToken()) return;
-    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
-      return;
-    }
-    if (Notification.permission === "denied") return;
-    const localSub = await getLocalSubscriptionSafe();
-    if (localSub && Notification.permission === "granted") {
-      setPromptChoice("allowed");
-      return;
+    const nativeMode = isCapacitorNative() && Boolean(getNativePushPlugin());
+    if (nativeMode) {
+      const st = await getNativePushPlugin()?.checkPermissions?.().catch(() => null);
+      if (st?.receive === "denied") return;
+      if (st?.receive === "granted" && localEndpoint) {
+        setPromptChoice("allowed");
+        return;
+      }
+    } else {
+      if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+        return;
+      }
+      if (Notification.permission === "denied") return;
+      const localSub = await getLocalSubscriptionSafe();
+      if (localSub && Notification.permission === "granted") {
+        setPromptChoice("allowed");
+        return;
+      }
     }
     if (document.getElementById("nnosPushOnboardModal")) return;
     const onboard = document.createElement("div");
@@ -699,6 +771,19 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
 
   pushDisableBtn?.addEventListener("click", async () => {
     try {
+      if (isCapacitorNative()) {
+        if (localEndpoint) {
+          await client.apiFetch("/api/push/unsubscribe", {
+            method: "POST",
+            body: JSON.stringify({ endpoint: localEndpoint }),
+          });
+        }
+        localEndpoint = "";
+        nativeDisabledByUser = true;
+        showToast(toastHost, "이 기기의 안드로이드 푸시 알림을 해제했습니다.");
+        await refreshPushAndPrefs();
+        return;
+      }
       const reg = swReg || (await navigator.serviceWorker.ready);
       const sub = await reg.pushManager.getSubscription();
       if (sub) {
@@ -708,6 +793,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         });
         await sub.unsubscribe();
       }
+      localEndpoint = "";
       showToast(toastHost, "백그라운드 푸시를 해제했습니다.");
       await refreshPushAndPrefs();
     } catch (err) {
