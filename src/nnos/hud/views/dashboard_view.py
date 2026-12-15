@@ -325,7 +325,7 @@ class DashboardView(QWidget):
         daily_layout.setSpacing(6)
         daily_header = QHBoxLayout()
         daily_header.addWidget(
-            style_section_title(QLabel("📅 날짜별 플랫폼별 판매 · 실매출 (14일)"))
+            style_section_title(QLabel("📅 날짜별 플랫폼별 판매 · 실매출 (이번 달)"))
         )
         daily_header.addStretch(1)
         self.daily_sales_summary = style_caption(QLabel("합계 0건 · ₩0"))
@@ -729,7 +729,7 @@ class DashboardView(QWidget):
                 self.daily_sales_table.setItem(row_idx, col_idx, cell)
         other_suffix = f" · 당근/기타 ₩{total_ot_rev:,}" if total_ot_rev > 0 else ""
         self.daily_sales_summary.setText(
-            f"14일 {total_cnt:,}건 · ₩{total_rev:,} "
+            f"이번 달 {total_cnt:,}건 · ₩{total_rev:,} "
             f"(번장 ₩{total_bj_rev:,} · 밴드 ₩{total_bd_rev:,}{other_suffix})"
         )
 

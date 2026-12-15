@@ -37,6 +37,7 @@ from nnos.ledger.dashboard_telemetry_repo import (
 from nnos.ledger.hub_sync_repo import (
     backfill_band_ledger_photos_from_market_posts,
     cleanup_ghost_bunjang_sold_skus,
+    deduplicate_historical_sale_records,
     read_sync_delta,
     register_synced_media,
     upsert_sku_from_workstation,
@@ -160,6 +161,9 @@ class HeadlessHubDaemon:
         for _sid, _rt in self._runtimes.items():
             try:
                 _cleaned = cleanup_ghost_bunjang_sold_skus(_rt.db)
+                _deduped = deduplicate_historical_sale_records(_rt.db)
+                if _deduped > 0:
+                    logger.info('Deduplicated %d historical_sale_records for %s', _deduped, _sid)
                 if _cleaned > 0:
                     logger.info("Migrated %d ghost BUNJANG_SYNC SKUs for %s", _cleaned, _sid)
                 _restored = backfill_band_ledger_photos_from_market_posts(_rt.db)
@@ -539,7 +543,7 @@ class HeadlessHubDaemon:
         today_str = now.date().isoformat()
         with runtime.db.read_connection() as conn:
             bj, bd = read_platform_status_snapshots(conn, now)
-            daily = read_daily_platform_sales(conn, now, days=14)
+            daily = read_daily_platform_sales(conn, now, days=now.day)
             other_cnt, other_rev = read_other_channel_month_sales(conn, today_str)
             ops_health = read_ops_health_summary(conn, today_str)
 

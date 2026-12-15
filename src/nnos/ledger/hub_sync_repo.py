@@ -612,7 +612,16 @@ def cleanup_ghost_bunjang_sold_skus(db: Any) -> int:
                 )
                 ext_id = f"ghost-pid-{pid or sku_id}"
                 rec_id = f"bj-hist-{pid or sku_id}"[:64]
-                if price_krw > 0:
+                already_in_hist = (
+                    bool(pid)
+                    and conn.execute(
+                        "SELECT 1 FROM historical_sale_records "
+                        "WHERE UPPER(channel_code) = 'BUNJANG' AND remote_listing_id = ? LIMIT 1;",
+                        (pid,),
+                    ).fetchone()
+                    is not None
+                )
+                if price_krw > 0 and not already_in_hist:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO historical_sale_records (
@@ -716,6 +725,47 @@ def backfill_band_ledger_photos_from_market_posts(db: Any) -> int:
     return updated
 
 
+
+
+def deduplicate_historical_sale_records(db: Any) -> int:
+    """Remove duplicate historical_sale_records sharing (channel_code, remote_listing_id)."""
+    removed = 0
+    try:
+        with db.write_transaction() as conn:
+            dup_groups = conn.execute(
+                """
+                SELECT UPPER(channel_code) AS ch, remote_listing_id
+                FROM historical_sale_records
+                WHERE COALESCE(remote_listing_id, '') != ''
+                GROUP BY UPPER(channel_code), remote_listing_id
+                HAVING COUNT(*) > 1;
+                """
+            ).fetchall()
+            for grp in dup_groups:
+                ch = str(grp["ch"])
+                pid = str(grp["remote_listing_id"])
+                rows = conn.execute(
+                    """
+                    SELECT record_id, source
+                    FROM historical_sale_records
+                    WHERE UPPER(channel_code) = ? AND remote_listing_id = ?
+                    ORDER BY CASE WHEN UPPER(COALESCE(source, '')) = 'BUNJANG_SYNC_MIGRATED'
+                                  THEN 1 ELSE 0 END ASC,
+                             rowid ASC;
+                    """,
+                    (ch, pid),
+                ).fetchall()
+                for extra in rows[1:]:
+                    conn.execute(
+                        "DELETE FROM historical_sale_records WHERE record_id = ?;",
+                        (str(extra["record_id"]),),
+                    )
+                    removed += 1
+    except Exception:
+        return removed
+    return removed
+
+
 __all__ = [
     "apply_sync_delta",
     "read_local_outbound_changes",
@@ -723,5 +773,6 @@ __all__ = [
     "register_synced_media",
     "backfill_band_ledger_photos_from_market_posts",
     "cleanup_ghost_bunjang_sold_skus",
+    "deduplicate_historical_sale_records",
     "upsert_sku_from_workstation",
 ]

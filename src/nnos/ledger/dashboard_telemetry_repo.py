@@ -332,12 +332,19 @@ def read_daily_platform_sales(
             WHERE UPPER(channel_code) != 'BAND'
               AND date(substr(sold_at, 1, 10)) >= date(?, ?)
             UNION ALL
-            SELECT substr(sold_at, 1, 10) AS sale_date,
-                   UPPER(channel_code) AS ch,
-                   sold_price_krw AS price_krw
-            FROM historical_sale_records
-            WHERE UPPER(channel_code) != 'BAND'
-              AND date(substr(sold_at, 1, 10)) >= date(?, ?)
+            SELECT substr(h.sold_at, 1, 10) AS sale_date,
+                   UPPER(h.channel_code) AS ch,
+                   h.sold_price_krw AS price_krw
+            FROM historical_sale_records AS h
+            WHERE UPPER(h.channel_code) != 'BAND'
+              AND date(substr(h.sold_at, 1, 10)) >= date(?, ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_listings AS cl
+                  JOIN sale_outcomes AS so ON so.sku_id = cl.sku_id
+                  WHERE LOWER(cl.channel_code) = LOWER(h.channel_code)
+                    AND COALESCE(h.remote_listing_id, '') != ''
+                    AND cl.remote_listing_id = h.remote_listing_id
+              )
         )
         SELECT sale_date, ch, COUNT(*) AS cnt, COALESCE(SUM(price_krw), 0) AS rev
         FROM all_non_band

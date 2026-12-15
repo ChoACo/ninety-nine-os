@@ -275,7 +275,9 @@ class MissionControlReadRepository:
                 "FROM market_warehouse_listings;"
             ).fetchone()
             bunjang_status, band_status = read_platform_status_snapshots(conn, captured_at)
-            daily_platform_sales = read_daily_platform_sales(conn, captured_at, days=14)
+            daily_platform_sales = read_daily_platform_sales(
+                conn, captured_at, days=captured_at.day
+            )
             other_month_cnt, other_month_rev = read_other_channel_month_sales(
                 conn, captured_at.date().isoformat()
             )

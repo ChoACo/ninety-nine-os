@@ -125,6 +125,26 @@ class BandRemoteLoginManager:
             return ""
 
     @staticmethod
+    def _try_click_qr_create_button(page: Any) -> bool:
+        """Click Naver's green 'QR 코드 만들기' button if shown on the QR login screen."""
+        for sel in (
+            "button:has-text('QR 코드 만들기')",
+            "a:has-text('QR 코드 만들기')",
+            "button:has-text('QR코드 만들기')",
+            "a:has-text('QR코드 만들기')",
+            "button#qrcode_create",
+        ):
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible(timeout=500):
+                    loc.click(timeout=1500)
+                    page.wait_for_timeout(1000)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
     def _ensure_naver_tab(page: Any, norm_mode: str) -> None:
         selectors = (
             (
@@ -152,7 +172,9 @@ class BandRemoteLoginManager:
                 tab = page.locator(sel).first
                 if tab.count() > 0 and tab.is_visible(timeout=500):
                     tab.click(timeout=1500)
-                    page.wait_for_timeout(600)
+                    page.wait_for_timeout(700)
+                    if norm_mode == "qr":
+                        BandRemoteLoginManager._try_click_qr_create_button(page)
                     return
             except Exception:
                 continue
@@ -339,6 +361,8 @@ class BandRemoteLoginManager:
                 page.wait_for_timeout(1000)
 
             self._ensure_naver_tab(page, norm_mode)
+            if norm_mode == "qr":
+                self._try_click_qr_create_button(page)
             page.wait_for_timeout(600)
             qr_number = self._extract_qr_confirm_number(page) if norm_mode == "qr" else ""
             return {
@@ -428,6 +452,7 @@ class BandRemoteLoginManager:
                 page.wait_for_timeout(800)
                 self._try_auto_register_device(page)
                 self._try_click_naver_on_band_auth(page)
+                self._try_click_qr_create_button(page)
                 if _is_band_logged_in_page(page):
                     break
 

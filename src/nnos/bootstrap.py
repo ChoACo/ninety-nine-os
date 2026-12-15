@@ -564,9 +564,11 @@ def build_runtime(
         from nnos.ledger.hub_sync_repo import (
             backfill_band_ledger_photos_from_market_posts,
             cleanup_ghost_bunjang_sold_skus,
+            deduplicate_historical_sale_records,
         )
 
         cleanup_ghost_bunjang_sold_skus(db)
+        deduplicate_historical_sale_records(db)
         backfill_band_ledger_photos_from_market_posts(db)
     except Exception:
         pass
