@@ -289,8 +289,9 @@ class AutonomousClockworkEngine:
         if (current - self._started_at).total_seconds() < self._startup_grace_sec:
             return None
         band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
+        band_delegated = bool(getattr(self._runtime, "_remote_cdp_delegated", False))
         for gear in self._gears:
-            if gear.uses_band_cdp and band_locked:
+            if gear.uses_band_cdp and (band_locked or band_delegated):
                 continue
             due_at = self._next_due.get(gear.gear_id, current)
             if current >= due_at:
@@ -305,6 +306,19 @@ class AutonomousClockworkEngine:
     ) -> ClockworkRunResult:
         """Execute a single gear safely, updating its next due time with backoff on error."""
         current = now or self._now_provider()
+        if gear.uses_band_cdp and bool(
+            getattr(self._runtime, "_remote_cdp_delegated", False)
+        ):
+            result = ClockworkRunResult(
+                gear_id=gear.gear_id,
+                label=gear.label,
+                status="SKIPPED_DELEGATED",
+                summary="24시간 서버 PC 전담 처리 중",
+                mutated=False,
+                finished_at=current.isoformat(timespec="seconds"),
+            )
+            self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
+            return result
         if gear.uses_band_cdp and is_in_damine_band_lockout(
             self.store_profile_id, current
         ):

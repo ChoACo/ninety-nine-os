@@ -194,6 +194,32 @@ class RemoteHubSyncClient:
             body={"mode": str(mode or "incremental"), "days": int(days)},
         )
 
+    def get_band_overview(self, store_id: str, *, limit: int = 1) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/api/stores/{quote(store_id, safe='')}/band/overview?limit={int(limit)}",
+        )
+
+    def set_band_comment_permission(
+        self, store_id: str, target_label: str
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/stores/{quote(store_id, safe='')}/band/permission",
+            {"target_label": str(target_label or "").strip()},
+            timeout=120.0,
+        )
+
+    def post_band_winner_mentions(
+        self, store_id: str, rows: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/stores/{quote(store_id, safe='')}/band/winner-mention/batch",
+            {"rows": list(rows)},
+            timeout=300.0,
+        )
+
     def get_band_scan_status(self, store_id: str) -> dict[str, Any]:
         enc_store = quote(store_id, safe="")
         return self._request_json("GET", f"/api/stores/{enc_store}/band/scan/status")
@@ -804,8 +830,12 @@ class RemoteCdpCommandDelegate:
 
     _METHODS = (
         "import_band_incremental_ledger",
+        "import_band_30d_ledger",
         "reconcile_band_sales_and_hide_bunjang",
         "enqueue_band_channeling_reservations",
+        "set_band_comment_permission",
+        "post_band_winner_mentions",
+        "open_channel_login",
     )
 
     @classmethod
@@ -931,9 +961,76 @@ class RemoteCdpCommandDelegate:
                 "remote_job": job,
             }
 
+        def _remote_band_30d(
+            *,
+            days: int = 30,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            client.start_band_scan(store_id, mode="incremental", days=int(days or 30))
+            job = _wait_job(lambda: client.get_band_scan_status(store_id), progress_callback)
+            return {"delegated": True, "remote_job": job, "summary": job.get("result_summary", "")}
+
+        def _remote_set_band_permission(
+            target_label: str,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return client.set_band_comment_permission(store_id, target_label)
+
+        def _remote_post_winner_mentions(
+            rows: Any,
+            **_kwargs: Any,
+        ) -> tuple[Any, ...]:
+            from nnos.channels.band.shell_band.band_winner_mention import WinnerMentionResult
+
+            payload_rows = [dict(r) for r in (rows or ()) if isinstance(r, dict)]
+            resp = client.post_band_winner_mentions(store_id, payload_rows)
+            items = resp.get("results") if isinstance(resp, dict) else ()
+            return tuple(
+                WinnerMentionResult(
+                    post_url=str(item.get("post_url") or ""),
+                    buyer_nickname=str(item.get("buyer_nickname") or ""),
+                    winning_price_krw=int(item.get("winning_price_krw") or 0),
+                    mention_selected=bool(item.get("mention_selected")),
+                    status=str(item.get("status") or "FAILED"),  # type: ignore[arg-type]
+                    error=str(item.get("error") or ""),
+                    amount_token=str(item.get("amount_token") or ""),
+                    comment_text=str(item.get("comment_text") or ""),
+                )
+                for item in (items or ())
+                if isinstance(item, dict)
+            )
+
+        orig_open_login = originals.get("open_channel_login")
+
+        def _remote_open_channel_login(channel: str, action: str = "login") -> str:
+            if str(channel or "").strip().lower() == "band":
+                act = str(action or "login").strip().lower()
+                if act.startswith("status:"):
+                    acct_id = act.split(":", 1)[1].strip() or "default"
+                    try:
+                        ov = client.get_band_overview(store_id, limit=1)
+                        for acc in ov.get("accounts") or ():
+                            if str(acc.get("account_id") or "") == acct_id:
+                                return f"[서버PC] {acc.get('status') or '확인됨'}"
+                    except Exception:
+                        pass
+                    return "[서버PC] 세션 전담 관리 중"
+                return (
+                    "밴드 로그인 세션은 24시간 서버 PC 전담입니다. "
+                    "메인 PC에서는 로컬 밴드 크롬을 열지 않습니다."
+                )
+            if callable(orig_open_login):
+                return orig_open_login(channel, action)
+            return ""
+
         runtime.import_band_incremental_ledger = _remote_band_scan
+        runtime.import_band_30d_ledger = _remote_band_30d
         runtime.reconcile_band_sales_and_hide_bunjang = _remote_reconcile
         runtime.enqueue_band_channeling_reservations = _remote_publish
+        runtime.set_band_comment_permission = _remote_set_band_permission
+        runtime.post_band_winner_mentions = _remote_post_winner_mentions
+        runtime.open_channel_login = _remote_open_channel_login
         runtime._remote_cdp_delegated = True
 
     @classmethod

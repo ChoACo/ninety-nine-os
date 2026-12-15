@@ -1573,6 +1573,62 @@ class HubApiServer:
                     return
 
                 if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "permission"]
+                ):
+                    store_id = unquote(parts[2])
+                    if not principal.is_admin:
+                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                        return
+                    target_label = str(body.get("target_label") or "").strip()
+                    if not target_label:
+                        self._send_json(400, {"error": "target_label이 필요합니다."})
+                        return
+                    try:
+                        result = daemon.set_damine_band_comment_permission(
+                            store_id,
+                            target_label=target_label,
+                        )
+                        self._send_json(200, result)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "winner-mention", "batch"]
+                ):
+                    store_id = unquote(parts[2])
+                    if not principal.is_admin:
+                        self._send_json(403, {"error": "관리자 마스터 토큰 전용 기능입니다."})
+                        return
+                    raw_rows = body.get("rows")
+                    rows = (
+                        [r for r in raw_rows if isinstance(r, dict)]
+                        if isinstance(raw_rows, list)
+                        else []
+                    )
+                    try:
+                        result = daemon.post_damine_winner_mentions_batch(
+                            store_id,
+                            rows=rows,
+                        )
+                        self._send_json(200, result)
+                    except PermissionError as exc:
+                        self._send_json(403, {"error": str(exc)})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
                     len(parts) == 6
                     and parts[:2] == ["api", "stores"]
                     and parts[3:] == ["rotation", "publish", "start"]

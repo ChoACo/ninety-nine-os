@@ -149,6 +149,8 @@ class HeadlessHubDaemon:
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
         self._last_backup_date: str = ""
+        self._damine_permission_thread: threading.Thread | None = None
+        self._damine_permission_retry_after: float = 0.0
         self._workstation_state: dict[str, Any] = {
             "last_seen_mono": 0.0,
             "last_seen_at": "",
@@ -372,6 +374,11 @@ class HeadlessHubDaemon:
                     self._maybe_run_daily_backup()
                 except Exception as exc:
                     logger.debug("Daily SQLite backup check failed: %s", exc)
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_damine_comment_permission()
+                except Exception as exc:
+                    logger.debug("Damine 21:00/21:30 permission check failed: %s", exc)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -1732,6 +1739,20 @@ class HeadlessHubDaemon:
                         page, title_query
                     )
                     if card is None:
+                        snippet = str(feed_diag.get("body_snippet") or "")
+                        if (
+                            ("회원가입" in snippet and "로그인" in snippet)
+                            or "멤버만 볼 수 있습니다" in snippet
+                        ):
+                            return {
+                                "ok": False,
+                                "status": "AUTH_REQUIRED",
+                                "error": (
+                                    "다미네 계정 1 밴드 로그인이 풀려 있습니다. "
+                                    "24시간 서버 PC에서 계정 1을 1회 로그인해 주세요."
+                                ),
+                                "diagnostics": feed_diag,
+                            }
                         return {
                             "ok": False,
                             "status": "FAILED",
@@ -2577,6 +2598,200 @@ class HeadlessHubDaemon:
         }
         self._event_bus.publish("hub_chrome_cleaned", "all", payload)
         return payload
+
+    def _damine_comment_completed_dates(self, runtime: Any) -> dict[str, str]:
+        from nnos.domain.damine_lockout import (
+            DAMINE_BAND_COMMENT_CLOSE_KEY,
+            DAMINE_BAND_COMMENT_OPEN_KEY,
+        )
+        from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+        repo = CheckpointRepository(runtime.db)
+        completed: dict[str, str] = {}
+        for key in (DAMINE_BAND_COMMENT_CLOSE_KEY, DAMINE_BAND_COMMENT_OPEN_KEY):
+            cp = repo.get_checkpoint(key)
+            if cp is not None and cp.last_planned_for_date:
+                completed[key] = str(cp.last_planned_for_date)
+        return completed
+
+    def _maybe_run_damine_comment_permission(self) -> bool:
+        """Server-owned Damine 21:00 close / 21:30 reopen Pre-Arm & Fire scheduler."""
+        from nnos.domain.damine_lockout import damine_band_comment_plan
+
+        with self._lock:
+            runtime = self._runtimes.get("damine")
+            active_thread = self._damine_permission_thread
+            retry_after = self._damine_permission_retry_after
+        if runtime is None:
+            return False
+        if active_thread is not None and active_thread.is_alive():
+            return False
+        if time.monotonic() < retry_after:
+            return False
+
+        plan = damine_band_comment_plan(
+            kst_now(),
+            self._damine_comment_completed_dates(runtime),
+        )
+        if plan is None:
+            return False
+        checkpoint_key, target_label, execute_at_kst = plan
+        command = getattr(runtime, "set_band_comment_permission", None)
+        if not callable(command):
+            return False
+
+        def _worker() -> None:
+            from nnos.domain.enums import SchedulerTaskStatus
+            from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+            now = kst_now()
+            succeeded = False
+            detail: dict[str, Any] = {"permission": target_label, "owner": "hub_server"}
+            try:
+                res = command(
+                    target_label,
+                    background=True,
+                    execute_at_kst=execute_at_kst,
+                )
+                succeeded = True
+                if isinstance(res, dict):
+                    detail["changed"] = bool(res.get("changed"))
+                    detail["already_set"] = bool(res.get("already_set"))
+                    if res.get("fired_at_kst"):
+                        detail["fired_at_kst"] = str(res["fired_at_kst"])
+                    if res.get("verified_at_kst"):
+                        detail["verified_at_kst"] = str(res["verified_at_kst"])
+                with self._lock:
+                    self._damine_permission_retry_after = 0.0
+            except Exception as exc:
+                detail["error"] = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    self._damine_permission_retry_after = time.monotonic() + 15.0
+                logger.warning("Server Damine 21:00/21:30 permission failed: %s", exc)
+            finally:
+                try:
+                    CheckpointRepository(runtime.db).upsert_checkpoint(
+                        checkpoint_key,
+                        status=(
+                            SchedulerTaskStatus.SUCCEEDED
+                            if succeeded
+                            else SchedulerTaskStatus.FAILED
+                        ),
+                        last_planned_for_date=now.date().isoformat() if succeeded else "",
+                        last_started_at=now.isoformat(timespec="seconds"),
+                        last_succeeded_at=(
+                            now.isoformat(timespec="seconds") if succeeded else None
+                        ),
+                        detail=detail,
+                    )
+                except Exception:
+                    logger.debug("Damine permission checkpoint save failed", exc_info=True)
+                msg = (
+                    f"다미네 밴드 댓글 권한 [{target_label}] 완료"
+                    if succeeded
+                    else f"다미네 밴드 댓글 권한 [{target_label}] 실패: {detail.get('error', '')}"
+                )
+                self._append_live_op(
+                    source="band",
+                    kind="damine_comment_permission",
+                    message=msg,
+                    store_id="damine",
+                )
+                self._event_bus.publish(
+                    "damine_comment_permission",
+                    "damine",
+                    {"ok": succeeded, "target_label": target_label, "detail": detail},
+                )
+                with self._lock:
+                    self._damine_permission_thread = None
+
+        thread = threading.Thread(
+            target=_worker,
+            name="nnos-hub-damine-permission",
+            daemon=True,
+        )
+        with self._lock:
+            self._damine_permission_thread = thread
+        thread.start()
+        return True
+
+    def set_damine_band_comment_permission(
+        self,
+        store_id: str,
+        *,
+        target_label: str,
+    ) -> dict[str, Any]:
+        """Execute Damine comment permission change directly on the 24h server PC."""
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            assert_damine_leader_scope,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        command = getattr(runtime, "set_band_comment_permission", None)
+        if not callable(command):
+            raise RuntimeError("밴드 댓글 권한 변경 런타임이 연결되지 않았습니다.")
+        res = command(str(target_label or "").strip(), background=True)
+        self._append_live_op(
+            source="band",
+            kind="damine_comment_permission_manual",
+            message=f"다미네 댓글 권한 수동 변경: {target_label}",
+            store_id=store_id,
+        )
+        return res if isinstance(res, dict) else {"ok": True, "result": res}
+
+    def post_damine_winner_mentions_batch(
+        self,
+        store_id: str,
+        *,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Execute confirmed winner @mention comments on the 24h server PC (Account 1)."""
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            assert_damine_leader_scope,
+        )
+
+        assert_damine_leader_scope(store_id, "default")
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        command = getattr(runtime, "post_band_winner_mentions", None)
+        if not callable(command):
+            raise RuntimeError("낙찰자 댓글 등록 런타임이 연결되지 않았습니다.")
+        raw_results = command(tuple(rows), account_id="default", background=True)
+        items = [
+            {
+                "post_url": getattr(r, "post_url", ""),
+                "buyer_nickname": getattr(r, "buyer_nickname", ""),
+                "winning_price_krw": int(getattr(r, "winning_price_krw", 0) or 0),
+                "mention_selected": bool(getattr(r, "mention_selected", False)),
+                "status": str(getattr(r, "status", "FAILED")),
+                "error": str(getattr(r, "error", "")),
+                "amount_token": str(getattr(r, "amount_token", "")),
+                "comment_text": str(getattr(r, "comment_text", "")),
+            }
+            for r in (raw_results or ())
+        ]
+        posted = sum(1 for item in items if item["status"] == "POSTED")
+        failed = sum(1 for item in items if item["status"] == "FAILED")
+        skipped = sum(1 for item in items if item["status"] == "SKIPPED")
+        self._append_live_op(
+            source="band",
+            kind="damine_winner_mentions_batch",
+            message=f"다미네 낙찰 댓글 일괄 처리: 등록 {posted} · 실패 {failed} · 제외 {skipped}",
+            store_id=store_id,
+        )
+        return {
+            "ok": failed == 0,
+            "posted": posted,
+            "failed": failed,
+            "skipped": skipped,
+            "results": items,
+        }
 
     def _maybe_run_daily_backup(self) -> dict[str, Any] | None:
         now = kst_now()

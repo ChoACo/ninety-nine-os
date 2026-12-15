@@ -1034,6 +1034,8 @@ class MissionControlWindow(
         """Pre-arm at 20:57:30/21:27:30 and fire at exact 21:00:00.000 / 21:30:00.000."""
         if self.store_profile_id != "damine" or self._runtime is None:
             return
+        if getattr(self._runtime, "_remote_cdp_delegated", False):
+            return
         if self._band_permission_task is not None:
             return
         import time as _time
