@@ -719,13 +719,17 @@ async function renderBandView(signal) {
     });
   });
   const triggerScan = async (mode, days) => {
-    const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
-      method: "POST",
-      body: JSON.stringify({ mode, days }),
-    });
-    updateLiveBandJob(res || { status: "RUNNING", progress_pct: 5, message: `밴드 ${days}일 스캔 시작...` });
-    hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
-    showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
+    try {
+      const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
+        method: "POST",
+        body: JSON.stringify({ mode, days }),
+      });
+      updateLiveBandJob(res || { status: "RUNNING", progress_pct: 5, message: `밴드 ${days}일 스캔 시작...` });
+      hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
+      showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
+    } catch (err) {
+      showToast(toastHost, `밴드 스캔 시작 실패: ${err?.message || err}`, "error");
+    }
   };
   document.getElementById("bandScanQuickBtn")?.addEventListener("click", () => void triggerScan("incremental", 3));
   document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));

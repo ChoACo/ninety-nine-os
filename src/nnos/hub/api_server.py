@@ -1180,6 +1180,19 @@ class HubApiServer:
                 if (
                     len(parts) == 6
                     and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["bunjang", "sync", "status"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    try:
+                        self._send_json(200, daemon.get_bunjang_sync_status(store_id))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
                     and parts[3] == "bunjang"
                     and parts[4] == "publish"
                     and parts[5] == "status"
@@ -1775,6 +1788,23 @@ class HubApiServer:
                         self._send_json(404, {"error": str(exc)})
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["bunjang", "sync", "start"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    try:
+                        job = daemon.start_bunjang_full_sync(store_id)
+                        self._send_json(200, {"ok": True, "job": job})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
                     return
 
                 if (

@@ -151,6 +151,7 @@ class HeadlessHubDaemon:
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
         self._bunjang_publish_jobs: dict[str, dict[str, Any]] = {}
+        self._bunjang_sync_jobs: dict[str, dict[str, Any]] = {}
         self._last_backup_date: str = ""
         self._damine_permission_thread: threading.Thread | None = None
         self._damine_permission_retry_after: float = 0.0
@@ -1381,7 +1382,7 @@ class HeadlessHubDaemon:
     ) -> dict[str, Any]:
         """Trigger a background Band scan with real-time SSE progress updates."""
         norm_mode = str(mode or "incremental").strip().lower()
-        if norm_mode not in {"incremental", "reconcile"}:
+        if norm_mode not in {"incremental", "full", "reconcile"}:
             raise ValueError(f"Unsupported band scan mode: {mode!r}")
         scan_days = max(1, min(30, int(days)))
 
@@ -1456,9 +1457,14 @@ class HeadlessHubDaemon:
                     else:
                         summary = "밴드 판매확정·번장숨김 동기화 완료"
                 else:
-                    fn = getattr(runtime, "import_band_incremental_ledger", None)
-                    if not callable(fn):
+                    if norm_mode == "full":
                         fn = getattr(runtime, "import_band_30d_ledger", None)
+                        if not callable(fn):
+                            fn = getattr(runtime, "import_band_incremental_ledger", None)
+                    else:
+                        fn = getattr(runtime, "import_band_incremental_ledger", None)
+                        if not callable(fn):
+                            fn = getattr(runtime, "import_band_30d_ledger", None)
                     if callable(fn):
                         try:
                             res = fn(
@@ -2110,6 +2116,100 @@ class HeadlessHubDaemon:
             "result_summary": "",
             "error": "",
         }
+
+
+    @staticmethod
+    def _default_bunjang_sync_job(store_id: str) -> dict[str, Any]:
+        return {
+            "store_id": store_id,
+            "status": "IDLE",
+            "message": "",
+            "started_at": "",
+            "finished_at": "",
+            "result_summary": "",
+            "error": "",
+        }
+
+    def get_bunjang_sync_status(self, store_id: str) -> dict[str, Any]:
+        with self._lock:
+            if store_id not in self._runtimes:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            job = self._bunjang_sync_jobs.get(store_id)
+            return dict(job) if job is not None else self._default_bunjang_sync_job(store_id)
+
+    def start_bunjang_full_sync(self, store_id: str) -> dict[str, Any]:
+        """Run Bunjang live catalog sync + sold sync on the 24h Server PC under session lock."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            if runtime is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            existing = self._bunjang_sync_jobs.get(store_id)
+            if existing is not None and existing.get("status") == "RUNNING":
+                return dict(existing)
+            job = {
+                "store_id": store_id,
+                "status": "RUNNING",
+                "message": "서버 PC 번개장터 전체 동기화 진행 중...",
+                "started_at": kst_now().isoformat(timespec="seconds"),
+                "finished_at": "",
+                "result_summary": "",
+                "error": "",
+            }
+            self._bunjang_sync_jobs[store_id] = job
+
+        self._event_bus.publish("bunjang_sync_progress", store_id, dict(job))
+
+        def _worker() -> None:
+            parts_summary: list[str] = []
+            try:
+                with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
+                    live_fn = getattr(runtime, "sync_bunjang_live_listings", None)
+                    if callable(live_fn):
+                        live_res = live_fn()
+                        if isinstance(live_res, dict):
+                            cnt = live_res.get("total", live_res.get("synced", "OK"))
+                            parts_summary.append(f"활성/숨김 동기화 완료 ({cnt})")
+                        elif live_res:
+                            parts_summary.append(str(live_res))
+                    sold_fn = getattr(runtime, "run_bunjang_sync_sold", None)
+                    if callable(sold_fn):
+                        sold_res = sold_fn()
+                        if sold_res:
+                            parts_summary.append(str(sold_res))
+                summary = " · ".join(parts_summary) or "번개장터 전체 동기화 완료"
+                with self._lock:
+                    state = self._bunjang_sync_jobs[store_id]
+                    state["status"] = "COMPLETED"
+                    state["message"] = summary
+                    state["result_summary"] = summary
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._append_live_op(
+                    source="bunjang",
+                    kind="bunjang_full_sync",
+                    message=summary,
+                    store_id=store_id,
+                )
+                self._event_bus.publish("bunjang_sync_finished", store_id, snap)
+                self._event_bus.publish("ledger_changed", store_id, snap)
+            except Exception as exc:
+                logger.exception("Server PC Bunjang full sync failed for store=%s", store_id)
+                with self._lock:
+                    state = self._bunjang_sync_jobs[store_id]
+                    state["status"] = "FAILED"
+                    state["error"] = str(exc)
+                    state["message"] = f"번개장터 동기화 실패: {exc}"
+                    state["finished_at"] = kst_now().isoformat(timespec="seconds")
+                    snap = dict(state)
+                self._event_bus.publish("bunjang_sync_finished", store_id, snap)
+
+        threading.Thread(
+            target=_worker,
+            name=f"nnos-bunjang-full-sync-{store_id}",
+            daemon=True,
+        ).start()
+        return dict(job)
+
 
     def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:
         """Return current or last Server-PC Bunjang publish job status for ``store_id``."""
