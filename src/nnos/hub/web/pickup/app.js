@@ -387,7 +387,7 @@ function buildCompactCardHtml(it, idx) {
     <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
       ${
         thumbUrl
-          ? `<img src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
+          ? `<img class="pickup-thumb" src="${escapeHtml(thumbUrl)}" alt="" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" style="width:76px;height:76px;object-fit:cover;border-radius:10px;border:1px solid rgb(var(--theme-line));display:block;" />${photoCountBadge}`
           : `<div style="width:76px;height:76px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:22px;">🧥</div>`
       }
     </button>
@@ -427,11 +427,11 @@ function buildLargeCardHtml(it, idx) {
   const mediaHtml = multi
     ? `<div class="carousel-track">
         <div class="carousel-slide"><img src="${escapeHtml(photos[prevIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-prev" draggable="false" /></div>
-        <div class="carousel-slide"><img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-cur" draggable="false" /></div>
+        <div class="carousel-slide"><img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" class="pickup-large-img pickup-thumb carousel-img-cur" draggable="false" /></div>
         <div class="carousel-slide"><img src="${escapeHtml(photos[nextIdx])}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-next" draggable="false" /></div>
       </div>`
     : currentUrl
-      ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy" decoding="async" class="pickup-large-img carousel-img-cur" draggable="false" />`
+      ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" class="pickup-large-img pickup-thumb carousel-img-cur" draggable="false" />`
       : `<div class="pickup-large-empty">🧥</div>`;
 
   return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}">
@@ -943,7 +943,8 @@ async function togglePickup(channel_code, item_key, picked_up) {
       body: JSON.stringify({ channel_code, item_key, picked_up }),
     });
     showToast(toastHost, picked_up ? "픽업 완료! (+1)" : "픽업 대기로 되돌렸습니다.", {
-      durationMs: 3000,
+      kind: picked_up ? "success" : "info",
+      durationMs: 3500,
       actionLabel: "되돌리기",
       onAction: () => {
         void togglePickup(channel_code, item_key, !picked_up);
@@ -955,7 +956,10 @@ async function togglePickup(channel_code, item_key, picked_up) {
       return;
     }
     enqueueOfflineToggle({ store_id: storeId, channel_code, item_key, picked_up });
-    showToast(toastHost, "통신 지연으로 기기에 임시 저장했습니다. 연결 시 자동 반영됩니다.");
+    showToast(toastHost, "통신 지연으로 기기에 임시 저장했습니다. 연결 시 자동 반영됩니다.", {
+      kind: "warning",
+      durationMs: 4200,
+    });
   }
 }
 

@@ -349,6 +349,45 @@ async function refreshLiveOpsCardOnly() {
   }
 }
 
+function updateMobileNavIndicators({ exceptionCount, bandScanRunning, rotPublishRunning } = {}) {
+  const setBadge = (tabName, count) => {
+    document.querySelectorAll(`.nav-item[data-tab="${tabName}"]`).forEach((btn) => {
+      let badge = btn.querySelector(".nav-badge");
+      const n = Number(count || 0);
+      if (n > 0) {
+        if (!badge) {
+          badge = document.createElement("span");
+          badge.className = "nav-badge";
+          btn.style.position = "relative";
+          btn.appendChild(badge);
+        }
+        badge.textContent = n > 99 ? "99+" : String(n);
+      } else if (badge) {
+        badge.remove();
+      }
+    });
+  };
+  const setLiveDot = (tabName, active) => {
+    document.querySelectorAll(`.nav-item[data-tab="${tabName}"]`).forEach((btn) => {
+      let dot = btn.querySelector(".nav-live-dot");
+      if (active) {
+        if (!dot) {
+          dot = document.createElement("span");
+          dot.className = "nav-live-dot";
+          dot.setAttribute("aria-label", "작업 진행 중");
+          btn.style.position = "relative";
+          btn.appendChild(dot);
+        }
+      } else if (dot) {
+        dot.remove();
+      }
+    });
+  };
+  if (exceptionCount !== undefined) setBadge("control", exceptionCount);
+  if (bandScanRunning !== undefined) setLiveDot("band", Boolean(bandScanRunning));
+  if (rotPublishRunning !== undefined) setLiveDot("rotation", Boolean(rotPublishRunning));
+}
+
 function ensureLiveOpsPolling() {
   if (state.liveOpsTimer) return;
   state.liveOpsTimer = window.setInterval(() => {
@@ -374,6 +413,9 @@ async function renderControlView(signal) {
   const bj = mc.bunjang || {};
   const bd = mc.band || {};
   const ops = mc.ops_health || {};
+  updateMobileNavIndicators({
+    exceptionCount: Array.isArray(mc.exceptions) ? mc.exceptions.length : Number(ops.exception_count || 0),
+  });
   const mcCw = mc.clockwork || {};
   const tel = mcCw.telemetry || {};
   const cwState = String(tel.state || (mcCw.paused ? "PAUSED" : "IDLE")).toUpperCase();
@@ -613,6 +655,9 @@ async function renderBandView(signal) {
   const dm = data.damine_closing || {};
   const counts = data.counts || {};
   if (data.scan_job) state.bandScanJob = data.scan_job;
+  updateMobileNavIndicators({
+    bandScanRunning: String(state.bandScanJob?.status || "").toUpperCase() === "RUNNING",
+  });
 
   const rawList =
     state.bandSubTab === "scheduled"
@@ -801,11 +846,14 @@ function openRotationDetailSheet(c) {
 async function renderRotationView(signal) {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(
+  const data = await client.apiFetchCached(
     `/api/stores/${sid}/rotation/candidates?limit=60&q=${encodeURIComponent(state.rotQuery)}`,
     signal ? { signal } : {},
   );
   if (data.publish_job) state.rotPublishJob = data.publish_job;
+  updateMobileNavIndicators({
+    rotPublishRunning: String(state.rotPublishJob?.status || "").toUpperCase() === "RUNNING",
+  });
   const rawItems = data.items || [];
   const items = rawItems.filter((c) => {
     const price = Number(c.current_price_krw || 0);
@@ -985,8 +1033,8 @@ async function renderSystemView(signal) {
   const host = document.getElementById("view-system");
   const reqOpts = signal ? { signal } : {};
   const [diag, tokData] = await Promise.all([
-    client.apiFetch("/api/hub/diagnostics", reqOpts),
-    client.apiFetch("/api/hub/tokens", reqOpts),
+    client.apiFetchCached("/api/hub/diagnostics", reqOpts),
+    client.apiFetchCached("/api/hub/tokens", reqOpts),
   ]);
   const master = tokData.master || {};
   const tokens = tokData.tokens || [];
@@ -1410,10 +1458,17 @@ async function bootstrap() {
               : `밴드 스캔 ${p.message || "진행 중"}`;
           hud.setJob(label);
           updateLiveBandJob(p);
+          updateMobileNavIndicators({ bandScanRunning: true });
         } else if (evt === "band_scan_finished") {
           hud.setJob("");
           updateLiveBandJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "밴드 스캔 완료" });
-          showToast(toastHost, "밴드 스캔이 완료되었습니다.");
+          updateMobileNavIndicators({ bandScanRunning: false });
+          showToast(toastHost, "밴드 스캔이 완료되었습니다.", {
+            kind: "success",
+            durationMs: 4500,
+            actionLabel: "결과 보기",
+            onAction: () => switchTab("band"),
+          });
           pwaNotif.recordNotification("밴드 스캔 완료");
           void refreshActiveTab();
         } else if (evt === "rotation_publish_progress") {
@@ -1422,10 +1477,17 @@ async function bootstrap() {
           const tot = p.requested_count ?? p.progress_total ?? p.total;
           hud.setJob(tot > 0 ? `로테이션 발행 ${cur ?? 0}/${tot}` : "로테이션 발행 진행 중");
           updateLiveRotJob(p);
+          updateMobileNavIndicators({ rotPublishRunning: true });
         } else if (evt === "rotation_publish_finished") {
           hud.setJob("");
           updateLiveRotJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" });
-          showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.");
+          updateMobileNavIndicators({ rotPublishRunning: false });
+          showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.", {
+            kind: "success",
+            durationMs: 4500,
+            actionLabel: "결과 보기",
+            onAction: () => switchTab("rotation"),
+          });
           void refreshActiveTab();
         } else if (evt === "sku_synced" || evt === "media_synced") {
           scheduleLiveOpsRefresh(450);
