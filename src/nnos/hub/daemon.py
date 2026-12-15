@@ -1600,7 +1600,7 @@ class HeadlessHubDaemon:
                             current_url: location.href,
                             page_title: document.title || '',
                             body_snippet: ((document.body && document.body.innerText) || '')
-                                .replace(/\s+/g, ' ')
+                                .replace(/\\s+/g, ' ')
                                 .trim()
                                 .slice(0, 260),
                         };
@@ -2811,10 +2811,10 @@ class HeadlessHubDaemon:
 
             target_day = _date.fromisoformat(str(target_date).strip())
 
-        total_limit = max(1, min(500, int(max_posts or 300)))
+        total_limit = max(1, min(600, int(max_posts or 600)))
         per_uploader_limit = max(
             1,
-            min(150, int(max_posts_per_account or DAMINE_MAX_POSTS_PER_UPLOADER)),
+            min(600, int(max_posts_per_account or DAMINE_MAX_POSTS_PER_UPLOADER)),
         )
         tab_pool_size = max(1, min(4, int(max_tabs or DAMINE_PARALLEL_TABS)))
         feed_urls: list[str] = (
@@ -2904,6 +2904,7 @@ class HeadlessHubDaemon:
                         "stagnant_scrolls": 0,
                         "last_card_count": 0,
                         "local_seen": set(),
+                        "inspected_keys": set(),
                         "first_post_date": "",
                         "status": "ACTIVE",
                         "posted": 0,
@@ -3010,18 +3011,23 @@ class HeadlessHubDaemon:
                             url = str(meta.get("url") or "").strip()
                             card_text = str(meta.get("text") or "").strip()
                             key = url or f"{slot['feed_url']}#{meta.get('idx')}:{card_text[:40]}"
-                            if key in slot["local_seen"] or key in global_seen_urls:
+                            if (
+                                key in slot["inspected_keys"]
+                                or key in slot["local_seen"]
+                                or key in global_seen_urls
+                            ):
                                 continue
+                            slot["inspected_keys"].add(key)
                             if is_damine_notice_card_text(card_text):
-                                slot["local_seen"].add(key)
                                 continue
 
                             card_day = extract_band_card_date(card_text, today_kst=today_kst)
                             if card_day is not None and card_day > target_day:
+                                slot["consecutive_old"] = 0
                                 continue
                             if card_day is None or card_day < target_day:
                                 slot["consecutive_old"] += 1
-                                if slot["consecutive_old"] >= 3:
+                                if slot["consecutive_old"] >= 4:
                                     done_slot = True
                                     break
                                 continue
@@ -3141,8 +3147,8 @@ class HeadlessHubDaemon:
 
                         if (
                             done_slot
-                            or slot["scrolls"] >= 25
-                            or slot["stagnant_scrolls"] >= 3
+                            or slot["scrolls"] >= 60
+                            or slot["stagnant_scrolls"] >= 4
                             or len(slot["local_seen"]) >= per_uploader_limit
                         ):
                             slot["status"] = "DONE"
@@ -3182,7 +3188,7 @@ class HeadlessHubDaemon:
             "failed": failed,
             "cutoff_hit": cutoff_hit,
             "uploader_summaries": uploader_summaries,
-            "details": details[:300],
+            "details": details[:600],
         }
 
     def _maybe_run_damine_2105_winner_mentions(self) -> bool:
