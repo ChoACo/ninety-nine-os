@@ -80,22 +80,51 @@
 .hud-countdown.soon { background: rgb(245 158 11 / 0.28); color: #fde68a; }
 .hud-countdown.urgent { background: rgb(244 63 94 / 0.35); color: #fecdd3; }
 
+.hud-status {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hud-icon-btn {
   appearance: none;
   border: 1px solid rgb(255 255 255 / 0.16);
   background: rgb(255 255 255 / 0.07);
   color: #f4f2ec;
   border-radius: 8px;
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .hud-icon-btn:hover { background: rgb(255 255 255 / 0.15); }
+.hud-btn-label { white-space: nowrap; }
+
+@media (max-width: 639px) {
+  .hud-bar {
+    gap: 6px;
+    padding: 0 max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+    overflow: hidden;
+  }
+  .hud-group { gap: 5px; }
+  .hud-status { display: none; }
+  .hud-pill {
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hud-btn-label { display: none; }
+  .hud-icon-btn {
+    width: 28px;
+    padding: 0;
+  }
+}
 
 /* ===== 2. App Shell Layout (4-Tier Responsive) ===== */
 .app-shell {

@@ -17,14 +17,14 @@
   <aside class="hud-bar theme-invariant-dark" aria-label="매장 픽업 상단 바">
     <div class="hud-group">
       <span id="hudDot" class="hud-dot"></span>
-      <span id="hudStatus">연결 대기</span>
+      <span id="hudStatus" class="hud-status">연결 대기</span>
       <span id="hudRole" class="hud-pill pickup">매장 픽업</span>
     </div>
     <div class="hud-group">
-      <button id="wakeLockBtn" type="button" class="hud-icon-btn">💡 화면유지 꺼짐</button>
+      <button id="wakeLockBtn" type="button" class="hud-icon-btn" aria-label="화면 꺼짐 방지"><span aria-hidden="true">💡</span><span class="hud-btn-label">화면유지 꺼짐</span></button>
       <span id="hudClock" class="hud-clock">KST --:--:--</span>
-      <button id="notifOpenBtn" type="button" class="hud-icon-btn">🔔 알림</button>
-      <button id="themeToggleBtn" type="button" class="hud-icon-btn">🌙 다크</button>
+      <button id="notifOpenBtn" type="button" class="hud-icon-btn" aria-label="알림 설정"><span aria-hidden="true">🔔</span><span class="hud-btn-label">알림</span></button>
+      <button id="themeToggleBtn" type="button" class="hud-icon-btn" aria-label="테마 전환"><span aria-hidden="true">🌙</span><span class="hud-btn-label">다크</span></button>
     </div>
   </aside>
 

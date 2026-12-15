@@ -4,7 +4,7 @@
  * Scoped Token & QR Manager, Pinch-Zoom Lightbox, and Live Hub Log Viewer.
  */
 
-import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
+import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
@@ -41,6 +41,7 @@ const state = {
   stores: [],
   activeStore: "ninety_nine",
   activeTab: "control",
+  bandSubTab: "active",
   sse: null,
   rotSelected: new Set(),
   rotQuery: "",
@@ -142,20 +143,44 @@ async function renderControlView() {
     client.apiFetch(`/api/stores/${sid}/exceptions`),
     client.apiFetch(`/api/stores/${sid}/clockwork?limit=12`),
   ]);
-  const summary = mc.summary || mc || {};
+  const bj = mc.bunjang || {};
+  const bd = mc.band || {};
+  const ops = mc.ops_health || {};
+  const mcCw = mc.clockwork || {};
+  const tel = mcCw.telemetry || cw.telemetry || {};
+  const cwState = String(tel.state || (cw.paused ? "PAUSED" : "IDLE")).toUpperCase();
+  const paused = cwState === "PAUSED" || Boolean(tel.paused) || Boolean(cw.paused);
+  const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
+  const recentActivity = (cw.recent_activity && cw.recent_activity.length ? cw.recent_activity : mcCw.recent_activity) || [];
   const exceptions = excData.items || [];
+
   const badge = document.getElementById("excBadgeSide");
   if (badge) {
     badge.style.display = exceptions.length > 0 ? "" : "none";
     badge.textContent = String(exceptions.length);
   }
-  const paused = Boolean(cw.paused);
+
   host.innerHTML = `
     <div class="grid-kpi">
-      <div class="kpi-tile"><div class="kpi-label">판매중 재고</div><div class="kpi-val">${escapeHtml(summary.active_count ?? summary.listed_count ?? 0)}</div></div>
-      <div class="kpi-tile"><div class="kpi-label">예외 승인 대기</div><div class="kpi-val" style="color:${exceptions.length ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div></div>
-      <div class="kpi-tile"><div class="kpi-label">자율 톱니바퀴</div><div class="kpi-val">${paused ? "일시정지" : "가동 중"}</div></div>
-      <div class="kpi-tile"><div class="kpi-label">활성 스토어</div><div class="kpi-val" style="font-size:16px;">${escapeHtml(storeLabel(state.activeStore))}</div></div>
+      <div class="kpi-tile">
+        <div class="kpi-label">${escapeHtml(mc.month || "")}월 통합 매출</div>
+        <div class="kpi-val" style="font-size:18px;">${formatKrw(mc.combined_month_revenue_krw)}</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">번장 활성 재고</div>
+        <div class="kpi-val">${escapeHtml(bj.active_count ?? 0)}</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김 ${bj.hidden_or_reserved_count || 0} · 30일 ${bj.sold_30d_count || 0}건</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">밴드 활성 게시</div>
+        <div class="kpi-val">${escapeHtml(bd.active_count ?? 0)}</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">예약 ${bd.hidden_or_reserved_count || 0} · 30일 ${bd.sold_30d_count || 0}건</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">예외 · 운영경고</div>
+        <div class="kpi-val" style="color:${exceptions.length || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
+      </div>
     </div>
     <div class="grid-split">
       <div class="card">
@@ -165,6 +190,9 @@ async function renderControlView() {
             <button type="button" class="btn" id="cwToggleBtn">${paused ? "▶ 자율 재개" : "⏸ 일시정지"}</button>
             <button type="button" class="btn btn-primary" id="cwRunBtn">⚡ 지금 1회 실행</button>
           </div>
+        </div>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));margin-bottom:10px;">
+          자율 엔진: <strong>${escapeHtml(cwState)}</strong> · ${escapeHtml(tel.active_label || tel.last_summary || "대기 중")}
         </div>
         ${
           exceptions.length === 0
@@ -176,7 +204,7 @@ async function renderControlView() {
                     <div style="font-weight:700;font-size:13px;">${escapeHtml(it.title || it.sku_code || it.item_id)}</div>
                     <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.reason || it.kind || "")} ${it.price_krw ? `· ${formatKrw(it.price_krw)}` : ""}</div>
                     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
-                      <button type="button" class="btn btn-emerald exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="approve" data-price="${escapeHtml(it.price_krw ?? "")}">✓ 승인</button>
+                      <button type="button" class="btn btn-emerald exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="confirm_sold" data-price="${escapeHtml(it.price_krw ?? "")}">✓ 판매확정</button>
                       <button type="button" class="btn exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="hide">숨김</button>
                       <button type="button" class="btn btn-danger exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="dismiss">무시</button>
                     </div>
@@ -186,14 +214,23 @@ async function renderControlView() {
         }
       </div>
       <div class="card">
-        <div class="card-title"><span>최근 자율 활동</span></div>
+        <div class="card-title"><span>자율 톱니바퀴 · 최근 활동</span></div>
+        ${
+          gears.length
+            ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">${gears
+                .map(
+                  (g) => `<button type="button" class="btn gear-run-btn" data-gear="${escapeHtml(g.gear_id)}" title="${escapeHtml(g.channel_scope || "")}">▶ ${escapeHtml(g.label)}</button>`,
+                )
+                .join("")}</div>`
+            : ""
+        }
         <div style="display:flex;flex-direction:column;gap:6px;">
-          ${(cw.recent_activity || [])
+          ${recentActivity
             .slice(0, 10)
             .map(
               (act) => `<div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:6px;">
-                <span>${escapeHtml(act.message || act.gear_id || act.event || "활동")}</span>
-                <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;">${escapeHtml((act.timestamp || "").slice(11, 19))}</span>
+                <span>${escapeHtml(act.message || act.summary || act.gear_id || act.event || "활동")}</span>
+                <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;white-space:nowrap;">${escapeHtml((act.timestamp || act.at || "").slice(11, 19))}</span>
               </div>`,
             )
             .join("") || `<div style="color:rgb(var(--theme-muted));font-size:12px;">최근 활동 기록 없음</div>`}
@@ -215,6 +252,16 @@ async function renderControlView() {
       body: JSON.stringify({}),
     });
     showToast(toastHost, "자율 1회 실행을 요청했습니다.");
+  });
+  host.querySelectorAll(".gear-run-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await client.apiFetch(`/api/stores/${sid}/clockwork/run`, {
+        method: "POST",
+        body: JSON.stringify({ gear_id: btn.dataset.gear }),
+      });
+      showToast(toastHost, `${btn.textContent.replace("▶ ", "")} 실행 요청 완료`);
+      void refreshActiveTab();
+    });
   });
   host.querySelectorAll(".exc-act-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -239,23 +286,22 @@ async function renderPickupView() {
     <div class="card">
       <div class="card-title">
         <span>매장 픽업 (${items.length}건 · 최근 7일 밴드)</span>
-        <a href="/pickup" class="btn btn-primary">픽업 전용 앱 열기 ↗</a>
+        <a href="/pickup" class="btn btn-primary">픽업 전용 앱 ↗</a>
       </div>
       <div class="grid-cards">
         ${
           items
             .slice(0, 30)
             .map((it, idx) => {
-              const photos = Array.isArray(it.photos) ? it.photos : [];
-              const thumb = photos.length ? client.withTokenUrl(photos[0]) : "";
+              const thumb = photoThumbUrl(it, client);
               const picked = Boolean(it.picked_up);
               return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
                 <button type="button" class="adm-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
-                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" style="width:56px;height:56px;object-fit:cover;border-radius:8px;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
+                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:56px;height:56px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:56px;height:56px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🧥</div>`}
                 </button>
                 <div style="flex:1;min-width:0;">
                   <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.title || it.item_key)}</div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "")} · ${formatKrw(it.sold_price_krw)}</div>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.buyer_name || "구매자 미상")} · ${formatKrw(it.sold_price_krw)}</div>
                 </div>
                 <button type="button" class="btn ${picked ? "" : "btn-emerald"} adm-pickup-btn" data-ch="${escapeHtml(it.channel_code || "band")}" data-key="${escapeHtml(it.item_key)}" data-next="${picked ? "0" : "1"}">${picked ? "완료" : "픽업"}</button>
               </div>`;
@@ -268,11 +314,8 @@ async function renderPickupView() {
   host.querySelectorAll(".adm-photo-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const it = items[Number(btn.dataset.idx)];
-      if (!it || !Array.isArray(it.photos)) return;
-      lightbox.open(
-        it.photos.map((u) => client.withTokenUrl(u)),
-        it.title || "",
-      );
+      const urls = photoOrigUrls(it, client);
+      if (urls.length) lightbox.open(urls, it?.title || "");
     });
   });
   host.querySelectorAll(".adm-pickup-btn").forEach((btn) => {
@@ -294,32 +337,85 @@ async function renderPickupView() {
 async function renderBandView() {
   const host = document.getElementById("view-band");
   const sid = encodeURIComponent(state.activeStore);
-  const data = await client.apiFetch(`/api/stores/${sid}/band/overview?limit=30`);
-  const items = data.items || data.posts || [];
+  const data = await client.apiFetch(`/api/stores/${sid}/band/overview`);
+  const accts = data.accounts || [];
+  const dm = data.damine_closing || {};
+  const counts = data.counts || {};
+  const list =
+    state.bandSubTab === "scheduled"
+      ? data.scheduled_queue || []
+      : state.bandSubTab === "sold"
+        ? data.sold_posts || []
+        : data.active_posts || [];
+
   host.innerHTML = `
     <div class="card">
       <div class="card-title">
-        <span>네이버밴드 현황 (${items.length})</span>
+        <span>네이버밴드 현황</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button type="button" class="btn btn-primary" id="bandScanQuickBtn">🔍 3일 증분 스캔</button>
           <button type="button" class="btn" id="bandScanFullBtn">📋 30일 전체 스캔</button>
         </div>
       </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+        ${accts
+          .map(
+            (a) => `<span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>`,
+          )
+          .join("")}
+        ${dm.window_label ? `<span class="chip ${dm.lockout_active ? "rose" : "sky"}">${escapeHtml(dm.window_label)}</span>` : ""}
+      </div>
+      <div class="store-tabs" style="margin-bottom:12px;">
+        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "active" ? "active" : ""}" data-sub="active">게시중 (${counts.active || 0})</button>
+        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "scheduled" ? "active" : ""}" data-sub="scheduled">예약 대기 (${counts.scheduled || 0})</button>
+        <button type="button" class="store-tab band-sub-tab ${state.bandSubTab === "sold" ? "active" : ""}" data-sub="sold">판매확정 (${counts.sold_14d || 0})</button>
+      </div>
       <div class="grid-cards">
         ${
-          items
-            .slice(0, 24)
-            .map(
-              (p) => `<div class="kpi-tile">
-                <div style="font-weight:700;font-size:13px;">${escapeHtml(p.title || p.band_pid || "")}</div>
-                <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:4px;">${escapeHtml(p.status || "")} · ${formatKrw(p.price_krw)}</div>
-              </div>`,
-            )
+          list
+            .slice(0, 30)
+            .map((p, idx) => {
+              const thumb = photoThumbUrl(p, client);
+              const priceVal =
+                state.bandSubTab === "sold"
+                  ? p.sold_price_krw
+                  : state.bandSubTab === "scheduled"
+                    ? p.listed_price_krw
+                    : p.list_price_krw;
+              const tsRaw =
+                state.bandSubTab === "sold"
+                  ? p.sold_at
+                  : state.bandSubTab === "scheduled"
+                    ? p.scheduled_at
+                    : p.posted_at;
+              return `<div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
+                <button type="button" class="band-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
+                  ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">📢</div>`}
+                </button>
+                <div style="flex:1;min-width:0;">
+                  <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.title || p.band_pid || "")}</div>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">${formatKrw(priceVal)} ${tsRaw ? `· ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
+                </div>
+              </div>`;
+            })
             .join("") || `<div style="color:rgb(var(--theme-muted));">표시할 밴드 게시물이 없습니다.</div>`
         }
       </div>
     </div>
   `;
+  host.querySelectorAll(".band-sub-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.bandSubTab = btn.dataset.sub;
+      void renderBandView();
+    });
+  });
+  host.querySelectorAll(".band-photo-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = list[Number(btn.dataset.idx)];
+      const urls = photoOrigUrls(p, client);
+      if (urls.length) lightbox.open(urls, p?.title || "밴드 사진");
+    });
+  });
   const triggerScan = async (mode, days) => {
     await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
       method: "POST",
@@ -350,24 +446,28 @@ async function renderRotationView() {
     <div class="grid-cards">
       ${
         items
-          .map((c) => {
+          .map((c, idx) => {
             const checked = state.rotSelected.has(c.sku_id);
-            return `<label class="kpi-tile" style="display:flex;gap:10px;align-items:center;cursor:pointer;">
-              <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} />
-              <div style="flex:1;min-width:0;">
+            const thumb = photoThumbUrl(c, client);
+            return `<div class="kpi-tile" style="display:flex;gap:10px;align-items:center;">
+              <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;" />
+              <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;">
+                ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:8px;display:block;" />` : `<div style="width:52px;height:52px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🔄</div>`}
+              </button>
+              <label style="flex:1;min-width:0;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
                 <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.title || c.sku_code || "")}</div>
-                <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(c.brand || "")} · ${formatKrw(c.price_krw)}</div>
-              </div>
-            </label>`;
+                <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:3px;">번장 ${formatKrw(c.current_price_krw)} · <strong style="color:rgb(var(--theme-ink));">추천 ${formatKrw(c.suggested_band_price_krw)}</strong></div>
+              </label>
+            </div>`;
           })
           .join("") || `<div class="card" style="grid-column:1/-1;color:rgb(var(--theme-muted));">로테이션 후보가 없습니다.</div>`
       }
     </div>
     <div class="float-bar">
-      <strong style="font-size:12px;">선택 ${state.rotSelected.size}건</strong>
+      <strong id="rotSelCount" style="font-size:12px;">선택 ${state.rotSelected.size}건</strong>
       <input id="rotDate" type="date" class="input" style="width:auto;" value="${todayKst}" />
       <input id="rotTime" type="time" class="input" style="width:auto;" value="10:00" />
-      <input id="rotInterval" type="number" class="input" style="width:76px;" value="10" min="1" max="120" title="간격(분)" />
+      <input id="rotInterval" type="number" class="input" style="width:68px;" value="10" min="1" max="120" title="간격(분)" />
       <select id="rotAccount" class="select" style="width:auto;">
         ${
           isDamine
@@ -387,14 +487,38 @@ async function renderRotationView() {
     state.rotSelected.clear();
     void renderRotationView();
   });
+  const syncRotSelUi = () => {
+    const btn = document.getElementById("rotPublishBtn");
+    if (btn) btn.disabled = state.rotSelected.size === 0;
+    const clr = document.getElementById("rotClearSelBtn");
+    if (clr) clr.textContent = `선택 해제 (${state.rotSelected.size})`;
+    const cnt = document.getElementById("rotSelCount");
+    if (cnt) cnt.textContent = `선택 ${state.rotSelected.size}건`;
+  };
   host.querySelectorAll(".rot-chk").forEach((chk) => {
     chk.addEventListener("change", () => {
       if (chk.checked) state.rotSelected.add(chk.dataset.sku);
       else state.rotSelected.delete(chk.dataset.sku);
-      const btn = document.getElementById("rotPublishBtn");
-      if (btn) btn.disabled = state.rotSelected.size === 0;
-      const clr = document.getElementById("rotClearSelBtn");
-      if (clr) clr.textContent = `선택 해제 (${state.rotSelected.size})`;
+      syncRotSelUi();
+    });
+  });
+  host.querySelectorAll("[data-sku-label]").forEach((lbl) => {
+    lbl.addEventListener("click", () => {
+      const sku = lbl.dataset.skuLabel;
+      const chk = host.querySelector(`.rot-chk[data-sku="${CSS.escape(sku)}"]`);
+      if (chk) {
+        chk.checked = !chk.checked;
+        if (chk.checked) state.rotSelected.add(sku);
+        else state.rotSelected.delete(sku);
+        syncRotSelUi();
+      }
+    });
+  });
+  host.querySelectorAll(".rot-photo-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const c = items[Number(btn.dataset.idx)];
+      const urls = photoOrigUrls(c, client);
+      if (urls.length) lightbox.open(urls, c?.title || "");
     });
   });
   document.getElementById("rotPublishBtn")?.addEventListener("click", async () => {

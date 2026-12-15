@@ -51,10 +51,17 @@ export function createHubClient(surface = "admin") {
   }
 
   function withTokenUrl(path) {
+    let raw = "";
+    if (typeof path === "string") {
+      raw = path.trim();
+    } else if (path && typeof path === "object") {
+      raw = String(path.orig_url || path.thumb_url || path.url || "").trim();
+    }
+    if (!raw) return "";
     const tok = getToken();
-    if (!tok) return path;
-    const sep = path.includes("?") ? "&" : "?";
-    return `${path}${sep}token=${encodeURIComponent(tok)}`;
+    if (!tok || /^https?:\/\//i.test(raw)) return raw;
+    const sep = raw.includes("?") ? "&" : "?";
+    return `${raw}${sep}token=${encodeURIComponent(tok)}`;
   }
 
   async function apiFetch(path, options = {}) {
@@ -195,4 +202,37 @@ export function escapeHtml(str) {
 export function formatKrw(value) {
   const n = Number(value || 0);
   return Number.isFinite(n) ? `${n.toLocaleString("ko-KR")}원` : "0원";
+}
+
+export function photoThumbUrl(item, client) {
+  if (!item) return "";
+  if (typeof item.thumbnail_url === "string" && item.thumbnail_url.trim()) {
+    return client.withTokenUrl(item.thumbnail_url);
+  }
+  const photos = Array.isArray(item.photos) ? item.photos : [];
+  if (!photos.length) return "";
+  const first = photos[0];
+  if (typeof first === "string") return client.withTokenUrl(first);
+  if (first && typeof first === "object") {
+    return client.withTokenUrl(first.thumb_url || first.orig_url || first.url || "");
+  }
+  return "";
+}
+
+export function photoOrigUrls(item, client) {
+  if (!item) return [];
+  const photos = Array.isArray(item.photos) ? item.photos : [];
+  const urls = photos
+    .map((entry) => {
+      if (typeof entry === "string") return client.withTokenUrl(entry);
+      if (entry && typeof entry === "object") {
+        return client.withTokenUrl(entry.orig_url || entry.thumb_url || entry.url || "");
+      }
+      return "";
+    })
+    .filter(Boolean);
+  if (!urls.length && typeof item.thumbnail_url === "string" && item.thumbnail_url.trim()) {
+    urls.push(client.withTokenUrl(item.thumbnail_url));
+  }
+  return urls;
 }

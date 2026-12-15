@@ -17,15 +17,15 @@
   <aside class="hud-bar theme-invariant-dark" aria-label="실시간 운영 HUD">
     <div class="hud-group">
       <span id="hudDot" class="hud-dot"></span>
-      <span id="hudStatus">연결 대기</span>
+      <span id="hudStatus" class="hud-status">연결 대기</span>
       <span id="hudRole" class="hud-pill admin">관리자</span>
       <span id="hudJob" class="hud-job"></span>
     </div>
     <div class="hud-group">
       <span id="hudCountdown" class="hud-countdown">--:--</span>
       <span id="hudClock" class="hud-clock">KST --:--:--</span>
-      <button id="notifOpenBtn" type="button" class="hud-icon-btn">🔔 알림</button>
-      <button id="themeToggleBtn" type="button" class="hud-icon-btn">☀ 라이트</button>
+      <button id="notifOpenBtn" type="button" class="hud-icon-btn" aria-label="알림 설정"><span aria-hidden="true">🔔</span><span class="hud-btn-label">알림</span></button>
+      <button id="themeToggleBtn" type="button" class="hud-icon-btn" aria-label="테마 전환"><span aria-hidden="true">☀</span><span class="hud-btn-label">라이트</span></button>
     </div>
   </aside>
 

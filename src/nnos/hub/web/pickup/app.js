@@ -3,7 +3,7 @@
  * Pinch-Zoom Lightbox, Wake Lock, Buyer Grouping, 3s Undo Toast & Haptics.
  */
 
-import { createHubClient, escapeHtml, formatKrw } from "/shared/api.js";
+import { createHubClient, escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";
@@ -80,15 +80,15 @@ async function syncWakeLock() {
       }
       state.wakeSentinel = null;
     }
-    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 꺼짐";
+    if (wakeLockBtn) wakeLockBtn.innerHTML = `<span aria-hidden="true">💡</span><span class="hud-btn-label">화면유지 꺼짐</span>`;
     return;
   }
   try {
     state.wakeSentinel = await navigator.wakeLock.request("screen");
-    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 켜짐";
+    if (wakeLockBtn) wakeLockBtn.innerHTML = `<span aria-hidden="true">🔆</span><span class="hud-btn-label">화면유지 켜짐</span>`;
   } catch {
     state.wakeLockEnabled = false;
-    if (wakeLockBtn) wakeLockBtn.textContent = "💡 화면유지 꺼짐";
+    if (wakeLockBtn) wakeLockBtn.innerHTML = `<span aria-hidden="true">💡</span><span class="hud-btn-label">화면유지 꺼짐</span>`;
     showToast(toastHost, "이 브라우저에서는 화면 꺼짐 방지를 사용할 수 없습니다.");
   }
 }
@@ -126,7 +126,7 @@ function renderStoreTabs() {
 
 function buildItemCardHtml(it, idx) {
   const photos = Array.isArray(it.photos) ? it.photos : [];
-  const thumbUrl = photos.length ? client.withTokenUrl(photos[0]) : "";
+  const thumbUrl = photoThumbUrl(it, client);
   const picked = Boolean(it.picked_up);
   const photoCountBadge =
     photos.length > 1
@@ -205,9 +205,7 @@ function renderList() {
     btn.addEventListener("click", () => {
       const item = visible[Number(btn.dataset.idx)];
       if (!item) return;
-      const urls = (Array.isArray(item.photos) ? item.photos : []).map((u) =>
-        client.withTokenUrl(u.includes("size=") ? u.replace("size=thumb", "size=full") : `${u}${u.includes("?") ? "&" : "?"}size=full`),
-      );
+      const urls = photoOrigUrls(item, client);
       if (urls.length) {
         lightbox.open(urls, `${item.title || ""} · ${item.buyer_name || ""}`);
       }

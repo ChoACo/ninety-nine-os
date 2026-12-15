@@ -37,7 +37,9 @@ export function initHudBar({
   const syncThemeBtn = () => {
     if (!themeBtn || !themeCtrl) return;
     const isDark = themeCtrl.get() === "dark";
-    themeBtn.textContent = isDark ? "☀ 라이트" : "🌙 다크";
+    themeBtn.innerHTML = isDark
+      ? `<span aria-hidden="true">☀</span><span class="hud-btn-label">라이트</span>`
+      : `<span aria-hidden="true">🌙</span><span class="hud-btn-label">다크</span>`;
     themeBtn.setAttribute("aria-label", isDark ? "라이트 테마로 전환" : "다크 테마로 전환");
   };
 
@@ -64,8 +66,9 @@ export function initHudBar({
     const hh = String(kst.getUTCHours()).padStart(2, "0");
     const mm = String(kst.getUTCMinutes()).padStart(2, "0");
     const ss = String(kst.getUTCSeconds()).padStart(2, "0");
+    const narrow = window.innerWidth < 520;
     if (clockEl) {
-      clockEl.textContent = `KST ${hh}:${mm}:${ss}`;
+      clockEl.textContent = narrow ? `${hh}:${mm}` : `KST ${hh}:${mm}:${ss}`;
     }
     if (countdownEl) {
       const secNow = kst.getUTCHours() * 3600 + kst.getUTCMinutes() * 60 + kst.getUTCSeconds();
@@ -78,7 +81,9 @@ export function initHudBar({
         const dh = Math.floor(diff / 3600);
         const dm = Math.floor((diff % 3600) / 60);
         const ds = diff % 60;
-        label = `21시 마감 -${String(dh).padStart(2, "0")}:${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
+        label = narrow
+          ? `마감 -${String(dh).padStart(2, "0")}:${String(dm).padStart(2, "0")}`
+          : `21시 마감 -${String(dh).padStart(2, "0")}:${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
         if (diff <= 300) cls = "hud-countdown urgent";
         else if (diff <= 900) cls = "hud-countdown soon";
       } else if (secNow < target2130) {
