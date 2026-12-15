@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -92,7 +91,7 @@ def _load_sku_media_map(
         sid = str(row["sku_id"] or "")
         studio = str(row["studio_path"] or "").strip()
         orig = str(row["original_path"] or "").strip()
-        chosen = studio if (studio and Path(studio).is_file()) else (orig or studio)
+        chosen = studio or orig
         if sid and chosen:
             out.setdefault(sid, []).append(chosen)
     return out
@@ -171,6 +170,53 @@ def list_sku_media_files(db: Any, sku_id: str) -> list[str]:
     with db.read_connection() as conn:
         media_map = _load_sku_media_map(conn, [sku_id])
     return media_map.get(sku_id, [])
+
+
+def list_sku_media_candidates(db: Any, sku_id: str) -> list[list[str]]:
+    """Return ordered per-slot [studio_path, original_path] candidates for cross-PC resolution."""
+    with db.read_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT studio_path, original_path
+            FROM sku_media
+            WHERE sku_id = ?
+            ORDER BY is_primary DESC, sort_order ASC, created_at ASC;
+            """,
+            (sku_id,),
+        ).fetchall()
+    slots: list[list[str]] = []
+    for row in rows:
+        studio = str(row["studio_path"] or "").strip()
+        orig = str(row["original_path"] or "").strip()
+        cands: list[str] = []
+        if studio:
+            cands.append(studio)
+        if orig and orig not in cands:
+            cands.append(orig)
+        if cands:
+            slots.append(cands)
+    return slots
+
+
+def list_band_remote_urls(db: Any, band_pid: str) -> list[str]:
+    """Return ordered remote HTTP(S) image URLs recorded for a Band post."""
+    with db.read_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT thumbnail_path, photo_urls_json
+            FROM band_ledger_posts
+            WHERE band_pid = ?
+            LIMIT 1;
+            """,
+            (band_pid,),
+        ).fetchone()
+    if row is None:
+        return []
+    _, remote_urls = _split_band_paths(
+        str(row["thumbnail_path"] or ""),
+        row["photo_urls_json"],
+    )
+    return remote_urls
 
 
 def list_band_media_files(db: Any, band_pid: str) -> list[str]:
@@ -598,6 +644,8 @@ __all__ = [
     "VALID_PICKUP_CHANNELS",
     "VALID_PICKUP_PERIODS",
     "list_band_media_files",
+    "list_band_remote_urls",
+    "list_sku_media_candidates",
     "list_sku_media_files",
     "list_sold_pickup_items",
     "resolve_period_start_date",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import mimetypes
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -76,11 +77,16 @@ def resolve_safe_media_path(
                 if root.name.lower() != anchor.strip("/"):
                     candidates.append(root / anchor.strip("/") / rel_after_anchor)
 
-    # Filename fallback inside media_vault for cross-machine hash-named images
+    # Filename fallback inside media_vault (both raw and ASCII-sanitized names)
     fname = norm_slash.rsplit("/", 1)[-1].strip()
     if fname and Path(fname).suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+        safe_fname = re.sub(r"[^A-Za-z0-9_.-]+", "_", fname)
+        fname_variants = [fname] if safe_fname == fname else [fname, safe_fname]
         for root in roots:
-            candidates.append(root / "media_vault" / fname)
+            for variant in fname_variants:
+                candidates.append(root / "media_vault" / variant)
+                candidates.append(root / "band_backup" / variant)
+                candidates.append(root / "band_learning_thumbs" / variant)
 
     for cand in candidates:
         try:

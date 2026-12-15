@@ -429,6 +429,20 @@ class HubApiServer:
                             size=size,
                         )
                     except (KeyError, FileNotFoundError) as exc:
+                        if media_kind.strip().lower() == "band":
+                            remote_url = daemon.get_band_media_remote_fallback(
+                                store_id,
+                                band_pid=entity_id,
+                                index=idx,
+                            )
+                            if remote_url:
+                                self.send_response(302)
+                                self.send_header("Location", remote_url)
+                                self.send_header("Cache-Control", "private, max-age=120")
+                                self.send_header("Content-Length", "0")
+                                self._send_security_headers()
+                                self.end_headers()
+                                return
                         self._send_json(404, {"error": str(exc)})
                         return
                     except ValueError as exc:

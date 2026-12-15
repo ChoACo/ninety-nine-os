@@ -600,10 +600,34 @@ class WorkstationSyncCoordinator:
                     "ORDER BY created_at DESC;"
                 ).fetchall():
                     sku_id = str(row["sku_id"] or "").strip()
-                    for col in ("original_path", "studio_path"):
+                    for col in ("studio_path", "original_path"):
                         raw = str(row[col] or "").strip()
                         if raw:
                             rows.append((sku_id, raw))
+                try:
+                    for brow in conn.execute(
+                        "SELECT band_pid, thumbnail_path, photo_urls_json "
+                        "FROM band_ledger_posts ORDER BY posted_at DESC;"
+                    ).fetchall():
+                        bpid = str(brow["band_pid"] or "band").strip() or "band"
+                        tpath = str(brow["thumbnail_path"] or "").strip()
+                        if tpath and not tpath.lower().startswith(("http://", "https://")):
+                            rows.append((f"band-{bpid}", tpath))
+                        raw_json = str(brow["photo_urls_json"] or "").strip()
+                        if raw_json.startswith("["):
+                            try:
+                                parsed_urls = json.loads(raw_json)
+                            except Exception:
+                                parsed_urls = []
+                            if isinstance(parsed_urls, list):
+                                for item in parsed_urls:
+                                    sval = str(item or "").strip()
+                                    if sval and not sval.lower().startswith(
+                                        ("http://", "https://")
+                                    ):
+                                        rows.append((f"band-{bpid}", sval))
+                except Exception:
+                    pass
         except Exception as exc:
             logger.debug("Media backfill DB scan skipped for %s: %s", store_id, exc)
             return 0

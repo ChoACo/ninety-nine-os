@@ -44,6 +44,8 @@ from nnos.ledger.mobile_band_repo import (
 )
 from nnos.ledger.mobile_pickup_repo import (
     list_band_media_files,
+    list_band_remote_urls,
+    list_sku_media_candidates,
     list_sku_media_files,
     list_sold_pickup_items,
     set_pickup_mark,
@@ -720,30 +722,64 @@ class HeadlessHubDaemon:
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         norm_kind = str(kind or "").strip().lower()
+        allowed_roots = self._resolve_media_roots(runtime)
+        candidate_paths: list[str] = []
         if norm_kind == "sku":
-            paths = list_sku_media_files(runtime.db, entity_id)
+            slots = list_sku_media_candidates(runtime.db, entity_id)
+            if not slots:
+                paths = list_sku_media_files(runtime.db, entity_id)
+                slots = [[p] for p in paths]
+            if index < 0 or index >= len(slots):
+                raise FileNotFoundError(
+                    f"Media index out of range: {norm_kind}/{entity_id}/{index}"
+                )
+            candidate_paths = slots[index]
         elif norm_kind == "band":
             paths = list_band_media_files(runtime.db, entity_id)
+            if index < 0 or index >= len(paths):
+                raise FileNotFoundError(
+                    f"Media index out of range: {norm_kind}/{entity_id}/{index}"
+                )
+            candidate_paths = [paths[index]]
         else:
             raise ValueError(f"Unsupported media kind: {kind!r}")
 
-        if index < 0 or index >= len(paths):
-            raise FileNotFoundError(f"Media index out of range: {norm_kind}/{entity_id}/{index}")
-
-        allowed_roots = self._resolve_media_roots(runtime)
-        safe_path = resolve_safe_media_path(paths[index], allowed_roots)
+        safe_path: Path | None = None
+        for raw_cand in candidate_paths:
+            safe_path = resolve_safe_media_path(raw_cand, allowed_roots)
+            if safe_path is not None:
+                break
         if safe_path is None:
             logger.warning(
                 "Media not accessible: kind=%s id=%s idx=%s raw=%r roots=%s",
                 norm_kind,
                 entity_id,
                 index,
-                paths[index],
+                candidate_paths,
                 [str(r) for r in allowed_roots],
             )
             raise FileNotFoundError(f"Media file not accessible: {norm_kind}/{entity_id}/{index}")
         thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
         return render_media_bytes(safe_path, size=size, cache_dir=thumb_cache)
+
+    def get_band_media_remote_fallback(
+        self,
+        store_id: str,
+        *,
+        band_pid: str,
+        index: int = 0,
+    ) -> str:
+        """Return remote HTTPS thumbnail URL for a Band post when local file is not synced yet."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            return ""
+        urls = list_band_remote_urls(runtime.db, band_pid)
+        if not urls:
+            return ""
+        if 0 <= index < len(urls):
+            return urls[index]
+        return urls[0]
 
 
     def _default_band_scan_job(self, store_id: str) -> dict[str, Any]:
@@ -1201,7 +1237,8 @@ class HeadlessHubDaemon:
             if key in seen:
                 continue
             seen.add(key)
-            if key not in existing:
+            safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", fname).lower()
+            if key not in existing and safe_key not in existing:
                 missing.append(fname)
         return {
             "store_id": store_id,
