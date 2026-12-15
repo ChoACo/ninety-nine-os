@@ -150,6 +150,7 @@ function renderStoreTabs() {
 const ADMIN_TAB_TITLES = {
   control: "관제 대시보드",
   pickup: "매장 픽업",
+  consolidated: "구매자별 통합보기",
   band: "네이버 밴드",
   rotation: "로테이션 발행",
   system: "토큰 · 서버",
@@ -1341,8 +1342,27 @@ async function renderSystemView(signal) {
   });
 }
 
+let adminConsolidatedCtrl = null;
+
+async function renderConsolidatedView(signal, { force = false } = {}) {
+  const pane = document.getElementById("view-consolidated");
+  if (!pane) return;
+  if (!adminConsolidatedCtrl) {
+    const mod = await import("/shared/consolidated_view.js");
+    adminConsolidatedCtrl = mod.createConsolidatedBuyerView({
+      container: pane,
+      client,
+      lightbox,
+      showToast: (msg, kind) =>
+        showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
+    });
+  }
+  await adminConsolidatedCtrl.load({ force, signal });
+}
+
 function scheduleSseRefresh(delayMs = 450) {
   client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+  client.invalidateCache("/api/consolidated/");
   if (state.sseRefreshTimer) clearTimeout(state.sseRefreshTimer);
   state.sseRefreshTimer = window.setTimeout(() => {
     state.sseRefreshTimer = null;
@@ -1381,6 +1401,7 @@ async function refreshActiveTab({ force = false } = {}) {
   try {
     if (tab === "control") await renderControlView(ac.signal);
     else if (tab === "pickup") await renderPickupView(ac.signal);
+    else if (tab === "consolidated") await renderConsolidatedView(ac.signal, { force });
     else if (tab === "band") await renderBandView(ac.signal);
     else if (tab === "rotation") await renderRotationView(ac.signal);
     else if (tab === "system") await renderSystemView(ac.signal);

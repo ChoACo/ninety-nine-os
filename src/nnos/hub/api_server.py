@@ -117,7 +117,7 @@ class _StoreSnapshotCache:
             if not store_id or store_id == "all":
                 self._entries.clear()
                 return
-            dead = [k for k in self._entries if k[0] == store_id]
+            dead = [k for k in self._entries if k[0] in (store_id, "all")]
             for k in dead:
                 self._entries.pop(k, None)
 
@@ -519,6 +519,12 @@ class HubApiServer:
                 )
                 return False
 
+            def _require_consolidated_access(self, principal: AuthPrincipal) -> bool:
+                if principal.can_access_consolidated:
+                    return True
+                self._send_json(404, {"error": "Not found"})
+                return False
+
             def _read_json_body(
                 self,
                 *,
@@ -879,6 +885,80 @@ class HubApiServer:
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
+                if path == "/api/consolidated/buyer-view":
+                    if not self._require_consolidated_access(principal):
+                        return
+                    qs = parse_qs(parsed.query)
+                    period = str((qs.get("period") or ["7d"])[0] or "7d")
+                    target_date = str((qs.get("date") or [""])[0] or "").strip()
+                    try:
+                        data = server_ref._snapshot_cache.get_or_compute(
+                            "all",
+                            f"consolidated:{period}:{target_date}",
+                            3.0,
+                            lambda: daemon.get_consolidated_buyer_view(
+                                period=period,
+                                target_date=target_date,
+                            ),
+                        )
+                        self._send_json(200, data)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 7
+                    and parts[:3] == ["api", "consolidated", "media"]
+                ):
+                    if not self._require_consolidated_access(principal):
+                        return
+                    store_id = unquote(parts[3])
+                    if store_id not in ("damine", "ninety_nine"):
+                        self._send_json(404, {"error": "Not found"})
+                        return
+                    media_kind = unquote(parts[4])
+                    entity_id = unquote(parts[5])
+                    qs = parse_qs(parsed.query)
+                    size = str((qs.get("size") or ["thumb"])[0] or "thumb")
+                    try:
+                        idx = int(parts[6])
+                        raw_bytes, content_type = daemon.get_media_image(
+                            store_id,
+                            kind=media_kind,
+                            entity_id=entity_id,
+                            index=idx,
+                            size=size,
+                        )
+                    except (KeyError, FileNotFoundError) as exc:
+                        if media_kind.strip().lower() == "band":
+                            remote_url = daemon.get_band_media_remote_fallback(
+                                store_id,
+                                band_pid=entity_id,
+                                index=idx,
+                            )
+                            if remote_url:
+                                self.send_response(302)
+                                self.send_header("Location", remote_url)
+                                self.send_header("Cache-Control", "private, max-age=120")
+                                self.send_header("Content-Length", "0")
+                                self._send_security_headers()
+                                self.end_headers()
+                                return
+                        self._send_json(404, {"error": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self._send_security_headers()
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                    return
                 if (
                     len(parts) == 5
                     and parts[:2] == ["api", "stores"]
@@ -1093,7 +1173,11 @@ class HubApiServer:
                     "/api/push/unsubscribe",
                     "/api/push/test",
                 }
-                if not is_pickup_toggle and not is_self_push_route:
+                is_consolidated_toggle = path == "/api/consolidated/toggle"
+                if is_consolidated_toggle:
+                    if not self._require_consolidated_access(principal):
+                        return
+                elif not is_pickup_toggle and not is_self_push_route:
                     if not self._require_admin(principal):
                         return
                 if path == "/api/hub/upload-apk":
@@ -1177,6 +1261,29 @@ class HubApiServer:
                         200,
                         server_ref._push_manager.update_preferences(principal, body),
                     )
+                    return
+                if path == "/api/consolidated/toggle":
+                    if not self._require_consolidated_access(principal):
+                        return
+                    source_store = str(body.get("source_store") or "").strip().lower()
+                    item_key = str(body.get("item_key") or "").strip()
+                    picked_up = bool(body.get("picked_up"))
+                    try:
+                        data = daemon.toggle_consolidated_pickup(
+                            source_store=source_store,
+                            item_key=item_key,
+                            picked_up=picked_up,
+                        )
+                        self._send_json(200, data)
+                    except PermissionError as exc:
+                        self._send_json(
+                            409,
+                            {"error": str(exc), "code": "waiting_ninety_nine_pickup"},
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
                 if path == "/api/push/subscribe":
                     raw_sub = body.get("subscription")

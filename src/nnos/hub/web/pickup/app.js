@@ -89,7 +89,8 @@ const state = {
   customDate: "",
   statusFilter: "pending",
   viewMode: loadSavedViewMode(),
-  buyerGroup: false,
+  sessionMode: "pickup",
+  canAccessConsolidated: false,
   query: "",
   items: [],
   carouselIndexMap: new Map(),
@@ -853,47 +854,7 @@ function renderList({ celebrate = false } = {}) {
     return;
   }
 
-  if (state.buyerGroup) {
-    const groups = new Map();
-    visible.forEach((it, idx) => {
-      const buyer = buyerLabel(it);
-      if (!groups.has(buyer)) groups.set(buyer, []);
-      groups.get(buyer).push({ it, idx });
-    });
-    pickupListEl.innerHTML = Array.from(groups.entries())
-      .map(([buyer, entries], gIdx) => {
-        const sumKrw = entries.reduce((acc, e) => acc + Number(e.it.sold_price_krw || 0), 0);
-        const pendingEntries = entries.filter((e) => !e.it.picked_up);
-        return `<div class="card" style="grid-column:1/-1;display:flex;flex-direction:column;gap:10px;">
-          <div class="buyer-group-header">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong>👤 @${escapeHtml(buyer)} (${entries.length}건)</strong>
-              <span class="chip sky" style="font-variant-numeric:tabular-nums;">${formatKrw(sumKrw)}</span>
-            </div>
-            ${
-              pendingEntries.length > 0
-                ? `<button type="button" class="btn btn-emerald batch-buyer-btn" data-gidx="${gIdx}">✓ ${pendingEntries.length}건 일괄 픽업</button>`
-                : `<span class="chip ok">합포장 완료</span>`
-            }
-          </div>
-          <div class="grid-cards">${entries.map((e) => buildItemCardHtml(e.it, e.idx)).join("")}</div>
-        </div>`;
-      })
-      .join("");
-
-    const groupList = Array.from(groups.values());
-    pickupListEl.querySelectorAll(".batch-buyer-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const entries = groupList[Number(btn.dataset.gidx)] || [];
-        const pendingEntries = entries.filter((e) => !e.it.picked_up);
-        if (!pendingEntries.length) return;
-        btn.disabled = true;
-        await batchTogglePickup(pendingEntries.map((e) => e.it), true);
-      });
-    });
-  } else {
-    pickupListEl.innerHTML = visible.map((it, idx) => buildItemCardHtml(it, idx)).join("");
-  }
+  pickupListEl.innerHTML = visible.map((it, idx) => buildItemCardHtml(it, idx)).join("");
 
   pickupListEl.querySelectorAll(".photo-open-btn").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -1082,6 +1043,103 @@ async function loadPickup() {
   }
 }
 
+let consolidatedCtrl = null;
+let consolidatedHostEl = null;
+let consolidatedNavEl = null;
+
+function teardownConsolidatedSession() {
+  state.canAccessConsolidated = false;
+  state.sessionMode = "pickup";
+  consolidatedCtrl = null;
+  if (consolidatedNavEl) {
+    consolidatedNavEl.remove();
+    consolidatedNavEl = null;
+  }
+  if (consolidatedHostEl) {
+    consolidatedHostEl.remove();
+    consolidatedHostEl = null;
+  }
+  const mainEl = document.querySelector(".page-body");
+  if (mainEl) {
+    Array.from(mainEl.children).forEach((el) => {
+      el.style.display = "";
+    });
+  }
+  const pill = document.querySelector(".floating-channel-pill");
+  if (pill) pill.style.display = "";
+}
+
+async function switchPickupSession(mode) {
+  if (!state.canAccessConsolidated) mode = "pickup";
+  state.sessionMode = mode === "consolidated" ? "consolidated" : "pickup";
+  if (consolidatedNavEl) {
+    consolidatedNavEl.querySelectorAll("[data-session]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.session === state.sessionMode);
+    });
+  }
+  const mainEl = document.querySelector(".page-body");
+  const pill = document.querySelector(".floating-channel-pill");
+  if (state.sessionMode === "consolidated") {
+    if (mainEl) {
+      Array.from(mainEl.children).forEach((el) => {
+        if (el !== consolidatedHostEl) el.style.display = "none";
+      });
+    }
+    if (pill) pill.style.display = "none";
+    if (consolidatedHostEl) consolidatedHostEl.style.display = "";
+    if (!consolidatedCtrl && consolidatedHostEl) {
+      const mod = await import("/shared/consolidated_view.js");
+      consolidatedCtrl = mod.createConsolidatedBuyerView({
+        container: consolidatedHostEl,
+        client,
+        lightbox,
+        showToast: (msg, kind) =>
+          showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
+      });
+    }
+    await consolidatedCtrl?.load({ force: false });
+  } else {
+    if (mainEl) {
+      Array.from(mainEl.children).forEach((el) => {
+        if (el !== consolidatedHostEl) el.style.display = "";
+      });
+    }
+    if (consolidatedHostEl) consolidatedHostEl.style.display = "none";
+    if (pill) pill.style.display = "";
+    void loadPickup();
+  }
+}
+
+function mountConsolidatedSessionIfAllowed(me) {
+  teardownConsolidatedSession();
+  if (!me || me.can_access_consolidated !== true) return;
+  state.canAccessConsolidated = true;
+  const subHeaderLeft = document.querySelector(".sub-header > div:first-child");
+  if (subHeaderLeft) {
+    const nav = document.createElement("div");
+    nav.id = "sessionModeTabs";
+    nav.className = "store-tabs";
+    nav.setAttribute("role", "tablist");
+    nav.innerHTML = `
+      <button type="button" class="store-tab active" data-session="pickup">🛍️ 매장 픽업</button>
+      <button type="button" class="store-tab" data-session="consolidated">📦 구매자 통합</button>
+    `;
+    nav.querySelectorAll("[data-session]").forEach((btn) => {
+      btn.addEventListener("click", () => void switchPickupSession(btn.dataset.session));
+    });
+    subHeaderLeft.appendChild(nav);
+    consolidatedNavEl = nav;
+  }
+  const mainEl = document.querySelector(".page-body");
+  if (mainEl) {
+    const host = document.createElement("section");
+    host.id = "consolidatedSessionPane";
+    host.style.display = "none";
+    mainEl.appendChild(host);
+    consolidatedHostEl = host;
+  }
+}
+
 async function bootstrap() {
   syncViewModeButtons();
   syncOfflineQueueBadge();
@@ -1106,6 +1164,8 @@ async function bootstrap() {
     hud.setRoleBadge(me.label || `${scopeText} 픽업`, "pickup");
     document.getElementById("kpiScope").textContent = scopeText;
     authOverlay.classList.remove("open");
+    state.whoami = me;
+    mountConsolidatedSessionIfAllowed(me);
     renderStoreTabs();
     void loadPickup();
     state.sse?.close();
@@ -1133,7 +1193,12 @@ async function bootstrap() {
           evt === "band_posts_synced"
         ) {
           pwaNotif.recordNotification("새 매장 픽업 목록이 갱신되었습니다.");
-          schedulePickupReload(450);
+          client.invalidateCache("/api/consolidated/");
+          if (state.sessionMode === "consolidated" && consolidatedCtrl) {
+            void consolidatedCtrl.refresh();
+          } else {
+            schedulePickupReload(450);
+          }
         }
       },
     });
@@ -1175,10 +1240,6 @@ document.getElementById("periodSelect")?.addEventListener("change", (e) => {
   state.customDate = "";
   void loadPickup();
 });
-document.getElementById("buyerGroupToggle")?.addEventListener("change", (e) => {
-  state.buyerGroup = Boolean(e.target.checked);
-  renderList();
-});
 document.getElementById("searchInput")?.addEventListener("input", (e) => {
   state.query = e.target.value;
   if (pickupSearchTimer) clearTimeout(pickupSearchTimer);
@@ -1187,7 +1248,13 @@ document.getElementById("searchInput")?.addEventListener("input", (e) => {
     renderList();
   }, 120);
 });
-document.getElementById("refreshBtn")?.addEventListener("click", () => void loadPickup());
+document.getElementById("refreshBtn")?.addEventListener("click", () => {
+  if (state.sessionMode === "consolidated" && consolidatedCtrl) {
+    void consolidatedCtrl.refresh();
+  } else {
+    void loadPickup();
+  }
+});
 document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 픽업 토큰을 입력하세요."));
 authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();

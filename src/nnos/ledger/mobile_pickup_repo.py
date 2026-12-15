@@ -862,3 +862,96 @@ __all__ = [
     "resolve_period_start_date",
     "set_pickup_mark",
 ]
+
+
+def _ensure_consolidated_marks_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consolidated_pickup_marks (
+            source_store TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            picked_up INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (source_store, item_key)
+        );
+        """
+    )
+
+
+def read_consolidated_marks(
+    db: Any,
+    *,
+    source_store: str = "ninety_nine",
+) -> dict[str, bool]:
+    """Read 2nd-stage consolidated pickup completion marks for a source store."""
+    src = str(source_store or "ninety_nine").strip().lower()
+    with db.write_connection() as conn:
+        _ensure_consolidated_marks_table(conn)
+        rows = conn.execute(
+            """
+            SELECT item_key, picked_up
+            FROM consolidated_pickup_marks
+            WHERE source_store = ?;
+            """,
+            (src,),
+        ).fetchall()
+    return {str(r["item_key"]): bool(r["picked_up"]) for r in rows}
+
+
+def set_consolidated_mark(
+    db: Any,
+    *,
+    source_store: str,
+    item_key: str,
+    picked_up: bool,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """Persist 2nd-stage consolidated pickup completion mark."""
+    src = str(source_store or "").strip().lower()
+    if not src:
+        raise ValueError("source_store is required")
+    norm_key = str(item_key or "").strip()
+    if not norm_key:
+        raise ValueError("item_key is required")
+    ts = updated_at or kst_now().isoformat(timespec="seconds")
+    val = 1 if picked_up else 0
+    with db.write_connection() as conn:
+        _ensure_consolidated_marks_table(conn)
+        conn.execute(
+            """
+            INSERT INTO consolidated_pickup_marks (source_store, item_key, picked_up, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(source_store, item_key) DO UPDATE SET
+                picked_up = excluded.picked_up,
+                updated_at = excluded.updated_at;
+            """,
+            (src, norm_key, val, ts),
+        )
+    return {
+        "ok": True,
+        "source_store": src,
+        "item_key": norm_key,
+        "picked_up": bool(val),
+        "updated_at": ts,
+    }
+
+
+def is_band_item_picked_up(db: Any, *, item_key: str) -> bool:
+    """Return True if the given band item_key is marked picked_up=1 in mobile_pickup_marks."""
+    norm_key = str(item_key or "").strip()
+    if not norm_key:
+        return False
+    try:
+        with db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT picked_up
+                FROM mobile_pickup_marks
+                WHERE channel_code = 'band' AND item_key = ?
+                LIMIT 1;
+                """,
+                (norm_key,),
+            ).fetchone()
+            return bool(row and row["picked_up"])
+    except sqlite3.OperationalError:
+        return False

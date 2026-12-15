@@ -86,6 +86,11 @@ class AuthPrincipal:
             return True
         return str(store_id or "").strip() in self.allowed_stores
 
+    @property
+    def can_access_consolidated(self) -> bool:
+        """Only admin tokens and tokens with damine store access may see consolidated view."""
+        return bool(self.is_admin or self.can_access_store("damine"))
+
     def filter_stores(self, store_ids: Sequence[str]) -> list[str]:
         all_ids = [str(s) for s in store_ids]
         if self.is_admin or self.store_scope == STORE_SCOPE_ALL or not self.allowed_stores:
@@ -100,10 +105,12 @@ class AuthPrincipal:
             return False
         if not store_id or store_id == "hub":
             return False
+        if self.can_access_consolidated and store_id in ("all", "ninety_nine", "damine"):
+            return True
         return self.can_access_store(store_id)
 
     def to_public_dict(self, available_stores: Sequence[str] = ()) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "token_id": self.token_id,
             "role": self.role,
             "is_admin": self.is_admin,
@@ -114,6 +121,10 @@ class AuthPrincipal:
             else list(self.allowed_stores),
             "entry_path": self.entry_path,
         }
+        # Omit key entirely for ninety_nine-only tokens so its existence is hidden
+        if self.can_access_consolidated:
+            out["can_access_consolidated"] = True
+        return out
 
 
 class HubTokenRegistry:

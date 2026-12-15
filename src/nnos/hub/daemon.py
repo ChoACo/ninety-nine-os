@@ -50,12 +50,15 @@ from nnos.ledger.mobile_band_repo import (
     read_band_monitor_snapshot,
 )
 from nnos.ledger.mobile_pickup_repo import (
+    is_band_item_picked_up,
     list_band_media_files,
     list_band_remote_urls,
     list_sku_band_remote_urls,
     list_sku_media_candidates,
     list_sku_media_files,
     list_sold_pickup_items,
+    read_consolidated_marks,
+    set_consolidated_mark,
     set_pickup_mark,
 )
 from nnos.ledger.mobile_rotation_repo import (
@@ -830,6 +833,250 @@ class HeadlessHubDaemon:
         )
         payload = {"store_id": store_id, **result}
         self._event_bus.publish("pickup_updated", store_id, payload)
+        return payload
+
+    def _consolidated_storage_db(self) -> Any:
+        with self._lock:
+            runtime = self._runtimes.get("damine") or next(iter(self._runtimes.values()), None)
+        if runtime is None:
+            raise KeyError("No store runtime available for consolidated marks")
+        return runtime.db
+
+    @staticmethod
+    def _rewrite_consolidated_media_url(url: str, store_id: str) -> str:
+        raw = str(url or "").strip()
+        prefix = f"/api/stores/{store_id}/media/"
+        if raw.startswith(prefix):
+            return f"/api/consolidated/media/{store_id}/" + raw[len(prefix) :]
+        return raw
+
+    def get_consolidated_buyer_view(
+        self,
+        *,
+        period: str = "7d",
+        target_date: str = "",
+    ) -> dict[str, Any]:
+        """Return Band-only buyer-grouped view merging damine + ninety_nine with 2-stage status."""
+        now = kst_now()
+        with self._lock:
+            store_runtimes = [
+                (sid, self._runtimes[sid])
+                for sid in ("damine", "ninety_nine")
+                if sid in self._runtimes
+            ]
+        storage_db = self._consolidated_storage_db()
+        nn_marks = read_consolidated_marks(storage_db, source_store="ninety_nine")
+
+        merged_items: list[dict[str, Any]] = []
+        for sid, runtime in store_runtimes:
+            snap = list_sold_pickup_items(
+                runtime.db,
+                store_id=sid,
+                channel="band",
+                period=period,
+                target_date=target_date,
+                captured_at=now,
+            )
+            store_label = "다미네옷가게" if sid == "damine" else "나인티나인"
+            for raw_item in snap.get("items") or []:
+                item = dict(raw_item)
+                item_key = str(item.get("item_key") or "").strip()
+                item["source_store"] = sid
+                item["store_label"] = store_label
+                if item.get("thumbnail_url"):
+                    item["thumbnail_url"] = self._rewrite_consolidated_media_url(
+                        str(item["thumbnail_url"]), sid
+                    )
+                if isinstance(item.get("photo_urls"), list):
+                    item["photo_urls"] = [
+                        self._rewrite_consolidated_media_url(str(u), sid)
+                        for u in item["photo_urls"]
+                    ]
+                if isinstance(item.get("photos"), list):
+                    rewritten_photos = []
+                    for entry in item["photos"]:
+                        if isinstance(entry, str):
+                            rewritten_photos.append(
+                                self._rewrite_consolidated_media_url(entry, sid)
+                            )
+                        elif isinstance(entry, dict):
+                            cp = dict(entry)
+                            for k in ("thumb_url", "orig_url", "url"):
+                                if cp.get(k):
+                                    cp[k] = self._rewrite_consolidated_media_url(str(cp[k]), sid)
+                            rewritten_photos.append(cp)
+                        else:
+                            rewritten_photos.append(entry)
+                    item["photos"] = rewritten_photos
+                if sid == "damine":
+                    damine_done = bool(item.get("picked_up"))
+                    item["nn_picked_up"] = None
+                    item["consolidated_picked_up"] = damine_done
+                    item["picked_up"] = damine_done
+                    item["display_stage"] = "done" if damine_done else "ready"
+                    item["can_toggle"] = True
+                else:
+                    nn_done = bool(item.get("picked_up"))
+                    c_done = bool(nn_marks.get(item_key, False)) if nn_done else False
+                    item["nn_picked_up"] = nn_done
+                    item["consolidated_picked_up"] = c_done
+                    item["picked_up"] = c_done
+                    if not nn_done:
+                        item["display_stage"] = "waiting_nn"
+                        item["can_toggle"] = False
+                    elif c_done:
+                        item["display_stage"] = "done"
+                        item["can_toggle"] = True
+                    else:
+                        item["display_stage"] = "ready"
+                        item["can_toggle"] = True
+                merged_items.append(item)
+
+        stage_order = {"ready": 0, "waiting_nn": 1, "done": 2}
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for it in merged_items:
+            buyer = str(it.get("buyer_nickname") or "").strip() or "미확인 구매자"
+            buckets.setdefault(buyer, []).append(it)
+
+        groups: list[dict[str, Any]] = []
+        for buyer, b_items in buckets.items():
+            b_items.sort(
+                key=lambda x: (
+                    stage_order.get(str(x.get("display_stage") or "ready"), 9),
+                    str(x.get("sold_at") or ""),
+                ),
+            )
+            # Within same stage, newest sold_at first
+            ready_list = sorted(
+                [x for x in b_items if x["display_stage"] == "ready"],
+                key=lambda x: str(x.get("sold_at") or ""),
+                reverse=True,
+            )
+            wait_list = sorted(
+                [x for x in b_items if x["display_stage"] == "waiting_nn"],
+                key=lambda x: str(x.get("sold_at") or ""),
+                reverse=True,
+            )
+            done_list = sorted(
+                [x for x in b_items if x["display_stage"] == "done"],
+                key=lambda x: str(x.get("sold_at") or ""),
+                reverse=True,
+            )
+            ordered = ready_list + wait_list + done_list
+            done_cnt = len(done_list)
+            ready_cnt = len(ready_list)
+            wait_cnt = len(wait_list)
+            damine_cnt = sum(1 for x in ordered if x["source_store"] == "damine")
+            nn_cnt = sum(1 for x in ordered if x["source_store"] == "ninety_nine")
+            subtotal = sum(int(x.get("sold_price_krw") or 0) for x in ordered)
+            latest_sold = max((str(x.get("sold_at") or "") for x in ordered), default="")
+            groups.append(
+                {
+                    "buyer_nickname": buyer,
+                    "item_count": len(ordered),
+                    "done_count": done_cnt,
+                    "ready_count": ready_cnt,
+                    "waiting_nn_count": wait_cnt,
+                    "remaining_count": ready_cnt + wait_cnt,
+                    "all_done": done_cnt == len(ordered),
+                    "damine_count": damine_cnt,
+                    "nn_count": nn_cnt,
+                    "subtotal_krw": subtotal,
+                    "latest_sold_at": latest_sold,
+                    "items": ordered,
+                }
+            )
+
+        incomplete = [g for g in groups if not g["all_done"]]
+        complete = [g for g in groups if g["all_done"]]
+        incomplete.sort(
+            key=lambda g: (
+                1 if g["ready_count"] > 0 else 0,
+                str(g["latest_sold_at"]),
+                g["item_count"],
+            ),
+            reverse=True,
+        )
+        complete.sort(
+            key=lambda g: (str(g["latest_sold_at"]), g["item_count"]),
+            reverse=True,
+        )
+        ordered_groups = incomplete + complete
+        ordered_items = [it for g in ordered_groups for it in g["items"]]
+
+        done_total = sum(1 for x in ordered_items if x["display_stage"] == "done")
+        ready_total = sum(1 for x in ordered_items if x["display_stage"] == "ready")
+        wait_total = sum(1 for x in ordered_items if x["display_stage"] == "waiting_nn")
+        revenue_total = sum(int(x.get("sold_price_krw") or 0) for x in ordered_items)
+
+        return {
+            "channel": "band",
+            "period": str(period or "7d").strip().lower(),
+            "target_date": str(target_date or "").strip(),
+            "captured_at": now.isoformat(),
+            "total_count": len(ordered_items),
+            "done_count": done_total,
+            "ready_count": ready_total,
+            "waiting_nn_count": wait_total,
+            "buyer_count": len(ordered_groups),
+            "total_revenue_krw": revenue_total,
+            "buyer_groups": ordered_groups,
+            "items": ordered_items,
+        }
+
+    def toggle_consolidated_pickup(
+        self,
+        *,
+        source_store: str,
+        item_key: str,
+        picked_up: bool,
+    ) -> dict[str, Any]:
+        """Toggle pickup completion from the Consolidated Buyer View with 2-stage NN lock."""
+        src = str(source_store or "").strip().lower()
+        key = str(item_key or "").strip()
+        if src not in ("damine", "ninety_nine"):
+            raise ValueError(f"Unsupported source_store: {source_store!r}")
+        if not key:
+            raise ValueError("item_key is required")
+
+        if src == "damine":
+            res = self.toggle_pickup_mark(
+                "damine",
+                channel_code="band",
+                item_key=key,
+                picked_up=bool(picked_up),
+            )
+            return {
+                **res,
+                "source_store": "damine",
+                "display_stage": "done" if res.get("picked_up") else "ready",
+            }
+
+        with self._lock:
+            nn_runtime = self._runtimes.get("ninety_nine")
+        if nn_runtime is None:
+            raise KeyError("Unknown store_id: ninety_nine")
+
+        nn_done = is_band_item_picked_up(nn_runtime.db, item_key=key)
+        if not nn_done:
+            raise PermissionError(
+                "나인티나인 매장에서 아직 픽업 완료되지 않은 상품입니다. "
+                "나인티 픽업 후 처리할 수 있습니다."
+            )
+
+        storage_db = self._consolidated_storage_db()
+        res = set_consolidated_mark(
+            storage_db,
+            source_store="ninety_nine",
+            item_key=key,
+            picked_up=bool(picked_up),
+        )
+        payload = {
+            **res,
+            "store_id": "all",
+            "display_stage": "done" if res.get("picked_up") else "ready",
+        }
+        self._event_bus.publish("pickup_updated", "all", payload)
         return payload
 
     def _resolve_media_roots(self, runtime: Any) -> list[Path]:

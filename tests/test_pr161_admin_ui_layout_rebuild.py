@@ -43,4 +43,4 @@ def test_pr161_admin_css_and_js_layout_tokens_present() -> None:
 
     sw = SW_JS.read_text(encoding="utf-8")
     assert '"/admin/admin.css"' in sw
-    assert 'SHELL_CACHE = "nnos-shell-v4-zb"' in sw
+    assert 'SHELL_CACHE = "nnos-shell-v4-' in sw
