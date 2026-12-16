@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 from .band_inventory import ACTIVE, BandInventoryStore
 from .band_jobs import KST, load_jobs, save_jobs
-from .band_session import DEFAULT_BAND_URL, acquire_band_page
+from .band_session import DEFAULT_BAND_URL, acquire_band_page, suppress_band_tab_pruning
 import logging
 
 logger = logging.getLogger(__name__)
@@ -329,7 +329,7 @@ class BandSoldScanner:
                     unlogged.append(account.id)
                     log(f"{account.name}: 전용 크롬 연결 실패")
                     continue
-                with sync_playwright() as playwright:
+                with suppress_band_tab_pruning(), sync_playwright() as playwright:
                     browser = playwright.chromium.connect_over_cdp(state["endpoint"])
                     context = browser.contexts[0]
                     try:
@@ -394,10 +394,8 @@ class BandSoldScanner:
                 unlogged.append(account.id)
                 log(f"{account.name}: 스캔 실패 · {exc}")
             finally:
-                try:
-                    session.close()
-                except Exception as exc:
-                    log(f"{account.name}: 전용 크롬 종료 확인 실패 · {exc}")
+                # Keep persistent Band Chrome session alive for subsequent jobs and pinned tabs.
+                pass
 
         target_jobs_path = jobs_path or (self.accounts_store.root / "default" / "jobs.json")
         expired = [item.item_uid for item in expired_at_start]

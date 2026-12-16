@@ -155,7 +155,6 @@ class BandSession:
             if version["webSocketDebuggerUrl"].split(str(port), 1)[-1] != lines[1]:
                 raise ValueError("Chrome session identity changed")
             pages = self._read(port, "/json/list")
-            self._prune_extra_http_tabs(port, pages)
             target = next((page for page in pages if page.get("type") == "page"
                            and page.get("url", "").split("#")[0] == DEFAULT_BAND_URL), None)
             ua = f"{version.get('User-Agent', '')} {version.get('Browser', '')}".lower()
@@ -249,7 +248,12 @@ class BandSession:
             band_targets[0],
         )
         for target in page_targets:
-            if target is keep or is_band_permission_page_url(target.get("url", "")):
+            target_url = str(target.get("url", "") or "").lower()
+            if (
+                target is keep
+                or is_band_permission_page_url(target_url)
+                or "/my/post" in target_url
+            ):
                 continue
             if target in band_targets or _is_blank_page_url(target.get("url", "")):
                 target_id = target.get("id")

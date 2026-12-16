@@ -1622,7 +1622,18 @@ class HeadlessHubDaemon:
             self._event_bus.publish("band_scan_progress", store_id, snap)
 
         def _worker() -> None:
+            from contextlib import ExitStack
+            from nnos.channels.band.shell_band.band_session import suppress_band_tab_pruning
+
+            _scan_stack = ExitStack()
             try:
+                _scan_stack.enter_context(suppress_band_tab_pruning())
+                _scan_stack.enter_context(
+                    self._acquire_channel_session_lock(store_id, "band", "default")
+                )
+                _scan_stack.enter_context(
+                    self._acquire_channel_session_lock(store_id, "band", "slot2")
+                )
                 summary = ""
                 if norm_mode == "reconcile":
                     fn = getattr(runtime, "reconcile_band_sales_and_hide_bunjang", None)
@@ -1685,6 +1696,8 @@ class HeadlessHubDaemon:
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("band_scan_finished", store_id, snap)
+            finally:
+                _scan_stack.close()
 
         threading.Thread(
             target=_worker,

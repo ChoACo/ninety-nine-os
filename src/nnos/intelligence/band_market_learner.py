@@ -225,8 +225,20 @@ class BandHistoryCollector:
                 past_cutoff_batches = 0
                 for _ in range(max_scrolls):
                     self._expand_own_post_comments(page)
+                    try:
+                        raw_html = page.content()
+                    except Exception as exc:
+                        if seen:
+                            logger.warning(
+                                "BAND own-posts scroll ended early for %s (%d posts kept): %s",
+                                account_id,
+                                len(seen),
+                                exc,
+                            )
+                            break
+                        raise
                     parsed = parse_band_posts_html(
-                        page.content(),
+                        raw_html,
                         account_id=account_id,
                         is_own_post=True,
                         now=self._now(),
@@ -464,32 +476,46 @@ class BandHistoryCollector:
         playwright = sync_playwright().start()
         try:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-            from nnos.channels.band.shell_band.band_session import acquire_band_page
+            from nnos.channels.band.shell_band.band_session import (
+                acquire_band_page,
+                suppress_band_tab_pruning,
+            )
 
-            page = acquire_band_page(browser.contexts[0], url)
-            page.set_default_timeout(12_000)
-            page.goto(url)
+            prune_guard = suppress_band_tab_pruning()
+            prune_guard.__enter__()
+            try:
+                page = acquire_band_page(browser.contexts[0], url)
+                page.set_default_timeout(12_000)
+                page.goto(url)
+            except Exception:
+                prune_guard.__exit__(None, None, None)
+                raise
             self._active_pages[account_id] = page
-            self._active_sessions[account_id] = (session, playwright)
+            self._active_sessions[account_id] = (session, playwright, prune_guard)
             return page
         except Exception:
             playwright.stop()
-            session.close()
             raise
 
     def _close_session(self, account_id: str) -> None:
         active = getattr(self, "_active_sessions", {}).pop(account_id, None)
         getattr(self, "_active_pages", {}).pop(account_id, None)
         if active is not None:
-            session, playwright = active
-            try:
-                session.close()
-            except Exception as exc:
-                logger.warning("BAND learning session close failed: %s", exc)
+            prune_guard = None
+            if len(active) == 3:
+                _session, playwright, prune_guard = active
+            else:
+                _session, playwright = active
+            # Keep the persistent Server PC Chrome browser alive; disconnect Playwright only.
             try:
                 playwright.stop()
             except Exception as exc:
                 logger.warning("BAND learning Playwright close failed: %s", exc)
+            if prune_guard is not None:
+                try:
+                    prune_guard.__exit__(None, None, None)
+                except Exception:
+                    pass
 
     @staticmethod
     def _expand_own_post_comments(page: Any) -> int:
