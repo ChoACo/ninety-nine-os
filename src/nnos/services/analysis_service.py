@@ -538,13 +538,35 @@ class AnalysisServiceMixin(AnalysisStudioMediaMixin, RuntimeServiceMixin):
             )
             locked_cache_values = {name: locked_values[name] for name in sorted(locked_fields)}
             image_hashes = [payload.sha256_hex for payload in payloads]
+            from nnos.intelligence.ai_single_flight import (
+                AI_VISION_SINGLE_FLIGHT,
+                ContentAddressedAiDiskCache,
+            )
+
             vision_cache_key = vision_cache.make_cache_key(
                 model_name, image_hashes, locked_cache_values
             )
+            disk_cache_root = getattr(self.db, "path", None)
+            ai_disk_cache = (
+                ContentAddressedAiDiskCache(Path(disk_cache_root).parent / "ai_sha256_cache")
+                if disk_cache_root is not None and str(disk_cache_root) != ":memory:"
+                else None
+            )
             cached_analysis = None if force_refresh else vision_cache.get_analysis(vision_cache_key)
+            if cached_analysis is None and not force_refresh and ai_disk_cache is not None:
+                disk_hit = ai_disk_cache.get(vision_cache_key)
+                if disk_hit is not None:
+                    cached_analysis = disk_hit
+                    vision_cache.save_analysis(
+                        cache_key=vision_cache_key,
+                        model_name=model_name,
+                        image_sha256_sequence=image_hashes,
+                        locked_fields=locked_cache_values,
+                        payload=disk_hit,
+                        sku_id=sku_id,
+                    )
             if cached_analysis is None:
-                response = self.openrouter_client.call_role(
-                    "writing",
+                vision_prompt = (
                     KOREAN_COPY_REQUIREMENT
                     + lock_prompt
                     + (
@@ -568,40 +590,67 @@ class AnalysisServiceMixin(AnalysisStudioMediaMixin, RuntimeServiceMixin):
                         "목택이 없거나 훼손되어 브랜드 글자를 전혀 읽을 수 없을 때만 "
                         "brand를 노브랜드로 반환하세요. "
                         "작은 목택 보조 사이즈를 확인하세요. "
-                        "상품명은 의류의 경우 [사이즈], 브랜드, 디자인 특징, 품목 순서로 작성하고 "
-                        "(안내어 자체를 복사하지 말고) 색상은 쓰지 마세요. "
+                        "상품명은 의류의 경우 [사이즈], 브랜드, 디자인 특징, 품목 순서로 "
+                        "작성하고 (안내어 자체를 복사하지 말고) 색상은 쓰지 마세요. "
                         "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
                         "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
                         "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
                         "visual_condition_grade와 한국어 condition_signals(최대 3개)를 정하고, "
                         "상태 등급은 S(미사용 증거), A+(사용감 거의 없음), A(미세 사용감), "
                         "B(눈에 띄는 사용감), C(뚜렷한 하자) 기준으로 판단하세요. "
-                        "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 함께 반환하세요. "
+                        "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 반환하세요. "
                         "고가 디자이너/아카이브는 HIGH_END, 대중 인지도 브랜드는 MAINSTREAM, "
                         "그 외는 NON_MAINSTREAM으로 분류하고, "
                         "확인 근거가 부족하면 과장하지 마세요. "
                         "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
                         "한국어 품목으로 작성하세요.\n"
                     )
-                    + str(facts),
-                    bucket=analysis_bucket,
-                    images=payloads,
-                    max_images=STUDIO_VISION_MAX_IMAGE_COUNT,
-                    max_tokens=2_400 if force_refresh else 1_200,
-                    sku_id=sku_id,
-                    extra_cache_context={"studio_review": True},
-                    force_refresh=force_refresh,
-                    model_override=CLEAN_REANALYZE_VISION_MODEL if force_refresh else None,
+                    + str(facts)
                 )
-                response_data = response.data
-                usage_id = response.usage_id
-                vision_cache.save_analysis(
-                    cache_key=vision_cache_key,
-                    model_name=model_name,
-                    image_sha256_sequence=image_hashes,
-                    locked_fields=locked_cache_values,
-                    payload=response_data,
-                    sku_id=sku_id,
+
+                def _invoke_vision_call(
+                    _vc: Any = vision_cache,
+                    _vkey: str = vision_cache_key,
+                    _prompt: str = vision_prompt,
+                    _bucket: Any = analysis_bucket,
+                    _imgs: Any = payloads,
+                    _sid: str = sku_id,
+                    _model: str = model_name,
+                    _hashes: list[str] = image_hashes,
+                    _locked: dict[str, Any] = locked_cache_values,
+                    _disk: Any = ai_disk_cache,
+                ) -> tuple[dict[str, Any], str]:
+                    if not force_refresh:
+                        recheck = _vc.get_analysis(_vkey)
+                        if recheck is not None:
+                            return recheck, "vision_analysis_cache"
+                    resp = self.openrouter_client.call_role(
+                        "writing",
+                        _prompt,
+                        bucket=_bucket,
+                        images=_imgs,
+                        max_images=STUDIO_VISION_MAX_IMAGE_COUNT,
+                        max_tokens=2_400 if force_refresh else 1_200,
+                        sku_id=_sid,
+                        extra_cache_context={"studio_review": True},
+                        force_refresh=force_refresh,
+                        model_override=CLEAN_REANALYZE_VISION_MODEL if force_refresh else None,
+                    )
+                    _vc.save_analysis(
+                        cache_key=_vkey,
+                        model_name=_model,
+                        image_sha256_sequence=_hashes,
+                        locked_fields=_locked,
+                        payload=resp.data,
+                        sku_id=_sid,
+                    )
+                    if _disk is not None:
+                        _disk.put(_vkey, resp.data, model_name=_model)
+                    return resp.data, resp.usage_id
+
+                response_data, usage_id = AI_VISION_SINGLE_FLIGHT.run(
+                    vision_cache_key,
+                    _invoke_vision_call,
                 )
             else:
                 response_data = cached_analysis

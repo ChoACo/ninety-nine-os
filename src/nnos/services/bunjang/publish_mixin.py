@@ -213,6 +213,22 @@ class BunjangPublishMixin(RuntimeServiceMixin):
         sku_ids = [str(row["sku_id"]) for row in rows]
         return self.push_bunjang_updates(sku_ids, progress_callback=progress_callback)
 
+    def _get_bunjang_registration_guard(self) -> Any:
+        from nnos.services.bunjang.registration_guard import BunjangRegistrationGuard
+
+        guard = getattr(self, "_bunjang_registration_guard", None)
+        if guard is None:
+            db_path = getattr(self.db, "path", None)
+            if db_path is not None and str(db_path) != ":memory:":
+                ledger = Path(db_path).parent / "bunjang_registration_ledger.json"
+            else:
+                import tempfile
+
+                ledger = Path(tempfile.gettempdir()) / "nnos_bunjang_registration_ledger.json"
+            guard = BunjangRegistrationGuard(ledger)
+            self._bunjang_registration_guard = guard
+        return guard
+
     def publish_bunjang_batch(
         self,
         sku_ids: list[str],
@@ -236,6 +252,19 @@ class BunjangPublishMixin(RuntimeServiceMixin):
             return "번개장터 일괄 등록 대상이 없습니다."
         repository = SkuRepository(self.db)
         listings = ListingRepository(self.db)
+        guard = self._get_bunjang_registration_guard()
+        guard_items = []
+        for sid in requested:
+            sku_obj = repository.get_sku(sid)
+            if sku_obj is not None:
+                guard_items.append(
+                    (sid, sku_obj.title or sku_obj.sku_code, int(sku_obj.base_list_price_krw or 0))
+                )
+        guard_permit = (
+            guard.prepare(guard_items, mode="batch", submit=submit)
+            if guard_items
+            else None
+        )
         failures: list[tuple[str, str]] = []
         already_active = 0
         succeeded = 0
@@ -522,6 +551,10 @@ class BunjangPublishMixin(RuntimeServiceMixin):
             if len(failures) > 5:
                 detail += f" / 외 {len(failures) - 5}건"
             message += f" · {detail}"
+        if guard_permit is not None:
+            if submit and succeeded > 0:
+                guard.record_commit(guard_permit, succeeded)
+            guard.release()
         self._close_background_bunjang_transport()
         return message
 

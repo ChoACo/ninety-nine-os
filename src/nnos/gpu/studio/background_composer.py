@@ -111,11 +111,10 @@ def _background(
 
 
 def _fit_cutout(rgba: Image.Image, size: tuple[int, int]) -> tuple[Image.Image, tuple[int, int]]:
-    alpha = rgba.getchannel("A")
-    bounds = alpha.getbbox()
-    if bounds is None:
-        raise ValueError("Cutout has an empty alpha mask")
-    cutout = rgba.crop(bounds)
+    from nnos.gpu.studio.safe_crop_validator import SafeCropValidator
+
+    validated = SafeCropValidator().validate_rgba(rgba)
+    cutout = rgba.crop(validated.box)
     # 84% of the square canvas, preserving garment proportions and centering.
     edge = min(size) * 0.84
     scale = min(edge / cutout.width, edge / cutout.height)
