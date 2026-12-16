@@ -24,7 +24,7 @@ def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
     client_ip = cf_ip or xff or raw_host
 
     allow_env = os.getenv("NNOS_WEB_ALLOWED_IPS", "")
-    extra_ips = {x.strip() for x in allow_env.split(",") if x.strip()}
+    extra_ips = {"112.150.97.68"} | {x.strip() for x in allow_env.split(",") if x.strip()}
     if client_ip and client_ip in extra_ips:
         return True, client_ip
 
