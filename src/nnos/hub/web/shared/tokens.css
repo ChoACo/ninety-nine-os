@@ -1,0 +1,133 @@
+/* Ninety-Nine OS v3 Design System Tokens (PR-123 Step 2)
+ * Warm editorial light/dark semantic ramp aligned with ninety-nine-vintage.
+ */
+
+:root {
+  color-scheme: light;
+  --theme-paper: 251 250 247;
+  --theme-surface: 241 239 234;
+  --theme-elevated: 255 255 255;
+  --theme-ink: 9 9 11;
+  --theme-muted: 113 113 122;
+  --theme-line: 229 226 220;
+  --theme-inverse: 24 24 27;
+  --theme-inverse-ink: 251 250 247;
+  --theme-scrollbar: 212 208 200;
+  --theme-card-shadow: 0 1px 3px rgb(9 9 11 / 0.06);
+  --theme-lift-shadow: 0 14px 30px rgb(9 9 11 / 0.12);
+
+  --accent-primary: #18181b;
+  --accent-primary-ink: #fbfaf7;
+  --accent-emerald: #059669;
+  --accent-emerald-bg: rgb(16 185 129 / 0.12);
+  --accent-amber: #d97706;
+  --accent-amber-bg: rgb(245 158 11 / 0.14);
+  --accent-rose: #e11d48;
+  --accent-rose-bg: rgb(244 63 94 / 0.12);
+  --accent-sky: #0284c7;
+  --accent-sky-bg: rgb(14 165 233 / 0.12);
+  --accent-indigo: #4f46e5;
+  --accent-indigo-bg: rgb(99 102 241 / 0.12);
+
+  --hud-h: 36px;
+  --header-h: 54px;
+  --bottom-nav-h: 62px;
+  --rail-w: 68px;
+  --sidebar-w: 224px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  --font-sans: "Pretendard Variable", "Pretendard", "Noto Sans KR",
+    "Apple SD Gothic Neo", "Malgun Gothic", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --theme-paper: 21 24 28;
+  --theme-surface: 31 36 42;
+  --theme-elevated: 37 43 51;
+  --theme-ink: 241 236 226;
+  --theme-muted: 168 176 187;
+  --theme-line: 58 65 74;
+  --theme-inverse: 241 236 226;
+  --theme-inverse-ink: 21 24 28;
+  --theme-scrollbar: 83 91 101;
+  --theme-card-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+  --theme-lift-shadow: 0 16px 34px rgb(0 0 0 / 0.45);
+
+  --accent-primary: #f1ece2;
+  --accent-primary-ink: #15181c;
+  --accent-emerald: #34d399;
+  --accent-emerald-bg: rgb(16 185 129 / 0.16);
+  --accent-amber: #fbbf24;
+  --accent-amber-bg: rgb(245 158 11 / 0.16);
+  --accent-rose: #fb7185;
+  --accent-rose-bg: rgb(244 63 94 / 0.18);
+  --accent-sky: #38bdf8;
+  --accent-sky-bg: rgb(56 189 248 / 0.16);
+  --accent-indigo: #818cf8;
+  --accent-indigo-bg: rgb(129 140 248 / 0.16);
+}
+
+.theme-invariant-dark {
+  color-scheme: dark;
+  background-color: #0e1116;
+  color: #f4f2ec;
+  border-color: #272d36;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 300px;
+  background-color: rgb(var(--theme-paper));
+  color: rgb(var(--theme-ink));
+  font-family: var(--font-sans);
+  -webkit-text-size-adjust: 100%;
+  scrollbar-gutter: stable;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  background-color: rgb(var(--theme-paper));
+  color: rgb(var(--theme-ink));
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  touch-action: manipulation;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

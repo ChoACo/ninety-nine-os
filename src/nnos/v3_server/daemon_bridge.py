@@ -1,0 +1,137 @@
+"""Clean lifecycle bridge between FastAPI v3 Server and Zero-Qt HeadlessHubDaemon."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+from nnos.hub.event_bus import HubEventBus
+from nnos.v3_server.config import ServerSettings
+from nnos.v3_server.job_queue import JobRecord, SerialJobQueue
+
+logger = logging.getLogger(__name__)
+
+
+class DaemonBridge:
+    """Optionally boots HeadlessHubDaemon for live Band/Bunjang CDP & 21:00 closing."""
+
+    def __init__(
+        self,
+        settings: ServerSettings,
+        event_bus: HubEventBus,
+        *,
+        daemon: Any | None = None,
+    ) -> None:
+        self._settings = settings
+        self._event_bus = event_bus
+        self._daemon: Any | None = daemon
+        self._boot_error: str | None = None
+
+    @property
+    def is_attached(self) -> bool:
+        return self._daemon is not None
+
+    @property
+    def daemon(self) -> Any | None:
+        return self._daemon
+
+    def start(self) -> None:
+        if self._daemon is not None:
+            return
+        if not self._settings.attach_daemon:
+            logger.info("DaemonBridge running in detached mode (NNOS_ATTACH_DAEMON=false).")
+            return
+        try:
+            from nnos.bootstrap import build_runtime
+            from nnos.config.paths import StorageConfig
+            from nnos.hub.daemon import HeadlessHubDaemon
+
+            os.environ["NNOS_CHROME_BACKGROUND_MODE"] = "true"
+            runtimes: dict[str, Any] = {}
+            for store_id, cfg in self._settings.stores.items():
+                storage = StorageConfig.load(app_root=cfg.data_dir)
+                rt = build_runtime(
+                    storage_config=storage,
+                    plain_description=cfg.is_damine,
+                    force_disable_watermark=cfg.is_damine,
+                    store_id=store_id,
+                )
+                set_bg = getattr(rt, "set_chrome_background_mode", None)
+                if callable(set_bg):
+                    set_bg(True)
+                runtimes[store_id] = rt
+
+            self._daemon = HeadlessHubDaemon(
+                runtimes=runtimes,
+                event_bus=self._event_bus,
+                mode="v3_fastapi_hub",
+            )
+            self._daemon.start()
+            logger.info("HeadlessHubDaemon attached and started (%s).", list(runtimes))
+        except Exception as exc:
+            self._boot_error = str(exc)
+            logger.exception("Failed to attach HeadlessHubDaemon: %s", exc)
+
+    def stop(self) -> None:
+        if self._daemon is None:
+            return
+        try:
+            self._daemon.stop(timeout_sec=3.0)
+        except Exception as exc:
+            logger.warning("Error stopping HeadlessHubDaemon: %s", exc)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        if self._daemon is None:
+            return {
+                "attached": False,
+                "attach_requested": self._settings.attach_daemon,
+                "boot_error": self._boot_error,
+                "loop_running": False,
+                "stores": list(self._settings.stores.keys()),
+            }
+        return {
+            "attached": True,
+            "attach_requested": self._settings.attach_daemon,
+            "boot_error": None,
+            "loop_running": bool(self._daemon.is_loop_running()),
+            "uptime_sec": round(float(self._daemon.uptime_sec()), 1),
+            "stores": list(self._daemon.store_ids()),
+        }
+
+    def register_job_handlers(self, job_queue: SerialJobQueue) -> None:
+        """Bind core channel automation jobs to the serialized worker queue."""
+        job_queue.register_handler("band_scan", self._handle_band_scan)
+        job_queue.register_handler("bunjang_sync", self._handle_bunjang_sync)
+        job_queue.register_handler("band_rotation_publish", self._handle_band_rotation)
+
+    def _require_daemon(self, job: JobRecord) -> Any | None:
+        if self._settings.dry_run or self._daemon is None:
+            return None
+        return self._daemon
+
+    def _handle_band_scan(self, job: JobRecord) -> dict[str, Any]:
+        d = self._require_daemon(job)
+        if d is None:
+            return {"dry_run": True, "action": "band_scan", "store_id": job.store_id}
+        mode = str(job.payload.get("mode", "incremental"))
+        return dict(d.start_band_scan(job.store_id, mode=mode))
+
+    def _handle_bunjang_sync(self, job: JobRecord) -> dict[str, Any]:
+        d = self._require_daemon(job)
+        if d is None:
+            return {"dry_run": True, "action": "bunjang_sync", "store_id": job.store_id}
+        mode = str(job.payload.get("mode", "full"))
+        return dict(d.start_bunjang_full_sync(job.store_id, mode=mode))
+
+    def _handle_band_rotation(self, job: JobRecord) -> dict[str, Any]:
+        d = self._require_daemon(job)
+        sku_ids = [str(s) for s in job.payload.get("sku_ids", [])]
+        if d is None:
+            return {
+                "dry_run": True,
+                "action": "band_rotation_publish",
+                "store_id": job.store_id,
+                "sku_count": len(sku_ids),
+            }
+        return dict(d.start_rotation_publish(job.store_id, sku_ids=sku_ids))

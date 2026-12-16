@@ -1,0 +1,35 @@
+{
+  "id": "/admin",
+  "name": "Ninety-Nine OS 관제",
+  "short_name": "99 관제",
+  "description": "나인티나인 · 다미네 전체 권한 관리자 관제 · 토큰 · 밴드 · 로테이션 PWA",
+  "start_url": "/admin",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#15181c",
+  "theme_color": "#15181c",
+  "icons": [
+    {
+      "src": "/icons/admin-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/admin-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/admin-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

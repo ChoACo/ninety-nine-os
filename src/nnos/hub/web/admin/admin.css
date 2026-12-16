@@ -1,0 +1,740 @@
+/* Ninety-Nine OS Admin Command Center — High-End Responsive Architecture (PR-161 / PR-164) */
+
+/* ===== 1. Refined Admin Surface & Depth Tokens ===== */
+html[data-theme="dark"] body.surface-admin {
+  --admin-bg: #0b0f15;
+  --admin-sidebar: #10151e;
+  --admin-card: #151b25;
+  --admin-card-subtle: #11161f;
+  --admin-card-hover: #1b2331;
+  --admin-border: rgba(255, 255, 255, 0.08);
+  --admin-border-strong: rgba(255, 255, 255, 0.14);
+  --admin-inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --admin-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+  --admin-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.22);
+  --theme-paper: 11 15 21;
+  --theme-surface: 17 22 31;
+  --theme-elevated: 21 27 37;
+  --theme-line: 38 47 61;
+}
+
+html[data-theme="light"] body.surface-admin,
+body.surface-admin {
+  --admin-bg: #f5f4f0;
+  --admin-sidebar: #ffffff;
+  --admin-card: #ffffff;
+  --admin-card-subtle: #f8f7f4;
+  --admin-card-hover: #f2f1ed;
+  --admin-border: rgba(15, 23, 42, 0.08);
+  --admin-border-strong: rgba(15, 23, 42, 0.15);
+  --admin-inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --admin-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+  --admin-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+body.surface-admin {
+  background-color: var(--admin-bg);
+  overflow-x: hidden;
+}
+
+/* ===== 2. Top HUD Bar (Zero Overlap on Fold 6 Cover & All Widths) ===== */
+body.surface-admin .hud-bar {
+  height: 38px;
+  padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+  background: #090c11;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  gap: 8px;
+  overflow: hidden;
+}
+
+body.surface-admin .hud-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+body.surface-admin .hud-right {
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+body.surface-admin .hud-clock,
+body.surface-admin .hud-countdown,
+body.surface-admin .hud-icon-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Narrow phones & Galaxy Fold 6 Cover: hide redundant clock/status text so bell & countdown never collide */
+@media (max-width: 520px) {
+  body.surface-admin .hud-bar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  body.surface-admin #hudClock,
+  body.surface-admin #hudStatus,
+  body.surface-admin .hud-job {
+    display: none !important;
+  }
+  body.surface-admin .hud-pill {
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  body.surface-admin .hud-countdown {
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
+}
+
+/* ===== 3. App Shell & Adaptive Sidebar (Mobile Bottom / Fold Icon-Rail / Desktop Full) ===== */
+body.surface-admin .app-shell {
+  min-height: calc(100dvh - 38px);
+  background: var(--admin-bg);
+}
+
+body.surface-admin .side-nav {
+  background: var(--admin-sidebar);
+  border-right: 1px solid var(--admin-border);
+  padding: 16px 12px 20px;
+  gap: 6px;
+  position: sticky;
+  top: 38px;
+  height: calc(100dvh - 38px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex-shrink: 0;
+}
+
+body.surface-admin .side-brand {
+  display: flex;
+  align-items: center;
+  padding: 4px 8px 14px;
+  margin-bottom: 8px;
+  gap: 11px;
+  border-bottom: 1px solid var(--admin-border);
+}
+
+body.surface-admin .side-brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);
+}
+
+body.surface-admin .side-brand-title {
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+body.surface-admin .side-brand-sub {
+  font-size: 11px;
+  opacity: 0.72;
+  margin-top: 1px;
+}
+
+body.surface-admin .side-section-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgb(var(--theme-muted));
+  padding: 4px 12px;
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
+body.surface-admin .side-nav-divider {
+  height: 1px;
+  margin: 8px 6px;
+  background: var(--admin-border);
+}
+
+body.surface-admin .side-nav .nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 11px 13px;
+  border-radius: 11px;
+  gap: 11px;
+  font-size: 13.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  text-decoration: none;
+  color: rgb(var(--theme-muted));
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+body.surface-admin .side-nav .nav-item:hover {
+  background: var(--admin-card-hover);
+  color: rgb(var(--theme-ink));
+}
+
+body.surface-admin .side-nav .nav-item.active {
+  background: var(--admin-card);
+  color: rgb(var(--theme-ink));
+  border-color: var(--admin-border-strong);
+  box-shadow: var(--admin-shadow-sm);
+  font-weight: 700;
+}
+
+body.surface-admin .side-nav .nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 22%;
+  bottom: 22%;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent-emerald);
+}
+
+body.surface-admin .nav-pickup-link {
+  color: var(--accent-emerald) !important;
+  text-decoration: none;
+}
+
+body.surface-admin .side-nav .nav-pickup-link {
+  background: rgba(16, 185, 129, 0.09);
+  border-color: rgba(16, 185, 129, 0.22);
+  font-weight: 700;
+}
+
+body.surface-admin .side-nav .nav-pickup-link:hover {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
+/* Galaxy Fold 6 Unfolded & Portrait Tablet (768px - 1119px): Clean 72px Icon Rail (No Vertical Wrapping!) */
+@media (min-width: 768px) and (max-width: 1119px) {
+  body.surface-admin .side-nav {
+    width: 72px;
+    padding: 14px 10px 20px;
+    align-items: center;
+  }
+  body.surface-admin .side-brand {
+    justify-content: center;
+    padding: 2px 0 14px;
+    width: 100%;
+  }
+  body.surface-admin .side-brand-text,
+  body.surface-admin .side-section-label,
+  body.surface-admin .side-nav .nav-label {
+    display: none !important;
+  }
+  body.surface-admin .side-nav .nav-item {
+    width: 48px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 12px;
+  }
+  body.surface-admin .side-nav .nav-ico {
+    font-size: 19px;
+  }
+  body.surface-admin .side-nav-divider {
+    width: 32px;
+    margin: 8px 0;
+  }
+}
+
+/* Wide Tablet Landscape & Desktop (>= 1120px): Full Command Sidebar */
+@media (min-width: 1120px) {
+  body.surface-admin .side-nav {
+    width: 244px;
+  }
+}
+
+/* ===== 4. Sticky Sub-Header (Store Switcher + Active Page Title + Actions) ===== */
+body.surface-admin .sub-header {
+  top: 38px;
+  min-height: 58px;
+  padding: 10px max(22px, env(safe-area-inset-right)) 10px max(22px, env(safe-area-inset-left));
+  background: color-mix(in srgb, var(--admin-bg) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--admin-border);
+  gap: 10px;
+}
+
+body.surface-admin .sub-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+body.surface-admin .sub-header-title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: rgb(var(--theme-ink));
+  white-space: nowrap;
+}
+
+body.surface-admin .sub-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+body.surface-admin .store-tabs {
+  padding: 3px;
+  gap: 3px;
+  border-radius: 11px;
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border);
+}
+
+body.surface-admin .store-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+body.surface-admin .store-tab.active {
+  background: var(--admin-card);
+  color: rgb(var(--theme-ink));
+  box-shadow: var(--admin-shadow-sm);
+}
+
+@media (max-width: 639px) {
+  body.surface-admin .sub-header {
+    padding: 8px 12px;
+  }
+  body.surface-admin .sub-header-title {
+    display: none;
+  }
+  body.surface-admin .store-tab {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  body.surface-admin .sub-header-actions .btn {
+    padding: 6px 9px;
+    font-size: 11.5px;
+  }
+}
+
+/* ===== 5. Main Content Canvas & Vertical Spacing Rhythm ===== */
+body.surface-admin .app-main {
+  min-width: 0;
+  flex: 1;
+}
+
+body.surface-admin .page-body {
+  max-width: 1380px;
+  padding: 16px max(14px, env(safe-area-inset-right)) calc(var(--bottom-nav-h) + 32px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  gap: 18px;
+}
+
+@media (min-width: 768px) {
+  body.surface-admin .page-body {
+    padding: 20px 22px 36px;
+    gap: 20px;
+  }
+}
+
+@media (min-width: 1120px) {
+  body.surface-admin .page-body {
+    padding: 26px 32px 44px;
+    gap: 22px;
+  }
+}
+
+body.surface-admin .view-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+body.surface-admin .view-pane[style*="display:none"],
+body.surface-admin .view-pane[style*="display: none"] {
+  display: none !important;
+}
+
+/* ===== 6. Rebuilt KPI Metric Grid (4-Up Desktop/Fold Landscape, 2-Up Mobile/Fold Portrait) ===== */
+body.surface-admin .grid-kpi {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (min-width: 900px) {
+  body.surface-admin .grid-kpi {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+
+body.surface-admin .kpi-tile {
+  position: relative;
+  background: var(--admin-card);
+  border: 1px solid var(--admin-border);
+  border-radius: 16px;
+  padding: 18px 20px;
+  box-shadow: var(--admin-inner-glow), var(--admin-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+body.surface-admin .grid-kpi .kpi-tile::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  height: 2px;
+  border-radius: 0 0 4px 4px;
+  background: var(--kpi-accent, rgba(148, 163, 184, 0.25));
+  opacity: 0.85;
+}
+
+body.surface-admin .grid-kpi .kpi-tile:nth-child(1) { --kpi-accent: #10b981; }
+body.surface-admin .grid-kpi .kpi-tile:nth-child(2) { --kpi-accent: #f59e0b; }
+body.surface-admin .grid-kpi .kpi-tile:nth-child(3) { --kpi-accent: #38bdf8; }
+body.surface-admin .grid-kpi .kpi-tile:nth-child(4) { --kpi-accent: #f43f5e; }
+
+body.surface-admin .kpi-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: rgb(var(--theme-muted));
+  letter-spacing: -0.01em;
+}
+
+body.surface-admin .kpi-val {
+  font-size: 26px !important;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+
+@media (max-width: 639px) {
+  body.surface-admin .kpi-tile {
+    padding: 14px 15px;
+    border-radius: 14px;
+  }
+  body.surface-admin .kpi-val {
+    font-size: 21px !important;
+  }
+}
+
+body.surface-admin .kpi-meta {
+  font-size: 11.5px;
+  color: rgb(var(--theme-muted));
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
+/* ===== 7. High-End Horizontal Item Cards (Band & Rotation — Zero Overflow!) ===== */
+body.surface-admin .admin-item-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+@media (min-width: 640px) {
+  body.surface-admin .admin-item-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+@media (min-width: 1200px) {
+  body.surface-admin .admin-item-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+body.surface-admin .admin-item-card {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border);
+  box-shadow: var(--admin-inner-glow);
+  transition: border-color 140ms ease, background-color 140ms ease, transform 100ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: 82px;
+}
+
+body.surface-admin .admin-item-card:hover {
+  background: var(--admin-card-hover);
+  border-color: var(--admin-border-strong);
+}
+
+body.surface-admin .admin-item-thumb {
+  width: 58px;
+  height: 58px;
+  border-radius: 10px;
+  object-fit: cover;
+  display: block;
+  flex-shrink: 0;
+  background: rgba(var(--theme-fg), 0.06);
+  border: 1px solid var(--admin-border);
+}
+
+body.surface-admin .admin-item-thumb-empty {
+  width: 58px;
+  height: 58px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: rgba(var(--theme-fg), 0.06);
+  border: 1px solid var(--admin-border);
+  font-size: 18px;
+}
+
+body.surface-admin .admin-item-body {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+body.surface-admin .admin-item-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: rgb(var(--theme-ink));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+body.surface-admin .admin-item-meta {
+  font-size: 11.5px;
+  color: rgb(var(--theme-muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ===== 8. Elevated Cards & Split Command Layout ===== */
+body.surface-admin .card {
+  background: var(--admin-card);
+  border: 1px solid var(--admin-border);
+  border-radius: 18px;
+  padding: 20px 22px;
+  box-shadow: var(--admin-inner-glow), var(--admin-shadow);
+  margin: 0 !important;
+  min-width: 0;
+}
+
+@media (max-width: 639px) {
+  body.surface-admin .card {
+    padding: 15px;
+    border-radius: 16px;
+  }
+}
+
+body.surface-admin .card-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  padding-bottom: 13px;
+  margin-bottom: 13px;
+  border-bottom: 1px solid var(--admin-border);
+}
+
+body.surface-admin .grid-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+@media (min-width: 960px) {
+  body.surface-admin .grid-split {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ===== 9. Live Ops Pipeline Board Polish ===== */
+body.surface-admin #liveOpsBoardCard .live-ops-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+@media (min-width: 900px) {
+  body.surface-admin #liveOpsBoardCard .live-ops-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+}
+
+body.surface-admin #liveOpsBoardCard .live-ops-step {
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+body.surface-admin #liveOpsBoardCard .live-ops-log {
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-top: 12px;
+}
+
+/* ===== 10. Uniform Gear Action Grid (Zero Clipping on Fold 6 Cover!) ===== */
+body.surface-admin .gear-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+@media (min-width: 480px) {
+  body.surface-admin .gear-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 960px) {
+  body.surface-admin .gear-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+body.surface-admin .gear-grid .btn {
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.3;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-radius: 10px;
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border);
+}
+
+body.surface-admin .gear-grid .btn:hover {
+  background: var(--admin-card-hover);
+  border-color: var(--admin-border-strong);
+}
+
+/* ===== 11. Refined Buttons, Inputs & Floating Action Bar ===== */
+body.surface-admin .btn {
+  border-radius: 10px;
+  padding: 8px 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  border: 1px solid var(--admin-border-strong);
+  background: var(--admin-card-subtle);
+  transition: background-color 130ms ease, border-color 130ms ease, transform 100ms ease, opacity 130ms ease;
+}
+
+body.surface-admin .btn:hover:not(:disabled) {
+  background: var(--admin-card-hover);
+}
+
+body.surface-admin .btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+body.surface-admin .btn-primary {
+  background: var(--accent-emerald);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: 0 2px 10px rgba(16, 185, 129, 0.22);
+}
+
+body.surface-admin .btn-primary:hover:not(:disabled) {
+  background: #059669;
+}
+
+body.surface-admin .input,
+body.surface-admin select.input,
+body.surface-admin .select {
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--admin-card-subtle);
+  border: 1px solid var(--admin-border-strong);
+}
+
+body.surface-admin .input:focus,
+body.surface-admin select.input:focus,
+body.surface-admin .select:focus {
+  outline: none;
+  border-color: var(--accent-emerald);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+}
+
+body.surface-admin .float-bar {
+  background: color-mix(in srgb, var(--admin-card) 94%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--admin-border-strong);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+/* ===== 12. Mobile Bottom Navigation Glassmorphism (5 Balanced Slots) ===== */
+body.surface-admin .bottom-nav {
+  background: color-mix(in srgb, var(--admin-sidebar) 92%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-top: 1px solid var(--admin-border);
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+}
+
+body.surface-admin .bottom-nav .nav-item {
+  border-radius: 12px;
+  padding: 6px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+body.surface-admin .bottom-nav .nav-item.active {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--accent-emerald);
+}

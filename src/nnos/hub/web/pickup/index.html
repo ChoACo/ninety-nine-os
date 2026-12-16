@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#fbfaf7" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>99 매장 픽업</title>
+  <link rel="manifest" href="/pickup/manifest.json" />
+  <link rel="icon" href="/icons/pickup-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="/icons/pickup-192.png" />
+  <link rel="stylesheet" href="/shared/tokens.css" />
+  <link rel="stylesheet" href="/shared/layout.css?v=167" />
+</head>
+<body>
+  <aside class="hud-bar theme-invariant-dark" aria-label="매장 픽업 상단 바">
+    <div class="hud-group">
+      <span id="hudDot" class="hud-dot"></span>
+      <span id="hudStatus" class="hud-status">연결 대기</span>
+      <span id="hudRole" class="hud-pill pickup">매장 픽업</span>
+    </div>
+    <div class="hud-group">
+      <button id="wakeLockBtn" type="button" class="hud-icon-btn" aria-label="화면 꺼짐 방지"><span aria-hidden="true">💡</span><span class="hud-btn-label">화면유지 꺼짐</span></button>
+      <span id="hudClock" class="hud-clock">KST --:--:--</span>
+      <button id="notifOpenBtn" type="button" class="hud-icon-btn" aria-label="알림 설정"><span aria-hidden="true">🔔</span><span class="hud-btn-label">알림</span></button>
+      <button id="themeToggleBtn" type="button" class="hud-icon-btn" aria-label="테마 전환"><span aria-hidden="true">🌙</span><span class="hud-btn-label">다크</span></button>
+    </div>
+  </aside>
+
+  <div id="offlineBanner" class="offline-banner">오프라인 상태입니다. 픽업 체크는 기기에 임시 저장되며 연결 복구 시 자동 반영됩니다.</div>
+
+  <div class="app-shell">
+    <div class="app-main">
+      <header class="sub-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong style="font-size:15px;letter-spacing:-0.02em;">🛍️ 매장 픽업</strong>
+          <div id="storeTabs" class="store-tabs" role="tablist"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span id="offlineQueueBadge" class="chip warn" style="display:none;">대기 0건</span>
+          <button id="installAppBtn" type="button" class="btn btn-primary" style="display:none;">📲 앱 설치</button>
+          <button id="refreshBtn" type="button" class="btn">↻ 새로고침</button>
+          <button id="logoutBtn" type="button" class="btn">토큰 변경</button>
+        </div>
+      </header>
+
+      <main class="page-body" style="padding-bottom:88px;">
+        <div class="card" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <div class="store-tabs">
+            <button type="button" class="store-tab active" data-status="pending">미픽업</button>
+            <button type="button" class="store-tab" data-status="all">전체</button>
+            <button type="button" class="store-tab" data-status="done">완료</button>
+          </div>
+          <div class="store-tabs" aria-label="보기 모드">
+            <button type="button" class="store-tab active" data-view="card">🖼 카드</button>
+            <button type="button" class="store-tab" data-view="compact">☰ 리스트</button>
+          </div>
+          <select id="periodSelect" class="select" style="width:auto;min-width:92px;">
+            <option value="today">오늘</option>
+            <option value="3d">최근 3일</option>
+            <option value="7d" selected>최근 7일</option>
+            <option value="30d">최근 30일</option>
+          </select>
+          <input id="searchInput" class="input" style="flex:1;min-width:160px;" placeholder="상품명 · 브랜드 · 구매자 · SKU 검색..." />
+        </div>
+
+        <section id="dateStripCard" class="date-strip-card" aria-label="날짜 및 요일별 픽업 필터"></section>
+
+        <div class="grid-kpi">
+          <div class="kpi-tile"><div class="kpi-label">전체 판매완료</div><div id="kpiTotal" class="kpi-val">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">픽업 대기</div><div id="kpiPending" class="kpi-val" style="color:var(--accent-amber);">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">픽업 완료</div><div id="kpiDone" class="kpi-val" style="color:var(--accent-emerald);">0</div></div>
+          <div class="kpi-tile"><div class="kpi-label">현재 범위</div><div id="kpiScope" class="kpi-val" style="font-size:15px;">-</div></div>
+        </div>
+
+        <div id="pickupProgressWrap" class="pickup-progress-wrap">
+          <div id="progressBurstHost" class="progress-burst-host" aria-hidden="true"></div>
+          <div class="pickup-progress-meta">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span id="pickupProgressLabel">진행률 0% (0 / 0)</span>
+              <span id="comboBadge" class="combo-badge" style="display:none;">🔥 2연속!</span>
+            </div>
+            <span id="pickupAmountSummary" class="pickup-amount-meta">대기 0원 · 완료 0원</span>
+          </div>
+          <div class="pickup-progress-track">
+            <div id="pickupProgressFill" class="pickup-progress-fill animated-stripe" style="width:0%;"></div>
+          </div>
+        </div>
+
+        <section id="pickupList" class="grid-cards"></section>
+      </main>
+    </div>
+  </div>
+
+  <div class="floating-channel-pill" role="tablist" aria-label="판매 채널 전환">
+    <button type="button" class="floating-ch-btn" data-ch="all">📦 전체</button>
+    <button type="button" class="floating-ch-btn active" data-ch="band">📢 밴드</button>
+    <button type="button" class="floating-ch-btn" data-ch="bunjang">⚡ 번장</button>
+    <button type="button" class="floating-ch-btn" data-ch="karrot">🥕 당근</button>
+  </div>
+
+  <div id="authOverlay" class="auth-overlay">
+    <form id="authForm" class="auth-card">
+      <div style="font-size:18px;font-weight:800;">99 매장 픽업 로그인</div>
+      <div id="authMsg" style="font-size:12px;color:rgb(var(--theme-muted));">
+        관리자에게 전달받은 매장 픽업 전용 토큰(또는 페어링 링크)을 입력하세요.
+      </div>
+      <input id="authTokenInput" class="input" type="password" placeholder="매장 픽업 토큰 또는 링크" autocomplete="off" required />
+      <button type="submit" class="btn btn-primary">픽업 화면 열기</button>
+      <button type="button" id="authScanQrBtn" class="btn">📷 QR코드 스캔하기</button>
+    </form>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script type="module" src="/pickup/app.js?v=201"></script>
+</body>
+</html>

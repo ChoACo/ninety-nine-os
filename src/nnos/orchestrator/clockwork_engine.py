@@ -1,0 +1,542 @@
+"""PR-70: Autonomous Clockwork Orchestrator for self-maintaining channel sync."""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from typing import Any
+
+from nnos.domain.entities import KST, kst_now
+from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.ledger.connection import LedgerDatabase
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.sku_repo import SkuRepository
+from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
+
+logger = logging.getLogger(__name__)
+
+# Damine 21:00 close / 21:30 reopen absolute-priority Band lockout windows.
+_DAMINE_LOCKOUT_WINDOWS: tuple[tuple[time, time], ...] = (
+    (time(20, 57, 30), time(21, 1, 30)),
+    (time(21, 27, 30), time(21, 31, 30)),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ClockworkGear:
+    """Declarative schedule definition for one autonomous background gear."""
+
+    gear_id: str
+    label: str
+    interval_sec: int
+    priority: int
+    uses_band_cdp: bool = False
+    channel_scope: str = "bunjang"
+    error_backoff_sec: int = 300
+
+
+@dataclass(frozen=True, slots=True)
+class ClockworkRunResult:
+    """Structured outcome of a single gear execution."""
+
+    gear_id: str
+    label: str
+    status: str  # "OK" | "NOOP" | "SKIPPED_LOCKOUT" | "ERROR"
+    summary: str
+    mutated: bool = False
+    finished_at: str = ""
+
+
+DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
+    ClockworkGear(
+        gear_id="band_sold_bunjang_hide",
+        label="밴드 판매 → 번장 자동 숨김",
+        interval_sec=120,
+        priority=1,
+        uses_band_cdp=False,
+    ),
+    ClockworkGear(
+        gear_id="bunjang_dirty_push",
+        label="번장 수정 미반영 자동 푸시",
+        interval_sec=180,
+        priority=2,
+        uses_band_cdp=False,
+    ),
+    ClockworkGear(
+        gear_id="band_incremental_sync",
+        label="밴드 최근 3일 증분 동기화",
+        interval_sec=600,
+        priority=3,
+        uses_band_cdp=True,
+        channel_scope="band",
+    ),
+    ClockworkGear(
+        gear_id="bunjang_sold_sync",
+        label="번장 판매완료 증분 동기화",
+        interval_sec=900,
+        priority=4,
+        uses_band_cdp=False,
+        channel_scope="both",
+    ),
+    ClockworkGear(
+        gear_id="band_7d_grace_cleanup",
+        label="밴드 판매 7일 경과 번장 자동 삭제",
+        interval_sec=3600,
+        priority=5,
+        uses_band_cdp=False,
+    ),
+)
+
+
+def is_in_damine_band_lockout(
+    store_profile_id: str,
+    now_kst: datetime | None = None,
+) -> bool:
+    """Return True when Damine's 21:00/21:30 Band permission window must stay exclusive."""
+    if str(store_profile_id or "").strip().lower() != "damine":
+        return False
+    current = now_kst or kst_now()
+    localized = (
+        current.replace(tzinfo=KST) if current.tzinfo is None else current.astimezone(KST)
+    )
+    now_t = localized.time()
+    return any(start <= now_t <= end for start, end in _DAMINE_LOCKOUT_WINDOWS)
+
+
+class AutonomousClockworkEngine:
+    """Serial priority scheduler running independent sync gears like clockwork."""
+
+    def __init__(
+        self,
+        db: LedgerDatabase,
+        runtime: Any,
+        *,
+        store_profile_id: str = "ninety_nine",
+        gears: tuple[ClockworkGear, ...] = DEFAULT_CLOCKWORK_GEARS,
+        startup_grace_sec: int = 90,
+        now_provider: Callable[[], datetime] = kst_now,
+        session_coordinator: ChannelSessionCoordinator | None = None,
+    ) -> None:
+        self._db = db
+        self._runtime = runtime
+        self.session_coordinator = session_coordinator or ChannelSessionCoordinator()
+        self.store_profile_id = str(store_profile_id or "ninety_nine")
+        self._gears = tuple(sorted(gears, key=lambda g: g.priority))
+        self._now_provider = now_provider
+        self._started_at = self._now_provider()
+        self._startup_grace_sec = max(0, int(startup_grace_sec))
+        self._next_due: dict[str, datetime] = {
+            gear.gear_id: self._started_at + timedelta(seconds=self._startup_grace_sec)
+            for gear in self._gears
+        }
+        self.last_result: ClockworkRunResult | None = None
+        self._activity_log: deque[ClockworkRunResult] = deque(maxlen=25)
+        self._paused: bool = False
+
+    def _record_result(self, result: ClockworkRunResult) -> None:
+        self.last_result = result
+        if result.status != "NOOP" or result.mutated:
+            self._activity_log.appendleft(result)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def pause(self) -> None:
+        """Pause autonomous background gear selection (manual/lockout checks remain intact)."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Resume autonomous background gear selection."""
+        self._paused = False
+
+    def recent_activity(self, limit: int = 10) -> list[dict[str, object]]:
+        """Return newest-first autonomous execution history entries."""
+        items = list(self._activity_log)[: max(1, int(limit))]
+        return [
+            {
+                "gear_id": item.gear_id,
+                "label": item.label,
+                "status": item.status,
+                "summary": item.summary,
+                "mutated": item.mutated,
+                "finished_at": item.finished_at,
+            }
+            for item in items
+        ]
+
+    def count_double_sale_warnings(self) -> int:
+        """Count SOLD SKUs currently flagged with a Band/Bunjang double-sale warning."""
+        try:
+            with self._db.read_connection() as conn:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM skus
+                    WHERE state IN ('SOLD', 'LIQUIDATED')
+                      AND json_extract(attributes_json, '$.double_sale_warning') = 1;
+                    """
+                ).fetchone()
+            return int(row["cnt"] or 0) if row is not None else 0
+        except Exception:
+            return 0
+
+    def telemetry_status(
+        self,
+        now: datetime | None = None,
+        *,
+        active_gear_label: str = "",
+    ) -> dict[str, object]:
+        """Return live gauge-bar telemetry for Dashboard v3 without side effects."""
+        current = now or self._now_provider()
+        last_summary = self.last_result.summary if self.last_result is not None else ""
+        last_finished = self.last_result.finished_at if self.last_result is not None else ""
+        if active_gear_label:
+            return {
+                "state": "RUNNING",
+                "active_label": active_gear_label,
+                "next_gear_label": active_gear_label,
+                "seconds_until_next": 0,
+                "progress_pct": -1,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
+            }
+
+        elapsed_since_start = max(0.0, (current - self._started_at).total_seconds())
+        if self._startup_grace_sec > 0 and elapsed_since_start < self._startup_grace_sec:
+            remaining = int(max(0.0, self._startup_grace_sec - elapsed_since_start))
+            pct = int(min(99, max(5, round(elapsed_since_start * 100.0 / self._startup_grace_sec))))
+            return {
+                "state": "WARMUP",
+                "active_label": f"엔진 초기 안정화 ({remaining}초 후 자율 가동)",
+                "next_gear_label": self._gears[0].label if self._gears else "",
+                "seconds_until_next": remaining,
+                "progress_pct": pct,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
+            }
+
+        band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
+        if self._paused and not band_locked:
+            return {
+                "state": "PAUSED",
+                "paused": True,
+                "active_label": "일시정지됨 (원격 제어)",
+                "next_gear_label": "",
+                "seconds_until_next": 0,
+                "progress_pct": 0,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
+            }
+        soonest_gear: ClockworkGear | None = None
+        soonest_sec: float | None = None
+        for gear in self._gears:
+            if gear.uses_band_cdp and band_locked:
+                continue
+            due_at = self._next_due.get(gear.gear_id, current)
+            rem = max(0.0, (due_at - current).total_seconds())
+            if soonest_sec is None or rem < soonest_sec:
+                soonest_sec = rem
+                soonest_gear = gear
+
+        if soonest_gear is None:
+            return {
+                "state": "LOCKOUT" if band_locked else "IDLE",
+                "active_label": "다미네 21:00 마감 락아웃 보호" if band_locked else "자율 대기 중",
+                "next_gear_label": "",
+                "seconds_until_next": 0,
+                "progress_pct": 100,
+                "last_summary": last_summary,
+                "last_finished_at": last_finished,
+                "gear_count": len(self._gears),
+                "recent_activity": self.recent_activity(limit=8),
+                "double_sale_warning_count": self.count_double_sale_warnings(),
+            }
+
+        rem_int = int(soonest_sec or 0)
+        interval = max(1, soonest_gear.interval_sec)
+        pct = int(min(100, max(5, round((1.0 - min(rem_int, interval) / interval) * 100.0))))
+        return {
+            "state": "LOCKOUT" if band_locked else "IDLE",
+            "active_label": soonest_gear.label,
+            "next_gear_label": soonest_gear.label,
+            "seconds_until_next": rem_int,
+            "progress_pct": pct,
+            "last_summary": last_summary,
+            "last_finished_at": last_finished,
+            "gear_count": len(self._gears),
+            "recent_activity": self.recent_activity(limit=8),
+            "double_sale_warning_count": self.count_double_sale_warnings(),
+        }
+
+    def pick_next_due_gear(self, now: datetime | None = None) -> ClockworkGear | None:
+        """Pick the highest-priority due gear respecting Damine Band lockout."""
+        if self._paused:
+            return None
+        current = now or self._now_provider()
+        if (current - self._started_at).total_seconds() < self._startup_grace_sec:
+            return None
+        band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
+        band_delegated = bool(getattr(self._runtime, "_remote_cdp_delegated", False))
+        for gear in self._gears:
+            if gear.uses_band_cdp and (band_locked or band_delegated):
+                continue
+            due_at = self._next_due.get(gear.gear_id, current)
+            if current >= due_at:
+                return gear
+        return None
+
+    def run_gear(
+        self,
+        gear: ClockworkGear,
+        *,
+        now: datetime | None = None,
+    ) -> ClockworkRunResult:
+        """Execute a single gear safely, updating its next due time with backoff on error."""
+        current = now or self._now_provider()
+        if gear.uses_band_cdp and bool(
+            getattr(self._runtime, "_remote_cdp_delegated", False)
+        ):
+            result = ClockworkRunResult(
+                gear_id=gear.gear_id,
+                label=gear.label,
+                status="SKIPPED_DELEGATED",
+                summary="24시간 서버 PC 전담 처리 중",
+                mutated=False,
+                finished_at=current.isoformat(timespec="seconds"),
+            )
+            self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
+            return result
+        if gear.uses_band_cdp and is_in_damine_band_lockout(
+            self.store_profile_id, current
+        ):
+            result = ClockworkRunResult(
+                gear_id=gear.gear_id,
+                label=gear.label,
+                status="SKIPPED_LOCKOUT",
+                summary="다미네 21:00 마감 락아웃 보호로 대기",
+                mutated=False,
+                finished_at=current.isoformat(timespec="seconds"),
+            )
+            self._record_result(result)
+            return result
+
+        try:
+            with self.session_coordinator.try_acquire_autonomous(
+                gear.channel_scope
+            ) as acquired:
+                if not acquired:
+                    result = ClockworkRunResult(
+                        gear_id=gear.gear_id,
+                        label=gear.label,
+                        status="SKIPPED_BUSY",
+                        summary="사용자 채널 작업 우선 양보",
+                        mutated=False,
+                        finished_at=current.isoformat(timespec="seconds"),
+                    )
+                    self.last_result = result
+                    return result
+                status, summary, mutated = self._dispatch_gear(gear.gear_id)
+            self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
+            # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
+            if gear.gear_id == "band_incremental_sync" and mutated:
+                self._next_due["band_sold_bunjang_hide"] = current
+            result = ClockworkRunResult(
+                gear_id=gear.gear_id,
+                label=gear.label,
+                status=status,
+                summary=summary,
+                mutated=mutated,
+                finished_at=self._now_provider().isoformat(timespec="seconds"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "자율 톱니바퀴 [%s/%s] 오류 (백오프 %ds): %s",
+                self.store_profile_id,
+                gear.gear_id,
+                gear.error_backoff_sec,
+                exc,
+            )
+            self._next_due[gear.gear_id] = current + timedelta(
+                seconds=gear.error_backoff_sec
+            )
+            result = ClockworkRunResult(
+                gear_id=gear.gear_id,
+                label=gear.label,
+                status="ERROR",
+                summary=f"{gear.label} 보류: {type(exc).__name__}",
+                mutated=False,
+                finished_at=self._now_provider().isoformat(timespec="seconds"),
+            )
+        self._record_result(result)
+        return result
+
+    def _find_band_sold_unhidden_bunjang_skus(self) -> list[str]:
+        sku_repo = SkuRepository(self._db)
+        listing_repo = ListingRepository(self._db)
+        pending: list[str] = []
+        for sku in sku_repo.list_by_state(SkuState.SOLD):
+            if sku.sold_channel in {None, ChannelCode.BUNJANG}:
+                continue
+            if bool(sku.attributes.get("bunjang_deleted_after_3d")):
+                continue
+            for listing in listing_repo.list_for_sku(sku.sku_id):
+                is_hidden = bool(
+                    getattr(listing, "channel_payload", {}).get("hidden")
+                )
+                if (
+                    listing.channel_code == ChannelCode.BUNJANG
+                    and listing.remote_listing_id
+                    and listing.listing_status == ListingStatus.ACTIVE
+                    and not is_hidden
+                ):
+                    pending.append(sku.sku_id)
+                    break
+        return pending
+
+    def _find_dirty_bunjang_skus(self) -> list[str]:
+        with self._db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT l.sku_id
+                FROM channel_listings AS l
+                JOIN skus AS s ON s.sku_id = l.sku_id
+                WHERE UPPER(l.channel_code) = 'BUNJANG'
+                  AND COALESCE(l.remote_listing_id, '') != ''
+                  AND l.listing_status = 'ACTIVE'
+                  AND COALESCE(
+                      json_array_length(json_extract(s.attributes_json, '$.bunjang_dirty_fields')),
+                      0
+                  ) > 0
+                  AND s.state NOT IN ('SOLD', 'LIQUIDATED');
+                """
+            ).fetchall()
+        return [str(row["sku_id"]) for row in rows if str(row["sku_id"] or "").strip()]
+
+    def _dispatch_gear(self, gear_id: str) -> tuple[str, str, bool]:
+        if self._runtime is None:
+            return "NOOP", "런타임 미연결", False
+
+        if gear_id == "band_sold_bunjang_hide":
+            sku_ids = self._find_band_sold_unhidden_bunjang_skus()
+            if not sku_ids:
+                return "NOOP", "숨김 대기 없음", False
+            hide_fn = getattr(self._runtime, "hide_bunjang_skus", None)
+            if not callable(hide_fn):
+                return "NOOP", "번장 숨김 서비스 미연결", False
+            res = hide_fn(sku_ids)
+            if isinstance(res, dict) and any(
+                k in res for k in ("hidden_count", "changed_count", "failed_count")
+            ):
+                hidden_cnt = int(res.get("hidden_count", res.get("changed_count", 0)) or 0)
+                failed_cnt = int(res.get("failed_count", 0) or 0)
+                if hidden_cnt == 0 and failed_cnt > 0:
+                    return "ERROR", f"타채널 판매분 번장 자동 숨김 실패 {failed_cnt}건", False
+                if hidden_cnt == 0:
+                    return "NOOP", "번장 숨김 대상 이미 처리됨", False
+                note = f" (실패 {failed_cnt}건)" if failed_cnt > 0 else ""
+                return "OK", f"타채널 판매분 번장 자동 숨김 {hidden_cnt}건{note}", True
+            return "OK", f"타채널 판매분 번장 자동 숨김 {len(sku_ids)}건", True
+
+        if gear_id == "bunjang_dirty_push":
+            dirty_ids = self._find_dirty_bunjang_skus()
+            if not dirty_ids:
+                return "NOOP", "수정 미반영 없음", False
+            push_fn = getattr(self._runtime, "push_bunjang_updates", None)
+            if not callable(push_fn):
+                return "NOOP", "번장 수정 푸시 서비스 미연결", False
+            push_fn(dirty_ids)
+            return "OK", f"번장 수정 미반영 자동 반영 {len(dirty_ids)}건", True
+
+        if gear_id == "band_incremental_sync":
+            inc_fn = getattr(self._runtime, "import_band_incremental_ledger", None)
+            if not callable(inc_fn):
+                inc_fn = getattr(self._runtime, "import_band_30d_ledger", None)
+            if not callable(inc_fn):
+                return "NOOP", "밴드 증분 서비스 미연결", False
+            from nnos.ledger.band_rotation_repo import BandRotationRepository
+
+            try:
+                BandRotationRepository(self._db).purge_stale_scheduled_rotations()
+            except Exception:
+                pass
+            result = inc_fn(days=3, background=True)
+            data = result if isinstance(result, dict) else {}
+            sold_synced = int(data.get("band_sold_synced", 0) or 0)
+            matched = int(data.get("matched_skus", 0) or 0)
+            total = int(data.get("total_posts", 0) or 0)
+            mutated = sold_synced > 0 or int(data.get("linked_listings", 0) or 0) > 0
+            return (
+                "OK",
+                f"밴드 3일 증분 {total}건 · 매칭 {matched}건 · 판매승격 {sold_synced}건",
+                mutated,
+            )
+
+        if gear_id == "bunjang_sold_sync":
+            sold_fn = getattr(self._runtime, "run_bunjang_sync_sold", None)
+            if not callable(sold_fn):
+                return "NOOP", "번장 판매동기화 미연결", False
+            sold_fn()
+            # Bidirectional loop: propagate Bunjang SOLD -> cancel/delete Band posts
+            band_cleanup_note = ""
+            if not is_in_damine_band_lockout(self.store_profile_id):
+                reconcile_fn = getattr(
+                    self._runtime, "reconcile_bunjang_sold_against_band", None
+                )
+                if callable(reconcile_fn):
+                    try:
+                        rec = reconcile_fn()
+                        if isinstance(rec, dict):
+                            deleted = int(rec.get("deleted_zero_comment_post_count", 0) or 0)
+                            cancelled = int(rec.get("cancelled_queue_count", 0) or 0)
+                            warned = int(rec.get("flagged_double_sale_warning_count", 0) or 0)
+                        else:
+                            deleted = int(
+                                getattr(rec, "deleted_zero_comment_post_count", None)
+                                or getattr(rec, "deleted_count", 0)
+                                or 0
+                            )
+                            cancelled = int(getattr(rec, "cancelled_queue_count", 0) or 0)
+                            warned = int(
+                                getattr(rec, "flagged_double_sale_warning_count", None)
+                                or getattr(rec, "warning_count", 0)
+                                or 0
+                            )
+                        if deleted or cancelled or warned:
+                            band_cleanup_note = (
+                                f" · 밴드 정리(삭제 {deleted}/취소 {cancelled}/경고 {warned})"
+                            )
+                    except Exception as exc:
+                        logger.warning("번장 판매→밴드 양방향 정리 보류: %s", exc)
+            return "OK", f"번장 판매완료 증분 동기화 완료{band_cleanup_note}", True
+
+        if gear_id in {"band_7d_grace_cleanup", "band_3d_grace_cleanup"}:
+            list_fn = getattr(
+                self._runtime, "list_band_sold_bunjang_cleanup_targets", None
+            )
+            cleanup_fn = getattr(
+                self._runtime, "cleanup_band_sold_bunjang_after_grace", None
+            )
+            if not callable(list_fn) or not callable(cleanup_fn):
+                return "NOOP", "7일 경과 정리 서비스 미연결", False
+            targets = list_fn(grace_days=7)
+            eligible = [item for item in targets if isinstance(item, dict) and item.get("eligible")]
+            if not eligible:
+                return "NOOP", "7일 경과 삭제 대상 없음", False
+            res = cleanup_fn(grace_days=7)
+            deleted = int(res.get("deleted_count", 0) or 0) if isinstance(res, dict) else 0
+            return "OK", f"7일 경과 번장 자동 삭제 {deleted}건", deleted > 0
+
+        return "NOOP", f"알 수 없는 기어: {gear_id}", False

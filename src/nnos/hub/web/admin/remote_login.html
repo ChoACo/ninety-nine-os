@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>서버 PC 원격 Chrome 로그인 · Ninety-Nine OS</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f131a;
+      --panel: #171d27;
+      --border: #2a3444;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { font-weight: 700; font-size: 14px; }
+    .slots { display: flex; flex-wrap: wrap; gap: 6px; }
+    button {
+      background: #232c3b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.ok { background: #15803d; border-color: #16a34a; color: #fff; font-weight: 600; }
+    button.active-slot { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .toolbar {
+      background: #131820;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    input[type="text"] {
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    #typeInput { flex: 1 1 240px; min-width: 180px; }
+    .status-bar {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 6px 14px;
+      background: #10151d;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .stage-wrap {
+      flex: 1;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding: 12px;
+      overflow: auto;
+    }
+    #screen {
+      max-width: 100%;
+      width: 1120px;
+      height: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #000;
+      cursor: crosshair;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">🖥️ 서버 PC 원격 Chrome 로그인 (6세션)</div>
+    <div class="slots" id="slotButtons">
+      <button data-store="ninety_nine" data-channel="bunjang" data-account="default">나인티 번장</button>
+      <button data-store="ninety_nine" data-channel="band" data-account="default">나인티 밴드1</button>
+      <button data-store="ninety_nine" data-channel="band" data-account="slot2">나인티 밴드2</button>
+      <button data-store="damine" data-channel="bunjang" data-account="default">다미네 번장</button>
+      <button data-store="damine" data-channel="band" data-account="default">다미네 밴드1</button>
+      <button data-store="damine" data-channel="band" data-account="slot2">다미네 밴드2</button>
+    </div>
+    <div>
+      <button class="ok" id="btnDone">✅ 로그인 완료 (세션 저장)</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <button id="btnBack">← 뒤로</button>
+    <button id="btnReload">↻ 새로고침</button>
+    <input type="text" id="typeInput" placeholder="입력창 클릭 후 여기 입력 → [전송] (한글/비번/인증번호 지원)" autocomplete="off" />
+    <button class="primary" id="btnSendText">전송</button>
+    <button id="btnSendEnter">전송+Enter</button>
+    <button id="btnBackspace">⌫</button>
+    <button id="btnTab">Tab</button>
+    <button id="btnEnter">Enter</button>
+  </div>
+
+  <div class="status-bar">
+    <span id="statusText">세션 연결 준비 중...</span>
+    <span id="urlText"></span>
+  </div>
+
+  <div class="stage-wrap">
+    <img id="screen" alt="서버 PC Chrome 화면" />
+  </div>
+
+  <script>
+    const qs = new URLSearchParams(location.search);
+    const urlToken = (qs.get("token") || "").trim();
+    if (urlToken) {
+      try { localStorage.setItem("nnos_hub_token", urlToken); } catch {}
+    }
+    const token = urlToken || localStorage.getItem("nnos_hub_token") || "";
+    let sessionId = (qs.get("session_id") || "").trim();
+    let viewport = { width: 1280, height: 800 };
+    let pollTimer = null;
+    let fetchingFrame = false;
+
+    const screenEl = document.getElementById("screen");
+    const statusEl = document.getElementById("statusText");
+    const urlEl = document.getElementById("urlText");
+    const typeInput = document.getElementById("typeInput");
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      if (token) h["Authorization"] = `Bearer ${token}`;
+      return h;
+    }
+
+    async function apiJson(path, method = "GET", body = null) {
+      const opts = { method, headers: authHeaders(body ? { "Content-Type": "application/json" } : {}) };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function startSlot(storeId, channel, accountId) {
+      statusEl.textContent = `서버 Chrome 여는 중 (${storeId} / ${channel} / ${accountId})...`;
+      document.querySelectorAll("#slotButtons button").forEach(b => {
+        const match = b.dataset.store === storeId && b.dataset.channel === channel && b.dataset.account === accountId;
+        b.classList.toggle("active-slot", match);
+      });
+      try {
+        const data = await apiJson("/api/hub/remote-login/start", "POST", {
+          store_id: storeId,
+          channel,
+          account_id: accountId,
+        });
+        sessionId = data.session_id;
+        if (data.viewport) viewport = data.viewport;
+        statusEl.textContent = `연결됨: ${storeId} / ${channel} / ${accountId} (화면을 클릭해 로그인하세요)`;
+        urlEl.textContent = data.url || "";
+        startPolling();
+      } catch (err) {
+        statusEl.textContent = `세션 시작 실패: ${err.message}`;
+      }
+    }
+
+    async function fetchFrame() {
+      if (!sessionId || fetchingFrame || document.hidden) return;
+      fetchingFrame = true;
+      try {
+        const res = await fetch(`/api/hub/remote-login/${encodeURIComponent(sessionId)}/frame?t=${Date.now()}`, {
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          if (res.status === 404) {
+            statusEl.textContent = "세션이 종료되었습니다. 위에서 계정을 다시 선택해 주세요.";
+            stopPolling();
+          }
+          return;
+        }
+        const pageUrl = res.headers.get("X-Page-Url") || "";
+        if (pageUrl) urlEl.textContent = pageUrl;
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const prev = screenEl.dataset.objUrl;
+        screenEl.src = objUrl;
+        screenEl.dataset.objUrl = objUrl;
+        if (prev) URL.revokeObjectURL(prev);
+      } catch (err) {
+        statusEl.textContent = `화면 수신 오류: ${err.message}`;
+      } finally {
+        fetchingFrame = false;
+      }
+    }
+
+    function startPolling() {
+      stopPolling();
+      fetchFrame();
+      pollTimer = setInterval(fetchFrame, 650);
+    }
+
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    async function sendInput(action, payload = {}) {
+      if (!sessionId) return;
+      try {
+        await apiJson(`/api/hub/remote-login/${encodeURIComponent(sessionId)}/input`, "POST", {
+          action,
+          ...payload,
+        });
+        setTimeout(fetchFrame, 180);
+      } catch (err) {
+        statusEl.textContent = `입력 전송 실패: ${err.message}`;
+      }
+    }
+
+    function mapCoords(ev) {
+      const rect = screenEl.getBoundingClientRect();
+      const x = Math.round(((ev.clientX - rect.left) / Math.max(1, rect.width)) * viewport.width);
+      const y = Math.round(((ev.clientY - rect.top) / Math.max(1, rect.height)) * viewport.height);
+      return { x, y };
+    }
+
+    screenEl.addEventListener("click", (ev) => {
+      const { x, y } = mapCoords(ev);
+      sendInput("click", { x, y, button: "left" });
+    });
+    screenEl.addEventListener("dblclick", (ev) => {
+      const { x, y } = mapCoords(ev);
+      sendInput("dblclick", { x, y });
+    });
+    screenEl.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      sendInput("wheel", { delta_x: Math.round(ev.deltaX), delta_y: Math.round(ev.deltaY) });
+    }, { passive: false });
+
+    document.querySelectorAll("#slotButtons button").forEach(btn => {
+      btn.addEventListener("click", () => startSlot(btn.dataset.store, btn.dataset.channel, btn.dataset.account));
+    });
+    document.getElementById("btnBack").addEventListener("click", () => sendInput("back"));
+    document.getElementById("btnReload").addEventListener("click", () => sendInput("reload"));
+    document.getElementById("btnBackspace").addEventListener("click", () => sendInput("key", { key: "Backspace" }));
+    document.getElementById("btnTab").addEventListener("click", () => sendInput("key", { key: "Tab" }));
+    document.getElementById("btnEnter").addEventListener("click", () => sendInput("key", { key: "Enter" }));
+
+    async function flushText(pressEnter) {
+      const text = typeInput.value;
+      if (!text && !pressEnter) return;
+      typeInput.value = "";
+      await sendInput("type", { text, press_enter: pressEnter });
+    }
+    document.getElementById("btnSendText").addEventListener("click", () => flushText(false));
+    document.getElementById("btnSendEnter").addEventListener("click", () => flushText(true));
+    typeInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); flushText(true); }
+    });
+
+    document.getElementById("btnDone").addEventListener("click", async () => {
+      stopPolling();
+      if (sessionId) {
+        try {
+          await apiJson(`/api/hub/remote-login/${encodeURIComponent(sessionId)}/stop`, "POST", {});
+        } catch {}
+      }
+      sessionId = "";
+      statusEl.textContent = "✅ 로그인 세션이 서버 PC에 저장되었습니다. 다른 계정을 선택하거나 창을 닫으세요.";
+    });
+
+    if (sessionId) {
+      statusEl.textContent = "서버 PC 원격 로그인 세션 연결됨 (화면을 클릭해 로그인하세요)";
+      startPolling();
+    } else {
+      const s = qs.get("store_id"), c = qs.get("channel"), a = qs.get("account_id") || "default";
+      if (s && c) {
+        startSlot(s, c, a);
+      } else {
+        statusEl.textContent = "위에서 로그인할 매장·계정 버튼을 눌러 시작하세요.";
+      }
+    }
+  </script>
+</body>
+</html>

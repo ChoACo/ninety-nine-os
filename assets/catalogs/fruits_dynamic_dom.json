@@ -1,0 +1,597 @@
+{
+  "genders": {
+    "남성": {
+      "상의": {
+        "subCategories": [
+          "반팔 티셔츠",
+          "후드티",
+          "니트",
+          "맨투맨",
+          "긴팔 티셔츠",
+          "셔츠",
+          "가디건",
+          "슬리브리스",
+          "기타(상의)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "아우터": {
+        "subCategories": [
+          "져지 ",
+          "바람막이",
+          "자켓",
+          "후드집업",
+          "봄버/블루종",
+          "가죽자켓",
+          "데님자켓",
+          "블레이저",
+          "코트",
+          "플리스",
+          "셋업",
+          "베스트",
+          "패딩",
+          "기타(아우터)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "하의": {
+        "subCategories": [
+          "반바지",
+          "데님팬츠",
+          "코튼팬츠",
+          "트랙팬츠",
+          "카고팬츠",
+          "스웨트팬츠",
+          "조거팬츠",
+          "슬랙스",
+          "점프수트",
+          "기타(하의)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "신발": {
+        "subCategories": [
+          "스니커즈",
+          "부츠",
+          "구두/로퍼",
+          "샌들/슬리퍼",
+          "클로그/뮬",
+          "기타(신발)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "가방": {
+        "subCategories": [
+          "백팩",
+          "크로스백",
+          "숄더백",
+          "토트백",
+          "클러치",
+          "기타(가방)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "모자": {
+        "subCategories": [
+          "캡",
+          "비니",
+          "버킷",
+          "기타(모자)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "액세서리": {
+        "subCategories": [
+          "안경",
+          "지갑",
+          "머플러/장갑/스카프",
+          "양말",
+          "선글라스",
+          "벨트",
+          "키링",
+          "기타(액세서리)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "주얼리": {
+        "subCategories": [
+          "목걸이",
+          "반지",
+          "시계",
+          "팔찌",
+          "귀걸이",
+          "기타(주얼리)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "향수": {
+        "subCategories": [
+          "향수",
+          "룸스프레이"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "라이프": {
+        "subCategories": [
+          "카메라",
+          "오브젝트",
+          "포스터/아트",
+          "잡지/책",
+          "소품",
+          "테이블웨어",
+          "가구",
+          "음향",
+          "러그/패브릭",
+          "음반(CD/LP)",
+          "기타(라이프)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "굿즈": {
+        "subCategories": [
+          "TCG 카드",
+          "인형/봉제",
+          "피규어",
+          "음악/아티스트 굿즈",
+          "기타(굿즈)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      }
+    },
+    "여성": {
+      "상의": {
+        "subCategories": [
+          "반팔 티셔츠",
+          "후드티",
+          "니트",
+          "맨투맨",
+          "긴팔 티셔츠",
+          "셔츠",
+          "가디건",
+          "슬리브리스",
+          "블라우스",
+          "바디수트",
+          "기타(상의)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "아우터": {
+        "subCategories": [
+          "져지 ",
+          "바람막이",
+          "자켓",
+          "후드집업",
+          "봄버/블루종",
+          "가죽자켓",
+          "데님자켓",
+          "블레이저",
+          "코트",
+          "플리스",
+          "셋업",
+          "베스트",
+          "패딩",
+          "기타(아우터)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "하의": {
+        "subCategories": [
+          "반바지",
+          "데님팬츠",
+          "코튼팬츠",
+          "트랙팬츠",
+          "카고팬츠",
+          "스웨트팬츠",
+          "조거팬츠",
+          "슬랙스",
+          "레깅스",
+          "점프수트",
+          "기타(하의)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "신발": {
+        "subCategories": [
+          "스니커즈",
+          "부츠",
+          "구두/로퍼",
+          "플랫 슈즈",
+          "샌들/슬리퍼",
+          "클로그/뮬",
+          "힐/펌프스",
+          "기타(신발)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "가방": {
+        "subCategories": [
+          "백팩",
+          "크로스백",
+          "숄더백",
+          "토트백",
+          "클러치",
+          "기타(가방)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "모자": {
+        "subCategories": [
+          "캡",
+          "비니",
+          "버킷",
+          "기타(모자)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "액세서리": {
+        "subCategories": [
+          "안경",
+          "지갑",
+          "머플러/장갑/스카프",
+          "양말",
+          "선글라스",
+          "벨트",
+          "키링",
+          "기타(액세서리)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "주얼리": {
+        "subCategories": [
+          "목걸이",
+          "반지",
+          "시계",
+          "팔찌",
+          "귀걸이",
+          "기타(주얼리)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "치마": {
+        "subCategories": [
+          "롱 스커트",
+          "미니 스커트",
+          "미디 스커트",
+          "기타(치마)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "원피스": {
+        "subCategories": [
+          "롱 원피스",
+          "미니 원피스",
+          "미디 원피스",
+          "기타(원피스)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": [
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          },
+          {
+            "name": "",
+            "id": "",
+            "placeholder": "0",
+            "required": false
+          }
+        ]
+      },
+      "향수": {
+        "subCategories": [
+          "향수",
+          "룸스프레이"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "라이프": {
+        "subCategories": [
+          "카메라",
+          "오브젝트",
+          "포스터/아트",
+          "잡지/책",
+          "소품",
+          "테이블웨어",
+          "가구",
+          "음향",
+          "러그/패브릭",
+          "음반(CD/LP)",
+          "기타(라이프)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      },
+      "굿즈": {
+        "subCategories": [
+          "TCG 카드",
+          "인형/봉제",
+          "피규어",
+          "음악/아티스트 굿즈",
+          "기타(굿즈)"
+        ],
+        "sizes": [],
+        "sampleMeasurements": []
+      }
+    }
+  },
+  "brandAreaHTML": "<div class=\"ProductBrandInfo-brandInputArea\"><div class=\"ProductBrandInfo-searchContainer\"><input placeholder=\"브랜드를 선택해주세요\" class=\"form-input\" type=\"text\" value=\"Nike\"></div></div>",
+  "brandModalsHTML": []
+}

@@ -1,0 +1,90 @@
+"""Typed configuration loader for Ninety-Nine OS v3 Server."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+@dataclass(frozen=True, slots=True)
+class StoreConfig:
+    """Fixed store definition (2-store invariant: ninety_nine & damine)."""
+
+    store_id: str
+    display_name: str
+    data_dir: Path
+    is_damine: bool = False
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "ledger" / "nnos.sqlite3"
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSettings:
+    """Runtime settings for the v3 Headless Hub Server."""
+
+    env: str = "staging"
+    dry_run: bool = True
+    attach_daemon: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8800
+    max_body_bytes: int = 16 * 1024 * 1024
+    auth_token: str = ""
+    backup_mirror_dir: Path | None = None
+    backup_retention_days: int = 14
+    state_dir: Path = Path("logs")
+    stores: dict[str, StoreConfig] = field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls, env_file: Path | None = None) -> ServerSettings:
+        if env_file is not None and env_file.is_file():
+            load_dotenv(env_file, override=False)
+
+        env = os.getenv("NNOS_ENV", "staging").strip() or "staging"
+        dry_run = os.getenv("NNOS_DRY_RUN", "true").strip().lower() not in {"0", "false", "no"}
+        attach_daemon = os.getenv("NNOS_ATTACH_DAEMON", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        host = os.getenv("NNOS_HUB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        port = int(os.getenv("NNOS_HUB_PORT", "8800"))
+        auth_token = os.getenv("NNOS_ADMIN_TOKEN", "").strip()
+        raw_mirror = os.getenv("NNOS_GDRIVE_BACKUP_DIR", "").strip()
+        mirror_dir = Path(raw_mirror) if raw_mirror else None
+        retention = max(3, int(os.getenv("NNOS_BACKUP_RETENTION_DAYS", "14")))
+
+        main_dir = Path(os.getenv("NNOS_DATA_MAIN", r"D:\OS\staging_v3\data"))
+        damine_dir = Path(os.getenv("NNOS_DATA_DAMINE", r"D:\OS\staging_v3\data_damine"))
+        state_dir = Path(os.getenv("NNOS_V3_STATE_DIR", str(main_dir / "v3_state")))
+
+        stores = {
+            "ninety_nine": StoreConfig(
+                store_id="ninety_nine",
+                display_name="나인티나인",
+                data_dir=main_dir,
+                is_damine=False,
+            ),
+            "damine": StoreConfig(
+                store_id="damine",
+                display_name="다미네옷가게",
+                data_dir=damine_dir,
+                is_damine=True,
+            ),
+        }
+        return cls(
+            env=env,
+            dry_run=dry_run,
+            attach_daemon=attach_daemon,
+            host=host,
+            port=port,
+            auth_token=auth_token,
+            backup_mirror_dir=mirror_dir,
+            backup_retention_days=retention,
+            state_dir=state_dir,
+            stores=stores,
+        )

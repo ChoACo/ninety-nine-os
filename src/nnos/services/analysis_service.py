@@ -1,0 +1,1398 @@
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from threading import Lock
+from typing import Any
+
+from nnos.budget.pricing_table import NORMAL_ROLE_MODELS
+from nnos.domain.enums import ChannelCode
+from nnos.domain.normalization import enforce_audience_guardrail, normalize_gbt_adult_size
+from nnos.gpu.tag_ocr import LocalTagOcrEngine, parse_tag_ocr
+from nnos.intelligence.comparable_judge import (
+    ComparableJudge,
+    lookup_web_market_anchor_if_needed,
+)
+from nnos.intelligence.deterministic_query import (
+    extract_model_line,
+    sanitize_style_code,
+)
+from nnos.intelligence.pricing_engine_v2 import resolve_rarity_class
+from nnos.ledger.ai_pricing_cache_repo import AiPricingCacheRepository
+from nnos.ledger.listing_repo import ListingRepository
+from nnos.ledger.market_warehouse_repo import MarketWarehouseRepository
+from nnos.ledger.user_correction_repo import UserCorrectionRepository
+from nnos.services.analysis_helpers import (
+    persist_standard_media_order,
+    web_anchor_allowed,
+)
+from nnos.services.analysis_studio_media_mixin import AnalysisStudioMediaMixin
+
+# Methods are composed onto NnosRuntime; cross-mixin attribute references are
+# intentionally checked by the concrete composition and covered by runtime tests.
+# mypy: disable-error-code=attr-defined
+from . import (
+    BUNJANG_LEAVES_BY_ID,
+    KOREAN_COPY_REQUIREMENT,
+    BudgetBucket,
+    BunjangMarketPriceClient,
+    BunjangPriceEstimate,
+    BunjangPriceProvider,
+    GpuError,
+    ImagePayload,
+    LocalPerceptionResult,
+    MediaRole,
+    Path,
+    RetailPriceProvider,
+    RuntimeServiceMixin,
+    SalesPricingLearner,
+    ShotType,
+    SkuMedia,
+    SkuRepository,
+    SkuState,
+    VisionCacheRepository,
+    _catalog_title,
+    _live_market_pricing_disabled,
+    build_bunjang_hashtags,
+    calculate_price_v2,
+    canonical_brand,
+    enforce_size_measurement_evidence,
+    ensure_korean_catalog_copy,
+    format_ninety_nine_description,
+    logger,
+    preserve_printed_size,
+    re,
+    resolve_category_id,
+    resolve_market_tier,
+    select_vision_image_indices,
+    sort_media_standard,
+)
+
+_LOCAL_AI_LOCK = Lock()
+_RERANKER_WRAP_LOCK = Lock()
+
+
+def _run_local_ai(
+    operation: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Serialize expensive local inference and yield briefly to the UI scheduler."""
+    try:
+        with _LOCAL_AI_LOCK:
+            return operation(*args, **kwargs)
+    finally:
+        time.sleep(0.01)
+
+
+STUDIO_VISION_MAX_IMAGE_COUNT = 6
+CLEAN_REANALYZE_VISION_MODEL = "google/gemini-2.5-flash"
+
+
+class AnalysisServiceMixin(AnalysisStudioMediaMixin, RuntimeServiceMixin):
+    bunjang_price_client: BunjangMarketPriceClient | None
+    retail_price_provider: RetailPriceProvider | None
+
+
+    def _bunjang_market_estimate(
+        self,
+        *,
+        brand: str,
+        category: str,
+        search_keywords: str | list[str] | None,
+        style_code: str,
+        features: list[str] | None,
+        gender_target: str,
+        model_line: str = "",
+        size: str = "",
+        bunjang_pid: str | None = None,
+        market_tier: str = "",
+        reference_image_path: str | None = None,
+        ocr_summary: str = "",
+    ) -> BunjangPriceEstimate:
+        """Fetch live Bunjang evidence without ever failing catalog analysis."""
+        provider = self._market_price_provider()
+        if provider is None:
+            return BunjangPriceEstimate()
+        try:
+            if isinstance(provider, BunjangMarketPriceClient):
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    model_line=model_line,
+                    size=size,
+                    bunjang_pid=bunjang_pid,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                    reference_image_path=reference_image_path,
+                    ocr_summary=ocr_summary,
+                )
+            try:
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    model_line=model_line,
+                    size=size,
+                    bunjang_pid=bunjang_pid,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                )
+            except TypeError:
+                # Preserve compatibility with older injected pricing providers.
+                return provider.estimate(
+                    brand=brand,
+                    category=category,
+                    search_keywords=search_keywords,
+                    style_code=style_code,
+                    model_line=model_line,
+                    bunjang_pid=bunjang_pid,
+                    features=features,
+                    gender_target=gender_target,
+                    market_tier=market_tier,
+                )
+        except Exception as exc:
+            logger.warning("Bunjang market pricing unavailable: %s", exc)
+            return BunjangPriceEstimate()
+
+
+    def _retail_price_provider(self) -> RetailPriceProvider | None:
+        """Return only a custom injected retail provider; never crawl Google by default."""
+        injected = getattr(self, "retail_price_provider", None)
+        if isinstance(injected, RetailPriceProvider):
+            return injected
+        return None
+
+
+
+    def _local_siglip_enabled(self) -> bool:
+        """Return whether the optional local Tier-A SigLIP pipeline is enabled."""
+        return bool(getattr(self, "use_local_siglip", False))
+
+    @staticmethod
+    def _web_anchor_allowed(*, market_tier: str, style_code: str) -> bool:
+        """Gate expensive `:online` web-search anchor calls (default: high-end/style-code)."""
+        return web_anchor_allowed(market_tier=market_tier, style_code=style_code)
+
+    def _market_price_provider(self) -> BunjangPriceProvider | None:
+        """Return an injected live-pricing provider, or a bounded default client."""
+        injected = getattr(self, "bunjang_price_client", None)
+        if isinstance(injected, BunjangPriceProvider):
+            if isinstance(injected, BunjangMarketPriceClient):
+                self._serialize_market_rerankers(injected)
+            return injected
+        if _live_market_pricing_disabled():
+            return None
+        provider = BunjangMarketPriceClient(warehouse_repository=MarketWarehouseRepository(self.db))
+        self._serialize_market_rerankers(provider)
+        self.bunjang_price_client = provider
+        return provider
+
+    @staticmethod
+    def _serialize_market_rerankers(provider: BunjangMarketPriceClient) -> None:
+        """Guard local visual/BGE reranking without serializing platform network I/O."""
+        with _RERANKER_WRAP_LOCK:
+            if getattr(provider, "_nnos_local_ai_lock_applied", False):
+                return
+            for name, method_name in (
+                ("visual_reranker", "rerank"),
+                ("semantic_reranker", "score"),
+            ):
+                reranker = getattr(provider, name, None)
+                method = getattr(reranker, method_name, None)
+                if not callable(method):
+                    continue
+                callable_method: Callable[..., Any] = method
+
+                def serialized(
+                    *args: Any, _method: Callable[..., Any] = callable_method, **kwargs: Any
+                ) -> Any:
+                    return _run_local_ai(_method, *args, **kwargs)
+
+                setattr(reranker, method_name, serialized)
+            provider._nnos_local_ai_lock_applied = True
+
+    @staticmethod
+    def _persist_standard_media_order(repository: SkuRepository, sku_id: str) -> None:
+        """Persist canonical shot order after a studio render batch."""
+        persist_standard_media_order(repository, sku_id)
+
+
+
+    def analyze_sku(self, sku_id: str, *, force_refresh: bool = False) -> tuple[str, ...]:
+        """Analyze one SKU through the same learned-pricing path as the studio batch."""
+        return self.analyze_studio_skus((sku_id,), force_refresh=force_refresh)
+
+    def analyze_band_studio_skus(
+        self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
+    ) -> tuple[str, ...]:
+        """Run the independent ultra-lightweight Naver Band Studio AI pipeline."""
+        from nnos.services.band_studio_ai import analyze_band_studio_skus
+
+        return analyze_band_studio_skus(self, sku_ids, force_refresh=force_refresh)
+
+    def _get_local_tag_ocr_engine(self) -> LocalTagOcrEngine:
+        """Return a process-wide reusable LocalTagOcrEngine (load ONNX models once)."""
+        engine = getattr(self, "local_tag_ocr_engine", None)
+        if engine is not None:
+            return engine
+        with _LOCAL_AI_LOCK:
+            engine = getattr(self, "local_tag_ocr_engine", None)
+            if engine is None:
+                engine = LocalTagOcrEngine()
+                self.local_tag_ocr_engine = engine
+            return engine
+
+    def analyze_studio_skus(
+        self, sku_ids: tuple[str, ...], *, force_refresh: bool = False
+    ) -> tuple[str, ...]:
+        """Classify missing shots cheaply, then run budget-governed catalog analysis."""
+        if self.openrouter_client is None:
+            raise RuntimeError("OpenRouter API 키를 설정한 뒤 분석을 실행하세요.")
+        repository = SkuRepository(self.db)
+        updated_ids: list[str] = []
+        use_local_siglip = self._local_siglip_enabled()
+        for sku_id in sku_ids:
+            sku = repository.get_sku(sku_id)
+            if sku is None:
+                continue
+            if force_refresh:
+                VisionCacheRepository(self.db).invalidate_for_sku(sku_id)
+                AiPricingCacheRepository(self.db).invalidate_for_sku(sku_id)
+            raw_locked_fields = (
+                [] if force_refresh else sku.attributes.get("manual_locked_fields", [])
+            )
+            locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
+            locked_fields = {
+                str(item)
+                for item in locked_field_names
+                if str(item)
+                in {
+                    "title", "brand", "gender_target", "size", "category",
+                    "base_list_price_krw", "model_line", "style_code", "condition",
+                    "color", "material",
+                }
+            }
+            locked_values: dict[str, str] = {
+                "title": sku.title,
+                "brand": sku.brand,
+                "gender_target": sku.gender_target.value,
+                "size": sku.size,
+                "category": sku.category,
+                "base_list_price_krw": str(sku.base_list_price_krw),
+                "model_line": str(sku.attributes.get("model_line") or ""),
+                "style_code": str(sku.attributes.get("style_code") or ""),
+                "condition": sku.condition_grade,
+                "color": sku.color,
+                "material": sku.material,
+            }
+            lock_prompt = ""
+            if locked_fields:
+                lock_labels = {
+                    "brand": "브랜드",
+                    "gender_target": "성별",
+                    "size": "사이즈",
+                    "category": "카테고리",
+                    "model_line": "모델명/라인",
+                    "style_code": "품번",
+                    "title": "상품명",
+                    "base_list_price_krw": "판매가",
+                    "condition": "상태",
+                    "color": "색상",
+                    "material": "소재",
+                }
+                confirmed = ", ".join(
+                    f"{lock_labels[name]}={locked_values[name]}"
+                    for name in (
+                        "title",
+                        "brand",
+                        "gender_target",
+                        "size",
+                        "category",
+                        "model_line",
+                        "style_code",
+                        "condition",
+                        "color",
+                        "material",
+                        "base_list_price_krw",
+                    )
+                    if name in locked_fields
+                )
+                lock_prompt = (
+                    f"[사용자 확정 정보 - 절대 변경·무시 금지] {confirmed}. "
+                    f"[사용자 확정 값 — 절대 변경 금지] {confirmed}. "
+                    "이 값들은 사용자가 사진을 직접 검토해 확정했으므로 "
+                    "응답에서도 그대로 유지하세요.\n"
+                )
+            media = repository.list_media(sku_id)
+            originals = [item for item in media if item.media_role == MediaRole.ORIGINAL]
+            if not originals:
+                raise ValueError(f"{sku.sku_code}: 분석할 원본 사진이 없습니다.")
+            paths = [Path(item.original_path) for item in originals]
+            stored_ocr_chunks = [
+                str(item.local_ocr_text or "").strip()
+                for item in originals
+                if str(item.local_ocr_text or "").strip()
+            ]
+            if not force_refresh and stored_ocr_chunks:
+                tag_facts = parse_tag_ocr("\n".join(stored_ocr_chunks))
+            else:
+                tag_ocr = self._get_local_tag_ocr_engine()
+                try:
+                    tag_facts = _run_local_ai(
+                        tag_ocr.scan,
+                        [item.original_path for item in originals],
+                        shot_types={
+                            item.original_path: item.shot_type.value for item in originals
+                        },
+                    )
+                except Exception as exc:
+                    logger.info("High-resolution local tag OCR skipped safely: %s", exc)
+                    tag_facts = parse_tag_ocr("")
+            ocr_summary = tag_facts.summary
+            local_results: tuple[LocalPerceptionResult, ...] = ()
+            result_by_path: dict[str, LocalPerceptionResult] = {}
+            facts: list[dict[str, object]] = []
+            analysis_bucket = BudgetBucket.INTAKE
+
+            if use_local_siglip:
+                gpu_fallback = False
+                try:
+                    local_results = _run_local_ai(self.gpu_worker.perceive_product, paths)
+                except GpuError as exc:
+                    gpu_fallback = True
+                    logger.warning(
+                        "Local GPU perception unavailable for studio SKU %s; "
+                        "falling back to OpenRouter INTAKE analysis: %s",
+                        sku_id,
+                        exc,
+                    )
+                    local_results = ()
+                result_by_path = {str(Path(item.image_path)): item for item in local_results}
+                primary_result = next(
+                    (result for result in local_results if result.shot_type == ShotType.FRONT),
+                    None,
+                )
+                primary_path = (
+                    Path(primary_result.image_path)
+                    if primary_result is not None
+                    else Path(
+                        next(
+                            (item.original_path for item in originals if item.is_primary),
+                            originals[0].original_path,
+                        )
+                    )
+                )
+                updated_originals: list[SkuMedia] = []
+                for item in originals:
+                    local = result_by_path.get(str(Path(item.original_path)))
+                    if local is None:
+                        updated_originals.append(item)
+                        continue
+                    updated_originals.append(
+                        repository.update_media(
+                            item.media_id,
+                            shot_type=local.shot_type,
+                            local_ocr_text=local.ocr_text,
+                            rotation_degrees=local.rotation_degrees,
+                            phash_hex=local.phash_hex,
+                            is_primary=Path(local.image_path) == primary_path,
+                        )
+                    )
+                ordered_originals = sort_media_standard(updated_originals)
+                for sort_order, item in enumerate(ordered_originals):
+                    repository.update_media(item.media_id, sort_order=sort_order)
+
+                shot_types = [
+                    local.shot_type.value
+                    if (local := result_by_path.get(str(Path(item.original_path)))) is not None
+                    else item.shot_type.value
+                    for item in originals
+                ]
+                payloads: list[ImagePayload] = []
+                for index in select_vision_image_indices(
+                    shot_types, limit=STUDIO_VISION_MAX_IMAGE_COUNT
+                ):
+                    item = originals[index]
+                    local = result_by_path.get(str(Path(item.original_path)))
+                    payloads.append(
+                        ImagePayload.from_file(
+                            Path(item.original_path),
+                            shot_type=(
+                                local.shot_type.value if local is not None else item.shot_type.value
+                            ),
+                        )
+                    )
+                facts = [
+                    {
+                        "shot_type": result.shot_type.value,
+                        "brand_hint": result.detected_brand_hint,
+                        "size_hint": result.detected_size_hint,
+                        "category_hint": result.detected_category_hint,
+                        "material_hint": result.detected_material_hint,
+                        "ocr": result.ocr_text,
+                        "tag_ocr_summary": ocr_summary,
+                    }
+                    for result in local_results
+                ]
+                analysis_bucket = BudgetBucket.INTAKE if gpu_fallback else BudgetBucket.OPS
+            else:
+                # The import step already persisted Flash-Lite shot types. Only
+                # unclassified rows are retried so a second click never bills
+                # the same folder classification twice.
+                unclassified = [item for item in originals if item.shot_type == ShotType.UNKNOWN]
+                if unclassified:
+                    classified = self._classify_studio_shots(
+                        [Path(item.original_path) for item in unclassified]
+                    )
+                    if classified:
+                        remote_by_path = {
+                            str(Path(path)): str(value) for path, value in classified.items()
+                        }
+                        refreshed: list[SkuMedia] = []
+                        for item in originals:
+                            value = remote_by_path.get(str(Path(item.original_path)))
+                            if value is None:
+                                value = remote_by_path.get(str(Path(item.original_path).resolve()))
+                            if value is None:
+                                refreshed.append(item)
+                                continue
+                            try:
+                                shot_type = ShotType(value)
+                            except ValueError:
+                                refreshed.append(item)
+                                continue
+                            refreshed.append(
+                                repository.update_media(item.media_id, shot_type=shot_type)
+                            )
+                        originals = refreshed
+                        ordered_originals = sort_media_standard(originals)
+                        front_media = next(
+                            (
+                                item
+                                for item in ordered_originals
+                                if item.shot_type == ShotType.FRONT
+                            ),
+                            None,
+                        )
+                        primary_id = (
+                            front_media.media_id
+                            if front_media is not None
+                            else next(
+                                (item.media_id for item in originals if item.is_primary),
+                                originals[0].media_id,
+                            )
+                        )
+                        for sort_order, item in enumerate(ordered_originals):
+                            repository.update_media(
+                                item.media_id,
+                                sort_order=sort_order,
+                                is_primary=item.media_id == primary_id,
+                            )
+                        originals = ordered_originals
+
+                shot_types = [item.shot_type.value for item in originals]
+                selected_indices = select_vision_image_indices(
+                    shot_types, limit=STUDIO_VISION_MAX_IMAGE_COUNT
+                )
+                if len(selected_indices) >= 3:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    targets = [
+                        (Path(originals[idx].original_path), originals[idx].shot_type.value)
+                        for idx in selected_indices
+                    ]
+                    with ThreadPoolExecutor(
+                        max_workers=min(STUDIO_VISION_MAX_IMAGE_COUNT, len(targets))
+                    ) as pool:
+                        payloads = list(
+                            pool.map(
+                                lambda pair: ImagePayload.from_file(pair[0], shot_type=pair[1]),
+                                targets,
+                            )
+                        )
+                else:
+                    payloads = [
+                        ImagePayload.from_file(
+                            Path(originals[index].original_path),
+                            shot_type=originals[index].shot_type.value,
+                        )
+                        for index in selected_indices
+                    ]
+                facts = [
+                    {
+                        "shot_type": item.shot_type.value,
+                        "ocr": "" if force_refresh else item.local_ocr_text,
+                    }
+                    for item in originals
+                ]
+
+            vision_cache = VisionCacheRepository(self.db)
+            model_name = (
+                CLEAN_REANALYZE_VISION_MODEL
+                if force_refresh
+                else NORMAL_ROLE_MODELS["writing"]
+            )
+            locked_cache_values = {name: locked_values[name] for name in sorted(locked_fields)}
+            image_hashes = [payload.sha256_hex for payload in payloads]
+            from nnos.intelligence.ai_single_flight import (
+                AI_VISION_SINGLE_FLIGHT,
+                ContentAddressedAiDiskCache,
+            )
+
+            vision_cache_key = vision_cache.make_cache_key(
+                model_name, image_hashes, locked_cache_values
+            )
+            disk_cache_root = getattr(self.db, "path", None)
+            ai_disk_cache = (
+                ContentAddressedAiDiskCache(Path(disk_cache_root).parent / "ai_sha256_cache")
+                if disk_cache_root is not None and str(disk_cache_root) != ":memory:"
+                else None
+            )
+            cached_analysis = None if force_refresh else vision_cache.get_analysis(vision_cache_key)
+            if cached_analysis is None and not force_refresh and ai_disk_cache is not None:
+                disk_hit = ai_disk_cache.get(vision_cache_key)
+                if disk_hit is not None:
+                    cached_analysis = disk_hit
+                    vision_cache.save_analysis(
+                        cache_key=vision_cache_key,
+                        model_name=model_name,
+                        image_sha256_sequence=image_hashes,
+                        locked_fields=locked_cache_values,
+                        payload=disk_hit,
+                        sku_id=sku_id,
+                    )
+            if cached_analysis is None:
+                vision_prompt = (
+                    KOREAN_COPY_REQUIREMENT
+                    + lock_prompt
+                    + (
+                        f"[고해상도 로컬 택 OCR — 판독 보조 근거] {ocr_summary}\n"
+                        if ocr_summary
+                        else ""
+                    )
+                    + (
+                        " 사진에 실제로 보이는 목택·케어택 글자와 의류 실루엣만 근거로 판독하고, "
+                        "프롬프트의 규칙 단어나 사진에 없는 패턴·사이즈·브랜드 문구를 "
+                        "절대 출력에 복사하거나 지어내지 마세요. "
+                        "목택에 실제 인쇄된 영문·한글 브랜드 글자를 케어택 제조사·판매원이나 "
+                        "의류 외관보다 최우선으로 읽으세요. "
+                        "유아·아동 전문 브랜드(베베드피노·블루독·밍크뮤 등)나 바디수트·"
+                        "우주복·롬퍼, 또는 목택·케어택의 연령/신장/아동 표기가 확인되면 "
+                        "반드시 gender_target을 KIDS로 판정하고, 성인 신장/둘레 슬래시"
+                        "(예: 165/88A)나 성인·프리 표기(F, F1, Free, 55, 66 등)는 "
+                        "절대 KIDS로 분류하지 마세요. "
+                        "사이즈(size)는 목택·케어택에 실제 인쇄된 값만 그대로 기록하고, "
+                        "숫자 없는 단위 문자열만 단독 반환하지 마세요. "
+                        "목택이 없거나 훼손되어 브랜드 글자를 전혀 읽을 수 없을 때만 "
+                        "brand를 노브랜드로 반환하세요. "
+                        "작은 목택 보조 사이즈를 확인하세요. "
+                        "상품명은 의류의 경우 [사이즈], 브랜드, 디자인 특징, 품목 순서로 "
+                        "작성하고 (안내어 자체를 복사하지 말고) 색상은 쓰지 마세요. "
+                        "소재와 실측은 케어택/줄자에서 실제 확인된 경우만 쓰고, 편집샵 코멘트는 "
+                        "사진의 실루엣·봉제·로고·핏 중심으로 2~3문장 작성하세요. "
+                        "사진 장수가 아니라 실제 마모·보풀·변색·이염·목늘어짐·택 상태를 근거로 "
+                        "visual_condition_grade와 한국어 condition_signals(최대 3개)를 정하고, "
+                        "상태 등급은 S(미사용 증거), A+(사용감 거의 없음), A(미세 사용감), "
+                        "B(눈에 띄는 사용감), C(뚜렷한 하자) 기준으로 판단하세요. "
+                        "garment_season 및 브랜드/시세 근거에 맞는 market_tier를 반환하세요. "
+                        "고가 디자이너/아카이브는 HIGH_END, 대중 인지도 브랜드는 MAINSTREAM, "
+                        "그 외는 NON_MAINSTREAM으로 분류하고, "
+                        "확인 근거가 부족하면 과장하지 마세요. "
+                        "세부 카테고리는 668개 공식 번개장터 리프에 매핑 가능한 "
+                        "한국어 품목으로 작성하세요.\n"
+                    )
+                    + str(facts)
+                )
+
+                def _invoke_vision_call(
+                    _vc: Any = vision_cache,
+                    _vkey: str = vision_cache_key,
+                    _prompt: str = vision_prompt,
+                    _bucket: Any = analysis_bucket,
+                    _imgs: Any = payloads,
+                    _sid: str = sku_id,
+                    _model: str = model_name,
+                    _hashes: list[str] = image_hashes,
+                    _locked: dict[str, Any] = locked_cache_values,
+                    _disk: Any = ai_disk_cache,
+                ) -> tuple[dict[str, Any], str]:
+                    if not force_refresh:
+                        recheck = _vc.get_analysis(_vkey)
+                        if recheck is not None:
+                            return recheck, "vision_analysis_cache"
+                    resp = self.openrouter_client.call_role(
+                        "writing",
+                        _prompt,
+                        bucket=_bucket,
+                        images=_imgs,
+                        max_images=STUDIO_VISION_MAX_IMAGE_COUNT,
+                        max_tokens=2_400 if force_refresh else 1_200,
+                        sku_id=_sid,
+                        extra_cache_context={"studio_review": True},
+                        force_refresh=force_refresh,
+                        model_override=CLEAN_REANALYZE_VISION_MODEL if force_refresh else None,
+                    )
+                    _vc.save_analysis(
+                        cache_key=_vkey,
+                        model_name=_model,
+                        image_sha256_sequence=_hashes,
+                        locked_fields=_locked,
+                        payload=resp.data,
+                        sku_id=_sid,
+                    )
+                    if _disk is not None:
+                        _disk.put(_vkey, resp.data, model_name=_model)
+                    return resp.data, resp.usage_id
+
+                response_data, usage_id = AI_VISION_SINGLE_FLIGHT.run(
+                    vision_cache_key,
+                    _invoke_vision_call,
+                )
+            else:
+                response_data = cached_analysis
+                usage_id = "vision_analysis_cache"
+            data = enforce_size_measurement_evidence(ensure_korean_catalog_copy(response_data))
+            data["ocr_summary"] = ocr_summary
+            data["ocr_style_codes"] = list(tag_facts.ocr_style_codes)
+            data["ocr_origin_signals"] = list(tag_facts.ocr_origin_signals)
+            data["ocr_materials"] = list(tag_facts.ocr_materials)
+            data["ocr_sizes"] = list(tag_facts.ocr_sizes)
+            if "style_code" not in locked_fields and tag_facts.style_code:
+                data["style_code"] = tag_facts.style_code
+            if "model_line" not in locked_fields and not str(data.get("model_line") or ""):
+                data["model_line"] = extract_model_line(
+                    str(data.get("title") or "") if force_refresh else sku.title,
+                    brand=str(data.get("brand") or ("" if force_refresh else sku.brand)),
+                    category=str(data.get("category") or ("" if force_refresh else sku.category)),
+                ) or next(
+                    (
+                        token
+                        for token in ("MEXICO 66 NM", "MEXICO 66")
+                        if token.casefold() in ocr_summary.casefold()
+                    ),
+                    "",
+                )
+            if not str(data.get("material") or "") and tag_facts.material:
+                data["material"] = tag_facts.material
+            if (
+                "size" not in locked_fields
+                and str(data.get("size") or "").strip() in {"", "확인 필요"}
+                and tag_facts.ocr_sizes
+            ):
+                data["size"] = tag_facts.ocr_sizes[0]
+                if str(data.get("size_source") or "none") == "none":
+                    data["size_source"] = "care_tag"
+            origin_signals = list(tag_facts.ocr_origin_signals)
+            if origin_signals:
+                existing_signals = data.get("vintage_signals")
+                signal_values = existing_signals if isinstance(existing_signals, list) else []
+                data["vintage_signals"] = list(dict.fromkeys([*signal_values, *origin_signals]))
+            label_ocr_text = " ".join(
+                str(fact.get("ocr") or "") for fact in facts if fact.get("ocr")
+            )
+            if "brand" not in locked_fields and re.search(
+                r"(?:목|브랜드)?택.{0,12}(?:찢어|찢김|훼손).{0,12}"
+                r"(?:판독\s*불가|읽을\s*수\s*없|글자.{0,5}(?:안\s*보|확인\s*불가))",
+                label_ocr_text,
+                flags=re.IGNORECASE,
+            ):
+                data["brand"] = "노브랜드"
+            current = repository.get_sku(sku_id)
+            if current is None:
+                continue
+            # Apply the lock again after parsing: model output must never replace a
+            # user-confirmed catalog identity, even if it ignored the prompt.
+            raw_locked_fields = (
+                [] if force_refresh else current.attributes.get("manual_locked_fields", [])
+            )
+            locked_field_names = raw_locked_fields if isinstance(raw_locked_fields, list) else []
+            locked_fields = {
+                str(item)
+                for item in locked_field_names
+                if str(item)
+                in {
+                    "title", "brand", "gender_target", "size", "category",
+                    "base_list_price_krw", "model_line", "style_code", "condition",
+                    "color", "material",
+                }
+            }
+            if "brand" in locked_fields:
+                data["brand"] = current.brand
+            if "gender_target" in locked_fields:
+                data["gender_target"] = current.gender_target.value
+            if "size" in locked_fields:
+                data["size"] = current.size
+            if "category" in locked_fields:
+                data["category"] = current.category
+            if "model_line" in locked_fields:
+                data["model_line"] = str(current.attributes.get("model_line") or "")
+            if "style_code" in locked_fields:
+                data["style_code"] = str(current.attributes.get("style_code") or "")
+            if "title" in locked_fields:
+                data["title"] = current.title
+            if "condition" in locked_fields:
+                data["condition"] = current.condition_grade
+            if "color" in locked_fields:
+                data["color"] = current.color
+            if "material" in locked_fields:
+                data["material"] = current.material
+
+            raw_field_values = {
+                field_name: response_data.get(field_name, data.get(field_name, ""))
+                for field_name in ("brand", "size", "gender_target", "category")
+            }
+            raw_brand = str(raw_field_values.get("brand") or "")
+            raw_size = str(raw_field_values.get("size") or "")
+            learned_user_fields: set[str] = set()
+            applied_user_corrections: list[dict[str, str]] = []
+            if not force_refresh:
+                corrections = UserCorrectionRepository(self.db)
+                for field_name in ("brand", "size", "gender_target", "category"):
+                    if field_name in locked_fields:
+                        continue
+                    correction = corrections.find_correction(
+                        field_name=field_name,
+                        ai_value=raw_field_values.get(field_name),
+                        brand=raw_brand,
+                        size_raw=raw_size,
+                        evidence=ocr_summary,
+                    )
+                    if correction is None:
+                        continue
+                    corrected_value = str(correction["user_value"])
+                    data[field_name] = corrected_value
+                    learned_user_fields.add(field_name)
+                    applied_user_corrections.append(
+                        {
+                            "field_name": field_name,
+                            "ai_value": str(raw_field_values.get(field_name) or ""),
+                            "user_value": corrected_value,
+                        }
+                    )
+            locked_category = str(
+                data.get("category") or ("기타" if force_refresh else current.category)
+            )
+            evidence = [
+                *facts,
+                *[
+                    str(value)
+                    for value in (
+                        ocr_summary,
+                        label_ocr_text,
+                        "" if force_refresh else current.title,
+                        data.get("title"),
+                        data.get("seo_title"),
+                        data.get("model_line"),
+                        data.get("size"),
+                        response_data.get("size"),
+                    )
+                ],
+            ]
+            guarded_gender, guarded_category = enforce_audience_guardrail(
+                data.get("gender_target")
+                or ("UNISEX" if force_refresh else current.gender_target),
+                locked_category,
+                brand=data.get("brand") or ("" if force_refresh else current.brand),
+                size=data.get("size") or ("Free" if force_refresh else current.size),
+                evidence=evidence,
+                manual_locked_fields=locked_fields,
+            )
+            data["gender_target"] = guarded_gender
+            data["category"] = current.category if "category" in locked_fields else guarded_category
+            if "size" not in locked_fields and "size" not in learned_user_fields:
+                gbt_size = normalize_gbt_adult_size(
+                    data.get("size"),
+                    data.get("gender_target") or current.gender_target,
+                    evidence=(
+                        ocr_summary,
+                        label_ocr_text,
+                        str(data.get("category") or ""),
+                        str(data.get("title") or ""),
+                    ),
+                )
+                if gbt_size:
+                    data["size"] = gbt_size
+                    data["size_source"] = "care_tag"
+            price = data.get("ai_suggested_price")
+            learned_brand = (
+                None
+                if force_refresh
+                else vision_cache.match_learned_brand(data.get("brand"), label_ocr_text)
+            )
+            brand = (
+                current.brand
+                if "brand" in locked_fields
+                else learned_brand
+                or canonical_brand(
+                    str(data.get("brand") or ("" if force_refresh else current.brand))
+                )
+            )
+            category = (
+                current.category
+                if "category" in locked_fields
+                else str(data.get("category") or ("기타" if force_refresh else current.category))
+            )
+            size = (
+                current.size
+                if "size" in locked_fields
+                else (
+                    str(data.get("size") or "")
+                    if "size" in learned_user_fields
+                    else preserve_printed_size(data.get("size"), data.get("size_source"))
+                )
+            )
+            if "brand" in locked_fields:
+                # Do not let the model's conflicting brand survive in the title.
+                data["title"] = ""
+                data["seo_title"] = ""
+            category_id = resolve_category_id(
+                category, data.get("gender_target") or current.gender_target
+            )
+            title, seo_title = _catalog_title(
+                data,
+                brand=brand,
+                category=category,
+                size=size,
+                color="",
+            )
+            if "title" in locked_fields:
+                title = current.title
+                seo_title = current.seo_title or current.title
+            vintage_tier = str(
+                data.get("vintage_tier")
+                or ("" if force_refresh else current.attributes.get("vintage_tier"))
+                or "standard"
+            )
+            raw_signals = data.get(
+                "vintage_signals",
+                [] if force_refresh else current.attributes.get("vintage_signals", []),
+            )
+            vintage_signals = list(raw_signals) if isinstance(raw_signals, list) else []
+            rarity_class = resolve_rarity_class(
+                brand=brand,
+                rarity_class=(
+                    data.get("rarity_class")
+                    or ("" if force_refresh else current.attributes.get("rarity_class"))
+                    or "STANDARD"
+                ),
+                vintage_signals=vintage_signals,
+            )
+            condition = (
+                current.condition_grade
+                if "condition" in locked_fields
+                else str(
+                    data.get("condition")
+                    or ("사용감 적음" if force_refresh else current.condition_grade)
+                )
+            )
+            visual_grade = str(
+                data.get("visual_condition_grade")
+                or ("" if force_refresh else current.attributes.get("visual_condition_grade"))
+                or "A"
+            )
+            raw_condition_signals = data.get(
+                "condition_signals",
+                [] if force_refresh else current.attributes.get("condition_signals", []),
+            )
+            condition_signals = (
+                [str(item) for item in raw_condition_signals[:3]]
+                if isinstance(raw_condition_signals, list)
+                else []
+            )
+            garment_season = str(
+                data.get("garment_season")
+                or ("" if force_refresh else current.attributes.get("garment_season"))
+                or "ALL_SEASON"
+            )
+            ai_market_tier = str(
+                data.get("market_tier")
+                or ("" if force_refresh else current.attributes.get("market_tier"))
+                or "MAINSTREAM"
+            )
+            material = (
+                current.material
+                if "material" in locked_fields
+                else str(data.get("material") or "")
+            )
+            llm_price = (
+                price
+                if isinstance(price, int) and not isinstance(price, bool) and price >= 0
+                else (0 if force_refresh else current.attributes.get("ai_suggested_price_krw"))
+            )
+            llm_price_krw = (
+                llm_price if isinstance(llm_price, int) and not isinstance(llm_price, bool) else 0
+            )
+            raw_keywords = data.get("clean_search_query") or data.get("search_keywords") or title
+            if isinstance(raw_keywords, list):
+                search_keywords: str | list[str] | None = [str(item) for item in raw_keywords]
+            elif isinstance(raw_keywords, str):
+                search_keywords = raw_keywords
+            else:
+                search_keywords = title
+            raw_features = data.get("features")
+            features = (
+                [str(item) for item in raw_features] if isinstance(raw_features, list) else None
+            )
+            reference_media = repository.list_media(sku_id)
+            front_cutout = next(
+                (
+                    item
+                    for item in reference_media
+                    if item.media_role == MediaRole.STUDIO_SHADOW
+                    and item.shot_type == ShotType.FRONT
+                    and Path(item.studio_path or item.original_path).is_file()
+                ),
+                None,
+            )
+            if front_cutout is not None:
+                reference_image_path = front_cutout.studio_path or front_cutout.original_path
+            else:
+                reference_image_path = None
+            front_media = next(
+                (
+                    item
+                    for item in reference_media
+                    if item.media_role == MediaRole.ORIGINAL and item.shot_type == ShotType.FRONT
+                ),
+                None,
+            )
+            if front_media is None:
+                front_media = next(
+                    (
+                        item
+                        for item in reference_media
+                        if item.media_role == MediaRole.ORIGINAL and item.is_primary
+                    ),
+                    next(
+                        (item for item in reference_media if item.media_role == MediaRole.ORIGINAL),
+                        None,
+                    ),
+                )
+            if reference_image_path is None and front_media is not None:
+                reference_image_path = front_media.original_path
+            style_code = sanitize_style_code(
+                data.get("style_code")
+                or ("" if force_refresh else current.attributes.get("style_code"))
+                or "",
+                brand=brand,
+            )
+            model_line = str(
+                data.get("model_line")
+                or ("" if force_refresh else current.attributes.get("model_line"))
+                or ""
+            ) or extract_model_line(title, brand=brand, category=category)
+            if locked_fields.intersection(
+                {"brand", "category", "gender_target", "size", "model_line", "style_code"}
+            ):
+                search_keywords = [
+                    value
+                    for value in (brand, category, model_line, style_code, size)
+                    if value
+                ]
+            market_estimate = self._bunjang_market_estimate(
+                brand=brand,
+                category=category,
+                search_keywords=search_keywords,
+                style_code=style_code,
+                model_line=model_line,
+                bunjang_pid=next(
+                    (
+                        listing.remote_listing_id
+                        for listing in ListingRepository(self.db).list_for_sku(sku_id)
+                        if listing.channel_code == ChannelCode.BUNJANG and listing.remote_listing_id
+                    ),
+                    None,
+                ),
+                features=features,
+                gender_target=str(data.get("gender_target") or current.gender_target.value),
+                size=size,
+                market_tier=resolve_market_tier(
+                    brand=brand,
+                    ai_market_tier=ai_market_tier,
+                ),
+                reference_image_path=reference_image_path,
+                ocr_summary=ocr_summary,
+            )
+            retail_price = None
+            retail_provider = self._retail_price_provider()
+            if retail_provider is not None:
+                try:
+                    try:
+                        retail_price = retail_provider.get_retail_price(
+                            brand=brand,
+                            product=title,
+                            category=category,
+                            style_code=style_code,
+                            model_line=model_line,
+                        )
+                    except TypeError:
+                        # Preserve compatibility with older injected providers.
+                        retail_price = retail_provider.get_retail_price(
+                            brand=brand,
+                            product=title,
+                            category=category,
+                        )
+                except Exception as exc:
+                    logger.debug("Retail price anchor unavailable: %s", exc)
+
+            ai_pricing_cache = AiPricingCacheRepository(self.db)
+            if force_refresh:
+                web_anchor_key = AiPricingCacheRepository.web_anchor_key(
+                    brand=brand,
+                    model_line=model_line,
+                    style_code=style_code,
+                    category=category,
+                    gender_target=str(data.get("gender_target") or current.gender_target.value),
+                    size=size,
+                )
+                ai_pricing_cache.invalidate_web_anchor_key(web_anchor_key)
+            judge_result = ComparableJudge(
+                getattr(self, "openrouter_client", None), ai_pricing_cache
+            ).review_estimate(
+                market_estimate,
+                brand=brand,
+                model_line=model_line,
+                style_code=style_code,
+                category=category,
+                gender_target=str(data.get("gender_target") or current.gender_target.value),
+                size=size,
+                title=title,
+                ocr_summary=ocr_summary,
+                sku_id=sku_id,
+                force_refresh=force_refresh,
+            )
+            market_estimate = judge_result.estimate
+            resolved_tier = resolve_market_tier(
+                brand=brand,
+                p50_krw=market_estimate.p50_krw,
+                median_krw=market_estimate.median_krw,
+                sample_count=market_estimate.sample_count,
+                ai_market_tier=ai_market_tier,
+            )
+
+            if self._web_anchor_allowed(
+                market_tier=resolved_tier, style_code=style_code
+            ):
+                web_anchor, web_anchor_invoked = lookup_web_market_anchor_if_needed(
+                    getattr(self, "openrouter_client", None),
+                    domestic_sample_count=market_estimate.sample_count,
+                    market_tier=resolved_tier,
+                    style_code=style_code,
+                    model_line=model_line,
+                    retail_price_krw=retail_price,
+                    brand=brand,
+                    category=category,
+                    gender_target=str(data.get("gender_target") or current.gender_target.value),
+                    size=size,
+                    cache=ai_pricing_cache,
+                    sku_id=sku_id,
+                    force_refresh=force_refresh,
+                )
+            else:
+                web_anchor, web_anchor_invoked = None, False
+
+            anchor_confidence = str((web_anchor or {}).get("confidence") or "").upper()
+            anchor_sources_value = (web_anchor or {}).get("sources")
+            anchor_has_sources = isinstance(anchor_sources_value, list | tuple) and any(
+                isinstance(source, dict)
+                and str(source.get("url") or "").startswith(("http://", "https://"))
+                for source in anchor_sources_value
+            )
+            anchor_is_trusted = anchor_confidence in {"HIGH", "MEDIUM"} and anchor_has_sources
+            _c2c_domains = (
+                "bunjang.co.kr",
+                "daangn.com",
+                "joongna.com",
+                "hellomarket.com",
+                "fruitsfamily.com",
+                "secondwear.co.kr",
+            )
+            anchor_has_non_c2c_source = isinstance(anchor_sources_value, list | tuple) and any(
+                isinstance(source, dict)
+                and str(source.get("url") or "").startswith(("http://", "https://"))
+                and not any(
+                    domain in str(source.get("url") or "").casefold()
+                    for domain in _c2c_domains
+                )
+                for source in anchor_sources_value
+            )
+            if retail_price is None and anchor_is_trusted and anchor_has_non_c2c_source:
+                for retail_key in ("retail_price_krw", "resale_new_krw"):
+                    candidate_price = (web_anchor or {}).get(retail_key)
+                    if (
+                        isinstance(candidate_price, int)
+                        and not isinstance(candidate_price, bool)
+                        and candidate_price > 0
+                    ):
+                        retail_price = candidate_price
+                        break
+            used_mid_value = (web_anchor or {}).get("used_mid_krw")
+            web_used_market_price = (
+                used_mid_value
+                if market_estimate.sample_count < 3
+                and anchor_is_trusted
+                and isinstance(used_mid_value, int)
+                and not isinstance(used_mid_value, bool)
+                and used_mid_value > 0
+                else None
+            )
+            pricing_fallback_krw = web_used_market_price or llm_price_krw
+
+            learning = SalesPricingLearner(self.db).learn(
+                brand=brand,
+                category=category,
+                market_tier=resolved_tier,
+                market_price_krw=(
+                    market_estimate.p50_krw or market_estimate.median_krw or pricing_fallback_krw
+                ),
+            )
+            pricing_result = calculate_price_v2(
+                estimate=market_estimate,
+                brand=brand,
+                size=size,
+                gender_target=(data.get("gender_target") or current.gender_target.value),
+                visual_condition_grade=visual_grade,
+                market_tier=ai_market_tier,
+                garment_season=garment_season,
+                llm_price_krw=pricing_fallback_krw,
+                retail_price_krw=retail_price,
+                learned_multiplier=learning.learned_multiplier,
+                learned_sample_count=learning.sample_count,
+                learned_avg_days_to_sell=learning.learned_avg_days_to_sell,
+                learned_basis=learning.learned_basis,
+                learned_historical_median_krw=learning.historical_median_krw,
+                vintage_tier=vintage_tier,
+                rarity_class=rarity_class,
+                vintage_signals=vintage_signals,
+                category=category,
+                material=material,
+                title=title,
+                design_appeal=str(data.get("design_appeal") or "MEDIUM"),
+                ai_suggested_price_krw=llm_price_krw,
+            )
+            suggested_price: int | None = (
+                pricing_result.recommended_krw if pricing_result.recommended_krw > 0 else None
+            )
+            market_samples_sufficient = market_estimate.sample_count >= 3 or (
+                market_estimate.sample_count >= 2
+                and (
+                    market_estimate.sold_count >= 1
+                    or (market_estimate.avg_visual_similarity or 0.0) >= 0.72
+                    or (market_estimate.avg_semantic_similarity or 0.0) >= 0.78
+                )
+            )
+            price_evidence: dict[str, object] = {
+                "recommended_krw": pricing_result.recommended_krw,
+                "market_recommended_krw": (
+                    pricing_result.market_price_krw if market_samples_sufficient else 0
+                ),
+                "min_krw": market_estimate.min_krw,
+                "median_krw": market_estimate.median_krw,
+                "max_krw": market_estimate.max_krw,
+                "p25_krw": market_estimate.p25_krw,
+                "p50_krw": market_estimate.p50_krw,
+                "p75_krw": market_estimate.p75_krw,
+                "recent_sold_count": market_estimate.recent_sold_count,
+                "sample_count": market_estimate.sample_count,
+                "ai_judge_applied": market_estimate.judge_applied,
+                "ai_judge_status": market_estimate.judge_status,
+                "ai_judge_candidate_count": market_estimate.judge_candidate_count,
+                "ai_judge_kept_count": market_estimate.judge_kept_count,
+                "ai_judge_rejected_count": market_estimate.judge_rejected_count,
+                "ai_judge_rejections": [dict(item) for item in market_estimate.judge_rejections],
+                "web_anchor_invoked": web_anchor_invoked,
+                "web_anchor": web_anchor or {},
+                "web_used_market_price_krw": web_used_market_price,
+                "sold_count": market_estimate.sold_count,
+                "ask_to_sold_ratio": market_estimate.ask_to_sold_ratio,
+                "warehouse_sample_count": market_estimate.warehouse_sample_count,
+                "warehouse_sold_count": market_estimate.warehouse_sold_count,
+                "visual_reranked": market_estimate.visual_reranked,
+                "visual_matched_count": market_estimate.visual_matched_count,
+                "avg_visual_similarity": market_estimate.avg_visual_similarity,
+                "avg_semantic_similarity": market_estimate.avg_semantic_similarity,
+                "semantic_reranked": market_estimate.semantic_reranked,
+                "semantic_matched_count": market_estimate.semantic_matched_count,
+                "comparables": [dict(listing) for listing in market_estimate.sample_listings],
+                "query": market_estimate.query,
+                "source": (
+                    market_estimate.source if market_samples_sufficient else "global_ai_fallback"
+                ),
+                "platforms_used": list(market_estimate.platforms_used),
+                "global_ai_estimated_price_krw": llm_price_krw,
+                "llm_suggested_price_krw": llm_price_krw,
+                "vintage_tier": vintage_tier,
+                "rarity_class": rarity_class,
+                "market_tier": pricing_result.market_tier,
+                "visual_condition_grade": pricing_result.visual_condition_grade,
+                "condition_grade": condition,
+                "condition_signals": condition_signals,
+                "garment_season": pricing_result.garment_season,
+                "season_status": pricing_result.season_status,
+                "size_liquidity_factor": pricing_result.size_liquidity_factor,
+                "retail_price_krw": pricing_result.retail_price_krw,
+                "defer_markdown_until_season": (pricing_result.defer_markdown_until_season),
+                "percentile_used": pricing_result.percentile_used,
+                "retail_anchor_warning": pricing_result.retail_anchor_warning,
+                "learned_multiplier": pricing_result.learned_multiplier,
+                "learned_sample_count": pricing_result.learned_sample_count,
+                "learned_avg_days_to_sell": pricing_result.learned_avg_days_to_sell,
+                "learned_basis": pricing_result.learned_basis,
+                "learned_historical_median_krw": (pricing_result.learned_historical_median_krw),
+                "pricing_steps": [dict(step) for step in pricing_result.pricing_steps],
+            }
+            remote_price = current.attributes.get("bunjang_remote_price_krw")
+            previous_price = (
+                remote_price
+                if (
+                    isinstance(remote_price, int)
+                    and not isinstance(remote_price, bool)
+                    and remote_price >= 30_000
+                )
+                else current.base_list_price_krw
+            )
+            review_reason: str | None = None
+            if pricing_result.retail_anchor_warning:
+                review_reason = pricing_result.retail_anchor_warning
+            elif (
+                market_estimate.judge_applied
+                and market_estimate.judge_kept_count == 0
+                and web_used_market_price is None
+            ):
+                review_reason = (
+                    "AI 매물 검수 후 동급 표본 0건이며 확인 가능한 웹검색 중고 실측가가 없어 "
+                    "수동 검토가 필요합니다."
+                )
+            elif (
+                isinstance(previous_price, int)
+                and previous_price >= 30_000
+                and suggested_price is not None
+                and suggested_price <= previous_price * 0.7
+            ):
+                review_reason = (
+                    f"기존가 {previous_price:,}원 대비 추천가 {suggested_price:,}원으로 "
+                    "30% 이상 하락했습니다."
+                )
+            elif (
+                pricing_result.market_tier == "HIGH_END"
+                and isinstance(previous_price, int)
+                and suggested_price is not None
+                and suggested_price < previous_price
+            ):
+                review_reason = (
+                    f"고가 브랜드 추천가가 기존가 {previous_price:,}원보다 "
+                    f"낮습니다 ({suggested_price:,}원)."
+                )
+            # Only workroom-entered measurements have an approved provenance.
+            measurements = (
+                current.measurements
+                if current.attributes.get("measurements_source") == "manual"
+                else None
+            )
+            features_value = data.get("features")
+            features = features_value if isinstance(features_value, list) else []
+            hashtags = build_bunjang_hashtags(
+                brand=brand,
+                category=category,
+                title=title,
+                material=material,
+                features=features,
+                gender_target=data.get("gender_target") or current.gender_target,
+                hashtags=data.get("hashtags", current.attributes.get("hashtags", [])),
+            )
+            description = format_ninety_nine_description(
+                brand=brand,
+                size=size,
+                condition=condition,
+                material=material,
+                measurements=measurements,
+                check=current.condition_notes,
+                item_comment=data.get("item_comment", ""),
+                styling_comment=data.get("styling", ""),
+                vintage_tier=vintage_tier,
+                vintage_signals=vintage_signals,
+                plain_mode=getattr(self, "plain_description", False),
+            )
+            fields: dict[str, object] = {
+                "title": title,
+                "seo_title": seo_title,
+                "brand": brand,
+                "category": category,
+                "size": size,
+                "gender_target": str(data.get("gender_target") or current.gender_target.value),
+                "condition_grade": condition,
+                "color": (
+                    current.color
+                    if "color" in locked_fields
+                    else str(data.get("color") or current.color)
+                ),
+                "material": material,
+                "measurements": measurements or {},
+                "description": description,
+                "attributes": {
+                    **current.attributes,
+                    "ai_suggested_price_krw": suggested_price,
+                    "ai_recommended_price_krw": suggested_price,
+                    "bunjang_price_evidence": price_evidence,
+                    "vintage_tier": vintage_tier,
+                    "vintage_signals": vintage_signals,
+                    "rarity_class": rarity_class,
+                    "market_tier": pricing_result.market_tier,
+                    "visual_condition_grade": pricing_result.visual_condition_grade,
+                    "condition_signals": condition_signals,
+                    "garment_season": pricing_result.garment_season,
+                    "season_status": pricing_result.season_status,
+                    "size_liquidity_factor": pricing_result.size_liquidity_factor,
+                    "retail_price_krw": pricing_result.retail_price_krw,
+                    "model_line": model_line,
+                    "style_code": style_code,
+                    "analysis_field_values": raw_field_values,
+                    "applied_user_corrections": applied_user_corrections,
+                    "ocr_summary": ocr_summary,
+                    "ocr_style_codes": list(tag_facts.ocr_style_codes),
+                    "ocr_origin_signals": list(tag_facts.ocr_origin_signals),
+                    "ocr_materials": list(tag_facts.ocr_materials),
+                    "ocr_sizes": list(tag_facts.ocr_sizes),
+                    "defer_markdown_until_season": (pricing_result.defer_markdown_until_season),
+                    "percentile_used": pricing_result.percentile_used,
+                    "hashtags": hashtags,
+                    "measurements_source": current.attributes.get("measurements_source"),
+                    "bunjang_category_id": category_id,
+                    "bunjang_category_path": BUNJANG_LEAVES_BY_ID[category_id].path,
+                    "price_review_required": review_reason is not None,
+                    "price_review_reason": review_reason or "",
+                },
+            }
+            if isinstance(suggested_price, int) and not isinstance(suggested_price, bool):
+                if "base_list_price_krw" not in locked_fields:
+                    fields["base_list_price_krw"] = suggested_price
+                    fields["band_list_price_krw"] = suggested_price
+            with self.db.write_transaction():
+                repository.update_sku(sku_id, expected_lock_version=current.lock_version, **fields)
+                repository.mark_bunjang_sync_dirty(
+                    sku_id,
+                    ("title", "price", "description", "tags", "category", "brand"),
+                )
+                current = repository.get_sku(sku_id)
+                if current is not None and current.state == SkuState.PHOTOGRAPHED:
+                    self.unit_of_work.transition_sku_state(
+                        sku_id,
+                        SkuState.ANALYZED,
+                        event_type="SKU_ANALYZED",
+                        actor="studio_workspace",
+                        payload={
+                            "bucket": analysis_bucket.value,
+                            "usage_id": usage_id,
+                        },
+                    )
+            updated_ids.append(sku_id)
+        return tuple(updated_ids)
+
+
+
+
+

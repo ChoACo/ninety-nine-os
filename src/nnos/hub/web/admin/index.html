@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c1016" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>99 OS 관제</title>
+  <link rel="manifest" href="/admin/manifest.json" />
+  <link rel="icon" href="/icons/admin-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="/icons/admin-192.png" />
+  <link rel="stylesheet" href="/shared/tokens.css" />
+  <link rel="stylesheet" href="/shared/layout.css?v=167" />
+  <link rel="stylesheet" href="/admin/admin.css?v=167" />
+</head>
+<body class="surface-admin">
+  <aside class="hud-bar theme-invariant-dark" aria-label="실시간 운영 HUD">
+    <div class="hud-group hud-left">
+      <span id="hudDot" class="hud-dot"></span>
+      <span id="hudStatus" class="hud-status">연결 대기</span>
+      <span id="hudRole" class="hud-pill admin">관리자</span>
+      <span id="hudJob" class="hud-job"></span>
+    </div>
+    <div class="hud-group hud-right">
+      <span id="hudCountdown" class="hud-countdown">--:--</span>
+      <span id="hudClock" class="hud-clock">KST --:--:--</span>
+      <button id="notifOpenBtn" type="button" class="hud-icon-btn" aria-label="알림 설정"><span aria-hidden="true">🔔</span><span class="hud-btn-label">알림</span></button>
+      <button id="themeToggleBtn" type="button" class="hud-icon-btn" aria-label="테마 전환"><span aria-hidden="true">☀</span><span class="hud-btn-label">라이트</span></button>
+    </div>
+  </aside>
+
+  <div id="offlineBanner" class="offline-banner">오프라인 상태입니다. 네트워크가 복구되면 자동으로 동기화됩니다.</div>
+
+  <div class="app-shell">
+    <nav class="side-nav" aria-label="관리자 메뉴">
+      <div class="side-brand">
+        <div class="side-brand-mark">99</div>
+        <div class="side-brand-text">
+          <div class="side-brand-title">Ninety-Nine OS</div>
+          <div class="side-brand-sub">Admin Command v3</div>
+        </div>
+      </div>
+      <div class="side-section-label">운영 메뉴</div>
+      <button class="nav-item active" data-tab="control" title="관제 대시보드"><span class="nav-ico">📡</span><span class="nav-label">관제</span><span id="excBadgeSide" class="nav-badge" style="display:none">0</span></button>
+      <button class="nav-item" data-tab="inventory" title="통합재고 관리"><span class="nav-ico">📦</span><span class="nav-label">통합재고</span></button>
+      <button class="nav-item" data-tab="band" title="네이버 밴드"><span class="nav-ico">📢</span><span class="nav-label">밴드</span></button>
+      <button class="nav-item" data-tab="rotation" title="로테이션 발행"><span class="nav-ico">🔄</span><span class="nav-label">로테이션</span></button>
+      <button class="nav-item" data-tab="system" title="토큰 · 서버"><span class="nav-ico">🔐</span><span class="nav-label">토큰 · 서버</span></button>
+      <div class="side-nav-divider" aria-hidden="true"></div>
+      <a class="nav-item nav-pickup-link" data-open-pickup="1" href="/pickup" title="매장 픽업 페이지로 이동"><span class="nav-ico">🛍️</span><span class="nav-label">픽업 이동 ↗</span></a>
+    </nav>
+
+    <div class="app-main">
+      <header class="sub-header">
+        <div class="sub-header-left">
+          <div id="storeTabs" class="store-tabs" role="tablist"></div>
+          <span id="adminTabTitle" class="sub-header-title">관제 대시보드</span>
+        </div>
+        <div class="sub-header-actions">
+          <button id="installAppBtn" type="button" class="btn" style="display:none;">📲 앱 설치</button>
+          <button id="refreshBtn" type="button" class="btn">↻ 새로고침</button>
+          <button id="logoutBtn" type="button" class="btn">토큰 변경</button>
+        </div>
+      </header>
+
+      <main class="page-body">
+        <section id="view-control" class="view-pane"></section>
+        <section id="view-inventory" class="view-pane" style="display:none"></section>
+        <section id="view-band" class="view-pane" style="display:none"></section>
+        <section id="view-rotation" class="view-pane" style="display:none"></section>
+        <section id="view-system" class="view-pane" style="display:none"></section>
+      </main>
+    </div>
+  </div>
+
+  <nav class="bottom-nav" aria-label="모바일 하단 메뉴">
+    <button class="nav-item active" data-tab="control"><span class="nav-ico">📡</span><span>관제</span></button>
+    <button class="nav-item" data-tab="inventory"><span class="nav-ico">📦</span><span>통합재고</span></button>
+    <button class="nav-item" data-tab="band"><span class="nav-ico">📢</span><span>밴드</span></button>
+    <button class="nav-item" data-tab="rotation"><span class="nav-ico">🔄</span><span>로테이션</span></button>
+    <button class="nav-item" data-tab="system"><span class="nav-ico">🔐</span><span>토큰·서버</span></button>
+    <a class="nav-item nav-pickup-link" data-open-pickup="1" href="/pickup"><span class="nav-ico">🛍️</span><span>픽업↗</span></a>
+  </nav>
+
+  <div id="authOverlay" class="auth-overlay">
+    <form id="authForm" class="auth-card">
+      <div style="font-size:18px;font-weight:800;">99 OS 관리자 인증</div>
+      <div id="authMsg" style="font-size:12px;color:rgb(var(--theme-muted));">
+        전체 권한 관리자 토큰을 입력하세요. 매장 픽업 전용 토큰은 /pickup을 사용하세요.
+      </div>
+      <input id="authTokenInput" class="input" type="password" placeholder="관리자 API 토큰" autocomplete="off" required />
+      <div style="display:flex;gap:8px;">
+        <button type="submit" class="btn btn-primary" style="flex:1;">연결</button>
+        <a href="/pickup" class="btn">픽업 전용 이동</a>
+      </div>
+      <button type="button" id="authScanQrBtn" class="btn">📷 QR코드 스캔하기</button>
+    </form>
+  </div>
+
+  <div id="qrModal" class="auth-overlay">
+    <div class="auth-card" style="text-align:center;">
+      <div id="qrModalTitle" style="font-size:16px;font-weight:800;">QR 코드</div>
+      <div id="qrModalSub" style="font-size:12px;color:rgb(var(--theme-muted));"></div>
+      <img id="qrModalImg" class="qr-modal-img" alt="페어링 QR 코드" />
+      <div id="qrModalUrl" style="font-family:var(--font-mono);font-size:11px;color:rgb(var(--theme-muted));word-break:break-all;"></div>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" id="qrCopyBtn" class="btn btn-primary">링크 복사</button>
+        <button type="button" id="qrShareBtn" class="btn">공유하기</button>
+        <button type="button" id="qrCloseBtn" class="btn">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script type="module" src="/admin/app.js?v=202"></script>
+</body>
+</html>

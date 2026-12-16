@@ -1,0 +1,154 @@
+"""24/7 background maintenance scheduler (daily backups, GDrive mirror, retention, pruning)."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from nnos.v3_server.config import ServerSettings
+from nnos.v3_server.db import DatabaseRegistry
+from nnos.v3_server.job_queue import is_damine_lockout_window
+from nnos.v3_server.maintenance import backup_and_verify_store
+from nnos.v3_server.notifications import NotificationStore
+from nnos.v3_server.security import AuthRateLimiter
+
+logger = logging.getLogger(__name__)
+KST = timezone(timedelta(hours=9))
+
+
+def prune_old_backups(backup_dir: Path, *, retention_days: int) -> int:
+    """Remove backup .sqlite3 files older than retention_days."""
+    if not backup_dir.is_dir():
+        return 0
+    cutoff = time.time() - (max(1, retention_days) * 86400)
+    removed = 0
+    for f in backup_dir.glob("*.sqlite3"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+class MaintenanceScheduler:
+    """Lightweight daemon thread running periodic hygiene & daily verified backups."""
+
+    def __init__(
+        self,
+        settings: ServerSettings,
+        db_registry: DatabaseRegistry,
+        rate_limiter: AuthRateLimiter,
+        notifications: NotificationStore,
+        *,
+        tick_sec: float = 30.0,
+    ) -> None:
+        self._settings = settings
+        self._db_registry = db_registry
+        self._rate_limiter = rate_limiter
+        self._notifications = notifications
+        self._tick_sec = max(1.0, tick_sec)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_backup_date: str | None = None
+        self._last_backup_summary: dict[str, Any] | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="nnos-v3-maintenance", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def run_all_backups_now(self) -> dict[str, Any]:
+        """Run online backup + FK verification + optional GDrive mirror for both stores."""
+        results: dict[str, Any] = {}
+        all_ok = True
+        for store_id, cfg in self._settings.stores.items():
+            store_db = self._db_registry.get(store_id)
+            if not store_db.exists():
+                results[store_id] = {"ok": False, "error": "db_missing"}
+                all_ok = False
+                continue
+            try:
+                res = backup_and_verify_store(store_db)
+                mirrored_path: str | None = None
+                if self._settings.backup_mirror_dir is not None:
+                    mirror_target = self._settings.backup_mirror_dir / store_id
+                    mirror_target.mkdir(parents=True, exist_ok=True)
+                    src_file = Path(res["backup_path"])
+                    dst_file = mirror_target / src_file.name
+                    shutil.copy2(src_file, dst_file)
+                    mirrored_path = str(dst_file)
+                    prune_old_backups(
+                        mirror_target, retention_days=self._settings.backup_retention_days
+                    )
+                prune_old_backups(
+                    cfg.data_dir / "backups_v3",
+                    retention_days=self._settings.backup_retention_days,
+                )
+                res["mirrored_path"] = mirrored_path
+                results[store_id] = res
+                if not res.get("ok"):
+                    all_ok = False
+            except Exception as exc:
+                logger.exception("Backup failed for %s: %s", store_id, exc)
+                results[store_id] = {"ok": False, "error": str(exc)}
+                all_ok = False
+
+        summary = {
+            "ok": all_ok,
+            "ran_at": datetime.now(KST).isoformat(timespec="seconds"),
+            "stores": results,
+        }
+        self._last_backup_summary = summary
+        self._notifications.record(
+            level="info" if all_ok else "error",
+            category="backup",
+            title="일일 DB 백업 완료" if all_ok else "일일 DB 백업 오류",
+            message=f"전체 성공={all_ok} ({', '.join(results.keys())})",
+        )
+        return summary
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "running": bool(self._thread and self._thread.is_alive()),
+            "last_backup_date": self._last_backup_date,
+            "last_backup_summary": self._last_backup_summary,
+            "mirror_dir": (
+                str(self._settings.backup_mirror_dir)
+                if self._settings.backup_mirror_dir
+                else None
+            ),
+            "retention_days": self._settings.backup_retention_days,
+        }
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(self._tick_sec):
+            try:
+                self._rate_limiter.prune()
+                now = datetime.now(KST)
+                today = now.strftime("%Y-%m-%d")
+                if (
+                    not self._settings.dry_run
+                    and now.hour == 4
+                    and self._last_backup_date != today
+                    and not is_damine_lockout_window(now)
+                ):
+                    self.run_all_backups_now()
+                    self._last_backup_date = today
+            except Exception as exc:
+                logger.exception("Maintenance scheduler tick error: %s", exc)
