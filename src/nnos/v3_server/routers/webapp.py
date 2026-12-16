@@ -17,10 +17,18 @@ def _serve_asset(path: str) -> Response:
     return Response(content=data, media_type=content_type)
 
 
+_STEALTH_404_HTML = (
+    "<html><head><title>404 Not Found</title></head>"
+    "<body><center><h1>404 Not Found</h1></center>"
+    "<hr><center>nginx</center></body></html>"
+)
+
+
 @router.get("/")
 @router.get("/index.html")
+@router.get("/manifest.json")
 def web_root() -> Response:
-    return _serve_asset("/")
+    return Response(content=_STEALTH_404_HTML, status_code=404, media_type="text/html")
 
 
 @router.get("/admin")

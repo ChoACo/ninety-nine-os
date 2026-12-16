@@ -13,9 +13,41 @@ from nnos.v3_server.security import verify_any_token
 router = APIRouter(tags=["legacy-compat"])
 
 
+def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
+    """Allow direct local/LAN web access; block public Cloudflare web browsers."""
+    import ipaddress
+    import os
+
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    raw_host = request.client.host if request.client else ""
+    client_ip = cf_ip or xff or raw_host
+
+    allow_env = os.getenv("NNOS_WEB_ALLOWED_IPS", "")
+    extra_ips = {x.strip() for x in allow_env.split(",") if x.strip()}
+    if client_ip and client_ip in extra_ips:
+        return True, client_ip
+
+    if not cf_ip and not xff and raw_host in {"testclient", "localhost", ""}:
+        return True, raw_host or "local"
+
+    try:
+        addr = ipaddress.ip_address(client_ip)
+        is_local = addr.is_loopback or addr.is_private or addr.is_link_local
+        return bool(is_local), client_ip
+    except ValueError:
+        return False, client_ip
+
+
 @router.get("/api/client/access-check")
-def compat_access_check() -> dict[str, Any]:
-    return {"ok": True, "allowed": True}
+def compat_access_check(request: Request) -> dict[str, Any]:
+    web_allowed, client_ip = _is_local_or_allowed_ip(request)
+    return {
+        "ok": True,
+        "allowed": web_allowed,
+        "web_allowed": web_allowed,
+        "client_ip": client_ip,
+    }
 
 
 @router.get("/api/stores")
