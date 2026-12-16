@@ -94,9 +94,9 @@ class DaemonBridge:
             "attached": True,
             "attach_requested": self._settings.attach_daemon,
             "boot_error": None,
-            "loop_running": bool(self._daemon.is_loop_running()),
-            "uptime_sec": round(float(self._daemon.uptime_sec()), 1),
-            "stores": list(self._daemon.store_ids()),
+            "loop_running": bool(self._daemon.is_loop_running),
+            "uptime_sec": round(float(self._daemon.uptime_sec), 1),
+            "stores": list(self._daemon.store_ids),
         }
 
     def register_job_handlers(self, job_queue: SerialJobQueue) -> None:

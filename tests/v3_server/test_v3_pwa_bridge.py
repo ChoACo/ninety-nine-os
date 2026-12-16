@@ -12,12 +12,15 @@ from nnos.v3_server.config import ServerSettings, StoreConfig
 
 
 class _FullFakeDaemon:
+    @property
     def is_loop_running(self) -> bool:
         return True
 
+    @property
     def uptime_sec(self) -> float:
         return 100.0
 
+    @property
     def store_ids(self) -> list[str]:
         return ["ninety_nine", "damine"]
 
@@ -27,8 +30,9 @@ class _FullFakeDaemon:
     def get_mission_control(self, store_id: str) -> dict[str, Any]:
         return {"ok": True, "store_id": store_id}
 
-    def get_pickup_sold(self, store_id: str, *, channel: str = "band") -> dict[str, Any]:
-        return {"ok": True, "store_id": store_id, "channel": channel, "items": []}
+    def get_pickup_sold(self, store_id: str, **kwargs: Any) -> dict[str, Any]:
+        ch = kwargs.get("channel", "band")
+        return {"ok": True, "store_id": store_id, "channel": ch, "items": []}
 
     def get_consolidated_buyer_view(
         self, *, period: str = "7d", target_date: str = ""
@@ -36,9 +40,12 @@ class _FullFakeDaemon:
         return {"ok": True, "period": period, "buyers": []}
 
     def get_media_image(
-        self, store_id: str, *, kind: str, entity_id: str, size: str = "thumb"
+        self, store_id: str, *, kind: str, entity_id: str, index: int = 0, size: str = "thumb"
     ) -> tuple[bytes, str]:
         return (b"\x89PNG\r\n\x1a\nfake", "image/png")
+
+    def start_band_scan(self, store_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "store_id": store_id}
 
 
 def test_rbac_pickup_isolation_and_pwa_routes(tmp_path: Path) -> None:

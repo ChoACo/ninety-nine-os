@@ -17,12 +17,15 @@ class _FakeDaemon:
         self.paused_calls: list[tuple[str, bool]] = []
         self.scan_calls: list[tuple[str, str]] = []
 
+    @property
     def is_loop_running(self) -> bool:
         return True
 
+    @property
     def uptime_sec(self) -> float:
         return 42.5
 
+    @property
     def store_ids(self) -> list[str]:
         return ["ninety_nine", "damine"]
 

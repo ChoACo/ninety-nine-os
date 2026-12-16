@@ -1,65 +1,140 @@
-"""Web Push subscription and VAPID endpoints backed by HubWebPushManager."""
+"""Web Push endpoints bridging PWA v4 to HubWebPushManager."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server.security import verify_admin_token, verify_any_token
 
 router = APIRouter(prefix="/api/push", tags=["push"])
 
 
 class PushSubscribeRequest(BaseModel):
-    subscription: dict[str, Any]
-    device_label: str = Field(default="", max_length=120)
-    role: str = Field(default="admin", max_length=32)
+    subscription: dict[str, Any] = Field(default_factory=dict)
+    endpoint: str = ""
+    keys: dict[str, Any] = Field(default_factory=dict)
+    device_label: str = ""
+    user_agent: str = ""
 
 
 class PushUnsubscribeRequest(BaseModel):
     endpoint: str = Field(..., min_length=1)
 
 
-class CustomPushRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=120)
-    body: str = Field(default="", max_length=400)
+class PushCustomSendRequest(BaseModel):
+    title: str = Field(..., min_length=1)
+    body: str = Field(default="")
     url: str = Field(default="/admin")
+    tag: str = Field(default="nnos-custom")
+
+
+def _get_push(request: Request) -> Any:
+    mgr = getattr(request.app.state, "push_manager", None)
+    if mgr is None:
+        raise HTTPException(status_code=503, detail="Web Push manager unavailable")
+    return mgr
 
 
 @router.get("/vapid-public-key")
 def get_vapid_public_key(request: Request) -> dict[str, Any]:
-    pm = request.app.state.push_manager
-    key = pm.public_key_b64url() if hasattr(pm, "public_key_b64url") else ""
-    return {"ok": True, "public_key": key, "vapid_public_key": key}
+    mgr = _get_push(request)
+    return {
+        "ok": True,
+        "available": bool(getattr(mgr, "is_available", False)),
+        "public_key": str(getattr(mgr, "vapid_public_key", "") or ""),
+    }
 
 
-@router.post("/subscribe", dependencies=[Depends(verify_any_token)])
-def subscribe_push(body: PushSubscribeRequest, request: Request) -> dict[str, Any]:
-    pm = request.app.state.push_manager
-    res = pm.subscribe(body.subscription, device_label=body.device_label, role=body.role)
-    return {"ok": True, "subscription": res}
+@router.get("/preferences")
+def get_push_preferences(
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    if hasattr(mgr, "get_preferences"):
+        return dict(mgr.get_preferences(principal))
+    return {"ok": True, "preferences": {}}
 
 
-@router.post("/unsubscribe", dependencies=[Depends(verify_any_token)])
-def unsubscribe_push(body: PushUnsubscribeRequest, request: Request) -> dict[str, Any]:
-    pm = request.app.state.push_manager
-    removed = pm.unsubscribe(body.endpoint)
-    return {"ok": True, "removed": removed}
+@router.post("/preferences")
+def update_push_preferences(
+    body: dict[str, Any],
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    if hasattr(mgr, "update_preferences"):
+        return dict(mgr.update_preferences(principal, body))
+    return {"ok": True, "preferences": body}
 
 
-@router.get("/subscriptions", dependencies=[Depends(verify_admin_token)])
-def list_subscriptions(request: Request) -> dict[str, Any]:
-    pm = request.app.state.push_manager
-    subs = pm.list_subscriptions() if hasattr(pm, "list_subscriptions") else []
-    return {"ok": True, "subscriptions": subs}
+@router.post("/subscribe")
+def subscribe_push(
+    body: PushSubscribeRequest,
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    sub_payload = body.subscription or {
+        "endpoint": body.endpoint,
+        "keys": body.keys,
+    }
+    return dict(
+        mgr.subscribe(
+            principal,
+            subscription=sub_payload,
+            device_label=body.device_label,
+            user_agent=body.user_agent,
+        )
+    )
+
+
+@router.post("/unsubscribe")
+def unsubscribe_push(
+    body: PushUnsubscribeRequest,
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    return dict(mgr.unsubscribe(principal, endpoint=body.endpoint))
+
+
+@router.get("/subscriptions")
+def list_push_subscriptions(
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_admin_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    return dict(mgr.list_subscriptions(principal))
+
+
+@router.post("/test")
+def test_push(
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    if hasattr(mgr, "send_test"):
+        return dict(mgr.send_test(principal))
+    return {"ok": True, "sent": 0}
 
 
 @router.post("/send-custom", dependencies=[Depends(verify_admin_token)])
-def send_custom_push(body: CustomPushRequest, request: Request) -> dict[str, Any]:
-    pm = request.app.state.push_manager
-    if request.app.state.settings.dry_run:
-        return {"ok": True, "dry_run": True, "title": body.title}
-    res = pm.send_notification(title=body.title, body=body.body, url=body.url)
-    return {"ok": True, "result": res}
+def send_custom_push(body: PushCustomSendRequest, request: Request) -> dict[str, Any]:
+    mgr = _get_push(request)
+    store = getattr(request.app.state, "notifications", None)
+    if store is not None:
+        store.add(
+            title=body.title,
+            body=body.body,
+            severity="info",
+            store_id="global",
+            event_type="custom_push",
+        )
+    if hasattr(mgr, "send_custom"):
+        return dict(mgr.send_custom(title=body.title, body=body.body, url=body.url))
+    return {"ok": True, "sent": 0}
