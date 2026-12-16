@@ -71,12 +71,18 @@ def _build_fast_store_health(request: Request) -> dict[str, Any]:
         if isinstance(bk_info, dict) and "ok" in bk_info:
             bk_ok = bool(bk_info["ok"])
         else:
-            bk_dir = cfg.data_dir / "backups"
-            try:
-                if bk_dir.is_dir() and any(bk_dir.glob("*.sqlite*")):
-                    bk_ok = True
-            except OSError:
-                pass
+            backup_candidates = (
+                (cfg.data_dir / "backups_v3", f"{sid}_*.sqlite3"),
+                (cfg.data_dir / "backups" / "daily", "nnos_*.sqlite3"),
+                (cfg.data_dir / "backups", "*.sqlite*"),
+            )
+            for bk_dir, pattern in backup_candidates:
+                try:
+                    if bk_dir.is_dir() and any(bk_dir.glob(pattern)):
+                        bk_ok = True
+                        break
+                except OSError:
+                    continue
         out[sid] = {
             "db_size_mb": db_mb,
             "wal_size_mb": wal_mb,

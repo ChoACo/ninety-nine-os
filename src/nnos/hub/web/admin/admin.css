@@ -738,6 +738,206 @@ body.surface-admin .bottom-nav .nav-item.active {
   background: rgba(16, 185, 129, 0.14);
   color: var(--accent-emerald);
 }
+/* ===== 13. Rotation Tab Responsive Layout & Collapsible Sticky Footer ===== */
+body.surface-admin .rot-table-wrap {
+  overflow-x: auto;
+}
+body.surface-admin .rot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+body.surface-admin .rot-col-size {
+  white-space: nowrap;
+  min-width: 64px;
+}
+body.surface-admin .rot-col-price,
+body.surface-admin .rot-col-band-price {
+  white-space: nowrap;
+  min-width: 96px;
+}
+body.surface-admin .rot-col-state {
+  white-space: nowrap;
+  min-width: 88px;
+}
+body.surface-admin .rot-detail-btn {
+  white-space: nowrap;
+  min-width: 56px;
+}
+body.surface-admin .rot-reason-chip {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+body.surface-admin .rot-mobile-list {
+  display: none;
+}
+body.surface-admin .rot-mobile-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  overflow: visible;
+  contain-intrinsic-size: 132px;
+}
+body.surface-admin .rot-mobile-card.selected {
+  border-color: rgba(16, 185, 129, 0.55);
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.18);
+}
+body.surface-admin .rot-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+body.surface-admin .rot-card-thumb-btn {
+  border: none;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+body.surface-admin .rot-card-thumb,
+body.surface-admin .rot-card-thumb-empty {
+  width: 52px;
+  height: 52px;
+  border-radius: 9px;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+  background: rgba(var(--theme-fg), 0.06);
+  border: 1px solid var(--admin-border);
+  flex-shrink: 0;
+}
+body.surface-admin .rot-card-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+body.surface-admin .rot-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: rgb(var(--theme-ink));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+body.surface-admin .rot-card-sku {
+  font-size: 11px;
+  color: rgb(var(--theme-muted));
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.surface-admin .rot-card-state {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+body.surface-admin .rot-card-mid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  font-size: 11.5px;
+  color: rgb(var(--theme-muted));
+  font-variant-numeric: tabular-nums;
+}
+body.surface-admin .rot-card-mid strong {
+  color: rgb(var(--theme-ink));
+  font-weight: 700;
+}
+body.surface-admin .rot-card-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+body.surface-admin .rot-card-bottom .rot-reason-chip {
+  flex: 1;
+  min-width: 0;
+}
+body.surface-admin .rot-footer-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+body.surface-admin .rot-footer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+body.surface-admin .rot-options-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding-top: 4px;
+  border-top: 1px solid var(--admin-border);
+}
+body.surface-admin .rot-options-panel[hidden] {
+  display: none !important;
+}
+body.surface-admin .rot-options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+body.surface-admin .rot-option-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: rgb(var(--theme-muted));
+  min-width: 0;
+}
+body.surface-admin .rot-option-field .input,
+body.surface-admin .rot-option-field .select {
+  width: 100%;
+  min-width: 0;
+}
+@media (max-width: 1023px) {
+  body.surface-admin .rot-table-wrap {
+    display: none !important;
+  }
+  body.surface-admin .rot-mobile-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    margin-bottom: 76px;
+  }
+}
+@media (min-width: 640px) and (max-width: 1023px) {
+  body.surface-admin .rot-mobile-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1024px) {
+  body.surface-admin .rot-table-wrap {
+    display: block;
+    overflow-x: auto;
+  }
+  body.surface-admin .rot-mobile-list {
+    display: none !important;
+  }
+}
+
 /* === v3 Admin Overhaul: Mobile HUD Overlap Fix & Clean Badges === */
 @media (max-width: 639px) {
   .hud-bar {

@@ -86,7 +86,7 @@ export async function renderInventoryView(signal) {
           const priceLabel = formatKrw(
             isSold && it.sold_price_krw > 0 ? it.sold_price_krw : it.price_krw,
           );
-          const thumbUrl = it.thumbnail_url ? client.authedUrl(it.thumbnail_url) : "";
+          const thumbUrl = it.thumbnail_url ? client.withTokenUrl(it.thumbnail_url) : "";
           const thumbHtml = thumbUrl
             ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;background:rgb(var(--theme-surface));" /></button>`
             : `<div style="width:48px;height:48px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:18px;flex-shrink:0;">🧥</div>`;

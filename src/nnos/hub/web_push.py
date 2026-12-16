@@ -534,6 +534,8 @@ class HubWebPushManager:
         # bounded persisted notification history (newest first)
         self._history: list[dict[str, Any]] = []
         self._max_history_items = 120
+        # store_id -> KST date (YYYY-MM-DD) of the last closing_result push sent
+        self._closing_result_notified: dict[str, str] = {}
         self._fcm_access_token: str = ""
         self._fcm_token_expiry: float = 0.0
         self._stop_event = threading.Event()
@@ -916,6 +918,19 @@ class HubWebPushManager:
         spec = map_hub_event_to_push(event)
         if spec is None:
             return 0
+        if event.event_type == "closing_result":
+            store_key = str(event.store_id or "").strip() or "unknown"
+            today_kst = kst_now().date().isoformat()
+            with self._lock:
+                if self._closing_result_notified.get(store_key) == today_kst:
+                    logger.debug(
+                        "Suppressing duplicate closing_result notification for %s on %s",
+                        store_key,
+                        today_kst,
+                    )
+                    return 0
+                self._closing_result_notified[store_key] = today_kst
+                self._save_state()
         self._record_history(
             category=str(spec["category"]),
             title=str(spec["title"]),
@@ -1268,6 +1283,12 @@ class HubWebPushManager:
                 self._history = [
                     x for x in data["history"] if isinstance(x, dict)
                 ][: self._max_history_items]
+            if isinstance(data.get("closing_result_notified"), dict):
+                self._closing_result_notified = {
+                    str(k): str(v)
+                    for k, v in data["closing_result_notified"].items()
+                    if str(k).strip() and str(v).strip()
+                }
         except Exception as exc:
             logger.warning("Failed to load push state: %s", exc)
 
@@ -1285,6 +1306,7 @@ class HubWebPushManager:
                         "preferences": self._preferences,
                         "subscriptions": self._subscriptions,
                         "history": self._history[: self._max_history_items],
+                        "closing_result_notified": self._closing_result_notified,
                     },
                     ensure_ascii=False,
                     indent=2,

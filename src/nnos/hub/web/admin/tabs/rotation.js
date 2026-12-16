@@ -92,6 +92,18 @@ export async function renderRotationView(signal) {
   const selectedSum = items
     .filter((c) => state.rotSelected.has(c.sku_id))
     .reduce((acc, c) => acc + Number(c.suggested_band_price_krw || 0), 0);
+  const rotRows = items.map((c, idx) => {
+    const exp = Number(c.exposure_count || 0);
+    return {
+      c,
+      idx,
+      checked: state.rotSelected.has(c.sku_id),
+      thumb: photoThumbUrl(c, client),
+      exp,
+      rotState: exp > 0 ? `노출 ${exp}회` : "신규 대기",
+      reasonText: c.reason || c.ai_reason || "-",
+    };
+  });
 
   host.innerHTML = `
     <div id="rotJobHost">${renderJobCardHtml(state.rotPublishJob, "🚀 밴드 예약 발행 작업")}</div>
@@ -126,31 +138,25 @@ export async function renderRotationView(signal) {
       </div>
     </div>
 
-    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:76px;">
-      <table style="width:100%;border-collapse:collapse;font-size:12px;">
+    <div class="card rot-table-wrap" style="padding:0;overflow-x:auto;margin-bottom:76px;">
+      <table class="rot-table" style="width:100%;border-collapse:collapse;font-size:12px;">
         <thead>
           <tr style="border-bottom:1px solid rgb(var(--theme-line));text-align:left;color:rgb(var(--theme-muted));font-size:11px;">
             <th style="padding:10px 8px;">선택</th>
             <th style="padding:10px 8px;">사진</th>
             <th style="padding:10px 8px;">SKU / 상품</th>
             <th style="padding:10px 8px;">브랜드</th>
-            <th style="padding:10px 8px;">사이즈</th>
-            <th style="padding:10px 8px;">번개 현재가</th>
-            <th style="padding:10px 8px;">밴드 시작가</th>
-            <th style="padding:10px 8px;">선정 근거</th>
-            <th style="padding:10px 8px;">로테이션 상태</th>
-            <th style="padding:10px 8px;">상세</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:64px;">사이즈</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:96px;">번개 현재가</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:96px;">밴드 시작가</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:88px;">로테이션 상태</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:56px;">상세</th>
           </tr>
         </thead>
         <tbody>
           ${
-            items
-              .map((c, idx) => {
-                const checked = state.rotSelected.has(c.sku_id);
-                const thumb = photoThumbUrl(c, client);
-                const exp = Number(c.exposure_count || 0);
-                const rotState = exp > 0 ? `노출 ${exp}회` : "신규 대기";
-                const reasonText = c.reason || c.ai_reason || "-";
+            rotRows
+              .map(({ c, idx, checked, thumb, exp, rotState, reasonText }) => {
                 return `<tr style="border-bottom:1px solid rgb(var(--theme-line));">
                   <td style="padding:8px;"><input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:17px;height:17px;accent-color:var(--accent-emerald);" /></td>
                   <td style="padding:8px;">
@@ -158,38 +164,94 @@ export async function renderRotationView(signal) {
                       ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:8px;" />` : `<div style="width:44px;height:44px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🏷️</div>`}
                     </button>
                   </td>
-                  <td style="padding:8px;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
+                  <td class="rot-col-product" style="padding:8px;min-width:190px;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
                     <div style="font-weight:700;">${escapeHtml(c.title || c.sku_code || "")}</div>
                     <div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(c.sku_code || c.sku_id)}</div>
+                    <div class="rot-reason-row" style="margin-top:4px;">
+                      <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
+                    </div>
                   </td>
-                  <td style="padding:8px;">${escapeHtml(c.brand || "-")}</td>
-                  <td style="padding:8px;">${escapeHtml(c.size || "-")}</td>
-                  <td style="padding:8px;font-family:var(--font-mono);">${formatKrw(c.current_price_krw)}</td>
-                  <td style="padding:8px;font-family:var(--font-mono);font-weight:800;color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</td>
-                  <td style="padding:8px;font-size:11px;color:rgb(var(--theme-muted));max-width:180px;">${escapeHtml(reasonText)}</td>
-                  <td style="padding:8px;white-space:nowrap;"><span class="chip ${exp > 0 ? "sky" : "ok"}">${escapeHtml(rotState)}</span></td>
-                  <td style="padding:8px;"><button type="button" class="btn btn-sm rot-detail-btn" data-idx="${idx}">상세</button></td>
+                  <td style="padding:8px;white-space:nowrap;">${escapeHtml(c.brand || "-")}</td>
+                  <td class="rot-col-size" style="padding:8px;white-space:nowrap;min-width:64px;">${escapeHtml(c.size || "-")}</td>
+                  <td class="rot-col-price" style="padding:8px;font-family:var(--font-mono);white-space:nowrap;min-width:96px;">${formatKrw(c.current_price_krw)}</td>
+                  <td class="rot-col-band-price" style="padding:8px;font-family:var(--font-mono);font-weight:800;color:var(--accent-emerald);white-space:nowrap;min-width:96px;">${formatKrw(c.suggested_band_price_krw)}</td>
+                  <td class="rot-col-state" style="padding:8px;white-space:nowrap;min-width:88px;"><span class="chip ${exp > 0 ? "sky" : "ok"}">${escapeHtml(rotState)}</span></td>
+                  <td style="padding:8px;"><button type="button" class="btn btn-sm rot-detail-btn" data-idx="${idx}" style="white-space:nowrap;min-width:56px;">상세</button></td>
                 </tr>`;
               })
-              .join("") || `<tr><td colspan="10" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</td></tr>`
+              .join("") || `<tr><td colspan="9" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</td></tr>`
           }
         </tbody>
       </table>
     </div>
 
-    <div class="float-bar">
-      <div id="rotTimelinePreview" class="rot-preview-strip" style="display:${state.rotSelected.size > 0 ? "flex" : "none"};"></div>
-      <strong id="rotSelCount" style="font-size:12px;">선택 ${state.rotSelected.size}건</strong>
-      <input id="rotDate" type="date" class="input" style="width:auto;" value="${todayKst}" />
-      <input id="rotTime" type="time" class="input" style="width:auto;" value="10:00" />
-      <input id="rotInterval" type="number" class="input" style="width:66px;" value="10" min="10" max="120" title="간격(분)" />
-      <input id="rotStartPrice" type="number" class="input" style="width:104px;" placeholder="시작가(선택)" min="1000" step="1000" title="비워두면 추천가 적용" />
-      <select id="rotAccount" class="select" style="width:auto;">
-        <option value="both">교차 (계정 1+2)</option>
-        <option value="default">계정 1</option>
-        <option value="slot2">계정 2</option>
-      </select>
-      <button type="button" id="rotPublishBtn" class="btn btn-primary" ${state.rotSelected.size === 0 ? "disabled" : ""}>🚀 이번 회차 밴드 예약 (최대 60건)</button>
+    <div class="admin-item-grid rot-mobile-list">
+      ${
+        rotRows
+          .map(({ c, idx, checked, thumb, exp, rotState, reasonText }) => {
+            return `<div class="admin-item-card rot-mobile-card ${checked ? "selected" : ""}" data-sku="${escapeHtml(c.sku_id)}">
+              <div class="rot-card-top">
+                <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
+                <button type="button" class="rot-photo-btn rot-card-thumb-btn" data-idx="${idx}">
+                  ${thumb ? `<img class="rot-card-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" />` : `<div class="rot-card-thumb-empty">🏷️</div>`}
+                </button>
+                <div class="rot-card-title-wrap" data-sku-label="${escapeHtml(c.sku_id)}">
+                  <div class="rot-card-title">${escapeHtml(c.title || c.sku_code || "")}</div>
+                  <div class="rot-card-sku">${escapeHtml(c.sku_code || c.sku_id)}</div>
+                </div>
+                <span class="chip ${exp > 0 ? "sky" : "ok"} rot-card-state">${escapeHtml(rotState)}</span>
+              </div>
+              <div class="rot-card-mid">
+                <span>브랜드 <strong>${escapeHtml(c.brand || "-")}</strong></span>
+                <span>사이즈 <strong>${escapeHtml(c.size || "-")}</strong></span>
+                <span>번개 <strong>${formatKrw(c.current_price_krw)}</strong></span>
+                <span>밴드 <strong style="color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</strong></span>
+              </div>
+              <div class="rot-card-bottom">
+                <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
+                <button type="button" class="btn btn-sm rot-detail-btn" data-idx="${idx}" style="white-space:nowrap;min-width:56px;">상세</button>
+              </div>
+            </div>`;
+          })
+          .join("") || `<div style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</div>`
+      }
+    </div>
+
+    <div class="float-bar rot-footer-bar">
+      <div id="rotOptionsPanel" class="rot-options-panel" hidden>
+        <div id="rotTimelinePreview" class="rot-preview-strip" style="display:${state.rotSelected.size > 0 ? "flex" : "none"};"></div>
+        <div class="rot-options-grid">
+          <label class="rot-option-field">
+            <span>날짜</span>
+            <input id="rotDate" type="date" class="input" value="${todayKst}" />
+          </label>
+          <label class="rot-option-field">
+            <span>시간</span>
+            <input id="rotTime" type="time" class="input" value="10:00" />
+          </label>
+          <label class="rot-option-field">
+            <span>간격 (분)</span>
+            <input id="rotInterval" type="number" class="input" value="10" min="10" max="120" title="간격(분)" />
+          </label>
+          <label class="rot-option-field">
+            <span>시작가 (선택)</span>
+            <input id="rotStartPrice" type="number" class="input" placeholder="비워두면 추천가 적용" min="1000" step="1000" title="비워두면 추천가 적용" />
+          </label>
+          <label class="rot-option-field">
+            <span>교차 계정</span>
+            <select id="rotAccount" class="select">
+              <option value="both">교차 (계정 1+2)</option>
+              <option value="default">계정 1</option>
+              <option value="slot2">계정 2</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="rot-footer-row">
+        <strong id="rotSelCount" style="font-size:12px;white-space:nowrap;">선택 ${state.rotSelected.size}건</strong>
+        <button type="button" id="rotOptionsToggleBtn" class="btn" aria-expanded="false" aria-controls="rotOptionsPanel" style="white-space:nowrap;">⚙ 예약 옵션</button>
+        <button type="button" id="rotPublishBtn" class="btn btn-primary" ${state.rotSelected.size === 0 ? "disabled" : ""} title="이번 회차 밴드 예약 (최대 60건)" style="white-space:nowrap;margin-left:auto;">🚀 밴드 예약</button>
+      </div>
     </div>
   `;
 
@@ -220,6 +282,25 @@ export async function renderRotationView(signal) {
   };
 
   syncRotSelUi();
+
+  const rotOptionsToggleBtn = document.getElementById("rotOptionsToggleBtn");
+  const rotOptionsPanel = document.getElementById("rotOptionsPanel");
+  rotOptionsToggleBtn?.addEventListener("click", () => {
+    if (!rotOptionsPanel) return;
+    const willOpen = rotOptionsPanel.hidden;
+    rotOptionsPanel.hidden = !willOpen;
+    rotOptionsToggleBtn.setAttribute("aria-expanded", String(willOpen));
+    rotOptionsToggleBtn.classList.toggle("active", willOpen);
+  });
+
+  const syncRotCheckboxes = (sku, checked) => {
+    host.querySelectorAll(".rot-chk").forEach((box) => {
+      if (box.dataset.sku === sku) box.checked = checked;
+    });
+    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+      if (card.dataset.sku === sku) card.classList.toggle("selected", checked);
+    });
+  };
 
   const rotSearchEl = document.getElementById("rotSearchInput");
   if (rotSearchEl) {
@@ -253,12 +334,18 @@ export async function renderRotationView(signal) {
     host.querySelectorAll(".rot-chk").forEach((chk) => {
       chk.checked = state.rotSelected.has(chk.dataset.sku);
     });
+    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+      card.classList.toggle("selected", state.rotSelected.has(card.dataset.sku));
+    });
     syncRotSelUi();
   });
   document.getElementById("rotClearSelBtn")?.addEventListener("click", () => {
     state.rotSelected.clear();
     host.querySelectorAll(".rot-chk").forEach((chk) => {
       chk.checked = false;
+    });
+    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+      card.classList.remove("selected");
     });
     syncRotSelUi();
   });
@@ -270,19 +357,18 @@ export async function renderRotationView(signal) {
     chk.addEventListener("change", () => {
       if (chk.checked) state.rotSelected.add(chk.dataset.sku);
       else state.rotSelected.delete(chk.dataset.sku);
+      syncRotCheckboxes(chk.dataset.sku, chk.checked);
       syncRotSelUi();
     });
   });
   host.querySelectorAll("[data-sku-label]").forEach((lbl) => {
     lbl.addEventListener("click", () => {
       const sku = lbl.dataset.skuLabel;
-      const chk = host.querySelector(`.rot-chk[data-sku="${CSS.escape(sku)}"]`);
-      if (chk) {
-        chk.checked = !chk.checked;
-        if (chk.checked) state.rotSelected.add(sku);
-        else state.rotSelected.delete(sku);
-        syncRotSelUi();
-      }
+      const nextChecked = !state.rotSelected.has(sku);
+      if (nextChecked) state.rotSelected.add(sku);
+      else state.rotSelected.delete(sku);
+      syncRotCheckboxes(sku, nextChecked);
+      syncRotSelUi();
     });
   });
   host.querySelectorAll(".rot-photo-btn").forEach((btn) => {

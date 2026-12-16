@@ -3594,19 +3594,28 @@ class HeadlessHubDaemon:
                     wal_size_mb = round(wal_path.stat().st_size / (1024 * 1024), 2)
             backup_info: dict[str, Any] = {}
             if roots:
-                bdir = roots[0] / "backups" / "daily"
-                if bdir.is_dir():
-                    files = sorted(bdir.glob("nnos_*.sqlite3"), reverse=True)
-                    if files:
-                        latest = files[0]
-                        verify = verify_sqlite_backup(latest)
-                        backup_info = {
-                            "file": latest.name,
-                            "size_mb": round(latest.stat().st_size / (1024 * 1024), 2),
-                            "ok": bool(verify.get("ok")),
-                            "foreign_key_ok": bool(verify.get("foreign_key_ok", True)),
-                        }
-                        latest_backups[sid] = backup_info
+                backup_candidates: list[tuple[Path, str]] = []
+                if db_path_raw:
+                    backup_candidates.append(
+                        (Path(db_path_raw).parent.parent / "backups_v3", f"{sid}_*.sqlite3")
+                    )
+                backup_candidates.append((roots[0] / "backups" / "daily", "nnos_*.sqlite3"))
+                for bdir, pattern in backup_candidates:
+                    if not bdir.is_dir():
+                        continue
+                    files = sorted(bdir.glob(pattern), reverse=True)
+                    if not files:
+                        continue
+                    latest = files[0]
+                    verify = verify_sqlite_backup(latest)
+                    backup_info = {
+                        "file": latest.name,
+                        "size_mb": round(latest.stat().st_size / (1024 * 1024), 2),
+                        "ok": bool(verify.get("ok")),
+                        "foreign_key_ok": bool(verify.get("foreign_key_ok", True)),
+                    }
+                    latest_backups[sid] = backup_info
+                    break
             accounts = self._probe_band_accounts(rt, store_id=sid)
             connected_cnt = 0
             for acc in accounts:
