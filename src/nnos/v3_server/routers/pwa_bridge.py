@@ -120,7 +120,7 @@ def _enrich_v3_live_ops(request: Request, store_id: str, payload: dict[str, Any]
     """Enrich live-ops payload with v3 Server-First runtime & job queue feed."""
     out = dict(payload)
     started_at = getattr(request.app.state, "started_at", None)
-    uptime_sec = round(max(0.0, time.time() - float(started_at)), 1) if started_at else 0.0
+    uptime_sec = round(max(0.0, time.monotonic() - float(started_at)), 1) if started_at else 0.0
     job_queue = getattr(request.app.state, "job_queue", None)
     recent_jobs: list[dict[str, Any]] = []
     running_jobs = 0

@@ -146,6 +146,31 @@ def is_damine_reboot_lockout(now_kst: datetime | None = None) -> bool:
     return (20 * 60 + 55) <= mins <= (21 * 60 + 35)
 
 
+def ensure_windows_pagefile(
+    min_mb: int = 8192,
+    max_mb: int = 16384,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Configure C: SSD pagefile (8GB~16GB) to prevent OOM on 8GB Server PC."""
+    spec = f"C:\\pagefile.sys {int(min_mb)} {int(max_mb)}"
+    if dry_run or sys.platform != "win32":
+        return {"pagefile_ok": True, "pagefile_spec": spec, "dry_run": True}
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, "PagingFiles", 0, winreg.REG_MULTI_SZ, [spec])
+        return {"pagefile_ok": True, "pagefile_spec": spec}
+    except Exception as exc:
+        return {"pagefile_ok": False, "pagefile_spec": spec, "error": str(exc)}
+
+
 def ensure_windows_autologon_and_daily_reboot(
     reboot_time: str = "03:00",
     *,
@@ -165,6 +190,8 @@ def ensure_windows_autologon_and_daily_reboot(
         result["ok"] = True
         result["autologon_ok"] = True
         result["daily_reboot_ok"] = True
+        result["pagefile_ok"] = True
+        result["pagefile_spec"] = "C:\\pagefile.sys 8192 16384"
         result["dry_run"] = True
         return result
 
@@ -219,6 +246,11 @@ def ensure_windows_autologon_and_daily_reboot(
     except Exception as exc:
         result["errors"].append(f"schtasks: {exc}")
 
+    pf = ensure_windows_pagefile(8192, 16384, dry_run=dry_run)
+    result["pagefile_ok"] = bool(pf.get("pagefile_ok", False))
+    result["pagefile_spec"] = str(pf.get("pagefile_spec", ""))
+    if pf.get("error"):
+        result["errors"].append(f"pagefile: {pf['error']}")
     result["ok"] = bool(result["autologon_ok"] and result["daily_reboot_ok"])
     return result
 
