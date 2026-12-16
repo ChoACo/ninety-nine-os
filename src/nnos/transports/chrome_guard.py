@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -12,15 +14,55 @@ logger = logging.getLogger(__name__)
 
 _GLOBAL_CHROME_LOCK = threading.RLock()
 
-LIGHTWEIGHT_AUTOMATION_FLAGS: tuple[str, ...] = (
-    "--headless=new",
+DEFAULT_BAND_CHROME_IDLE_SEC = 30.0
+_LIGHTWEIGHT_BASE_FLAGS: tuple[str, ...] = (
     "--disable-gpu",
     "--disable-extensions",
     "--disable-background-networking",
     "--disable-dev-shm-usage",
+    "--renderer-process-limit=2",
     "--blink-settings=imagesEnabled=false",
     "--window-size=1440,1000",
 )
+LIGHTWEIGHT_AUTOMATION_FLAGS: tuple[str, ...] = _LIGHTWEIGHT_BASE_FLAGS
+_HEADLESS_FLAG = "--headless=new"
+_FALSY_HEADLESS_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def is_band_chrome_headless_enabled() -> bool:
+    """Return whether automation Chrome uses ``--headless=new`` (default: on)."""
+    raw = os.environ.get("BAND_CHROME_HEADLESS", "1").strip().lower()
+    return raw not in _FALSY_HEADLESS_VALUES
+
+
+def automation_chrome_flags(*, headless: bool | None = None) -> tuple[str, ...]:
+    """Return lightweight automation Chrome flags with optional headless mode.
+
+    Manual-login GUI launches must not use this helper; the env switch
+    ``BAND_CHROME_HEADLESS=0`` keeps automation lightweight while restoring a
+    visible window if BAND challenges headless sessions.
+    """
+    use_headless = (
+        is_band_chrome_headless_enabled() if headless is None else bool(headless)
+    )
+    if use_headless:
+        return (_HEADLESS_FLAG, *LIGHTWEIGHT_AUTOMATION_FLAGS)
+    return LIGHTWEIGHT_AUTOMATION_FLAGS
+
+
+def get_band_chrome_idle_sec() -> float:
+    """Return idle seconds before auto-closing background Chrome (default: 30s)."""
+    raw = os.environ.get("BAND_CHROME_IDLE_SEC")
+    if raw is None or not raw.strip():
+        return DEFAULT_BAND_CHROME_IDLE_SEC
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return DEFAULT_BAND_CHROME_IDLE_SEC
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_BAND_CHROME_IDLE_SEC
+    return value
+
 
 BLOCKED_SCAN_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font"})
 

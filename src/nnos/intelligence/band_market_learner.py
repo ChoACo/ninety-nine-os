@@ -462,6 +462,8 @@ class BandHistoryCollector:
     ) -> Any:
         from playwright.sync_api import sync_playwright
 
+        from nnos.transports.chrome_guard import acquire_global_chrome_lock
+
         accounts = self._accounts().load()
         account = next(
             (item for item in accounts if str(getattr(item, "id", "")) == account_id),
@@ -470,25 +472,29 @@ class BandHistoryCollector:
         if account is None:
             raise RuntimeError(f"밴드 계정을 찾을 수 없습니다: {account_id}")
         session = self._accounts().session(account)
-        if not background:
-            try:
-                connected = bool(session.status().get("connected"))
-            except Exception:
-                connected = False
-            if connected:
-                try:
-                    session.close()
-                except Exception as exc:
-                    logger.warning(
-                        "BAND visible reopen close failed for %s: %s", account_id, exc
-                    )
-        state = session.open(background=background)
-        if not state.get("connected"):
-            raise RuntimeError(f"밴드 계정 연결 실패: {account_id}")
-        self._active_pages = getattr(self, "_active_pages", {})
-        self._active_sessions = getattr(self, "_active_sessions", {})
-        playwright = sync_playwright().start()
+        guard = acquire_global_chrome_lock()
+        guard.__enter__()
+        playwright = None
         try:
+            if not background:
+                try:
+                    connected = bool(session.status().get("connected"))
+                except Exception:
+                    connected = False
+                if connected:
+                    try:
+                        session.close()
+                    except Exception as exc:
+                        logger.warning(
+                            "BAND visible reopen close failed for %s: %s", account_id, exc
+                        )
+            state = session.open(background=background)
+            if not state.get("connected"):
+                raise RuntimeError(f"밴드 계정 연결 실패: {account_id}")
+            self._active_pages = getattr(self, "_active_pages", {})
+            self._active_sessions = getattr(self, "_active_sessions", {})
+            self._active_session_guards = getattr(self, "_active_session_guards", {})
+            playwright = sync_playwright().start()
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             from nnos.channels.band.shell_band.band_session import (
                 acquire_band_page,
@@ -509,33 +515,45 @@ class BandHistoryCollector:
                 raise
             self._active_pages[account_id] = page
             self._active_sessions[account_id] = (session, playwright, prune_guard)
+            self._active_session_guards[account_id] = guard
+            playwright = None
             return page
         except Exception:
-            playwright.stop()
+            if playwright is not None:
+                try:
+                    playwright.stop()
+                except Exception as exc:
+                    logger.warning("BAND learning Playwright cleanup failed: %s", exc)
+            guard.__exit__(None, None, None)
             raise
 
     def _close_session(self, account_id: str) -> None:
         active = getattr(self, "_active_sessions", {}).pop(account_id, None)
         getattr(self, "_active_pages", {}).pop(account_id, None)
-        if active is not None:
-            prune_guard = None
-            if len(active) == 3:
-                session_obj, playwright, prune_guard = active
-            else:
-                session_obj, playwright = active
-            try:
-                playwright.stop()
-            except Exception as exc:
-                logger.warning("BAND learning Playwright close failed: %s", exc)
-            if prune_guard is not None:
+        guard = getattr(self, "_active_session_guards", {}).pop(account_id, None)
+        try:
+            if active is not None:
+                prune_guard = None
+                if len(active) == 3:
+                    session_obj, playwright, prune_guard = active
+                else:
+                    session_obj, playwright = active
                 try:
-                    prune_guard.__exit__(None, None, None)
-                except Exception:
-                    pass
-            try:
-                session_obj.close()
-            except Exception as exc:
-                logger.warning("BAND learning on-demand Chrome close failed: %s", exc)
+                    playwright.stop()
+                except Exception as exc:
+                    logger.warning("BAND learning Playwright close failed: %s", exc)
+                if prune_guard is not None:
+                    try:
+                        prune_guard.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                try:
+                    session_obj.close()
+                except Exception as exc:
+                    logger.warning("BAND learning on-demand Chrome close failed: %s", exc)
+        finally:
+            if guard is not None:
+                guard.__exit__(None, None, None)
 
     @staticmethod
     def _expand_own_post_comments(page: Any) -> int:

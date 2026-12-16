@@ -1081,19 +1081,19 @@ def _default_page_poster(
     if account is None:
         raise RuntimeError("밴드 계정 1 프로필을 찾을 수 없습니다.")
     session = accounts.session(account)
-    state = session.open(background=background)
-    if not state.get("connected"):
-        raise RuntimeError("밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-        try:
-            page = acquire_band_page(browser.contexts[0], target.post_url)
-            page.set_default_timeout(15_000)
-            return post_winner_mention_comment(page, target)
-        finally:
-            browser.close()
+    with session.on_demand(background=background) as state:
+        if not state.get("connected"):
+            raise RuntimeError("밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+            try:
+                page = acquire_band_page(browser.contexts[0], target.post_url)
+                page.set_default_timeout(15_000)
+                return post_winner_mention_comment(page, target)
+            finally:
+                browser.close()
 
 
 def post_winner_mentions_batch(

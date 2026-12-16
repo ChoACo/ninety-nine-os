@@ -1650,7 +1650,12 @@ class HeadlessHubDaemon:
                     if raw:
                         status_text = raw
                         connected = (
-                            ("로그인됨" in raw or "세션 유효" in raw or "세션 저장" in raw)
+                            (
+                                "로그인됨" in raw
+                                or "세션 유효" in raw
+                                or "세션 저장" in raw
+                                or "온디맨드" in raw
+                            )
                             and ("미확인" not in raw)
                             and ("필요" not in raw)
                             and ("만료" not in raw)
@@ -1744,7 +1749,12 @@ class HeadlessHubDaemon:
             raw_bj = str(open_fn("bunjang", "status:default") or "").strip()
             logged_in = bool(
                 raw_bj
-                and ("로그인됨" in raw_bj or "세션 유효" in raw_bj or "세션 저장" in raw_bj)
+                and (
+                    "로그인됨" in raw_bj
+                    or "세션 유효" in raw_bj
+                    or "세션 저장" in raw_bj
+                    or "온디맨드" in raw_bj
+                )
                 and ("미확인" not in raw_bj)
                 and ("필요" not in raw_bj)
                 and ("만료" not in raw_bj)
@@ -4125,17 +4135,7 @@ class HeadlessHubDaemon:
             for item in loaded_accounts
             if str(item.identity or "").strip()
         ]
-        from nnos.transports.chrome_guard import acquire_global_chrome_lock
-
         session = accounts_store.session(account)
-        with acquire_global_chrome_lock():
-            state = session.open(background=True)
-            if not state.get("connected"):
-                try:
-                    session.close()
-                except Exception:
-                    pass
-                raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
 
         today_kst = kst_now().date()
         target_day = today_kst
@@ -4214,9 +4214,12 @@ class HeadlessHubDaemon:
 
         with (
             self._acquire_channel_session_lock(store_id, "band", "default"),
+            session.on_demand(background=True) as state,
             suppress_band_tab_pruning(),
             sync_playwright() as playwright,
         ):
+            if not state.get("connected"):
+                raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             ctx = browser.contexts[0]
             from nnos.transports.chrome_guard import block_heavy_resources
@@ -4555,10 +4558,6 @@ class HeadlessHubDaemon:
                     except Exception:
                         pass
                 browser.close()
-                try:
-                    session.close()
-                except Exception:
-                    pass
 
         return {
             "ok": failed == 0,
@@ -4664,9 +4663,14 @@ class HeadlessHubDaemon:
                     )
                     logged_in = bool(
                         raw
-                        and ("로그인됨" in raw)
+                        and (
+                            "로그인됨" in raw
+                            or "세션 유효" in raw
+                            or "온디맨드" in raw
+                        )
                         and ("미확인" not in raw)
                         and ("필요" not in raw)
+                        and ("만료" not in raw)
                     )
                     if not logged_in:
                         dropped_labels.append(f"{slabel} 번장")
@@ -4739,13 +4743,27 @@ class HeadlessHubDaemon:
                         if callable(open_fn)
                         else ""
                     )
+                    ondemand_idle = bool(
+                        bs_state.get("session_valid")
+                        and not bs_state.get("connected")
+                    )
+                    if ondemand_idle:
+                        raw = str(
+                            bs_state.get("status_label") or "대기 중 (온디맨드)"
+                        )
                     logged_in = bool(
                         bs_state.get("logged_in_page")
+                        or ondemand_idle
                         or (
                             raw
-                            and ("로그인됨" in raw)
+                            and (
+                                "로그인됨" in raw
+                                or "세션 유효" in raw
+                                or "온디맨드" in raw
+                            )
                             and ("미확인" not in raw)
                             and ("필요" not in raw)
+                            and ("만료" not in raw)
                         )
                     )
                     if not logged_in:
@@ -4758,6 +4776,8 @@ class HeadlessHubDaemon:
                         "status": raw or ("로그인됨" if logged_in else "로그인 필요"),
                         "logged_in": logged_in,
                         "connected": bool(bs_state.get("connected", False)),
+                        "idle": bool(bs_state.get("idle", False)),
+                        "session_valid": bool(bs_state.get("session_valid", False)),
                         "auth_wall": bool(bs_state.get("auth_wall", False)),
                         "open_band_tabs": int(bs_state.get("open_band_tabs") or 0),
                         "busy": False,

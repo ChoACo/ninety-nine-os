@@ -468,25 +468,25 @@ class ShellBandBridge:
         if account is None:
             raise RuntimeError(f"밴드 계정 프로필을 찾을 수 없습니다: {account_id}")
         session = self.accounts_store.session(account)
-        state = session.open(background=use_background)
-        if not state.get("connected"):
-            raise RuntimeError("밴드 전용 Chrome 연결을 확인하지 못했습니다.")
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-            try:
-                page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
-                page.set_default_timeout(15_000)
-                return post_winner_mentions_batch(
-                    targets,
-                    store_profile_id=store_profile_id,
-                    account_id=account_id,
-                    page_poster=lambda target: post_winner_mention_comment(page, target),
-                    background=use_background,
-                )
-            finally:
-                browser.close()
+        with session.on_demand(background=use_background) as state:
+            if not state.get("connected"):
+                raise RuntimeError("밴드 전용 Chrome 연결을 확인하지 못했습니다.")
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+                try:
+                    page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
+                    page.set_default_timeout(15_000)
+                    return post_winner_mentions_batch(
+                        targets,
+                        store_profile_id=store_profile_id,
+                        account_id=account_id,
+                        page_poster=lambda target: post_winner_mention_comment(page, target),
+                        background=use_background,
+                    )
+                finally:
+                    browser.close()
 
     def account_status(self, account_slot: int) -> str:
         """Report the live BAND session or persisted profile-cookie status."""
@@ -498,14 +498,6 @@ class ShellBandBridge:
             return "로그인 필요"
         session = self.accounts_store.session(account)
         live_status = session.status()
-        profile = session.profile
-        has_cookies = any(
-            path.is_file()
-            for path in (
-                profile / "Default" / "Network" / "Cookies",
-                profile / "Default" / "Cookies",
-            )
-        )
         timestamp = SecureStore(default_secure_store_path(self.storage)).get(
             f"session_verified:band:{account_id}"
         )
@@ -515,12 +507,8 @@ class ShellBandBridge:
             if timestamp or account.logged_in is True or live_status.get("logged_in_page"):
                 return "로그인됨 · 전용 Chrome 실행 중"
             return "로그인 미확인 (전용 Chrome 대기)"
-        if timestamp and has_cookies:
-            return f"대기 중 (세션 유효 · {timestamp})"
-        if account.logged_in is True and has_cookies:
-            return "대기 중 (세션 유효)"
-        if has_cookies and account.logged_in is not False:
-            return "대기 중 (세션 유효)"
+        if live_status.get("session_valid"):
+            return "대기 중 (온디맨드)"
         return "로그인 필요"
 
     def publish_disposal_batch(

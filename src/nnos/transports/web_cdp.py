@@ -524,11 +524,11 @@ def build_chrome_launch_arguments(
         "--no-default-browser-check",
     ]
     if background:
-        # True Chrome headless + lightweight flags for 8GB Server PC;
+        # Lightweight flags (+ opt-out headless via BAND_CHROME_HEADLESS=0);
         # manual login (background=False) keeps full GUI mode.
-        from nnos.transports.chrome_guard import LIGHTWEIGHT_AUTOMATION_FLAGS
+        from nnos.transports.chrome_guard import automation_chrome_flags
 
-        arguments.extend(LIGHTWEIGHT_AUTOMATION_FLAGS)
+        arguments.extend(automation_chrome_flags())
     for flag in extra_flags:
         cleaned = flag.strip()
         if cleaned:
@@ -690,46 +690,49 @@ class WebCDPTransport:
         timeout_sec: float | None,
         blocking: bool,
     ) -> Any:
-        with self._mutex_coordinator.acquire(
-            transport_id=self.transport_id,
-            resource_key=self.resource_key,
-            kind=self.kind,
-            purpose=purpose,
-            timeout_sec=timeout_sec,
-            blocking=blocking,
-        ) as lease:
-            try:
-                yield lease
-            except Exception as exc:
-                message = str(exc).casefold()
-                validation_failure = any(
-                    marker in message
-                    for marker in (
-                        "찾지 못",
-                        "확인하지 못",
-                        "검증 실패",
-                        "예상 화면",
-                        "locator",
-                        "selector",
-                        "strict mode",
-                        "not found",
-                        "not visible",
+        from nnos.transports.chrome_guard import acquire_global_chrome_lock
+
+        with acquire_global_chrome_lock():
+            with self._mutex_coordinator.acquire(
+                transport_id=self.transport_id,
+                resource_key=self.resource_key,
+                kind=self.kind,
+                purpose=purpose,
+                timeout_sec=timeout_sec,
+                blocking=blocking,
+            ) as lease:
+                try:
+                    yield lease
+                except Exception as exc:
+                    message = str(exc).casefold()
+                    validation_failure = any(
+                        marker in message
+                        for marker in (
+                            "찾지 못",
+                            "확인하지 못",
+                            "검증 실패",
+                            "예상 화면",
+                            "locator",
+                            "selector",
+                            "strict mode",
+                            "not found",
+                            "not visible",
+                        )
                     )
-                )
-                already_surfaced = "백그라운드 세션을 화면에 표시했습니다" in str(exc)
-                if (
-                    self._channel_name == "bunjang"
-                    and validation_failure
-                    and not already_surfaced
-                ):
-                    self.require_session_attention(
-                        "번개장터 화면 검증에 실패했습니다. 현재 화면을 확인해 주세요."
-                    )
-                raise
-            finally:
-                # Playwright's sync API is thread-affine. A completed worker must
-                # not leave its session for the next QThread/button invocation.
-                self._discard_active_handle(count_as_stale=False)
+                    already_surfaced = "백그라운드 세션을 화면에 표시했습니다" in str(exc)
+                    if (
+                        self._channel_name == "bunjang"
+                        and validation_failure
+                        and not already_surfaced
+                    ):
+                        self.require_session_attention(
+                            "번개장터 화면 검증에 실패했습니다. 현재 화면을 확인해 주세요."
+                        )
+                    raise
+                finally:
+                    # Playwright's sync API is thread-affine. A completed worker must
+                    # not leave its session for the next QThread/button invocation.
+                    self._discard_active_handle(count_as_stale=False)
 
     def _probe_verified_endpoint(self) -> _VerifiedEndpoint | None:
         """Verify ``DevToolsActivePort`` against ``/json/version`` session identity."""
