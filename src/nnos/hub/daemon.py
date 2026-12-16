@@ -517,11 +517,11 @@ class HeadlessHubDaemon:
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         now = kst_now()
-        ledger_data = MissionControlReadRepository(runtime.db).read_ledger_data(now)
-        items = [asdict(item) for item in ledger_data.exceptions]
+        exceptions = MissionControlReadRepository(runtime.db).read_exceptions_only()
+        items = [asdict(item) for item in exceptions]
         return {
             "store_id": store_id,
-            "captured_at": ledger_data.captured_at.isoformat(),
+            "captured_at": now.isoformat(),
             "count": len(items),
             "items": items,
         }

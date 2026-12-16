@@ -4,7 +4,7 @@
   "repo": "ChoACo/ninety-nine-os",
   "branch": "v3",
   "last_commit": "95f585",
-  "updated_at": "2026-12-17T06:40:00+09:00",
+  "updated_at": "2026-12-17T06:49:30+09:00",
   "conventions": {
     "terminology": {
       "서버": "항시 가동되는 v3 허브 서버PC (https://os.ninety-nine-vintage.store)"
@@ -46,6 +46,10 @@
     {
       "timestamp": "2026-12-17T06:40:00+09:00",
       "summary": "pickup date_strip.js 및 consolidated_view.js에서 판매취소 건을 대기/전체 집계에서 분리하고, 마감 전 0건인 오늘 날짜 알약을 자동 숨김 처리"
+    },
+    {
+      "timestamp": "2026-12-17T06:49:30+09:00",
+      "summary": "Patch 26: MissionControlReadRepository._read_business_kpis 단일 패스 통합(중복 JSON 파싱/EXISTS 제거), get_exceptions 경량화(read_exceptions_only), 크로스채널/판매취소 불변식 감사 및 31 passed 검증"
     }
   ]
 }

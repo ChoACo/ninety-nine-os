@@ -182,6 +182,11 @@ class MissionControlReadRepository:
     def __init__(self, db: LedgerDatabase) -> None:
         self._db = db
 
+    def read_exceptions_only(self) -> tuple[ExceptionItem, ...]:
+        """Read only actionable exceptions in a single lightweight WAL read connection."""
+        with self._db.read_connection() as conn:
+            return self._read_exceptions(conn)
+
     def read_ledger_data(self, captured_at: datetime) -> MissionControlLedgerData:
         """Read all Mission Control aggregates in a single non-blocking WAL read connection."""
         if captured_at.tzinfo is None:
@@ -313,72 +318,100 @@ class MissionControlReadRepository:
 
     @staticmethod
     def _read_business_kpis(conn: sqlite3.Connection, captured_at: datetime) -> BusinessKpiSnapshot:
-        """Return all headline business metrics from one aggregate query."""
+        """Return all headline business and lifecycle metrics in one single-pass query."""
         month = captured_at.month
         row = conn.execute(
             """
-            WITH listing_summary AS (
+            WITH sku_parsed AS (
+                SELECT s.sku_id,
+                       s.state,
+                       s.base_list_price_krw,
+                       json_extract(s.attributes_json, '$.bunjang_hidden') AS attr_hidden,
+                       CASE WHEN COALESCE(
+                                     json_extract(s.attributes_json, '$.bunjang_sync_dirty'), 0
+                                 ) = 1
+                              OR COALESCE(
+                                     json_array_length(
+                                         json_extract(s.attributes_json, '$.bunjang_dirty_fields')
+                                     ),
+                                     0
+                                 ) > 0
+                            THEN 1 ELSE 0 END AS attr_dirty,
+                       upper(
+                           COALESCE(
+                               json_extract(s.attributes_json, '$.garment_season'),
+                               'ALL_SEASON'
+                           )
+                       ) AS season
+                FROM skus AS s
+            ), bunjang_agg AS (
                 SELECT l.sku_id,
+                       MAX(CASE WHEN COALESCE(l.remote_listing_id, '') != ''
+                                  OR l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE')
+                                THEN 1 ELSE 0 END) AS registered,
                        MAX(CASE WHEN l.listing_status = 'ACTIVE'
-                           AND COALESCE(json_extract(s.attributes_json,
-                               '$.bunjang_hidden'), json_extract(l.channel_payload_json,
-                               '$.bunjang_hidden'), 0) = 0 THEN 1 ELSE 0 END) AS visible,
+                                 AND COALESCE(
+                                         sp.attr_hidden,
+                                         json_extract(l.channel_payload_json, '$.bunjang_hidden'),
+                                         0
+                                     ) = 0
+                                THEN 1 ELSE 0 END) AS visible,
                        MAX(CASE WHEN l.listing_status = 'DELISTED'
-                           OR COALESCE(json_extract(s.attributes_json,
-                               '$.bunjang_hidden'), json_extract(l.channel_payload_json,
-                               '$.bunjang_hidden'), 0) = 1
-                           THEN 1 ELSE 0 END) AS hidden,
+                                  OR COALESCE(
+                                         sp.attr_hidden,
+                                         json_extract(l.channel_payload_json, '$.bunjang_hidden'),
+                                         0
+                                     ) = 1
+                                THEN 1 ELSE 0 END) AS hidden,
                        MAX(CASE WHEN l.last_synced_at IS NOT NULL AND l.error_detail = ''
-                           AND COALESCE(json_extract(s.attributes_json,
-                               '$.bunjang_sync_dirty'), 0) = 0
-                           AND COALESCE(json_array_length(json_extract(s.attributes_json,
-                               '$.bunjang_dirty_fields')), 0) = 0
-                           THEN 1 ELSE 0 END) AS synced,
-                       MAX(CASE WHEN COALESCE(json_extract(s.attributes_json,
-                               '$.bunjang_sync_dirty'), 0) = 1
-                           OR COALESCE(json_array_length(json_extract(s.attributes_json,
-                               '$.bunjang_dirty_fields')), 0) > 0
-                           OR l.last_synced_at IS NULL
-                           THEN 1 ELSE 0 END) AS dirty,
+                                 AND sp.attr_dirty = 0
+                                THEN 1 ELSE 0 END) AS synced,
+                       MAX(CASE WHEN sp.attr_dirty = 1 OR l.last_synced_at IS NULL
+                                THEN 1 ELSE 0 END) AS dirty,
                        MAX(CASE WHEN l.error_detail != ''
-                           OR l.listing_status = 'RECONCILE_REQUIRED'
-                           THEN 1 ELSE 0 END) AS sync_error
+                                  OR l.listing_status = 'RECONCILE_REQUIRED'
+                                THEN 1 ELSE 0 END) AS sync_error,
+                       MAX(CASE WHEN l.listing_status = 'SOLD_HERE'
+                                THEN 1 ELSE 0 END) AS has_sold_here,
+                       MAX(CASE WHEN l.last_synced_at IS NULL THEN 1 ELSE 0 END) AS has_unsynced
                 FROM channel_listings AS l
-                JOIN skus AS s ON s.sku_id = l.sku_id
+                JOIN sku_parsed AS sp ON sp.sku_id = l.sku_id
                 WHERE l.channel_code = 'bunjang'
                 GROUP BY l.sku_id
-            ), inventory_source AS (
-                SELECT s.sku_id, s.base_list_price_krw AS value_krw,
-                       COALESCE(ls.visible, 0) AS visible,
-                       CASE WHEN COALESCE(ls.visible, 0) = 1 THEN 0
-                            ELSE COALESCE(ls.hidden, 0) END AS hidden,
-                       CASE WHEN COALESCE(ls.sync_error, 0) = 1
-                                  OR COALESCE(ls.dirty, 0) = 1 THEN 0
-                            ELSE COALESCE(ls.synced, 0) END AS synced,
-                       CASE WHEN COALESCE(ls.sync_error, 0) = 1 THEN 0
-                            ELSE COALESCE(ls.dirty, 1) END AS dirty,
-                       COALESCE(ls.sync_error, 0) AS sync_error,
-                       upper(COALESCE(json_extract(s.attributes_json,
-                           '$.garment_season'), 'ALL_SEASON')) AS season
-                FROM skus AS s
-                LEFT JOIN listing_summary AS ls ON ls.sku_id = s.sku_id
-                WHERE s.state NOT IN ('SOLD', 'LIQUIDATED')
-            ), inventory AS (
-                SELECT *,
+            ), combined AS (
+                SELECT sp.sku_id,
+                       sp.state,
+                       sp.base_list_price_krw AS value_krw,
+                       sp.season,
+                       COALESCE(ba.registered, 0) AS registered,
+                       COALESCE(ba.visible, 0) AS visible,
+                       CASE WHEN COALESCE(ba.visible, 0) = 1 THEN 0
+                            ELSE COALESCE(ba.hidden, 0) END AS hidden,
+                       COALESCE(ba.hidden, 0) AS raw_hidden,
+                       CASE WHEN COALESCE(ba.sync_error, 0) = 1
+                                  OR COALESCE(ba.dirty, 0) = 1 THEN 0
+                            ELSE COALESCE(ba.synced, 0) END AS synced,
+                       CASE WHEN COALESCE(ba.sync_error, 0) = 1 THEN 0
+                            ELSE COALESCE(ba.dirty, 1) END AS dirty,
+                       COALESCE(ba.sync_error, 0) AS sync_error,
+                       CASE WHEN sp.attr_dirty = 1 OR COALESCE(ba.has_unsynced, 0) = 1
+                            THEN 1 ELSE 0 END AS lifecycle_dirty,
+                       COALESCE(ba.has_sold_here, 0) AS has_sold_here,
                        CASE
-                         WHEN (season = 'WINTER' AND ? IN (12, 1, 2))
-                           OR (season = 'SUMMER' AND ? IN (6, 7, 8))
-                           OR (season = 'SPRING_FALL' AND ? IN (3, 4, 9, 10))
+                         WHEN (sp.season = 'WINTER' AND ? IN (12, 1, 2))
+                           OR (sp.season = 'SUMMER' AND ? IN (6, 7, 8))
+                           OR (sp.season = 'SPRING_FALL' AND ? IN (3, 4, 9, 10))
                            THEN 'PEAK'
-                         WHEN (season = 'WINTER' AND ? IN (3, 11))
-                           OR (season = 'SUMMER' AND ? IN (5, 9))
-                           OR (season = 'SPRING_FALL' AND ? IN (2, 5, 8, 11))
+                         WHEN (sp.season = 'WINTER' AND ? IN (3, 11))
+                           OR (sp.season = 'SUMMER' AND ? IN (5, 9))
+                           OR (sp.season = 'SPRING_FALL' AND ? IN (2, 5, 8, 11))
                            THEN 'SHOULDER'
-                         WHEN season IN ('WINTER', 'SUMMER', 'SPRING_FALL')
+                         WHEN sp.season IN ('WINTER', 'SUMMER', 'SPRING_FALL')
                            THEN 'OFF_SEASON'
                          ELSE 'SHOULDER'
                        END AS season_status
-                FROM inventory_source
+                FROM sku_parsed AS sp
+                LEFT JOIN bunjang_agg AS ba ON ba.sku_id = sp.sku_id
             ), sold_records AS (
                 SELECT final_sold_price_krw AS sold_price, days_to_sell, sold_at
                 FROM sale_outcomes
@@ -396,29 +429,52 @@ class MissionControlReadRepository:
                 WHERE days_to_sell IS NOT NULL
             )
             SELECT
-                (SELECT COUNT(*) FROM inventory) AS inventory_count,
-                (SELECT COALESCE(SUM(value_krw), 0) FROM inventory) AS inventory_value,
-                (SELECT COALESCE(SUM(visible), 0) FROM inventory) AS visible_count,
-                (SELECT COALESCE(SUM(hidden), 0) FROM inventory) AS hidden_count,
+                SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                         THEN 1 ELSE 0 END) AS inventory_count,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN value_krw ELSE 0 END), 0) AS inventory_value,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN visible ELSE 0 END), 0) AS visible_count,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN hidden ELSE 0 END), 0) AS hidden_count,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN synced ELSE 0 END), 0) AS synced_count,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN dirty ELSE 0 END), 0) AS dirty_count,
+                COALESCE(SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN sync_error ELSE 0 END), 0) AS sync_error_count,
+                SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                          AND season_status = 'PEAK' THEN 1 ELSE 0 END) AS peak_count,
+                SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                          AND season_status = 'SHOULDER' THEN 1 ELSE 0 END) AS shoulder_count,
+                SUM(CASE WHEN state NOT IN ('SOLD', 'LIQUIDATED')
+                          AND season_status = 'OFF_SEASON' THEN 1 ELSE 0 END) AS off_season_count,
+                SUM(CASE WHEN state IN ('SOURCED', 'PHOTOGRAPHED', 'ANALYZED')
+                          AND registered = 0 THEN 1 ELSE 0 END) AS unlisted_count,
+                SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
+                         THEN 1 ELSE 0 END) AS platform_count,
+                COALESCE(SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
+                                  THEN value_krw ELSE 0 END), 0) AS platform_value_krw,
+                SUM(CASE WHEN registered = 1 AND state != 'SOLD' AND visible = 1
+                          AND raw_hidden = 0 AND sync_error = 0
+                         THEN 1 ELSE 0 END) AS selling_count,
+                SUM(CASE WHEN registered = 1 AND raw_hidden = 1 AND state != 'SOLD'
+                         THEN 1 ELSE 0 END) AS platform_hidden_count,
+                SUM(CASE WHEN registered = 1 AND lifecycle_dirty = 1 AND sync_error = 0
+                          AND state != 'SOLD' THEN 1 ELSE 0 END) AS platform_dirty_count,
+                SUM(CASE WHEN registered = 1 AND (state = 'SOLD' OR has_sold_here = 1)
+                         THEN 1 ELSE 0 END) AS platform_sold_count,
                 (SELECT COALESCE(SUM(sold_price), 0) FROM recent_sales) AS recent_revenue,
                 (SELECT COUNT(*) FROM recent_sales) AS recent_sale_count,
                 (SELECT COALESCE(SUM(sold_price), 0) FROM daily_sales) AS daily_revenue,
                 (SELECT COALESCE(ROUND(AVG(sold_price)), 0)
-                    FROM recent_sales) AS average_ticket,
+                 FROM recent_sales) AS average_ticket,
                 (SELECT COUNT(*) FROM sale_outcomes)
                     + (SELECT COUNT(*) FROM historical_sale_records) AS learned_count,
                 (SELECT AVG(days_to_sell) FROM learned) AS average_days,
-                (SELECT COALESCE(SUM(synced), 0) FROM inventory) AS synced_count,
-                (SELECT COALESCE(SUM(dirty), 0) FROM inventory) AS dirty_count,
-                (SELECT COALESCE(SUM(sync_error), 0) FROM inventory) AS sync_error_count,
                 (SELECT COUNT(*) FROM optimization_proposals
-                    WHERE status = 'PENDING') AS pending_count,
-                (SELECT COUNT(*) FROM inventory
-                    WHERE season_status = 'PEAK') AS peak_count,
-                (SELECT COUNT(*) FROM inventory
-                    WHERE season_status = 'SHOULDER') AS shoulder_count,
-                (SELECT COUNT(*) FROM inventory
-                    WHERE season_status = 'OFF_SEASON') AS off_season_count;
+                 WHERE status = 'PENDING') AS pending_count
+            FROM combined;
             """,
             (
                 month,
@@ -432,95 +488,35 @@ class MissionControlReadRepository:
             ),
         ).fetchone()
         average_days = row["average_days"]
-        lifecycle = conn.execute(
-            """
-            WITH listing_state AS (
-                SELECT l.sku_id,
-                       MAX(CASE WHEN COALESCE(remote_listing_id, '') != ''
-                                      OR listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE')
-                                THEN 1 ELSE 0 END) AS registered,
-                       MAX(CASE WHEN listing_status = 'ACTIVE'
-                                      AND COALESCE(json_extract(s.attributes_json,
-                                          '$.bunjang_hidden'), json_extract(l.channel_payload_json,
-                                          '$.bunjang_hidden'), 0) = 0
-                                THEN 1 ELSE 0 END) AS selling,
-                       MAX(CASE WHEN listing_status = 'DELISTED'
-                                      OR COALESCE(json_extract(s.attributes_json,
-                                          '$.bunjang_hidden'), json_extract(l.channel_payload_json,
-                                          '$.bunjang_hidden'), 0) = 1
-                                THEN 1 ELSE 0 END) AS hidden,
-                       MAX(CASE WHEN error_detail != '' OR listing_status = 'RECONCILE_REQUIRED'
-                                THEN 1 ELSE 0 END) AS error
-                FROM channel_listings AS l JOIN skus AS s ON s.sku_id = l.sku_id
-                WHERE l.channel_code = 'bunjang' GROUP BY l.sku_id
-            ), lifecycle AS (
-                SELECT s.sku_id, s.state, s.base_list_price_krw,
-                       COALESCE(l.registered, 0) AS registered,
-                       COALESCE(l.selling, 0) AS selling,
-                       COALESCE(l.hidden, 0) AS hidden,
-                       COALESCE(l.error, 0) AS error,
-                       CASE WHEN COALESCE(json_extract(s.attributes_json,
-                                    '$.bunjang_sync_dirty'), 0) = 1
-                                  OR COALESCE(json_array_length(json_extract(s.attributes_json,
-                                    '$.bunjang_dirty_fields')), 0) > 0
-                                  OR EXISTS (
-                                    SELECT 1 FROM channel_listings AS listing
-                                    WHERE listing.sku_id = s.sku_id
-                                      AND listing.channel_code = 'bunjang'
-                                      AND listing.last_synced_at IS NULL
-                                  ) THEN 1 ELSE 0 END AS dirty
-                FROM skus AS s LEFT JOIN listing_state AS l ON l.sku_id = s.sku_id
-            )
-            SELECT
-                SUM(CASE WHEN state IN ('SOURCED', 'PHOTOGRAPHED', 'ANALYZED')
-                              AND registered = 0 THEN 1 ELSE 0 END) AS unlisted_count,
-                SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
-                              THEN 1 ELSE 0 END) AS platform_count,
-                COALESCE(SUM(CASE WHEN registered = 1 AND state NOT IN ('SOLD', 'LIQUIDATED')
-                              THEN base_list_price_krw ELSE 0 END), 0) AS platform_value_krw,
-                SUM(CASE WHEN registered = 1 AND state != 'SOLD' AND selling = 1
-                              AND hidden = 0 AND error = 0 THEN 1 ELSE 0 END) AS selling_count,
-                SUM(CASE WHEN registered = 1 AND hidden = 1 AND state != 'SOLD'
-                              THEN 1 ELSE 0 END) AS hidden_count,
-                SUM(CASE WHEN registered = 1 AND dirty = 1 AND error = 0
-                              AND state != 'SOLD' THEN 1 ELSE 0 END) AS dirty_count,
-                SUM(CASE WHEN registered = 1 AND (state = 'SOLD' OR EXISTS (
-                    SELECT 1 FROM channel_listings AS sold_listing
-                    WHERE sold_listing.sku_id = lifecycle.sku_id
-                      AND sold_listing.channel_code = 'bunjang'
-                      AND sold_listing.listing_status = 'SOLD_HERE'
-                )) THEN 1 ELSE 0 END) AS sold_count
-            FROM lifecycle;
-            """
-        ).fetchone()
+        platform_count = int(row["platform_count"] or 0)
         return BusinessKpiSnapshot(
-            inventory_count=int(row["inventory_count"]),
+            inventory_count=int(row["inventory_count"] or 0),
             inventory_value_krw=int(
-                lifecycle["platform_value_krw"]
-                if int(lifecycle["platform_count"] or 0) > 0
-                else row["inventory_value"]
+                row["platform_value_krw"]
+                if platform_count > 0
+                else (row["inventory_value"] or 0)
             ),
-            visible_count=int(row["visible_count"]),
-            hidden_count=int(row["hidden_count"]),
-            recent_revenue_krw=int(row["recent_revenue"]),
-            recent_sale_count=int(row["recent_sale_count"]),
-            daily_revenue_krw=int(row["daily_revenue"]),
-            average_ticket_krw=int(row["average_ticket"]),
-            learned_sale_count=int(row["learned_count"]),
+            visible_count=int(row["visible_count"] or 0),
+            hidden_count=int(row["hidden_count"] or 0),
+            recent_revenue_krw=int(row["recent_revenue"] or 0),
+            recent_sale_count=int(row["recent_sale_count"] or 0),
+            daily_revenue_krw=int(row["daily_revenue"] or 0),
+            average_ticket_krw=int(row["average_ticket"] or 0),
+            learned_sale_count=int(row["learned_count"] or 0),
             average_days_to_sell=float(average_days) if average_days is not None else None,
-            synced_count=int(row["synced_count"]),
-            dirty_count=int(row["dirty_count"]),
-            sync_error_count=int(row["sync_error_count"]),
-            optimization_pending_count=int(row["pending_count"]),
-            peak_count=int(row["peak_count"]),
-            shoulder_count=int(row["shoulder_count"]),
-            off_season_count=int(row["off_season_count"]),
-            unlisted_count=int(lifecycle["unlisted_count"] or 0),
-            platform_count=int(lifecycle["platform_count"] or 0),
-            platform_selling_count=int(lifecycle["selling_count"] or 0),
-            platform_hidden_count=int(lifecycle["hidden_count"] or 0),
-            platform_dirty_count=int(lifecycle["dirty_count"] or 0),
-            platform_sold_count=int(lifecycle["sold_count"] or 0),
+            synced_count=int(row["synced_count"] or 0),
+            dirty_count=int(row["dirty_count"] or 0),
+            sync_error_count=int(row["sync_error_count"] or 0),
+            optimization_pending_count=int(row["pending_count"] or 0),
+            peak_count=int(row["peak_count"] or 0),
+            shoulder_count=int(row["shoulder_count"] or 0),
+            off_season_count=int(row["off_season_count"] or 0),
+            unlisted_count=int(row["unlisted_count"] or 0),
+            platform_count=platform_count,
+            platform_selling_count=int(row["selling_count"] or 0),
+            platform_hidden_count=int(row["platform_hidden_count"] or 0),
+            platform_dirty_count=int(row["platform_dirty_count"] or 0),
+            platform_sold_count=int(row["platform_sold_count"] or 0),
         )
 
     @staticmethod
