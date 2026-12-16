@@ -1,0 +1,147 @@
+"""Hub chrome cleanup, storage (300s TTL), AI usage (30s TTL) & remote login."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from nnos.v3_server.cache import get_hub_cache
+from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
+from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
+from nnos.v3_server.security import verify_admin_token
+from nnos.v3_server.self_update import run_v3_self_update
+
+router = APIRouter()
+
+
+@router.post("/api/hub/chrome/cleanup", dependencies=[Depends(verify_admin_token)])
+def pwa_chrome_cleanup(request: Request) -> dict[str, Any]:
+    res = cleanup_stale_chrome_processes(dry_run=request.app.state.settings.dry_run)
+    return {"ok": True, **res}
+
+
+def _fetch_storage_status(request: Request) -> dict[str, Any]:
+    bridge = request.app.state.daemon_bridge
+    if bridge.is_attached and hasattr(bridge.daemon, "get_storage_status"):
+        return dict(bridge.daemon.get_storage_status())
+    return {"ok": True, "stores": request.app.state.db_registry.all_health()}
+
+
+@router.get("/api/hub/storage/status", dependencies=[Depends(verify_admin_token)])
+def pwa_storage_status(request: Request) -> dict[str, Any]:
+    if request.app.state.settings.env == "test":
+        return _fetch_storage_status(request)
+    return get_hub_cache().get_or_set("hub:storage", 300.0, lambda: _fetch_storage_status(request))
+
+
+@router.post("/api/hub/storage/cleanup", dependencies=[Depends(verify_admin_token)])
+def pwa_storage_cleanup(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    dry_run = bool((body or {}).get("dry_run", False))
+    res = dict(call_daemon(d.run_storage_cleanup, dry_run=dry_run))
+    get_hub_cache().invalidate("hub:storage")
+    return res
+
+
+@router.get("/api/hub/ai-usage/summary", dependencies=[Depends(verify_admin_token)])
+def pwa_ai_usage_summary(
+    request: Request,
+    store_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    if request.app.state.settings.env == "test":
+        return dict(call_daemon(d.get_ai_usage_summary, store_id=store_id))
+    return get_hub_cache().get_or_set(
+        f"hub:ai:{store_id or 'all'}",
+        30.0,
+        lambda: dict(call_daemon(d.get_ai_usage_summary, store_id=store_id)),
+    )
+
+
+@router.get("/api/hub/sessions/health", dependencies=[Depends(verify_admin_token)])
+def pwa_sessions_health(request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.check_all_channel_sessions,
+            ensure_damine_permission_tab=False,
+            notify_on_logout=False,
+        )
+    )
+
+
+@router.get("/api/hub/remote-login/status", dependencies=[Depends(verify_admin_token)])
+def pwa_remote_login_status(request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(call_daemon(d.get_remote_login_status))
+
+
+@router.post("/api/hub/remote-login/start", dependencies=[Depends(verify_admin_token)])
+def pwa_remote_login_start(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.start_remote_login,
+            str(body.get("store_id") or "ninety_nine"),
+            str(body.get("channel") or "band"),
+            str(body.get("account_id") or "default"),
+        )
+    )
+
+
+@router.get(
+    "/api/hub/remote-login/{session_id}/frame",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_remote_login_frame(session_id: str, request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(call_daemon(d.capture_remote_login_frame, session_id))
+
+
+@router.post(
+    "/api/hub/remote-login/{session_id}/input",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_remote_login_input(
+    session_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.dispatch_remote_login_input,
+            session_id,
+            str(body.get("action") or ""),
+            body.get("payload"),
+        )
+    )
+
+
+@router.post(
+    "/api/hub/remote-login/{session_id}/stop",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_remote_login_stop(session_id: str, request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(call_daemon(d.stop_remote_login, session_id))
+
+
+@router.post("/api/hub/self-update", dependencies=[Depends(verify_admin_token)])
+@router.post("/api/v3/ops/self-update", dependencies=[Depends(verify_admin_token)])
+def pwa_self_update(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = body or {}
+    settings = request.app.state.settings
+    return run_v3_self_update(
+        branch=str(payload.get("branch") or "v3"),
+        port=int(settings.port),
+        force_restart=bool(payload.get("force_restart", False)),
+        dry_run=bool(settings.dry_run),
+    )

@@ -63,9 +63,7 @@ class MaintenanceScheduler:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="nnos-v3-maintenance", daemon=True
-        )
+        self._thread = threading.Thread(target=self._loop, name="nnos-v3-maintenance", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 3.0) -> None:
@@ -129,9 +127,7 @@ class MaintenanceScheduler:
             "last_backup_date": self._last_backup_date,
             "last_backup_summary": self._last_backup_summary,
             "mirror_dir": (
-                str(self._settings.backup_mirror_dir)
-                if self._settings.backup_mirror_dir
-                else None
+                str(self._settings.backup_mirror_dir) if self._settings.backup_mirror_dir else None
             ),
             "retention_days": self._settings.backup_retention_days,
         }

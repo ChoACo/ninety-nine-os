@@ -89,9 +89,7 @@ def get_sku_detail(store_id: str, sku_code: str, request: Request) -> dict[str, 
 
         existing = {
             str(r[0])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table';"
-            ).fetchall()
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
         }
         listings = (
             [

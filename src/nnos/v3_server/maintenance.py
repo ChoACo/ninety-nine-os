@@ -39,9 +39,7 @@ def backup_and_verify_store(
         fk_violations = v_conn.execute("PRAGMA foreign_key_check;").fetchall()
         existing = {
             str(r[0])
-            for r in v_conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table';"
-            ).fetchall()
+            for r in v_conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
         }
         for tbl in _CORE_TABLES:
             if tbl in existing:

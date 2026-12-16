@@ -1,0 +1,139 @@
+"""Naver Band overview (10s TTL), scan, permission & winner-mention routes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from nnos.v3_server.cache import get_hub_cache
+from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
+from nnos.v3_server.security import verify_admin_token, verify_any_token
+
+router = APIRouter()
+
+
+@router.get("/api/stores/{store_id}/band/overview", dependencies=[Depends(verify_admin_token)])
+def pwa_band_overview(
+    store_id: str,
+    request: Request,
+    limit: int = Query(default=40, ge=1, le=200),
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    if request.app.state.settings.env == "test":
+        return dict(call_daemon(d.get_band_overview, store_id, limit=limit))
+    return get_hub_cache().get_or_set(
+        f"band:{store_id}:{limit}",
+        10.0,
+        lambda: dict(call_daemon(d.get_band_overview, store_id, limit=limit)),
+    )
+
+
+@router.get("/api/stores/{store_id}/band/scan/status", dependencies=[Depends(verify_admin_token)])
+def pwa_band_scan_status(store_id: str, request: Request) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(call_daemon(d.get_band_scan_status, store_id))
+
+
+@router.post("/api/stores/{store_id}/band/scan/start", dependencies=[Depends(verify_admin_token)])
+def pwa_band_scan_start(
+    store_id: str,
+    request: Request,
+    mode: str = Query(default="incremental"),
+    days: int = Query(default=3, ge=1, le=30),
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(call_daemon(d.start_band_scan, store_id, mode=mode, days=days))
+
+
+@router.post("/api/stores/{store_id}/band/permission", dependencies=[Depends(verify_admin_token)])
+def pwa_band_permission(
+    store_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.set_damine_band_comment_permission,
+            store_id,
+            target_label=str(body.get("target_label") or ""),
+        )
+    )
+
+
+@router.get(
+    "/api/stores/{store_id}/band/winner-mention/review-queue",
+    dependencies=[Depends(verify_any_token)],
+)
+def pwa_winner_review_queue(
+    store_id: str,
+    request: Request,
+    include_resolved: bool = Query(default=False),
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.list_damine_winner_review_queue,
+            store_id,
+            include_resolved=include_resolved,
+        )
+    )
+
+
+@router.post(
+    "/api/stores/{store_id}/band/winner-mention/review-queue/{review_id}/resolve",
+    dependencies=[Depends(verify_any_token)],
+)
+def pwa_winner_review_resolve(
+    store_id: str,
+    review_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.resolve_damine_winner_review_item,
+            store_id,
+            review_id,
+            action=str(body.get("action") or "post"),
+            buyer_nickname=str(body.get("buyer_nickname") or ""),
+            winning_price_krw=body.get("winning_price_krw"),
+            dry_run=bool(body.get("dry_run", False)),
+        )
+    )
+
+
+@router.post(
+    "/api/stores/{store_id}/band/winner-mention/auto-close",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_winner_auto_close(
+    store_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.run_damine_auto_close_winner_mentions,
+            store_id,
+            dry_run=bool(body.get("dry_run", False)),
+            target_date=str(body.get("target_date") or ""),
+        )
+    )
+
+
+@router.post(
+    "/api/stores/{store_id}/band/winner-mention/batch",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_winner_batch(
+    store_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    rows = list(body.get("rows") or [])
+    return dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))

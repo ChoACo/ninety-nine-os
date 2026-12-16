@@ -53,9 +53,8 @@ def _schedule_detached_restart(repo: Path, port: int) -> None:
     cmd_line = f"timeout /t 3 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
     creationflags = 0
     if sys.platform == "win32":
-        creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
     subprocess.Popen(
         ["cmd.exe", "/c", cmd_line],

@@ -63,9 +63,7 @@ def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, 
         return sku_id, "updated"
 
     sku_id = f"sku_{uuid.uuid4().hex[:16]}"
-    content_uid = hashlib.sha256(
-        f"{body.store_id}:{body.sku_code}".encode()
-    ).hexdigest()[:32]
+    content_uid = hashlib.sha256(f"{body.store_id}:{body.sku_code}".encode()).hexdigest()[:32]
     conn.execute(
         """
         INSERT INTO skus (

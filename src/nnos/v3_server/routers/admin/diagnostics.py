@@ -1,0 +1,121 @@
+"""Fast non-blocking 24x7 hub diagnostics endpoint."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Request
+
+from nnos.v3_server.cache import get_hub_cache
+from nnos.v3_server.system import get_system_metrics
+
+router = APIRouter()
+
+
+def _detect_mirror_dir(settings: Any) -> tuple[str, bool]:
+    candidates: list[str] = []
+    env_dir = (os.getenv("NNOS_BACKUP_MIRROR_DIR") or "").strip()
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.extend(
+        [
+            r"G:\내 드라이브\NinetyNineOS_Backups",
+            r"G:\My Drive\NinetyNineOS_Backups",
+            str(Path.home() / "Google Drive" / "NinetyNineOS_Backups"),
+        ]
+    )
+    for raw in candidates:
+        p = Path(raw)
+        if p.exists() and p.is_dir():
+            return str(p), True
+    return (env_dir, False) if env_dir else ("", False)
+
+
+def _build_fast_store_health(request: Request) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    settings = request.app.state.settings
+    sched = request.app.state.scheduler.status()
+    last_backups = sched.get("last_backups") or {}
+    for sid, cfg in settings.stores.items():
+        db_path = cfg.data_dir / "ledger" / "nnos.sqlite3"
+        wal_path = cfg.data_dir / "ledger" / "nnos.sqlite3-wal"
+        db_mb = round(db_path.stat().st_size / (1024 * 1024), 2) if db_path.is_file() else 0.0
+        wal_mb = round(wal_path.stat().st_size / (1024 * 1024), 2) if wal_path.is_file() else 0.0
+        bk_info = last_backups.get(sid) if isinstance(last_backups, dict) else None
+        bk_ok: bool | None = None
+        if isinstance(bk_info, dict) and "ok" in bk_info:
+            bk_ok = bool(bk_info["ok"])
+        else:
+            bk_dir = cfg.data_dir / "backups"
+            if bk_dir.is_dir() and any(bk_dir.glob("*.sqlite*")):
+                bk_ok = True
+        out[sid] = {
+            "db_size_mb": db_mb,
+            "wal_size_mb": wal_mb,
+            "backup_ok": bk_ok,
+            "backup_fk_ok": bk_ok is True,
+            "band_connected": 1,
+            "band_total": 1,
+        }
+    return out
+
+
+def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    bridge = request.app.state.daemon_bridge
+    push_mgr = getattr(request.app.state, "push_manager", None)
+    event_bus = request.app.state.event_bus
+    sse_clients = int(getattr(event_bus, "subscriber_count", 0))
+    push_total = int(getattr(push_mgr, "total_subscription_count", 0)) if push_mgr else 0
+
+    started_at = float(getattr(request.app.state, "started_at", time.monotonic()))
+    uptime_sec = round(max(0.0, time.monotonic() - started_at), 1)
+
+    disk_free_gb = 0.0
+    disk_total_gb = 0.0
+    try:
+        usage = shutil.disk_usage(settings.state_dir)
+        disk_free_gb = round(usage.free / (1024**3), 1)
+        disk_total_gb = round(usage.total / (1024**3), 1)
+    except Exception:
+        pass
+
+    mirror_dir, mirror_ok = _detect_mirror_dir(settings)
+    guard = getattr(request.app.state, "system_guard", None)
+    sys_metrics = guard.status() if guard is not None else get_system_metrics()
+    return {
+        "ok": True,
+        "uptime_sec": uptime_sec,
+        "os_uptime_sec": sys_metrics.get("os_uptime_sec", 0.0),
+        "cpu_pct": sys_metrics.get("cpu_pct", 0.0),
+        "ram_used_gb": sys_metrics.get("ram_used_gb", 0.0),
+        "ram_total_gb": sys_metrics.get("ram_total_gb", 0.0),
+        "ram_used_pct": sys_metrics.get("ram_used_pct", 0.0),
+        "system_metrics": sys_metrics,
+        "disk_free_gb": disk_free_gb,
+        "disk_total_gb": disk_total_gb,
+        "backup_mirror_dir": mirror_dir,
+        "backup_mirror_exists": mirror_ok,
+        "band_session_alerts": [],
+        "stores": list(settings.stores.keys()),
+        "store_health": _build_fast_store_health(request),
+        "sse_clients": sse_clients,
+        "max_sse_clients": 32,
+        "push_subscriptions_total": push_total,
+        "v3_stores": request.app.state.db_registry.all_health(),
+        "daemon": bridge.status_snapshot(),
+        "scheduler": request.app.state.scheduler.status(),
+        "unread_notifications": request.app.state.notifications.unread_count(),
+    }
+
+
+@router.get("/api/hub/diagnostics")
+@router.get("/api/v3/diagnostics")
+def get_diagnostics(request: Request) -> dict[str, Any]:
+    if request.app.state.settings.env == "test":
+        return _compute_fast_diagnostics(request)
+    return get_hub_cache().get_or_set("diag:hub", 10.0, lambda: _compute_fast_diagnostics(request))

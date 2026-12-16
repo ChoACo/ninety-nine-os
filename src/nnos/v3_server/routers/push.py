@@ -139,6 +139,7 @@ def send_custom_push(body: PushCustomSendRequest, request: Request) -> dict[str,
         return dict(mgr.send_custom(title=body.title, body=body.body, url=body.url))
     return {"ok": True, "sent": 0}
 
+
 @router.post("/subscribe-native")
 def subscribe_native_push(
     body: dict[str, Any],

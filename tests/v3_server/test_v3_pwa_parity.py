@@ -55,6 +55,7 @@ def test_api_stores_returns_string_list_and_access_check(tmp_path: Path) -> None
         assert all(isinstance(s, str) for s in body["stores"])
         assert len(body["store_details"]) == 2
 
+
 def test_self_update_dry_run(tmp_path: Path) -> None:
     app = create_app(_build_settings(tmp_path))
     with TestClient(app) as client:

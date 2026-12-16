@@ -16,7 +16,7 @@ async def sse_events(request: Request) -> StreamingResponse:
     bus = request.app.state.event_bus
 
     async def event_generator():
-        yield b"event: connected\ndata: {\"ok\": true}\n\n"
+        yield b'event: connected\ndata: {"ok": true}\n\n'
         with bus.subscribe() as q:
             while True:
                 if await request.is_disconnected():
