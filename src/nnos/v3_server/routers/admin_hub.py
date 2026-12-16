@@ -15,6 +15,11 @@ from nnos.hub.auth_tokens import AuthPrincipal, render_qr_svg
 from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.logging_setup import read_log_tail
 from nnos.v3_server.security import verify_admin_token, verify_any_token
+from nnos.v3_server.system_guard import (
+    ensure_windows_autologon_and_daily_reboot,
+    get_system_metrics,
+    schedule_windows_reboot,
+)
 
 router = APIRouter(tags=["admin-hub"])
 
@@ -63,9 +68,7 @@ def _build_fast_store_health(request: Request) -> dict[str, Any]:
         b_info = last_stores.get(sid) if isinstance(last_stores, dict) else None
         backup_ok = bool(b_info.get("integrity_ok")) if isinstance(b_info, dict) else None
         fk_ok = (
-            int(b_info.get("foreign_key_violations", 0)) == 0
-            if isinstance(b_info, dict)
-            else False
+            int(b_info.get("foreign_key_violations", 0)) == 0 if isinstance(b_info, dict) else False
         )
         out[sid] = {
             "db_size_mb": s.get("size_mb", 0.0),
@@ -100,9 +103,17 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
         pass
 
     mirror_dir, mirror_ok = _detect_mirror_dir(settings)
+    guard = getattr(request.app.state, "system_guard", None)
+    sys_metrics = guard.status() if guard is not None else get_system_metrics()
     return {
         "ok": True,
         "uptime_sec": uptime_sec,
+        "os_uptime_sec": sys_metrics.get("os_uptime_sec", 0.0),
+        "cpu_pct": sys_metrics.get("cpu_pct", 0.0),
+        "ram_used_gb": sys_metrics.get("ram_used_gb", 0.0),
+        "ram_total_gb": sys_metrics.get("ram_total_gb", 0.0),
+        "ram_used_pct": sys_metrics.get("ram_used_pct", 0.0),
+        "system_metrics": sys_metrics,
         "disk_free_gb": disk_free_gb,
         "disk_total_gb": disk_total_gb,
         "backup_mirror_dir": mirror_dir,
@@ -195,9 +206,7 @@ def run_all_backups(request: Request) -> dict[str, Any]:
 def get_diagnostics(request: Request) -> dict[str, Any]:
     if request.app.state.settings.env == "test":
         return _compute_fast_diagnostics(request)
-    return get_hub_cache().get_or_set(
-        "diag:hub", 30.0, lambda: _compute_fast_diagnostics(request)
-    )
+    return get_hub_cache().get_or_set("diag:hub", 10.0, lambda: _compute_fast_diagnostics(request))
 
 
 @router.get("/api/hub/apk-qr")
@@ -256,3 +265,28 @@ def get_token_qr(token_id: str, request: Request) -> Response:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     svg = render_qr_svg(str(info.get("token") or ""))
     return Response(content=svg, media_type="image/svg+xml")
+
+
+class SystemRebootRequest(BaseModel):
+    force: bool = False
+
+
+@router.post("/api/hub/system/reboot", dependencies=[Depends(verify_admin_token)])
+def trigger_system_reboot(
+    body: SystemRebootRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Schedule a remote Windows PC reboot (admin-only, guarded in test env)."""
+    is_test = request.app.state.settings.env == "test"
+    return schedule_windows_reboot(delay_sec=4, force=body.force, dry_run=is_test)
+
+
+@router.post("/api/hub/system/configure-reboot", dependencies=[Depends(verify_admin_token)])
+def configure_autologon_and_reboot(request: Request) -> dict[str, Any]:
+    """Verify or apply Windows AutoAdminLogon and daily 03:00 reboot schedule."""
+    is_test = request.app.state.settings.env == "test"
+    cfg = ensure_windows_autologon_and_daily_reboot("03:00", dry_run=is_test)
+    guard = getattr(request.app.state, "system_guard", None)
+    if guard is not None:
+        guard.set_boot_config(cfg)
+    return cfg

@@ -1174,24 +1174,59 @@ async function renderSystemView(signal) {
             ${diag.band_session_alerts?.length ? `세션 주의 ${diag.band_session_alerts.length}` : "정상 가동"}
           </span>
         </div>
-        <div class="kpi-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">
-          <div class="kpi-tile">
-            <div style="font-size:11px;color:rgb(var(--theme-muted));">가동 시간</div>
-            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(Math.floor(Number(diag.uptime_sec || 0) / 3600) + "시간 " + Math.floor((Number(diag.uptime_sec || 0) % 3600) / 60) + "분")}</div>
-          </div>
-          <div class="kpi-tile">
-            <div style="font-size:11px;color:rgb(var(--theme-muted));">디스크 여유</div>
-            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.disk_free_gb ?? "-"))} / ${escapeHtml(String(diag.disk_total_gb ?? "-"))} GB</div>
-          </div>
-          <div class="kpi-tile">
-            <div style="font-size:11px;color:rgb(var(--theme-muted));">실시간 SSE / 푸시</div>
-            <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.sse_clients ?? 0))}/${escapeHtml(String(diag.max_sse_clients ?? 32))} · 🔔${escapeHtml(String(diag.push_subscriptions_total ?? 0))}</div>
-          </div>
-          <div class="kpi-tile">
-            <div style="font-size:11px;color:rgb(var(--theme-muted));">Google Drive 미러</div>
-            <div style="font-weight:800;">${diag.backup_mirror_exists ? "✅ 연결됨" : diag.backup_mirror_dir ? "⚠ 경로 확인" : "미설정"}</div>
-          </div>
-        </div>
+        ${(() => {
+          const sm = diag.system_metrics || {};
+          const cpuPct = Number(sm.cpu_pct ?? diag.cpu_pct ?? 0);
+          const ramPct = Number(sm.ram_used_pct ?? diag.ram_used_pct ?? 0);
+          const ramUsed = Number(sm.ram_used_gb ?? diag.ram_used_gb ?? 0);
+          const ramTotal = Number(sm.ram_total_gb ?? diag.ram_total_gb ?? 0);
+          const osUp = Number(sm.os_uptime_sec ?? diag.os_uptime_sec ?? 0);
+          const osDays = Math.floor(osUp / 86400);
+          const osHrs = Math.floor((osUp % 86400) / 3600);
+          const osMins = Math.floor((osUp % 3600) / 60);
+          const osUpText = osDays > 0 ? `${osDays}일 ${osHrs}시간` : `${osHrs}시간 ${osMins}분`;
+          const cpuCol = cpuPct >= 88 ? "#fb7185" : cpuPct >= 70 ? "#fbbf24" : "#34d399";
+          const ramCol = ramPct >= 90 ? "#fb7185" : ramPct >= 75 ? "#fbbf24" : "#34d399";
+          const guardAlert = Boolean(sm.overload_alert);
+          const guardCount = Number(sm.total_interventions || 0);
+          const rebootTime = sm.daily_reboot_time || "03:00";
+          const autoOk = Boolean(sm.autologon_ok) && Boolean(sm.daily_reboot_ok);
+          return `<div class="kpi-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">CPU 사용률</div>
+              <div style="font-weight:800;font-family:var(--font-mono);color:${cpuCol};">${cpuPct.toFixed(1)}%</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">RAM 사용량</div>
+              <div style="font-weight:800;font-family:var(--font-mono);color:${ramCol};">${ramUsed.toFixed(1)}/${ramTotal.toFixed(1)} GB (${ramPct.toFixed(0)}%)</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">서버 PC 부팅 가동</div>
+              <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(osUpText)}</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">v3 서버 가동</div>
+              <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(Math.floor(Number(diag.uptime_sec || 0) / 3600) + "시간 " + Math.floor((Number(diag.uptime_sec || 0) % 3600) / 60) + "분")}</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">디스크 여유</div>
+              <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.disk_free_gb ?? "-"))} / ${escapeHtml(String(diag.disk_total_gb ?? "-"))} GB</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">실시간 SSE / 푸시</div>
+              <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.sse_clients ?? 0))}/${escapeHtml(String(diag.max_sse_clients ?? 32))} · 🔔${escapeHtml(String(diag.push_subscriptions_total ?? 0))}</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">Google Drive 미러</div>
+              <div style="font-weight:800;">${diag.backup_mirror_exists ? "✅ 연결됨" : diag.backup_mirror_dir ? "⚠ 경로 확인" : "미설정"}</div>
+            </div>
+            <div class="kpi-tile">
+              <div style="font-size:11px;color:rgb(var(--theme-muted));">과부하 보호 · 자동 재부팅</div>
+              <div style="font-weight:800;font-size:12px;color:${guardAlert ? "#fb7185" : "#34d399"};">${guardAlert ? "⚠ 과부하 보호 발동" : `🛡️ 감시 중 (조치 ${guardCount}회)`}</div>
+              <div style="font-size:10.5px;color:rgb(var(--theme-muted));">매일 ${escapeHtml(rebootTime)} 재부팅 · 자동로그인 ${autoOk ? "✅" : "확인필요"}</div>
+            </div>
+          </div>`;
+        })()}
         <div style="display:flex;flex-direction:column;gap:6px;">
           ${Object.entries(diag.store_health || {})
             .map(([sid, sh]) => {
@@ -1235,7 +1270,9 @@ async function renderSystemView(signal) {
           <button type="button" class="btn" id="hubChromeBtn">🧹 크롬 정리</button>
           <button type="button" class="btn" id="hubLogsBtn">📄 실시간 로그 보기</button>
           <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 원격 업데이트 (v3)</button>
-          <button type="button" class="btn" id="hubRestartBtn">🔄 서버 재기동</button>
+          <button type="button" class="btn" id="hubRestartBtn">🔄 v3 프로세스 재기동</button>
+          <button type="button" class="btn btn-danger" id="hubRebootPcBtn">🔌 서버 PC 재부팅</button>
+          <button type="button" class="btn" id="hubConfigRebootBtn">⚙ 03:00 재부팅·자동로그인</button>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
           <button type="button" class="btn" id="hubStorageCleanupBtn">🧹 캐시·디스크 정리</button>
@@ -1501,6 +1538,58 @@ async function renderSystemView(signal) {
   };
   document.getElementById("hubUpdateBtn")?.addEventListener("click", () => void runSelfUpdate(false));
   document.getElementById("hubRestartBtn")?.addEventListener("click", () => void runSelfUpdate(true));
+  document.getElementById("hubRebootPcBtn")?.addEventListener("click", async () => {
+    if (!window.confirm("서버 PC(Windows)를 완전히 재부팅할까요?\n약 1~2분간 연결이 끊긴 뒤 자동 로그인되어 복구됩니다.")) {
+      return;
+    }
+    const btn = document.getElementById("hubRebootPcBtn");
+    if (btn) btn.disabled = true;
+    try {
+      let res = await client.apiFetch("/api/hub/system/reboot", {
+        method: "POST",
+        body: JSON.stringify({ force: false }),
+      });
+      if (res.blocked_by_lockout) {
+        if (window.confirm(`${res.message}\n그래도 지금 강제 재부팅할까요?`)) {
+          res = await client.apiFetch("/api/hub/system/reboot", {
+            method: "POST",
+            body: JSON.stringify({ force: true }),
+          });
+        } else {
+          return;
+        }
+      }
+      showToast(toastHost, res.message || "서버 PC 재부팅을 시작했습니다.", { kind: "warning", durationMs: 6000 });
+    } catch (err) {
+      showToast(toastHost, `서버 PC 재부팅 실패: ${err.message}`, { kind: "error", durationMs: 5000 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  document.getElementById("hubConfigRebootBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("hubConfigRebootBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/hub/system/configure-reboot", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const ok = Boolean(res.autologon_ok) && Boolean(res.daily_reboot_ok);
+      showToast(
+        toastHost,
+        ok
+          ? `자동 로그인(${res.username || "나"}) 및 매일 ${res.daily_reboot_time || "03:00"} 재부팅 스케줄 확인 완료`
+          : `설정 일부 미완료: ${(res.errors || []).join(", ") || "관리자 권한 확인 필요"}`,
+        { kind: ok ? "success" : "warning", durationMs: 5000 },
+      );
+      client.invalidateCache("/api/hub/diagnostics");
+      void renderSystemView();
+    } catch (err) {
+      showToast(toastHost, `자동 재부팅 설정 확인 실패: ${err.message}`, { kind: "error", durationMs: 5000 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 function scheduleSseRefresh(delayMs = 450) {

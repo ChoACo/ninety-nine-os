@@ -36,6 +36,10 @@ from nnos.v3_server.routers import (
 )
 from nnos.v3_server.scheduler import MaintenanceScheduler
 from nnos.v3_server.security import AuthRateLimiter, SecurityHeadersMiddleware
+from nnos.v3_server.system_guard import (
+    SystemOverloadGuard,
+    ensure_windows_autologon_and_daily_reboot,
+)
 
 
 def _resolve_master_data_dir(settings: ServerSettings) -> Path:
@@ -106,9 +110,17 @@ def create_app(
             push_manager.start_event_listener(event_bus)
         job_queue.start()
         scheduler.start()
+        app.state.system_guard.start()
+        if settings.env != "test":
+            try:
+                cfg = ensure_windows_autologon_and_daily_reboot("03:00")
+                app.state.system_guard.set_boot_config(cfg)
+            except Exception:
+                pass
         try:
             yield
         finally:
+            app.state.system_guard.stop()
             scheduler.stop()
             job_queue.stop()
             if hasattr(push_manager, "stop"):
@@ -132,6 +144,13 @@ def create_app(
     app.state.token_registry = token_registry
     app.state.push_manager = push_manager
     app.state.scheduler = scheduler
+    system_guard = SystemOverloadGuard(
+        daemon_bridge=daemon_bridge,
+        notifications=notifications,
+        daily_reboot_time="03:00",
+        enabled=(settings.env != "test"),
+    )
+    app.state.system_guard = system_guard
 
     app.add_middleware(SecurityHeadersMiddleware, max_body_bytes=resolved.max_body_bytes)
 
