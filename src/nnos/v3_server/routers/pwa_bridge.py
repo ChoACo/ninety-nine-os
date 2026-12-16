@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
 from nnos.v3_server.routers.events import sse_events
 from nnos.v3_server.security import verify_admin_token, verify_any_token
+from nnos.v3_server.self_update import run_v3_self_update
 
 router = APIRouter(tags=["pwa-bridge"])
 
@@ -701,3 +702,18 @@ def pwa_remote_login_input(
 def pwa_remote_login_stop(session_id: str, request: Request) -> dict[str, Any]:
     d = _require_daemon(request)
     return dict(_call_daemon(d.stop_remote_login, session_id))
+
+@router.post("/api/hub/self-update", dependencies=[Depends(verify_admin_token)])
+@router.post("/api/v3/ops/self-update", dependencies=[Depends(verify_admin_token)])
+def pwa_self_update(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = body or {}
+    settings = request.app.state.settings
+    return run_v3_self_update(
+        branch=str(payload.get("branch") or "v3"),
+        port=int(settings.port),
+        force_restart=bool(payload.get("force_restart", False)),
+        dry_run=bool(settings.dry_run),
+    )

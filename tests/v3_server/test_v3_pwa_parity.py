@@ -54,3 +54,16 @@ def test_api_stores_returns_string_list_and_access_check(tmp_path: Path) -> None
         assert body["stores"] == ["ninety_nine", "damine"]
         assert all(isinstance(s, str) for s in body["stores"])
         assert len(body["store_details"]) == 2
+
+def test_self_update_dry_run(tmp_path: Path) -> None:
+    app = create_app(_build_settings(tmp_path))
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/hub/self-update",
+            json={"branch": "v3"},
+            headers={"Authorization": "Bearer admin-secret-token"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is True
+        assert body["dry_run"] is True
