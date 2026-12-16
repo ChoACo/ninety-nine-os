@@ -150,15 +150,13 @@ def _is_seller_comment(
     comment: RawBandComment,
     seller_keys: set[str],
 ) -> bool:
-    if comment.is_seller_account:
-        return True
     author = str(comment.author or "").strip()
-    if not author:
-        return False
     norm = author.casefold()
-    if norm in seller_keys:
+    if any(norm.startswith(prefix) for prefix in _DEFAULT_SELLER_PREFIXES):
         return True
-    return any(norm.startswith(prefix) for prefix in _DEFAULT_SELLER_PREFIXES)
+    if not author:
+        return bool(comment.is_seller_account)
+    return norm in seller_keys
 
 
 def is_simple_bid_comment(body: str) -> bool:

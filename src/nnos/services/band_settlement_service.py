@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _UNKNOWN_BUYER = "미확인 낙찰자"
+_ANY_MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])@([^\s@,:]+)")
 _BID_PATTERN = re.compile(
     r"@([^\s@,:]+)\s*(?:[:：]?\s*)"
     r"(\d{1,3}(?:,\d{3})*|\d{1,3})(\s*천)?(?!\d)"
@@ -60,6 +61,9 @@ def extract_winner_nickname(
             bids.append((nickname, amount))
 
     if not bids:
+        mentions = _ANY_MENTION_PATTERN.findall(str(comments_summary or ""))
+        if mentions:
+            return mentions[-1].strip()
         return _UNKNOWN_BUYER
     if sold_price_krw is not None:
         matching = [bid for bid in bids if bid[1] == int(sold_price_krw)]

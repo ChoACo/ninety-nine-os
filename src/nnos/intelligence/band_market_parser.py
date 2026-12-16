@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_THUMB_ROOT = default_app_root() / "band_learning_thumbs"
 _LEADER_BID_PATTERN = re.compile(r"@[^\s@]+\s+(\d{1,3})(?!\d)")
+_ANY_MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])@([^\s@,:]+)")
 _SOLD_KEYWORDS = (
     "판매완료",
     "판매 완료",
@@ -315,6 +316,28 @@ def evaluate_band_sale_signal(
             sold_price_krw=amount,
             winning_or_last_comment=evidence,
             rationale=f"마지막 @닉네임 숫자 댓글: {evidence}",
+        )
+    mentions = list(_ANY_MENTION_PATTERN.finditer(joined))
+    if mentions:
+        last_m = mentions[-1]
+        mention_token = last_m.group(0).strip()
+        tail = joined[last_m.end() :]
+        tail_nums = re.findall(r"(?:^|\s)(\d{1,3})(?=\s|$)", tail)
+        tail_prices = _all_prices(tail) or _all_prices(joined)
+        if tail_nums:
+            m_amount: int | None = int(tail_nums[0]) * 1_000
+        elif tail_prices:
+            m_amount = tail_prices[-1]
+        elif int(list_price_krw or 0) > 0:
+            m_amount = int(list_price_krw)
+        else:
+            m_amount = None
+        return BandSaleSignal(
+            status_label="낙찰 확정",
+            is_sold=True,
+            sold_price_krw=m_amount,
+            winning_or_last_comment=mention_token,
+            rationale=f"@멘션 댓글 절대 낙찰 확정: {mention_token}",
         )
     if effective_count >= 1:
         numbers = re.findall(r"(?:^|\s)(\d{1,3})(?=\s|$)", joined)
