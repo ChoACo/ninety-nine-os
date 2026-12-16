@@ -40,6 +40,13 @@ def run_all_backups(request: Request) -> dict[str, Any]:
     return request.app.state.scheduler.run_all_backups_now()
 
 
+@router.post("/api/hub/archive/run", dependencies=[Depends(verify_admin_token)])
+@router.post("/api/v3/ops/cold-archive", dependencies=[Depends(verify_admin_token)])
+def run_cold_archive(request: Request) -> dict[str, Any]:
+    get_hub_cache().invalidate("diag:")
+    return request.app.state.scheduler.run_cold_archive_now()
+
+
 @router.post("/api/hub/system/reboot", dependencies=[Depends(verify_admin_token)])
 def trigger_system_reboot(
     body: SystemRebootRequest,

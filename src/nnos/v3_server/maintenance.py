@@ -58,6 +58,48 @@ def backup_and_verify_store(
     }
 
 
+def archive_cold_media_for_store(
+    store_db: StoreDatabase,
+    archive_dir: Path,
+    *,
+    archive_after_days: int = 30,
+    batch_limit: int = 50,
+    now_kst: datetime | None = None,
+) -> dict[str, Any]:
+    """Archive SOLD/LIQUIDATED SKU original photos older than N days to cold storage."""
+    if not store_db.exists():
+        raise FileNotFoundError(f"Store DB not found: {store_db.db_path}")
+
+    from nnos.ledger.connection import LedgerDatabase
+    from nnos.lifecycle.media_archiver import StorageLifecycleManager
+
+    target_root = archive_dir / store_db.store.store_id
+    target_root.mkdir(parents=True, exist_ok=True)
+    ledger_db = LedgerDatabase(store_db.db_path)
+    try:
+        manager = StorageLifecycleManager(ledger_db, target_root, embedder=None)
+        report = manager.archive_terminal_skus(
+            now_kst=now_kst,
+            archive_after_days=archive_after_days,
+            batch_limit=batch_limit,
+        )
+    finally:
+        ledger_db.close()
+
+    return {
+        "ok": len(report.errors) == 0,
+        "store_id": store_db.store.store_id,
+        "archive_dir": str(target_root),
+        "examined": report.examined,
+        "archived_count": report.archived_count,
+        "archived_sku_ids": list(report.archived_sku_ids),
+        "skipped_count": len(report.skipped),
+        "error_count": len(report.errors),
+        "errors": [{"sku_code": code, "reason": msg} for code, msg in report.errors],
+        "ran_at": datetime.now(KST).isoformat(timespec="seconds"),
+    }
+
+
 def cleanup_stale_chrome_processes(
     allowed_profile_roots: list[Path],
     *,

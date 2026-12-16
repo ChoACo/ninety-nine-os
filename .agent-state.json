@@ -4,7 +4,7 @@
   "repo": "ChoACo/ninety-nine-os",
   "branch": "v3",
   "last_commit": "95f585",
-  "updated_at": "2026-12-17T06:49:30+09:00",
+  "updated_at": "2026-12-17T06:56:00+09:00",
   "conventions": {
     "terminology": {
       "서버": "항시 가동되는 v3 허브 서버PC (https://os.ninety-nine-vintage.store)"
@@ -50,6 +50,10 @@
     {
       "timestamp": "2026-12-17T06:49:30+09:00",
       "summary": "Patch 26: MissionControlReadRepository._read_business_kpis 단일 패스 통합(중복 JSON 파싱/EXISTS 제거), get_exceptions 경량화(read_exceptions_only), 크로스채널/판매취소 불변식 감사 및 31 passed 검증"
+    },
+    {
+      "timestamp": "2026-12-17T06:56:00+09:00",
+      "summary": "Patch 27: G:\\내 드라이브(NNOS_Backups / NNOS_Archive) 자동 감지·백업 미러링 및 30일 경과 판매완료 원본 사진 콜드 아카이빙(04:00 KST 스케줄 + 수동 API /api/hub/archive/run) 구현 및 33 passed 검증"
     }
   ]
 }

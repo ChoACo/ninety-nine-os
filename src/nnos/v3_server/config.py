@@ -9,6 +9,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class StoreConfig:
     """Fixed store definition (2-store invariant: ninety_nine & damine)."""
@@ -21,6 +28,13 @@ class StoreConfig:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "ledger" / "nnos.sqlite3"
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +50,8 @@ class ServerSettings:
     auth_token: str = ""
     backup_mirror_dir: Path | None = None
     backup_retention_days: int = 14
+    archive_mirror_dir: Path | None = None
+    cold_archive_after_days: int = 30
     state_dir: Path = Path("logs")
     stores: dict[str, StoreConfig] = field(default_factory=dict)
 
@@ -54,9 +70,27 @@ class ServerSettings:
         host = os.getenv("NNOS_HUB_HOST", "127.0.0.1").strip() or "127.0.0.1"
         port = int(os.getenv("NNOS_HUB_PORT", "8800"))
         auth_token = os.getenv("NNOS_ADMIN_TOKEN", "").strip()
-        raw_mirror = os.getenv("NNOS_GDRIVE_BACKUP_DIR", "").strip()
-        mirror_dir = Path(raw_mirror) if raw_mirror else None
+        gdrive_root = Path(r"G:\내 드라이브")
+        gdrive_ready = _safe_is_dir(gdrive_root)
+        raw_mirror = (
+            os.getenv("NNOS_GDRIVE_BACKUP_DIR") or os.getenv("NNOS_BACKUP_MIRROR_DIR") or ""
+        ).strip()
+        if raw_mirror:
+            mirror_dir: Path | None = Path(raw_mirror)
+        elif gdrive_ready:
+            mirror_dir = gdrive_root / "NNOS_Backups"
+        else:
+            mirror_dir = None
         retention = max(3, int(os.getenv("NNOS_BACKUP_RETENTION_DAYS", "14")))
+
+        raw_archive = os.getenv("NNOS_GDRIVE_ARCHIVE_DIR", "").strip()
+        if raw_archive:
+            archive_dir: Path | None = Path(raw_archive)
+        elif gdrive_ready:
+            archive_dir = gdrive_root / "NNOS_Archive"
+        else:
+            archive_dir = None
+        cold_days = max(7, int(os.getenv("NNOS_COLD_ARCHIVE_DAYS", "30")))
 
         main_dir = Path(os.getenv("NNOS_DATA_MAIN", r"D:\OS\staging_v3\data"))
         damine_dir = Path(os.getenv("NNOS_DATA_DAMINE", r"D:\OS\staging_v3\data_damine"))
@@ -85,6 +119,8 @@ class ServerSettings:
             auth_token=auth_token,
             backup_mirror_dir=mirror_dir,
             backup_retention_days=retention,
+            archive_mirror_dir=archive_dir,
+            cold_archive_after_days=cold_days,
             state_dir=state_dir,
             stores=stores,
         )

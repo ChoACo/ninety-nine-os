@@ -13,7 +13,7 @@ from typing import Any
 from nnos.v3_server.config import ServerSettings
 from nnos.v3_server.db import DatabaseRegistry
 from nnos.v3_server.job_queue import is_damine_lockout_window
-from nnos.v3_server.maintenance import backup_and_verify_store
+from nnos.v3_server.maintenance import archive_cold_media_for_store, backup_and_verify_store
 from nnos.v3_server.notifications import NotificationStore
 from nnos.v3_server.security import AuthRateLimiter
 
@@ -58,6 +58,7 @@ class MaintenanceScheduler:
         self._thread: threading.Thread | None = None
         self._last_backup_date: str | None = None
         self._last_backup_summary: dict[str, Any] | None = None
+        self._last_archive_summary: dict[str, Any] | None = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -121,14 +122,71 @@ class MaintenanceScheduler:
         )
         return summary
 
+    def run_cold_archive_now(self, *, batch_limit: int = 50) -> dict[str, Any]:
+        """Archive 30+ day terminal SKU original photos to Google Drive / cold archive dir."""
+        archive_root = self._settings.archive_mirror_dir
+        if archive_root is None:
+            return {
+                "ok": True,
+                "skipped": "archive_dir_not_configured",
+                "ran_at": datetime.now(KST).isoformat(timespec="seconds"),
+                "stores": {},
+            }
+        results: dict[str, Any] = {}
+        all_ok = True
+        total_archived = 0
+        for store_id in self._settings.stores:
+            store_db = self._db_registry.get(store_id)
+            if not store_db.exists():
+                results[store_id] = {"ok": False, "error": "db_missing"}
+                all_ok = False
+                continue
+            try:
+                res = archive_cold_media_for_store(
+                    store_db,
+                    archive_root,
+                    archive_after_days=self._settings.cold_archive_after_days,
+                    batch_limit=batch_limit,
+                )
+                results[store_id] = res
+                total_archived += int(res.get("archived_count") or 0)
+                if not res.get("ok"):
+                    all_ok = False
+            except Exception as exc:
+                logger.exception("Cold archive failed for %s: %s", store_id, exc)
+                results[store_id] = {"ok": False, "error": str(exc)}
+                all_ok = False
+
+        summary = {
+            "ok": all_ok,
+            "ran_at": datetime.now(KST).isoformat(timespec="seconds"),
+            "archived_total": total_archived,
+            "stores": results,
+        }
+        self._last_archive_summary = summary
+        self._notifications.record(
+            level="info" if all_ok else "error",
+            category="archive",
+            title="콜드 아카이빙 완료" if all_ok else "콜드 아카이빙 오류",
+            message=f"이관={total_archived}건, 성공={all_ok}",
+        )
+        return summary
+
     def status(self) -> dict[str, Any]:
         return {
             "running": bool(self._thread and self._thread.is_alive()),
             "last_backup_date": self._last_backup_date,
             "last_backup_summary": self._last_backup_summary,
+            "last_archive_summary": self._last_archive_summary,
             "mirror_dir": (
                 str(self._settings.backup_mirror_dir) if self._settings.backup_mirror_dir else None
             ),
+            "archive_dir": (
+                str(self._settings.archive_mirror_dir)
+                if self._settings.archive_mirror_dir
+                else None
+            ),
+            "cold_archive_after_days": self._settings.cold_archive_after_days,
             "retention_days": self._settings.backup_retention_days,
         }
 
@@ -145,6 +203,8 @@ class MaintenanceScheduler:
                     and not is_damine_lockout_window(now)
                 ):
                     self.run_all_backups_now()
+                    if self._settings.archive_mirror_dir is not None:
+                        self.run_cold_archive_now()
                     self._last_backup_date = today
             except Exception as exc:
                 logger.exception("Maintenance scheduler tick error: %s", exc)
