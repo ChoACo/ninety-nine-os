@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or settings.port
 
     app = create_app(settings)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
     return 0
 
 

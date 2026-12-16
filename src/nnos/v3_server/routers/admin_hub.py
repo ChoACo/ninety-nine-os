@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from nnos.hub.auth_tokens import AuthPrincipal, render_qr_svg
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.logging_setup import read_log_tail
 from nnos.v3_server.security import verify_admin_token, verify_any_token
 
@@ -131,12 +132,22 @@ def mark_notifications_read(
 @router.post("/api/hub/backup/run", dependencies=[Depends(verify_admin_token)])
 @router.post("/api/v3/ops/backup-all", dependencies=[Depends(verify_admin_token)])
 def run_all_backups(request: Request) -> dict[str, Any]:
+    get_hub_cache().invalidate("diag:")
     return request.app.state.scheduler.run_all_backups_now()
 
 
 @router.get("/api/hub/diagnostics")
 @router.get("/api/v3/diagnostics")
 def get_diagnostics(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    if settings.env == "test":
+        return _compute_diagnostics(request)
+    return get_hub_cache().get_or_set(
+        "diag:hub", 15.0, lambda: _compute_diagnostics(request)
+    )
+
+
+def _compute_diagnostics(request: Request) -> dict[str, Any]:
     settings = request.app.state.settings
     bridge = request.app.state.daemon_bridge
     push_mgr = getattr(request.app.state, "push_manager", None)

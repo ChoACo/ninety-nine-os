@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
 from nnos.v3_server.routers.events import sse_events
 from nnos.v3_server.security import verify_admin_token, verify_any_token
@@ -111,13 +112,21 @@ def pwa_store_summary(store_id: str, request: Request) -> dict[str, Any]:
 @router.get("/api/stores/{store_id}/mission-control", dependencies=[Depends(verify_admin_token)])
 def pwa_mission_control(store_id: str, request: Request) -> dict[str, Any]:
     d = _require_daemon(request)
-    return dict(_call_daemon(d.get_mission_control, store_id))
+    if request.app.state.settings.env == "test":
+        return dict(_call_daemon(d.get_mission_control, store_id))
+    return get_hub_cache().get_or_set(
+        "mc:" + store_id, 5.0, lambda: dict(_call_daemon(d.get_mission_control, store_id))
+    )
 
 
 @router.get("/api/stores/{store_id}/live-ops", dependencies=[Depends(verify_admin_token)])
 def pwa_live_ops(store_id: str, request: Request) -> dict[str, Any]:
     d = _require_daemon(request)
-    return dict(_call_daemon(d.get_live_ops_status, store_id))
+    if request.app.state.settings.env == "test":
+        return dict(_call_daemon(d.get_live_ops_status, store_id))
+    return get_hub_cache().get_or_set(
+        "live:" + store_id, 5.0, lambda: dict(_call_daemon(d.get_live_ops_status, store_id))
+    )
 
 
 @router.get("/api/stores/{store_id}/clockwork", dependencies=[Depends(verify_admin_token)])
@@ -612,7 +621,9 @@ def pwa_chrome_cleanup(request: Request) -> dict[str, Any]:
 def pwa_storage_status(request: Request) -> dict[str, Any]:
     bridge = request.app.state.daemon_bridge
     if bridge.is_attached and hasattr(bridge.daemon, "get_storage_status"):
-        return dict(bridge.daemon.get_storage_status())
+        return get_hub_cache().get_or_set(
+            "hub:storage", 60.0, lambda: dict(bridge.daemon.get_storage_status())
+        )
     return {"ok": True, "stores": request.app.state.db_registry.all_health()}
 
 
@@ -623,6 +634,7 @@ def pwa_storage_cleanup(
 ) -> dict[str, Any]:
     d = _require_daemon(request)
     dry_run = bool((body or {}).get("dry_run", False))
+    get_hub_cache().invalidate("hub:storage")
     return dict(_call_daemon(d.run_storage_cleanup, dry_run=dry_run))
 
 
@@ -632,7 +644,10 @@ def pwa_ai_usage_summary(
     store_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     d = _require_daemon(request)
-    return dict(_call_daemon(d.get_ai_usage_summary, store_id=store_id))
+    key = f"hub:ai:{store_id or 'all'}"
+    return get_hub_cache().get_or_set(
+        key, 30.0, lambda: dict(_call_daemon(d.get_ai_usage_summary, store_id=store_id))
+    )
 
 
 @router.get("/api/hub/sessions/health", dependencies=[Depends(verify_admin_token)])
