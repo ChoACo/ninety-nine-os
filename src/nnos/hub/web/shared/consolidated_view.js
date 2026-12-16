@@ -548,6 +548,7 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
     selectedDate: "",
     customDate: "",
     search: "",
+    statusFilter: "all",
     openBuyer: null, // All buyer modals start closed by default
     data: null,
     loading: false,
@@ -897,11 +898,13 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
 
     const groups = buildBuyerGroupsFromItems(scopeItems);
 
+    const visibleGroups =
+      state.statusFilter === "pending" ? groups.filter((g) => !g.all_done) : groups;
     const listHtml = state.loading && !state.data
       ? `<div class="cv-empty">구매자별 통합 데이터를 불러오는 중...</div>`
-      : !groups.length
-        ? `<div class="cv-empty">표시할 밴드 판매 상품이 없습니다.</div>`
-        : `<div class="cv-buyer-list">${groups
+      : !visibleGroups.length
+        ? `<div class="cv-empty">${state.statusFilter === "pending" ? "미완료 구매자가 없습니다. 모두 픽업 완료!" : "조건에 맞는 구매자별 통합 픽업 상품이 없습니다."}</div>`
+        : `<div class="cv-buyer-list">${visibleGroups
             .map((g) => {
               const previewThumbs = g.items
                 .slice(0, 3)
@@ -941,6 +944,10 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
     container.innerHTML = `
       <div class="cv-wrap">
         <div class="cv-toolbar">
+          <div class="store-tabs" aria-label="완료 필터">
+            <button type="button" class="store-tab ${state.statusFilter === "all" ? "active" : ""}" data-cv-status="all">전체 (${groups.length})</button>
+            <button type="button" class="store-tab ${state.statusFilter === "pending" ? "active" : ""}" data-cv-status="pending">미완료 (${groups.filter((g) => !g.all_done).length})</button>
+          </div>
           <select id="cvPeriodSelect" class="select" style="width:auto;min-width:96px;">
             <option value="today" ${state.period === "today" ? "selected" : ""}>오늘</option>
             <option value="3d" ${state.period === "3d" ? "selected" : ""}>최근 3일</option>
@@ -998,9 +1005,8 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
         }),
       });
       client.invalidateCache("/api/consolidated/");
-      if (sourceStore === "damine") {
-        client.invalidateCache("/api/stores/damine/pickup");
-      }
+      client.invalidateCache("/api/stores/damine/pickup");
+      client.invalidateCache("/api/stores/ninety_nine/pickup");
       await load({ force: true });
       if (typeof showToast === "function") {
         showToast(nextPicked ? "픽업 완료 처리되었습니다." : "픽업 완료가 취소되었습니다.");
@@ -1017,6 +1023,13 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
   }
 
   function bindEvents() {
+    container.querySelectorAll("[data-cv-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.statusFilter = btn.dataset.cvStatus === "pending" ? "pending" : "all";
+        render();
+      });
+    });
+
     const periodEl = container.querySelector("#cvPeriodSelect");
     if (periodEl) {
       periodEl.addEventListener("change", () => {

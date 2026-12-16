@@ -1729,3 +1729,16 @@ a,
     gap: 8px;
   }
 }
+/* === v3 Pickup & Admin Shared Mobile HUD Fix (v302) === */
+@media (max-width: 639px) {
+  .hud-bar #notifOpenBtn {
+    width: auto !important;
+    min-width: 28px;
+    padding: 0 7px !important;
+    gap: 4px;
+  }
+  .sub-header {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+}

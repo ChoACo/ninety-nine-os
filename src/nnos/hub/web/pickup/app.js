@@ -115,6 +115,24 @@ function storeLabel(id) {
   return STORE_LABELS[id] || id;
 }
 
+function channelMeta(code) {
+  const c = String(code || "band").toLowerCase();
+  if (c === "bunjang") return { icon: "⚡", label: "번장", full: "번개장터", cls: "warn" };
+  if (c === "karrot") return { icon: "🥕", label: "당근", full: "당근마켓", cls: "warn" };
+  if (c === "offline") return { icon: "🏪", label: "매장", full: "매장 판매", cls: "ok" };
+  if (c === "direct") return { icon: "🤝", label: "직거래", full: "직거래", cls: "ok" };
+  if (c === "all") return { icon: "📦", label: "전체", full: "전체 채널", cls: "sky" };
+  return { icon: "📢", label: "밴드", full: "네이버밴드", cls: "emerald" };
+}
+
+function updateScopeKpi() {
+  const el = document.getElementById("kpiScope");
+  if (!el) return;
+  const sName = state.activeStore ? storeLabel(state.activeStore) : "전체 매장";
+  const ch = channelMeta(state.channel);
+  el.textContent = `${sName} · ${ch.label}`;
+}
+
 function buyerLabel(it) {
   return String(it?.buyer_nickname || it?.buyer_name || "").trim() || "구매자 미상";
 }
@@ -261,6 +279,7 @@ function renderStoreTabs() {
     btn.addEventListener("click", () => {
       state.activeStore = btn.dataset.store;
       renderStoreTabs();
+      updateScopeKpi();
       void loadPickup();
     });
   });
@@ -322,7 +341,8 @@ function openItemDetailSheet(item) {
   const picked = Boolean(item.picked_up);
   const buyer = buyerLabel(item);
   const chCode = item.channel_code || state.channel;
-  const chLabel = chCode === "bunjang" ? "번개장터" : chCode === "karrot" ? "당근마켓" : "네이버밴드";
+  const chInfo = channelMeta(chCode);
+  const chLabel = `${chInfo.icon} ${chInfo.full}`;
   const galleryHtml = origUrls.length
     ? `<div class="pickup-gallery-strip">${origUrls
         .map(
@@ -402,6 +422,10 @@ function buildCompactCardHtml(it, idx) {
           data-next="${picked ? "0" : "1"}">
           ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
         </button>
+        ${(() => {
+          const cm = channelMeta(it.channel_code || state.channel);
+          return `<span class="chip ${cm.cls}">${cm.icon} ${escapeHtml(cm.label)}</span>`;
+        })()}
         ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
       </div>
     </div>
@@ -450,6 +474,10 @@ function buildLargeCardHtml(it, idx) {
         <strong style="font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong>
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+        ${(() => {
+          const cm = channelMeta(it.channel_code || state.channel);
+          return `<span class="chip ${cm.cls}">${cm.icon} ${escapeHtml(cm.label)}</span>`;
+        })()}
         ${it.brand ? `<span class="chip">${escapeHtml(it.brand)}</span>` : ""}
         ${it.size ? `<span class="chip">${escapeHtml(it.size)}</span>` : ""}
         ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
@@ -850,8 +878,27 @@ function renderList({ celebrate = false } = {}) {
     return hay.includes(q);
   });
 
+  const batchBtn = document.getElementById("batchCompleteBtn");
+  const visiblePending = visible.filter((it) => !it.picked_up);
+  if (batchBtn) {
+    if (state.statusFilter === "pending" && visiblePending.length >= 2) {
+      batchBtn.style.display = "inline-flex";
+      batchBtn.textContent = `✓ ${visiblePending.length}건 일괄 완료`;
+      batchBtn.onclick = () => {
+        if (!window.confirm(`현재 화면의 미픽업 ${visiblePending.length}건을 모두 픽업 완료 처리할까요?`)) {
+          return;
+        }
+        void batchTogglePickup(visiblePending, true);
+      };
+    } else {
+      batchBtn.style.display = "none";
+      batchBtn.onclick = null;
+    }
+  }
+
   if (!visible.length) {
-    pickupListEl.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;color:rgb(var(--theme-muted));padding:28px;">조건에 맞는 상품이 없습니다.</div>`;
+    const cm = channelMeta(state.channel);
+    pickupListEl.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;color:rgb(var(--theme-muted));padding:28px;">선택한 조건(${escapeHtml(cm.full)})에 맞는 상품이 없습니다.</div>`;
     return;
   }
 
@@ -909,6 +956,8 @@ async function batchTogglePickup(itemsList, picked_up) {
       queued += 1;
     }
   }
+  client.invalidateCache(`/api/stores/${encodeURIComponent(storeId)}`);
+  client.invalidateCache("/api/consolidated/");
   showToast(
     toastHost,
     queued > 0
@@ -943,6 +992,8 @@ async function togglePickup(channel_code, item_key, picked_up) {
       method: "POST",
       body: JSON.stringify({ channel_code, item_key, picked_up }),
     });
+    client.invalidateCache(`/api/stores/${encodeURIComponent(storeId)}`);
+    client.invalidateCache("/api/consolidated/");
     showToast(toastHost, picked_up ? "픽업 완료! (+1)" : "픽업 대기로 되돌렸습니다.", {
       kind: picked_up ? "success" : "info",
       durationMs: 3500,
@@ -1245,7 +1296,7 @@ async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (consolidatedHostEl) consolidatedHostEl.style.display = "";
     if (!consolidatedCtrl && consolidatedHostEl) {
-      const mod = await import("/shared/consolidated_view.js?v=167");
+      const mod = await import("/shared/consolidated_view.js?v=302");
       consolidatedCtrl = mod.createConsolidatedBuyerView({
         container: consolidatedHostEl,
         client,
@@ -1340,7 +1391,7 @@ async function bootstrap() {
         ? "전체 매장"
         : storeLabel(state.stores[0]);
     hud.setRoleBadge(me.label || `${scopeText} 픽업`, "pickup");
-    document.getElementById("kpiScope").textContent = scopeText;
+    updateScopeKpi();
     authOverlay.classList.remove("open");
     state.whoami = me;
     mountConsolidatedSessionIfAllowed(me);
@@ -1397,6 +1448,7 @@ document.querySelectorAll("[data-ch]").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.channel = btn.dataset.ch;
     document.querySelectorAll("[data-ch]").forEach((b) => b.classList.toggle("active", b === btn));
+    updateScopeKpi();
     haptic(14);
     void loadPickup();
   });

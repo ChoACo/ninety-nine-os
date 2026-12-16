@@ -269,16 +269,18 @@ def pwa_pickup_sold(
     request: Request,
     channel: str = Query(default="band"),
     period: str = Query(default="7d"),
+    date: str = Query(default=""),
     target_date: str = Query(default=""),
 ) -> dict[str, Any]:
     d = _require_daemon(request)
+    eff_date = date or target_date
     return dict(
         _call_daemon(
             d.get_pickup_sold,
             store_id,
             channel=channel,
             period=period,
-            target_date=target_date,
+            target_date=eff_date,
         )
     )
 

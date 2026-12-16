@@ -11,7 +11,7 @@
   <link rel="icon" href="/icons/pickup-192.png" type="image/png" />
   <link rel="apple-touch-icon" href="/icons/pickup-192.png" />
   <link rel="stylesheet" href="/shared/tokens.css" />
-  <link rel="stylesheet" href="/shared/layout.css?v=167" />
+  <link rel="stylesheet" href="/shared/layout.css?v=302" />
 </head>
 <body>
   <aside class="hud-bar theme-invariant-dark" aria-label="매장 픽업 상단 바">
@@ -81,7 +81,10 @@
               <span id="pickupProgressLabel">진행률 0% (0 / 0)</span>
               <span id="comboBadge" class="combo-badge" style="display:none;">🔥 2연속!</span>
             </div>
-            <span id="pickupAmountSummary" class="pickup-amount-meta">대기 0원 · 완료 0원</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span id="pickupAmountSummary" class="pickup-amount-meta">대기 0원 · 완료 0원</span>
+              <button type="button" id="batchCompleteBtn" class="btn btn-emerald" style="display:none;height:26px;padding:0 10px;font-size:11px;">✓ 일괄 완료</button>
+            </div>
           </div>
           <div class="pickup-progress-track">
             <div id="pickupProgressFill" class="pickup-progress-fill animated-stripe" style="width:0%;"></div>
@@ -114,6 +117,6 @@
 
   <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
-  <script type="module" src="/pickup/app.js?v=201"></script>
+  <script type="module" src="/pickup/app.js?v=302"></script>
 </body>
 </html>
