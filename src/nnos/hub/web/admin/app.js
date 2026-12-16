@@ -178,15 +178,18 @@ function switchTab(tab) {
 
 function formatLiveSourceBadge(source) {
   const s = String(source || "hub");
-  if (s === "main_pc") return { label: "메인 PC", color: "#34d399", bg: "rgba(16,185,129,0.14)" };
-  if (s === "media") return { label: "사진", color: "#38bdf8", bg: "rgba(56,189,248,0.14)" };
+  if (s === "main_pc" || s === "ingest") return { label: "메인PC 업로드", color: "#34d399", bg: "rgba(16,185,129,0.14)" };
+  if (s === "media") return { label: "미디어", color: "#38bdf8", bg: "rgba(56,189,248,0.14)" };
   if (s === "band") return { label: "밴드", color: "#fbbf24", bg: "rgba(251,191,36,0.14)" };
-  if (s === "clockwork") return { label: "톱니바퀴", color: "#a78bfa", bg: "rgba(167,139,250,0.14)" };
-  return { label: "서버 허브", color: "#cbd5e1", bg: "rgba(148,163,184,0.14)" };
+  if (s === "bunjang") return { label: "번개장터", color: "#f97316", bg: "rgba(249,115,22,0.14)" };
+  if (s === "clockwork") return { label: "자율 엔진", color: "#a78bfa", bg: "rgba(167,139,250,0.14)" };
+  if (s === "job" || s === "scheduler") return { label: "v3 작업", color: "#60a5fa", bg: "rgba(96,165,250,0.14)" };
+  return { label: "v3 서버", color: "#cbd5e1", bg: "rgba(148,163,184,0.14)" };
 }
 
 function renderLiveOpsCardHtml(live) {
   const ws = live?.workstation || {};
+  const v3 = live?.v3_server || {};
   const ch = live?.channels || {};
   const bj = ch.bunjang || {};
   const bandAccounts = Array.isArray(ch.band_accounts) ? ch.band_accounts : [];
@@ -194,35 +197,34 @@ function renderLiveOpsCardHtml(live) {
   const jobs = live?.active_jobs || {};
   const feed = Array.isArray(live?.live_feed) ? live.live_feed : [];
 
-  const wsConnected = Boolean(ws.connected);
-  const wsDotColor = wsConnected ? "#10b981" : "#94a3b8";
-  const wsBg = wsConnected ? "rgba(16,185,129,0.12)" : "rgba(148,163,184,0.10)";
-  const wsSecText = ws.seconds_ago != null ? `${Math.round(ws.seconds_ago)}초 전` : "수신 이력 없음";
+  const upSec = Number(v3.uptime_sec || 0);
+  const upText = upSec > 0 ? `${Math.floor(upSec / 3600)}시간 ${Math.floor((upSec % 3600) / 60)}분` : "24/7 가동 중";
+  const ingestCount = Number(v3.ingest_count ?? ws.total_media_uploads ?? 0);
+  const ingestText =
+    ws.seconds_ago != null
+      ? `최근 업로드 ${Math.round(ws.seconds_ago)}초 전 · 누적 ${ingestCount}건`
+      : ingestCount > 0
+        ? `누적 단방향 업로드 ${ingestCount}건`
+        : "대기 중 · 메인 PC 작업 시 자동 단방향 수신";
 
-  const srcMode = String(mp.source_mode || "standby");
-  const isFetching = Number(mp.active_fetches || 0) > 0 || srcMode === "fetching";
-  const mpBadgeColor = isFetching
-    ? "#f59e0b"
-    : srcMode.startsWith("main_pc")
-      ? "#10b981"
-      : srcMode.startsWith("hub")
-        ? "#38bdf8"
-        : "#94a3b8";
-  const mpBadgeBg = isFetching
-    ? "rgba(245,158,11,0.15)"
-    : srcMode.startsWith("main_pc")
-      ? "rgba(16,185,129,0.14)"
-      : srcMode.startsWith("hub")
-        ? "rgba(56,189,248,0.14)"
-        : "rgba(148,163,184,0.12)";
-  const mpIcon = isFetching ? "⏳" : srcMode.startsWith("main_pc") ? "💻" : srcMode.startsWith("hub") ? "🌐" : "🖼️";
+  const isFetching = Number(mp.active_fetches || 0) > 0 || String(mp.source_mode || "") === "fetching";
+  const mpBadgeColor = isFetching ? "#f59e0b" : "#38bdf8";
+  const mpBadgeBg = isFetching ? "rgba(245,158,11,0.15)" : "rgba(56,189,248,0.14)";
+  const mpIcon = isFetching ? "⏳" : "🖼️";
+  const rawMpLabel = String(mp.source_label || "");
+  const mpLabel =
+    !rawMpLabel || rawMpLabel.includes("메인 PC")
+      ? isFetching
+        ? "서버 미디어 수집 중..."
+        : "서버 직접 서빙 (로컬 미디어 → 밴드 원격 폴백)"
+      : rawMpLabel;
 
   const cwJob = jobs.clockwork || {};
   const scanJob = jobs.band_scan || {};
   const rotJob = jobs.rotation || {};
   const activeJobPills = [];
   if (Number(mp.active_fetches || 0) > 0) {
-    activeJobPills.push(`⏳ 사진 불러오는 중 ${mp.active_fetches}건`);
+    activeJobPills.push(`⏳ 사진 수집 중 ${mp.active_fetches}건`);
   }
   if (String(scanJob.status || "").toUpperCase() === "RUNNING") {
     activeJobPills.push(`🔍 밴드 스캔 ${scanJob.progress_pct || 0}% · ${scanJob.message || ""}`);
@@ -231,15 +233,18 @@ function renderLiveOpsCardHtml(live) {
     activeJobPills.push(`🔄 로테이션 발행 ${rotJob.progress_pct || 0}%`);
   }
   if (String(cwJob.state || "").toUpperCase() === "RUNNING") {
-    activeJobPills.push(`⚙️ 자율 톱니바퀴 · ${cwJob.active_label || "실행 중"}`);
+    activeJobPills.push(`⚙️ 자율 엔진 · ${cwJob.active_label || "실행 중"}`);
+  }
+  if (Number(v3.running_jobs || 0) > 0) {
+    activeJobPills.push(`⚡ v3 작업 큐 실행 중 (${v3.running_jobs}건)`);
   }
 
   return `
     <div class="card-title" style="gap:8px;flex-wrap:wrap;">
-      <span style="display:inline-flex;align-items:center;gap:8px;">
-        <span>📡 실시간 OS · 채널링 · 사진 파이프라인 현황판</span>
-        <span style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:${wsBg};color:${wsDotColor};border:1px solid ${wsDotColor}44;">
-          ${wsConnected ? "●" : "○"} ${escapeHtml(ws.mode_label || "서버 단독 가동 중")}${ws.seconds_ago != null ? ` (${escapeHtml(wsSecText)})` : ""}
+      <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span>📡 v3 서버 운영 · 채널링 · 미디어 현황판</span>
+        <span style="font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:rgba(16,185,129,0.14);color:#34d399;border:1px solid rgba(16,185,129,0.35);">
+          ● v3 서버 단독 원본 (${escapeHtml(upText)})
         </span>
       </span>
       <div style="display:flex;align-items:center;gap:8px;">
@@ -250,14 +255,14 @@ function renderLiveOpsCardHtml(live) {
 
     <div class="live-ops-grid" style="margin-bottom:14px;">
       <div class="live-ops-step">
-        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">1. 메인 PC OS ↔ 서버 허브 연결</div>
-        <div style="font-size:13px;font-weight:700;color:${wsDotColor};">
-          ${wsConnected ? "🟢 메인 PC 연결됨" : "⚪ 메인 PC 오프라인 (서버 단독)"}
+        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">1. v3 서버 엔진 &amp; 단방향 업로드</div>
+        <div style="font-size:13px;font-weight:700;color:#34d399;">
+          🟢 서버 PC 단일 원본 (SQLite WAL)
         </div>
         <div style="font-size:11px;color:rgb(var(--theme-muted));">
-          최근 신호: ${escapeHtml(wsSecText)} · 누적 동기화 ${Number(ws.total_sync_calls || 0)}회 · 사진 업로드 ${Number(ws.total_media_uploads || 0)}장
+          가동 ${escapeHtml(upText)} · ${escapeHtml(ingestText)}
         </div>
-        ${ws.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근 작업: ${escapeHtml(ws.last_detail)}</div>` : ""}
+        ${ws.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근 수신: ${escapeHtml(ws.last_detail)}</div>` : ""}
       </div>
 
       <div class="live-ops-step">
@@ -280,17 +285,17 @@ function renderLiveOpsCardHtml(live) {
       </div>
 
       <div class="live-ops-step">
-        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">3. 사진 공급 경로 &amp; 수집 현황</div>
+        <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">3. v3 서버 미디어 &amp; 캐시 현황</div>
         <div>
           <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;padding:3px 9px;border-radius:8px;background:${mpBadgeBg};color:${mpBadgeColor};">
-            ${mpIcon} ${escapeHtml(mp.source_label || "대기 중")}
+            ${mpIcon} ${escapeHtml(mpLabel)}
           </span>
         </div>
         <div style="font-size:11px;color:rgb(var(--theme-muted));">
-          메인PC 원본함 <strong>${Number(mp.main_pc_vault_files || 0)}</strong>장 · 서버자체 캐시 <strong>${Number(mp.hub_fetched_files || 0)}</strong>장
+          서버 로컬 미디어 <strong>${Number(mp.main_pc_vault_files || 0)}</strong>장 · 원격 캐시 <strong>${Number(mp.hub_fetched_files || 0)}</strong>장
         </div>
         <div style="font-size:11px;color:rgb(var(--theme-muted));">
-          메인PC 서빙 ${Number(mp.main_pc_served || 0)} · 서버자체 서빙 ${Number(mp.hub_fetched_served || 0)} (신규수집 ${Number(mp.hub_downloaded || 0)}) · 미확보 ${Number(mp.missing_count || 0)}
+          로컬 서빙 ${Number(mp.main_pc_served || 0)} · 원격 폴백 ${Number(mp.hub_fetched_served || 0)} (신규수집 ${Number(mp.hub_downloaded || 0)}) · 미확보 ${Number(mp.missing_count || 0)}
         </div>
         ${mp.last_detail ? `<div style="font-size:11px;color:rgb(var(--theme-fg));opacity:0.88;">최근: ${escapeHtml(mp.last_detail)} ${mp.last_at ? `(${escapeHtml(mp.last_at)})` : ""}</div>` : ""}
       </div>
@@ -310,7 +315,7 @@ function renderLiveOpsCardHtml(live) {
     </div>
 
     <div style="border-top:1px solid rgb(var(--theme-line));padding-top:8px;">
-      <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));margin-bottom:6px;">실시간 OS · 서버 작업 로그</div>
+      <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));margin-bottom:6px;">v3 최근 서버 작업 로그</div>
       <div style="display:flex;flex-direction:column;gap:5px;max-height:165px;overflow-y:auto;">
         ${
           feed.length
@@ -327,7 +332,7 @@ function renderLiveOpsCardHtml(live) {
                   </div>`;
                 })
                 .join("")
-            : `<div style="font-size:12px;color:rgb(var(--theme-muted));">아직 기록된 실시간 OS/사진 작업이 없습니다. 사진 조회나 메인 PC 동기화가 일어나면 즉시 표시됩니다.</div>`
+            : `<div style="font-size:12px;color:rgb(var(--theme-muted));">아직 기록된 서버 작업이 없습니다. 밴드 스캔, 번장 동기화, 사진 조회가 일어나면 즉시 표시됩니다.</div>`
         }
       </div>
     </div>
@@ -702,6 +707,7 @@ async function renderBandView(signal) {
             (a) => `<span class="chip ${a.connected ? "emerald" : "rose"}">${escapeHtml(a.label)}: ${escapeHtml(a.status)}</span>`,
           )
           .join("")}
+        <span class="chip sky">v3 규칙: @멘션 댓글 절대 낙찰 · 다미네 외 전원 고객</span>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
         <div class="store-tabs">
@@ -714,7 +720,7 @@ async function renderBandView(signal) {
       <div class="admin-item-grid">
         ${
           list
-            .slice(0, 40)
+            .slice(0, 80)
             .map((p, idx) => {
               const thumb = photoThumbUrl(p, client);
               const priceVal =
@@ -751,10 +757,19 @@ async function renderBandView(signal) {
       void renderBandView();
     });
   });
-  document.getElementById("bandSearchInput")?.addEventListener("change", (e) => {
-    state.bandQuery = e.target.value;
-    void renderBandView();
-  });
+  const bandSearchEl = document.getElementById("bandSearchInput");
+  if (bandSearchEl) {
+    let bandSearchTimer = null;
+    bandSearchEl.addEventListener("input", (e) => {
+      state.bandQuery = e.target.value;
+      clearTimeout(bandSearchTimer);
+      bandSearchTimer = setTimeout(() => void renderBandView(), 220);
+    });
+    bandSearchEl.addEventListener("change", (e) => {
+      state.bandQuery = e.target.value;
+      void renderBandView();
+    });
+  }
   host.querySelectorAll(".band-photo-btn").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -775,7 +790,7 @@ async function renderBandView(signal) {
         method: "POST",
         body: JSON.stringify({ mode, days }),
       });
-      updateLiveBandJob(res || { status: "RUNNING", progress_pct: 5, message: `밴드 ${days}일 스캔 시작...` });
+      updateLiveBandJob(res?.job || res || { status: "RUNNING", progress_pct: 5, message: `밴드 ${days}일 스캔 시작...` });
       hud.setJob(`밴드 ${days}일 스캔 진행 중...`);
       showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
     } catch (err) {
@@ -946,10 +961,19 @@ async function renderRotationView(signal) {
 
   syncRotSelUi();
 
-  document.getElementById("rotSearchInput")?.addEventListener("change", (e) => {
-    state.rotQuery = e.target.value;
-    void renderRotationView();
-  });
+  const rotSearchEl = document.getElementById("rotSearchInput");
+  if (rotSearchEl) {
+    let rotSearchTimer = null;
+    rotSearchEl.addEventListener("input", (e) => {
+      state.rotQuery = e.target.value;
+      clearTimeout(rotSearchTimer);
+      rotSearchTimer = setTimeout(() => void renderRotationView(), 240);
+    });
+    rotSearchEl.addEventListener("change", (e) => {
+      state.rotQuery = e.target.value;
+      void renderRotationView();
+    });
+  }
   host.querySelectorAll("[data-pband]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.rotPriceBand = btn.dataset.pband;
@@ -1009,24 +1033,31 @@ async function renderRotationView(signal) {
   document.getElementById("rotPublishBtn")?.addEventListener("click", async () => {
     const skuIds = Array.from(state.rotSelected);
     if (!skuIds.length) return;
-    const rawPrice = Number(document.getElementById("rotStartPrice")?.value || 0);
-    const body = {
-      sku_ids: skuIds,
-      schedule_date: document.getElementById("rotDate").value,
-      start_time: document.getElementById("rotTime").value,
-      interval_minutes: Math.max(10, Number(document.getElementById("rotInterval").value || 10)),
-      account_mode: document.getElementById("rotAccount").value,
-    };
-    if (rawPrice >= 1000) body.start_price_krw = rawPrice;
-    const res = await client.apiFetch(`/api/stores/${sid}/rotation/publish/start`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    updateLiveRotJob(res || { status: "RUNNING", requested_count: skuIds.length, completed_count: 0 });
-    hud.setJob(`로테이션 예약 발행 시작 (${skuIds.length}건)...`);
-    showToast(toastHost, `${skuIds.length}건 밴드 예약 발행을 시작했습니다.`);
-    state.rotSelected.clear();
-    void renderRotationView();
+    const btn = document.getElementById("rotPublishBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const rawPrice = Number(document.getElementById("rotStartPrice")?.value || 0);
+      const body = {
+        sku_ids: skuIds,
+        schedule_date: document.getElementById("rotDate").value,
+        start_time: document.getElementById("rotTime").value,
+        interval_minutes: Math.max(10, Number(document.getElementById("rotInterval").value || 10)),
+        account_mode: document.getElementById("rotAccount").value,
+      };
+      if (rawPrice >= 1000) body.start_price_krw = rawPrice;
+      const res = await client.apiFetch(`/api/stores/${sid}/rotation/publish/start`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      updateLiveRotJob(res?.job || res || { status: "RUNNING", requested_count: skuIds.length, completed_count: 0 });
+      hud.setJob(`로테이션 예약 발행 시작 (${skuIds.length}건)...`);
+      showToast(toastHost, `${skuIds.length}건 밴드 예약 발행을 시작했습니다.`, { kind: "success" });
+      state.rotSelected.clear();
+      void renderRotationView();
+    } catch (err) {
+      showToast(toastHost, `예약 발행 실패: ${err?.message || err}`, { kind: "error", durationMs: 4500 });
+      if (btn) btn.disabled = false;
+    }
   });
 }
 
@@ -1187,9 +1218,12 @@ async function renderSystemView(signal) {
       </div>
 
       <div class="card" style="display:flex;flex-direction:column;gap:12px;">
-        <div class="card-title" style="margin-bottom:0;"><span>🖥 24시간 허브 서버 제어 & 로그</span></div>
+        <div class="card-title" style="margin-bottom:0;">
+          <span>🖥 v3 서버 제어 &amp; 로그</span>
+          <span class="chip sky">Server-First v3</span>
+        </div>
         <div style="font-size:12px;color:rgb(var(--theme-muted));">
-          가동 스토어: ${escapeHtml((diag.stores || state.stores).join(", "))} · 현재 선택: <strong>${escapeHtml(storeLabel(state.activeStore))}</strong>
+          가동 스토어: ${escapeHtml((diag.stores || state.stores).map(storeLabel).join(", "))} · 현재 선택: <strong>${escapeHtml(storeLabel(state.activeStore))}</strong>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn btn-primary" id="hubBandScanQuickBtn">🔍 밴드 3일 증분 스캔</button>
@@ -1200,7 +1234,8 @@ async function renderSystemView(signal) {
           <button type="button" class="btn" id="hubBackupBtn">💾 지금 DB 백업</button>
           <button type="button" class="btn" id="hubChromeBtn">🧹 크롬 정리</button>
           <button type="button" class="btn" id="hubLogsBtn">📄 실시간 로그 보기</button>
-          <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 원격 업데이트</button>
+          <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 원격 업데이트 (v3)</button>
+          <button type="button" class="btn" id="hubRestartBtn">🔄 서버 재기동</button>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
           <button type="button" class="btn" id="hubStorageCleanupBtn">🧹 캐시·디스크 정리</button>
@@ -1211,7 +1246,7 @@ async function renderSystemView(signal) {
         </div>
         <div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong>🤖 AI 토큰 · 비용 일일 추적 (전체 스토어)</strong>
+            <strong>🤖 서버 AI 토큰 · 비용 일일 추적 (전체 스토어)</strong>
             <span class="chip sky">캐시 ${Number(aiCache.vision_cache_entries || 0) + Number(aiCache.response_cache_entries || 0)}건</span>
           </div>
           <div style="font-size:12px;color:rgb(var(--theme-fg));">
@@ -1236,7 +1271,8 @@ async function renderSystemView(signal) {
       method: "POST",
       body: JSON.stringify({ label, role: "pickup", store_scope }),
     });
-    showToast(toastHost, "새 매장 픽업 토큰을 발급했습니다.");
+    showToast(toastHost, "새 매장 픽업 토큰을 발급했습니다.", { kind: "success" });
+    client.invalidateCache("/api/hub/tokens");
     void renderSystemView();
   });
 
@@ -1331,7 +1367,8 @@ async function renderSystemView(signal) {
         method: "POST",
         body: JSON.stringify({}),
       });
-      showToast(toastHost, "토큰을 재발급했습니다.");
+      showToast(toastHost, "토큰을 재발급했습니다.", { kind: "success" });
+      client.invalidateCache("/api/hub/tokens");
       void renderSystemView();
     });
   });
@@ -1341,7 +1378,8 @@ async function renderSystemView(signal) {
         method: "POST",
         body: JSON.stringify({}),
       });
-      showToast(toastHost, "토큰을 즉시 폐기했습니다.");
+      showToast(toastHost, "토큰을 즉시 폐기했습니다.", { kind: "warning" });
+      client.invalidateCache("/api/hub/tokens");
       void renderSystemView();
     });
   });
@@ -1394,8 +1432,18 @@ async function renderSystemView(signal) {
   });
 
   document.getElementById("hubBackupBtn")?.addEventListener("click", async () => {
-    await client.apiFetch("/api/hub/backup/run", { method: "POST", body: JSON.stringify({}) });
-    showToast(toastHost, "SQLite 백업을 완료했습니다.");
+    const btn = document.getElementById("hubBackupBtn");
+    if (btn) btn.disabled = true;
+    try {
+      await client.apiFetch("/api/hub/backup/run", { method: "POST", body: JSON.stringify({}) });
+      showToast(toastHost, "SQLite 백업을 완료했습니다.", { kind: "success" });
+      client.invalidateCache("/api/hub/diagnostics");
+      void renderSystemView();
+    } catch (err) {
+      showToast(toastHost, `백업 실패: ${err.message}`, { kind: "error", durationMs: 4500 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
   document.getElementById("hubStorageCleanupBtn")?.addEventListener("click", async () => {
     const btn = document.getElementById("hubStorageCleanupBtn");
@@ -1431,13 +1479,28 @@ async function renderSystemView(signal) {
     pre.textContent = (res.lines || []).join("\n") || "로그가 비어 있습니다.";
     pre.scrollTop = pre.scrollHeight;
   });
-  document.getElementById("hubUpdateBtn")?.addEventListener("click", async () => {
-    const res = await client.apiFetch("/api/hub/self-update", {
-      method: "POST",
-      body: JSON.stringify({}),
-    });
-    showToast(toastHost, res.updated ? "업데이트 완료, 5초 후 재기동됩니다." : "이미 최신 버전입니다.");
-  });
+  const runSelfUpdate = async (forceRestart) => {
+    const btn = document.getElementById(forceRestart ? "hubRestartBtn" : "hubUpdateBtn");
+    if (forceRestart && !window.confirm("v3 서버를 원격으로 재기동할까요? (약 5초간 연결이 끊깁니다)")) {
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/hub/self-update", {
+        method: "POST",
+        body: JSON.stringify({ branch: "v3", force_restart: forceRestart }),
+      });
+      const rev = res.before && res.after ? ` (${res.before} → ${res.after})` : "";
+      const msg = res.message || (res.restarting ? `재기동 예약됨${rev}` : `이미 최신 버전입니다${rev}`);
+      showToast(toastHost, msg, { kind: "success", durationMs: 5000 });
+    } catch (err) {
+      showToast(toastHost, `원격 작업 실패: ${err.message}`, { kind: "error", durationMs: 5000 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+  document.getElementById("hubUpdateBtn")?.addEventListener("click", () => void runSelfUpdate(false));
+  document.getElementById("hubRestartBtn")?.addEventListener("click", () => void runSelfUpdate(true));
 }
 
 function scheduleSseRefresh(delayMs = 450) {
@@ -1699,13 +1762,15 @@ async function renderInventoryView(signal) {
               ? "⚡ 번장 판매중"
               : "📦 보관중";
           const priceLabel = formatKrw(isSold && it.sold_price_krw > 0 ? it.sold_price_krw : it.price_krw);
-          const thumb = it.thumbnail_url
-            ? `<img src="${escapeHtml(client.authedUrl(it.thumbnail_url))}" alt="" loading="lazy" style="width:60px;height:60px;object-fit:cover;border-radius:10px;background:var(--bg-soft);" />`
-            : `<div style="width:60px;height:60px;border-radius:10px;background:var(--bg-soft);display:flex;align-items:center;justify-content:center;font-size:20px;">👕</div>`;
+          const thumbUrl = it.thumbnail_url ? client.authedUrl(it.thumbnail_url) : "";
+          const thumb = thumbUrl
+            ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:60px;height:60px;object-fit:cover;border-radius:10px;background:rgb(var(--theme-surface));" /></button>`
+            : `<div style="width:60px;height:60px;border-radius:10px;background:rgb(var(--theme-surface));display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;">👕</div>`;
           const actionsHtml = isSold
-            ? `<span class="badge" style="background:rgba(16,185,129,.14);color:#10b981;">${escapeHtml(chBadge)}</span>`
+            ? `<span class="chip ok">${escapeHtml(chBadge)}</span>`
             : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm btn-primary inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="karrot" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🥕 당근 판매완료</button>
+                <button type="button" class="btn btn-sm btn-primary inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="karrot" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🥕 당근</button>
+                <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="offline" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🏪 매장</button>
                 <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="direct" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🤝 직거래</button>
               </div>`;
           return `
@@ -1714,22 +1779,22 @@ async function renderInventoryView(signal) {
                 ${thumb}
                 <div style="min-width:0;">
                   <div style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.title)}</div>
-                  <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                  <div style="font-size:12px;color:rgb(var(--theme-muted));margin-top:2px;">
                     ${escapeHtml(it.sku_code || it.sku_id)} · ${escapeHtml(it.brand || "-")} · ${escapeHtml(it.size || "Free")} · <strong>${priceLabel}</strong>
                   </div>
-                  <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escapeHtml(chBadge)}</div>
+                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">${escapeHtml(chBadge)}</div>
                 </div>
               </div>
               <div>${actionsHtml}</div>
             </div>`;
         })
         .join("")
-    : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted);">조건에 맞는 재고 상품이 없습니다.</div>`;
+    : `<div class="card" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 재고 상품이 없습니다.</div>`;
 
   host.innerHTML = `
     <div class="grid-kpi" style="margin-bottom:12px;">
-      <div class="kpi-tile"><div class="kpi-label">서버 통합재고</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">메인 PC 꺼져도 24시간 관리</div></div>
-      <div class="kpi-tile"><div class="kpi-label">판매중/보관</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">즉시 판매완료 가능</div></div>
+      <div class="kpi-tile"><div class="kpi-label">v3 서버 통합재고</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">서버 PC 단일 원본 (SSOT)</div></div>
+      <div class="kpi-tile"><div class="kpi-label">판매중 / 보관</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">당근 · 매장 · 직거래 즉시 확정</div></div>
       <div class="kpi-tile"><div class="kpi-label">판매완료</div><div class="kpi-val" style="color:var(--accent-emerald);">${counts.sold || 0}</div><div class="kpi-meta">당근 ${counts.karrot_sold || 0}건 포함</div></div>
     </div>
     <div class="card" style="padding:12px;margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -1752,6 +1817,12 @@ async function renderInventoryView(signal) {
       timer = setTimeout(() => void refreshActiveTab({ force: true }), 260);
     });
   }
+  host.querySelectorAll(".inv-photo-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const u = btn.dataset.url || "";
+      if (u) lightbox.open([u], btn.dataset.title || "재고 사진", 0);
+    });
+  });
   host.querySelectorAll(".inv-filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       invStateFilter = btn.dataset.st || "ACTIVE";
@@ -1764,7 +1835,7 @@ async function renderInventoryView(signal) {
       const ch = btn.dataset.ch || "karrot";
       const defPrice = Number(btn.dataset.price || 0);
       const title = btn.dataset.title || skuId;
-      const chName = ch === "karrot" ? "🥕 당근마켓" : "🤝 직거래";
+      const chName = ch === "karrot" ? "🥕 당근마켓" : ch === "offline" ? "🏪 매장 판매" : "🤝 직거래";
       const rawPrice = window.prompt(
         `[${title}]\n${chName} 판매완료 금액(원)을 입력하세요 (번장 자동 숨김):`,
         String(defPrice > 0 ? defPrice : "")
@@ -1787,6 +1858,7 @@ async function renderInventoryView(signal) {
           }),
         });
         showToast(toastHost, `${chName} 판매완료 반영됨 (${formatKrw(parsed)})`, "success");
+        client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
         void refreshActiveTab({ force: true });
       } catch (err) {
         showToast(toastHost, `판매완료 실패: ${err.message || err}`, "error");

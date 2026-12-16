@@ -738,3 +738,23 @@ body.surface-admin .bottom-nav .nav-item.active {
   background: rgba(16, 185, 129, 0.14);
   color: var(--accent-emerald);
 }
+/* === v3 Admin Overhaul: Mobile HUD Overlap Fix & Clean Badges === */
+@media (max-width: 639px) {
+  .hud-bar {
+    gap: 6px;
+  }
+  .hud-group.hud-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .hud-bar #notifOpenBtn {
+    width: auto !important;
+    min-width: 28px;
+    padding: 0 7px !important;
+    gap: 4px;
+  }
+  .hud-bar .hud-countdown {
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
+}
