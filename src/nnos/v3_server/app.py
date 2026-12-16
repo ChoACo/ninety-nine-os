@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -43,10 +45,28 @@ def _resolve_master_data_dir(settings: ServerSettings) -> Path:
     return settings.state_dir
 
 
+def _has_saved_tokens(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return bool(raw.get("tokens")) if isinstance(raw, dict) else False
+    except Exception:
+        return False
+
+
 def _resolve_token_storage_path(settings: ServerSettings, master_dir: Path) -> Path:
-    legacy_tokens = master_dir / "hub_tokens.json"
-    if legacy_tokens.exists():
-        return legacy_tokens
+    candidates = [
+        master_dir / "hub_tokens.json",
+        settings.state_dir / "hub_tokens_v3.json",
+        Path.home() / "AppData" / "Local" / "NinetyNineOS" / "hub_tokens.json",
+    ]
+    for cand in candidates:
+        if _has_saved_tokens(cand):
+            return cand
+    for cand in candidates:
+        if cand.is_file():
+            return cand
     return settings.state_dir / "hub_tokens_v3.json"
 
 
@@ -100,6 +120,7 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+    app.state.started_at = time.monotonic()
     app.state.settings = resolved
     app.state.log_file = log_file
     app.state.event_bus = event_bus

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import time
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -22,6 +26,43 @@ class CreateTokenRequest(BaseModel):
 
 class MarkReadRequest(BaseModel):
     notification_ids: list[str] | None = None
+
+
+def _detect_mirror_dir(settings: Any) -> tuple[str, bool]:
+    candidates = [
+        str(getattr(settings, "gdrive_mirror_dir", "") or "").strip(),
+        os.getenv("NNOS_GDRIVE_MIRROR_DIR", "").strip(),
+        os.getenv("NNOS_GDRIVE_BACKUP_DIR", "").strip(),
+        r"G:\내 드라이브\NinetyNineOS_Backups",
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.exists():
+            return str(p), True
+    for raw in candidates[:3]:
+        if raw:
+            return raw, False
+    return "", False
+
+
+def _build_fallback_store_health(request: Request) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for s in request.app.state.db_registry.all_health():
+        sid = str(s["store_id"])
+        db_p = Path(str(s["db_path"]))
+        wal_p = Path(str(db_p) + "-wal")
+        wal_mb = round(wal_p.stat().st_size / (1024 * 1024), 2) if wal_p.is_file() else 0.0
+        out[sid] = {
+            "db_size_mb": s.get("size_mb", 0.0),
+            "wal_size_mb": wal_mb,
+            "backup_ok": None,
+            "backup_fk_ok": False,
+            "band_connected": 0,
+            "band_total": 0,
+        }
+    return out
 
 
 @router.get("/api/hub/logs/tail", dependencies=[Depends(verify_admin_token)])
@@ -96,6 +137,7 @@ def run_all_backups(request: Request) -> dict[str, Any]:
 @router.get("/api/hub/diagnostics")
 @router.get("/api/v3/diagnostics")
 def get_diagnostics(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
     bridge = request.app.state.daemon_bridge
     push_mgr = getattr(request.app.state, "push_manager", None)
     event_bus = request.app.state.event_bus
@@ -109,9 +151,32 @@ def get_diagnostics(request: Request) -> dict[str, Any]:
         except Exception:
             diag = {}
 
+    started_at = float(getattr(request.app.state, "started_at", time.monotonic()))
+    uptime_fallback = round(max(0.0, time.monotonic() - started_at), 1)
+    if not diag.get("uptime_sec"):
+        diag["uptime_sec"] = uptime_fallback
+
+    if diag.get("disk_free_gb") is None or diag.get("disk_total_gb") is None:
+        try:
+            usage = shutil.disk_usage(settings.state_dir)
+            diag["disk_free_gb"] = round(usage.free / (1024**3), 1)
+            diag["disk_total_gb"] = round(usage.total / (1024**3), 1)
+        except Exception:
+            pass
+
+    if not diag.get("backup_mirror_exists"):
+        m_dir, m_ok = _detect_mirror_dir(settings)
+        if m_dir:
+            diag["backup_mirror_dir"] = m_dir
+            diag["backup_mirror_exists"] = m_ok
+
+    if not diag.get("store_health"):
+        diag["store_health"] = _build_fallback_store_health(request)
+
     diag.setdefault("ok", True)
+    diag.setdefault("stores", list(settings.stores.keys()))
     diag["sse_clients"] = sse_clients
-    diag.setdefault("max_sse_clients", 16)
+    diag.setdefault("max_sse_clients", 32)
     diag["push_subscriptions_total"] = push_total
     diag["v3_stores"] = request.app.state.db_registry.all_health()
     diag["daemon"] = bridge.status_snapshot()
@@ -120,7 +185,7 @@ def get_diagnostics(request: Request) -> dict[str, Any]:
     return diag
 
 
-@router.get("/api/hub/apk-qr", dependencies=[Depends(verify_admin_token)])
+@router.get("/api/hub/apk-qr")
 def get_apk_qr(
     origin: str = Query(default="https://os.ninety-nine-vintage.store"),
 ) -> Response:
