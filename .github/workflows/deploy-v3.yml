@@ -1,0 +1,82 @@
+name: Deploy v3 to Server PC
+
+on:
+  push:
+    branches:
+      - v3
+  workflow_dispatch:
+    inputs:
+      force_restart:
+        description: "Force Server PC restart even if already at latest commit"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-server-v3
+  cancel-in-progress: false
+
+jobs:
+  deploy-server-v3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Server PC self-update
+        id: update
+        env:
+          ADMIN_TOKEN: ${{ secrets.NNOS_ADMIN_TOKEN }}
+          FORCE_RESTART: ${{ inputs.force_restart || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::NNOS_ADMIN_TOKEN secret is not configured."
+            exit 1
+          fi
+
+          PAYLOAD=$(jq -cn --argjson force "$FORCE_RESTART" '{"branch":"v3","force_restart":$force}')
+          RAW=$(curl -sS -w "\n%{http_code}" -X POST \
+            "https://os.ninety-nine-vintage.store/api/hub/self-update" \
+            -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+            -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) NinetyNineOS-CI/3.0" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            --max-time 30)
+
+          HTTP_CODE=$(printf '%s\n' "$RAW" | tail -n1)
+          BODY=$(printf '%s\n' "$RAW" | sed '$d')
+          echo "HTTP $HTTP_CODE: $BODY"
+
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::self-update failed with HTTP $HTTP_CODE"
+            exit 1
+          fi
+
+          OK=$(printf '%s' "$BODY" | jq -r '.ok // false')
+          RESTARTING=$(printf '%s' "$BODY" | jq -r '.restarting // false')
+          if [ "$OK" != "true" ]; then
+            echo "::error::self-update returned ok=false"
+            exit 1
+          fi
+          echo "restarting=$RESTARTING" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for Server PC restart & health check
+        if: steps.update.outputs.restarting == 'true'
+        env:
+          ADMIN_TOKEN: ${{ secrets.NNOS_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          sleep 5
+          for i in $(seq 1 20); do
+            RESP=$(curl -fsS --max-time 5 \
+              -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+              -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) NinetyNineOS-CI/3.0" \
+              "https://os.ninety-nine-vintage.store/api/v3/health" || true)
+            if [ -n "$RESP" ] && [ "$(printf '%s' "$RESP" | jq -r '.ok // false')" = "true" ]; then
+              echo "Server PC healthy: $RESP"
+              exit 0
+            fi
+            echo "Waiting for Server PC ($i/20)..."
+            sleep 3
+          done
+          echo "::error::Server PC did not recover within 60s after restart."
+          exit 1
