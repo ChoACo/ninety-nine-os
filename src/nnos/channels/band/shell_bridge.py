@@ -516,11 +516,11 @@ class ShellBandBridge:
                 return "로그인됨 · 전용 Chrome 실행 중"
             return "로그인 미확인 (전용 Chrome 대기)"
         if timestamp and has_cookies:
-            return f"로그인됨 ({timestamp})"
+            return f"대기 중 (세션 유효 · {timestamp})"
         if account.logged_in is True and has_cookies:
-            return "로그인됨 (세션 저장)"
-        if has_cookies:
-            return "로그인 미확인 (세션 검증 필요)"
+            return "대기 중 (세션 유효)"
+        if has_cookies and account.logged_in is not False:
+            return "대기 중 (세션 유효)"
         return "로그인 필요"
 
     def publish_disposal_batch(

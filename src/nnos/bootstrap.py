@@ -253,9 +253,9 @@ class NnosRuntime(
                 f"session_verified:{channel}:{account_id}"
             )
             if timestamp and has_cookies:
-                return f"로그인됨 ({timestamp})"
+                return f"대기 중 (세션 유효 · {timestamp})"
             if has_cookies:
-                return "세션 저장됨 (작업 시 자동 로그인)"
+                return "대기 중 (세션 유효)"
             return "로그인 필요"
         if not isinstance(transport, WebCDPTransport):
             raise RuntimeError("이 채널은 전용 WebCDP Chrome 로그인을 지원하지 않습니다.")

@@ -4,7 +4,7 @@
   "repo": "ChoACo/ninety-nine-os",
   "branch": "v3",
   "last_commit": "95f585",
-  "updated_at": "2026-12-17T07:13:00+09:00",
+  "updated_at": "2026-12-17T07:54:00+09:00",
   "conventions": {
     "terminology": {
       "서버": "항시 가동되는 v3 허브 서버PC (https://os.ninety-nine-vintage.store)"
@@ -58,6 +58,10 @@
     {
       "timestamp": "2026-12-17T07:13:00+09:00",
       "summary": "밴드 @멘션 없는 과거 마지막 댓글(BID_CANDIDATE)을 '낙찰 미확인' 탭으로 분리하고, 별도 닉네임 추출(extract_last_commenter_nickname) 및 밴드 댓글 미작성 원장 직행 확정/취소 API·UI 구현"
+    },
+    {
+      "timestamp": "2026-12-17T07:54:00+09:00",
+      "summary": "서버 8GB RAM 절감을 위한 전용 Chrome 온디맨드 순차 실행(전역 RLock + 5초 타임아웃 강제종료 + 경량 플래그 + 스캔 시 image/media/font 차단 + IDLE '대기 중 (세션 유효)' 상태 보정) 구현, 40 passed 검증 및 v3 반영"
     }
   ]
 }

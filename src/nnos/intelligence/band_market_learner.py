@@ -498,7 +498,10 @@ class BandHistoryCollector:
             prune_guard = suppress_band_tab_pruning()
             prune_guard.__enter__()
             try:
+                from nnos.transports.chrome_guard import block_heavy_resources
+
                 page = acquire_band_page(browser.contexts[0], url)
+                block_heavy_resources(page)
                 page.set_default_timeout(12_000)
                 page.goto(url)
             except Exception:
@@ -517,10 +520,9 @@ class BandHistoryCollector:
         if active is not None:
             prune_guard = None
             if len(active) == 3:
-                _session, playwright, prune_guard = active
+                session_obj, playwright, prune_guard = active
             else:
-                _session, playwright = active
-            # Keep the persistent Server PC Chrome browser alive; disconnect Playwright only.
+                session_obj, playwright = active
             try:
                 playwright.stop()
             except Exception as exc:
@@ -530,6 +532,10 @@ class BandHistoryCollector:
                     prune_guard.__exit__(None, None, None)
                 except Exception:
                     pass
+            try:
+                session_obj.close()
+            except Exception as exc:
+                logger.warning("BAND learning on-demand Chrome close failed: %s", exc)
 
     @staticmethod
     def _expand_own_post_comments(page: Any) -> int:

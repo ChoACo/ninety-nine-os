@@ -1650,9 +1650,10 @@ class HeadlessHubDaemon:
                     if raw:
                         status_text = raw
                         connected = (
-                            ("로그인됨" in raw)
+                            ("로그인됨" in raw or "세션 유효" in raw or "세션 저장" in raw)
                             and ("미확인" not in raw)
                             and ("필요" not in raw)
+                            and ("만료" not in raw)
                         )
                 except Exception as exc:
                     status_text = f"확인 불가 ({exc})"
@@ -1743,9 +1744,10 @@ class HeadlessHubDaemon:
             raw_bj = str(open_fn("bunjang", "status:default") or "").strip()
             logged_in = bool(
                 raw_bj
-                and ("로그인됨" in raw_bj)
+                and ("로그인됨" in raw_bj or "세션 유효" in raw_bj or "세션 저장" in raw_bj)
                 and ("미확인" not in raw_bj)
                 and ("필요" not in raw_bj)
+                and ("만료" not in raw_bj)
             )
             return logged_in, raw_bj
         except Exception as exc:
@@ -2391,10 +2393,6 @@ class HeadlessHubDaemon:
         ]
 
         session = accounts_store.session(account)
-        state = session.open(background=True)
-        if not state.get("connected"):
-            raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
-
         explicit_url = str(post_url or "").strip()
         nick = str(buyer_nickname or "").strip().lstrip("@")
         price = int(winning_price_krw) if winning_price_krw is not None else 0
@@ -2404,8 +2402,11 @@ class HeadlessHubDaemon:
 
         with (
             self._acquire_channel_session_lock(store_id, "band", "default"),
+            session.on_demand(background=True) as state,
             sync_playwright() as playwright,
         ):
+            if not state.get("connected"):
+                raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             try:
                 page = acquire_band_page(
@@ -4124,10 +4125,17 @@ class HeadlessHubDaemon:
             for item in loaded_accounts
             if str(item.identity or "").strip()
         ]
+        from nnos.transports.chrome_guard import acquire_global_chrome_lock
+
         session = accounts_store.session(account)
-        state = session.open(background=True)
-        if not state.get("connected"):
-            raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
+        with acquire_global_chrome_lock():
+            state = session.open(background=True)
+            if not state.get("connected"):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
 
         today_kst = kst_now().date()
         target_day = today_kst
@@ -4211,6 +4219,9 @@ class HeadlessHubDaemon:
         ):
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             ctx = browser.contexts[0]
+            from nnos.transports.chrome_guard import block_heavy_resources
+
+            block_heavy_resources(ctx)
             opened_tabs: list[Any] = []
             try:
                 pending_urls = list(feed_urls)
@@ -4544,6 +4555,10 @@ class HeadlessHubDaemon:
                     except Exception:
                         pass
                 browser.close()
+                try:
+                    session.close()
+                except Exception:
+                    pass
 
         return {
             "ok": failed == 0,

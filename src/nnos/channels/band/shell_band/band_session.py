@@ -12,6 +12,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
+from nnos.transports.chrome_guard import (
+    LIGHTWEIGHT_AUTOMATION_FLAGS,
+    acquire_global_chrome_lock,
+)
+
 from ._profile_bridge import app_data_root
 
 logger = logging.getLogger(__name__)
@@ -298,17 +303,22 @@ class BandSession:
         except Exception as _exc:
             logger.debug("band_session ignored error: %s", _exc)
         lock_files = ("SingletonLock", "SingletonCookie", "lockfile")
-        for attempt in range(70):
+        deadline = time.monotonic() + 5.0
+        killed = False
+        while True:
             if not self.status()["connected"] and not any(
                 (self.profile / name).exists() for name in lock_files
             ):
-                time.sleep(0.4)
+                time.sleep(0.2)
                 self._last_background = None
                 _LAST_BACKGROUND_BY_PROFILE.pop(self._profile_key, None)
                 self._clear_persisted_mode()
                 return
-            if attempt == 25:
+            if not killed and time.monotonic() >= deadline:
                 self._force_terminate_profile_chrome()
+                killed = True
+            if killed and time.monotonic() >= deadline + 2.0:
+                break
             time.sleep(0.1)
         if not self.status()["connected"]:
             for name in (*lock_files, "DevToolsActivePort"):
@@ -375,7 +385,7 @@ class BandSession:
                       "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
                       "--no-first-run", "--no-default-browser-check"]
         if background:
-            arguments.extend(["--headless=new", "--window-size=1440,1000"])
+            arguments.extend(LIGHTWEIGHT_AUTOMATION_FLAGS)
         arguments.append(DEFAULT_BAND_URL)
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
@@ -393,3 +403,18 @@ class BandSession:
                 return result
             time.sleep(0.2)
         raise RuntimeError("전용 크롬 연결을 확인하지 못했습니다. 밴드 전용 창을 닫고 다시 시도해 주세요.")
+
+    @contextmanager
+    def on_demand(self, *, background: bool = True):
+        """Acquire global Chrome lock, launch on-demand, and always close in background mode."""
+        with acquire_global_chrome_lock():
+            state = self.open(background=background)
+            try:
+                yield state
+            finally:
+                if background:
+                    try:
+                        self.close()
+                    except Exception as exc:
+                        logger.warning("On-demand Chrome close failed, force-killing: %s", exc)
+                        self._force_terminate_profile_chrome()

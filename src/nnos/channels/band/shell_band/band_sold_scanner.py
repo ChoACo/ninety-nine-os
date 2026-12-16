@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from nnos.transports.chrome_guard import acquire_global_chrome_lock, block_heavy_resources
+
 from .band_inventory import ACTIVE, BandInventoryStore
 from .band_jobs import KST, load_jobs, save_jobs
 from .band_session import DEFAULT_BAND_URL, acquire_band_page, suppress_band_tab_pruning
@@ -323,23 +325,25 @@ class BandSoldScanner:
             if cancel_token and cancel_token.is_cancelled:
                 break
             session = self.accounts_store.session(account)
-            try:
-                state = session.open(background=background)
-                if not state.get("connected"):
-                    unlogged.append(account.id)
-                    log(f"{account.name}: 전용 크롬 연결 실패")
-                    continue
-                with suppress_band_tab_pruning(), sync_playwright() as playwright:
-                    browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-                    context = browser.contexts[0]
-                    try:
-                        page = acquire_band_page(context, MY_POSTS_URL)
-                    except Exception:
-                        pages = list(getattr(context, "pages", []))
-                        page = next((candidate for candidate in pages
-                                     if "band.us" in urlsplit(candidate.url).netloc), None)
-                        page = page or context.new_page()
-                    page.set_default_timeout(12000)
+            with acquire_global_chrome_lock():
+                try:
+                    state = session.open(background=background)
+                    if not state.get("connected"):
+                        unlogged.append(account.id)
+                        log(f"{account.name}: 전용 크롬 연결 실패")
+                        continue
+                    with suppress_band_tab_pruning(), sync_playwright() as playwright:
+                        browser = playwright.chromium.connect_over_cdp(state["endpoint"])
+                        context = browser.contexts[0]
+                        try:
+                            page = acquire_band_page(context, MY_POSTS_URL)
+                        except Exception:
+                            pages = list(getattr(context, "pages", []))
+                            page = next((candidate for candidate in pages
+                                         if "band.us" in urlsplit(candidate.url).netloc), None)
+                            page = page or context.new_page()
+                        block_heavy_resources(page)
+                        page.set_default_timeout(12000)
                     if not self._open_my_posts_page(page):
                         unlogged.append(account.id)
                         log(f"{account.name}: 내가 쓴 글 페이지 진입 실패 또는 로그인 확인 필요")
@@ -390,12 +394,15 @@ class BandSoldScanner:
                         if progress_callback:
                             progress_callback(int(((account_index * total) + index + 1) * 100 /
                                                   max(1, len(active_accounts) * total)))
-            except Exception as exc:
-                unlogged.append(account.id)
-                log(f"{account.name}: 스캔 실패 · {exc}")
-            finally:
-                # Keep persistent Band Chrome session alive for subsequent jobs and pinned tabs.
-                pass
+                except Exception as exc:
+                    unlogged.append(account.id)
+                    log(f"{account.name}: 스캔 실패 · {exc}")
+                finally:
+                    if background:
+                        try:
+                            session.close()
+                        except Exception as close_exc:
+                            log(f"{account.name}: 전용 크롬 종료 경고 · {close_exc}")
 
         target_jobs_path = jobs_path or (self.accounts_store.root / "default" / "jobs.json")
         expired = [item.item_uid for item in expired_at_start]

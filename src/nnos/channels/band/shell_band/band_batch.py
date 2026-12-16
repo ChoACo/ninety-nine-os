@@ -9,6 +9,7 @@ from .band_jobs import KST, load_jobs, save_jobs
 from .band_publisher import BandPublisher
 from .band_session import DEFAULT_BAND_URL, acquire_band_page
 from .band_inventory import BandInventoryStore
+from nnos.transports.chrome_guard import acquire_global_chrome_lock
 
 
 def archive_completed(path: Path, jobs):
@@ -124,60 +125,61 @@ class BandBatch:
             for job in pending:
                 job.validate()
             session = self.store.session(account)
-            try:
-                if log_callback:
-                    log_callback(f"{account.name}: 밴드 전용 크롬 연결 중 ({len(pending)}건)...")
-                session.open(background=background)
-                # Publisher accepts only <=30 pending jobs, while its journal retains all overflow.
-                active = {job.id for job in pending}
-                for job in jobs:
-                    if job.status == "대기" and job.id not in active:
-                        job.status = "이번 계정 제외"
-                def finished(job):
-                    nonlocal completed
-                    try:
-                        self.inventory_store.record_posted(job, post_url_or_key=job.post_key)
-                    except Exception as exc:
-                        warning = f"{job.content.splitlines()[0] if job.content else job.id}: 인벤토리 노출 이력 저장 실패 · {exc}"
-                        messages.append(warning)
-                        if log_callback:
-                            log_callback(warning)
-                    completed += 1
-                    jobs[:] = archive_completed(self.journal, jobs)
-                    if progress_callback:
-                        progress_callback(completed * 100 // total)
-                for job in pending:
-                    job.account_id = account.id
-                if log_callback:
-                    log_callback(f"{account.name}: 밴드 예약 업로드 진행 중 ({len(pending)}건)...")
-                result = self.publisher(session).run(jobs, submit=submit, journal=self.journal,
-                    cancel_token=cancel_token, on_completed=finished)
-                account.logged_in = True
-                account.remaining = result.get("remaining")
-                if result.get("remaining") is not None:
-                    account.reserved_count = max(0, 30 - int(result["remaining"]))
-                account.detail = "예약 한도 도달" if result.get("capacity_full") else "작업 종료 · 여유 재확인 가능"
-                if not submit:
-                    completed += result["completed"]
-                if any(job.status == "확인 필요" for job in pending):
-                    break
-                if result.get("capacity_full"):
-                    messages.append(f"{account.name}: 예약 한도 도달, 다음 계정으로 이동")
-            except Exception as exc:
-                account.detail = f"연결 확인 필요: {exc}"
-                messages.append(f"{account.name}: {exc}")
-                if any(job.status in ("작성 중", "저장 중", "확인 필요", "완료") for job in pending):
-                    # A journal/receipt error after submitting must never rotate that job.
-                    break
-            finally:
-                for job in jobs:
-                    if job.status == "이번 계정 제외":
-                        job.status = "대기"
-                save_jobs(self.journal, jobs)
+            with acquire_global_chrome_lock():
                 try:
-                    session.close()
+                    if log_callback:
+                        log_callback(f"{account.name}: 밴드 전용 크롬 연결 중 ({len(pending)}건)...")
+                    session.open(background=background)
+                    # Publisher accepts only <=30 pending jobs, while its journal retains all overflow.
+                    active = {job.id for job in pending}
+                    for job in jobs:
+                        if job.status == "대기" and job.id not in active:
+                            job.status = "이번 계정 제외"
+                    def finished(job):
+                        nonlocal completed
+                        try:
+                            self.inventory_store.record_posted(job, post_url_or_key=job.post_key)
+                        except Exception as exc:
+                            warning = f"{job.content.splitlines()[0] if job.content else job.id}: 인벤토리 노출 이력 저장 실패 · {exc}"
+                            messages.append(warning)
+                            if log_callback:
+                                log_callback(warning)
+                        completed += 1
+                        jobs[:] = archive_completed(self.journal, jobs)
+                        if progress_callback:
+                            progress_callback(completed * 100 // total)
+                    for job in pending:
+                        job.account_id = account.id
+                    if log_callback:
+                        log_callback(f"{account.name}: 밴드 예약 업로드 진행 중 ({len(pending)}건)...")
+                    result = self.publisher(session).run(jobs, submit=submit, journal=self.journal,
+                        cancel_token=cancel_token, on_completed=finished)
+                    account.logged_in = True
+                    account.remaining = result.get("remaining")
+                    if result.get("remaining") is not None:
+                        account.reserved_count = max(0, 30 - int(result["remaining"]))
+                    account.detail = "예약 한도 도달" if result.get("capacity_full") else "작업 종료 · 여유 재확인 가능"
+                    if not submit:
+                        completed += result["completed"]
+                    if any(job.status == "확인 필요" for job in pending):
+                        break
+                    if result.get("capacity_full"):
+                        messages.append(f"{account.name}: 예약 한도 도달, 다음 계정으로 이동")
+                except Exception as exc:
+                    account.detail = f"연결 확인 필요: {exc}"
+                    messages.append(f"{account.name}: {exc}")
+                    if any(job.status in ("작성 중", "저장 중", "확인 필요", "완료") for job in pending):
+                        # A journal/receipt error after submitting must never rotate that job.
+                        break
                 finally:
-                    self.store.save(self.accounts)
+                    for job in jobs:
+                        if job.status == "이번 계정 제외":
+                            job.status = "대기"
+                    save_jobs(self.journal, jobs)
+                    try:
+                        session.close()
+                    finally:
+                        self.store.save(self.accounts)
             if not submit:
                 break
         return {"jobs": jobs, "completed": completed, "submit": submit, "messages": messages}

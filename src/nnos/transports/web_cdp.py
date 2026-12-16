@@ -524,14 +524,11 @@ def build_chrome_launch_arguments(
         "--no-default-browser-check",
     ]
     if background:
-        # True Chrome headless prevents taskbar ghost windows and prevents
-        # child popups (e.g. Bunjang image-upload) from jumping onto screen.
-        arguments.extend(
-            [
-                "--headless=new",
-                "--window-size=1440,1000",
-            ]
-        )
+        # True Chrome headless + lightweight flags for 8GB Server PC;
+        # manual login (background=False) keeps full GUI mode.
+        from nnos.transports.chrome_guard import LIGHTWEIGHT_AUTOMATION_FLAGS
+
+        arguments.extend(LIGHTWEIGHT_AUTOMATION_FLAGS)
     for flag in extra_flags:
         cleaned = flag.strip()
         if cleaned:
