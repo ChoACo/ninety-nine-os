@@ -138,3 +138,48 @@ def send_custom_push(body: PushCustomSendRequest, request: Request) -> dict[str,
     if hasattr(mgr, "send_custom"):
         return dict(mgr.send_custom(title=body.title, body=body.body, url=body.url))
     return {"ok": True, "sent": 0}
+
+@router.post("/subscribe-native")
+def subscribe_native_push(
+    body: dict[str, Any],
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    if hasattr(mgr, "subscribe_native"):
+        return dict(
+            mgr.subscribe_native(
+                principal,
+                fcm_token=str(body.get("fcm_token") or body.get("token") or ""),
+                device_label=str(body.get("device_label") or ""),
+                platform=str(body.get("platform") or "android"),
+            )
+        )
+    return {"ok": False, "error": "subscribe_native unavailable"}
+
+
+@router.post("/subscriptions/remove")
+def remove_push_subscription(
+    body: dict[str, Any],
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    endpoint = str(body.get("endpoint") or "")
+    sub_id = str(body.get("sub_id") or "")
+    if hasattr(mgr, "remove_subscription"):
+        return dict(mgr.remove_subscription(principal, sub_id=sub_id, endpoint=endpoint))
+    if endpoint and hasattr(mgr, "unsubscribe"):
+        return dict(mgr.unsubscribe(principal, endpoint=endpoint))
+    return {"ok": True, "removed": 0}
+
+
+@router.post("/subscriptions/clear-all")
+def clear_all_push_subscriptions(
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    mgr = _get_push(request)
+    if hasattr(mgr, "clear_subscriptions"):
+        return dict(mgr.clear_subscriptions(principal))
+    return {"ok": True, "removed": 0}

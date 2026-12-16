@@ -36,6 +36,20 @@ from nnos.v3_server.scheduler import MaintenanceScheduler
 from nnos.v3_server.security import AuthRateLimiter, SecurityHeadersMiddleware
 
 
+def _resolve_master_data_dir(settings: ServerSettings) -> Path:
+    nn_store = settings.stores.get("ninety_nine")
+    if nn_store is not None and nn_store.data_dir.exists():
+        return nn_store.data_dir
+    return settings.state_dir
+
+
+def _resolve_token_storage_path(settings: ServerSettings, master_dir: Path) -> Path:
+    legacy_tokens = master_dir / "hub_tokens.json"
+    if legacy_tokens.exists():
+        return legacy_tokens
+    return settings.state_dir / "hub_tokens_v3.json"
+
+
 def create_app(
     settings: ServerSettings | None = None,
     *,
@@ -50,11 +64,14 @@ def create_app(
     daemon_bridge.register_job_handlers(job_queue)
     rate_limiter = AuthRateLimiter()
     notifications = NotificationStore(resolved.state_dir / "notifications_v3.json")
+
+    master_dir = _resolve_master_data_dir(resolved)
+    token_storage = _resolve_token_storage_path(resolved, master_dir)
     token_registry = HubTokenRegistry(
         master_token=resolved.auth_token,
-        storage_path=resolved.state_dir / "hub_tokens_v3.json",
+        storage_path=token_storage,
     )
-    push_manager = HubWebPushManager(data_dir=resolved.state_dir)
+    push_manager = HubWebPushManager(data_dir=master_dir)
     scheduler = MaintenanceScheduler(
         resolved,
         db_registry,
@@ -65,6 +82,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         daemon_bridge.start()
+        if hasattr(push_manager, "start_event_listener"):
+            push_manager.start_event_listener(event_bus)
         job_queue.start()
         scheduler.start()
         try:
@@ -72,6 +91,8 @@ def create_app(
         finally:
             scheduler.stop()
             job_queue.stop()
+            if hasattr(push_manager, "stop"):
+                push_manager.stop()
             daemon_bridge.stop()
 
     app = FastAPI(
