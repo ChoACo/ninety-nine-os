@@ -32,6 +32,7 @@ from nnos.hub.media_proxy import (
 from nnos.ledger.backup_verifier import verify_sqlite_backup
 from nnos.ledger.dashboard_telemetry_repo import (
     read_daily_platform_sales,
+    read_karrot_month_sales,
     read_ops_health_summary,
     read_other_channel_month_sales,
     read_platform_status_snapshots,
@@ -597,6 +598,7 @@ class HeadlessHubDaemon:
             bj, bd = read_platform_status_snapshots(conn, now)
             daily = read_daily_platform_sales(conn, now, days=now.day)
             other_cnt, other_rev = read_other_channel_month_sales(conn, today_str)
+            karrot_cnt, karrot_rev = read_karrot_month_sales(conn, today_str)
             ops_health = read_ops_health_summary(conn, today_str)
 
         clockwork_status = dict(engine.telemetry_status())
@@ -608,7 +610,11 @@ class HeadlessHubDaemon:
             "month": now.month,
             "bunjang": asdict(bj),
             "band": asdict(bd),
-            "other_channels": {"sold_count": other_cnt, "revenue_krw": other_rev},
+            "karrot_channels": {"sold_count": karrot_cnt, "revenue_krw": karrot_rev},
+            "other_channels": {
+                "sold_count": max(0, other_cnt - karrot_cnt),
+                "revenue_krw": max(0, other_rev - karrot_rev),
+            },
             "combined_month_revenue_krw": (
                 bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw + other_rev
             ),

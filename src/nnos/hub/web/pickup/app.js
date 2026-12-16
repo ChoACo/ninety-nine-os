@@ -321,7 +321,8 @@ function openItemDetailSheet(item) {
   const origUrls = photoOrigUrls(item, client);
   const picked = Boolean(item.picked_up);
   const buyer = buyerLabel(item);
-  const chLabel = (item.channel_code || state.channel) === "bunjang" ? "번개장터" : "네이버밴드";
+  const chCode = item.channel_code || state.channel;
+  const chLabel = chCode === "bunjang" ? "번개장터" : chCode === "karrot" ? "당근마켓" : "네이버밴드";
   const galleryHtml = origUrls.length
     ? `<div class="pickup-gallery-strip">${origUrls
         .map(

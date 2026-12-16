@@ -371,7 +371,12 @@ class BulkUploadMixin(ProshopCommonMixin):
         *,
         dialog_handler: Any | None = None,
     ) -> None:
-        chunks = image_chunks(bundle.image_paths)
+        chunks = image_chunks(
+            bundle.image_paths,
+            max_images=min(IMAGE_BATCH_LIMIT, 30),
+            max_bytes=min(IMAGE_BATCH_MAX_BYTES, 18 * 1024 * 1024),
+        )
+        set_files_timeout_ms = max(120_000, int(self._image_upload_timeout_ms))
         for chunk_index, chunk in enumerate(chunks, start=1):
             chunk_mb = sum(path.stat().st_size for path in chunk) / (1024 * 1024)
             logger.info(
@@ -384,9 +389,16 @@ class BulkUploadMixin(ProshopCommonMixin):
             popup = self._get_or_open_popup(page)
             if dialog_handler is not None and hasattr(popup, "on"):
                 popup.on("dialog", dialog_handler)
-            popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR).set_input_files(
-                [str(path) for path in chunk]
-            )
+            file_list = [str(path) for path in chunk]
+            file_input = popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR)
+            try:
+                file_input.set_input_files(file_list, timeout=set_files_timeout_ms)
+            except TypeError:
+                # Test doubles may not accept timeout keyword
+                file_input.set_input_files(file_list)
+            except Exception:
+                fallback_input = popup.locator('input[type="file"][multiple]').first
+                fallback_input.set_input_files(file_list, timeout=set_files_timeout_ms)
             deadline = time.monotonic() + self._image_upload_timeout_ms / 1000
             completed = False
             close_button = popup.get_by_role("button", name=IMAGE_UPLOAD_CLOSE_LABEL, exact=True)

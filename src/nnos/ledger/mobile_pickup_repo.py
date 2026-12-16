@@ -11,18 +11,50 @@ from urllib.parse import quote
 from nnos.domain.entities import kst_now
 from nnos.services.band_settlement_service import extract_winner_nickname
 
-VALID_PICKUP_CHANNELS = frozenset({"band", "bunjang"})
+VALID_PICKUP_CHANNELS = frozenset({"all", "band", "bunjang", "karrot"})
+_MARK_CHANNELS = frozenset({"band", "bunjang", "karrot"})
 VALID_PICKUP_PERIODS = frozenset({"today", "3d", "7d", "30d", "month"})
 
 _ENSURE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS mobile_pickup_marks (
-    channel_code TEXT NOT NULL CHECK (channel_code IN ('band', 'bunjang')),
+    channel_code TEXT NOT NULL CHECK (channel_code IN ('band', 'bunjang', 'karrot')),
     item_key     TEXT NOT NULL,
     picked_up    INTEGER NOT NULL DEFAULT 0 CHECK (picked_up IN (0, 1)),
     updated_at   TEXT NOT NULL,
     PRIMARY KEY (channel_code, item_key)
 );
 """
+
+
+def _ensure_pickup_marks_schema(conn: sqlite3.Connection) -> None:
+    """Ensure mobile_pickup_marks exists and allows 'karrot' without losing existing rows."""
+    conn.execute(_ENSURE_TABLE_SQL)
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='mobile_pickup_marks';"
+    ).fetchone()
+    ddl = str(row[0] or "") if row else ""
+    if ddl and "'karrot'" not in ddl:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mobile_pickup_marks_v2 (
+                channel_code TEXT NOT NULL CHECK (channel_code IN ('band', 'bunjang', 'karrot')),
+                item_key     TEXT NOT NULL,
+                picked_up    INTEGER NOT NULL DEFAULT 0 CHECK (picked_up IN (0, 1)),
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (channel_code, item_key)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO mobile_pickup_marks_v2
+                (channel_code, item_key, picked_up, updated_at)
+            SELECT channel_code, item_key, picked_up, updated_at
+            FROM mobile_pickup_marks;
+            """
+        )
+        conn.execute("DROP TABLE mobile_pickup_marks;")
+        conn.execute("ALTER TABLE mobile_pickup_marks_v2 RENAME TO mobile_pickup_marks;")
 
 
 def resolve_period_start_date(period: str, captured_at: datetime) -> str:
@@ -420,7 +452,7 @@ def set_pickup_mark(
 ) -> dict[str, Any]:
     """Persist or toggle the mobile pickup completion mark in SQLite."""
     norm_channel = str(channel_code or "").strip().lower()
-    if norm_channel not in VALID_PICKUP_CHANNELS:
+    if norm_channel not in _MARK_CHANNELS:
         raise ValueError(f"Unsupported channel_code: {channel_code!r}")
     norm_key = str(item_key or "").strip()
     if not norm_key:
@@ -429,7 +461,7 @@ def set_pickup_mark(
     flag = 1 if picked_up else 0
 
     with db.write_connection() as conn:
-        conn.execute(_ENSURE_TABLE_SQL)
+        _ensure_pickup_marks_schema(conn)
         conn.execute(
             """
             INSERT INTO mobile_pickup_marks (channel_code, item_key, picked_up, updated_at)
@@ -521,8 +553,27 @@ def list_sold_pickup_items(
         start_date = resolve_period_start_date(period, now)
 
     with db.read_connection() as conn:
-        marks = _load_pickup_marks(conn, norm_channel)
-        if norm_channel == "band":
+        if norm_channel == "all":
+            band_items = _query_band_sold_items(
+                conn, store_id, start_date, _load_pickup_marks(conn, "band")
+            )
+            bj_items = _query_bunjang_sold_items(
+                conn, store_id, start_date, _load_pickup_marks(conn, "bunjang")
+            )
+            kr_items = _query_karrot_sold_items(
+                conn, store_id, start_date, _load_pickup_marks(conn, "karrot")
+            )
+            items = band_items + bj_items + kr_items
+            if norm_target_date:
+                items = [
+                    it for it in items if str(it.get("sold_at") or "")[:10] == norm_target_date
+                ]
+            ordered_items = _sort_pickup_items_desc(items)
+            buyer_groups = _build_band_buyer_groups(
+                [it for it in ordered_items if it.get("channel_code") == "band"]
+            )
+        elif norm_channel == "band":
+            marks = _load_pickup_marks(conn, "band")
             items = _query_band_sold_items(conn, store_id, start_date, marks)
             if norm_target_date:
                 items = [
@@ -530,7 +581,17 @@ def list_sold_pickup_items(
                 ]
             ordered_items = _sort_pickup_items_desc(items)
             buyer_groups = _build_band_buyer_groups(ordered_items)
+        elif norm_channel == "karrot":
+            marks = _load_pickup_marks(conn, "karrot")
+            items = _query_karrot_sold_items(conn, store_id, start_date, marks)
+            if norm_target_date:
+                items = [
+                    it for it in items if str(it.get("sold_at") or "")[:10] == norm_target_date
+                ]
+            ordered_items = _sort_pickup_items_desc(items)
+            buyer_groups = []
         else:
+            marks = _load_pickup_marks(conn, "bunjang")
             items = _query_bunjang_sold_items(conn, store_id, start_date, marks)
             if norm_target_date:
                 items = [
@@ -840,6 +901,152 @@ def _query_bunjang_sold_items(
                 "sold_price_krw": int(row["sold_price_krw"] or 0),
                 "sold_at": str(row["sold_at"] or ""),
                 "buyer_nickname": "",
+                "post_url": str(row["post_url"] or ""),
+                "picked_up": picked_up,
+                "picked_up_at": picked_up_at,
+                "thumbnail_url": photos[0]["thumb_url"] if photos else "",
+                "photo_count": len(photos),
+                "photos": photos,
+            }
+        )
+
+    # Also include historical_sale_records (collected 30d Bunjang orders not yet linked to a SKU)
+    seen_sig = {
+        (
+            str(it.get("title") or "").strip(),
+            str(it.get("sold_at") or "")[:10],
+            int(it.get("sold_price_krw") or 0),
+        )
+        for it in items
+    }
+    try:
+        hist_rows = list(
+            conn.execute(
+                """
+                SELECT record_id,
+                       COALESCE(title, '') AS title,
+                       COALESCE(brand, '') AS brand,
+                       COALESCE(size, 'Free') AS size,
+                       COALESCE(sold_price_krw, 0) AS sold_price_krw,
+                       COALESCE(sold_at, '') AS sold_at,
+                       COALESCE(source_url, '') AS post_url
+                FROM historical_sale_records
+                WHERE UPPER(COALESCE(channel_code, '')) = 'BUNJANG'
+                  AND date(substr(COALESCE(sold_at, ''), 1, 10)) >= date(?)
+                ORDER BY sold_at DESC;
+                """,
+                (start_date,),
+            ).fetchall()
+        )
+    except sqlite3.OperationalError:
+        hist_rows = []
+    for hrow in hist_rows:
+        rec_id = str(hrow["record_id"] or "").strip()
+        if not rec_id:
+            continue
+        title = str(hrow["title"] or "번개 판매상품").strip()
+        sold_at = str(hrow["sold_at"] or "")
+        price = int(hrow["sold_price_krw"] or 0)
+        sig = (title, sold_at[:10], price)
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        item_key = f"hist:{rec_id}"
+        picked_up, picked_up_at = marks.get(item_key, (False, ""))
+        items.append(
+            {
+                "item_key": item_key,
+                "channel_code": "bunjang",
+                "band_pid": "",
+                "sku_id": "",
+                "sku_code": "",
+                "title": title,
+                "brand": str(hrow["brand"] or ""),
+                "size": str(hrow["size"] or "Free"),
+                "sold_price_krw": price,
+                "sold_at": sold_at,
+                "buyer_nickname": "",
+                "post_url": str(hrow["post_url"] or ""),
+                "picked_up": picked_up,
+                "picked_up_at": picked_up_at,
+                "thumbnail_url": "",
+                "photo_count": 0,
+                "photos": [],
+            }
+        )
+    return items
+
+
+def _query_karrot_sold_items(
+    conn: sqlite3.Connection,
+    store_id: str,
+    start_date: str,
+    marks: dict[str, tuple[bool, str]],
+) -> list[dict[str, Any]]:
+    try:
+        rows = list(
+            conn.execute(
+                """
+                SELECT so.sku_id,
+                       COALESCE(s.sku_code, '') AS sku_code,
+                       COALESCE(s.title, '') AS title,
+                       COALESCE(NULLIF(s.brand, ''), so.brand, '') AS brand,
+                       COALESCE(NULLIF(s.size, ''), so.size, 'Free') AS size,
+                       so.final_sold_price_krw AS sold_price_krw,
+                       so.sold_at AS sold_at,
+                       COALESCE(s.sold_reference_url, '') AS post_url
+                FROM sale_outcomes AS so
+                JOIN skus AS s ON s.sku_id = so.sku_id
+                WHERE UPPER(so.channel_code) = 'KARROT'
+                  AND date(substr(so.sold_at, 1, 10)) >= date(?)
+                UNION ALL
+                SELECT s.sku_id,
+                       COALESCE(s.sku_code, '') AS sku_code,
+                       COALESCE(s.title, '') AS title,
+                       COALESCE(s.brand, '') AS brand,
+                       COALESCE(s.size, 'Free') AS size,
+                       COALESCE(s.final_sold_price, s.base_list_price_krw, 0) AS sold_price_krw,
+                       COALESCE(NULLIF(s.sold_at, ''), s.updated_at) AS sold_at,
+                       COALESCE(s.sold_reference_url, '') AS post_url
+                FROM skus AS s
+                WHERE s.state IN ('SOLD', 'LIQUIDATED')
+                  AND LOWER(COALESCE(s.sold_channel, '')) = 'karrot'
+                  AND date(substr(COALESCE(NULLIF(s.sold_at, ''), s.updated_at), 1, 10)) >= date(?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sale_outcomes AS so2
+                      WHERE so2.sku_id = s.sku_id
+                  )
+                ORDER BY sold_at DESC;
+                """,
+                (start_date, start_date),
+            ).fetchall()
+        )
+    except sqlite3.OperationalError:
+        rows = []
+
+    sku_ids = list(dict.fromkeys(str(row["sku_id"] or "") for row in rows if row["sku_id"]))
+    sku_media_map = _load_sku_media_map(conn, sku_ids)
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        sku_id = str(row["sku_id"] or "").strip()
+        if not sku_id:
+            continue
+        sku_photos = sku_media_map.get(sku_id, [])
+        photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))
+        picked_up, picked_up_at = marks.get(sku_id, (False, ""))
+        items.append(
+            {
+                "item_key": sku_id,
+                "channel_code": "karrot",
+                "band_pid": "",
+                "sku_id": sku_id,
+                "sku_code": str(row["sku_code"] or ""),
+                "title": str(row["title"] or "당근 판매상품"),
+                "brand": str(row["brand"] or ""),
+                "size": str(row["size"] or "Free"),
+                "sold_price_krw": int(row["sold_price_krw"] or 0),
+                "sold_at": str(row["sold_at"] or ""),
+                "buyer_nickname": "당근 직거래",
                 "post_url": str(row["post_url"] or ""),
                 "picked_up": picked_up,
                 "picked_up_at": picked_up_at,

@@ -435,7 +435,7 @@ async function renderControlView(signal) {
       <div class="kpi-tile">
         <div class="kpi-label">${escapeHtml(mc.month || "")}월 통합 매출</div>
         <div class="kpi-val" style="font-size:18px;">${formatKrw(mc.combined_month_revenue_krw)}</div>
-        <div class="kpi-meta">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
+        <div class="kpi-meta">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.karrot_channels?.revenue_krw || 0) > 0 ? ` · 당근 ${formatKrw(mc.karrot_channels.revenue_krw)}` : ""}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">번장 활성 재고</div>
