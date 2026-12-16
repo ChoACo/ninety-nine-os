@@ -2329,8 +2329,35 @@ class HeadlessHubDaemon:
             job = self._bunjang_sync_jobs.get(store_id)
             return dict(job) if job is not None else self._default_bunjang_sync_job(store_id)
 
-    def start_bunjang_full_sync(self, store_id: str) -> dict[str, Any]:
-        """Run Bunjang live catalog sync + sold sync on the 24h Server PC under session lock."""
+    def start_bunjang_full_sync(
+        self,
+        store_id: str,
+        *,
+        mode: str = "full",
+        days: int = 30,
+    ) -> dict[str, Any]:
+        """Run Bunjang sync/maintenance on the 24h Server PC under session lock."""
+        norm_mode = str(mode or "full").strip().lower()
+        if norm_mode not in {
+            "full",
+            "sold_30d",
+            "sold",
+            "live",
+            "push_dirty",
+            "queue",
+            "cleanup_grace",
+        }:
+            raise ValueError(f"Unsupported bunjang sync mode: {mode!r}")
+        days_clamped = max(1, min(365, int(days or 30)))
+        mode_labels = {
+            "full": f"서버 PC 번개장터 전체 동기화 ({days_clamped}일 판매완료 포함) 진행 중...",
+            "sold_30d": f"서버 PC 번개장터 {days_clamped}일 판매완료 동기화 진행 중...",
+            "sold": f"서버 PC 번개장터 {days_clamped}일 판매완료 동기화 진행 중...",
+            "live": "서버 PC 번개장터 활성/숨김 목록 동기화 진행 중...",
+            "push_dirty": "서버 PC 번개장터 수정 미반영 일괄 반영 중...",
+            "queue": "서버 PC 번개장터 등록대기열 동기화 중...",
+            "cleanup_grace": "서버 PC 밴드 판매완료 번장 유예 정리 중...",
+        }
         with self._lock:
             runtime = self._runtimes.get(store_id)
             if runtime is None:
@@ -2340,11 +2367,14 @@ class HeadlessHubDaemon:
                 return dict(existing)
             job = {
                 "store_id": store_id,
+                "mode": norm_mode,
+                "days": days_clamped,
                 "status": "RUNNING",
-                "message": "서버 PC 번개장터 전체 동기화 진행 중...",
+                "message": mode_labels[norm_mode],
                 "started_at": kst_now().isoformat(timespec="seconds"),
                 "finished_at": "",
                 "result_summary": "",
+                "result": {},
                 "error": "",
             }
             self._bunjang_sync_jobs[store_id] = job
@@ -2353,39 +2383,99 @@ class HeadlessHubDaemon:
 
         def _worker() -> None:
             parts_summary: list[str] = []
+            result_payload: dict[str, Any] = {"mode": norm_mode, "days": days_clamped}
             try:
                 with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
-                    live_fn = getattr(runtime, "sync_bunjang_live_listings", None)
-                    if callable(live_fn):
-                        live_res = live_fn()
-                        if isinstance(live_res, dict):
-                            cnt = live_res.get("total", live_res.get("synced", "OK"))
-                            parts_summary.append(f"활성/숨김 동기화 완료 ({cnt})")
-                        elif live_res:
-                            parts_summary.append(str(live_res))
-                    sold_fn = getattr(runtime, "run_bunjang_sync_sold", None)
-                    if callable(sold_fn):
-                        sold_res = sold_fn()
-                        if sold_res:
-                            parts_summary.append(str(sold_res))
-                summary = " · ".join(parts_summary) or "번개장터 전체 동기화 완료"
+                    if norm_mode in {"full", "live"}:
+                        live_fn = getattr(runtime, "sync_bunjang_live_listings", None)
+                        if callable(live_fn):
+                            live_res = live_fn()
+                            result_payload["live"] = live_res
+                            if isinstance(live_res, dict):
+                                cnt = live_res.get(
+                                    "total",
+                                    live_res.get("synced", live_res.get("updated", "OK")),
+                                )
+                                parts_summary.append(f"활성/숨김 동기화 완료 ({cnt})")
+                            elif live_res:
+                                parts_summary.append(str(live_res))
+                    if norm_mode in {"full", "sold_30d", "sold"}:
+                        import_fn = getattr(runtime, "import_bunjang_sold_orders", None)
+                        if callable(import_fn):
+                            imp_res = import_fn(days=days_clamped)
+                            result_payload["sold_orders"] = imp_res
+                            if isinstance(imp_res, dict):
+                                tot = int(
+                                    imp_res.get("total_fetched")
+                                    or imp_res.get("total")
+                                    or (
+                                        int(imp_res.get("updated_existing") or 0)
+                                        + int(imp_res.get("imported_new") or 0)
+                                        + int(imp_res.get("skipped_already_sold") or 0)
+                                    )
+                                )
+                                upd = int(imp_res.get("updated_existing") or 0)
+                                imp_new = int(imp_res.get("imported_new") or 0)
+                                parts_summary.append(
+                                    f"번장 {days_clamped}일 판매완료 {tot}건 수집 "
+                                    f"(신규 {imp_new} · 반영 {upd})"
+                                )
+                            elif imp_res:
+                                parts_summary.append(str(imp_res))
+                        sold_fn = getattr(runtime, "run_bunjang_sync_sold", None)
+                        if callable(sold_fn):
+                            sold_res = sold_fn()
+                            result_payload["sold_sync"] = sold_res
+                            if isinstance(sold_res, dict):
+                                newly = int(sold_res.get("newly_sold_count") or 0)
+                                pages = int(sold_res.get("scanned_pages") or 0)
+                                parts_summary.append(
+                                    f"판매페이지 스캔 {pages}p · 신규판매 {newly}건"
+                                )
+                            elif sold_res:
+                                parts_summary.append(str(sold_res))
+                    elif norm_mode == "push_dirty":
+                        fn = getattr(runtime, "push_all_dirty_bunjang_updates", None)
+                        if callable(fn):
+                            res = fn()
+                            result_payload["push_dirty"] = res
+                            parts_summary.append(f"수정 미반영 일괄 반영 완료 ({res})")
+                    elif norm_mode == "queue":
+                        fn = getattr(runtime, "sync_bunjang_registration_queue", None)
+                        if callable(fn):
+                            res = fn()
+                            result_payload["queue"] = res
+                            parts_summary.append(f"등록대기열 동기화 완료 ({res})")
+                    elif norm_mode == "cleanup_grace":
+                        fn = getattr(runtime, "cleanup_band_sold_bunjang_after_grace", None)
+                        if callable(fn):
+                            res = fn()
+                            result_payload["cleanup_grace"] = res
+                            parts_summary.append(f"유예 정리 완료 ({res})")
+
+                summary = " · ".join(parts_summary) or f"번개장터 동기화 완료 ({norm_mode})"
                 with self._lock:
                     state = self._bunjang_sync_jobs[store_id]
                     state["status"] = "COMPLETED"
                     state["message"] = summary
                     state["result_summary"] = summary
+                    state["result"] = result_payload
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._append_live_op(
                     source="bunjang",
-                    kind="bunjang_full_sync",
+                    kind=f"bunjang_sync_{norm_mode}",
                     message=summary,
                     store_id=store_id,
                 )
                 self._event_bus.publish("bunjang_sync_finished", store_id, snap)
                 self._event_bus.publish("ledger_changed", store_id, snap)
             except Exception as exc:
-                logger.exception("Server PC Bunjang full sync failed for store=%s", store_id)
+                logger.exception(
+                    "Server PC Bunjang sync (%s) failed for store=%s",
+                    norm_mode,
+                    store_id,
+                )
                 with self._lock:
                     state = self._bunjang_sync_jobs[store_id]
                     state["status"] = "FAILED"
@@ -2397,10 +2487,69 @@ class HeadlessHubDaemon:
 
         threading.Thread(
             target=_worker,
-            name=f"nnos-bunjang-full-sync-{store_id}",
+            name=f"nnos-bunjang-sync-{norm_mode}-{store_id}",
             daemon=True,
         ).start()
         return dict(job)
+
+    def run_bunjang_remote_action(
+        self,
+        store_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a targeted Bunjang CDP action on the 24h Server PC under session lock."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+            if runtime is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+        act = str(action or "").strip().lower()
+        body = dict(payload or {})
+        sku_ids = [
+            str(s).strip()
+            for s in (body.get("sku_ids") or ())
+            if str(s or "").strip()
+        ]
+        with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
+            if act == "hide_skus":
+                fn = getattr(runtime, "hide_bunjang_skus", None)
+                if not callable(fn):
+                    raise RuntimeError("hide_bunjang_skus is unavailable on Server PC")
+                res = fn(sku_ids)
+            elif act == "set_hidden_batch":
+                fn = getattr(runtime, "set_bunjang_hidden_batch", None)
+                if not callable(fn):
+                    raise RuntimeError("set_bunjang_hidden_batch is unavailable on Server PC")
+                res = fn(sku_ids, hidden=bool(body.get("hidden", True)))
+            elif act == "delete_remote":
+                fn = getattr(runtime, "delete_bunjang_remote_and_ledger", None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        "delete_bunjang_remote_and_ledger is unavailable on Server PC"
+                    )
+                res = fn(sku_ids)
+            elif act == "push_updates":
+                fn = getattr(runtime, "push_bunjang_updates", None)
+                if not callable(fn):
+                    raise RuntimeError("push_bunjang_updates is unavailable on Server PC")
+                res = fn(sku_ids)
+            elif act == "reconcile_sold_band":
+                fn = getattr(runtime, "reconcile_bunjang_sold_against_band", None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        "reconcile_bunjang_sold_against_band is unavailable on Server PC"
+                    )
+                res = fn()
+            else:
+                raise ValueError(f"Unsupported bunjang remote action: {action!r}")
+        self._append_live_op(
+            source="bunjang",
+            kind=f"bunjang_action_{act}",
+            message=f"번개장터 원격 작업({act}) 완료 ({len(sku_ids)}건)",
+            store_id=store_id,
+        )
+        self._event_bus.publish("ledger_changed", store_id, {"action": act, "count": len(sku_ids)})
+        return {"ok": True, "action": act, "result": res}
 
 
     def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:

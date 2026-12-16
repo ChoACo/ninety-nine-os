@@ -263,20 +263,54 @@ class RemoteHubSyncClient:
         return self._request_json(
             "POST",
             f"/api/stores/{quote(store_id, safe='')}/bunjang/publish",
-            payload={
+            body={
                 "sku_ids": list(sku_ids),
                 "mode": mode,
                 "batch_size": int(batch_size or 50),
                 "submit": bool(submit),
             },
-            timeout=30.0,
+            timeout_sec=30.0,
         )
 
     def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:
         return self._request_json(
             "GET",
             f"/api/stores/{quote(store_id, safe='')}/bunjang/publish/status",
-            timeout=15.0,
+            timeout_sec=15.0,
+        )
+
+    def start_bunjang_sync(
+        self,
+        store_id: str,
+        *,
+        mode: str = "full",
+        days: int = 30,
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/api/stores/{quote(store_id, safe='')}/bunjang/sync/start",
+            body={"mode": str(mode or "full"), "days": int(days or 30)},
+            timeout_sec=30.0,
+        )
+
+    def get_bunjang_sync_status(self, store_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET",
+            f"/api/stores/{quote(store_id, safe='')}/bunjang/sync/status",
+            timeout_sec=15.0,
+        )
+
+    def run_bunjang_action(
+        self,
+        store_id: str,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/api/stores/{quote(store_id, safe='')}/bunjang/action",
+            body={"action": str(action), "payload": dict(payload or {})},
+            timeout_sec=180.0,
         )
 
     def get_rotation_publish_status(self, store_id: str) -> dict[str, Any]:
@@ -863,6 +897,19 @@ class RemoteCdpCommandDelegate:
         "enqueue_band_channeling_reservations",
         "publish_bunjang_instant",
         "publish_bunjang_batch",
+        "run_bunjang_sync_sold",
+        "sync_bunjang_live_listings",
+        "import_bunjang_sold_orders",
+        "push_all_dirty_bunjang_updates",
+        "sync_bunjang_registration_queue",
+        "cleanup_band_sold_bunjang_after_grace",
+        "hide_bunjang_skus",
+        "set_bunjang_hidden_batch",
+        "delete_bunjang_remote_and_ledger",
+        "push_bunjang_updates",
+        "reconcile_bunjang_sold_against_band",
+        "crawl_and_rebuild_bunjang_ledger",
+        "warm_bunjang_role_tabs",
         "set_band_comment_permission",
         "post_band_winner_mentions",
         "open_channel_login",
@@ -1127,12 +1174,176 @@ class RemoteCdpCommandDelegate:
                 return orig_open_login(channel, action)
             return ""
 
+        def _remote_bunjang_sync_job(
+            *,
+            mode: str,
+            days: int = 30,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            result_key: str | None = None,
+        ) -> dict[str, Any]:
+            if callable(progress_callback):
+                progress_callback(0, 100, f"서버 PC 번개장터 동기화({mode}) 위임 중...")
+            client.start_bunjang_sync(store_id, mode=mode, days=int(days or 30))
+            job = _wait_job(
+                lambda: client.get_bunjang_sync_status(store_id),
+                progress_callback,
+            )
+            res_map = job.get("result") if isinstance(job.get("result"), dict) else {}
+            inner = res_map.get(result_key) if result_key and isinstance(res_map, dict) else None
+            if isinstance(inner, dict):
+                merged = dict(inner)
+                merged.setdefault("delegated", True)
+                merged.setdefault("summary", job.get("result_summary", ""))
+                return merged
+            return {
+                "delegated": True,
+                "remote_job": job,
+                "summary": job.get("result_summary", ""),
+                "result": res_map,
+            }
+
+        def _remote_run_bunjang_sync_sold(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="sold_30d",
+                days=30,
+                progress_callback=progress_callback,
+                result_key="sold_sync",
+            )
+
+        def _remote_sync_bunjang_live(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="live",
+                progress_callback=progress_callback,
+                result_key="live",
+            )
+
+        def _remote_import_bunjang_sold(
+            *,
+            days: int = 30,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="sold_30d",
+                days=int(days or 30),
+                progress_callback=progress_callback,
+                result_key="sold_orders",
+            )
+
+        def _remote_push_all_dirty_bunjang(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="push_dirty",
+                progress_callback=progress_callback,
+                result_key="push_dirty",
+            )
+
+        def _remote_sync_bunjang_queue(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="queue",
+                progress_callback=progress_callback,
+                result_key="queue",
+            )
+
+        def _remote_cleanup_bunjang_grace(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="cleanup_grace",
+                progress_callback=progress_callback,
+                result_key="cleanup_grace",
+            )
+
+        def _remote_crawl_bunjang_ledger(
+            *,
+            progress_callback: Callable[[int, int, str], None] | None = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_sync_job(
+                mode="full",
+                days=30,
+                progress_callback=progress_callback,
+            )
+
+        def _remote_bunjang_action(
+            action: str,
+            sku_ids: Any = None,
+            extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            payload: dict[str, Any] = dict(extra or {})
+            if sku_ids is not None:
+                payload["sku_ids"] = [
+                    str(s).strip() for s in (sku_ids or ()) if str(s or "").strip()
+                ]
+            resp = client.run_bunjang_action(store_id, action, payload)
+            inner = resp.get("result") if isinstance(resp, dict) else None
+            if isinstance(inner, dict):
+                out = dict(inner)
+                out.setdefault("delegated", True)
+                return out
+            return {"delegated": True, "action": action, "result": inner}
+
+        def _remote_hide_bunjang_skus(sku_ids: Any, **_kwargs: Any) -> dict[str, Any]:
+            return _remote_bunjang_action("hide_skus", sku_ids)
+
+        def _remote_set_bunjang_hidden_batch(
+            sku_ids: Any,
+            *,
+            hidden: bool = True,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            return _remote_bunjang_action(
+                "set_hidden_batch", sku_ids, {"hidden": bool(hidden)}
+            )
+
+        def _remote_delete_bunjang_remote(sku_ids: Any, **_kwargs: Any) -> dict[str, Any]:
+            return _remote_bunjang_action("delete_remote", sku_ids)
+
+        def _remote_push_bunjang_updates(sku_ids: Any, **_kwargs: Any) -> dict[str, Any]:
+            return _remote_bunjang_action("push_updates", sku_ids)
+
+        def _remote_reconcile_bunjang_sold_band(**_kwargs: Any) -> dict[str, Any]:
+            return _remote_bunjang_action("reconcile_sold_band")
+
+        def _remote_warm_bunjang_role_tabs(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"delegated": True, "skipped_on_main_pc": True}
+
         runtime.import_band_incremental_ledger = _remote_band_scan
         runtime.import_band_30d_ledger = _remote_band_30d
         runtime.reconcile_band_sales_and_hide_bunjang = _remote_reconcile
         runtime.enqueue_band_channeling_reservations = _remote_publish
         runtime.publish_bunjang_instant = _remote_publish_bunjang_instant
         runtime.publish_bunjang_batch = _remote_publish_bunjang_batch
+        runtime.run_bunjang_sync_sold = _remote_run_bunjang_sync_sold
+        runtime.sync_bunjang_live_listings = _remote_sync_bunjang_live
+        runtime.import_bunjang_sold_orders = _remote_import_bunjang_sold
+        runtime.push_all_dirty_bunjang_updates = _remote_push_all_dirty_bunjang
+        runtime.sync_bunjang_registration_queue = _remote_sync_bunjang_queue
+        runtime.cleanup_band_sold_bunjang_after_grace = _remote_cleanup_bunjang_grace
+        runtime.hide_bunjang_skus = _remote_hide_bunjang_skus
+        runtime.set_bunjang_hidden_batch = _remote_set_bunjang_hidden_batch
+        runtime.delete_bunjang_remote_and_ledger = _remote_delete_bunjang_remote
+        runtime.push_bunjang_updates = _remote_push_bunjang_updates
+        runtime.reconcile_bunjang_sold_against_band = _remote_reconcile_bunjang_sold_band
+        runtime.crawl_and_rebuild_bunjang_ledger = _remote_crawl_bunjang_ledger
+        runtime.warm_bunjang_role_tabs = _remote_warm_bunjang_role_tabs
         runtime.set_band_comment_permission = _remote_set_band_permission
         runtime.post_band_winner_mentions = _remote_post_winner_mentions
         runtime.open_channel_login = _remote_open_channel_login

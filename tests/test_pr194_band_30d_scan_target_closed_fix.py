@@ -1,10 +1,9 @@
-"""PR-194: Fix Band 30-day full scan 'Page.content: Target page, context or browser has been closed'."""
+"""PR-194: Fix Band 30-day full scan TargetClosedError on Page.content."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from nnos.channels.band.shell_band.band_session import (
@@ -19,9 +18,12 @@ KST = timezone(timedelta(hours=9))
 
 
 def test_band_session_status_never_prunes_tabs_and_my_post_is_protected(tmp_path: Path) -> None:
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "DevToolsActivePort").write_text("9222\n/devtools/browser/abc\n", encoding="utf-8")
+    session = BandSession(tmp_path)
+    session.profile.mkdir(parents=True, exist_ok=True)
+    (session.profile / "DevToolsActivePort").write_text(
+        "9222\n/devtools/browser/abc\n",
+        encoding="utf-8",
+    )
 
     closed_urls: list[str] = []
 
@@ -30,7 +32,6 @@ def test_band_session_status_never_prunes_tabs_and_my_post_is_protected(tmp_path
             closed_urls.append(url)
             return MagicMock()
 
-    session = BandSession(profile)
     session._opener = _FakeOpener()  # type: ignore[assignment]
     pages = [
         {"type": "page", "id": "t1", "url": DEFAULT_BAND_URL},
@@ -58,7 +59,7 @@ def test_band_session_status_never_prunes_tabs_and_my_post_is_protected(tmp_path
 
 
 def test_band_history_collector_close_session_keeps_chrome_alive() -> None:
-    collector = BandHistoryCollector(repo=MagicMock())
+    collector = BandHistoryCollector.__new__(BandHistoryCollector)
     fake_session = MagicMock()
     fake_playwright = MagicMock()
     guard = suppress_band_tab_pruning()
@@ -100,12 +101,8 @@ def test_collect_own_posts_keeps_collected_posts_on_mid_scroll_target_closed() -
         def wait_for_timeout(self, _ms: int) -> None:
             pass
 
-    repo = SimpleNamespace(
-        record_posts=lambda posts, **kw: None,
-        record_run=lambda **kw: None,
-        save_posts=lambda posts: len(posts),
-    )
-    collector = BandHistoryCollector(repo=repo, now_fn=lambda: now)
+    collector = BandHistoryCollector.__new__(BandHistoryCollector)
+    collector._now = lambda: now  # type: ignore[method-assign]
     collector._open_account_page = lambda *a, **kw: _FlakyPage()  # type: ignore[method-assign]
     collector._close_session = lambda _acc: None  # type: ignore[method-assign]
     collector._scroll_to_bottom_and_wait = lambda _p, **kw: True  # type: ignore[method-assign]

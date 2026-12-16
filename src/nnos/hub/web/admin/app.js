@@ -1182,7 +1182,12 @@ async function renderSystemView(signal) {
       <div class="card" style="display:flex;flex-direction:column;gap:12px;">
         <div class="card-title" style="margin-bottom:0;"><span>🖥 24시간 허브 서버 제어 & 로그</span></div>
         <div style="font-size:12px;color:rgb(var(--theme-muted));">
-          가동 스토어: ${escapeHtml((diag.stores || state.stores).join(", "))}
+          가동 스토어: ${escapeHtml((diag.stores || state.stores).join(", "))} · 현재 선택: <strong>${escapeHtml(storeLabel(state.activeStore))}</strong>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="btn btn-primary" id="hubBandScanQuickBtn">🔍 밴드 3일 증분 스캔</button>
+          <button type="button" class="btn" id="hubBandScanFullBtn">📋 밴드 30일 전체 스캔</button>
+          <button type="button" class="btn btn-primary" id="hubBunjangSold30dBtn">⚡ 번장 30일 판매완료 동기화</button>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn" id="hubBackupBtn">💾 지금 DB 백업</button>
@@ -1311,6 +1316,53 @@ async function renderSystemView(signal) {
       showToast(toastHost, "토큰을 즉시 폐기했습니다.");
       void renderSystemView();
     });
+  });
+
+  const triggerHubBandScan = async (mode, days) => {
+    const sid = encodeURIComponent(state.activeStore);
+    try {
+      const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
+        method: "POST",
+        body: JSON.stringify({ mode, days }),
+      });
+      if (res && res.job) {
+        updateLiveBandJob(res.job);
+      }
+      showToast(
+        toastHost,
+        `[${storeLabel(state.activeStore)}] 서버 PC 밴드 ${days}일 스캔을 시작했습니다.`,
+        { kind: "success" },
+      );
+      scheduleLiveOpsRefresh(600);
+    } catch (err) {
+      showToast(toastHost, `밴드 스캔 시작 실패: ${err.message}`, { kind: "error", durationMs: 4500 });
+    }
+  };
+  document.getElementById("hubBandScanQuickBtn")?.addEventListener("click", () => void triggerHubBandScan("incremental", 3));
+  document.getElementById("hubBandScanFullBtn")?.addEventListener("click", () => void triggerHubBandScan("full", 30));
+  document.getElementById("hubBunjangSold30dBtn")?.addEventListener("click", async () => {
+    const sid = encodeURIComponent(state.activeStore);
+    const btn = document.getElementById("hubBunjangSold30dBtn");
+    if (btn) btn.disabled = true;
+    try {
+      await client.apiFetch(`/api/stores/${sid}/bunjang/sync/start`, {
+        method: "POST",
+        body: JSON.stringify({ mode: "sold_30d", days: 30 }),
+      });
+      showToast(
+        toastHost,
+        `[${storeLabel(state.activeStore)}] 서버 PC 번장 30일 판매완료 동기화를 시작했습니다.`,
+        { kind: "success" },
+      );
+      scheduleLiveOpsRefresh(600);
+    } catch (err) {
+      showToast(toastHost, `번장 30일 판매완료 동기화 실패: ${err.message}`, {
+        kind: "error",
+        durationMs: 4500,
+      });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   document.getElementById("hubBackupBtn")?.addEventListener("click", async () => {
@@ -1488,6 +1540,23 @@ async function bootstrap() {
             actionLabel: "결과 보기",
             onAction: () => switchTab("rotation"),
           });
+          void refreshActiveTab();
+        } else if (evt === "bunjang_sync_progress") {
+          const p = data.payload || {};
+          hud.setJob(p.message || "서버 PC 번개장터 동기화 진행 중...");
+          scheduleLiveOpsRefresh(600);
+        } else if (evt === "bunjang_sync_finished") {
+          const p = data.payload || {};
+          hud.setJob("");
+          const failed = String(p.status || "").toUpperCase() === "FAILED";
+          showToast(
+            toastHost,
+            failed
+              ? `번개장터 동기화 실패: ${p.error || p.message || "오류"}`
+              : p.result_summary || p.message || "번개장터 동기화가 완료되었습니다.",
+            { kind: failed ? "error" : "success", durationMs: 4800 },
+          );
+          scheduleLiveOpsRefresh(450);
           void refreshActiveTab();
         } else if (evt === "sku_synced" || evt === "media_synced") {
           scheduleLiveOpsRefresh(450);

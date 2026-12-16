@@ -1852,10 +1852,43 @@ class HubApiServer:
                         return
                     store_id = unquote(parts[2])
                     try:
-                        job = daemon.start_bunjang_full_sync(store_id)
+                        job = daemon.start_bunjang_full_sync(
+                            store_id,
+                            mode=str(body.get("mode") or "full"),
+                            days=int(body.get("days", 30) or 30),
+                        )
                         self._send_json(200, {"ok": True, "job": job})
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
+                    return
+
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["bunjang", "action"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    action = str(body.get("action") or "").strip()
+                    if not action:
+                        self._send_json(400, {"error": "action is required"})
+                        return
+                    try:
+                        out = daemon.run_bunjang_remote_action(
+                            store_id,
+                            action,
+                            body.get("payload") if isinstance(body.get("payload"), dict) else body,
+                        )
+                        self._send_json(200, out)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
                     except Exception as exc:
                         self._send_json(500, {"error": str(exc)})
                     return

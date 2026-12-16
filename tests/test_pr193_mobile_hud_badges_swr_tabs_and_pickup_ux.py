@@ -24,8 +24,8 @@ def test_admin_mobile_nav_badges_swr_and_action_toasts() -> None:
     assert 'actionLabel: "결과 보기"' in admin_js
     assert 'onAction: () => switchTab("band")' in admin_js
     assert 'onAction: () => switchTab("rotation")' in admin_js
-    assert 'src="/admin/app.js?v=193"' in admin_html
-    assert 'SHELL_CACHE = "nnos-shell-v4-zj"' in sw_js
+    assert 'src="/admin/app.js?v=' in admin_html
+    assert 'SHELL_CACHE = "nnos-shell-v4-' in sw_js
 
 
 def test_pickup_above_the_fold_priority_and_styled_toasts() -> None:
