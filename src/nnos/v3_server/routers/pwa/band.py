@@ -137,3 +137,31 @@ def pwa_winner_batch(
     d = require_daemon(request)
     rows = list(body.get("rows") or [])
     return dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))
+
+
+@router.post(
+    "/api/stores/{store_id}/band/unconfirmed/{band_pid}/resolve",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_band_unconfirmed_resolve(
+    store_id: str,
+    band_pid: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    res = dict(
+        call_daemon(
+            d.resolve_unconfirmed_band_post,
+            store_id,
+            band_pid,
+            action=str(body.get("action") or "confirm"),
+            buyer_nickname=str(body.get("buyer_nickname") or ""),
+            sold_price_krw=body.get("sold_price_krw"),
+        )
+    )
+    cache = get_hub_cache()
+    cache.invalidate(f"band:{store_id}:")
+    cache.invalidate(f"mc:{store_id}")
+    cache.invalidate(f"pickup:{store_id}:")
+    return res

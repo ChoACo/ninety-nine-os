@@ -2014,6 +2014,35 @@ class HeadlessHubDaemon:
         snapshot["scan_job"] = self.get_band_scan_status(store_id)
         return snapshot
 
+    def resolve_unconfirmed_band_post(
+        self,
+        store_id: str,
+        band_pid: str,
+        *,
+        action: str,
+        buyer_nickname: str = "",
+        sold_price_krw: int | None = None,
+    ) -> dict[str, Any]:
+        """Confirm an unconfirmed Band bid into SOLD ledger (no Band comment) or dismiss it."""
+        from nnos.ledger.mobile_band_repo import resolve_unconfirmed_band_post as _resolve_band
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        res = _resolve_band(
+            runtime.db,
+            band_pid=band_pid,
+            action=action,
+            buyer_nickname=buyer_nickname,
+            sold_price_krw=sold_price_krw,
+        )
+        payload = {"store_id": store_id, **res}
+        self._event_bus.publish("band_updated", store_id, payload)
+        if res.get("post_status") == "SOLD":
+            self._event_bus.publish("pickup_updated", store_id, payload)
+        return payload
+
     def start_band_scan(
         self,
         store_id: str,

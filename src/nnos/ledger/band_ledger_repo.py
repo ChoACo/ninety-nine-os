@@ -225,13 +225,18 @@ class BandLedgerRepository:
                     continue
                 band_pid = post.band_pid or extract_band_pid(url, post.post_uid)
                 existing = conn.execute(
-                    "SELECT post_status, sold_price_krw, winning_comment, buyer_name "
+                    "SELECT post_status, sold_price_krw, winning_comment, "
+                    "buyer_name, comment_count "
                     "FROM band_ledger_posts "
                     "WHERE band_pid = ? OR post_url = ? LIMIT 1;",
                     (band_pid, url),
                 ).fetchone()
                 status = post.post_status
                 sold_price = post.sold_price_krw
+                buyer_name = post.buyer_name
+                if existing is not None and str(existing["post_status"]) == "DISMISSED":
+                    if post.comment_count <= int(existing["comment_count"] or 0):
+                        status = "DISMISSED"
                 if existing is not None and str(existing["post_status"]) == "SOLD":
                     existing_comment = str(existing["winning_comment"] or "")
                     existing_buyer = str(existing["buyer_name"] or "").strip()
@@ -254,6 +259,12 @@ class BandLedgerRepository:
                         status = "SOLD"
                         if sold_price is None and existing["sold_price_krw"] is not None:
                             sold_price = int(existing["sold_price_krw"])
+                if status == "BID_CANDIDATE" and not str(buyer_name or "").strip():
+                    from nnos.ledger.mobile_band_repo import extract_last_commenter_nickname
+
+                    buyer_name = extract_last_commenter_nickname(
+                        post.comments_summary or post.winning_comment
+                    )
                 conn.execute(
                     """
                     INSERT INTO band_ledger_posts (
@@ -337,7 +348,7 @@ class BandLedgerRepository:
                         status,
                         max(0, int(post.comment_count or 0)),
                         post.winning_comment,
-                        post.buyer_name,
+                        buyer_name,
                         post.comments_summary,
                         post.thumbnail_path,
                         json.dumps(list(post.photo_urls), ensure_ascii=False),
