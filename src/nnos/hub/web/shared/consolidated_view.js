@@ -675,6 +675,17 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
     return groups;
   }
 
+  function isDateItemCancelled(it) {
+    return Boolean(
+      it &&
+        (it.cancelled ||
+          it.is_cancelled ||
+          it.sale_cancelled ||
+          String(it.status || "").toUpperCase() === "CANCELLED" ||
+          String(it.display_stage || "").toLowerCase() === "cancelled"),
+    );
+  }
+
   function renderDateStripHtml() {
     const items = allItems();
     const todayIso = getKstTodayIso();
@@ -682,11 +693,21 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
     for (const it of items) {
       const d = String(it.sold_at || "").slice(0, 10);
       if (!d || d.length !== 10) continue;
-      const entry = countsByDate.get(d) || { total: 0, pending: 0, done: 0 };
-      entry.total += 1;
-      if (it.display_stage === "done") entry.done += 1;
-      else entry.pending += 1;
+      const entry = countsByDate.get(d) || { total: 0, pending: 0, done: 0, cancelled: 0 };
+      if (isDateItemCancelled(it)) {
+        entry.cancelled += 1;
+      } else {
+        entry.total += 1;
+        if (it.display_stage === "done") entry.done += 1;
+        else entry.pending += 1;
+      }
       countsByDate.set(d, entry);
+    }
+
+    const todayStat = countsByDate.get(todayIso) || { total: 0, pending: 0, done: 0, cancelled: 0 };
+    const hideEmptyToday = !state.customDate && todayStat.total === 0 && todayStat.cancelled === 0;
+    if (hideEmptyToday && state.selectedDate === todayIso) {
+      state.selectedDate = "";
     }
 
     const stripDays = state.period === "30d" ? 14 : 7;
@@ -694,24 +715,32 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
     if (state.customDate) {
       dateSet.add(state.customDate);
     } else {
-      for (let i = 0; i < stripDays; i += 1) {
+      const startOffset = hideEmptyToday ? 1 : 0;
+      for (let i = startOffset; i < startOffset + stripDays; i += 1) {
         dateSet.add(shiftIsoDate(todayIso, -i));
       }
       for (const d of countsByDate.keys()) {
-        dateSet.add(d);
+        if (!(hideEmptyToday && d === todayIso)) {
+          dateSet.add(d);
+        }
       }
     }
     const dates = Array.from(dateSet).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
 
-    const totalAll = items.length;
-    const pendingAll = items.filter((i) => i.display_stage !== "done").length;
+    const activeAll = items.filter((i) => !isDateItemCancelled(i));
+    const totalAll = activeAll.length;
+    const pendingAll = activeAll.filter((i) => i.display_stage !== "done").length;
+    const cancelledAll = items.length - totalAll;
     const periodNames = { today: "오늘", "3d": "최근 3일", "7d": "최근 7일", "30d": "최근 30일" };
 
+    const selStat = state.selectedDate
+      ? countsByDate.get(state.selectedDate) || { total: 0, pending: 0, done: 0, cancelled: 0 }
+      : null;
     const summaryText = state.customDate
-      ? `📅 ${formatKoreanDateLabel(state.customDate)} 지정 보기 · 총 ${totalAll}벌`
-      : state.selectedDate
-        ? `📅 ${formatKoreanDateLabel(state.selectedDate)} · 미완료 ${countsByDate.get(state.selectedDate)?.pending || 0}벌 / 총 ${countsByDate.get(state.selectedDate)?.total || 0}벌`
-        : `📅 ${periodNames[state.period] || "최근 7일"} 날짜별 보기 · 미완료 ${pendingAll}벌`;
+      ? `📅 ${formatKoreanDateLabel(state.customDate)} 지정 보기 · 총 ${totalAll}벌${cancelledAll > 0 ? ` · 취소 ${cancelledAll}건` : ""}`
+      : state.selectedDate && selStat
+        ? `📅 ${formatKoreanDateLabel(state.selectedDate)} · 미완료 ${selStat.pending}벌 / 총 ${selStat.total}벌${selStat.cancelled > 0 ? ` · 취소 ${selStat.cancelled}건` : ""}`
+        : `📅 ${periodNames[state.period] || "최근 7일"} 날짜별 보기 · 미완료 ${pendingAll}벌${cancelledAll > 0 ? ` · 취소 ${cancelledAll}건` : ""}`;
 
     const allPillHtml = state.customDate
       ? ""
@@ -755,11 +784,16 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
       })
       .join("");
 
+    const todayBadgeHtml = hideEmptyToday
+      ? `<span class="chip muted" title="오늘(${escapeHtml(todayIso)})은 아직 마감 전(0건)이라 날짜 목록에서 자동 숨김 처리되었습니다." style="font-size:11px;padding:3px 8px;">오늘 ${Number(todayIso.slice(5, 7))}/${Number(todayIso.slice(8, 10))} · 마감 전</span>`
+      : "";
+
     return `
       <section id="cvDateStripCard" class="date-strip-card" aria-label="날짜 및 요일별 통합 필터">
         <div class="date-strip-head">
           <div class="date-strip-summary">${escapeHtml(summaryText)}</div>
           <div class="date-strip-actions">
+            ${todayBadgeHtml}
             ${
               state.selectedDate || state.customDate
                 ? `<button type="button" class="btn" id="cvDateResetBtn" title="전체보기" aria-label="전체보기" style="padding:3px 8px;font-size:11px;min-height:26px;">✕</button>`

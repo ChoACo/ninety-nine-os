@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "project": "ninety-nine-os-v3",
+  "repo": "ChoACo/ninety-nine-os",
+  "branch": "v3",
+  "last_commit": "95f585",
+  "updated_at": "2026-12-17T06:40:00+09:00",
+  "conventions": {
+    "terminology": {
+      "서버": "항시 가동되는 v3 허브 서버PC (https://os.ninety-nine-vintage.store)"
+    },
+    "agent_handoff_rule": "작업이 끝날 때마다 이 파일(.agent-state.json)의 current_status, recent_logs, known_gaps를 최신 상태로 업데이트한다."
+  },
+  "current_status": {
+    "server_domain": "https://os.ninety-nine-vintage.store",
+    "ci_cd": {
+      "workflow": ".github/workflows/deploy-v3.yml",
+      "secret": "NNOS_ADMIN_TOKEN",
+      "last_verified_run_id": "49908311660",
+      "status": "passing"
+    },
+    "key_stabilizations_applied": [
+      "서버 측 SigLIP 및 학습 루프 비활성화 (NNOS_DISABLE_LOCAL_SIGLIP=1, NNOS_DISABLE_LEARNING_LOOP=1)",
+      "SWR 캐시 및 SQLite 캐시 크기 축소 (PRAGMA cache_size=-4000, NNOS_SQLITE_CACHE_KB=8000)",
+      "overload_guard / diagnostics / security / app / _helpers / webapp 버그 수정",
+      "Patch 23 기능 병합 (/admin 스켈레톤, 다중채널 인벤토리, /pickup 판매취소 및 DB 영속화)",
+      "git push 시 GitHub Actions를 통한 서버 자동 self-update 및 재기동 구축"
+    ]
+  },
+  "known_architectural_gaps": [
+    "단일 프로세스 Uvicorn + 인메모리 상태(JobQueue, EventBus, RateLimiter, SWR Cache) 구조로 재기동 시 큐/세션 상태 휘발",
+    "SQLite WAL + 단일 파일 DB 기반(고가용성/다중 노드 수평 확장 불가, 백업/복구 및 I/O 경합 한계)",
+    "Windows 작업 스케줄러(NinetyNineOS_v3_24x7_Hub) + 03:00 일일 재부팅 의존 (무중단 Blue-Green/컨테이너 오케스트레이션 아님)",
+    "Playwright/WebCDP 브라우저 자동화가 동일 서버 프로세스/호스트 자원에 결합되어 있어 고부하 시 리소스 격리 약함",
+    "정량적 부하 테스트, APM/Prometheus/Grafana 수준의 중앙 관측성 및 자동 롤백 체계 부재"
+  ],
+  "recent_logs": [
+    {
+      "timestamp": "2026-12-17T06:24:12+09:00",
+      "summary": "서버 안정화(3af43eb), 원격 업데이트 스크립트(5b28e94), GitHub Actions 자동 배포 워크플로우(95f585) 구축 및 Run 49908311660 통과 확인"
+    },
+    {
+      "timestamp": "2026-12-17T06:29:12+09:00",
+      "summary": "프로젝트 루트에 상태 인수인계용 .agent-state.json 생성 및 서버 아키텍처 현주소 진단"
+    },
+    {
+      "timestamp": "2026-12-17T06:40:00+09:00",
+      "summary": "pickup date_strip.js 및 consolidated_view.js에서 판매취소 건을 대기/전체 집계에서 분리하고, 마감 전 0건인 오늘 날짜 알약을 자동 숨김 처리"
+    }
+  ]
+}
