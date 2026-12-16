@@ -104,6 +104,131 @@ def _load_pickup_marks(conn: sqlite3.Connection, channel_code: str) -> dict[str,
     }
 
 
+def _ensure_pickup_cancellations_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pickup_cancellations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_code TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            sku_id TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            cancelled_at TEXT NOT NULL,
+            UNIQUE(channel_code, item_key)
+        );
+        """
+    )
+
+
+def _load_pickup_cancellations(
+    conn: sqlite3.Connection, channel_code: str | None = None
+) -> dict[tuple[str, str], tuple[str, str]]:
+    try:
+        if channel_code:
+            rows = conn.execute(
+                """
+                SELECT channel_code, item_key, reason, cancelled_at
+                FROM pickup_cancellations
+                WHERE LOWER(channel_code) = LOWER(?);
+                """,
+                (channel_code,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT channel_code, item_key, reason, cancelled_at
+                FROM pickup_cancellations;
+                """
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {
+        (str(row["channel_code"] or "").strip().lower(), str(row["item_key"] or "").strip()): (
+            str(row["reason"] or ""),
+            str(row["cancelled_at"] or ""),
+        )
+        for row in rows
+    }
+
+
+def record_pickup_cancellation_on_conn(
+    conn: sqlite3.Connection,
+    *,
+    channel_code: str,
+    item_key: str,
+    sku_id: str,
+    reason: str,
+    cancelled_at: str,
+) -> dict[str, Any]:
+    """Persist pickup sale cancellation and revert linked SKU state on an open write connection."""
+    norm_channel = str(channel_code or "band").strip().lower() or "band"
+    norm_key = str(item_key or "").strip()
+    norm_sku = str(sku_id or "").strip()
+    norm_reason = str(reason or "노쇼/판매불가").strip() or "노쇼/판매불가"
+    _ensure_pickup_cancellations_schema(conn)
+    conn.execute(
+        """
+        INSERT INTO pickup_cancellations (channel_code, item_key, sku_id, reason, cancelled_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(channel_code, item_key) DO UPDATE SET
+            sku_id = CASE
+                WHEN excluded.sku_id != '' THEN excluded.sku_id
+                ELSE pickup_cancellations.sku_id
+            END,
+            reason = excluded.reason,
+            cancelled_at = excluded.cancelled_at;
+        """,
+        (norm_channel, norm_key, norm_sku, norm_reason, cancelled_at),
+    )
+    if norm_sku:
+        try:
+            conn.execute(
+                """
+                UPDATE skus
+                SET state = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM channel_listings AS cl
+                            WHERE cl.sku_id = skus.sku_id AND cl.listing_status = 'ACTIVE'
+                        ) THEN 'LISTED'
+                        ELSE 'ANALYZED'
+                    END,
+                    final_sold_price = NULL,
+                    sold_channel = NULL,
+                    updated_at = ?
+                WHERE sku_id = ?;
+                """,
+                (cancelled_at, norm_sku),
+            )
+        except sqlite3.OperationalError:
+            pass
+    return {
+        "channel_code": norm_channel,
+        "item_key": norm_key,
+        "sku_id": norm_sku,
+        "cancelled": True,
+        "reason": norm_reason,
+        "cancelled_at": cancelled_at,
+    }
+
+
+def _annotate_cancellations(
+    items: list[dict[str, Any]],
+    cancellations: dict[tuple[str, str], tuple[str, str]],
+) -> None:
+    for item in items:
+        ch = str(item.get("channel_code") or "band").strip().lower()
+        key = str(item.get("item_key") or "").strip()
+        hit = cancellations.get((ch, key))
+        if hit is not None:
+            item["cancelled"] = True
+            item["cancel_reason"] = hit[0]
+            item["cancelled_at"] = hit[1]
+        else:
+            item.setdefault("cancelled", False)
+            item.setdefault("cancel_reason", "")
+            item.setdefault("cancelled_at", "")
+
+
 
 _BAND_NOTICE_KEYWORDS: tuple[str, ...] = (
     "마감",
@@ -599,10 +724,15 @@ def list_sold_pickup_items(
                 ]
             ordered_items = _sort_pickup_items_desc(items)
             buyer_groups = []
+        cancels = _load_pickup_cancellations(
+            conn, None if norm_channel == "all" else norm_channel
+        )
+        _annotate_cancellations(ordered_items, cancels)
 
-    picked_up_count = sum(1 for it in ordered_items if it["picked_up"])
-    total_count = len(ordered_items)
-    total_revenue = sum(int(it.get("sold_price_krw") or 0) for it in ordered_items)
+    active_items = [it for it in ordered_items if not it.get("cancelled")]
+    picked_up_count = sum(1 for it in active_items if it["picked_up"])
+    total_count = len(active_items)
+    total_revenue = sum(int(it.get("sold_price_krw") or 0) for it in active_items)
 
     return {
         "store_id": store_id,
@@ -1066,6 +1196,7 @@ __all__ = [
     "list_sku_media_candidates",
     "list_sku_media_files",
     "list_sold_pickup_items",
+    "record_pickup_cancellation_on_conn",
     "resolve_period_start_date",
     "set_pickup_mark",
 ]

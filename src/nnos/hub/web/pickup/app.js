@@ -36,17 +36,18 @@ import {
 } from "./modules/offline_queue.js?v=304";
 import {
   batchTogglePickup,
+  cancelSale,
   loadPickup,
   renderList,
   schedulePickupReload,
   togglePickup,
-} from "./modules/pickup_actions.js?v=304";
+} from "./modules/pickup_actions.js?v=305";
 import {
   checkDamineUnconfirmedQueue,
   mountConsolidatedSessionIfAllowed,
   switchPickupSession,
   teardownConsolidatedSession,
-} from "./modules/sessions.js?v=304";
+} from "./modules/sessions.js?v=305";
 
 hooks.loadPickup = loadPickup;
 hooks.renderList = renderList;
@@ -54,6 +55,7 @@ hooks.syncOfflineQueueBadge = syncOfflineQueueBadge;
 hooks.enqueueOfflineToggle = enqueueOfflineToggle;
 hooks.flushOfflineQueue = flushOfflineQueue;
 hooks.togglePickup = togglePickup;
+hooks.cancelSale = cancelSale;
 hooks.batchTogglePickup = batchTogglePickup;
 hooks.schedulePickupReload = schedulePickupReload;
 hooks.checkDamineUnconfirmedQueue = checkDamineUnconfirmedQueue;

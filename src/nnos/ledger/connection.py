@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import random
 import sqlite3
 import threading
@@ -29,6 +30,18 @@ logger = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 CheckpointMode = Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"]
+
+
+def _resolve_sqlite_cache_size_kb() -> int:
+    raw = os.getenv("NNOS_SQLITE_CACHE_KB", "").strip()
+    if raw:
+        try:
+            kb = abs(int(raw))
+            return max(1024, min(64000, kb))
+        except ValueError:
+            pass
+    # Keep per-connection cache compact so multi-threaded 24/7 hubs fit in 8GB RAM.
+    return 8000
 
 
 class LedgerMigrationError(RuntimeError):
@@ -87,7 +100,7 @@ class LedgerDatabase:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA cache_size = -64000;")
+        conn.execute(f"PRAGMA cache_size = -{_resolve_sqlite_cache_size_kb()};")
         conn.execute("PRAGMA temp_store = MEMORY;")
         with self._registry_lock:
             self._open_connections.add(conn)

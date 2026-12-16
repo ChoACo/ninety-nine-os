@@ -99,11 +99,18 @@ export function openItemDetailSheet(item) {
     </div>
   `;
 
-  const footerHtml = `
+  const isCancelled = Boolean(
+    item.cancelled || item.is_cancelled || item.sale_cancelled || String(item.status || "").toUpperCase() === "CANCELLED",
+  );
+  const footerHtml = isCancelled
+    ? `<span class="chip err" style="flex:1;justify-content:center;height:44px;font-size:13px;">✕ 판매취소 처리된 상품</span>
+       ${origUrls.length ? `<button type="button" id="sheetZoomAllBtn" class="btn" style="height:44px;">🔍 사진 확대 (${origUrls.length})</button>` : ""}`
+    : `
     <button type="button" id="sheetTogglePickupBtn" class="btn ${picked ? "" : "btn-emerald"}" style="flex:1;height:44px;font-size:14px;">
       ${picked ? "↩ 픽업 대기로 되돌리기" : "✓ 픽업 완료 처리"}
     </button>
     ${origUrls.length ? `<button type="button" id="sheetZoomAllBtn" class="btn" style="height:44px;">🔍 사진 확대 (${origUrls.length})</button>` : ""}
+    <button type="button" id="sheetCancelSaleBtn" class="btn btn-danger" style="height:44px;">✕ 판매취소</button>
   `;
 
   sheet.open({
@@ -124,6 +131,30 @@ export function openItemDetailSheet(item) {
         close(false);
         await hooks.togglePickup(item.channel_code || state.channel, item.item_key, !picked);
       });
+      footerEl.querySelector("#sheetCancelSaleBtn")?.addEventListener("click", async () => {
+        const title = item.title || item.item_key;
+        if (
+          !window.confirm(
+            `[${title}]\n피치 못하게 판매 불가능한 상품으로 '판매취소' 처리할까요?\n(원장 판매 상태 복구 및 구매자 통합 목록에 취소 표시됩니다.)`,
+          )
+        ) {
+          return;
+        }
+        const reasonPrompt = window.prompt(
+          "판매취소 사유를 입력하세요 (예: 노쇼, 분실/파손, 단순변심):",
+          "판매불가/노쇼",
+        );
+        if (reasonPrompt === null) return;
+        close(false);
+        if (typeof hooks.cancelSale === "function") {
+          await hooks.cancelSale(
+            item.channel_code || state.channel,
+            item.item_key,
+            item.sku_id || "",
+            reasonPrompt.trim() || "판매불가",
+          );
+        }
+      });
     },
   });
 }
@@ -132,10 +163,11 @@ export function buildCompactCardHtml(it, idx) {
   const photos = getCardPhotoUrls(it);
   const thumbUrl = photos[0] || "";
   const picked = Boolean(it.picked_up);
+  const cancelled = Boolean(it.cancelled || it.is_cancelled || it.sale_cancelled);
   const buyer = buyerLabel(it);
   const photoCountBadge =
     photos.length > 1 ? `<span class="photo-count-pill">+${photos.length - 1}</span>` : "";
-  return `<article class="card" style="display:flex;gap:12px;align-items:center;margin:0;${picked ? "opacity:0.74;" : ""}">
+  return `<article class="card" style="display:flex;gap:12px;align-items:center;margin:0;${picked || cancelled ? "opacity:0.74;" : ""}">
     <button type="button" class="photo-open-btn" data-idx="${idx}" style="position:relative;padding:0;border:none;background:none;cursor:pointer;flex-shrink:0;" aria-label="사진 확대 보기">
       ${
         thumbUrl
@@ -147,12 +179,16 @@ export function buildCompactCardHtml(it, idx) {
       <div style="font-weight:800;font-size:13px;line-height:1.3;">${escapeHtml(it.title || it.item_key)}</div>
       <div style="font-size:12px;color:rgb(var(--theme-muted));">@${escapeHtml(buyer)} · <strong style="color:rgb(var(--theme-ink));font-variant-numeric:tabular-nums;">${formatKrw(it.sold_price_krw)}</strong></div>
       <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
-        <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
+        ${
+          cancelled
+            ? `<span class="chip err">✕ 판매취소${it.cancel_reason ? ` (${escapeHtml(it.cancel_reason)})` : ""}</span>`
+            : `<button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn"
           data-ch="${escapeHtml(it.channel_code || state.channel)}"
           data-key="${escapeHtml(it.item_key)}"
           data-next="${picked ? "0" : "1"}">
           ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
-        </button>
+        </button>`
+        }
         ${(() => {
           const cm = channelMeta(it.channel_code || state.channel);
           return `<span class="chip ${cm.cls}">${cm.icon} ${escapeHtml(cm.label)}</span>`;
@@ -171,6 +207,7 @@ export function buildLargeCardHtml(it, idx) {
   const nextIdx = total ? (curIdx + 1) % total : 0;
   const currentUrl = photos[curIdx] || "";
   const picked = Boolean(it.picked_up);
+  const cancelled = Boolean(it.cancelled || it.is_cancelled || it.sale_cancelled);
   const buyer = buyerLabel(it);
   const multi = total > 1;
   const dotsHtml = multi
@@ -190,13 +227,13 @@ export function buildLargeCardHtml(it, idx) {
       ? `<img src="${escapeHtml(currentUrl)}" alt="" referrerpolicy="no-referrer" ${idx < 6 ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" class="pickup-large-img pickup-thumb carousel-img-cur" draggable="false" />`
       : `<div class="pickup-large-empty">🧥</div>`;
 
-  return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}">
+  return `<article class="card pickup-card-large ${picked ? "is-picked" : ""}" data-card-key="${escapeHtml(it.item_key)}" ${cancelled ? 'style="opacity:0.78;"' : ""}>
     <div class="pickup-carousel-wrap" data-idx="${idx}" data-key="${escapeHtml(it.item_key)}" data-total="${total}">
       ${mediaHtml}
       ${multi ? `<button type="button" class="carousel-arrow prev" data-dir="-1" aria-label="이전 사진">‹</button><button type="button" class="carousel-arrow next" data-dir="1" aria-label="다음 사진">›</button>` : ""}
       ${multi ? `<span class="photo-count-pill carousel-counter">${curIdx + 1} / ${total}</span>` : ""}
       ${dotsHtml}
-      <span class="pickup-status-pill ${picked ? "done" : "pending"}">${picked ? "완료" : "대기"}</span>
+      <span class="pickup-status-pill ${cancelled ? "cancelled" : picked ? "done" : "pending"}" ${cancelled ? 'style="background:rgba(244,63,94,0.92);color:#fff;"' : ""}>${cancelled ? "취소" : picked ? "완료" : "대기"}</span>
     </div>
     <div class="detail-open-hit pickup-large-body" data-idx="${idx}">
       <div class="pickup-large-title">${escapeHtml(it.title || it.item_key)}</div>
@@ -215,12 +252,16 @@ export function buildLargeCardHtml(it, idx) {
         ${it.sold_at ? `<span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);margin-left:auto;">${escapeHtml(String(it.sold_at).replace("T", " ").slice(5, 16))}</span>` : ""}
       </div>
     </div>
-    <button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn pickup-large-cta"
+    ${
+      cancelled
+        ? `<div class="pickup-large-cta chip err" style="justify-content:center;padding:10px;">✕ 판매취소됨${it.cancel_reason ? ` (${escapeHtml(it.cancel_reason)})` : ""}</div>`
+        : `<button type="button" class="btn ${picked ? "" : "btn-emerald"} toggle-btn pickup-large-cta"
       data-ch="${escapeHtml(it.channel_code || state.channel)}"
       data-key="${escapeHtml(it.item_key)}"
       data-next="${picked ? "0" : "1"}">
       ${picked ? "↩ 픽업 취소" : "✓ 픽업 완료"}
-    </button>
+    </button>`
+    }
   </article>`;
 }
 

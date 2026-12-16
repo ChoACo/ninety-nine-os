@@ -1,12 +1,15 @@
-"""Store pickup sold list (?date= supported) and pickup toggle routes."""
+"""Store pickup sold list (?date= supported), toggle & cancel-sale routes."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from nnos.ledger.mobile_pickup_repo import record_pickup_cancellation_on_conn
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_any_token
 
@@ -17,6 +20,13 @@ class PickupToggleRequest(BaseModel):
     channel_code: str = Field(default="band")
     item_key: str = Field(..., min_length=1)
     picked_up: bool = Field(default=True)
+
+
+class PickupCancelSaleRequest(BaseModel):
+    channel_code: str = Field(default="band")
+    item_key: str = Field(..., min_length=1)
+    sku_id: str = Field(default="")
+    reason: str = Field(default="노쇼/판매불가")
 
 
 @router.get("/api/stores/{store_id}/pickup/sold", dependencies=[Depends(verify_any_token)])
@@ -57,3 +67,82 @@ def pwa_pickup_toggle(
             picked_up=body.picked_up,
         )
     )
+
+
+def _fallback_cancel_sale_in_db(
+    request: Request,
+    store_id: str,
+    *,
+    channel_code: str,
+    item_key: str,
+    sku_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    db_registry = getattr(request.app.state, "db_registry", None)
+    if db_registry is None:
+        raise HTTPException(
+            status_code=501, detail="cancel_pickup_sale is not supported on this daemon"
+        )
+    try:
+        store_db = db_registry.get(store_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not store_db.exists():
+        raise HTTPException(status_code=503, detail=f"DB unavailable: {store_id}")
+    now_iso = datetime.now(UTC).isoformat()
+    res = store_db.run_write(
+        lambda conn: record_pickup_cancellation_on_conn(
+            conn,
+            channel_code=channel_code,
+            item_key=item_key,
+            sku_id=sku_id,
+            reason=reason,
+            cancelled_at=now_iso,
+        )
+    )
+    return {"ok": True, "store_id": store_id, **res, "mode": "db_fallback"}
+
+
+@router.post("/api/stores/{store_id}/pickup/cancel-sale", dependencies=[Depends(verify_any_token)])
+def pwa_pickup_cancel_sale(
+    store_id: str,
+    body: PickupCancelSaleRequest,
+    request: Request,
+) -> dict[str, Any]:
+    bridge = request.app.state.daemon_bridge
+    if bridge.is_attached and hasattr(bridge.daemon, "cancel_pickup_sale"):
+        result = dict(
+            call_daemon(
+                bridge.daemon.cancel_pickup_sale,
+                store_id,
+                channel_code=body.channel_code,
+                item_key=body.item_key,
+                sku_id=body.sku_id,
+                reason=body.reason,
+            )
+        )
+    else:
+        result = _fallback_cancel_sale_in_db(
+            request,
+            store_id,
+            channel_code=body.channel_code,
+            item_key=body.item_key,
+            sku_id=body.sku_id,
+            reason=body.reason,
+        )
+
+    cache = get_hub_cache()
+    cache.invalidate("mc:")
+    cache.invalidate("live:")
+    cache.invalidate("diag:")
+    event_bus = getattr(request.app.state, "event_bus", None)
+    if event_bus is not None and hasattr(event_bus, "publish"):
+        try:
+            event_bus.publish(
+                "pickup_updated",
+                store_id,
+                {"store_id": store_id, "item_key": body.item_key, "cancelled": True},
+            )
+        except Exception:
+            pass
+    return {"ok": True, **result, "cancelled": True, "reason": body.reason}

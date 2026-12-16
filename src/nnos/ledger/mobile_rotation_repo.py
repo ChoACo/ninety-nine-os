@@ -9,7 +9,7 @@ from typing import Any
 from nnos.domain.entities import kst_now
 from nnos.ledger.mobile_pickup_repo import _build_sku_photo_entries, _load_sku_media_map
 
-VALID_ROTATION_SORTS = frozenset({"ai", "age", "price_asc", "price_desc"})
+VALID_ROTATION_SORTS = frozenset({"ai", "age", "oldest", "price_asc", "price_desc"})
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any]:
@@ -105,6 +105,8 @@ def list_bunjang_rotation_candidates(
     norm_sort = str(sort_by or "ai").strip().lower()
     if norm_sort not in VALID_ROTATION_SORTS:
         raise ValueError(f"Unsupported sort_by: {sort_by!r}")
+    if norm_sort == "oldest":
+        norm_sort = "age"
     now = captured_at or kst_now()
     cap = max(1, min(200, int(limit)))
     q = str(search or "").strip().lower()
@@ -186,6 +188,8 @@ def list_bunjang_rotation_candidates(
                 "sku_id": sku_id,
                 "sku_code": sku_code,
                 "bj_pid": str(row["bj_pid"] or ""),
+                "bunjang_pid": str(row["bj_pid"] or ""),
+                "bunjang_active": bool(row["bj_pid"]),
                 "title": title,
                 "brand": brand,
                 "size": size,
@@ -199,6 +203,7 @@ def list_bunjang_rotation_candidates(
                 "rotation_status": str(row["rotation_status"] or "ELIGIBLE"),
                 "ai_recommend_score": ai_score,
                 "ai_reason": ai_reason,
+                "reason": ai_reason,
                 "thumbnail_url": photos[0]["thumb_url"] if photos else "",
                 "photo_count": len(photos),
                 "photos": photos,

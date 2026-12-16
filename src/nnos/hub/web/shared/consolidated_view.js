@@ -627,12 +627,22 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
         return String(b.sold_at || "").localeCompare(String(a.sold_at || ""));
       });
 
-      const doneCount = ordered.filter((x) => x.display_stage === "done").length;
-      const readyCount = ordered.filter((x) => x.display_stage === "ready").length;
-      const waitingCount = ordered.filter((x) => x.display_stage === "waiting_nn").length;
+      const isItemCancelled = (x) =>
+        Boolean(
+          x.cancelled ||
+            x.is_cancelled ||
+            x.sale_cancelled ||
+            String(x.status || "").toUpperCase() === "CANCELLED" ||
+            String(x.display_stage || "").toLowerCase() === "cancelled",
+        );
+      const cancelledCount = ordered.filter(isItemCancelled).length;
+      const activeItems = ordered.filter((x) => !isItemCancelled(x));
+      const doneCount = activeItems.filter((x) => x.display_stage === "done").length;
+      const readyCount = activeItems.filter((x) => x.display_stage === "ready").length;
+      const waitingCount = activeItems.filter((x) => x.display_stage === "waiting_nn").length;
       const damineCount = ordered.filter((x) => x.source_store === "damine").length;
       const nnCount = ordered.filter((x) => x.source_store === "ninety_nine").length;
-      const subtotal = ordered.reduce((acc, x) => acc + Number(x.sold_price_krw || 0), 0);
+      const subtotal = activeItems.reduce((acc, x) => acc + Number(x.sold_price_krw || 0), 0);
       const latestSold = ordered.reduce(
         (mx, x) => (String(x.sold_at || "") > mx ? String(x.sold_at || "") : mx),
         "",
@@ -641,10 +651,12 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
       groups.push({
         buyer_nickname: buyer,
         item_count: ordered.length,
+        active_count: activeItems.length,
+        cancelled_count: cancelledCount,
         done_count: doneCount,
         ready_count: readyCount,
         waiting_nn_count: waitingCount,
-        all_done: doneCount === ordered.length,
+        all_done: activeItems.length > 0 && doneCount === activeItems.length,
         damine_count: damineCount,
         nn_count: nnCount,
         subtotal_krw: subtotal,
@@ -800,8 +812,16 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
               ? `<div class="cv-unlocked-ribbon">✓ 나인티 완료 · 픽업 가능</div>`
               : "";
 
-        const actionBtn =
-          stage === "waiting_nn"
+        const cancelled = Boolean(
+          it.cancelled ||
+            it.is_cancelled ||
+            it.sale_cancelled ||
+            String(it.status || "").toUpperCase() === "CANCELLED" ||
+            stage === "cancelled",
+        );
+        const actionBtn = cancelled
+          ? `<button type="button" class="cv-btn" disabled aria-disabled="true" style="background:rgba(244,63,94,0.14);color:#fb7185;border:1px solid rgba(244,63,94,0.35);cursor:default;">✕ 판매취소됨${it.cancel_reason ? ` (${escapeHtml(it.cancel_reason)})` : ""}</button>`
+          : stage === "waiting_nn"
             ? `<button type="button" class="cv-btn locked" disabled aria-disabled="true">🔒 나인티 대기중</button>`
             : stage === "done"
               ? `<button type="button" class="cv-btn done" data-cv-toggle="1" data-store="${escapeHtml(sid)}" data-key="${escapeHtml(key)}" data-next="0" ${busy ? "disabled" : ""}>${busy ? "처리 중..." : "↩ 완료 취소"}</button>`
@@ -819,7 +839,7 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
                 <span class="cv-badge-glass ${storeCls}">${storeText}</span>
                 <span class="cv-badge-glass price">${formatKrw(it.sold_price_krw)}</span>
               </div>
-              ${stage === "done" ? `<div class="cv-done-stamp">✓ 픽업완료</div>` : ribbonHtml}
+              ${cancelled ? `<div class="cv-done-stamp" style="background:rgba(244,63,94,0.92);color:#fff;">✕ 판매취소</div>` : stage === "done" ? `<div class="cv-done-stamp">✓ 픽업완료</div>` : ribbonHtml}
             </div>
             <div class="cv-photo-foot">
               <div class="cv-mini-title" title="${escapeHtml(it.title || "")}">${escapeHtml(it.title || "(상품명 없음)")}</div>
@@ -838,13 +858,14 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
               <div class="cv-modal-title">
                 <span>👤 ${escapeHtml(group.buyer_nickname)}</span>
                 <span class="cv-count-badge ${group.all_done ? "done" : ""}">
-                  ${group.all_done ? `✓ ${group.done_count}/${group.item_count}벌 완료` : `완료 ${group.done_count} / 총 ${group.item_count}벌`}
+                  ${group.all_done ? `✓ ${group.done_count}/${group.active_count}벌 완료` : `완료 ${group.done_count} / 총 ${group.active_count}벌`}
                 </span>
               </div>
               <div class="cv-modal-sub">
                 ${group.damine_count ? `<span class="cv-store-tag damine">다미네 ${group.damine_count}벌</span>` : ""}
                 ${group.nn_count ? `<span class="cv-store-tag ninety_nine">나인티 ${group.nn_count}벌</span>` : ""}
                 ${group.waiting_nn_count ? `<span class="cv-stage-pill waiting">⏳ 대기 ${group.waiting_nn_count}벌</span>` : ""}
+                ${group.cancelled_count ? `<span class="cv-stage-pill" style="background:rgba(244,63,94,0.16);color:#fb7185;border:1px solid rgba(244,63,94,0.35);">⚠ 판매취소 ${group.cancelled_count}건</span>` : ""}
                 <strong>${formatKrw(group.subtotal_krw)}</strong>
               </div>
             </div>
@@ -884,15 +905,25 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
   function render() {
     if (!container) return;
     const scopeItems = dateFilteredItems();
-    const total = scopeItems.length;
-    const done = scopeItems.filter((x) => x.display_stage === "done").length;
-    const ready = scopeItems.filter((x) => x.display_stage === "ready").length;
-    const waiting = scopeItems.filter((x) => x.display_stage === "waiting_nn").length;
+    const activeScopeItems = scopeItems.filter(
+      (x) =>
+        !(
+          x.cancelled ||
+          x.is_cancelled ||
+          x.sale_cancelled ||
+          String(x.status || "").toUpperCase() === "CANCELLED" ||
+          String(x.display_stage || "").toLowerCase() === "cancelled"
+        ),
+    );
+    const total = activeScopeItems.length;
+    const done = activeScopeItems.filter((x) => x.display_stage === "done").length;
+    const ready = activeScopeItems.filter((x) => x.display_stage === "ready").length;
+    const waiting = activeScopeItems.filter((x) => x.display_stage === "waiting_nn").length;
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const doneKrw = scopeItems
+    const doneKrw = activeScopeItems
       .filter((x) => x.display_stage === "done")
       .reduce((acc, x) => acc + Number(x.sold_price_krw || 0), 0);
-    const pendingKrw = scopeItems
+    const pendingKrw = activeScopeItems
       .filter((x) => x.display_stage !== "done")
       .reduce((acc, x) => acc + Number(x.sold_price_krw || 0), 0);
 
@@ -922,8 +953,9 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
                     <div class="cv-buyer-top">
                       <span class="cv-buyer-name">👤 ${escapeHtml(g.buyer_nickname)}</span>
                       <span class="cv-count-badge ${g.all_done ? "done" : ""}">
-                        ${g.all_done ? `✓ ${g.done_count}/${g.item_count}벌 완료` : `완료 ${g.done_count} / 총 ${g.item_count}벌`}
+                        ${g.all_done ? `✓ ${g.done_count}/${g.active_count}벌 완료` : `완료 ${g.done_count} / 총 ${g.active_count}벌`}
                       </span>
+                      ${g.cancelled_count > 0 ? `<span class="cv-stage-pill" style="background:rgba(244,63,94,0.16);color:#fb7185;border:1px solid rgba(244,63,94,0.35);">⚠ 판매취소 ${g.cancelled_count}건</span>` : ""}
                     </div>
                     <div class="cv-buyer-sub">
                       ${g.damine_count ? `<span class="cv-store-tag damine">다미네 ${g.damine_count}</span>` : ""}
@@ -1005,8 +1037,11 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
         }),
       });
       client.invalidateCache("/api/consolidated/");
-      client.invalidateCache("/api/stores/damine/pickup");
-      client.invalidateCache("/api/stores/ninety_nine/pickup");
+      if (sourceStore === "damine") {
+        client.invalidateCache("/api/stores/damine/pickup");
+      } else {
+        client.invalidateCache("/api/stores/ninety_nine/pickup");
+      }
       await load({ force: true });
       if (typeof showToast === "function") {
         showToast(nextPicked ? "픽업 완료 처리되었습니다." : "픽업 완료가 취소되었습니다.");

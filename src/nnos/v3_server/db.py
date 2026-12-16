@@ -45,6 +45,8 @@ class StoreDatabase:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA busy_timeout = 15000;")
             conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA cache_size = -4000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -83,23 +85,29 @@ class StoreDatabase:
                 "tables": {},
             }
 
-        size_mb = round(self.db_path.stat().st_size / (1024 * 1024), 2)
+        try:
+            size_mb = round(self.db_path.stat().st_size / (1024 * 1024), 2)
+        except OSError:
+            size_mb = 0.0
         tables: dict[str, int] = {}
         journal_mode = "unknown"
-        with self.read_conn() as conn:
-            row = conn.execute("PRAGMA journal_mode;").fetchone()
-            if row:
-                journal_mode = str(row[0])
-            existing = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table';"
-                ).fetchall()
-            }
-            for tbl in ("skus", "channel_listings", "band_ledger_posts", "sku_media", "sales"):
-                if tbl in existing:
-                    cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl};").fetchone()
-                    tables[tbl] = int(cnt[0]) if cnt else 0
+        try:
+            with self.read_conn() as conn:
+                row = conn.execute("PRAGMA journal_mode;").fetchone()
+                if row:
+                    journal_mode = str(row[0])
+                existing = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                for tbl in ("skus", "channel_listings", "band_ledger_posts", "sku_media", "sales"):
+                    if tbl in existing:
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl};").fetchone()
+                        tables[tbl] = int(cnt[0]) if cnt else 0
+        except sqlite3.Error:
+            pass
 
         return {
             "store_id": self.store.store_id,

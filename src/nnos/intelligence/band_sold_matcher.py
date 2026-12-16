@@ -251,6 +251,12 @@ class BandSoldMatcher:
         return self.find_candidates(skus, posts)
 
     def _safe_visual_vectors(self) -> dict[str, np.ndarray]:
+        from nnos.gpu.visual_embedder import is_local_siglip_disabled, is_server_learning_disabled
+
+        if self.embedder is None and (
+            is_local_siglip_disabled() or is_server_learning_disabled()
+        ):
+            return {}
         try:
             return {
                 uid: vector
@@ -261,6 +267,12 @@ class BandSoldMatcher:
 
     def _safe_sku_vectors(self, skus: list[Sku]) -> dict[str, np.ndarray]:
         """Never let an unavailable image model block text/title matching."""
+        from nnos.gpu.visual_embedder import is_local_siglip_disabled, is_server_learning_disabled
+
+        if self.embedder is None and (
+            is_local_siglip_disabled() or is_server_learning_disabled()
+        ):
+            return {}
         try:
             return self._embed_sku_images(skus)
         except Exception:

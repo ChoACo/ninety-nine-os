@@ -30,10 +30,10 @@ import {
 } from "./core/live_ops.js?v=304";
 import "./core/qr_modal.js?v=304";
 import { renderControlView } from "./tabs/control.js?v=304";
-import { renderInventoryView } from "./tabs/inventory.js?v=304";
+import { renderInventoryView } from "./tabs/inventory.js?v=305";
 import { renderBandView } from "./tabs/band.js?v=304";
-import { renderRotationView } from "./tabs/rotation.js?v=304";
-import { renderSystemView } from "./tabs/system.js?v=304";
+import { renderRotationView } from "./tabs/rotation.js?v=305";
+import { renderSystemView } from "./tabs/system.js?v=305";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores

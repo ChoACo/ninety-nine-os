@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Summary bar, list rendering, pickup toggles, and data loading.
  */
-import { escapeHtml } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js";
 import { renderSkeletonCards } from "/shared/gestures.js?v=167";
 import { showToast } from "/shared/hud.js";
 import {
@@ -24,10 +24,12 @@ import {
   bumpComboStreak,
   openItemDetailSheet,
   triggerProgressCelebration,
-} from "./cards.js?v=304";
+} from "./cards.js?v=305";
 
 export function updateSummaryBar({ celebrate = false } = {}) {
-  const scopedItems = getDateScopedItems();
+  const scopedItems = getDateScopedItems().filter(
+    (i) => !(i.cancelled || i.is_cancelled || i.sale_cancelled || String(i.status || "").toUpperCase() === "CANCELLED"),
+  );
   const total = scopedItems.length;
   const doneItems = scopedItems.filter((i) => Boolean(i.picked_up));
   const pendingItems = scopedItems.filter((i) => !i.picked_up);
@@ -86,15 +88,16 @@ export function renderList({ celebrate = false } = {}) {
 
   const q = state.query.trim().toLowerCase();
   const visible = getDateScopedItems().filter((it) => {
-    if (state.statusFilter === "pending" && it.picked_up) return false;
-    if (state.statusFilter === "done" && !it.picked_up) return false;
+    const cancelled = Boolean(it.cancelled || it.is_cancelled || it.sale_cancelled);
+    if (state.statusFilter === "pending" && (it.picked_up || cancelled)) return false;
+    if (state.statusFilter === "done" && (!it.picked_up || cancelled)) return false;
     if (!q) return true;
     const hay = `${it.title || ""} ${it.brand || ""} ${buyerLabel(it)} ${it.sku_code || ""}`.toLowerCase();
     return hay.includes(q);
   });
 
   const batchBtn = document.getElementById("batchCompleteBtn");
-  const visiblePending = visible.filter((it) => !it.picked_up);
+  const visiblePending = visible.filter((it) => !it.picked_up && !(it.cancelled || it.is_cancelled || it.sale_cancelled));
   if (batchBtn) {
     if (state.statusFilter === "pending" && visiblePending.length >= 2) {
       batchBtn.style.display = "inline-flex";
@@ -320,6 +323,28 @@ export async function loadPickup() {
     });
   } finally {
     if (pickupLoadAbort === ac) pickupLoadAbort = null;
+  }
+}
+
+export async function cancelSale(channel_code, item_key, sku_id = "", reason = "판매불가") {
+  const sid = state.activeStore;
+  try {
+    await client.apiFetch(`/api/stores/${encodeURIComponent(sid)}/pickup/cancel-sale`, {
+      method: "POST",
+      body: JSON.stringify({ channel_code, item_key, sku_id, reason }),
+    });
+    haptic(30);
+    const target = state.items.find((x) => x.item_key === item_key);
+    if (target) {
+      target.cancelled = true;
+      target.cancel_reason = reason;
+    }
+    client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
+    client.invalidateCache("/api/consolidated/");
+    showToast(toastHost, `판매취소 처리 완료 (${reason})`, { kind: "warning" });
+    await loadPickup();
+  } catch (err) {
+    showToast(toastHost, `판매취소 실패: ${err.message}`, { kind: "error", durationMs: 4500 });
   }
 }
 

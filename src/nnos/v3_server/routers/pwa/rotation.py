@@ -32,11 +32,17 @@ def pwa_rotation_candidates(
     sort_by: str = Query(default="ai"),
     limit: int = Query(default=80, ge=1, le=300),
     search: str = Query(default=""),
+    q: str = Query(default=""),
 ) -> dict[str, Any]:
     d = require_daemon(request)
+    eff_search = (search or q).strip()
     return dict(
         call_daemon(
-            d.get_rotation_candidates, store_id, sort_by=sort_by, limit=limit, search=search
+            d.get_rotation_candidates,
+            store_id,
+            sort_by=sort_by,
+            limit=limit,
+            search=eff_search,
         )
     )
 

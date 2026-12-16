@@ -259,17 +259,40 @@ export function createHubClient(surface = "admin") {
     if (method !== "GET") {
       return apiFetch(path, options);
     }
-    const { signal, ...restOptions } = options;
-    let shared = inflightGets.get(path);
-    if (!shared) {
-      shared = apiFetch(path, restOptions).then((data) => {
-        setCached(path, data);
-        return data;
-      });
-      inflightGets.set(path, shared);
-      shared.finally(() => inflightGets.delete(path));
+    const { signal, ttlMs = 15000, staleMs = 180000, force = false, swr = true, ...restOptions } = options;
+
+    const launchNetwork = () => {
+      let shared = inflightGets.get(path);
+      if (!shared || force) {
+        shared = apiFetch(path, restOptions).then((data) => {
+          setCached(path, data);
+          return data;
+        });
+        inflightGets.set(path, shared);
+        shared.finally(() => {
+          if (inflightGets.get(path) === shared) {
+            inflightGets.delete(path);
+          }
+        });
+      }
+      return shared;
+    };
+
+    if (!force) {
+      const freshHit = getCached(path, ttlMs);
+      if (freshHit !== null) {
+        return wrapWithSignal(Promise.resolve(freshHit), signal);
+      }
+      if (swr && staleMs > ttlMs) {
+        const staleHit = getCached(path, staleMs);
+        if (staleHit !== null) {
+          void launchNetwork().catch(() => {});
+          return wrapWithSignal(Promise.resolve(staleHit), signal);
+        }
+      }
     }
-    return wrapWithSignal(shared, signal);
+
+    return wrapWithSignal(launchNetwork(), signal);
   }
 
   function prefetch(path) {

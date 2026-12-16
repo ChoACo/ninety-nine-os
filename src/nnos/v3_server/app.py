@@ -111,7 +111,7 @@ def create_app(
         job_queue.start()
         scheduler.start()
         app.state.system_guard.start()
-        if settings.env != "test":
+        if resolved.env != "test":
             try:
                 cfg = ensure_windows_autologon_and_daily_reboot("03:00")
                 app.state.system_guard.set_boot_config(cfg)
@@ -148,7 +148,7 @@ def create_app(
         daemon_bridge=daemon_bridge,
         notifications=notifications,
         daily_reboot_time="03:00",
-        enabled=(settings.env != "test"),
+        enabled=(resolved.env != "test"),
     )
     app.state.system_guard = system_guard
 

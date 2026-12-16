@@ -71,10 +71,18 @@ def _serve_asset(path: str) -> Response:
     )
 
 
+_STEALTH_404_HTML = (
+    "<html><head><title>404 Not Found</title></head>"
+    "<body><center><h1>404 Not Found</h1></center>"
+    "<hr><center>nginx</center></body></html>"
+)
+
+
 @router.get("/")
 @router.get("/index.html")
+@router.get("/manifest.json")
 def web_root() -> Response:
-    return _serve_asset("/")
+    return Response(content=_STEALTH_404_HTML, status_code=404, media_type="text/html")
 
 
 @router.get("/admin")
@@ -104,11 +112,6 @@ def web_icons(subpath: str) -> Response:
 @router.get("/sw.js")
 def web_sw() -> Response:
     return _serve_asset("/sw.js")
-
-
-@router.get("/manifest.json")
-def web_manifest() -> Response:
-    return _serve_asset("/manifest.json")
 
 
 @router.get("/icon.svg")

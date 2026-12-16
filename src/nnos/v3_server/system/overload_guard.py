@@ -121,20 +121,34 @@ class SystemOverloadGuard:
             bridge = self._daemon_bridge
             if bridge is not None and getattr(bridge, "is_attached", False):
                 daemon = getattr(bridge, "daemon", None)
-                if daemon is not None and hasattr(daemon, "cleanup_idle_chrome"):
-                    daemon.cleanup_idle_chrome()
+                if daemon is not None:
+                    cleanup_fn = getattr(daemon, "cleanup_stale_chrome", None) or getattr(
+                        daemon, "cleanup_idle_chrome", None
+                    )
+                    if callable(cleanup_fn):
+                        cleanup_fn()
         except Exception as exc:
             log.warning("Overload cleanup error: %s", exc)
         try:
-            if self._notifications is not None and hasattr(self._notifications, "add"):
-                self._notifications.add(
-                    title="⚠️ 서버 PC 과부하 보호 작동",
-                    body=reason,
-                    level="warning",
-                    store_id="system",
-                )
-        except Exception:
-            pass
+            notifs = self._notifications
+            if notifs is not None:
+                if hasattr(notifs, "record"):
+                    notifs.record(
+                        level="warning",
+                        category="system_guard",
+                        title="⚠️ 서버 PC 과부하 보호 작동",
+                        message=reason,
+                        store_id="system",
+                    )
+                elif hasattr(notifs, "add"):
+                    notifs.add(
+                        title="⚠️ 서버 PC 과부하 보호 작동",
+                        body=reason,
+                        level="warning",
+                        store_id="system",
+                    )
+        except Exception as exc:
+            log.warning("Overload notification error: %s", exc)
 
     def status(self) -> dict[str, Any]:
         fresh = get_system_metrics()

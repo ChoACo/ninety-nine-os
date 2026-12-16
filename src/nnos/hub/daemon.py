@@ -61,6 +61,7 @@ from nnos.ledger.mobile_pickup_repo import (
     list_sku_media_files,
     list_sold_pickup_items,
     read_consolidated_marks,
+    record_pickup_cancellation_on_conn,
     set_consolidated_mark,
     set_pickup_mark,
 )
@@ -132,6 +133,8 @@ class HeadlessHubDaemon:
         self._mode = str(mode or "headless_hub_v2_5")
         self._band_probe_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._band_probe_refreshing: set[str] = set()
+        self._bunjang_probe_cache: dict[str, tuple[float, tuple[bool, str]]] = {}
+        self._bunjang_probe_refreshing: set[str] = set()
         self._media_count_cache: dict[str, tuple[float, dict[str, int]]] = {}
         self._media_count_refreshing: set[str] = set()
         self._cached_build_id: str | None = None
@@ -728,6 +731,12 @@ class HeadlessHubDaemon:
         where_sql = " AND ".join(where_clauses)
 
         with runtime.db.read_connection() as conn:
+            existing_tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
             counts_row = conn.execute(
                 """
                 SELECT
@@ -741,17 +750,108 @@ class HeadlessHubDaemon:
                 WHERE state != 'LIQUIDATED';
                 """
             ).fetchone()
+            band_select_sql = (
+                """
+                       EXISTS (
+                           SELECT 1 FROM cross_channel_links AS ccl
+                           JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid
+                           WHERE ccl.sku_id = s.sku_id
+                             AND UPPER(ccl.channel_code) = 'BAND'
+                             AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
+                                 'SOLD', 'DELETED', 'CANCELLED'
+                             )
+                       ) AS band_ledger_active,
+                       COALESCE(
+                           (
+                               SELECT ccl.remote_url FROM cross_channel_links AS ccl
+                               WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND'
+                               ORDER BY ccl.verified_at DESC LIMIT 1
+                           ),
+                           ''
+                       ) AS band_link_url,
+                """
+                if {"cross_channel_links", "band_ledger_posts"}.issubset(existing_tables)
+                else "0 AS band_ledger_active, '' AS band_link_url,"
+            )
+            band_rot_sql = (
+                """
+                       COALESCE(
+                           (
+                               SELECT MAX(brs.exposure_count)
+                               FROM band_rotation_state AS brs
+                               WHERE brs.sku_id = s.sku_id
+                           ),
+                           0
+                       ) AS band_exposure_count,
+                """
+                if "band_rotation_state" in existing_tables
+                else "0 AS band_exposure_count,"
+            )
             rows = conn.execute(
                 f"""
                 SELECT s.sku_id, s.sku_code, s.title, s.brand, s.size, s.category,
                        s.state, s.base_list_price_krw, s.final_sold_price,
                        s.sold_channel, s.sold_at, s.updated_at,
+                       s.attributes_json,
                        EXISTS (
                            SELECT 1 FROM channel_listings AS cl
                            WHERE cl.sku_id = s.sku_id
                              AND LOWER(cl.channel_code) = 'bunjang'
                              AND cl.listing_status = 'ACTIVE'
                        ) AS bunjang_active,
+                       COALESCE(
+                           (
+                               SELECT cl.remote_listing_id FROM channel_listings AS cl
+                               WHERE cl.sku_id = s.sku_id
+                                 AND LOWER(cl.channel_code) = 'bunjang'
+                                 AND COALESCE(cl.remote_listing_id, '') != ''
+                               ORDER BY CASE WHEN cl.listing_status = 'ACTIVE' THEN 0 ELSE 1 END,
+                                        cl.updated_at DESC
+                               LIMIT 1
+                           ),
+                           ''
+                       ) AS bunjang_pid,
+                       COALESCE(
+                           (
+                               SELECT CASE
+                                   WHEN cl.listing_status IN ('DELISTED', 'DELIST_QUEUED')
+                                       THEN 1
+                                   WHEN COALESCE(
+                                       json_extract(cl.channel_payload_json, '$.hidden'), 0
+                                   ) = 1 THEN 1
+                                   WHEN COALESCE(
+                                       json_extract(cl.channel_payload_json, '$.bunjang_hidden'), 0
+                                   ) = 1 THEN 1
+                                   ELSE 0
+                               END
+                               FROM channel_listings AS cl
+                               WHERE cl.sku_id = s.sku_id
+                                 AND LOWER(cl.channel_code) = 'bunjang'
+                               ORDER BY cl.updated_at DESC LIMIT 1
+                           ),
+                           CAST(
+                               COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), 0)
+                               AS INTEGER
+                           )
+                       ) AS bunjang_hidden,
+                       EXISTS (
+                           SELECT 1 FROM channel_listings AS clb
+                           WHERE clb.sku_id = s.sku_id
+                             AND LOWER(clb.channel_code) = 'band'
+                             AND clb.listing_status IN ('ACTIVE', 'RESERVED', 'SOLD_HERE')
+                       ) AS band_listing_active,
+                       COALESCE(
+                           (
+                               SELECT clb.remote_url FROM channel_listings AS clb
+                               WHERE clb.sku_id = s.sku_id
+                                 AND LOWER(clb.channel_code) = 'band'
+                                 AND COALESCE(clb.remote_url, '') != ''
+                               ORDER BY clb.updated_at DESC LIMIT 1
+                           ),
+                           ''
+                       ) AS band_listing_url,
+                       {band_select_sql}
+                       {band_rot_sql}
                        EXISTS (
                            SELECT 1 FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
                        ) AS has_photo
@@ -769,6 +869,9 @@ class HeadlessHubDaemon:
         for r in rows:
             sid_val = str(r["sku_id"] or "")
             has_photo = bool(r["has_photo"])
+            band_url = str(r["band_listing_url"] or r["band_link_url"] or "")
+            band_exp = int(r["band_exposure_count"] or 0)
+            band_active = bool(r["band_listing_active"] or r["band_ledger_active"] or band_url)
             items.append(
                 {
                     "sku_id": sid_val,
@@ -784,6 +887,11 @@ class HeadlessHubDaemon:
                     "sold_at": str(r["sold_at"] or ""),
                     "updated_at": str(r["updated_at"] or ""),
                     "bunjang_active": bool(r["bunjang_active"]),
+                    "bunjang_pid": str(r["bunjang_pid"] or ""),
+                    "bunjang_hidden": bool(r["bunjang_hidden"]),
+                    "band_active": band_active,
+                    "band_post_url": band_url,
+                    "band_exposure_count": band_exp,
                     "thumbnail_url": (
                         f"/api/stores/{store_id}/media/sku/{sid_val}/0?thumb=1"
                         if has_photo and sid_val
@@ -1023,6 +1131,34 @@ class HeadlessHubDaemon:
         self._event_bus.publish("pickup_updated", store_id, payload)
         return payload
 
+    def cancel_pickup_sale(
+        self,
+        store_id: str,
+        *,
+        channel_code: str = "band",
+        item_key: str,
+        sku_id: str = "",
+        reason: str = "노쇼/판매불가",
+    ) -> dict[str, Any]:
+        """Record a mobile pickup sale cancellation, revert SKU state, and broadcast SSE."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        now_iso = kst_now().isoformat(timespec="seconds")
+        with runtime.db.write_transaction() as conn:
+            res = record_pickup_cancellation_on_conn(
+                conn,
+                channel_code=channel_code,
+                item_key=item_key,
+                sku_id=sku_id,
+                reason=reason,
+                cancelled_at=now_iso,
+            )
+        payload = {"store_id": store_id, **res}
+        self._event_bus.publish("pickup_updated", store_id, payload)
+        return payload
+
     def _consolidated_storage_db(self) -> Any:
         with self._lock:
             runtime = self._runtimes.get("damine") or next(iter(self._runtimes.values()), None)
@@ -1096,7 +1232,14 @@ class HeadlessHubDaemon:
                         else:
                             rewritten_photos.append(entry)
                     item["photos"] = rewritten_photos
-                if sid == "damine":
+                is_cancelled = bool(item.get("cancelled"))
+                if is_cancelled:
+                    item["nn_picked_up"] = None
+                    item["consolidated_picked_up"] = False
+                    item["picked_up"] = False
+                    item["display_stage"] = "cancelled"
+                    item["can_toggle"] = False
+                elif sid == "damine":
                     damine_done = bool(item.get("picked_up"))
                     item["nn_picked_up"] = None
                     item["consolidated_picked_up"] = damine_done
@@ -1120,7 +1263,7 @@ class HeadlessHubDaemon:
                         item["can_toggle"] = True
                 merged_items.append(item)
 
-        stage_order = {"ready": 0, "waiting_nn": 1, "done": 2}
+        stage_order = {"ready": 0, "waiting_nn": 1, "done": 2, "cancelled": 3}
         buckets: dict[str, list[dict[str, Any]]] = {}
         for it in merged_items:
             buyer = str(it.get("buyer_nickname") or "").strip() or "미확인 구매자"
@@ -1150,23 +1293,36 @@ class HeadlessHubDaemon:
                 key=lambda x: str(x.get("sold_at") or ""),
                 reverse=True,
             )
-            ordered = ready_list + wait_list + done_list
+            cancel_list = sorted(
+                [x for x in b_items if x["display_stage"] == "cancelled"],
+                key=lambda x: str(x.get("sold_at") or ""),
+                reverse=True,
+            )
+            ordered = ready_list + wait_list + done_list + cancel_list
             done_cnt = len(done_list)
             ready_cnt = len(ready_list)
             wait_cnt = len(wait_list)
+            cancel_cnt = len(cancel_list)
+            active_cnt = len(ordered) - cancel_cnt
             damine_cnt = sum(1 for x in ordered if x["source_store"] == "damine")
             nn_cnt = sum(1 for x in ordered if x["source_store"] == "ninety_nine")
-            subtotal = sum(int(x.get("sold_price_krw") or 0) for x in ordered)
+            subtotal = sum(
+                int(x.get("sold_price_krw") or 0)
+                for x in ordered
+                if x["display_stage"] != "cancelled"
+            )
             latest_sold = max((str(x.get("sold_at") or "") for x in ordered), default="")
             groups.append(
                 {
                     "buyer_nickname": buyer,
                     "item_count": len(ordered),
+                    "active_count": active_cnt,
+                    "cancelled_count": cancel_cnt,
                     "done_count": done_cnt,
                     "ready_count": ready_cnt,
                     "waiting_nn_count": wait_cnt,
                     "remaining_count": ready_cnt + wait_cnt,
-                    "all_done": done_cnt == len(ordered),
+                    "all_done": active_cnt > 0 and done_cnt == active_cnt,
                     "damine_count": damine_cnt,
                     "nn_count": nn_cnt,
                     "subtotal_krw": subtotal,
@@ -1195,7 +1351,11 @@ class HeadlessHubDaemon:
         done_total = sum(1 for x in ordered_items if x["display_stage"] == "done")
         ready_total = sum(1 for x in ordered_items if x["display_stage"] == "ready")
         wait_total = sum(1 for x in ordered_items if x["display_stage"] == "waiting_nn")
-        revenue_total = sum(int(x.get("sold_price_krw") or 0) for x in ordered_items)
+        revenue_total = sum(
+            int(x.get("sold_price_krw") or 0)
+            for x in ordered_items
+            if x["display_stage"] != "cancelled"
+        )
 
         return {
             "channel": "band",
@@ -1506,6 +1666,56 @@ class HeadlessHubDaemon:
             )
         return accounts
 
+    def _swr_cached_probe(
+        self,
+        *,
+        cache: dict[str, tuple[float, Any]],
+        refreshing: set[str],
+        key: str,
+        loader: Any,
+        thread_prefix: str,
+        force_refresh: bool = False,
+        ttl_sec: float = 30.0,
+    ) -> Any:
+        if not key or force_refresh:
+            fresh = loader()
+            if key:
+                with self._lock:
+                    cache[key] = (time.monotonic(), fresh)
+            return fresh
+
+        now = time.monotonic()
+        with self._lock:
+            cached = cache.get(key)
+            if cached is not None:
+                if (now - cached[0]) < ttl_sec:
+                    return cached[1]
+                if key not in refreshing:
+                    refreshing.add(key)
+
+                    def _bg_probe() -> None:
+                        try:
+                            refreshed = loader()
+                            with self._lock:
+                                cache[key] = (time.monotonic(), refreshed)
+                        except Exception as exc:
+                            logger.debug("Background %s failed for %s: %s", thread_prefix, key, exc)
+                        finally:
+                            with self._lock:
+                                refreshing.discard(key)
+
+                    threading.Thread(
+                        target=_bg_probe,
+                        name=f"{thread_prefix}-{key}",
+                        daemon=True,
+                    ).start()
+                return cached[1]
+
+        fresh = loader()
+        with self._lock:
+            cache[key] = (time.monotonic(), fresh)
+        return fresh
+
     def _probe_band_accounts(
         self,
         runtime: Any,
@@ -1514,51 +1724,53 @@ class HeadlessHubDaemon:
         force_refresh: bool = False,
         ttl_sec: float = 30.0,
     ) -> list[dict[str, Any]]:
-        key = str(store_id or "").strip()
-        if not key or force_refresh:
-            fresh = self._probe_band_accounts_uncached(runtime)
-            if key:
-                with self._lock:
-                    self._band_probe_cache[key] = (time.monotonic(), [dict(a) for a in fresh])
-            return fresh
+        result = self._swr_cached_probe(
+            cache=self._band_probe_cache,
+            refreshing=self._band_probe_refreshing,
+            key=str(store_id or "").strip(),
+            loader=lambda: self._probe_band_accounts_uncached(runtime),
+            thread_prefix="nnos-band-probe",
+            force_refresh=force_refresh,
+            ttl_sec=ttl_sec,
+        )
+        return [dict(a) for a in result]
 
-        now = time.monotonic()
-        with self._lock:
-            cached = self._band_probe_cache.get(key)
-            if cached is not None:
-                age = now - cached[0]
-                if age < ttl_sec:
-                    return [dict(a) for a in cached[1]]
-                # Stale-while-revalidate: return stale immediately, refresh asynchronously
-                if key not in self._band_probe_refreshing:
-                    self._band_probe_refreshing.add(key)
+    def _probe_bunjang_status_uncached(self, runtime: Any) -> tuple[bool, str]:
+        open_fn = getattr(runtime, "open_channel_login", None)
+        if not callable(open_fn):
+            return False, ""
+        try:
+            raw_bj = str(open_fn("bunjang", "status:default") or "").strip()
+            logged_in = bool(
+                raw_bj
+                and ("로그인됨" in raw_bj)
+                and ("미확인" not in raw_bj)
+                and ("필요" not in raw_bj)
+            )
+            return logged_in, raw_bj
+        except Exception as exc:
+            logger.debug("Bunjang session probe skipped: %s", exc)
+            return False, ""
 
-                    def _bg_probe() -> None:
-                        try:
-                            refreshed = self._probe_band_accounts_uncached(runtime)
-                            with self._lock:
-                                self._band_probe_cache[key] = (
-                                    time.monotonic(),
-                                    [dict(a) for a in refreshed],
-                                )
-                        except Exception as exc:
-                            logger.debug("Background band probe failed for %s: %s", key, exc)
-                        finally:
-                            with self._lock:
-                                self._band_probe_refreshing.discard(key)
-
-                    threading.Thread(
-                        target=_bg_probe,
-                        name=f"nnos-band-probe-{key}",
-                        daemon=True,
-                    ).start()
-                return [dict(a) for a in cached[1]]
-
-        # Cold start: probe once synchronously and populate cache
-        fresh = self._probe_band_accounts_uncached(runtime)
-        with self._lock:
-            self._band_probe_cache[key] = (time.monotonic(), [dict(a) for a in fresh])
-        return fresh
+    def _probe_bunjang_status(
+        self,
+        runtime: Any,
+        *,
+        store_id: str,
+        ttl_sec: float = 30.0,
+    ) -> tuple[bool, str]:
+        if not isinstance(getattr(self, "_bunjang_probe_cache", None), dict):
+            self._bunjang_probe_cache = {}
+        if not isinstance(getattr(self, "_bunjang_probe_refreshing", None), set):
+            self._bunjang_probe_refreshing = set()
+        return self._swr_cached_probe(
+            cache=self._bunjang_probe_cache,
+            refreshing=self._bunjang_probe_refreshing,
+            key=str(store_id or "").strip(),
+            loader=lambda: self._probe_bunjang_status_uncached(runtime),
+            thread_prefix="nnos-bj-probe",
+            ttl_sec=ttl_sec,
+        )
 
     def _compute_media_inventory_counts(self, roots: list[Path]) -> dict[str, int]:
         vault_files = 0
@@ -1873,6 +2085,7 @@ class HeadlessHubDaemon:
 
         def _worker() -> None:
             from contextlib import ExitStack
+
             from nnos.channels.band.shell_band.band_session import suppress_band_tab_pruning
 
             _scan_stack = ExitStack()
@@ -3199,28 +3412,9 @@ class HeadlessHubDaemon:
                 type(exc).__name__,
                 exc,
             )
-        bj_probe_cache = getattr(self, "_bunjang_probe_cache", None)
-        if not isinstance(bj_probe_cache, dict):
-            bj_probe_cache = {}
-            self._bunjang_probe_cache = bj_probe_cache
-        cached_bj = bj_probe_cache.get(store_id)
-        if cached_bj is not None and (now_mono - cached_bj[0]) < 30.0:
-            bj_session_logged_in, bj_session_status = cached_bj[1], cached_bj[2]
-        else:
-            open_fn = getattr(runtime, "open_channel_login", None)
-            if callable(open_fn):
-                try:
-                    raw_bj = str(open_fn("bunjang", "status:default") or "").strip()
-                    bj_session_status = raw_bj
-                    bj_session_logged_in = bool(
-                        raw_bj
-                        and ("로그인됨" in raw_bj)
-                        and ("미확인" not in raw_bj)
-                        and ("필요" not in raw_bj)
-                    )
-                except Exception as exc:
-                    logger.debug("Bunjang session probe skipped: %s", exc)
-            bj_probe_cache[store_id] = (now_mono, bj_session_logged_in, bj_session_status)
+        bj_session_logged_in, bj_session_status = self._probe_bunjang_status(
+            runtime, store_id=store_id
+        )
         bj_job = self._bunjang_sync_jobs.get(store_id) or {}
         if not bj_last_sync and str(bj_job.get("status") or "").upper() == "COMPLETED":
             bj_last_sync = str(bj_job.get("finished_at") or "")
@@ -4092,7 +4286,8 @@ class HeadlessHubDaemon:
                         try:
                             card_meta = page.evaluate(card_js)
                         except Exception as exc:
-                            if "TargetClosed" in type(exc).__name__ and not slot.get("reopened_once"):
+                            is_closed = "TargetClosed" in type(exc).__name__
+                            if is_closed and not slot.get("reopened_once"):
                                 slot["reopened_once"] = True
                                 fresh = ctx.new_page()
                                 opened_tabs.append(fresh)
@@ -4904,6 +5099,9 @@ class HeadlessHubDaemon:
         }
 
     def _maybe_run_daily_backup(self) -> dict[str, Any] | None:
+        if self._mode == "v3_fastapi_hub":
+            # MaintenanceScheduler owns 04:00 SQLite backups + GDrive mirroring in v3 server mode.
+            return None
         now = kst_now()
         today = now.strftime("%Y%m%d")
         if now.hour < 4 or self._last_backup_date == today:

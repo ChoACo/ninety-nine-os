@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import os
 from collections.abc import Sequence
@@ -23,6 +24,35 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_VISUAL_MODEL = "google/siglip-so400m-patch14-384"
 FALLBACK_VISUAL_MODEL = "fallback-color-spatial-v1"
+
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
+_TORCH_MISSING_LOGGED = False
+
+
+def _read_bool_env(name: str) -> bool | None:
+    raw = os.getenv(name, "").strip().lower()
+    if raw in _TRUTHY_ENV:
+        return True
+    if raw in _FALSY_ENV:
+        return False
+    return None
+
+
+def is_local_siglip_disabled() -> bool:
+    """Return True when local GPU/CPU visual embedding must stay disabled (e.g. Server PC)."""
+    explicit = _read_bool_env("NNOS_DISABLE_LOCAL_SIGLIP")
+    if explicit is not None:
+        return explicit
+    return _read_bool_env("NNOS_SERVER_HEADLESS_HUB") is True
+
+
+def is_server_learning_disabled() -> bool:
+    """Return True when background market-learning loops are disabled (e.g. Server PC)."""
+    explicit = _read_bool_env("NNOS_DISABLE_LEARNING_LOOP")
+    if explicit is not None:
+        return explicit
+    return _read_bool_env("NNOS_SERVER_HEADLESS_HUB") is True or is_local_siglip_disabled()
 
 
 @runtime_checkable
@@ -132,9 +162,22 @@ class LocalSiglipVisualEmbedder:
         return self._active_model_id
 
     def _load_model(self) -> bool:
+        global _TORCH_MISSING_LOGGED
         if self._load_attempted:
             return self._model is not None and self._processor is not None
         self._load_attempted = True
+        if is_local_siglip_disabled():
+            self._active_model_id = FALLBACK_VISUAL_MODEL
+            return False
+        if importlib.util.find_spec("torch") is None:
+            if not _TORCH_MISSING_LOGGED:
+                _TORCH_MISSING_LOGGED = True
+                logger.info(
+                    "Local SigLIP unavailable; using deterministic visual fallback: "
+                    "No module named 'torch'"
+                )
+            self._active_model_id = FALLBACK_VISUAL_MODEL
+            return False
         try:
             load_options = prepare_model_loading()
             if load_options["local_files_only"]:
@@ -264,6 +307,8 @@ __all__ = [
     "FallbackVisualEmbedder",
     "LocalSiglipVisualEmbedder",
     "VisualEmbedder",
+    "is_local_siglip_disabled",
+    "is_server_learning_disabled",
 ]
 
 

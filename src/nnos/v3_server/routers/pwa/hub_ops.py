@@ -32,7 +32,9 @@ def _fetch_storage_status(request: Request) -> dict[str, Any]:
 def pwa_storage_status(request: Request) -> dict[str, Any]:
     if request.app.state.settings.env == "test":
         return _fetch_storage_status(request)
-    return get_hub_cache().get_or_set("hub:storage", 300.0, lambda: _fetch_storage_status(request))
+    return get_hub_cache().get_or_set_swr(
+        "hub:storage", 60.0, 600.0, lambda: _fetch_storage_status(request)
+    )
 
 
 @router.post("/api/hub/storage/cleanup", dependencies=[Depends(verify_admin_token)])
@@ -55,9 +57,10 @@ def pwa_ai_usage_summary(
     d = require_daemon(request)
     if request.app.state.settings.env == "test":
         return dict(call_daemon(d.get_ai_usage_summary, store_id=store_id))
-    return get_hub_cache().get_or_set(
+    return get_hub_cache().get_or_set_swr(
         f"hub:ai:{store_id or 'all'}",
         30.0,
+        300.0,
         lambda: dict(call_daemon(d.get_ai_usage_summary, store_id=store_id)),
     )
 

@@ -117,22 +117,43 @@ def _extract_token(authorization: str | None, query_token: str | None) -> str:
     return (query_token or "").strip()
 
 
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Resolve true client IP behind Cloudflare Tunnel without enabling direct IP spoofing."""
+    raw_host = (request.client.host if request.client and request.client.host else "").strip()
+    if raw_host in _TRUSTED_PROXY_HOSTS or not raw_host:
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+    return raw_host or "unknown"
+
+
 def resolve_principal(
     request: Request,
     authorization: str | None = Header(default=None),
     token: str | None = Query(default=None),
 ) -> AuthPrincipal | None:
     """Authenticate Bearer or ?token= via HubTokenRegistry (returns None if auth disabled)."""
-    reg = request.app.state.token_registry
-    if not reg.is_auth_required():
+    reg = getattr(request.app.state, "token_registry", None)
+    if reg is None or not reg.is_auth_required():
         return None
     limiter: AuthRateLimiter = request.app.state.rate_limiter
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _extract_client_ip(request)
     if limiter.is_blocked(client_ip):
         raise HTTPException(status_code=429, detail="Too many authentication failures")
 
-    provided = _extract_token(authorization, token)
-    principal = reg.authenticate(provided) if provided else None
+    try:
+        provided = _extract_token(authorization, token)
+        principal = reg.authenticate(provided) if provided else None
+    except Exception as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid or malformed authentication token"
+        ) from exc
     if principal is None:
         limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="Invalid or missing token")

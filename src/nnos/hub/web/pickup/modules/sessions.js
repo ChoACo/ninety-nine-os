@@ -193,7 +193,7 @@ export async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (consolidatedHostEl) consolidatedHostEl.style.display = "";
     if (!consolidatedCtrl && consolidatedHostEl) {
-      const mod = await import("/shared/consolidated_view.js?v=302");
+      const mod = await import("/shared/consolidated_view.js?v=305");
       consolidatedCtrl = mod.createConsolidatedBuyerView({
         container: consolidatedHostEl,
         client,

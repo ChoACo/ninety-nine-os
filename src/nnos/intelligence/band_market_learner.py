@@ -19,7 +19,11 @@ from nnos.channels.band.shell_band.band_sold_scanner import (
     MY_POSTS_URL,
 )
 from nnos.domain.entities import kst_now
-from nnos.gpu.visual_embedder import LocalSiglipVisualEmbedder
+from nnos.gpu.visual_embedder import (
+    LocalSiglipVisualEmbedder,
+    is_local_siglip_disabled,
+    is_server_learning_disabled,
+)
 from nnos.intelligence.band_market_parser import (
     BAND_AUCTION_CLOSE_HOUR_KST,
     DEFAULT_THUMB_ROOT,
@@ -108,6 +112,9 @@ class BandHistoryCollector:
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[BandMarketPost]:
         """Scroll the target band feed until five consecutive posts are older than the window."""
+        if self._embedder is None and is_server_learning_disabled():
+            logger.debug("Skipping competitor BAND feed learning loop on headless server.")
+            return []
         started_at = _iso(self._now())
         cutoff = self._now() - timedelta(days=max(1, int(days)))
         posts: list[BandMarketPost] = []
@@ -303,16 +310,19 @@ class BandHistoryCollector:
         days: int,
         progress_callback: Callable[[int, int, str], None] | None,
     ) -> list[BandMarketPost]:
-        cached = [self._cache_thumbnail(post) for post in posts]
-        embedded = self._embed_posts(cached)
-        comparables = self.repo.list_recent_posts(
-            max(90, int(days)), now=self._now()
-        )
-        diagnosed = diagnose_unsold_posts(
-            embedded,
-            comparables=[*comparables, *embedded],
-            now=self._now(),
-        )
+        if self._embedder is None and is_server_learning_disabled():
+            diagnosed = list(posts)
+        else:
+            cached = [self._cache_thumbnail(post) for post in posts]
+            embedded = self._embed_posts(cached)
+            comparables = self.repo.list_recent_posts(
+                max(90, int(days)), now=self._now()
+            )
+            diagnosed = diagnose_unsold_posts(
+                embedded,
+                comparables=[*comparables, *embedded],
+                now=self._now(),
+            )
         if diagnosed:
             confirmed_solo: dict[str, int] = {}
             post_uids = [post.post_uid for post in diagnosed if post.post_uid]
@@ -394,6 +404,10 @@ class BandHistoryCollector:
             return post
 
     def _embed_posts(self, posts: list[BandMarketPost]) -> list[BandMarketPost]:
+        if self._embedder is None and (
+            is_local_siglip_disabled() or is_server_learning_disabled()
+        ):
+            return posts
         targets = [
             (index, Path(post.thumbnail_path))
             for index, post in enumerate(posts)

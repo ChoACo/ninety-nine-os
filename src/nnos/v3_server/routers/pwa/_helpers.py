@@ -67,9 +67,10 @@ def enrich_v3_live_ops(request: Request, store_id: str, payload: dict[str, Any])
     job_queue = getattr(request.app.state, "job_queue", None)
     recent_jobs: list[dict[str, Any]] = []
     running_jobs = 0
-    if job_queue is not None and hasattr(job_queue, "list_jobs"):
+    list_fn = getattr(job_queue, "list_recent", None) or getattr(job_queue, "list_jobs", None)
+    if callable(list_fn):
         try:
-            recent_jobs = list(job_queue.list_jobs(limit=10))
+            recent_jobs = list(list_fn(limit=10))
         except Exception:
             recent_jobs = []
     feed = list(out.get("live_feed") or [])

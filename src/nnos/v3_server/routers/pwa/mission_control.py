@@ -31,8 +31,8 @@ def pwa_mission_control(store_id: str, request: Request) -> dict[str, Any]:
     d = require_daemon(request)
     if request.app.state.settings.env == "test":
         return dict(call_daemon(d.get_mission_control, store_id))
-    return get_hub_cache().get_or_set(
-        "mc:" + store_id, 5.0, lambda: dict(call_daemon(d.get_mission_control, store_id))
+    return get_hub_cache().get_or_set_swr(
+        "mc:" + store_id, 5.0, 300.0, lambda: dict(call_daemon(d.get_mission_control, store_id))
     )
 
 
@@ -43,9 +43,10 @@ def pwa_live_ops(store_id: str, request: Request) -> dict[str, Any]:
         return enrich_v3_live_ops(
             request, store_id, dict(call_daemon(d.get_live_ops_status, store_id))
         )
-    return get_hub_cache().get_or_set(
+    return get_hub_cache().get_or_set_swr(
         "live:" + store_id,
         5.0,
+        300.0,
         lambda: enrich_v3_live_ops(
             request, store_id, dict(call_daemon(d.get_live_ops_status, store_id))
         ),

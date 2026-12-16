@@ -48,6 +48,10 @@ class DaemonBridge:
             from nnos.hub.daemon import HeadlessHubDaemon
 
             os.environ["NNOS_CHROME_BACKGROUND_MODE"] = "true"
+            os.environ.setdefault("NNOS_SERVER_HEADLESS_HUB", "1")
+            os.environ.setdefault("NNOS_DISABLE_LOCAL_SIGLIP", "1")
+            os.environ.setdefault("NNOS_DISABLE_LEARNING_LOOP", "1")
+            os.environ.setdefault("NNOS_SQLITE_CACHE_KB", "8000")
             runtimes: dict[str, Any] = {}
             for store_id, cfg in self._settings.stores.items():
                 storage = StorageConfig.load(app_root=cfg.data_dir)

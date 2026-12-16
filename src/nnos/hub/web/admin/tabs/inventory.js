@@ -1,13 +1,58 @@
 /**
- * Admin Command Center v3 — Server-First Unified Inventory tab.
+ * Admin Command Center v3 — Unified Multi-Channel Inventory Matrix (Main PC OS parity).
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, state, storeLabel, toastHost } from "../core/context.js?v=304";
+import { client, hooks, lightbox, state, toastHost } from "../core/context.js?v=304";
 
-// ─── Server-First Unified Inventory View (PR-202) ─────────────────────────
 let invSearchQuery = "";
 let invStateFilter = "ACTIVE";
+let invChannelFilter = "ALL";
+
+function deriveChannelStatus(it) {
+  const isSold = String(it.state || "").toUpperCase() === "SOLD";
+  const hasBunjang = Boolean(it.bunjang_active || it.bunjang_pid);
+  const hasBand = Boolean(it.band_active || it.band_post_url || Number(it.band_exposure_count || 0) > 0);
+  if (isSold) {
+    const ch = String(it.sold_channel || "");
+    return {
+      key: "SOLD",
+      bunjangBadge: it.bunjang_hidden ? "숨김됨" : hasBunjang ? "판매완료" : "-",
+      bandBadge: ch === "band" ? "밴드 판매" : hasBand ? "게시이력" : "-",
+      syncChip: `<span class="chip ok">판매완료 (${escapeHtml(ch || "기타")})</span>`,
+    };
+  }
+  if (hasBunjang && hasBand) {
+    return {
+      key: "BOTH",
+      bunjangBadge: it.bunjang_hidden ? "숨김" : "노출중",
+      bandBadge: "연결됨",
+      syncChip: `<span class="chip ok">번장+밴드 동시</span>`,
+    };
+  }
+  if (hasBunjang) {
+    return {
+      key: "BUNJANG_ONLY",
+      bunjangBadge: it.bunjang_hidden ? "숨김" : "노출중",
+      bandBadge: "미등록",
+      syncChip: `<span class="chip sky">번장 단독</span>`,
+    };
+  }
+  if (hasBand) {
+    return {
+      key: "BAND_ONLY",
+      bunjangBadge: "미등록",
+      bandBadge: "노출중",
+      syncChip: `<span class="chip warn">밴드 단독</span>`,
+    };
+  }
+  return {
+    key: "UNLISTED",
+    bunjangBadge: "미등록",
+    bandBadge: "미등록",
+    syncChip: `<span class="chip">대기(미발행)</span>`,
+  };
+}
 
 export async function renderInventoryView(signal) {
   const host = document.getElementById("view-inventory");
@@ -16,75 +61,100 @@ export async function renderInventoryView(signal) {
   const qs = new URLSearchParams({
     q: invSearchQuery,
     state: invStateFilter,
-    limit: "120",
+    limit: "300",
   });
   const data = await client.apiFetch(
     `/api/stores/${encodeURIComponent(sid)}/inventory?${qs.toString()}`,
-    { signal }
+    { signal },
   );
   const counts = data.counts || {};
-  const items = Array.isArray(data.items) ? data.items : [];
+  const rawItems = Array.isArray(data.items) ? data.items : [];
+  const enriched = rawItems.map((it) => ({ ...it, _ch: deriveChannelStatus(it) }));
+  const items = enriched.filter((it) => {
+    if (invChannelFilter === "ALL") return true;
+    return it._ch.key === invChannelFilter;
+  });
 
-  const cardsHtml = items.length
+  const bothCount = enriched.filter((i) => i._ch.key === "BOTH").length;
+  const bunjangOnlyCount = enriched.filter((i) => i._ch.key === "BUNJANG_ONLY").length;
+  const bandOnlyCount = enriched.filter((i) => i._ch.key === "BAND_ONLY").length;
+
+  const rowsHtml = items.length
     ? items
         .map((it) => {
           const isSold = String(it.state || "").toUpperCase() === "SOLD";
-          const chBadge = isSold
-            ? it.sold_channel === "karrot"
-              ? "🥕 당근 판매완료"
-              : it.sold_channel === "bunjang"
-                ? "⚡ 번장 판매완료"
-                : it.sold_channel === "band"
-                  ? "📢 밴드 판매완료"
-                  : "✅ 판매완료"
-            : it.bunjang_active
-              ? "⚡ 번장 판매중"
-              : "📦 보관중";
-          const priceLabel = formatKrw(isSold && it.sold_price_krw > 0 ? it.sold_price_krw : it.price_krw);
+          const priceLabel = formatKrw(
+            isSold && it.sold_price_krw > 0 ? it.sold_price_krw : it.price_krw,
+          );
           const thumbUrl = it.thumbnail_url ? client.authedUrl(it.thumbnail_url) : "";
-          const thumb = thumbUrl
-            ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:60px;height:60px;object-fit:cover;border-radius:10px;background:rgb(var(--theme-surface));" /></button>`
-            : `<div style="width:60px;height:60px;border-radius:10px;background:rgb(var(--theme-surface));display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;">👕</div>`;
-          const actionsHtml = isSold
-            ? `<span class="chip ok">${escapeHtml(chBadge)}</span>`
-            : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+          const thumbHtml = thumbUrl
+            ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;background:rgb(var(--theme-surface));" /></button>`
+            : `<div style="width:48px;height:48px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:18px;flex-shrink:0;">🧥</div>`;
+
+          const actionHtml = isSold
+            ? `<span class="chip ok">${escapeHtml(it.sold_channel || "판매완료")}</span>`
+            : `<div style="display:flex;gap:4px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-sm btn-primary inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="karrot" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🥕 당근</button>
                 <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="offline" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🏪 매장</button>
                 <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="direct" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🤝 직거래</button>
               </div>`;
-          return `
-            <div class="card" style="padding:12px;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
-              <div style="display:flex;gap:12px;align-items:center;min-width:220px;flex:1;">
-                ${thumb}
-                <div style="min-width:0;">
-                  <div style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.title)}</div>
-                  <div style="font-size:12px;color:rgb(var(--theme-muted));margin-top:2px;">
-                    ${escapeHtml(it.sku_code || it.sku_id)} · ${escapeHtml(it.brand || "-")} · ${escapeHtml(it.size || "Free")} · <strong>${priceLabel}</strong>
-                  </div>
-                  <div style="font-size:11px;color:rgb(var(--theme-muted));margin-top:2px;">${escapeHtml(chBadge)}</div>
-                </div>
-              </div>
-              <div>${actionsHtml}</div>
-            </div>`;
+
+          return `<tr style="border-bottom:1px solid rgb(var(--theme-line));">
+            <td style="padding:8px;">${thumbHtml}</td>
+            <td style="padding:8px;min-width:160px;">
+              <div style="font-weight:700;font-size:13px;">${escapeHtml(it.title || it.sku_id)}</div>
+              <div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(it.sku_code || it.sku_id)} · ${escapeHtml(it.brand || "-")} · ${escapeHtml(it.size || "Free")}</div>
+            </td>
+            <td style="padding:8px;font-weight:800;font-family:var(--font-mono);white-space:nowrap;">${priceLabel}</td>
+            <td style="padding:8px;white-space:nowrap;">${it._ch.syncChip}</td>
+            <td style="padding:8px;font-size:11.5px;white-space:nowrap;">⚡ ${escapeHtml(it._ch.bunjangBadge)}</td>
+            <td style="padding:8px;font-size:11.5px;white-space:nowrap;">📢 ${escapeHtml(it._ch.bandBadge)}</td>
+            <td style="padding:8px;">${actionHtml}</td>
+          </tr>`;
         })
         .join("")
-    : `<div class="card" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 재고 상품이 없습니다.</div>`;
+    : `<tr><td colspan="7" style="padding:28px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 원장 상품이 없습니다.</td></tr>`;
 
   host.innerHTML = `
     <div class="grid-kpi" style="margin-bottom:12px;">
-      <div class="kpi-tile"><div class="kpi-label">v3 서버 통합재고</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">서버 PC 단일 원본 (SSOT)</div></div>
-      <div class="kpi-tile"><div class="kpi-label">판매중 / 보관</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">당근 · 매장 · 직거래 즉시 확정</div></div>
-      <div class="kpi-tile"><div class="kpi-label">판매완료</div><div class="kpi-val" style="color:var(--accent-emerald);">${counts.sold || 0}</div><div class="kpi-meta">당근 ${counts.karrot_sold || 0}건 포함</div></div>
+      <div class="kpi-tile"><div class="kpi-label">v3 원장 전체 SKU</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">서버 PC 단일 원장 (SSOT)</div></div>
+      <div class="kpi-tile"><div class="kpi-label">판매중 (ACTIVE)</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">동시 ${bothCount} · 번장단독 ${bunjangOnlyCount} · 밴드단독 ${bandOnlyCount}</div></div>
+      <div class="kpi-tile"><div class="kpi-label">판매완료 (SOLD)</div><div class="kpi-val" style="color:var(--accent-emerald);">${counts.sold || 0}</div><div class="kpi-meta">당근 ${counts.karrot_sold || 0}건 포함</div></div>
     </div>
-    <div class="card" style="padding:12px;margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-      <input id="invSearchInput" class="input" type="search" value="${escapeHtml(invSearchQuery)}" placeholder="상품명 · 브랜드 · SKU코드 검색..." style="flex:1;min-width:180px;" />
-      <div style="display:flex;gap:6px;">
-        <button type="button" class="btn btn-sm ${invStateFilter === "ACTIVE" ? "btn-primary" : ""} inv-filter-btn" data-st="ACTIVE">판매중</button>
-        <button type="button" class="btn btn-sm ${invStateFilter === "SOLD" ? "btn-primary" : ""} inv-filter-btn" data-st="SOLD">판매완료</button>
-        <button type="button" class="btn btn-sm ${invStateFilter === "ALL" ? "btn-primary" : ""} inv-filter-btn" data-st="ALL">전체</button>
+
+    <div class="card" style="padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input id="invSearchInput" class="input" type="search" value="${escapeHtml(invSearchQuery)}" placeholder="상품명 · 브랜드 · SKU 코드 검색..." style="flex:1;min-width:180px;" />
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-sm ${invStateFilter === "ACTIVE" ? "btn-primary" : ""} inv-filter-btn" data-st="ACTIVE">판매중</button>
+          <button type="button" class="btn btn-sm ${invStateFilter === "SOLD" ? "btn-primary" : ""} inv-filter-btn" data-st="SOLD">판매완료</button>
+          <button type="button" class="btn btn-sm ${invStateFilter === "ALL" ? "btn-primary" : ""} inv-filter-btn" data-st="ALL">전체</button>
+        </div>
+      </div>
+      <div class="filter-chips-row">
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "ALL" ? "active" : ""}" data-chfilter="ALL">전체 채널 (${enriched.length})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "BOTH" ? "active" : ""}" data-chfilter="BOTH">번장+밴드 동시 (${bothCount})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 단독 (${bunjangOnlyCount})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "BAND_ONLY" ? "active" : ""}" data-chfilter="BAND_ONLY">밴드 단독 (${bandOnlyCount})</button>
       </div>
     </div>
-    <div style="display:flex;flex-direction:column;gap:8px;">${cardsHtml}</div>
+
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+        <thead>
+          <tr style="border-bottom:1px solid rgb(var(--theme-line));text-align:left;color:rgb(var(--theme-muted));font-size:11px;">
+            <th style="padding:10px 8px;">사진</th>
+            <th style="padding:10px 8px;">상품 / SKU / 브랜드</th>
+            <th style="padding:10px 8px;">가격</th>
+            <th style="padding:10px 8px;">채널 연동</th>
+            <th style="padding:10px 8px;">번개장터</th>
+            <th style="padding:10px 8px;">네이버밴드</th>
+            <th style="padding:10px 8px;">판매 확정 / 액션</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
   `;
 
   const searchInput = host.querySelector("#invSearchInput");
@@ -108,6 +178,12 @@ export async function renderInventoryView(signal) {
       void hooks.refreshActiveTab({ force: true });
     });
   });
+  host.querySelectorAll("[data-chfilter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      invChannelFilter = btn.dataset.chfilter || "ALL";
+      void hooks.refreshActiveTab({ force: true });
+    });
+  });
   host.querySelectorAll(".inv-sell-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const skuId = btn.dataset.sku || "";
@@ -117,12 +193,12 @@ export async function renderInventoryView(signal) {
       const chName = ch === "karrot" ? "🥕 당근마켓" : ch === "offline" ? "🏪 매장 판매" : "🤝 직거래";
       const rawPrice = window.prompt(
         `[${title}]\n${chName} 판매완료 금액(원)을 입력하세요 (번장 자동 숨김):`,
-        String(defPrice > 0 ? defPrice : "")
+        String(defPrice > 0 ? defPrice : ""),
       );
       if (rawPrice === null) return;
       const parsed = Number(String(rawPrice).replace(/[^0-9]/g, ""));
       if (!Number.isFinite(parsed) || parsed <= 0) {
-        showToast(toastHost, "올바른 판매 금액을 입력하세요.", "error");
+        showToast(toastHost, "올바른 판매 금액을 입력해주세요.", "error");
         return;
       }
       btn.disabled = true;
@@ -136,11 +212,11 @@ export async function renderInventoryView(signal) {
             hide_bunjang: true,
           }),
         });
-        showToast(toastHost, `${chName} 판매완료 반영됨 (${formatKrw(parsed)})`, "success");
+        showToast(toastHost, `${chName} 판매완료 반영 (${formatKrw(parsed)})`, "success");
         client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
         void hooks.refreshActiveTab({ force: true });
       } catch (err) {
-        showToast(toastHost, `판매완료 실패: ${err.message || err}`, "error");
+        showToast(toastHost, `판매완료 처리 실패: ${err.message}`, "error");
         btn.disabled = false;
       }
     });
