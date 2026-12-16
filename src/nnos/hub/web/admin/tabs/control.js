@@ -1,0 +1,168 @@
+/**
+ * Admin Command Center v3 — Control Dashboard tab.
+ */
+import { escapeHtml, formatKrw } from "/shared/api.js";
+import { showToast } from "/shared/hud.js";
+import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=304";
+import {
+  ensureLiveOpsPolling,
+  refreshLiveOpsCardOnly,
+  renderLiveOpsCardHtml,
+  updateMobileNavIndicators,
+} from "../core/live_ops.js?v=304";
+
+export async function renderControlView(signal) {
+  const host = document.getElementById("view-control");
+  const sid = encodeURIComponent(state.activeStore);
+  const reqOpts = signal ? { signal } : {};
+  const mcPath = `/api/stores/${sid}/mission-control`;
+  const livePath = `/api/stores/${sid}/live-ops`;
+  const [mc, liveOps] = await Promise.all([
+    client.apiFetchCached(mcPath, reqOpts),
+    client.apiFetchCached(livePath, reqOpts).catch((e) => {
+      if (e?.name === "AbortError") throw e;
+      return client.getCached(livePath, 60000);
+    }),
+  ]);
+  const bj = mc.bunjang || {};
+  const bd = mc.band || {};
+  const ops = mc.ops_health || {};
+  updateMobileNavIndicators({
+    exceptionCount: Array.isArray(mc.exceptions) ? mc.exceptions.length : Number(ops.exception_count || 0),
+  });
+  const mcCw = mc.clockwork || {};
+  const tel = mcCw.telemetry || {};
+  const cwState = String(tel.state || (mcCw.paused ? "PAUSED" : "IDLE")).toUpperCase();
+  const paused = cwState === "PAUSED" || Boolean(tel.paused) || Boolean(mcCw.paused);
+  const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
+  const recentActivity = Array.isArray(mcCw.recent_activity) ? mcCw.recent_activity : [];
+  const exceptions = Array.isArray(mc.exceptions_preview) ? mc.exceptions_preview : [];
+
+  const badge = document.getElementById("excBadgeSide");
+  if (badge) {
+    badge.style.display = exceptions.length > 0 ? "" : "none";
+    badge.textContent = String(exceptions.length);
+  }
+
+  host.innerHTML = `
+    <div class="grid-kpi">
+      <div class="kpi-tile">
+        <div class="kpi-label">${escapeHtml(mc.month || "")}월 통합 매출</div>
+        <div class="kpi-val" style="font-size:18px;">${formatKrw(mc.combined_month_revenue_krw)}</div>
+        <div class="kpi-meta">번장 ${formatKrw(bj.sold_30d_revenue_krw || 0)} · 밴드 ${formatKrw(bd.sold_30d_revenue_krw || 0)}${(mc.karrot_channels?.revenue_krw || 0) > 0 ? ` · 당근 ${formatKrw(mc.karrot_channels.revenue_krw)}` : ""}${(mc.other_channels?.revenue_krw || 0) > 0 ? ` · 기타 ${formatKrw(mc.other_channels.revenue_krw)}` : ""}</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">번장 활성 재고</div>
+        <div class="kpi-val">${escapeHtml(bj.active_count ?? 0)}</div>
+        <div class="kpi-meta">숨김 ${bj.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bj.sold_30d_count || 0}건</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">밴드 활성 게시</div>
+        <div class="kpi-val">${escapeHtml(bd.active_count ?? 0)}</div>
+        <div class="kpi-meta">예약 ${bd.hidden_or_reserved_count || 0} · ${escapeHtml(mc.month || "")}월 ${bd.sold_30d_count || 0}건</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-label">예외 · 운영경고</div>
+        <div class="kpi-val" style="color:${exceptions.length || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div>
+        <div class="kpi-meta">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
+      </div>
+    </div>
+    <div class="card" id="liveOpsBoardCard" style="margin-bottom:14px;">
+      ${liveOps ? renderLiveOpsCardHtml(liveOps) : `<div style="font-size:12px;color:rgb(var(--theme-muted));">실시간 OS · 사진 현황을 불러오는 중...</div>`}
+    </div>
+    <div class="grid-split">
+      <div class="card">
+        <div class="card-title">
+          <span>예외 승인함 (${exceptions.length})</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="cwToggleBtn">${paused ? "▶ 자율 재개" : "⏸ 일시정지"}</button>
+            <button type="button" class="btn btn-primary" id="cwRunBtn">⚡ 지금 1회 실행</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:rgb(var(--theme-muted));margin-bottom:10px;">
+          자율 엔진: <strong>${escapeHtml(cwState)}</strong> · ${escapeHtml(tel.active_label || tel.last_summary || "대기 중")}
+        </div>
+        ${
+          exceptions.length === 0
+            ? `<div style="color:rgb(var(--theme-muted));font-size:13px;">처리할 예외 항목이 없습니다.</div>`
+            : `<div class="grid-cards">${exceptions
+                .slice(0, 18)
+                .map(
+                  (it) => `<div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
+                    <div style="font-weight:700;font-size:13px;">${escapeHtml(it.title || it.sku_code || it.item_id)}</div>
+                    <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(it.reason || it.kind || "")} ${it.price_krw ? `· ${formatKrw(it.price_krw)}` : ""}</div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+                      <button type="button" class="btn btn-emerald exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="confirm_sold" data-price="${escapeHtml(it.price_krw ?? "")}">✓ 판매확정</button>
+                      <button type="button" class="btn exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="hide">숨김</button>
+                      <button type="button" class="btn btn-danger exc-act-btn" data-id="${escapeHtml(it.item_id)}" data-act="dismiss">무시</button>
+                    </div>
+                  </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+      <div class="card">
+        <div class="card-title"><span>자율 톱니바퀴 · 최근 활동</span></div>
+        ${
+          gears.length
+            ? `<div class="gear-grid">${gears
+                .map(
+                  (g) => `<button type="button" class="btn gear-run-btn" data-gear="${escapeHtml(g.gear_id)}" title="${escapeHtml(g.channel_scope || "")}">▶ ${escapeHtml(g.label)}</button>`,
+                )
+                .join("")}</div>`
+            : ""
+        }
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${recentActivity
+            .slice(0, 10)
+            .map(
+              (act) => `<div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:6px;">
+                <span>${escapeHtml(act.message || act.summary || act.gear_id || act.event || "활동")}</span>
+                <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;white-space:nowrap;">${escapeHtml((act.timestamp || act.at || "").slice(11, 19))}</span>
+              </div>`,
+            )
+            .join("") || `<div style="color:rgb(var(--theme-muted));font-size:12px;">최근 활동 기록 없음</div>`}
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
+  ensureLiveOpsPolling();
+  document.getElementById("cwToggleBtn")?.addEventListener("click", async () => {
+    await client.apiFetch(`/api/stores/${sid}/clockwork/${paused ? "resume" : "pause"}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showToast(toastHost, paused ? "자율 엔진을 재개했습니다." : "자율 엔진을 일시정지했습니다.");
+    void hooks.refreshActiveTab();
+  });
+  document.getElementById("cwRunBtn")?.addEventListener("click", async () => {
+    await client.apiFetch(`/api/stores/${sid}/clockwork/run`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showToast(toastHost, "자율 1회 실행을 요청했습니다.");
+  });
+  host.querySelectorAll(".gear-run-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await client.apiFetch(`/api/stores/${sid}/clockwork/run`, {
+        method: "POST",
+        body: JSON.stringify({ gear_id: btn.dataset.gear }),
+      });
+      showToast(toastHost, `${btn.textContent.replace("▶ ", "")} 실행 요청 완료`);
+      void hooks.refreshActiveTab();
+    });
+  });
+  host.querySelectorAll(".exc-act-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const payload = { item_id: btn.dataset.id, action: btn.dataset.act };
+      if (btn.dataset.price) payload.price_krw = Number(btn.dataset.price);
+      await client.apiFetch(`/api/stores/${sid}/exceptions/action`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(toastHost, `예외 항목(${btn.dataset.act})을 처리했습니다.`);
+      void hooks.refreshActiveTab();
+    });
+  });
+}
