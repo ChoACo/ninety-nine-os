@@ -23,6 +23,7 @@ from nnos.hud.widgets.design_system import (
     SECTION_SPACING,
     make_page_header,
 )
+from nnos.hud.widgets.timeline_cut_view import TimelineCutItem, TimelineCutView
 
 
 class IntakeReviewView(QWidget):
@@ -62,6 +63,8 @@ class IntakeReviewView(QWidget):
         self.enable_vton.setVisible(False)
         form.addRow("선택 옵션", self.enable_vton)
         root.addLayout(form)
+        self.timeline_cut_view = TimelineCutView(self)
+        root.addWidget(self.timeline_cut_view)
         root.addStretch(1)
         self.run_button = QPushButton("사입 파이프라인 실행")
         self.run_button.clicked.connect(self._emit_intake)
@@ -78,10 +81,16 @@ class IntakeReviewView(QWidget):
         channels = tuple(
             key for key, checkbox in self.channel_checks.items() if checkbox.isChecked()
         )
-        payload = {
+        payload: dict[str, object] = {
             "photo_directory": Path(self.folder_input.text()).expanduser(),
             "sourcing_cost_krw": self.cost_input.value(),
             "target_channels": channels,
             "enable_vton": self.enable_vton.isChecked(),
         }
+        groups = self.timeline_cut_view.current_groups()
+        if groups:
+            payload["manual_photo_groups"] = groups
         self.intake_requested.emit(payload)
+
+    def set_timeline_items(self, items: list[TimelineCutItem]) -> None:
+        self.timeline_cut_view.set_items(items)
