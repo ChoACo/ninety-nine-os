@@ -641,15 +641,37 @@ class HeadlessHubDaemon:
         if sold_price_krw < 0:
             raise ValueError("sold_price_krw must be >= 0")
 
-        record_fn = getattr(runtime, "record_sale_outcome", None)
+        norm_ch = str(channel_code or "karrot").strip().upper()
+        if norm_ch == "DIRECT":
+            norm_ch = "DIRECT_CHAT"
+        effective_price = sold_price_krw
+        if effective_price <= 0:
+            try:
+                with runtime.db.read_connection() as conn:
+                    prow = conn.execute(
+                        "SELECT base_list_price_krw FROM skus WHERE sku_id = ? LIMIT 1;",
+                        (sku_id,),
+                    ).fetchone()
+                    if prow is not None and int(prow["base_list_price_krw"] or 0) > 0:
+                        effective_price = int(prow["base_list_price_krw"])
+            except Exception:
+                pass
+        if effective_price <= 0:
+            raise ValueError("sold_price_krw must be > 0")
+
+        record_fn = getattr(runtime, "record_manual_sale_outcome", None) or getattr(
+            runtime, "record_sale_outcome", None
+        )
         if not callable(record_fn):
-            raise RuntimeError("Runtime does not expose record_sale_outcome")
+            raise RuntimeError("Runtime does not expose record_manual_sale_outcome")
 
         result = record_fn(
             sku_id,
-            final_sold_price_krw=sold_price_krw,
-            channel_code=channel_code,
+            final_sold_price_krw=effective_price,
+            channel_code=norm_ch,
         )
+        sold_price_krw = effective_price
+        channel_code = norm_ch.lower()
         hide_summary: dict[str, Any] = {}
         if hide_bunjang and str(channel_code).lower() != "bunjang":
             hide_fn = getattr(runtime, "hide_bunjang_skus", None)
@@ -672,6 +694,115 @@ class HeadlessHubDaemon:
         self._event_bus.publish("ledger_changed", store_id, payload)
         return payload
 
+
+    def get_inventory_catalog(
+        self,
+        store_id: str,
+        *,
+        query: str = "",
+        state: str = "ALL",
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Return Server-PC authoritative unified inventory list for 24/7 Web management."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        q = str(query or "").strip()
+        st = str(state or "ALL").strip().upper()
+        cap = max(1, min(int(limit or 120), 300))
+
+        where_clauses = ["s.state != 'LIQUIDATED'"]
+        params: list[Any] = []
+        if st == "ACTIVE":
+            where_clauses.append("s.state IN ('ANALYZED', 'LISTED', 'ROTATING', 'DRAFT')")
+        elif st == "SOLD":
+            where_clauses.append("s.state = 'SOLD'")
+        if q:
+            like = f"%{q}%"
+            where_clauses.append(
+                "(s.title LIKE ? OR s.brand LIKE ? OR s.sku_code LIKE ? "
+                "OR s.category LIKE ? OR s.size LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+        where_sql = " AND ".join(where_clauses)
+
+        with runtime.db.read_connection() as conn:
+            counts_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN state = 'SOLD' THEN 1 ELSE 0 END) AS sold,
+                    SUM(CASE WHEN state != 'SOLD' AND state != 'LIQUIDATED' THEN 1 ELSE 0 END)
+                        AS active,
+                    SUM(CASE WHEN state = 'SOLD' AND LOWER(COALESCE(sold_channel, '')) = 'karrot'
+                        THEN 1 ELSE 0 END) AS karrot_sold
+                FROM skus
+                WHERE state != 'LIQUIDATED';
+                """
+            ).fetchone()
+            rows = conn.execute(
+                f"""
+                SELECT s.sku_id, s.sku_code, s.title, s.brand, s.size, s.category,
+                       s.state, s.base_list_price_krw, s.final_sold_price,
+                       s.sold_channel, s.sold_at, s.updated_at,
+                       EXISTS (
+                           SELECT 1 FROM channel_listings AS cl
+                           WHERE cl.sku_id = s.sku_id
+                             AND LOWER(cl.channel_code) = 'bunjang'
+                             AND cl.listing_status = 'ACTIVE'
+                       ) AS bunjang_active,
+                       EXISTS (
+                           SELECT 1 FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
+                       ) AS has_photo
+                FROM skus AS s
+                WHERE {where_sql}
+                ORDER BY
+                    CASE WHEN s.state = 'SOLD' THEN 1 ELSE 0 END ASC,
+                    s.updated_at DESC
+                LIMIT ?;
+                """,
+                (*params, cap),
+            ).fetchall()
+
+        items = []
+        for r in rows:
+            sid_val = str(r["sku_id"] or "")
+            has_photo = bool(r["has_photo"])
+            items.append(
+                {
+                    "sku_id": sid_val,
+                    "sku_code": str(r["sku_code"] or ""),
+                    "title": str(r["title"] or "상품명 미상"),
+                    "brand": str(r["brand"] or ""),
+                    "size": str(r["size"] or "Free"),
+                    "category": str(r["category"] or ""),
+                    "state": str(r["state"] or ""),
+                    "price_krw": int(r["base_list_price_krw"] or 0),
+                    "sold_price_krw": int(r["final_sold_price"] or 0),
+                    "sold_channel": str(r["sold_channel"] or "").lower(),
+                    "sold_at": str(r["sold_at"] or ""),
+                    "updated_at": str(r["updated_at"] or ""),
+                    "bunjang_active": bool(r["bunjang_active"]),
+                    "thumbnail_url": (
+                        f"/api/stores/{store_id}/media/sku/{sid_val}/0?thumb=1"
+                        if has_photo and sid_val
+                        else ""
+                    ),
+                }
+            )
+        return {
+            "store_id": store_id,
+            "query": q,
+            "state": st,
+            "counts": {
+                "total": int((counts_row["total"] if counts_row else 0) or 0),
+                "active": int((counts_row["active"] if counts_row else 0) or 0),
+                "sold": int((counts_row["sold"] if counts_row else 0) or 0),
+                "karrot_sold": int((counts_row["karrot_sold"] if counts_row else 0) or 0),
+            },
+            "items": items,
+        }
 
     def set_clockwork_paused(self, store_id: str, *, paused: bool) -> dict[str, Any]:
         """Pause or resume autonomous clockwork scheduling for ``store_id``."""

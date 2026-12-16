@@ -345,14 +345,35 @@ def read_sync_delta(
         except sqlite3.OperationalError:
             band_rows = []
 
+        try:
+            outcome_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT outcome_id, sku_id, channel_code, brand, category, size,
+                           gender_target, market_tier, visual_condition_grade,
+                           garment_season, initial_list_price_krw, final_sold_price_krw,
+                           days_to_sell, views_at_sale, likes_at_sale, sold_at, source, notes
+                    FROM sale_outcomes
+                    WHERE (? = '' OR sold_at >= ?)
+                    ORDER BY sold_at ASC
+                    LIMIT ?;
+                    """,
+                    (since, since, cap),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            outcome_rows = []
+
     has_more = any(
-        len(rows) >= cap for rows in (sku_rows, listing_rows, pickup_rows, band_rows)
+        len(rows) >= cap
+        for rows in (sku_rows, listing_rows, pickup_rows, band_rows, outcome_rows)
     )
     all_ts = [
-        str(r.get("updated_at") or "")
-        for rows in (sku_rows, listing_rows, pickup_rows, band_rows)
+        str(r.get("updated_at") or r.get("sold_at") or "")
+        for rows in (sku_rows, listing_rows, pickup_rows, band_rows, outcome_rows)
         for r in rows
-        if r.get("updated_at")
+        if r.get("updated_at") or r.get("sold_at")
     ]
     next_cursor = max(all_ts) if (has_more and all_ts) else server_time
 
@@ -365,18 +386,26 @@ def read_sync_delta(
         "listings": listing_rows,
         "pickup_marks": pickup_rows,
         "band_posts": band_rows,
+        "sale_outcomes": outcome_rows,
         "counts": {
             "skus": len(sku_rows),
             "listings": len(listing_rows),
             "pickup_marks": len(pickup_rows),
             "band_posts": len(band_rows),
+            "sale_outcomes": len(outcome_rows),
         },
     }
 
 
 def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
     """Merge a hub sync delta into a local workstation SQLite database (last-write-wins)."""
-    applied = {"skus": 0, "listings": 0, "pickup_marks": 0, "band_posts": 0}
+    applied = {
+        "skus": 0,
+        "listings": 0,
+        "pickup_marks": 0,
+        "band_posts": 0,
+        "sale_outcomes": 0,
+    }
 
     for sku in delta.get("skus") or ():
         if isinstance(sku, dict) and sku.get("sku_id") and sku.get("sku_code"):
@@ -517,6 +546,54 @@ def apply_sync_delta(db: Any, delta: dict[str, Any]) -> dict[str, int]:
                 applied["band_posts"] += 1
             except sqlite3.OperationalError as exc:
                 logger.debug("Ignored %s in apply_sync_delta: %s", type(exc).__name__, exc)
+
+        for so in delta.get("sale_outcomes") or ():
+            if not isinstance(so, dict) or not so.get("sku_id") or not so.get("outcome_id"):
+                continue
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO sale_outcomes (
+                        outcome_id, sku_id, channel_code, brand, category, size,
+                        gender_target, market_tier, visual_condition_grade,
+                        garment_season, initial_list_price_krw, final_sold_price_krw,
+                        days_to_sell, views_at_sale, likes_at_sale, sold_at, source, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(sku_id) DO UPDATE SET
+                        channel_code = excluded.channel_code,
+                        final_sold_price_krw = excluded.final_sold_price_krw,
+                        sold_at = excluded.sold_at,
+                        source = excluded.source,
+                        notes = excluded.notes;
+                    """,
+                    (
+                        str(so["outcome_id"]),
+                        str(so["sku_id"]),
+                        str(so.get("channel_code") or "OTHER").upper(),
+                        str(so.get("brand") or ""),
+                        str(so.get("category") or ""),
+                        str(so.get("size") or ""),
+                        str(so.get("gender_target") or ""),
+                        str(so.get("market_tier") or "MAINSTREAM"),
+                        str(so.get("visual_condition_grade") or "A"),
+                        str(so.get("garment_season") or "ALL_SEASON"),
+                        int(so.get("initial_list_price_krw") or 0),
+                        int(so.get("final_sold_price_krw") or 0),
+                        so.get("days_to_sell"),
+                        so.get("views_at_sale"),
+                        so.get("likes_at_sale"),
+                        str(so.get("sold_at") or kst_now().isoformat()),
+                        str(so.get("source") or "MANUAL_CONFIRM"),
+                        str(so.get("notes") or ""),
+                    ),
+                )
+                applied["sale_outcomes"] += 1
+            except sqlite3.Error as exc:
+                logger.debug(
+                    "Ignored %s in apply_sync_delta(sale_outcomes): %s",
+                    type(exc).__name__,
+                    exc,
+                )
 
     return applied
 

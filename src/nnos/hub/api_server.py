@@ -958,6 +958,19 @@ class HubApiServer:
                         if resource == "summary":
                             self._send_json(200, daemon.get_store_summary(store_id))
                             return
+                        if resource == "inventory":
+                            qs = parse_qs(parsed.query)
+                            q = str((qs.get("q") or [""])[0])
+                            st = str((qs.get("state") or ["ALL"])[0])
+                            raw_lim = str((qs.get("limit") or ["120"])[0])
+                            lim = int(raw_lim) if raw_lim.isdigit() else 120
+                            self._send_json(
+                                200,
+                                daemon.get_inventory_catalog(
+                                    store_id, query=q, state=st, limit=lim
+                                ),
+                            )
+                            return
                         if resource == "mission-control":
                             data = server_ref._snapshot_cache.get_or_compute(
                                 store_id,
