@@ -859,6 +859,21 @@ class HubApiServer:
                     )
                     self._send_json(200, diag)
                     return
+                if path == "/api/hub/storage/status":
+                    if not self._require_admin(principal):
+                        return
+                    self._send_json(200, daemon.get_storage_status())
+                    return
+                if path == "/api/hub/ai-usage/summary":
+                    if not self._require_admin(principal):
+                        return
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("store_id") or [""])[0].strip() or None
+                    try:
+                        self._send_json(200, daemon.get_ai_usage_summary(store_id=sid))
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    return
                 if path == "/api/hub/logs/tail":
                     if not self._require_admin(principal):
                         return
@@ -2162,6 +2177,15 @@ class HubApiServer:
 
                 if path == "/api/hub/chrome/cleanup":
                     self._send_json(200, daemon.cleanup_stale_chrome())
+                    return
+
+                if path == "/api/hub/storage/cleanup":
+                    if not self._require_admin(principal):
+                        return
+                    self._send_json(
+                        200,
+                        daemon.run_storage_cleanup(dry_run=bool(body.get("dry_run", False))),
+                    )
                     return
 
                 if path == "/api/hub/backup/run":

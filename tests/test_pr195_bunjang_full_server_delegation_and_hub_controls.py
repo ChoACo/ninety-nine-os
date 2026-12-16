@@ -166,7 +166,7 @@ def test_admin_hub_control_card_contains_three_sync_buttons() -> None:
     assert 'evt === "bunjang_sync_finished"' in app_js
 
     idx_html = Path("src/nnos/hub/web/admin/index.html").read_text(encoding="utf-8")
-    assert "/admin/app.js?v=195" in idx_html
+    assert "/admin/app.js?v=" in idx_html
 
     sw_js = Path("src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-zk"' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js

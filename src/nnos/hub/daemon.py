@@ -408,6 +408,11 @@ class HeadlessHubDaemon:
                     self._maybe_run_channel_session_watchdog()
                 except Exception as exc:
                     logger.debug("Channel session watchdog check failed: %s", exc)
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_storage_janitor()
+                except Exception as exc:
+                    logger.debug("Storage janitor check failed: %s", exc)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -1503,6 +1508,114 @@ class HeadlessHubDaemon:
         with self._lock:
             self._media_count_cache[key] = (time.monotonic(), counts)
         return dict(counts)
+
+    def _build_storage_janitor(self) -> Any:
+        from nnos.hub.storage_janitor import HubStorageJanitor
+
+        store_roots: list[Path] = []
+        with self._lock:
+            runtimes = list(self._runtimes.values())
+        for rt in runtimes:
+            db_path = getattr(getattr(rt, "db", None), "path", None)
+            if db_path is not None and str(db_path) != ":memory:":
+                store_roots.append(Path(db_path).parent)
+        data_root = getattr(self, "_data_root", None)
+        if data_root is None:
+            data_root = store_roots[0].parent if store_roots else Path.cwd()
+        return HubStorageJanitor(Path(data_root), store_roots=store_roots)
+
+    def get_storage_status(self) -> dict[str, Any]:
+        return self._build_storage_janitor().inspect()
+
+    def run_storage_cleanup(self, *, dry_run: bool = False) -> dict[str, Any]:
+        res = self._build_storage_janitor().cleanup(dry_run=dry_run)
+        if not dry_run and int(res.get("removed_files") or 0) > 0:
+            self._append_live_op(
+                source="hub",
+                kind="storage_cleanup",
+                message=(
+                    f"서버 디스크 정리 완료 · {res['removed_files']}개 파일 삭제 "
+                    f"({res['freed_mb']} MB 확보 · 여유 {res['disk_free_gb']} GB)"
+                ),
+            )
+        return res
+
+    def _maybe_run_storage_janitor(self) -> dict[str, Any] | None:
+        interval_sec = 6 * 3600.0
+        now_mono = time.monotonic()
+        last = float(getattr(self, "_last_storage_janitor_mono", 0.0) or 0.0)
+        if last > 0.0 and (now_mono - last) < interval_sec:
+            return None
+        self._last_storage_janitor_mono = now_mono
+        return self.run_storage_cleanup(dry_run=False)
+
+    def get_ai_usage_summary(self, store_id: str | None = None) -> dict[str, Any]:
+        from nnos.ledger.ai_usage_summary import read_ai_usage_summary
+
+        with self._lock:
+            if store_id:
+                rt = self._runtimes.get(store_id)
+                if rt is None:
+                    raise KeyError(f"Unknown store_id: {store_id}")
+                targets = [(store_id, rt)]
+            else:
+                targets = list(self._runtimes.items())
+
+        per_store: dict[str, dict[str, Any]] = {}
+        totals: dict[str, dict[str, Any]] = {}
+        for win in ("today", "last_7d", "last_30d"):
+            totals[win] = {
+                "calls": 0,
+                "cache_hits": 0,
+                "cache_hit_pct": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+                "cost_krw": 0,
+            }
+        cache_totals = {
+            "response_cache_entries": 0,
+            "response_cache_hits": 0,
+            "vision_cache_entries": 0,
+        }
+        for sid, rt in targets:
+            db = getattr(rt, "db", None)
+            if db is None:
+                continue
+            with db.connect() as conn:
+                snap = read_ai_usage_summary(conn)
+            per_store[sid] = snap
+            for win in ("today", "last_7d", "last_30d"):
+                src_w = snap.get(win) or {}
+                dst_w = totals[win]
+                dst_w["calls"] += int(src_w.get("calls") or 0)
+                dst_w["cache_hits"] += int(src_w.get("cache_hits") or 0)
+                dst_w["prompt_tokens"] += int(src_w.get("prompt_tokens") or 0)
+                dst_w["completion_tokens"] += int(src_w.get("completion_tokens") or 0)
+                dst_w["total_tokens"] += int(src_w.get("total_tokens") or 0)
+                dst_w["cost_usd"] = round(
+                    dst_w["cost_usd"] + float(src_w.get("cost_usd") or 0.0), 4
+                )
+                dst_w["cost_krw"] += int(src_w.get("cost_krw") or 0)
+            cs = snap.get("cache_stats") or {}
+            cache_totals["response_cache_entries"] += int(cs.get("response_cache_entries") or 0)
+            cache_totals["response_cache_hits"] += int(cs.get("response_cache_hits") or 0)
+            cache_totals["vision_cache_entries"] += int(cs.get("vision_cache_entries") or 0)
+
+        for win in ("today", "last_7d", "last_30d"):
+            c = totals[win]["calls"]
+            totals[win]["cache_hit_pct"] = (
+                round((totals[win]["cache_hits"] / c) * 100.0, 1) if c > 0 else 0.0
+            )
+
+        return {
+            "captured_at": kst_now().isoformat(timespec="seconds"),
+            "store_id": store_id or "all",
+            **totals,
+            "cache_stats": cache_totals,
+            "stores": per_store,
+        }
 
     def get_build_id(self) -> str:
         """Return short git commit SHA for client cache/version mismatch detection."""

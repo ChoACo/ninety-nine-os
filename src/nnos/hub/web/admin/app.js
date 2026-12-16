@@ -1032,10 +1032,16 @@ async function renderRotationView(signal) {
 async function renderSystemView(signal) {
   const host = document.getElementById("view-system");
   const reqOpts = signal ? { signal } : {};
-  const [diag, tokData] = await Promise.all([
+  const [diag, tokData, storageData, aiUsage] = await Promise.all([
     client.apiFetchCached("/api/hub/diagnostics", reqOpts),
     client.apiFetchCached("/api/hub/tokens", reqOpts),
+    client.apiFetchCached("/api/hub/storage/status", { ...reqOpts, ttlMs: 15000 }).catch(() => ({})),
+    client.apiFetchCached("/api/hub/ai-usage/summary", { ...reqOpts, ttlMs: 15000 }).catch(() => ({})),
   ]);
+  const aiToday = aiUsage.today || {};
+  const ai7d = aiUsage.last_7d || {};
+  const ai30d = aiUsage.last_30d || {};
+  const aiCache = aiUsage.cache_stats || {};
   const master = tokData.master || {};
   const tokens = tokData.tokens || [];
   const origin = window.location.origin;
@@ -1194,6 +1200,27 @@ async function renderSystemView(signal) {
           <button type="button" class="btn" id="hubChromeBtn">🧹 크롬 정리</button>
           <button type="button" class="btn" id="hubLogsBtn">📄 실시간 로그 보기</button>
           <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 원격 업데이트</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <button type="button" class="btn" id="hubStorageCleanupBtn">🧹 캐시·디스크 정리</button>
+          <span style="font-size:11px;color:rgb(var(--theme-muted));">
+            디스크 여유 <strong>${Number(storageData.disk_free_gb || 0).toFixed(1)} GB</strong>
+            (${Number(storageData.disk_used_pct || 0).toFixed(0)}% 사용) · 관리 캐시 <strong>${Number(storageData.managed_total_mb || 0).toFixed(1)} MB</strong>
+          </span>
+        </div>
+        <div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>🤖 AI 토큰 · 비용 일일 추적 (전체 스토어)</strong>
+            <span class="chip sky">캐시 ${Number(aiCache.vision_cache_entries || 0) + Number(aiCache.response_cache_entries || 0)}건</span>
+          </div>
+          <div style="font-size:12px;color:rgb(var(--theme-fg));">
+            오늘 <strong>${Number(aiToday.calls || 0)}회</strong> · ${Number(aiToday.total_tokens || 0).toLocaleString()} tok · <strong>${formatKrw(aiToday.cost_krw || 0)}</strong>
+            (캐시 적중 ${Number(aiToday.cache_hit_pct || 0).toFixed(0)}%)
+          </div>
+          <div style="font-size:11px;color:rgb(var(--theme-muted));">
+            최근 7일: ${Number(ai7d.calls || 0)}회 · ${formatKrw(ai7d.cost_krw || 0)} &nbsp;|&nbsp;
+            최근 30일: ${Number(ai30d.calls || 0)}회 · ${formatKrw(ai30d.cost_krw || 0)}
+          </div>
         </div>
         <pre id="hubLogsPre" class="log-pre" style="display:none;">로그 불러오는 중...</pre>
       </div>
@@ -1368,6 +1395,27 @@ async function renderSystemView(signal) {
   document.getElementById("hubBackupBtn")?.addEventListener("click", async () => {
     await client.apiFetch("/api/hub/backup/run", { method: "POST", body: JSON.stringify({}) });
     showToast(toastHost, "SQLite 백업을 완료했습니다.");
+  });
+  document.getElementById("hubStorageCleanupBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("hubStorageCleanupBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/hub/storage/cleanup", {
+        method: "POST",
+        body: JSON.stringify({ dry_run: false }),
+      });
+      showToast(
+        toastHost,
+        `서버 디스크 정리 완료: ${Number(res.removed_files || 0)}개 삭제 (${Number(res.freed_mb || 0).toFixed(1)} MB 확보)`,
+        { kind: "success" },
+      );
+      client.invalidateCache("/api/hub/storage/status");
+      void renderSystemView();
+    } catch (err) {
+      showToast(toastHost, `디스크 정리 실패: ${err.message}`, { kind: "error", durationMs: 4500 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
   document.getElementById("hubChromeBtn")?.addEventListener("click", async () => {
     await client.apiFetch("/api/hub/chrome/cleanup", { method: "POST", body: JSON.stringify({}) });

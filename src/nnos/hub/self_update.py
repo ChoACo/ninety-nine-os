@@ -54,8 +54,14 @@ def _run_cmd(
 
 def _git_head(repo_dir: Path, *, short: bool = True) -> str:
     cmd = ["git", "rev-parse", "--short", "HEAD"] if short else ["git", "rev-parse", "HEAD"]
-    res = _run_cmd(cmd, cwd=repo_dir, timeout_sec=10.0)
-    return res.stdout.strip() if res.returncode == 0 else ""
+    for attempt in range(2):
+        try:
+            res = _run_cmd(cmd, cwd=repo_dir, timeout_sec=30.0)
+            return res.stdout.strip() if res.returncode == 0 else ""
+        except subprocess.TimeoutExpired:
+            if attempt == 1:
+                raise
+    return ""
 
 
 def _git_short_head(repo_dir: Path) -> str:
@@ -68,7 +74,7 @@ def _requirements_changed(repo_dir: Path, before: str, after: str) -> bool:
     res = _run_cmd(
         ["git", "diff", "--name-only", before, after],
         cwd=repo_dir,
-        timeout_sec=10.0,
+        timeout_sec=30.0,
     )
     if res.returncode != 0:
         return False
