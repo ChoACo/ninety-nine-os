@@ -723,7 +723,7 @@ class HubApiServer:
                         200,
                         {
                             "build_id": daemon.get_build_id(),
-                            "mode": daemon.mode,
+                            "mode": daemon._mode,
                         },
                     )
                     return

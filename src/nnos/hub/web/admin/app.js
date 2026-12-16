@@ -263,7 +263,7 @@ function renderLiveOpsCardHtml(live) {
         <div style="font-size:11px;font-weight:700;color:rgb(var(--theme-muted));">2. 채널링 연결 상태</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:1px;">
           <span style="font-size:11px;font-weight:700;padding:3px 8px;border-radius:8px;background:${bj.connected ? "rgba(16,185,129,0.14)" : "rgba(148,163,184,0.12)"};color:${bj.connected ? "#34d399" : "#94a3b8"};">
-            ⚡ 번개장터 ${bj.connected ? `연결 (${bj.active_count || 0}건)` : "미동기화"}
+            ⚡ 번개장터 ${bj.session_logged_in ? (Number(bj.active_count || 0) > 0 ? `로그인됨 (${bj.active_count}건)` : "로그인됨") : (bj.connected ? `연결 (${bj.active_count || 0}건)` : "미동기화")}
           </span>
           ${bandAccounts
             .map(

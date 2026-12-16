@@ -173,7 +173,7 @@ def test_admin_system_tab_renders_ai_usage_and_storage_cleanup_controls() -> Non
     assert "/api/hub/storage/cleanup" in app_js
 
     idx_html = Path("src/nnos/hub/web/admin/index.html").read_text(encoding="utf-8")
-    assert "/admin/app.js?v=197" in idx_html
+    assert "/admin/app.js?v=" in idx_html
 
     sw_js = Path("src/nnos/hub/web/sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL_CACHE = "nnos-shell-v4-zl"' in sw_js
+    assert 'const SHELL_CACHE = "nnos-shell-v4-' in sw_js

@@ -1583,7 +1583,7 @@ class HeadlessHubDaemon:
             db = getattr(rt, "db", None)
             if db is None:
                 continue
-            with db.connect() as conn:
+            with db.read_connection() as conn:
                 snap = read_ai_usage_summary(conn)
             per_store[sid] = snap
             for win in ("today", "last_7d", "last_30d"):
@@ -3027,6 +3027,8 @@ class HeadlessHubDaemon:
         bj_active = 0
         bj_hidden = 0
         bj_last_sync = ""
+        bj_session_logged_in = False
+        bj_session_status = ""
         try:
             with runtime.db.read_connection() as conn:
                 bj_snap, _bd_snap = read_platform_status_snapshots(conn, now)
@@ -3039,6 +3041,31 @@ class HeadlessHubDaemon:
                 type(exc).__name__,
                 exc,
             )
+        bj_probe_cache = getattr(self, "_bunjang_probe_cache", None)
+        if not isinstance(bj_probe_cache, dict):
+            bj_probe_cache = {}
+            self._bunjang_probe_cache = bj_probe_cache
+        cached_bj = bj_probe_cache.get(store_id)
+        if cached_bj is not None and (now_mono - cached_bj[0]) < 30.0:
+            bj_session_logged_in, bj_session_status = cached_bj[1], cached_bj[2]
+        else:
+            open_fn = getattr(runtime, "open_channel_login", None)
+            if callable(open_fn):
+                try:
+                    raw_bj = str(open_fn("bunjang", "status:default") or "").strip()
+                    bj_session_status = raw_bj
+                    bj_session_logged_in = bool(
+                        raw_bj
+                        and ("로그인됨" in raw_bj)
+                        and ("미확인" not in raw_bj)
+                        and ("필요" not in raw_bj)
+                    )
+                except Exception as exc:
+                    logger.debug("Bunjang session probe skipped: %s", exc)
+            bj_probe_cache[store_id] = (now_mono, bj_session_logged_in, bj_session_status)
+        bj_job = self._bunjang_sync_jobs.get(store_id) or {}
+        if not bj_last_sync and str(bj_job.get("status") or "").upper() == "COMPLETED":
+            bj_last_sync = str(bj_job.get("finished_at") or "")
 
         band_accounts = self._probe_band_accounts(runtime, store_id=store_id)
 
@@ -3108,7 +3135,9 @@ class HeadlessHubDaemon:
             },
             "channels": {
                 "bunjang": {
-                    "connected": bool(bj_active > 0 or bj_last_sync),
+                    "connected": bool(bj_session_logged_in or bj_active > 0 or bj_last_sync),
+                    "session_logged_in": bj_session_logged_in,
+                    "session_status": bj_session_status,
                     "active_count": bj_active,
                     "hidden_count": bj_hidden,
                     "last_synced_at": bj_last_sync,
