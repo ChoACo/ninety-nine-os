@@ -2653,6 +2653,27 @@ class HeadlessHubDaemon:
                         "reconcile_bunjang_sold_against_band is unavailable on Server PC"
                     )
                 res = fn()
+            elif act == "enqueue_band_solo":
+                fn = getattr(runtime, "enqueue_band_solo_reservations", None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        "enqueue_band_solo_reservations is unavailable on Server PC"
+                    )
+                res = fn(sku_ids)
+            elif act == "apply_optimization_proposals":
+                fn = getattr(runtime, "apply_approved_optimization_proposals", None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        "apply_approved_optimization_proposals is unavailable on Server PC"
+                    )
+                res = fn()
+            elif act == "approve_band_disposal":
+                fn = getattr(runtime, "approve_band_disposal_reservations", None)
+                if not callable(fn):
+                    raise RuntimeError(
+                        "approve_band_disposal_reservations is unavailable on Server PC"
+                    )
+                res = fn()
             else:
                 raise ValueError(f"Unsupported bunjang remote action: {action!r}")
         self._append_live_op(

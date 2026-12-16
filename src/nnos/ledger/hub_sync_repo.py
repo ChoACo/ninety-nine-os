@@ -219,6 +219,18 @@ def register_synced_media(
     studio_sha = sha256_hex if norm_role != "ORIGINAL" else None
 
     with db.write_connection() as conn:
+        sku_exists = conn.execute(
+            "SELECT 1 FROM skus WHERE sku_id = ? LIMIT 1;",
+            (sku_id,),
+        ).fetchone()
+        if sku_exists is None:
+            return {
+                "sku_id": sku_id,
+                "media_id": media_id,
+                "file_path": file_path,
+                "sha256_hex": sha256_hex,
+                "deferred_fk": True,
+            }
         conn.execute(
             """
             INSERT INTO sku_media (

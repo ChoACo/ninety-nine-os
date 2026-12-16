@@ -226,6 +226,18 @@ class MissionControlWindow(
             if path.is_file() and path.suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp"}
         )
 
+        def _late_rt(attr_name: str):
+            if runtime is None or not hasattr(runtime, attr_name):
+                return None
+
+            def _dispatch(*args: Any, **kwargs: Any) -> Any:
+                fn = getattr(runtime, attr_name, None)
+                if not callable(fn):
+                    raise RuntimeError(f"Runtime command unavailable: {attr_name}")
+                return fn(*args, **kwargs)
+
+            return _dispatch
+
         def _make_channel_studio(channel_mode: str) -> StudioWorkspace:
             is_band = channel_mode.strip().upper() == "BAND"
             band_analyze = (
@@ -271,28 +283,14 @@ class MissionControlWindow(
                 ),
                 regroup_command=(runtime.regroup_studio_sku if runtime is not None else None),
                 channel_command=(runtime.prepare_channel_listing if runtime is not None else None),
-                bunjang_batch_command=(
-                    runtime.publish_bunjang_batch if runtime is not None else None
-                ),
-                bunjang_instant_command=(
-                    getattr(runtime, "publish_bunjang_instant", None)
-                    if runtime is not None
-                    else None
-                ),
-                hide_bunjang_command=(runtime.hide_bunjang_skus if runtime is not None else None),
-                push_bunjang_updates_command=(
-                    runtime.push_bunjang_updates if runtime is not None else None
-                ),
-                set_bunjang_hidden_batch_command=(
-                    runtime.set_bunjang_hidden_batch if runtime is not None else None
-                ),
+                bunjang_batch_command=_late_rt("publish_bunjang_batch"),
+                bunjang_instant_command=_late_rt("publish_bunjang_instant"),
+                hide_bunjang_command=_late_rt("hide_bunjang_skus"),
+                push_bunjang_updates_command=_late_rt("push_bunjang_updates"),
+                set_bunjang_hidden_batch_command=_late_rt("set_bunjang_hidden_batch"),
                 delete_bunjang_remote_command=None,
-                record_sale_outcome_command=(
-                    runtime.record_manual_sale_outcome if runtime is not None else None
-                ),
-                band_solo_publish_command=(
-                    runtime.enqueue_band_solo_reservations if runtime is not None else None
-                ),
+                record_sale_outcome_command=_late_rt("record_manual_sale_outcome"),
+                band_solo_publish_command=_late_rt("enqueue_band_solo_reservations"),
                 defer_initial_load=True,
             )
 
@@ -304,7 +302,7 @@ class MissionControlWindow(
         self.settings = SettingsView(
             effective_storage,
             secure_store,
-            login_command=runtime.open_channel_login if runtime is not None else None,
+            login_command=_late_rt("open_channel_login"),
             reset_ledger_command=(runtime.reset_inventory_ledger if runtime is not None else None),
             clear_ai_cache_command=(runtime.clear_all_ai_caches if runtime is not None else None),
             store_id=store_profile_id,
@@ -365,12 +363,8 @@ class MissionControlWindow(
                 if runtime is not None
                 else None
             ),
-            apply_approved_command=(
-                runtime.apply_approved_optimization_proposals if runtime is not None else None
-            ),
-            approve_band_disposal_command=(
-                runtime.approve_band_disposal_reservations if runtime is not None else None
-            ),
+            apply_approved_command=_late_rt("apply_approved_optimization_proposals"),
+            approve_band_disposal_command=_late_rt("approve_band_disposal_reservations"),
             defer_initial_load=True,
         )
         self.cashflow = CashflowLiquidationView(db, runtime)
@@ -602,22 +596,27 @@ class MissionControlWindow(
         QTimer.singleShot(1_200, self._prewarm_inventory_matrix)
         self.session_attention.connect(self._on_session_attention)
         if runtime is not None:
-            adapter = runtime.channel_registry.get(ChannelCode.BUNJANG, "default")
-            transport = adapter.transport
-            if hasattr(transport, "bring_to_foreground"):
-                transport.attention_callback = self.session_attention.emit
-                if prewarm_cdp:
-                    self._prewarm_delay_timer = QTimer(self)
-                    self._prewarm_delay_timer.setSingleShot(True)
-                    # Stagger Damine prewarm by 5s to avoid startup CPU/disk contention.
-                    delay_ms = 9_000 if self.store_profile_id == "damine" else 4_000
-                    self._prewarm_delay_timer.setInterval(delay_ms)
-                    self._prewarm_delay_timer.timeout.connect(
-                        lambda t=transport, rt=runtime: self._start_background_bunjang_prewarm(
-                            t, rt
+            remote_hub_on = (
+                bool(getattr(runtime, "_remote_cdp_delegated", False))
+                or str(secure_store.get("remote_hub_enabled") or "").strip().lower() == "true"
+            )
+            if not remote_hub_on:
+                adapter = runtime.channel_registry.get(ChannelCode.BUNJANG, "default")
+                transport = adapter.transport
+                if hasattr(transport, "bring_to_foreground"):
+                    transport.attention_callback = self.session_attention.emit
+                    if prewarm_cdp:
+                        self._prewarm_delay_timer = QTimer(self)
+                        self._prewarm_delay_timer.setSingleShot(True)
+                        # Stagger Damine prewarm by 5s to avoid startup CPU/disk contention.
+                        delay_ms = 9_000 if self.store_profile_id == "damine" else 4_000
+                        self._prewarm_delay_timer.setInterval(delay_ms)
+                        self._prewarm_delay_timer.timeout.connect(
+                            lambda t=transport, rt=runtime: self._start_background_bunjang_prewarm(
+                                t, rt
+                            )
                         )
-                    )
-                    self._prewarm_delay_timer.start()
+                        self._prewarm_delay_timer.start()
             if secure_store.get("db_backup_enabled") != "false":
                 self._db_backup_delay_timer = QTimer(self)
                 self._db_backup_delay_timer.setSingleShot(True)
@@ -1708,7 +1707,7 @@ class MultiStoreShellWindow(QMainWindow):
         for pid, win in self.store_windows.items():
             rt = getattr(win, "_runtime", None) or getattr(win, "runtime", None)
             if delegated and client is not None and rt is not None:
-                RemoteCdpCommandDelegate.attach(rt, client, pid)
+                RemoteCdpCommandDelegate.attach(rt, client, pid, coordinator=coord)
             elif rt is not None:
                 RemoteCdpCommandDelegate.detach(rt)
             # Stop/cancel redundant Main PC timers when 24h Server PC owns CDP & backups.

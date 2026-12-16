@@ -41,6 +41,41 @@ from .common import kst_now
 
 
 class BunjangPublishMixin(RuntimeServiceMixin):
+    def _resolve_publish_media_path(self, raw_path: str, sku_id: str) -> Path:
+        """Resolve a SKU media path, falling back to Server PC synced_media/media_vault."""
+        candidate = Path(str(raw_path or ""))
+        if candidate.is_file():
+            return candidate
+        raw_norm = str(raw_path or "").replace("\\", "/")
+        fname = raw_norm.rsplit("/", 1)[-1].strip()
+        if not fname:
+            return candidate
+        roots: list[Path] = []
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            for attr in ("store_root", "data_root", "app_root"):
+                val = getattr(storage, attr, None)
+                if isinstance(val, Path) and val not in roots:
+                    roots.append(val)
+        db_path = getattr(getattr(self, "db", None), "db_path", None)
+        if isinstance(db_path, Path) and db_path.parent not in roots:
+            roots.append(db_path.parent)
+        clean_sku = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(sku_id))
+        stem = Path(fname).stem
+        for root in roots:
+            for sub in (
+                root / "synced_media" / clean_sku / fname,
+                root / "media_vault" / fname,
+            ):
+                if sub.is_file():
+                    return sub
+            sync_dir = root / "synced_media" / clean_sku
+            if sync_dir.is_dir() and stem:
+                matches = sorted(sync_dir.glob(f"{stem}*"))
+                if matches and matches[0].is_file():
+                    return matches[0]
+        return candidate
+
     def prepare_channel_listing(self, sku_id: str, channel: str) -> str:
         """Queue and dispatch one operator-requested listing via its real adapter."""
         repository = SkuRepository(self.db)
@@ -345,7 +380,10 @@ class BunjangPublishMixin(RuntimeServiceMixin):
                     )
                     continue
                 media_paths = tuple(
-                    Path(item.studio_path or item.original_path)
+                    self._resolve_publish_media_path(
+                        item.studio_path or item.original_path,
+                        sku_id,
+                    )
                     for item in effective_media(repository.list_media(sku_id))[
                         :IMAGE_LIMIT_PER_PRODUCT
                     ]

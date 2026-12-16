@@ -691,19 +691,27 @@ class WorkstationSyncCoordinator:
             file_path = Path(candidate_path) if candidate_path else None
             if file_path is None or not file_path.is_file():
                 continue
-            self._client.push_media_file(
-                store_id,
-                sku_id=str(media.get("sku_id") or ""),
-                file_path=file_path,
-                sort_order=int(media.get("sort_order") or 0),
-                shot_type=str(media.get("shot_type") or "FRONT"),
-                media_role=str(media.get("media_role") or "STUDIO_SHADOW"),
-                is_primary=bool(media.get("is_primary", True)),
-                media_id=media_id,
-            )
-            if media_id:
-                self._pushed_media_ids.add(media_id)
-            pushed_media += 1
+            try:
+                res = self._client.push_media_file(
+                    store_id,
+                    sku_id=str(media.get("sku_id") or ""),
+                    file_path=file_path,
+                    sort_order=int(media.get("sort_order") or 0),
+                    shot_type=str(media.get("shot_type") or "FRONT"),
+                    media_role=str(media.get("media_role") or "STUDIO_SHADOW"),
+                    is_primary=bool(media.get("is_primary", True)),
+                    media_id=media_id,
+                )
+                if media_id and not bool((res or {}).get("deferred_fk")):
+                    self._pushed_media_ids.add(media_id)
+                pushed_media += 1
+            except Exception as exc:
+                logger.warning(
+                    "Outbound media upload skipped (non-fatal) for %s/%s: %s",
+                    store_id,
+                    media.get("sku_id"),
+                    exc,
+                )
 
         band_batch: list[dict[str, Any]] = []
         for bp in changes.get("band_posts") or ():
@@ -800,6 +808,65 @@ class WorkstationSyncCoordinator:
             self._backfill_queues[store_id] = missing_items
             self._backfill_scanned.add(store_id)
         return len(missing_items)
+
+    def sync_skus_and_media_for_publish(
+        self,
+        store_id: str,
+        sku_ids: Any,
+    ) -> dict[str, int]:
+        """Push target SKUs and their local photos to Server PC right before remote publish."""
+        cleaned = [str(s).strip() for s in (sku_ids or ()) if str(s or "").strip()]
+        if not cleaned:
+            return {"skus": 0, "media": 0}
+        with self._lock:
+            db = self._store_dbs.get(store_id)
+        if db is None:
+            return {"skus": 0, "media": 0}
+        pushed_skus = 0
+        pushed_media = 0
+        placeholders = ",".join("?" for _ in cleaned)
+        with db.read_connection() as conn:
+            sku_rows = conn.execute(
+                f"SELECT * FROM skus WHERE sku_id IN ({placeholders});",
+                cleaned,
+            ).fetchall()
+            media_rows = conn.execute(
+                f"SELECT * FROM sku_media WHERE sku_id IN ({placeholders}) "
+                "ORDER BY sort_order ASC;",
+                cleaned,
+            ).fetchall()
+        for row in sku_rows:
+            try:
+                self._client.push_sku(store_id, dict(row))
+                pushed_skus += 1
+            except Exception as exc:
+                logger.warning("Pre-publish SKU sync failed (%s): %s", row["sku_id"], exc)
+        for mrow in media_rows:
+            candidate_path = str(mrow["studio_path"] or mrow["original_path"] or "").strip()
+            if not candidate_path:
+                continue
+            fpath = Path(candidate_path)
+            if not fpath.is_file():
+                continue
+            try:
+                self._client.push_media_file(
+                    store_id,
+                    sku_id=str(mrow["sku_id"] or ""),
+                    file_path=fpath,
+                    sort_order=int(mrow["sort_order"] or 0),
+                    shot_type=str(mrow["shot_type"] or "FRONT"),
+                    media_role=str(mrow["media_role"] or "STUDIO_SHADOW"),
+                    is_primary=bool(mrow["is_primary"]),
+                    media_id=str(mrow["media_id"] or ""),
+                )
+                pushed_media += 1
+            except Exception as exc:
+                logger.warning(
+                    "Pre-publish media sync failed (%s): %s",
+                    mrow["sku_id"],
+                    exc,
+                )
+        return {"skus": pushed_skus, "media": pushed_media}
 
     def backfill_media_batch(
         self, store_id: str, *, max_files: int | None = None
@@ -912,6 +979,9 @@ class RemoteCdpCommandDelegate:
         "warm_bunjang_role_tabs",
         "set_band_comment_permission",
         "post_band_winner_mentions",
+        "enqueue_band_solo_reservations",
+        "apply_approved_optimization_proposals",
+        "approve_band_disposal_reservations",
         "open_channel_login",
     )
 
@@ -922,6 +992,7 @@ class RemoteCdpCommandDelegate:
         client: RemoteHubSyncClient,
         store_id: str,
         *,
+        coordinator: Any | None = None,
         poll_interval_sec: float = 1.5,
         timeout_sec: float = 600.0,
     ) -> None:
@@ -1091,6 +1162,17 @@ class RemoteCdpCommandDelegate:
             cleaned = [str(s).strip() for s in (sku_ids or ()) if str(s or "").strip()]
             if not cleaned:
                 return "번개장터 등록 대상이 없습니다."
+            if coordinator is not None and hasattr(coordinator, "sync_skus_and_media_for_publish"):
+                if callable(progress_callback):
+                    progress_callback(
+                        0,
+                        len(cleaned),
+                        f"서버 PC로 상품·사진 {len(cleaned)}건 사전 동기화 중...",
+                    )
+                try:
+                    coordinator.sync_skus_and_media_for_publish(store_id, cleaned)
+                except Exception as exc:
+                    logger.warning("Pre-publish sync warning (%s): %s", store_id, exc)
             if callable(progress_callback):
                 progress_callback(0, len(cleaned), "서버 PC로 번개장터 등록 위임 중...")
             client.start_bunjang_publish(
@@ -1344,10 +1426,40 @@ class RemoteCdpCommandDelegate:
         runtime.reconcile_bunjang_sold_against_band = _remote_reconcile_bunjang_sold_band
         runtime.crawl_and_rebuild_bunjang_ledger = _remote_crawl_bunjang_ledger
         runtime.warm_bunjang_role_tabs = _remote_warm_bunjang_role_tabs
+        def _remote_enqueue_band_solo(sku_ids: Any, **_kwargs: Any) -> Any:
+            return _remote_bunjang_action("enqueue_band_solo", sku_ids)
+
+        def _remote_apply_optimization_proposals(*_args: Any, **_kwargs: Any) -> Any:
+            return _remote_bunjang_action("apply_optimization_proposals")
+
+        def _remote_approve_band_disposal(*_args: Any, **_kwargs: Any) -> Any:
+            return _remote_bunjang_action("approve_band_disposal")
+
         runtime.set_band_comment_permission = _remote_set_band_permission
         runtime.post_band_winner_mentions = _remote_post_winner_mentions
+        runtime.enqueue_band_solo_reservations = _remote_enqueue_band_solo
+        runtime.apply_approved_optimization_proposals = _remote_apply_optimization_proposals
+        runtime.approve_band_disposal_reservations = _remote_approve_band_disposal
         runtime.open_channel_login = _remote_open_channel_login
         runtime._remote_cdp_delegated = True
+        runtime._remote_cdp_only = True
+
+        # Transport-level local-CDP kill-switch on Main PC: block accidental local Chrome CDP
+        registry = getattr(runtime, "channel_registry", None)
+        if registry is not None and not hasattr(registry, "_orig_local_get"):
+            orig_get = registry.get
+            registry._orig_local_get = orig_get
+
+            def _blocked_local_get(channel: Any, account_id: str = "default") -> Any:
+                ch_val = str(getattr(channel, "value", channel) or "").strip().upper()
+                if ch_val in {"BUNJANG", "BAND"}:
+                    raise RuntimeError(
+                        "메인 PC 로컬 Chrome CDP 차단됨: 모든 번장·밴드 작업은 "
+                        "24시간 서버 PC로 위임되어야 합니다."
+                    )
+                return orig_get(channel, account_id)
+
+            registry.get = _blocked_local_get
 
     @classmethod
     def detach(cls, runtime: Any) -> None:
@@ -1356,7 +1468,12 @@ class RemoteCdpCommandDelegate:
         originals: dict[str, Any] = getattr(runtime, "_local_cdp_methods", None) or {}
         for name, fn in originals.items():
             setattr(runtime, name, fn)
+        registry = getattr(runtime, "channel_registry", None)
+        if registry is not None and hasattr(registry, "_orig_local_get"):
+            registry.get = registry._orig_local_get
+            delattr(registry, "_orig_local_get")
         runtime._remote_cdp_delegated = False
+        runtime._remote_cdp_only = False
 
 
 __all__ = [

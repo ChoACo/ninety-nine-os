@@ -41,7 +41,9 @@ class RemoteHubController(QObject):
         self._runtimes[store_id] = runtime
         if self._coordinator is not None and getattr(runtime, "db", None) is not None:
             self._coordinator.register_store(store_id, runtime.db)
-            RemoteCdpCommandDelegate.attach(runtime, self._coordinator.client, store_id)
+            RemoteCdpCommandDelegate.attach(
+                runtime, self._coordinator.client, store_id, coordinator=self._coordinator
+            )
 
     def configure(
         self,
@@ -70,7 +72,7 @@ class RemoteHubController(QObject):
             db = getattr(rt, "db", None)
             if db is not None:
                 coord.register_store(sid, db)
-            RemoteCdpCommandDelegate.attach(rt, client, sid)
+            RemoteCdpCommandDelegate.attach(rt, client, sid, coordinator=coord)
         self._coordinator = coord
         coord.start()
 
