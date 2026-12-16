@@ -6,6 +6,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -47,28 +48,9 @@ def _verify_v3_imports(repo: Path) -> tuple[bool, str]:
 
 
 def _schedule_detached_restart(repo: Path, port: int) -> None:
-    """Spawn a detached PowerShell helper that stops this PID and relaunches v3."""
-    pid = os.getpid()
-    py_exe = str(Path(sys.executable).resolve())
-    env_file = str(repo / ".env.prod")
-    log_dir = str(repo / "logs")
-    ps_cmd = (
-        f"Start-Sleep -Seconds 2; "
-        f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue; "
-        f"for ($i=0; $i -lt 20; $i++) {{ "
-        f"if (-not (Get-NetTCPConnection -LocalPort {port} -State Listen "
-        f"-ErrorAction SilentlyContinue)) {{ break }}; "
-        f"Start-Sleep -Milliseconds 500 }}; "
-        f"$t = Get-ScheduledTask -TaskName '{_TASK_NAME}' -ErrorAction SilentlyContinue; "
-        f"if ($t) {{ Start-ScheduledTask -TaskName '{_TASK_NAME}' }} "
-        f"else {{ Start-Process -FilePath '{py_exe}' "
-        f"-ArgumentList '-m','nnos.v3_server','--env-file','{env_file}',"
-        f"'--host','0.0.0.0','--port','{port}' "
-        f"-WorkingDirectory '{repo}' "
-        f"-RedirectStandardOutput '{log_dir}\\v3_stdout.log' "
-        f"-RedirectStandardError '{log_dir}\\v3_stderr.log' "
-        f"-WindowStyle Hidden }}"
-    )
+    """Exit self cleanly after 1s and relaunch via Task Scheduler."""
+    del port
+    cmd_line = f"timeout /t 3 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
     creationflags = 0
     if sys.platform == "win32":
         creationflags = (
@@ -76,12 +58,15 @@ def _schedule_detached_restart(repo: Path, port: int) -> None:
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
     subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        ["cmd.exe", "/c", cmd_line],
         cwd=str(repo),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creationflags,
     )
+    timer = threading.Timer(1.0, lambda: os._exit(1))
+    timer.daemon = True
+    timer.start()
 
 
 def run_v3_self_update(
@@ -148,10 +133,9 @@ def run_v3_self_update(
         }
 
     logger.info(
-        "Self-update verified (%s -> %s). Scheduling detached restart on port %d.",
+        "Self-update verified (%s -> %s). Exiting in 1s for Task Scheduler relaunch.",
         before[:7],
         after[:7],
-        port,
     )
     _schedule_detached_restart(repo, port=port)
     return {
@@ -160,5 +144,5 @@ def run_v3_self_update(
         "restarting": True,
         "before": before[:7],
         "after": after[:7],
-        "message": "업데이트 검증 완료. 2초 후 v3 서버가 자동 재기동됩니다.",
+        "message": "업데이트 검증 완료. 3초 후 v3 서버가 자동 재기동됩니다.",
     }
