@@ -1,0 +1,49 @@
+﻿<#
+.SYNOPSIS
+    Ninety-Nine OS v3 서버 PC 24x7 자동 재시작(Crash-Backoff) 슈퍼바이저 런처
+.EXAMPLE
+    pwsh -ExecutionPolicy Bypass -File .\deploy\start_v3_hub.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$V3Repo = (Split-Path -Parent $PSScriptRoot),
+    [string]$EnvFile = "",
+    [int]$Port = 8799
+)
+
+$ErrorActionPreference = "Stop"
+if (-not $EnvFile) { $EnvFile = Join-Path $V3Repo ".env.prod" }
+$PyExe = Join-Path $V3Repo ".venv-hub\Scripts\python.exe"
+if (-not (Test-Path $PyExe)) { throw ".venv-hub python.exe 없음: $PyExe" }
+if (-not (Test-Path $EnvFile)) { throw ".env.prod 없음: $EnvFile (deploy\.env.prod.example 참고)" }
+
+$logDir = Join-Path $V3Repo "logs"
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+$stdoutLog = Join-Path $logDir "v3_stdout.log"
+$stderrLog = Join-Path $logDir "v3_stderr.log"
+
+$backoffSec = @(5, 15, 30, 60)
+$failCount = 0
+
+Set-Location $V3Repo
+while ($true) {
+    $startedAt = Get-Date
+    Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on port $Port..." -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $PyExe `
+        -ArgumentList "-m", "nnos.v3_server", "--env-file", $EnvFile, "--port", "$Port" `
+        -WorkingDirectory $V3Repo `
+        -RedirectStandardOutput $stdoutLog `
+        -RedirectStandardError $stderrLog `
+        -PassThru -Wait -NoNewWindow
+
+    $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
+    $ranSec = ((Get-Date) - $startedAt).TotalSeconds
+    if ($ranSec -ge 120) {
+        $failCount = 0
+    } else {
+        $failCount = [Math]::Min($failCount + 1, $backoffSec.Count - 1)
+    }
+    $wait = $backoffSec[$failCount]
+    Write-Warning "nnos.v3_server exited (code=$exitCode, uptime=${ranSec:N1}s). Restarting in ${wait}s..."
+    Start-Sleep -Seconds $wait
+}

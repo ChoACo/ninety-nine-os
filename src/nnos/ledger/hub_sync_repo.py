@@ -876,12 +876,22 @@ def cleanup_ghost_bunjang_sold_skus(db: Any) -> int:
                             now_iso,
                         ),
                     )
+                conn.execute(
+                    "UPDATE band_market_posts SET sku_id = NULL WHERE sku_id = ?;",
+                    (sku_id,),
+                )
+                conn.execute("DELETE FROM outbox_jobs WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM band_rotation_state WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM sku_embeddings WHERE sku_id = ?;", (sku_id,))
                 conn.execute("DELETE FROM sale_outcomes WHERE sku_id = ?;", (sku_id,))
                 conn.execute("DELETE FROM channel_listings WHERE sku_id = ?;", (sku_id,))
                 conn.execute("DELETE FROM cross_channel_links WHERE sku_id = ?;", (sku_id,))
+                conn.execute("UPDATE skus SET state = 'LIQUIDATED' WHERE sku_id = ?;", (sku_id,))
+                conn.execute("DELETE FROM sku_events WHERE sku_id = ?;", (sku_id,))
                 conn.execute("DELETE FROM skus WHERE sku_id = ?;", (sku_id,))
                 cleaned += 1
     except Exception:
+        logger.warning("cleanup_ghost_bunjang_sold_skus failed", exc_info=True)
         return cleaned
     return cleaned
 

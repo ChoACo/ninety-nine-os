@@ -167,8 +167,8 @@ export async function renderControlView(signal) {
           method: "POST",
           body: JSON.stringify(payload),
         });
-        client.invalidate?.(`/api/stores/${sid}/mission-control`);
-        client.invalidate?.(`/api/stores/${sid}/exceptions`);
+        client.invalidateCache?.(`/api/stores/${sid}/mission-control`);
+        client.invalidateCache?.(`/api/stores/${sid}/exceptions`);
         showToast(toastHost, res?.detail || `예외 항목(${btn.dataset.act})을 처리했습니다.`);
         await hooks.refreshActiveTab();
       } catch (err) {

@@ -14,10 +14,12 @@ _KST = timezone(timedelta(hours=9))
 
 
 def is_damine_reboot_lockout(now_kst: datetime | None = None) -> bool:
-    """Protect Damine 20:55 ~ 21:35 KST closing/reopening window."""
+    """Protect Damine 20:55~21:35 and 21:55~22:05 KST closing/reopening windows."""
     dt = now_kst or datetime.now(_KST)
     mins = dt.hour * 60 + dt.minute
-    return (20 * 60 + 55) <= mins <= (21 * 60 + 35)
+    return ((20 * 60 + 55) <= mins <= (21 * 60 + 35)) or (
+        (21 * 60 + 55) <= mins <= (22 * 60 + 5)
+    )
 
 
 def schedule_windows_reboot(

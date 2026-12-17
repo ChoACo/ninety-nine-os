@@ -301,37 +301,12 @@ def set_band_comment_permission(
             raise RuntimeError("밴드 전용 크롬 연결을 확인하지 못했습니다.")
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-            context = browser.contexts[0]
-            page = acquire_band_page(context, MEMBER_PERMISSION_URL)
-            page.set_default_timeout(15_000)
-            if progress_callback is not None and execute_at_kst is not None:
-                progress_callback(0, 0, f"밴드 권한 설정 탭 장전 중… ({target_label})")
-            confirm, cancel, enabled = _arm_permission_modal(page, target_label)
-            if not enabled:
-                cancel.click()
-                confirm.wait_for(state="hidden", timeout=10_000)
-                return {
-                    "changed": False,
-                    "already_set": True,
-                    "permission": target_label,
-                    "armed": execute_at_kst is not None,
-                }
-
-            clock_offset_sec = 0.0
-            if execute_at_kst is not None:
-                clock_offset_sec = measure_band_server_clock_offset_sec()
-                _wait_until_exact_kst(
-                    execute_at_kst,
-                    clock_offset_sec=clock_offset_sec,
-                    progress_callback=progress_callback,
-                    target_label=target_label,
-                )
-
-            fired_at = datetime.now(KST)
             try:
-                confirm.click(timeout=5_000)
-            except Exception:
-                # Safety fallback if the modal was closed during the pre-arm wait.
+                context = browser.contexts[0]
+                page = acquire_band_page(context, MEMBER_PERMISSION_URL)
+                page.set_default_timeout(15_000)
+                if progress_callback is not None and execute_at_kst is not None:
+                    progress_callback(0, 0, f"밴드 권한 설정 탭 장전 중… ({target_label})")
                 confirm, cancel, enabled = _arm_permission_modal(page, target_label)
                 if not enabled:
                     cancel.click()
@@ -342,21 +317,52 @@ def set_band_comment_permission(
                         "permission": target_label,
                         "armed": execute_at_kst is not None,
                     }
-                fired_at = datetime.now(KST)
-                confirm.click(timeout=10_000)
 
-            confirm.wait_for(state="hidden", timeout=10_000)
-            _wait_for_row_permission(page, target_label)
-            verified_at = datetime.now(KST)
-            return {
-                "changed": True,
-                "already_set": False,
-                "permission": target_label,
-                "armed": execute_at_kst is not None,
-                "fired_at_kst": fired_at.isoformat(timespec="milliseconds"),
-                "verified_at_kst": verified_at.isoformat(timespec="milliseconds"),
-                "clock_offset_ms": int(round(clock_offset_sec * 1_000)),
-            }
+                clock_offset_sec = 0.0
+                if execute_at_kst is not None:
+                    clock_offset_sec = measure_band_server_clock_offset_sec()
+                    _wait_until_exact_kst(
+                        execute_at_kst,
+                        clock_offset_sec=clock_offset_sec,
+                        progress_callback=progress_callback,
+                        target_label=target_label,
+                    )
+
+                fired_at = datetime.now(KST)
+                try:
+                    confirm.click(timeout=5_000)
+                except Exception:
+                    # Safety fallback if the modal was closed during the pre-arm wait.
+                    confirm, cancel, enabled = _arm_permission_modal(page, target_label)
+                    if not enabled:
+                        cancel.click()
+                        confirm.wait_for(state="hidden", timeout=10_000)
+                        return {
+                            "changed": False,
+                            "already_set": True,
+                            "permission": target_label,
+                            "armed": execute_at_kst is not None,
+                        }
+                    fired_at = datetime.now(KST)
+                    confirm.click(timeout=10_000)
+
+                confirm.wait_for(state="hidden", timeout=10_000)
+                _wait_for_row_permission(page, target_label)
+                verified_at = datetime.now(KST)
+                return {
+                    "changed": True,
+                    "already_set": False,
+                    "permission": target_label,
+                    "armed": execute_at_kst is not None,
+                    "fired_at_kst": fired_at.isoformat(timespec="milliseconds"),
+                    "verified_at_kst": verified_at.isoformat(timespec="milliseconds"),
+                    "clock_offset_ms": int(round(clock_offset_sec * 1_000)),
+                }
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
 
 __all__ = [

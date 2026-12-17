@@ -26,10 +26,12 @@ class PushUnsubscribeRequest(BaseModel):
 
 
 class PushCustomSendRequest(BaseModel):
-    title: str = Field(..., min_length=1)
-    body: str = Field(default="")
-    url: str = Field(default="/admin")
+    title: str = Field(default="99 OS 매장 안내")
+    body: str = Field(..., min_length=1)
+    url: str = Field(default="/pickup")
     tag: str = Field(default="nnos-custom")
+    target_token_id: str = Field(default="all_pickup")
+    urgent: bool = Field(default=True)
 
 
 def _get_push(request: Request) -> Any:
@@ -115,16 +117,24 @@ def list_push_subscriptions(
 @router.post("/test")
 def test_push(
     request: Request,
+    body: dict[str, Any] | None = None,
     principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
     mgr = _get_push(request)
+    delay_seconds = int((body or {}).get("delay_seconds", 0) or 0)
+    if hasattr(mgr, "send_test_push"):
+        return dict(mgr.send_test_push(principal, delay_seconds=delay_seconds))
     if hasattr(mgr, "send_test"):
         return dict(mgr.send_test(principal))
     return {"ok": True, "sent": 0}
 
 
-@router.post("/send-custom", dependencies=[Depends(verify_admin_token)])
-def send_custom_push(body: PushCustomSendRequest, request: Request) -> dict[str, Any]:
+@router.post("/send-custom")
+def send_custom_push(
+    body: PushCustomSendRequest,
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_admin_token)] = None,
+) -> dict[str, Any]:
     mgr = _get_push(request)
     store = getattr(request.app.state, "notifications", None)
     if store is not None:
@@ -134,6 +144,18 @@ def send_custom_push(body: PushCustomSendRequest, request: Request) -> dict[str,
             severity="info",
             store_id="global",
             event_type="custom_push",
+        )
+    if hasattr(mgr, "send_custom_push"):
+        caller_id = str(getattr(principal, "token_id", "") or "")
+        return dict(
+            mgr.send_custom_push(
+                body.target_token_id,
+                title=body.title,
+                body=body.body,
+                urgent=body.urgent,
+                url=body.url,
+                caller_token_id=caller_id,
+            )
         )
     if hasattr(mgr, "send_custom"):
         return dict(mgr.send_custom(title=body.title, body=body.body, url=body.url))
@@ -167,7 +189,9 @@ def remove_push_subscription(
 ) -> dict[str, Any]:
     mgr = _get_push(request)
     endpoint = str(body.get("endpoint") or "")
-    sub_id = str(body.get("sub_id") or "")
+    sub_id = str(body.get("endpoint_id") or body.get("sub_id") or "")
+    if sub_id and hasattr(mgr, "remove_subscription_by_id"):
+        return dict(mgr.remove_subscription_by_id(principal, sub_id))
     if hasattr(mgr, "remove_subscription"):
         return dict(mgr.remove_subscription(principal, sub_id=sub_id, endpoint=endpoint))
     if endpoint and hasattr(mgr, "unsubscribe"):
@@ -181,6 +205,8 @@ def clear_all_push_subscriptions(
     principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
     mgr = _get_push(request)
+    if hasattr(mgr, "clear_all_subscriptions"):
+        return dict(mgr.clear_all_subscriptions(principal))
     if hasattr(mgr, "clear_subscriptions"):
         return dict(mgr.clear_subscriptions(principal))
     return {"ok": True, "removed": 0}

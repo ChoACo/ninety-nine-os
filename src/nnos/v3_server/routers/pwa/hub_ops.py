@@ -17,7 +17,9 @@ router = APIRouter()
 
 @router.post("/api/hub/chrome/cleanup", dependencies=[Depends(verify_admin_token)])
 def pwa_chrome_cleanup(request: Request) -> dict[str, Any]:
-    res = cleanup_stale_chrome_processes(dry_run=request.app.state.settings.dry_run)
+    settings = request.app.state.settings
+    roots = [cfg.data_dir for cfg in settings.stores.values()]
+    res = cleanup_stale_chrome_processes(roots, dry_run=settings.dry_run)
     return {"ok": True, **res}
 
 
@@ -25,7 +27,23 @@ def _fetch_storage_status(request: Request) -> dict[str, Any]:
     bridge = request.app.state.daemon_bridge
     if bridge.is_attached and hasattr(bridge.daemon, "get_storage_status"):
         return dict(bridge.daemon.get_storage_status())
-    return {"ok": True, "stores": request.app.state.db_registry.all_health()}
+    import shutil
+
+    settings = request.app.state.settings
+    first_dir = next(iter(settings.stores.values())).data_dir if settings.stores else None
+    disk_free_gb = 0.0
+    disk_used_pct = 0.0
+    if first_dir is not None and first_dir.exists():
+        usage = shutil.disk_usage(first_dir)
+        disk_free_gb = round(usage.free / (1024**3), 1)
+        disk_used_pct = round((usage.used / max(1, usage.total)) * 100.0, 1)
+    return {
+        "ok": True,
+        "disk_free_gb": disk_free_gb,
+        "disk_used_pct": disk_used_pct,
+        "managed_total_mb": 0.0,
+        "stores": request.app.state.db_registry.all_health(),
+    }
 
 
 @router.get("/api/hub/storage/status", dependencies=[Depends(verify_admin_token)])

@@ -487,7 +487,12 @@ def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
             "url": "/admin",
             "tag": "damine-closing",
         }
-    if et in ("hub_backup_completed", "band_scan_finished", "rotation_publish_finished"):
+    if et in (
+        "hub_backup_completed",
+        "band_scan_finished",
+        "rotation_publish_finished",
+        "band_rotation_finished",
+    ):
         labels = {
             "hub_backup_completed": ("허브 백업 완료", "SQLite 일일 백업이 완료되었습니다."),
             "band_scan_finished": (
@@ -495,6 +500,10 @@ def map_hub_event_to_push(event: HubEvent) -> dict[str, Any] | None:
                 "최신 밴드 판매 내역을 갱신했습니다.",
             ),
             "rotation_publish_finished": (
+                f"[{store_name}] 로테이션 발행 완료",
+                "밴드 예약 발행 작업이 완료되었습니다.",
+            ),
+            "band_rotation_finished": (
                 f"[{store_name}] 로테이션 발행 완료",
                 "밴드 예약 발행 작업이 완료되었습니다.",
             ),

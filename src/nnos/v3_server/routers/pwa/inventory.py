@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_admin_token
 
@@ -19,7 +20,7 @@ def pwa_sales_confirm(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.confirm_remote_sale,
             store_id,
@@ -29,6 +30,11 @@ def pwa_sales_confirm(
             hide_bunjang=bool(body.get("hide_bunjang", True)),
         )
     )
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate(f"live:{store_id}")
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate("diag:")
+    return res
 
 
 @router.get("/api/stores/{store_id}/inventory", dependencies=[Depends(verify_admin_token)])

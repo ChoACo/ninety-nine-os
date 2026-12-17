@@ -468,7 +468,9 @@ class HeadlessHubDaemon:
             gear = engine.pick_next_due_gear() or (gears[0] if gears else None)
         if gear is None:
             return {"executed": False, "detail": "No gear available"}
-        result = engine.run_gear(gear)
+        channel = "band" if getattr(gear, "uses_band_cdp", False) else "bunjang"
+        with self._acquire_channel_session_lock(store_id, channel, "default"):
+            result = engine.run_gear(gear)
         payload = _serialize_clockwork_result(result, executed=True)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
@@ -2859,13 +2861,14 @@ class HeadlessHubDaemon:
                 except Exception:
                     policy = None
 
-                result = enqueue_fn(
-                    cleaned_ids,
-                    policy=policy,
-                    direct_shell=True,
-                    allow_excluded=True,
-                    progress_callback=_on_progress,
-                )
+                with self._acquire_channel_session_lock(store_id, "band", "default"):
+                    result = enqueue_fn(
+                        cleaned_ids,
+                        policy=policy,
+                        direct_shell=True,
+                        allow_excluded=True,
+                        progress_callback=_on_progress,
+                    )
                 data = result if isinstance(result, dict) else {}
                 queued_cnt = int(data.get("queued_count", 0) or 0)
                 failed_cnt = int(data.get("failed_count", 0) or 0)
@@ -3995,6 +3998,7 @@ class HeadlessHubDaemon:
             ).fetchone()
             return int(rows[0] or 0) if rows else 0
         except Exception:
+            logger.warning("Failed counting today's unconfirmed band sold", exc_info=True)
             return 0
 
     def get_damine_closing_status(self, store_id: str) -> dict[str, Any]:
@@ -4031,15 +4035,19 @@ class HeadlessHubDaemon:
             runtime = self._runtimes.get(store_id)
         if runtime is None:
             return
+        now_dt = kst_now()
+        now_iso = now_dt.isoformat(timespec="seconds")
         try:
-            CheckpointRepository(runtime.conn).upsert(
+            CheckpointRepository(runtime.db).upsert_checkpoint(
                 DAMINE_BAND_COMMENT_OPEN_KEY,
-                cursor_value=kst_now().date().isoformat(),
-                status=SchedulerTaskStatus.SUCCESS,
+                status=SchedulerTaskStatus.SUCCEEDED,
+                last_planned_for_date=now_dt.date().isoformat(),
+                last_started_at=now_iso,
+                last_succeeded_at=now_iso,
                 detail=detail,
             )
         except Exception:
-            logger.debug("Failed recording Damine comment open checkpoint", exc_info=True)
+            logger.warning("Failed recording Damine comment open checkpoint", exc_info=True)
 
     def _check_damine_unconfirmed_and_maybe_reopen(
         self,
@@ -4774,11 +4782,19 @@ class HeadlessHubDaemon:
             str(channel or "").strip().lower(),
             str(account_id or "default").strip().lower(),
         )
-        with self._channel_session_lock_guard:
-            lock = self._channel_session_locks.get(key)
+        guard = getattr(self, "_channel_session_lock_guard", None)
+        if guard is None:
+            guard = getattr(self, "_lock", None) or threading.RLock()
+            self._channel_session_lock_guard = guard
+        locks = getattr(self, "_channel_session_locks", None)
+        if locks is None:
+            locks = {}
+            self._channel_session_locks = locks
+        with guard:
+            lock = locks.get(key)
             if lock is None:
                 lock = threading.RLock()
-                self._channel_session_locks[key] = lock
+                locks[key] = lock
             return lock
 
     @contextmanager
@@ -5104,20 +5120,24 @@ class HeadlessHubDaemon:
             return False
 
         today_key = now.date().isoformat()
+        from nnos.domain.enums import SchedulerTaskStatus
         from nnos.ledger.checkpoint_repo import CheckpointRepository
 
         try:
-            cp = CheckpointRepository(runtime.conn).get("damine_winner_mention_2105")
-            if cp is not None and cp.cursor_value == today_key:
+            cp = CheckpointRepository(runtime.db).get_checkpoint("damine_winner_mention_2105")
+            if (
+                cp is not None
+                and cp.last_planned_for_date == today_key
+                and cp.status == SchedulerTaskStatus.SUCCEEDED
+            ):
                 return False
         except Exception:
-            pass
+            logger.warning("Failed checking 21:05 mention checkpoint", exc_info=True)
 
         def _worker() -> None:
-            from nnos.domain.enums import SchedulerTaskStatus
-
             succeeded = False
             summary: dict[str, Any] = {}
+            started_iso = kst_now().isoformat(timespec="seconds")
             try:
                 summary = self.run_damine_auto_close_winner_mentions(
                     "damine",
@@ -5133,7 +5153,7 @@ class HeadlessHubDaemon:
                     source="2105_auto",
                 )
                 summary["reopen_gate"] = reopen_summary
-                succeeded = bool(summary.get("ok")) or int(summary.get("posted") or 0) >= 0
+                succeeded = bool(summary.get("ok"))
             except Exception as exc:
                 logger.warning("Damine 21:05 auto winner mention failed: %s", exc, exc_info=True)
                 summary = {"error": f"{type(exc).__name__}: {exc}"}
@@ -5145,15 +5165,18 @@ class HeadlessHubDaemon:
                     else:
                         self._damine_mention_retry_after = 0.0
                 if succeeded:
+                    finished_iso = kst_now().isoformat(timespec="seconds")
                     try:
-                        CheckpointRepository(runtime.conn).upsert(
+                        CheckpointRepository(runtime.db).upsert_checkpoint(
                             "damine_winner_mention_2105",
-                            cursor_value=today_key,
-                            status=SchedulerTaskStatus.SUCCESS,
+                            status=SchedulerTaskStatus.SUCCEEDED,
+                            last_planned_for_date=today_key,
+                            last_started_at=started_iso,
+                            last_succeeded_at=finished_iso,
                             detail=summary,
                         )
                     except Exception:
-                        logger.debug("Failed to record 21:05 mention checkpoint", exc_info=True)
+                        logger.warning("Failed to record 21:05 mention checkpoint", exc_info=True)
                 self._event_bus.publish("damine_winner_mention_finished", "damine", summary)
 
         thread = threading.Thread(
@@ -5200,11 +5223,12 @@ class HeadlessHubDaemon:
             succeeded = False
             detail: dict[str, Any] = {"permission": target_label, "owner": "hub_server"}
             try:
-                res = command(
-                    target_label,
-                    background=True,
-                    execute_at_kst=execute_at_kst,
-                )
+                with self._acquire_channel_session_lock("damine", "band", "default"):
+                    res = command(
+                        target_label,
+                        background=True,
+                        execute_at_kst=execute_at_kst,
+                    )
                 succeeded = True
                 if isinstance(res, dict):
                     detail["changed"] = bool(res.get("changed"))

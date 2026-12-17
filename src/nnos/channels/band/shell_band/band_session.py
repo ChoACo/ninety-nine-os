@@ -547,8 +547,7 @@ class BandSession:
             'Get-CimInstance Win32_Process -Filter "Name=\'chrome.exe\'" '
             "| Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($target, "
             "[System.StringComparison]::OrdinalIgnoreCase) -ge 0 } "
-            "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
-            "-ErrorAction SilentlyContinue }"
+            "| ForEach-Object { & taskkill.exe /PID $_.ProcessId /T /F 2>$null | Out-Null }"
         )
         try:
             subprocess.run(

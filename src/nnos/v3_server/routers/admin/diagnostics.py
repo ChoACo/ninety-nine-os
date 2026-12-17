@@ -26,8 +26,11 @@ def _detect_mirror_dir(settings: Any) -> tuple[str, bool]:
         candidates.append(env_dir)
     candidates.extend(
         [
+            r"G:\내 드라이브\NNOS_Backups",
+            r"G:\My Drive\NNOS_Backups",
             r"G:\내 드라이브\NinetyNineOS_Backups",
             r"G:\My Drive\NinetyNineOS_Backups",
+            str(Path.home() / "Google Drive" / "NNOS_Backups"),
             str(Path.home() / "Google Drive" / "NinetyNineOS_Backups"),
         ]
     )
@@ -83,13 +86,24 @@ def _build_fast_store_health(request: Request) -> dict[str, Any]:
                         break
                 except OSError:
                     continue
+        band_connected = 0
+        band_total = 0
+        bridge = getattr(request.app.state, "daemon_bridge", None)
+        if bridge is not None and bridge.is_attached and hasattr(bridge.daemon, "health_snapshot"):
+            try:
+                snap = bridge.daemon.health_snapshot() or {}
+                store_snap = (snap.get("stores") or {}).get(sid, {})
+                band_connected = int(store_snap.get("band_connected", 0) or 0)
+                band_total = int(store_snap.get("band_total", 0) or 0)
+            except Exception:
+                band_connected, band_total = 0, 0
         out[sid] = {
             "db_size_mb": db_mb,
             "wal_size_mb": wal_mb,
             "backup_ok": bk_ok,
             "backup_fk_ok": bk_ok is True,
-            "band_connected": 1,
-            "band_total": 1,
+            "band_connected": band_connected,
+            "band_total": band_total,
         }
     return out
 
@@ -121,6 +135,14 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
         v3_stores = request.app.state.db_registry.all_health()
     except Exception:
         v3_stores = []
+    band_alerts: list[dict[str, Any]] = []
+    if bridge.is_attached and hasattr(bridge.daemon, "health_snapshot"):
+        try:
+            snap = bridge.daemon.health_snapshot() or {}
+            if isinstance(snap.get("band_session_alerts"), list):
+                band_alerts = list(snap["band_session_alerts"])
+        except Exception:
+            band_alerts = []
     return {
         "ok": True,
         "uptime_sec": uptime_sec,
@@ -134,7 +156,7 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
         "disk_total_gb": disk_total_gb,
         "backup_mirror_dir": mirror_dir,
         "backup_mirror_exists": mirror_ok,
-        "band_session_alerts": [],
+        "band_session_alerts": band_alerts,
         "stores": list(settings.stores.keys()),
         "store_health": _build_fast_store_health(request),
         "sse_clients": sse_clients,

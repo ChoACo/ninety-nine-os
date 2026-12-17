@@ -334,66 +334,72 @@ class BandSoldScanner:
                         continue
                     with suppress_band_tab_pruning(), sync_playwright() as playwright:
                         browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-                        context = browser.contexts[0]
                         try:
-                            page = acquire_band_page(context, MY_POSTS_URL)
-                        except Exception:
-                            pages = list(getattr(context, "pages", []))
-                            page = next((candidate for candidate in pages
-                                         if "band.us" in urlsplit(candidate.url).netloc), None)
-                            page = page or context.new_page()
-                        block_heavy_resources(page)
-                        page.set_default_timeout(12000)
-                    if not self._open_my_posts_page(page):
-                        unlogged.append(account.id)
-                        log(f"{account.name}: 내가 쓴 글 페이지 진입 실패 또는 로그인 확인 필요")
-                        continue
-                    my_posts, truncated = self._collect_my_posts(
-                        page, max_feed_posts, cancel_token, target_band_id=target_band_id
-                    )
-                    posts_by_url = {post.post_url: post for post in my_posts}
-                    known_authors = {_normalize(post.author) for post in my_posts if post.author.strip()}
-                    if getattr(account, "identity", "").strip():
-                        known_authors.add(_normalize(account.identity))
+                            context = browser.contexts[0]
+                            try:
+                                page = acquire_band_page(context, MY_POSTS_URL)
+                            except Exception:
+                                pages = list(getattr(context, "pages", []))
+                                page = next((candidate for candidate in pages
+                                             if "band.us" in urlsplit(candidate.url).netloc), None)
+                                page = page or context.new_page()
+                            block_heavy_resources(page)
+                            page.set_default_timeout(12000)
+                            if not self._open_my_posts_page(page):
+                                unlogged.append(account.id)
+                                log(f"{account.name}: 내가 쓴 글 페이지 진입 실패 또는 로그인 확인 필요")
+                                continue
+                            my_posts, truncated = self._collect_my_posts(
+                                page, max_feed_posts, cancel_token, target_band_id=target_band_id
+                            )
+                            posts_by_url = {post.post_url: post for post in my_posts}
+                            known_authors = {_normalize(post.author) for post in my_posts if post.author.strip()}
+                            if getattr(account, "identity", "").strip():
+                                known_authors.add(_normalize(account.identity))
 
-                    for index, item in enumerate(targets):
-                        if cancel_token and cancel_token.is_cancelled:
-                            break
-                        if item.item_uid in newly_sold:
-                            continue
-                        direct_urls = set(self._direct_urls(item))
-                        matches = [post for post in my_posts
-                                   if post.post_url in direct_urls or self._post_matches_item(item, post.body_text)]
-                        matched_urls = {post.post_url for post in matches}
-                        if truncated and known_authors:
-                            for url in direct_urls - set(posts_by_url):
-                                try:
-                                    page.goto(url)
-                                    extra = self.parse_single_post_html(
-                                        page.content(), post_url=url, target_band_id=target_band_id
-                                    )
-                                    if (extra and _normalize(extra.author) in known_authors
-                                            and self._post_matches_item(item, extra.body_text)):
-                                        matches.append(extra)
-                                        matched_urls.add(extra.post_url)
-                                except Exception as exc:
-                                    log(f"게시글 확인 실패 · {url}: {exc}")
-                        for post in matches:
-                            if post.post_url in direct_urls or post.post_url in posts_by_url or post.post_url in matched_urls:
-                                self.inventory_store.add_post_url(item.item_uid, post.post_url)
-                            scanned += 1
-                            count = post.comment_count
-                            if count is not None and count > 0:
-                                self.inventory_store.mark_sold(
-                                    item.item_uid, reason=f"댓글 {count}개 자동 감지", post_url=post.post_url
-                                )
-                                newly_sold.append(item.item_uid)
-                                log(f"판매완료 감지 · {item.snapshot.get('brand', '')} "
-                                    f"{item.snapshot.get('size', '')} · 댓글 {count}개")
-                                break
-                        if progress_callback:
-                            progress_callback(int(((account_index * total) + index + 1) * 100 /
-                                                  max(1, len(active_accounts) * total)))
+                            for index, item in enumerate(targets):
+                                if cancel_token and cancel_token.is_cancelled:
+                                    break
+                                if item.item_uid in newly_sold:
+                                    continue
+                                direct_urls = set(self._direct_urls(item))
+                                matches = [post for post in my_posts
+                                           if post.post_url in direct_urls or self._post_matches_item(item, post.body_text)]
+                                matched_urls = {post.post_url for post in matches}
+                                if truncated and known_authors:
+                                    for url in direct_urls - set(posts_by_url):
+                                        try:
+                                            page.goto(url)
+                                            extra = self.parse_single_post_html(
+                                                page.content(), post_url=url, target_band_id=target_band_id
+                                            )
+                                            if (extra and _normalize(extra.author) in known_authors
+                                                    and self._post_matches_item(item, extra.body_text)):
+                                                matches.append(extra)
+                                                matched_urls.add(extra.post_url)
+                                        except Exception as exc:
+                                            log(f"게시글 확인 실패 · {url}: {exc}")
+                                for post in matches:
+                                    if post.post_url in direct_urls or post.post_url in posts_by_url or post.post_url in matched_urls:
+                                        self.inventory_store.add_post_url(item.item_uid, post.post_url)
+                                    scanned += 1
+                                    count = post.comment_count
+                                    if count is not None and count > 0:
+                                        self.inventory_store.mark_sold(
+                                            item.item_uid, reason=f"댓글 {count}개 자동 감지", post_url=post.post_url
+                                        )
+                                        newly_sold.append(item.item_uid)
+                                        log(f"판매완료 감지 · {item.snapshot.get('brand', '')} "
+                                            f"{item.snapshot.get('size', '')} · 댓글 {count}개")
+                                        break
+                                if progress_callback:
+                                    progress_callback(int(((account_index * total) + index + 1) * 100 /
+                                                          max(1, len(active_accounts) * total)))
+                        finally:
+                            try:
+                                browser.close()
+                            except Exception:
+                                pass
                 except Exception as exc:
                     unlogged.append(account.id)
                     log(f"{account.name}: 스캔 실패 · {exc}")

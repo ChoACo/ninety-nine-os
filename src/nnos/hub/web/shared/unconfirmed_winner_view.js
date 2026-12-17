@@ -50,7 +50,7 @@ export function createUnconfirmedWinnerView({
     try {
       const res = await client.apiFetch("/api/stores/damine/band/permission", {
         method: "POST",
-        body: { target_label: "모든 멤버" },
+        body: JSON.stringify({ target_label: "모든 멤버" }),
       });
       if (res && res.ok !== false) {
         showToast?.("다미네 밴드 댓글을 '모든 멤버'로 오픈했습니다.", "ok");
@@ -90,12 +90,12 @@ export function createUnconfirmedWinnerView({
         `/api/stores/damine/band/winner-mention/review-queue/${encodeURIComponent(reviewId)}/resolve`,
         {
           method: "POST",
-          body: {
+          body: JSON.stringify({
             action,
             buyer_nickname: action === "post" ? String(nickname || "").trim() : "",
             winning_price_krw: action === "post" ? Number(priceKrw || 0) : 0,
             dry_run: false,
-          },
+          }),
         }
       );
       if (res?.auto_reopen_triggered) {

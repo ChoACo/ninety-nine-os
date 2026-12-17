@@ -41,25 +41,34 @@ def pwa_band_scan_start(
     request: Request,
     mode: str = Query(default="incremental"),
     days: int = Query(default=3, ge=1, le=30),
+    body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(call_daemon(d.start_band_scan, store_id, mode=mode, days=days))
+    eff_mode = str((body or {}).get("mode") or mode or "incremental")
+    eff_days = max(1, min(30, int((body or {}).get("days") or days or 3)))
+    res = dict(call_daemon(d.start_band_scan, store_id, mode=eff_mode, days=eff_days))
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    return res
 
 
-@router.post("/api/stores/{store_id}/band/permission", dependencies=[Depends(verify_admin_token)])
+@router.post("/api/stores/{store_id}/band/permission", dependencies=[Depends(verify_any_token)])
 def pwa_band_permission(
     store_id: str,
     body: dict[str, Any],
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.set_damine_band_comment_permission,
             store_id,
             target_label=str(body.get("target_label") or ""),
         )
     )
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    return res
 
 
 @router.get(
@@ -92,7 +101,7 @@ def pwa_winner_review_resolve(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.resolve_damine_winner_review_item,
             store_id,
@@ -103,6 +112,9 @@ def pwa_winner_review_resolve(
             dry_run=bool(body.get("dry_run", False)),
         )
     )
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    return res
 
 
 @router.post(
@@ -115,7 +127,7 @@ def pwa_winner_auto_close(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.run_damine_auto_close_winner_mentions,
             store_id,
@@ -123,6 +135,9 @@ def pwa_winner_auto_close(
             target_date=str(body.get("target_date") or ""),
         )
     )
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    return res
 
 
 @router.post(
@@ -136,7 +151,10 @@ def pwa_winner_batch(
 ) -> dict[str, Any]:
     d = require_daemon(request)
     rows = list(body.get("rows") or [])
-    return dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))
+    res = dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))
+    get_hub_cache().invalidate(f"band:{store_id}:")
+    get_hub_cache().invalidate(f"mc:{store_id}")
+    return res
 
 
 @router.post(

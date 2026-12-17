@@ -36,43 +36,49 @@ def inspect_account_reservations(session, *, background: bool = False) -> dict:
         state = session.open(background=background)
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
-            page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
-            page.goto(DEFAULT_BAND_URL)
             try:
-                page.get_by_role("complementary").get_by_role(
-                    "button", name="글쓰기", exact=True
-                ).wait_for(timeout=10000)
-            except Exception:
-                return {"logged_in": False, "reserved_count": None, "remaining": None,
-                        "reserved_posts": [], "checked_at": checked_at}
-            reserved = page.get_by_role("link", name=re.compile("예약된 게시글"))
-            count = 0
-            posts: list[dict[str, str]] = []
-            if reserved.count():
-                match = re.search(r"(\d+)\s*$", reserved.inner_text())
-                if not match:
-                    raise RuntimeError("예약글 개수를 확인하지 못했습니다.")
-                count = min(30, max(0, int(match.group(1))))
-                if count:
-                    reserved.click()
-                    page.get_by_role("main").get_by_role(
-                        "heading", name=re.compile(r"예약글")
-                    ).wait_for()
-                    rows = page.get_by_role("main").get_by_role("list").locator("li")
-                    rows.first.wait_for(timeout=15000)
-                    for row in rows.all()[:30]:
-                        try:
-                            scheduled_at = row.locator(".title").inner_text().strip()
-                        except Exception:
-                            scheduled_at = ""
-                        try:
-                            summary = row.locator(".contentWrap .text").inner_text().strip()
-                        except Exception:
-                            summary = row.inner_text().strip().replace(scheduled_at, "", 1).strip()
-                        posts.append({"scheduled_at": scheduled_at, "summary": summary[:300]})
-            return {"logged_in": True, "reserved_count": count,
-                    "remaining": max(0, 30 - count), "reserved_posts": posts,
-                    "checked_at": checked_at}
+                page = acquire_band_page(browser.contexts[0], DEFAULT_BAND_URL)
+                page.goto(DEFAULT_BAND_URL)
+                try:
+                    page.get_by_role("complementary").get_by_role(
+                        "button", name="글쓰기", exact=True
+                    ).wait_for(timeout=10000)
+                except Exception:
+                    return {"logged_in": False, "reserved_count": None, "remaining": None,
+                            "reserved_posts": [], "checked_at": checked_at}
+                reserved = page.get_by_role("link", name=re.compile("예약된 게시글"))
+                count = 0
+                posts: list[dict[str, str]] = []
+                if reserved.count():
+                    match = re.search(r"(\d+)\s*$", reserved.inner_text())
+                    if not match:
+                        raise RuntimeError("예약글 개수를 확인하지 못했습니다.")
+                    count = min(30, max(0, int(match.group(1))))
+                    if count:
+                        reserved.click()
+                        page.get_by_role("main").get_by_role(
+                            "heading", name=re.compile(r"예약글")
+                        ).wait_for()
+                        rows = page.get_by_role("main").get_by_role("list").locator("li")
+                        rows.first.wait_for(timeout=15000)
+                        for row in rows.all()[:30]:
+                            try:
+                                scheduled_at = row.locator(".title").inner_text().strip()
+                            except Exception:
+                                scheduled_at = ""
+                            try:
+                                summary = row.locator(".contentWrap .text").inner_text().strip()
+                            except Exception:
+                                summary = row.inner_text().strip().replace(scheduled_at, "", 1).strip()
+                            posts.append({"scheduled_at": scheduled_at, "summary": summary[:300]})
+                return {"logged_in": True, "reserved_count": count,
+                        "remaining": max(0, 30 - count), "reserved_posts": posts,
+                        "checked_at": checked_at}
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
     finally:
         session.close()
 

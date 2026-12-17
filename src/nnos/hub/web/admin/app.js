@@ -215,14 +215,14 @@ async function bootstrap() {
           });
           pwaNotif.recordNotification("밴드 스캔 완료");
           void refreshActiveTab();
-        } else if (evt === "rotation_publish_progress") {
+        } else if (evt === "rotation_publish_progress" || evt === "band_rotation_progress") {
           const p = data.payload || {};
           const cur = p.completed_count ?? p.progress_current ?? p.done;
           const tot = p.requested_count ?? p.progress_total ?? p.total;
           hud.setJob(tot > 0 ? `로테이션 발행 ${cur ?? 0}/${tot}` : "로테이션 발행 진행 중");
           updateLiveRotJob(p);
           updateMobileNavIndicators({ rotPublishRunning: true });
-        } else if (evt === "rotation_publish_finished") {
+        } else if (evt === "rotation_publish_finished" || evt === "band_rotation_finished") {
           hud.setJob("");
           updateLiveRotJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" });
           updateMobileNavIndicators({ rotPublishRunning: false });

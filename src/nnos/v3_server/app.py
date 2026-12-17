@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -115,8 +116,10 @@ def create_app(
             try:
                 cfg = ensure_windows_autologon_and_daily_reboot("03:00")
                 app.state.system_guard.set_boot_config(cfg)
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Failed configuring 03:00 daily reboot: %s", exc
+                )
         try:
             yield
         finally:

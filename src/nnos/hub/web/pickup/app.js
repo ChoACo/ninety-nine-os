@@ -45,6 +45,9 @@ import {
 import {
   checkDamineUnconfirmedQueue,
   mountConsolidatedSessionIfAllowed,
+  refreshActiveSessionOrPickup,
+  refreshConsolidatedIfActive,
+  refreshUnconfirmedIfActive,
   switchPickupSession,
   teardownConsolidatedSession,
 } from "./modules/sessions.js?v=305";

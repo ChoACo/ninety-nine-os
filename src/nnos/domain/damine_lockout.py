@@ -103,6 +103,20 @@ def damine_band_lockout_reason(
     return None
 
 
+def is_damine_lockout_window_kst(now_kst: datetime | None = None) -> bool:
+    """Canonical Damine lockout check covering 21:00 close & 22:00 emergency reopen."""
+    now = (
+        datetime.now(KST)
+        if now_kst is None
+        else (now_kst.replace(tzinfo=KST) if now_kst.tzinfo is None else now_kst.astimezone(KST))
+    )
+    current = now.time().replace(tzinfo=None)
+    return (
+        (time(20, 57, 30) <= current < time(21, 1, 30))
+        or (time(21, 57, 30) <= current < time(22, 1, 30))
+    )
+
+
 __all__ = [
     "BAND_PERMISSION_ALL_MEMBERS",
     "BAND_PERMISSION_LEADERS",

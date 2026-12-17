@@ -252,7 +252,7 @@ export async function renderBandView(signal) {
     });
   });
   const refreshBandView = async () => {
-    client.invalidate?.(`/api/stores/${sid}/band/overview`);
+    client.invalidateCache?.(`/api/stores/${sid}/band/overview`);
     await renderBandView();
   };
   host.querySelectorAll(".band-detail-card").forEach((card) => {

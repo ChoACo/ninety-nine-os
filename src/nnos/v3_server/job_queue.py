@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from nnos.domain.damine_lockout import is_damine_lockout_window_kst
 from nnos.hub.event_bus import HubEventBus
 
 logger = logging.getLogger(__name__)
@@ -24,12 +25,8 @@ PRIORITY_NORMAL = 50
 
 
 def is_damine_lockout_window(now: datetime | None = None) -> bool:
-    """Return True during Damine 20:57:30 ~ 21:01:00 KST absolute lockout window."""
-    current = (now or datetime.now(KST)).astimezone(KST)
-    sec_of_day = current.hour * 3600 + current.minute * 60 + current.second
-    start_sec = 20 * 3600 + 57 * 60 + 30
-    end_sec = 21 * 3600 + 1 * 60
-    return start_sec <= sec_of_day < end_sec
+    """Return True during Damine 21:00 close & 22:00 emergency reopen lockout windows."""
+    return is_damine_lockout_window_kst(now)
 
 
 @dataclass(slots=True)

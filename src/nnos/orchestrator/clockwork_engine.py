@@ -18,10 +18,10 @@ from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
 
 logger = logging.getLogger(__name__)
 
-# Damine 21:00 close / 21:30 reopen absolute-priority Band lockout windows.
+# Damine 21:00 close / 22:00 emergency reopen absolute-priority Band lockout windows.
 _DAMINE_LOCKOUT_WINDOWS: tuple[tuple[time, time], ...] = (
     (time(20, 57, 30), time(21, 1, 30)),
-    (time(21, 27, 30), time(21, 31, 30)),
+    (time(21, 57, 30), time(22, 1, 30)),
 )
 
 

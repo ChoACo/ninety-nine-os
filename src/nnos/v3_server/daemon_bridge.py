@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from nnos.hub.event_bus import HubEventBus
@@ -114,19 +115,48 @@ class DaemonBridge:
             return None
         return self._daemon
 
+    def _wait_for_job_completion(
+        self,
+        initial: dict[str, Any],
+        status_fn: Any,
+        store_id: str,
+        *,
+        timeout_sec: float = 1800.0,
+    ) -> dict[str, Any]:
+        """Block SerialJobQueue worker until the spawned daemon thread reaches terminal status."""
+        if not callable(status_fn):
+            return initial
+        deadline = time.monotonic() + timeout_sec
+        current = dict(initial)
+        while time.monotonic() < deadline:
+            status = str(current.get("status") or "").upper()
+            if status in {"COMPLETED", "FAILED", "CANCELLED", "IDLE"}:
+                return current
+            time.sleep(0.5)
+            snap = status_fn(store_id)
+            if isinstance(snap, dict):
+                current = dict(snap)
+        return current
+
     def _handle_band_scan(self, job: JobRecord) -> dict[str, Any]:
         d = self._require_daemon(job)
         if d is None:
             return {"dry_run": True, "action": "band_scan", "store_id": job.store_id}
         mode = str(job.payload.get("mode", "incremental"))
-        return dict(d.start_band_scan(job.store_id, mode=mode))
+        res = dict(d.start_band_scan(job.store_id, mode=mode))
+        return self._wait_for_job_completion(
+            res, getattr(d, "get_band_scan_status", None), job.store_id
+        )
 
     def _handle_bunjang_sync(self, job: JobRecord) -> dict[str, Any]:
         d = self._require_daemon(job)
         if d is None:
             return {"dry_run": True, "action": "bunjang_sync", "store_id": job.store_id}
         mode = str(job.payload.get("mode", "full"))
-        return dict(d.start_bunjang_full_sync(job.store_id, mode=mode))
+        res = dict(d.start_bunjang_full_sync(job.store_id, mode=mode))
+        return self._wait_for_job_completion(
+            res, getattr(d, "get_bunjang_sync_status", None), job.store_id
+        )
 
     def _handle_band_rotation(self, job: JobRecord) -> dict[str, Any]:
         d = self._require_daemon(job)
@@ -138,4 +168,7 @@ class DaemonBridge:
                 "store_id": job.store_id,
                 "sku_count": len(sku_ids),
             }
-        return dict(d.start_rotation_publish(job.store_id, sku_ids=sku_ids))
+        res = dict(d.start_rotation_publish(job.store_id, sku_ids=sku_ids))
+        return self._wait_for_job_completion(
+            res, getattr(d, "get_rotation_publish_status", None), job.store_id
+        )

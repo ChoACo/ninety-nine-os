@@ -8,6 +8,7 @@ import sqlite3
 from datetime import datetime, time, timedelta
 from typing import Any
 
+from nnos.domain.damine_lockout import is_damine_lockout_window_kst
 from nnos.domain.entities import kst_now, kst_now_iso
 from nnos.ledger.mobile_pickup_repo import (
     _build_band_photo_entries,
@@ -88,19 +89,11 @@ def extract_last_commenter_nickname(
             return first
     return ""
 
-_DAMINE_LOCKOUT_WINDOWS: tuple[tuple[time, time], ...] = (
-    (time(20, 57, 30), time(21, 1, 30)),
-    (time(21, 27, 30), time(21, 31, 30)),
-)
-
-
 def is_damine_lockout_now(store_id: str, now: datetime | None = None) -> bool:
-    """Return True when Damine's 21:00/21:30 Band permission window is active."""
+    """Return True when Damine's 21:00/22:00 Band permission window is active."""
     if str(store_id or "").strip().lower() != "damine":
         return False
-    current = now or kst_now()
-    now_t = current.time().replace(tzinfo=None)
-    return any(start <= now_t <= end for start, end in _DAMINE_LOCKOUT_WINDOWS)
+    return is_damine_lockout_window_kst(now)
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any]:
