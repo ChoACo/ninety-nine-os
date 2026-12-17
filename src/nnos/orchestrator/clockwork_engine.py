@@ -95,7 +95,11 @@ def is_in_damine_band_lockout(
     store_profile_id: str,
     now_kst: datetime | None = None,
 ) -> bool:
-    """Return True when Damine's 21:00/21:30 Band permission window must stay exclusive."""
+    """Return True during Damine 21:00/22:00 lockout across ALL stores (_GLOBAL_CHROME_LOCK)."""
+    from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
+    if is_damine_lockout_window_kst(now_kst):
+        return True
     if str(store_profile_id or "").strip().lower() != "damine":
         return False
     current = now_kst or kst_now()

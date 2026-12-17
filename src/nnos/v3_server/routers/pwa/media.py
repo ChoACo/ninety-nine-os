@@ -6,16 +6,14 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response
 
+from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server.routers.pwa._helpers import require_daemon, serve_media
-from nnos.v3_server.security import verify_any_token
+from nnos.v3_server.security import require_store_access, verify_any_token
 
 router = APIRouter()
 
 
-@router.get(
-    "/api/stores/{store_id}/media/{kind}/{entity_id}/{idx}",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.get("/api/stores/{store_id}/media/{kind}/{entity_id}/{idx}")
 def pwa_media_proxy_indexed(
     store_id: str,
     kind: str,
@@ -23,7 +21,9 @@ def pwa_media_proxy_indexed(
     idx: int,
     request: Request,
     size: str = Query(default="thumb"),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> Response:
+    require_store_access(store_id, principal)
     return serve_media(
         require_daemon(request),
         store_id=store_id,
@@ -34,17 +34,16 @@ def pwa_media_proxy_indexed(
     )
 
 
-@router.get(
-    "/api/stores/{store_id}/media/{kind}/{entity_id}",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.get("/api/stores/{store_id}/media/{kind}/{entity_id}")
 def pwa_media_proxy(
     store_id: str,
     kind: str,
     entity_id: str,
     request: Request,
     size: str = Query(default="thumb"),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> Response:
+    require_store_access(store_id, principal)
     return serve_media(
         require_daemon(request),
         store_id=store_id,

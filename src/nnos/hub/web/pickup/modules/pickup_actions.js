@@ -145,7 +145,13 @@ export function renderList({ celebrate = false } = {}) {
   pickupListEl.querySelectorAll(".toggle-btn").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await togglePickup(btn.dataset.ch, btn.dataset.key, btn.dataset.next === "1");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        await togglePickup(btn.dataset.ch, btn.dataset.key, btn.dataset.next === "1");
+      } finally {
+        btn.disabled = false;
+      }
     });
   });
 
@@ -223,6 +229,12 @@ export async function togglePickup(channel_code, item_key, picked_up) {
   } catch (err) {
     if (err?.status === 401) {
       openAuth("토큰이 만료되었습니다. 새 토큰을 입력하세요.");
+      return;
+    }
+    if (err?.status && err.status < 500) {
+      if (target) target.picked_up = !picked_up;
+      renderList();
+      showToast(toastHost, `픽업 처리 오류: ${err?.message || err}`, "error");
       return;
     }
     enqueueOfflineToggle({ store_id: storeId, channel_code, item_key, picked_up });

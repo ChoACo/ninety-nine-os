@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.security import verify_admin_token
 
 KST = timezone(timedelta(hours=9))
@@ -31,16 +34,38 @@ class SkuIngestPayload(BaseModel):
     media_hashes: list[str] = Field(default_factory=list)
 
 
+def _resolve_ingested_media_path(data_dir: Path | None, sha256_hex: str) -> Path | None:
+    if data_dir is None or not sha256_hex:
+        return None
+    bucket_dir = Path(data_dir) / "media_vault" / "ingest" / sha256_hex[:2]
+    if not bucket_dir.is_dir():
+        return None
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        cand = bucket_dir / f"{sha256_hex}{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _persist_media_hashes(
     conn: sqlite3.Connection,
     sku_id: str,
     media_hashes: list[str],
     now_iso: str,
+    *,
+    data_dir: Path | None = None,
 ) -> None:
+    has_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sku_media' LIMIT 1;"
+    ).fetchone()
+    if has_tbl is None:
+        return
     for idx, raw_hash in enumerate(media_hashes):
-        h = str(raw_hash or "").strip()
+        h = str(raw_hash or "").strip().lower()
         if not h:
             continue
+        existing_file = _resolve_ingested_media_path(data_dir, h)
+        resolved_path = str(existing_file) if existing_file is not None else f"ingest://{h}"
         media_id = f"med_{hashlib.sha256(f'{sku_id}:{h}'.encode()).hexdigest()[:16]}"
         conn.execute(
             """
@@ -49,18 +74,36 @@ def _persist_media_hashes(
                 original_path, original_sha256, is_primary, storage_tier, created_at
             ) VALUES (?, ?, ?, 'ETC', 'ORIGINAL', ?, ?, ?, 'HOT_SSD', ?);
             """,
-            (media_id, sku_id, idx, f"ingest://{h}", h, 1 if idx == 0 else 0, now_iso),
+            (media_id, sku_id, idx, resolved_path, h, 1 if idx == 0 else 0, now_iso),
         )
+        if existing_file is not None:
+            conn.execute(
+                """
+                UPDATE sku_media
+                SET original_path = ?
+                WHERE sku_id = ? AND original_sha256 = ? AND original_path LIKE 'ingest://%';
+                """,
+                (str(existing_file), sku_id, h),
+            )
 
 
-def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, str]:
+def _upsert_sku(
+    conn: sqlite3.Connection,
+    body: SkuIngestPayload,
+    *,
+    data_dir: Path | None = None,
+) -> tuple[str, str]:
     now_iso = datetime.now(KST).isoformat(timespec="seconds")
     existing = conn.execute(
-        "SELECT sku_id FROM skus WHERE sku_code = ? LIMIT 1;",
+        "SELECT sku_id, state FROM skus WHERE sku_code = ? LIMIT 1;",
         (body.sku_code,),
     ).fetchone()
     if existing is not None:
         sku_id = str(existing["sku_id"])
+        cur_state = str(existing["state"] or "").upper()
+        if cur_state in {"SOLD", "LIQUIDATED"}:
+            _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso, data_dir=data_dir)
+            return sku_id, "skipped_terminal"
         conn.execute(
             """
             UPDATE skus
@@ -82,7 +125,7 @@ def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, 
                 sku_id,
             ),
         )
-        _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso)
+        _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso, data_dir=data_dir)
         return sku_id, "updated"
 
     sku_id = f"sku_{uuid.uuid4().hex[:16]}"
@@ -112,8 +155,76 @@ def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, 
             now_iso,
         ),
     )
-    _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso)
+    _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso, data_dir=data_dir)
     return sku_id, "created"
+
+
+@router.post("/media", dependencies=[Depends(verify_admin_token)])
+async def ingest_media_binary(
+    request: Request,
+    store_id: str = Query(..., pattern="^(ninety_nine|damine)$"),
+    sha256: str = Query(..., min_length=64, max_length=64),
+    filename: str = Query(default="photo.jpg", max_length=160),
+) -> dict[str, Any]:
+    """Receive one-way raw image bytes from Main PC, verify SHA-256, and bind sku_media."""
+    norm_hash = sha256.strip().lower()
+    if any(c not in "0123456789abcdef" for c in norm_hash):
+        raise HTTPException(status_code=400, detail="Invalid sha256 hex digest")
+
+    db_registry = request.app.state.db_registry
+    try:
+        store_db = db_registry.get(store_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty media payload")
+    actual_hash = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if actual_hash != norm_hash:
+        raise HTTPException(status_code=400, detail="SHA-256 mismatch on uploaded media")
+
+    ext = Path(filename).suffix.lower()
+    if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+        ext = ".jpg"
+
+    settings = request.app.state.settings
+    if settings.dry_run:
+        return {"ok": True, "mode": "dry_run", "sha256": norm_hash, "bytes": len(raw_bytes)}
+
+    dest_dir = Path(store_db.store.data_dir) / "media_vault" / "ingest" / norm_hash[:2]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / f"{norm_hash}{ext}"
+    if not dest_path.is_file():
+        tmp_path = dest_dir / f".{norm_hash}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(tmp_path, dest_path)
+
+    def _bind_path(conn: sqlite3.Connection) -> int:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sku_media' LIMIT 1;"
+        ).fetchone()
+        if has_tbl is None:
+            return 0
+        cur = conn.execute(
+            """
+            UPDATE sku_media
+            SET original_path = ?
+            WHERE original_sha256 = ? AND original_path LIKE 'ingest://%';
+            """,
+            (str(dest_path), norm_hash),
+        )
+        return int(cur.rowcount or 0)
+
+    updated_rows = store_db.run_write(_bind_path)
+    return {
+        "ok": True,
+        "store_id": store_id,
+        "sha256": norm_hash,
+        "path": str(dest_path),
+        "bytes": len(raw_bytes),
+        "updated_media_rows": updated_rows,
+    }
 
 
 @router.post("/sku", dependencies=[Depends(verify_admin_token)])
@@ -142,7 +253,10 @@ def ingest_sku(body: SkuIngestPayload, request: Request) -> dict[str, Any]:
             "db_exists": store_db.exists(),
         }
 
-    sku_id, action = store_db.run_write(lambda conn: _upsert_sku(conn, body))
+    sku_id, action = store_db.run_write(
+        lambda conn: _upsert_sku(conn, body, data_dir=store_db.store.data_dir)
+    )
+    get_hub_cache().invalidate_store(body.store_id)
     event_bus.publish(
         "sku_ingested",
         body.store_id,
@@ -152,6 +266,15 @@ def ingest_sku(body: SkuIngestPayload, request: Request) -> dict[str, Any]:
             "action": action,
             "title": body.title,
             "price_krw": body.price_krw,
+        },
+    )
+    event_bus.publish(
+        "ledger_changed",
+        body.store_id,
+        {
+            "store_id": body.store_id,
+            "action": f"sku_ingested:{action}",
+            "sku_id": sku_id,
         },
     )
     return {

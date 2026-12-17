@@ -8,7 +8,7 @@ import sys
 import threading
 from typing import Any
 
-_PREV_CPU_TIMES: tuple[int, int, int] | None = None
+_PREV_CPU_BY_BUCKET: dict[str, tuple[int, int, int]] = {}
 _CPU_LOCK = threading.Lock()
 
 
@@ -16,9 +16,7 @@ def _filetime_to_int(ft: Any) -> int:
     return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
 
 
-def _sample_windows_cpu_pct() -> float:
-    global _PREV_CPU_TIMES
-
+def _sample_windows_cpu_pct(*, bucket: str = "default") -> float:
     class _FILETIME(ctypes.Structure):
         _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
@@ -29,8 +27,8 @@ def _sample_windows_cpu_pct() -> float:
         return 0.0
     cur = (_filetime_to_int(idle), _filetime_to_int(kernel), _filetime_to_int(user))
     with _CPU_LOCK:
-        prev = _PREV_CPU_TIMES
-        _PREV_CPU_TIMES = cur
+        prev = _PREV_CPU_BY_BUCKET.get(bucket)
+        _PREV_CPU_BY_BUCKET[bucket] = cur
     if prev is None:
         return 0.0
     d_idle = cur[0] - prev[0]
@@ -111,10 +109,10 @@ def _sample_linux_metrics() -> dict[str, Any]:
     }
 
 
-def get_system_metrics() -> dict[str, Any]:
+def get_system_metrics(*, bucket: str = "default") -> dict[str, Any]:
     """Return non-blocking CPU %, RAM GB/%, and OS uptime seconds."""
     if sys.platform == "win32":
-        cpu_pct = _sample_windows_cpu_pct()
+        cpu_pct = _sample_windows_cpu_pct(bucket=bucket)
         ram_used, ram_total, ram_pct = _sample_windows_memory()
         return {
             "cpu_pct": cpu_pct,

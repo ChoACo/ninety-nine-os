@@ -77,7 +77,7 @@ class SystemOverloadGuard:
     def _run_loop(self) -> None:
         while not self._stop.wait(self._interval_sec):
             try:
-                self.evaluate_sample(get_system_metrics())
+                self.evaluate_sample(get_system_metrics(bucket="guard"))
             except Exception as exc:
                 log.debug("SystemOverloadGuard tick error: %s", exc)
 
@@ -115,6 +115,11 @@ class SystemOverloadGuard:
         return should_act
 
     def _execute_intervention(self, reason: str) -> None:
+        from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
+        if is_damine_lockout_window_kst():
+            log.info("Overload guard deferred Chrome cleanup during Damine lockout window")
+            return
         log.warning("Overload guard triggered: %s", reason)
         try:
             gc.collect()
@@ -151,7 +156,7 @@ class SystemOverloadGuard:
             log.warning("Overload notification error: %s", exc)
 
     def status(self) -> dict[str, Any]:
-        fresh = get_system_metrics()
+        fresh = get_system_metrics(bucket="diag")
         with self._lock:
             self._last_metrics = dict(fresh)
             return {

@@ -630,6 +630,7 @@ class HubWebPushManager:
         subscription: dict[str, Any],
         *,
         device_label: str = "",
+        user_agent: str = "",
     ) -> dict[str, Any]:
         endpoint = str(subscription.get("endpoint") or "").strip()
         keys = subscription.get("keys")
@@ -649,6 +650,7 @@ class HubWebPushManager:
             "store_scope": principal.store_scope,
             "allowed_stores": list(principal.allowed_stores),
             "device_label": cleaned_label or principal.label or principal.role,
+            "user_agent": str(user_agent or "").strip()[:160],
             "updated_at": kst_now().isoformat(),
         }
         with self._lock:

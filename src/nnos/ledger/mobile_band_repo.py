@@ -245,11 +245,11 @@ def _read_damine_closing_status(
         if now_t < time(21, 15):
             window_label = "21:00 마감 락아웃 보호 중"
         else:
-            window_label = "21:30 재개·정산 락아웃 보호 중"
+            window_label = "22:00 비상 재오픈 락아웃 보호 중"
     elif now_t < time(20, 57, 30):
         window_label = "21:00 마감 대기 중"
-    elif now_t < time(21, 27, 30):
-        window_label = "21:00 마감 완료 · 21:30 정산 대기"
+    elif now_t < time(21, 57, 30):
+        window_label = "21:00 마감 완료 · 21:05 멘션/재오픈 구간"
     else:
         window_label = "오늘 마감·정산 완료 구간"
 

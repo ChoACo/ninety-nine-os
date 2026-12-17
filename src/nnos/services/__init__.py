@@ -198,10 +198,12 @@ def _live_market_pricing_disabled() -> bool:
 _MANUAL_SALE_CHANNEL_MAP: dict[str, ChannelCode] = {
     "BUNJANG": ChannelCode.BUNJANG,
     "DIRECT_CHAT": ChannelCode.BUNJANG,
+    "DIRECT": ChannelCode.OTHER,
+    "OFFLINE": ChannelCode.OFFLINE,
     "FRUITS": ChannelCode.FRUITS,
     "BAND": ChannelCode.BAND,
     "KARROT": ChannelCode.KARROT,
-    "OTHER": ChannelCode.BUNJANG,
+    "OTHER": ChannelCode.OTHER,
 }
 
 

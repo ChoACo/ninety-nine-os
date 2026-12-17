@@ -544,6 +544,11 @@ class BandHistoryCollector:
                     playwright.stop()
                 except Exception as exc:
                     logger.warning("BAND learning Playwright cleanup failed: %s", exc)
+            try:
+                if hasattr(session, "_schedule_idle_close"):
+                    session._schedule_idle_close()
+            except Exception:
+                pass
             guard.__exit__(None, None, None)
             raise
 

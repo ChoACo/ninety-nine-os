@@ -88,11 +88,11 @@ def test_live_ingest_upsert_and_ledger_read(tmp_path: Path) -> None:
         assert r2.status_code == 200
         assert r2.json()["action"] == "updated"
 
-        listing = client.get("/api/v3/stores/ninety_nine/skus?q=폴로").json()
+        listing = client.get("/api/v3/stores/ninety_nine/skus?q=폴로", headers=headers).json()
         assert listing["total"] == 1
         assert listing["items"][0]["base_list_price_krw"] == 42000
 
-        detail = client.get("/api/v3/stores/ninety_nine/skus/NN-V3-001").json()
+        detail = client.get("/api/v3/stores/ninety_nine/skus/NN-V3-001", headers=headers).json()
         assert detail["sku"]["lock_version"] == 2
 
 
@@ -112,6 +112,6 @@ def test_backup_verification_and_ops(tmp_path: Path) -> None:
         assert lock_res.status_code == 200
         assert lock_res.json()["leader_account_only"] == "default"
 
-        compat = client.get("/api/stores")
+        compat = client.get("/api/stores", headers=headers)
         assert compat.status_code == 200
         assert len(compat.json()["stores"]) == 2

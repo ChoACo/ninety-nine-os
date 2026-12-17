@@ -3,7 +3,7 @@
  */
 import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, state, toastHost } from "../core/context.js?v=304";
+import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=304";
 
 let invSearchQuery = "";
 let invStateFilter = "ACTIVE";
@@ -72,7 +72,7 @@ export async function renderInventoryView(signal) {
   const rawItems = Array.isArray(data.items) ? data.items : [];
   const enriched = rawItems.map((it) => ({ ...it, _ch: deriveChannelStatus(it) }));
   const items = enriched.filter((it) => {
-    if (invChannelFilter === "ALL") return true;
+    if (invChannelFilter === "ALL" || invStateFilter === "SOLD") return true;
     return it._ch.key === invChannelFilter;
   });
 
@@ -94,12 +94,20 @@ export async function renderInventoryView(signal) {
             ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;background:rgb(var(--theme-surface));" /></button>`
             : `<div style="width:48px;height:48px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:18px;flex-shrink:0;">🧥</div>`;
 
+          const bjCtrlHtml = isSold
+            ? ""
+            : it.bunjang_pid
+              ? `<button type="button" class="btn btn-sm inv-bj-hide-btn" data-sku="${escapeHtml(it.sku_id)}" data-hidden="${it.bunjang_hidden ? "1" : "0"}">${it.bunjang_hidden ? "👁 재노출" : "🙈 숨김"}</button>`
+              : `<button type="button" class="btn btn-sm inv-bj-pub-btn" data-sku="${escapeHtml(it.sku_id)}">⚡ 발행</button>`;
+          const editBtnHtml = `<button type="button" class="btn btn-sm inv-edit-btn" data-sku="${escapeHtml(it.sku_id)}" data-title="${escapeHtml(it.title || "")}" data-brand="${escapeHtml(it.brand || "")}" data-size="${escapeHtml(it.size || "Free")}" data-price="${Number(it.price_krw || 0)}" data-cost="${Number(it.sourcing_cost_krw || 0)}">✏️ 편집</button>`;
           const actionHtml = isSold
-            ? `<span class="chip ok">${escapeHtml(it.sold_channel || "판매완료")}</span>`
+            ? `<div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;"><span class="chip ok">${escapeHtml(it.sold_channel || "판매완료")}</span>${editBtnHtml}</div>`
             : `<div style="display:flex;gap:4px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-sm btn-primary inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="karrot" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🥕 당근</button>
                 <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="offline" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🏪 매장</button>
                 <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="direct" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🤝 직거래</button>
+                ${bjCtrlHtml}
+                ${editBtnHtml}
               </div>`;
 
           return `<tr style="border-bottom:1px solid rgb(var(--theme-line));">
@@ -205,6 +213,95 @@ export async function renderInventoryView(signal) {
     } finally {
       btn.disabled = false;
     }
+  });
+  host.querySelectorAll(".inv-bj-hide-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const skuId = btn.dataset.sku || "";
+      const nextHidden = btn.dataset.hidden !== "1";
+      btn.disabled = true;
+      try {
+        await client.apiFetch(`/api/stores/${encodeURIComponent(sid)}/bunjang/action`, {
+          method: "POST",
+          body: JSON.stringify({
+            action: "set_hidden_batch",
+            payload: { sku_ids: [skuId], hidden: nextHidden },
+          }),
+        });
+        showToast(toastHost, nextHidden ? "번개장터 숨김 처리했습니다." : "번개장터 재노출 처리했습니다.", "success");
+        client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
+        void hooks.refreshActiveTab({ force: true });
+      } catch (err) {
+        showToast(toastHost, `번장 상태 변경 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
+      }
+    });
+  });
+  host.querySelectorAll(".inv-bj-pub-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const skuId = btn.dataset.sku || "";
+      btn.disabled = true;
+      try {
+        await client.apiFetch(`/api/stores/${encodeURIComponent(sid)}/bunjang/publish`, {
+          method: "POST",
+          body: JSON.stringify({ sku_ids: [skuId], mode: "instant", submit: true }),
+        });
+        showToast(toastHost, "번개장터 즉시 발행을 요청했습니다.", "success");
+        client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
+        void hooks.refreshActiveTab({ force: true });
+      } catch (err) {
+        showToast(toastHost, `번장 발행 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
+      }
+    });
+  });
+  host.querySelectorAll(".inv-edit-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const skuId = btn.dataset.sku || "";
+      sheet.open({
+        title: "원장 SKU 편집",
+        subtitle: skuId,
+        html: `
+          <form id="invEditSkuForm" style="display:grid;gap:10px;">
+            <label style="font-size:12px;">제목<input id="invEditTitle" class="input" value="${escapeHtml(btn.dataset.title || "")}" required /></label>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <label style="font-size:12px;">브랜드<input id="invEditBrand" class="input" value="${escapeHtml(btn.dataset.brand || "")}" /></label>
+              <label style="font-size:12px;">사이즈<input id="invEditSize" class="input" value="${escapeHtml(btn.dataset.size || "Free")}" /></label>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <label style="font-size:12px;">판매가(원)<input id="invEditPrice" class="input" type="number" min="0" value="${Number(btn.dataset.price || 0)}" /></label>
+              <label style="font-size:12px;">사입가(원)<input id="invEditCost" class="input" type="number" min="0" value="${Number(btn.dataset.cost || 0)}" /></label>
+            </div>
+            <button type="submit" class="btn btn-primary" id="invEditSaveBtn">저장</button>
+          </form>
+        `,
+        onMount: (root) => {
+          root.querySelector("#invEditSkuForm")?.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const saveBtn = root.querySelector("#invEditSaveBtn");
+            if (saveBtn) saveBtn.disabled = true;
+            try {
+              await client.apiFetch(`/api/stores/${encodeURIComponent(sid)}/skus/${encodeURIComponent(skuId)}`, {
+                method: "PATCH",
+                body: JSON.stringify({
+                  title: root.querySelector("#invEditTitle")?.value?.trim(),
+                  brand: root.querySelector("#invEditBrand")?.value?.trim() || "",
+                  size: root.querySelector("#invEditSize")?.value?.trim() || "Free",
+                  base_list_price_krw: Number(root.querySelector("#invEditPrice")?.value || 0),
+                  sourcing_cost_krw: Number(root.querySelector("#invEditCost")?.value || 0),
+                }),
+              });
+              sheet.close(true);
+              showToast(toastHost, "원장 상품 정보를 수정했습니다.", "success");
+              client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
+              void hooks.refreshActiveTab({ force: true });
+            } catch (err) {
+              showToast(toastHost, `수정 실패: ${err?.message || err}`, "error");
+              if (saveBtn) saveBtn.disabled = false;
+            }
+          });
+        },
+      });
+    });
   });
   host.querySelectorAll(".inv-sell-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {

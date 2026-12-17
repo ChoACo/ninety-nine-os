@@ -26,12 +26,34 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $stdoutLog = Join-Path $logDir "v3_stdout.log"
 $stderrLog = Join-Path $logDir "v3_stderr.log"
 
+$env:NNOS_SUPERVISOR_MANAGED = "1"
 $backoffSec = @(5, 15, 30, 60)
 $failCount = 0
+
+function Rotate-IfLarge([string]$LogPath, [int64]$MaxBytes = 5242880) {
+    if (Test-Path $LogPath) {
+        $len = (Get-Item $LogPath).Length
+        if ($len -ge $MaxBytes) {
+            $prev = "$LogPath.prev"
+            if (Test-Path $prev) { Remove-Item $prev -Force -ErrorAction SilentlyContinue }
+            Move-Item -Path $LogPath -Destination $prev -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 Set-Location $V3Repo
 while ($true) {
     try {
+        $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($busy) {
+            Write-Warning "Port $Port is already bound (PID=$($busy[0].OwningProcess)). Waiting 5s..."
+            Start-Sleep -Seconds 5
+            continue
+        }
+
+        Rotate-IfLarge $stdoutLog
+        Rotate-IfLarge $stderrLog
+
         $startedAt = Get-Date
         Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on port $Port..." -ForegroundColor Cyan
         $proc = Start-Process -FilePath $PyExe `
@@ -47,6 +69,13 @@ while ($true) {
 
         $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
         $ranSec = ((Get-Date) - $startedAt).TotalSeconds
+        if ($exitCode -eq 0 -or $exitCode -eq 42) {
+            $failCount = 0
+            $wait = 2
+            Write-Host "nnos.v3_server clean/self-update exit (code=$exitCode). Restarting in ${wait}s..." -ForegroundColor Yellow
+            Start-Sleep -Seconds $wait
+            continue
+        }
         if ($ranSec -ge 120) {
             $failCount = 0
         } else {

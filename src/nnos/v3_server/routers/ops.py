@@ -28,7 +28,7 @@ def get_damine_lockout_status() -> dict[str, Any]:
         "store_id": "damine",
         "leader_account_only": "default",
         "lockout_active": active,
-        "window_kst": "20:57:30 ~ 21:01:00",
+        "window_kst": "20:57:30 ~ 21:01:30 / 21:57:30 ~ 22:01:30",
         "next_close_kst": close_dt.isoformat(timespec="seconds"),
         "seconds_until_close": seconds_until_close,
     }
@@ -49,6 +49,11 @@ def run_store_backup(store_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/chrome/cleanup", dependencies=[Depends(verify_admin_token)])
 def run_chrome_cleanup(request: Request) -> dict[str, Any]:
+    if is_damine_lockout_window():
+        raise HTTPException(
+            status_code=423,
+            detail="다미네 9시/22시 마감 보호 구간에는 Chrome 정리를 차단합니다.",
+        )
     settings = request.app.state.settings
     roots = [cfg.data_dir for cfg in settings.stores.values()]
     return cleanup_stale_chrome_processes(roots, dry_run=settings.dry_run)

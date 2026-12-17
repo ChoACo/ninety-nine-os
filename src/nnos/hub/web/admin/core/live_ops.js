@@ -173,7 +173,26 @@ export async function refreshLiveOpsCardOnly() {
   state.liveOpsInFlight = true;
   try {
     const sid = encodeURIComponent(state.activeStore);
-    const live = await client.apiFetchCached(`/api/stores/${sid}/live-ops`);
+    const livePath = `/api/stores/${sid}/live-ops`;
+    const live = await client.apiFetchCached(livePath);
+    if (live?.status === "warming") {
+      client.invalidateCache?.(livePath);
+      if (card.dataset.ready !== "1") {
+        card.innerHTML = `<div style="font-size:12px;color:rgb(var(--theme-muted));">실시간 OS · 사진 현황을 준비하는 중...</div>`;
+      }
+      if (!state.liveOpsWarmTimer) {
+        state.liveOpsWarmTimer = window.setTimeout(() => {
+          state.liveOpsWarmTimer = null;
+          void refreshLiveOpsCardOnly();
+        }, 1200);
+      }
+      return;
+    }
+    if (state.liveOpsWarmTimer) {
+      window.clearTimeout(state.liveOpsWarmTimer);
+      state.liveOpsWarmTimer = null;
+    }
+    card.dataset.ready = "1";
     card.innerHTML = renderLiveOpsCardHtml(live);
     document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
   } catch {

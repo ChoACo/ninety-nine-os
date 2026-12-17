@@ -167,19 +167,26 @@ class TtlCache:
                 return hit.value  # type: ignore[return-value]
         return fallback
 
-    def invalidate(self, prefix: str = "") -> None:
+    def invalidate(self, prefix: str = "", *, hard: bool = False) -> None:
         with self._lock:
             if not prefix:
-                self._entries.clear()
+                if hard:
+                    self._entries.clear()
+                    return
+                for entry in self._entries.values():
+                    entry.fresh_until = 0.0
                 return
             for k in [k for k in self._entries if k.startswith(prefix)]:
-                self._entries.pop(k, None)
+                if hard:
+                    self._entries.pop(k, None)
+                else:
+                    self._entries[k].fresh_until = 0.0
 
-    def invalidate_store(self, store_id: str) -> None:
-        """Invalidate all read caches associated with ``store_id``."""
+    def invalidate_store(self, store_id: str, *, hard: bool = False) -> None:
+        """Mark all read caches associated with ``store_id`` stale (preserving SWR fallback)."""
         sid = str(store_id or "").strip()
         if not sid:
-            self.invalidate("")
+            self.invalidate("", hard=hard)
             return
         prefixes = (
             f"mc:{sid}",
@@ -192,7 +199,14 @@ class TtlCache:
         )
         with self._lock:
             for k in [k for k in self._entries if k.startswith(prefixes)]:
-                self._entries.pop(k, None)
+                if hard:
+                    self._entries.pop(k, None)
+                else:
+                    self._entries[k].fresh_until = 0.0
+
+    def warm_entry_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
 
 _GLOBAL_CACHE = TtlCache()

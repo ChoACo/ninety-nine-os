@@ -86,7 +86,7 @@ export function createBottomSheet() {
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !backdrop.classList.contains("open")) return;
     // Nested overlay guard: let open lightbox handle Escape first
-    if (document.querySelector(".lb-backdrop.open")) return;
+    if (document.querySelector(".lb-overlay.open")) return;
     close(false);
   });
 

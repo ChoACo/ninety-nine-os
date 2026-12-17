@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+from nnos.domain.damine_lockout import is_damine_lockout_window_kst
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ from nnos.ledger.backup_verifier import verify_sqlite_backup
 from nnos.ledger.dashboard_telemetry_repo import (
     read_daily_platform_sales,
     read_karrot_month_sales,
+    read_offline_month_sales,
     read_ops_health_summary,
     read_other_channel_month_sales,
     read_platform_status_snapshots,
@@ -640,9 +642,13 @@ class HeadlessHubDaemon:
             "portfolio": [asdict(p) for p in ledger_data.portfolio],
             "bunjang": bj_dict,
             "band": asdict(ledger_data.band_status),
+            "karrot_channels": {"sold_count": ledger_data.karrot_month_sold_count, "revenue_krw": ledger_data.karrot_month_revenue_krw},
+            "offline_channels": {"sold_count": ledger_data.offline_month_sold_count, "revenue_krw": ledger_data.offline_month_revenue_krw},
             "other_channels": {
-                "sold_count": ledger_data.other_month_sold_count,
-                "revenue_krw": ledger_data.other_month_revenue_krw,
+                "sold_count": max(0, ledger_data.other_month_sold_count - ledger_data.karrot_month_sold_count - ledger_data.offline_month_sold_count),
+                "revenue_krw": max(0, ledger_data.other_month_revenue_krw - ledger_data.karrot_month_revenue_krw - ledger_data.offline_month_revenue_krw),
+
+
             },
             "combined_month_revenue_krw": (
                 ledger_data.bunjang_status.sold_30d_revenue_krw
@@ -679,6 +685,7 @@ class HeadlessHubDaemon:
             daily = read_daily_platform_sales(conn, now, days=now.day)
             other_cnt, other_rev = read_other_channel_month_sales(conn, today_str)
             karrot_cnt, karrot_rev = read_karrot_month_sales(conn, today_str)
+            offline_cnt, offline_rev = read_offline_month_sales(conn, today_str)
             ops_health = read_ops_health_summary(conn, today_str)
 
         clockwork_status = dict(engine.telemetry_status())
@@ -690,10 +697,11 @@ class HeadlessHubDaemon:
             "month": now.month,
             "bunjang": asdict(bj),
             "band": asdict(bd),
-            "karrot_channels": {"sold_count": karrot_cnt, "revenue_krw": karrot_rev},
-            "other_channels": {
-                "sold_count": max(0, other_cnt - karrot_cnt),
-                "revenue_krw": max(0, other_rev - karrot_rev),
+            "karrot_channels": {"sold_count": karrot_cnt, "revenue_krw": karrot_rev},
+            "offline_channels": {"sold_count": offline_cnt, "revenue_krw": offline_rev},
+            "other_channels": {
+                "sold_count": max(0, other_cnt - karrot_cnt - offline_cnt),
+                "revenue_krw": max(0, other_rev - karrot_rev - offline_rev),
             },
             "combined_month_revenue_krw": (
                 bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw + other_rev
@@ -2341,7 +2349,7 @@ class HeadlessHubDaemon:
             runtime = self._runtimes.get(store_id)
             if runtime is None:
                 raise KeyError(f"Unknown store_id: {store_id}")
-            if is_damine_lockout_now(store_id):
+            if is_damine_lockout_now(store_id) or is_damine_lockout_window_kst():
                 job = {
                     **self._default_band_scan_job(store_id),
                     "status": "SKIPPED_LOCKOUT",
@@ -2914,7 +2922,7 @@ class HeadlessHubDaemon:
             runtime = self._runtimes.get(store_id)
             if runtime is None:
                 raise KeyError(f"Unknown store_id: {store_id}")
-            if is_damine_lockout_now(store_id):
+            if is_damine_lockout_now(store_id) or is_damine_lockout_window_kst():
                 job = {
                     **self._default_rotation_job(store_id),
                     "status": "SKIPPED_LOCKOUT",
@@ -4024,8 +4032,22 @@ class HeadlessHubDaemon:
         return band_root
 
     def cleanup_stale_chrome(self) -> dict[str, Any]:
-        """Safely close dedicated Band Chrome sessions across all mounted stores."""
+        """Safely close dedicated Band/Bunjang Chrome sessions across all mounted stores."""
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
+        from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+        from nnos.transports.chrome_guard import _GLOBAL_CHROME_LOCK
+
+        if is_damine_lockout_window_kst():
+            return {"ok": True, "skipped": "damine_lockout", "closed_sessions": 0, "errors": []}
+        if not _GLOBAL_CHROME_LOCK.acquire(blocking=False):
+            return {"ok": True, "skipped": "chrome_lock_busy", "closed_sessions": 0, "errors": []}
+        try:
+            return self._cleanup_stale_chrome_locked(BandAccounts)
+        finally:
+            _GLOBAL_CHROME_LOCK.release()
+
+    def _cleanup_stale_chrome_locked(self, band_accounts_cls: Any) -> dict[str, Any]:
+        BandAccounts = band_accounts_cls
 
         with self._lock:
             runtimes_copy = dict(self._runtimes)
@@ -4224,6 +4246,11 @@ class HeadlessHubDaemon:
         source: str = "2105_auto",
     ) -> dict[str, Any]:
         """Run Band sold sync, check unconfirmed winners, and reopen comments iff 0 remain."""
+        from nnos.hub.services.closing_service import check_damine_unconfirmed_and_maybe_reopen
+
+        return check_damine_unconfirmed_and_maybe_reopen(
+            self, store_id, trigger_sync=trigger_sync, source=source
+        )
         from nnos.domain.damine_lockout import BAND_PERMISSION_ALL_MEMBERS
 
         with self._lock:
@@ -5259,6 +5286,12 @@ class HeadlessHubDaemon:
         channel: str,
         account_id: str = "default",
     ) -> dict[str, Any]:
+        from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
+        if is_damine_lockout_window_kst():
+            raise RuntimeError(
+                "다미네 9시/22시 마감 보호 구간에는 원격 로그인을 시작할 수 없습니다."
+            )
         return self._get_remote_login_manager().start_session(
             store_id, channel, account_id
         )
@@ -5309,6 +5342,9 @@ class HeadlessHubDaemon:
 
     def _maybe_run_damine_2105_winner_mentions(self) -> bool:
         """Server-owned 21:05 KST automatic closing winner-mention scheduler for Damine."""
+        from nnos.hub.services.closing_service import maybe_run_damine_2105_winner_mentions
+
+        return maybe_run_damine_2105_winner_mentions(self)
         with self._lock:
             runtime = self._runtimes.get("damine")
             active_thread = self._damine_mention_thread
@@ -5397,6 +5433,9 @@ class HeadlessHubDaemon:
 
     def _maybe_run_damine_comment_permission(self) -> bool:
         """Server-owned Damine 21:00 close / 21:30 reopen Pre-Arm & Fire scheduler."""
+        from nnos.hub.services.closing_service import maybe_run_damine_comment_permission
+
+        return maybe_run_damine_comment_permission(self)
         from nnos.domain.damine_lockout import damine_band_comment_plan
 
         with self._lock:

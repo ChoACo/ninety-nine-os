@@ -100,7 +100,7 @@ def test_job_execution_and_ingest_auth(tmp_path: Path) -> None:
 
         st = ""
         for _ in range(20):
-            st = client.get(f"/api/v3/jobs/{job_id}").json()["job"]["status"]
+            st = client.get(f"/api/v3/jobs/{job_id}", headers=headers).json()["job"]["status"]
             if st == "completed":
                 break
             time.sleep(0.05)

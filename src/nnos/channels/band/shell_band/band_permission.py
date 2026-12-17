@@ -360,6 +360,13 @@ def set_band_comment_permission(
                 }
             finally:
                 try:
+                    from nnos.transports.chrome_guard import unblock_heavy_resources
+
+                    if "page" in locals():
+                        unblock_heavy_resources(page)
+                except Exception:
+                    pass
+                try:
                     browser.close()
                 except Exception:
                     pass

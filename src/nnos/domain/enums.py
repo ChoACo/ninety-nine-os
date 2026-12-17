@@ -38,6 +38,8 @@ class ChannelCode(StrEnum):
     CHARAN = "charan"
     JOONGNA = "joongna"
     STOREFRONT = "storefront"
+    OFFLINE = "offline"
+    OTHER = "other"
 
 
 class ListingStatus(StrEnum):

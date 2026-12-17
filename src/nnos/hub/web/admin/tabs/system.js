@@ -3,7 +3,7 @@
  */
 import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { client, state, storeLabel } from "../core/context.js?v=304";
-import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=305";
+import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=306";
 
 function renderSkeletonTile(label, msg = "불러오는 중...") {
   return `

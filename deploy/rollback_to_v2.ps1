@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     긴급 10초 롤백 스크립트 (v3 중지 -> 기존 v2.5 Headless Hub 재기동)
 .EXAMPLE
@@ -7,12 +7,14 @@
 [CmdletBinding()]
 param(
     [string]$LegacyRepo = "D:\OS\ninety-nine-os",
-    [int]$LivePort = 8799
+    [int]$LivePort = 8799,
+    [string]$TaskName = "NinetyNineOS_v3_24x7_Hub"
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "[ROLLBACK] $LivePort 포트 v3 서버 중지 중..." -ForegroundColor Yellow
+Write-Host "[ROLLBACK] 예약 작업($TaskName) 및 $LivePort 포트 v3 서버 중지 중..." -ForegroundColor Yellow
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 $listeners = Get-NetTCPConnection -LocalPort $LivePort -State Listen -ErrorAction SilentlyContinue
 foreach ($conn in $listeners) {
     Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue

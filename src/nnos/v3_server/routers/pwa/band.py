@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import (
     call_daemon,
     publish_cache_refresh,
     require_daemon,
 )
-from nnos.v3_server.security import verify_admin_token, verify_any_token
+from nnos.v3_server.security import require_store_access, verify_admin_token, verify_any_token
 
 router = APIRouter()
 
@@ -82,12 +83,14 @@ def pwa_band_scan_start(
     return res
 
 
-@router.post("/api/stores/{store_id}/band/permission", dependencies=[Depends(verify_any_token)])
+@router.post("/api/stores/{store_id}/band/permission")
 def pwa_band_permission(
     store_id: str,
     body: dict[str, Any],
     request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     d = require_daemon(request)
     res = dict(
         call_daemon(
@@ -100,15 +103,14 @@ def pwa_band_permission(
     return res
 
 
-@router.get(
-    "/api/stores/{store_id}/band/winner-mention/review-queue",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.get("/api/stores/{store_id}/band/winner-mention/review-queue")
 def pwa_winner_review_queue(
     store_id: str,
     request: Request,
     include_resolved: bool = Query(default=False),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     d = require_daemon(request)
     return dict(
         call_daemon(
@@ -119,16 +121,15 @@ def pwa_winner_review_queue(
     )
 
 
-@router.post(
-    "/api/stores/{store_id}/band/winner-mention/review-queue/{review_id}/resolve",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.post("/api/stores/{store_id}/band/winner-mention/review-queue/{review_id}/resolve")
 def pwa_winner_review_resolve(
     store_id: str,
     review_id: str,
     body: dict[str, Any],
     request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     d = require_daemon(request)
     res = dict(
         call_daemon(

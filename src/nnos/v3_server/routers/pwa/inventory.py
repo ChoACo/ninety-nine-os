@@ -4,12 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_admin_token
 
 router = APIRouter()
+
+
+class SkuEditRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    brand: str | None = Field(default=None, max_length=120)
+    size: str | None = Field(default=None, max_length=60)
+    base_list_price_krw: int | None = Field(default=None, ge=0)
+    sourcing_cost_krw: int | None = Field(default=None, ge=0)
 
 
 @router.post("/api/stores/{store_id}/sales/confirm", dependencies=[Depends(verify_admin_token)])
@@ -51,3 +61,76 @@ def pwa_inventory(
             limit=limit,
         )
     )
+
+
+@router.patch("/api/stores/{store_id}/skus/{sku_id}", dependencies=[Depends(verify_admin_token)])
+@router.post(
+    "/api/stores/{store_id}/skus/{sku_id}/edit",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_edit_sku(
+    store_id: str,
+    sku_id: str,
+    body: SkuEditRequest,
+    request: Request,
+) -> dict[str, Any]:
+    from datetime import datetime, timedelta, timezone
+
+    db_registry = request.app.state.db_registry
+    try:
+        store_db = db_registry.get(store_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    updates: list[str] = []
+    params: list[Any] = []
+    if body.title is not None:
+        updates.append("title = ?")
+        params.append(body.title.strip())
+    if body.brand is not None:
+        updates.append("brand = ?")
+        params.append(body.brand.strip())
+    if body.size is not None:
+        updates.append("size = ?")
+        params.append(body.size.strip() or "Free")
+    if body.base_list_price_krw is not None:
+        updates.append("base_list_price_krw = ?")
+        params.append(int(body.base_list_price_krw))
+    if body.sourcing_cost_krw is not None:
+        updates.append("sourcing_cost_krw = ?")
+        params.append(int(body.sourcing_cost_krw))
+    if not updates:
+        raise HTTPException(status_code=400, detail="수정할 필드가 없습니다.")
+
+    now_iso = datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")
+    updates.extend(["lock_version = lock_version + 1", "updated_at = ?"])
+    params.extend([now_iso, sku_id])
+
+    def _apply(conn: Any) -> dict[str, Any]:
+        cur = conn.execute(
+            f"UPDATE skus SET {', '.join(updates)} WHERE sku_id = ?;",
+            params,
+        )
+        if int(cur.rowcount or 0) == 0:
+            raise KeyError(f"SKU not found: {sku_id}")
+        row = conn.execute(
+            "SELECT sku_id, sku_code, title, brand, size, base_list_price_krw, "
+            "sourcing_cost_krw, state, updated_at FROM skus WHERE sku_id = ?;",
+            (sku_id,),
+        ).fetchone()
+        return dict(row)
+
+    try:
+        updated = store_db.run_write(_apply)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    get_hub_cache().invalidate_store(store_id)
+    bus = getattr(request.app.state, "event_bus", None)
+    if bus is not None and hasattr(bus, "publish"):
+        bus.publish(
+            "ledger_changed",
+            store_id,
+            {"store_id": store_id, "action": "sku_edited", "sku_id": sku_id},
+        )
+    return {"ok": True, "store_id": store_id, "sku": updated}

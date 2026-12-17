@@ -8,9 +8,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from nnos.v3_server.cache import get_hub_cache
+from nnos.v3_server.security import verify_admin_token
 from nnos.v3_server.system import get_system_metrics
 
 router = APIRouter()
@@ -169,8 +170,8 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/api/hub/diagnostics")
-@router.get("/api/v3/diagnostics")
+@router.get("/api/hub/diagnostics", dependencies=[Depends(verify_admin_token)])
+@router.get("/api/v3/diagnostics", dependencies=[Depends(verify_admin_token)])
 def get_diagnostics(
     request: Request,
     refresh: bool = Query(default=False),

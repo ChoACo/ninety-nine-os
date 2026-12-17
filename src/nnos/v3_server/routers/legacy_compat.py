@@ -8,23 +8,30 @@ from fastapi import APIRouter, Depends, Request
 
 from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server import __version__
-from nnos.v3_server.security import verify_any_token
+from nnos.v3_server.security import _TRUSTED_PROXY_HOSTS, verify_any_token
 
 router = APIRouter(tags=["legacy-compat"])
 
 
 def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
-    """Allow direct local/LAN web access; block public Cloudflare web browsers."""
+    """Allow direct local/LAN web access & whitelisted Main PC IPs; prevent header spoofing."""
     import ipaddress
     import os
 
-    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
-    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    raw_host = request.client.host if request.client else ""
+    raw_host = (request.client.host if request.client and request.client.host else "").strip()
+    is_trusted_proxy = raw_host in _TRUSTED_PROXY_HOSTS or not raw_host
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip() if is_trusted_proxy else ""
+    xff = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if is_trusted_proxy
+        else ""
+    )
     client_ip = cf_ip or xff or raw_host
 
     allow_env = os.getenv("NNOS_WEB_ALLOWED_IPS", "")
-    extra_ips = {"112.150.97.68"} | {x.strip() for x in allow_env.split(",") if x.strip()}
+    extra_ips = {"112.150.97.68", "192.168.219.107"} | {
+        x.strip() for x in allow_env.split(",") if x.strip()
+    }
     if client_ip and client_ip in extra_ips:
         return True, client_ip
 
@@ -51,17 +58,12 @@ def compat_access_check(request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/stores")
-def compat_stores(request: Request) -> dict[str, Any]:
+def compat_stores(
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
     settings = request.app.state.settings
     all_ids = list(settings.stores.keys())
-    auth_header = request.headers.get("authorization", "")
-    raw_tok = (
-        auth_header[7:].strip()
-        if auth_header.lower().startswith("bearer ")
-        else request.query_params.get("token", "").strip()
-    )
-    reg = getattr(request.app.state, "token_registry", None)
-    principal = reg.authenticate(raw_tok) if (reg is not None and raw_tok) else None
     visible = list(principal.filter_stores(all_ids)) if principal is not None else all_ids
     details = [
         {
@@ -96,9 +98,11 @@ def compat_whoami(
         return {
             "ok": True,
             "role": "admin",
+            "is_admin": True,
+            "can_access_consolidated": True,
+            "stores": store_ids,
             "auth_required": False,
             "entry_path": "/admin",
-            "stores": store_ids,
         }
     pub = principal.to_public_dict(available_stores=store_ids)
     return {"ok": True, "auth_required": True, **pub}

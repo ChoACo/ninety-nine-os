@@ -416,16 +416,23 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
           pushDevicesList.querySelectorAll(".remove-sub-btn").forEach((btn) => {
             btn.addEventListener("click", async () => {
               const suf = btn.dataset.suffix || "";
-              await client.apiFetch("/api/push/subscriptions/remove", {
-                method: "POST",
-                body: JSON.stringify({ endpoint_id: btn.dataset.id }),
-              });
-              if (localEndpoint && suf && localEndpoint.endsWith(suf)) {
-                localEndpoint = "";
-                if (isCapacitorNative()) nativeDisabledByUser = true;
+              btn.disabled = true;
+              try {
+                await client.apiFetch("/api/push/subscriptions/remove", {
+                  method: "POST",
+                  body: JSON.stringify({ endpoint_id: btn.dataset.id }),
+                });
+                if (localEndpoint && suf && localEndpoint.endsWith(suf)) {
+                  localEndpoint = "";
+                  if (isCapacitorNative()) nativeDisabledByUser = true;
+                }
+                showToast(toastHost, "선택한 기기의 푸시 구독을 해제했습니다.");
+                await refreshPushAndPrefs();
+              } catch (err) {
+                showToast(toastHost, `구독 해제 실패: ${err?.message || err}`, "error");
+              } finally {
+                btn.disabled = false;
               }
-              showToast(toastHost, "선택한 기기의 푸시 구독을 해제했습니다.");
-              await refreshPushAndPrefs();
             });
           });
         }
@@ -556,23 +563,31 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         </div>
       `;
 
-      prefsBox.querySelector("#savePrefsBtn")?.addEventListener("click", async () => {
-        const categories = {};
-        prefsBox.querySelectorAll(".pref-cat-chk").forEach((el) => {
-          categories[el.dataset.key] = Boolean(el.checked);
-        });
-        await client.apiFetch("/api/push/preferences", {
-          method: "POST",
-          body: JSON.stringify({
-            enabled: true,
-            categories,
-            quiet_hours_enabled: Boolean(prefsBox.querySelector("#prefQuietEnabled")?.checked),
-            quiet_start: prefsBox.querySelector("#prefQuietStart")?.value || "23:00",
-            quiet_end: prefsBox.querySelector("#prefQuietEnd")?.value || "08:00",
-            quiet_allow_urgent: Boolean(prefsBox.querySelector("#prefQuietUrgent")?.checked),
-          }),
-        });
-        showToast(toastHost, "알림 설정을 저장했습니다.");
+      prefsBox.querySelector("#savePrefsBtn")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const categories = {};
+          prefsBox.querySelectorAll(".pref-cat-chk").forEach((el) => {
+            categories[el.dataset.key] = Boolean(el.checked);
+          });
+          await client.apiFetch("/api/push/preferences", {
+            method: "POST",
+            body: JSON.stringify({
+              enabled: true,
+              categories,
+              quiet_hours_enabled: Boolean(prefsBox.querySelector("#prefQuietEnabled")?.checked),
+              quiet_start: prefsBox.querySelector("#prefQuietStart")?.value || "23:00",
+              quiet_end: prefsBox.querySelector("#prefQuietEnd")?.value || "08:00",
+              quiet_allow_urgent: Boolean(prefsBox.querySelector("#prefQuietUrgent")?.checked),
+            }),
+          });
+          showToast(toastHost, "알림 설정을 저장했습니다.");
+        } catch (err) {
+          showToast(toastHost, `알림 설정 저장 실패: ${err?.message || err}`, "error");
+        } finally {
+          btn.disabled = false;
+        }
       });
     } catch (err) {
       prefsBox.innerHTML = `<div style="font-size:12px;color:rgb(var(--theme-muted));">알림 설정을 불러오지 못했습니다 (${escapeHtml(err.message)}).</div>`;

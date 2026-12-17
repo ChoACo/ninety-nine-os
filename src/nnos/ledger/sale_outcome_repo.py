@@ -10,12 +10,12 @@ from nnos.domain.entities import generate_id
 from nnos.ledger.connection import LedgerDatabase
 
 SaleChannel = Literal[
-    "BUNJANG", "DIRECT_CHAT", "FRUITS", "BAND", "KARROT", "OTHER"
+    "BUNJANG", "DIRECT_CHAT", "DIRECT", "OFFLINE", "FRUITS", "BAND", "KARROT", "OTHER"
 ]
 SaleSource = Literal["BUNJANG_SYNC", "MANUAL_CONFIRM"]
 
 _SALE_CHANNELS = frozenset(
-    {"BUNJANG", "DIRECT_CHAT", "FRUITS", "BAND", "KARROT", "OTHER"}
+    {"BUNJANG", "DIRECT_CHAT", "DIRECT", "OFFLINE", "FRUITS", "BAND", "KARROT", "OTHER"}
 )
 _SALE_SOURCES = frozenset({"BUNJANG_SYNC", "MANUAL_CONFIRM"})
 

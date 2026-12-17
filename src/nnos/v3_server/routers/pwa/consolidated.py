@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon, serve_media
-from nnos.v3_server.security import verify_any_token
+from nnos.v3_server.security import require_consolidated_access, verify_any_token
 
 router = APIRouter()
 
@@ -19,23 +20,27 @@ class ConsolidatedToggleRequest(BaseModel):
     picked_up: bool = Field(default=True)
 
 
-@router.get("/api/consolidated/buyer-view", dependencies=[Depends(verify_any_token)])
+@router.get("/api/consolidated/buyer-view")
 def pwa_consolidated_buyer_view(
     request: Request,
     period: str = Query(default="7d"),
     date: str = Query(default=""),
     target_date: str = Query(default=""),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_consolidated_access(principal)
     d = require_daemon(request)
     eff_date = date or target_date
     return dict(call_daemon(d.get_consolidated_buyer_view, period=period, target_date=eff_date))
 
 
-@router.post("/api/consolidated/toggle", dependencies=[Depends(verify_any_token)])
+@router.post("/api/consolidated/toggle")
 def pwa_consolidated_toggle(
     body: ConsolidatedToggleRequest,
     request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_consolidated_access(principal)
     d = require_daemon(request)
     return dict(
         call_daemon(

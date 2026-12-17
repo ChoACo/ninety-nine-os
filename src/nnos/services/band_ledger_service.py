@@ -27,6 +27,12 @@ class BandLedgerServiceMixin:
 
     def _assert_not_in_damine_band_lockout(self) -> None:
         """Block non-permission Band tasks during Damine's 20:58~21:00 / 21:28~21:30 window."""
+        from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
+        if is_damine_lockout_window_kst():
+            raise RuntimeError(
+                "다미네 9시/22시 마감 보호 구간에는 모든 스토어의 밴드 작업을 일시 차단합니다."
+            )
         if str(getattr(self, "store_id", "") or "") != "damine":
             return
         from nnos.domain.damine_lockout import (

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from nnos.v3_server.security import verify_admin_token
+from nnos.hub.auth_tokens import AuthPrincipal
+from nnos.v3_server.security import require_store_access, verify_admin_token, verify_any_token
 
 router = APIRouter(prefix="/api/v3", tags=["channels"])
 
@@ -26,7 +27,7 @@ def _get_live_daemon(request: Request) -> Any:
     return bridge.daemon
 
 
-@router.get("/daemon/status")
+@router.get("/daemon/status", dependencies=[Depends(verify_admin_token)])
 def get_daemon_status(request: Request) -> dict[str, Any]:
     return {"ok": True, "daemon": request.app.state.daemon_bridge.status_snapshot()}
 
@@ -36,7 +37,9 @@ def get_band_overview(
     store_id: str,
     request: Request,
     limit: int = Query(default=40, ge=1, le=200),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     daemon = _get_live_daemon(request)
     data = daemon.get_band_overview(store_id, limit=limit)
     return {"ok": True, "store_id": store_id, "data": data}
@@ -47,7 +50,9 @@ def get_pickup_sold(
     store_id: str,
     request: Request,
     channel: str = Query(default="band"),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     daemon = _get_live_daemon(request)
     return {
         "ok": True,
@@ -57,7 +62,12 @@ def get_pickup_sold(
 
 
 @router.get("/channels/{store_id}/clockwork")
-def get_clockwork_status(store_id: str, request: Request) -> dict[str, Any]:
+def get_clockwork_status(
+    store_id: str,
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     daemon = _get_live_daemon(request)
     return {"ok": True, "store_id": store_id, "data": daemon.get_clockwork_status(store_id)}
 

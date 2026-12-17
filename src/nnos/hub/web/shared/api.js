@@ -97,7 +97,7 @@ export function createHubClient(surface = "admin") {
             await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));
             continue;
           }
-          const err = new Error(data.error || `HTTP ${resp.status}`);
+          const err = new Error(data.error || data.detail || `HTTP ${resp.status}`);
           err.status = resp.status;
           err.payload = data;
           throw err;
@@ -167,6 +167,29 @@ export function createHubClient(surface = "admin") {
       };
       const eventTypes = [
         "update",
+        "ledger_changed",
+        "pickup_updated",
+        "sale_confirmed",
+        "band_sold_detected",
+        "bunjang_sold_detected",
+        "band_posts_synced",
+        "band_updated",
+        "band_scan_progress",
+        "band_scan_finished",
+        "rotation_publish_progress",
+        "rotation_publish_finished",
+        "band_rotation_progress",
+        "band_rotation_finished",
+        "bunjang_sync_progress",
+        "bunjang_sync_finished",
+        "bunjang_publish_progress",
+        "bunjang_publish_finished",
+        "clockwork_finished",
+        "clockwork_state_changed",
+        "exception_resolved",
+        "sku_synced",
+        "sku_ingested",
+        "media_synced",
         "pickup_updated",
         "sale_confirmed",
         "band_sold_detected",

@@ -138,9 +138,19 @@ def resolve_principal(
     authorization: str | None = Header(default=None),
     token: str | None = Query(default=None),
 ) -> AuthPrincipal | None:
-    """Authenticate Bearer or ?token= via HubTokenRegistry (returns None if auth disabled)."""
+    """Authenticate Bearer or ?token= via HubTokenRegistry (fail-closed on public bind)."""
     reg = getattr(request.app.state, "token_registry", None)
+    settings = getattr(request.app.state, "settings", None)
     if reg is None or not reg.is_auth_required():
+        if (
+            settings is not None
+            and getattr(settings, "env", "test") != "test"
+            and getattr(settings, "host", "127.0.0.1") not in {"127.0.0.1", "localhost", "::1"}
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Fail-closed: NNOS_ADMIN_TOKEN must be configured for non-local bind.",
+            )
         return None
     limiter: AuthRateLimiter = request.app.state.rate_limiter
     client_ip = _extract_client_ip(request)
@@ -179,3 +189,21 @@ def verify_admin_token(
     if principal is not None and not principal.is_admin:
         raise HTTPException(status_code=403, detail="Admin privileges required")
     return principal
+
+
+def require_store_access(store_id: str, principal: AuthPrincipal | None) -> None:
+    """Enforce per-store RBAC when a scoped token principal is active."""
+    if principal is not None and not principal.can_access_store(store_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Store access denied for {store_id}",
+        )
+
+
+def require_consolidated_access(principal: AuthPrincipal | None) -> None:
+    """Enforce cross-store consolidated pickup RBAC."""
+    if principal is not None and not principal.can_access_consolidated:
+        raise HTTPException(
+            status_code=403,
+            detail="Consolidated cross-store access denied",
+        )

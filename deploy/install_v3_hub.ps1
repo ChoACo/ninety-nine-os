@@ -26,7 +26,8 @@ if ($pwshCmd) { $pwshExe = $pwshCmd.Source } else { $pwshExe = "powershell.exe" 
 $action = New-ScheduledTaskAction -Execute $pwshExe `
     -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$launcher`" -V3Repo `"$V3Repo`" -Port $Port" `
     -WorkingDirectory $V3Repo
-$trigger = New-ScheduledTaskTrigger -AtLogOn
+$triggerLogon = New-ScheduledTaskTrigger -AtLogOn
+$triggerBoot = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -35,5 +36,5 @@ $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($triggerLogon, $triggerBoot) -Settings $settings -Force | Out-Null
 Write-Host "[OK] 작업 스케줄러 '$TaskName' 등록 완료 (AtLogOn + crash-backoff 슈퍼바이저)." -ForegroundColor Green

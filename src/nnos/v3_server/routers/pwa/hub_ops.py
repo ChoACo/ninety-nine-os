@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
@@ -118,9 +118,20 @@ def pwa_remote_login_start(body: dict[str, Any], request: Request) -> dict[str, 
     "/api/hub/remote-login/{session_id}/frame",
     dependencies=[Depends(verify_admin_token)],
 )
-def pwa_remote_login_frame(session_id: str, request: Request) -> dict[str, Any]:
+def pwa_remote_login_frame(session_id: str, request: Request) -> Response:
     d = require_daemon(request)
-    return dict(call_daemon(d.capture_remote_login_frame, session_id))
+    res = dict(call_daemon(d.capture_remote_login_frame, session_id))
+    jpeg_bytes = res.get("jpeg")
+    if not isinstance(jpeg_bytes, (bytes, bytearray)) or not jpeg_bytes:
+        raise HTTPException(status_code=502, detail="원격 로그인 프레임 캡처 실패")
+    return Response(
+        content=bytes(jpeg_bytes),
+        media_type="image/jpeg",
+        headers={
+            "X-Page-Url": str(res.get("url") or ""),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.post(
@@ -133,12 +144,18 @@ def pwa_remote_login_input(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
+    raw_payload = body.get("payload")
+    payload = (
+        dict(raw_payload)
+        if isinstance(raw_payload, dict)
+        else {k: v for k, v in body.items() if k != "action"}
+    )
     return dict(
         call_daemon(
             d.dispatch_remote_login_input,
             session_id,
             str(body.get("action") or ""),
-            body.get("payload"),
+            payload,
         )
     )
 

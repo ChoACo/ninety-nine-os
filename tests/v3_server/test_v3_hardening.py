@@ -42,14 +42,14 @@ def test_backup_mirror_notifications_and_diagnostics(tmp_path: Path) -> None:
         assert Path(body["stores"]["ninety_nine"]["mirrored_path"]).is_file()
         assert Path(body["stores"]["damine"]["mirrored_path"]).is_file()
 
-        noti = client.get("/api/v3/notifications").json()
+        noti = client.get("/api/v3/notifications", headers=headers).json()
         assert noti["unread_count"] >= 1
         assert noti["items"][0]["category"] == "backup"
 
         marked = client.post("/api/v3/notifications/read", json={}, headers=headers).json()
         assert marked["unread_count"] == 0
 
-        diag = client.get("/api/v3/diagnostics").json()
+        diag = client.get("/api/v3/diagnostics", headers=headers).json()
         assert diag["ok"] is True
         assert diag["scheduler"]["running"] is True
 

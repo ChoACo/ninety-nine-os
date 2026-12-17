@@ -14,6 +14,8 @@ from nnos.ledger.dashboard_telemetry_repo import (
     DailyPlatformSalesRow,
     PlatformStatusSnapshot,
     read_daily_platform_sales,
+    read_karrot_month_sales,
+    read_offline_month_sales,
     read_ops_health_summary,
     read_other_channel_month_sales,
     read_platform_status_snapshots,
@@ -171,6 +173,10 @@ class MissionControlLedgerData:
     daily_platform_sales: tuple[DailyPlatformSalesRow, ...]
     other_month_sold_count: int
     other_month_revenue_krw: int
+    karrot_month_sold_count: int
+    karrot_month_revenue_krw: int
+    offline_month_sold_count: int
+    offline_month_revenue_krw: int
     ops_need_hide_count: int
     ops_grace_7d_ready_count: int
     ops_double_sale_warning_count: int
@@ -286,6 +292,12 @@ class MissionControlReadRepository:
             other_month_cnt, other_month_rev = read_other_channel_month_sales(
                 conn, captured_at.date().isoformat()
             )
+            karrot_month_cnt, karrot_month_rev = read_karrot_month_sales(
+                conn, captured_at.date().isoformat()
+            )
+            offline_month_cnt, offline_month_rev = read_offline_month_sales(
+                conn, captured_at.date().isoformat()
+            )
             ops_health = read_ops_health_summary(
                 conn, captured_at.date().isoformat()
             )
@@ -311,6 +323,10 @@ class MissionControlReadRepository:
             daily_platform_sales=daily_platform_sales,
             other_month_sold_count=other_month_cnt,
             other_month_revenue_krw=other_month_rev,
+            karrot_month_sold_count=karrot_month_cnt,
+            karrot_month_revenue_krw=karrot_month_rev,
+            offline_month_sold_count=offline_month_cnt,
+            offline_month_revenue_krw=offline_month_rev,
             ops_need_hide_count=ops_health["need_hide_count"],
             ops_grace_7d_ready_count=ops_health["grace_7d_ready_count"],
             ops_double_sale_warning_count=ops_health["double_sale_warning_count"],

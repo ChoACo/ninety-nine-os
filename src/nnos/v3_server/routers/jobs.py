@@ -7,8 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from nnos.v3_server.job_queue import PRIORITY_NORMAL, is_damine_lockout_window
-from nnos.v3_server.security import verify_admin_token
+from nnos.v3_server.job_queue import PRIORITY_HIGH, PRIORITY_NORMAL, is_damine_lockout_window
+from nnos.v3_server.security import verify_admin_token, verify_any_token
 
 router = APIRouter(prefix="/api/v3/jobs", tags=["jobs"])
 
@@ -20,7 +20,7 @@ class EnqueueJobRequest(BaseModel):
     priority: int = Field(default=PRIORITY_NORMAL, ge=0, le=100)
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(verify_any_token)])
 def list_jobs(request: Request, limit: int = 30) -> dict[str, Any]:
     jq = request.app.state.job_queue
     return {
@@ -38,14 +38,14 @@ def enqueue_job(body: EnqueueJobRequest, request: Request) -> dict[str, Any]:
             store_id=body.store_id,
             job_type=body.job_type,
             payload=body.payload,
-            priority=body.priority,
+            priority=max(PRIORITY_HIGH, int(body.priority)),
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=423, detail=str(exc)) from exc
     return {"ok": True, "job": rec.to_dict()}
 
 
-@router.get("/{job_id}")
+@router.get("/{job_id}", dependencies=[Depends(verify_any_token)])
 def get_job(job_id: str, request: Request) -> dict[str, Any]:
     rec = request.app.state.job_queue.get(job_id)
     if rec is None:

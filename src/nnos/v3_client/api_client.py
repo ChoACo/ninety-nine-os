@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -45,18 +46,50 @@ class ServerApiClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        content: bytes | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         req_timeout = timeout_sec if timeout_sec is not None else self._settings.timeout_sec
-        resp = self._client.request(
-            method,
-            path,
-            params=params,
-            json=json_body,
-            timeout=req_timeout,
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                resp = self._client.request(
+                    method,
+                    path,
+                    params=params,
+                    json=json_body,
+                    content=content,
+                    timeout=req_timeout,
+                )
+                if resp.status_code in {502, 503, 504} and attempt < 2:
+                    time.sleep(0.3 * (2**attempt))
+                    continue
+                resp.raise_for_status()
+                return dict(resp.json())
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.3 * (2**attempt))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def upload_media_bytes(
+        self,
+        store_id: str,
+        *,
+        sha256: str,
+        filename: str,
+        data: bytes,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v3/ingest/media",
+            params={"store_id": store_id, "sha256": sha256, "filename": filename},
+            content=data,
+            timeout_sec=max(float(self._settings.timeout_sec), 30.0),
         )
-        resp.raise_for_status()
-        return dict(resp.json())
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/api/v3/health")

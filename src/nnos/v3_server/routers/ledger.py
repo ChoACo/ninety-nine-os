@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from nnos.hub.auth_tokens import AuthPrincipal
+from nnos.v3_server.security import require_store_access, verify_any_token
 
 router = APIRouter(prefix="/api/v3/stores/{store_id}", tags=["ledger"])
 
@@ -17,7 +20,9 @@ def list_skus(
     state: str = Query(default="", max_length=32),
     limit: int = Query(default=30, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     db_registry = request.app.state.db_registry
     try:
         store_db = db_registry.get(store_id)
@@ -70,7 +75,13 @@ def list_skus(
 
 
 @router.get("/skus/{sku_code}")
-def get_sku_detail(store_id: str, sku_code: str, request: Request) -> dict[str, Any]:
+def get_sku_detail(
+    store_id: str,
+    sku_code: str,
+    request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     db_registry = request.app.state.db_registry
     try:
         store_db = db_registry.get(store_id)

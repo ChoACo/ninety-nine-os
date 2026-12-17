@@ -387,44 +387,57 @@ class BulkUploadMixin(ProshopCommonMixin):
                 chunk_mb,
             )
             popup = self._get_or_open_popup(page)
+            attached_popup_handler = False
             if dialog_handler is not None and hasattr(popup, "on"):
                 popup.on("dialog", dialog_handler)
-            file_list = [str(path) for path in chunk]
-            file_input = popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR)
+                attached_popup_handler = True
             try:
-                file_input.set_input_files(file_list, timeout=set_files_timeout_ms)
-            except TypeError:
-                # Test doubles may not accept timeout keyword
-                file_input.set_input_files(file_list)
-            except Exception:
-                fallback_input = popup.locator('input[type="file"][multiple]').first
-                fallback_input.set_input_files(file_list, timeout=set_files_timeout_ms)
-            deadline = time.monotonic() + self._image_upload_timeout_ms / 1000
-            completed = False
-            close_button = popup.get_by_role("button", name=IMAGE_UPLOAD_CLOSE_LABEL, exact=True)
-            while time.monotonic() < deadline and not popup.is_closed():
-                body_text = str(popup.locator("body").inner_text())
-                progress = re.search(r"(\d+)\s*/\s*(\d+)\s*장", body_text)
-                all_images_done = bool(
-                    progress
-                    and int(progress.group(1)) == int(progress.group(2))
-                    and int(progress.group(2)) == len(chunk)
+                file_list = [str(path) for path in chunk]
+                file_input = popup.locator(IMAGE_UPLOAD_INPUT_SELECTOR)
+                try:
+                    file_input.set_input_files(file_list, timeout=set_files_timeout_ms)
+                except TypeError:
+                    # Test doubles may not accept timeout keyword
+                    file_input.set_input_files(file_list)
+                except Exception:
+                    fallback_input = popup.locator('input[type="file"][multiple]').first
+                    fallback_input.set_input_files(file_list, timeout=set_files_timeout_ms)
+                deadline = time.monotonic() + self._image_upload_timeout_ms / 1000
+                completed = False
+                close_button = popup.get_by_role(
+                    "button",
+                    name=IMAGE_UPLOAD_CLOSE_LABEL,
+                    exact=True,
                 )
-                if (
-                    IMAGE_UPLOAD_COMPLETE_LABEL in body_text or all_images_done
-                ) and close_button.count() == 1:
-                    close_button.click()
-                    completed = True
-                    break
-                popup.wait_for_timeout(self._poll_interval_ms)
-            while completed and not popup.is_closed() and time.monotonic() < deadline:
-                popup.wait_for_timeout(self._poll_interval_ms)
-            if not popup.is_closed():
-                raise TimeoutError(
-                    "이미지 통합 업로드 완료 화면에서 실제 닫기 버튼을 확인하지 못했거나 "
-                    "팝업이 닫히지 않았습니다. "
-                    "업로드 상태를 확인하고 다시 시도하세요."
-                )
+                while time.monotonic() < deadline and not popup.is_closed():
+                    body_text = str(popup.locator("body").inner_text())
+                    progress = re.search(r"(\d+)\s*/\s*(\d+)\s*장", body_text)
+                    all_images_done = bool(
+                        progress
+                        and int(progress.group(1)) == int(progress.group(2))
+                        and int(progress.group(2)) == len(chunk)
+                    )
+                    if (
+                        IMAGE_UPLOAD_COMPLETE_LABEL in body_text or all_images_done
+                    ) and close_button.count() == 1:
+                        close_button.click()
+                        completed = True
+                        break
+                    popup.wait_for_timeout(self._poll_interval_ms)
+                while completed and not popup.is_closed() and time.monotonic() < deadline:
+                    popup.wait_for_timeout(self._poll_interval_ms)
+                if not popup.is_closed():
+                    raise TimeoutError(
+                        "이미지 통합 업로드 완료 화면에서 실제 닫기 버튼을 확인하지 못했거나 "
+                        "팝업이 닫히지 않았습니다. "
+                        "업로드 상태를 확인하고 다시 시도하세요."
+                    )
+            finally:
+                if attached_popup_handler and hasattr(popup, "remove_listener"):
+                    try:
+                        popup.remove_listener("dialog", dialog_handler)
+                    except Exception:
+                        pass
 
     @staticmethod
     def _failed_outcome(detail: str, *, reconcile: bool, forensic: Any = None) -> PublishOutcome:

@@ -45,7 +45,7 @@ def mark_push_history_read(
     return {"ok": True, "unread_count": 0}
 
 
-@router.get("/api/v3/notifications")
+@router.get("/api/v3/notifications", dependencies=[Depends(verify_any_token)])
 def get_notification_history(
     request: Request,
     limit: int = Query(default=40, ge=1, le=200),

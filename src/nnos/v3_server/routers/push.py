@@ -108,10 +108,11 @@ def unsubscribe_push(
 @router.get("/subscriptions")
 def list_push_subscriptions(
     request: Request,
-    principal: Annotated[AuthPrincipal | None, Depends(verify_admin_token)] = None,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
     mgr = _get_push(request)
-    return dict(mgr.list_subscriptions(principal))
+    is_admin = bool(getattr(principal, "is_admin", False))
+    return dict(mgr.list_subscriptions(principal, include_all=is_admin))
 
 
 @router.post("/test")
@@ -138,12 +139,19 @@ def send_custom_push(
     mgr = _get_push(request)
     store = getattr(request.app.state, "notifications", None)
     if store is not None:
-        store.add(
+        store.record(
+            level="urgent" if body.urgent else "info",
+            category="custom_push",
             title=body.title,
-            body=body.body,
-            severity="info",
+            message=body.body,
             store_id="global",
-            event_type="custom_push",
+        )
+    bus = getattr(request.app.state, "event_bus", None)
+    if bus is not None:
+        bus.publish(
+            "custom_alert",
+            "global",
+            {"title": body.title, "body": body.body, "urgent": bool(body.urgent)},
         )
     if hasattr(mgr, "send_custom_push"):
         caller_id = str(getattr(principal, "token_id", "") or "")
@@ -202,7 +210,7 @@ def remove_push_subscription(
 @router.post("/subscriptions/clear-all")
 def clear_all_push_subscriptions(
     request: Request,
-    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_admin_token)] = None,
 ) -> dict[str, Any]:
     mgr = _get_push(request)
     if hasattr(mgr, "clear_all_subscriptions"):

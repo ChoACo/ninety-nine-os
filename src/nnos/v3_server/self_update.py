@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import _thread
 import logging
 import os
+import re
+import signal
 import subprocess
 import sys
 import threading
@@ -69,23 +72,38 @@ def _verify_v3_imports(repo: Path) -> tuple[bool, str]:
     return False, detail[-400:]
 
 
+def _graceful_self_exit() -> None:
+    """Trigger FastAPI/uvicorn lifespan shutdown cleanly before hard-exit fallback."""
+    fallback = threading.Timer(8.0, lambda: os._exit(42))
+    fallback.daemon = True
+    fallback.start()
+    try:
+        _thread.interrupt_main(signal.SIGINT)
+    except Exception:
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+        except Exception:
+            os._exit(42)
+
+
 def _schedule_detached_restart(repo: Path, port: int) -> None:
-    """Exit self cleanly after 1s and relaunch via Task Scheduler."""
+    """Exit self cleanly after 1s; supervisor restarts immediately or Task Scheduler relaunches."""
     del port
-    cmd_line = f"timeout /t 3 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+    if os.getenv("NNOS_SUPERVISOR_MANAGED", "").strip() != "1":
+        cmd_line = f"timeout /t 9 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        subprocess.Popen(
+            ["cmd.exe", "/c", cmd_line],
+            cwd=str(repo),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
         )
-    subprocess.Popen(
-        ["cmd.exe", "/c", cmd_line],
-        cwd=str(repo),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
-    )
-    timer = threading.Timer(1.0, lambda: os._exit(1))
+    timer = threading.Timer(1.0, _graceful_self_exit)
     timer.daemon = True
     timer.start()
 
@@ -98,12 +116,30 @@ def run_v3_self_update(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Pull latest v3 code, verify imports (auto-rollback on error), and restart."""
+    clean_branch = str(branch or "v3").strip()
+    if not clean_branch or clean_branch.startswith("-") or not re.fullmatch(
+        r"[A-Za-z0-9._/-]{1,64}", clean_branch
+    ):
+        return {
+            "ok": False,
+            "updated": False,
+            "error": f"허용되지 않는 브랜치 이름입니다: {branch!r}",
+        }
+    if not force_restart:
+        from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
+        if is_damine_lockout_window_kst():
+            return {
+                "ok": False,
+                "updated": False,
+                "error": "다미네 9시/22시 마감 보호 구간에는 자동 업데이트 재기동을 차단합니다.",
+            }
     repo = _repo_root()
     if dry_run:
         return {
             "ok": True,
             "dry_run": True,
-            "branch": branch,
+            "branch": clean_branch,
             "updated": False,
             "restarting": False,
             "message": "dry_run 모드: 실제 git pull 및 재기동을 건너뛰었습니다.",
@@ -112,7 +148,7 @@ def run_v3_self_update(
     with _UPDATE_LOCK:
         _clear_stale_git_index_lock(repo)
         before = _git_head(repo)
-        fetch = _run(["git", "fetch", "origin", branch], cwd=repo, timeout=45.0)
+        fetch = _run(["git", "fetch", "origin", clean_branch], cwd=repo, timeout=45.0)
         if fetch.returncode != 0:
             return {
                 "ok": False,
@@ -121,51 +157,53 @@ def run_v3_self_update(
                 "error": (fetch.stderr or fetch.stdout).strip()[-400:],
             }
 
-        pull = _run(["git", "pull", "--ff-only", "origin", branch], cwd=repo, timeout=45.0)
-    if pull.returncode != 0:
-        return {
-            "ok": False,
-            "updated": False,
-            "before": before[:7],
-            "error": (pull.stderr or pull.stdout).strip()[-400:],
-        }
+        pull = _run(
+            ["git", "pull", "--ff-only", "origin", clean_branch], cwd=repo, timeout=45.0
+        )
+        if pull.returncode != 0:
+            return {
+                "ok": False,
+                "updated": False,
+                "before": before[:7],
+                "error": (pull.stderr or pull.stdout).strip()[-400:],
+            }
 
-    after = _git_head(repo)
-    changed = bool(before and after and before != after)
-    if not changed and not force_restart:
+        after = _git_head(repo)
+        changed = bool(before and after and before != after)
+        if not changed and not force_restart:
+            return {
+                "ok": True,
+                "updated": False,
+                "restarting": False,
+                "before": before[:7],
+                "after": after[:7],
+                "message": "이미 최신 v3 커밋입니다.",
+            }
+
+        ok_imp, imp_msg = _verify_v3_imports(repo)
+        if not ok_imp:
+            if changed and before:
+                _run(["git", "reset", "--hard", before], cwd=repo, timeout=20.0)
+            return {
+                "ok": False,
+                "updated": False,
+                "rolled_back": changed,
+                "before": before[:7],
+                "after": after[:7],
+                "error": f"임포트 검증 실패로 자동 롤백됨: {imp_msg}",
+            }
+
+        logger.info(
+            "Self-update verified (%s -> %s). Exiting in 1s for Task Scheduler relaunch.",
+            before[:7],
+            after[:7],
+        )
+        _schedule_detached_restart(repo, port=port)
         return {
             "ok": True,
-            "updated": False,
-            "restarting": False,
+            "updated": changed,
+            "restarting": True,
             "before": before[:7],
             "after": after[:7],
-            "message": "이미 최신 v3 커밋입니다.",
+            "message": "업데이트 검증 완료. 잠시 후 v3 서버가 자동 재기동됩니다.",
         }
-
-    ok_imp, imp_msg = _verify_v3_imports(repo)
-    if not ok_imp:
-        if changed and before:
-            _run(["git", "reset", "--hard", before], cwd=repo, timeout=20.0)
-        return {
-            "ok": False,
-            "updated": False,
-            "rolled_back": changed,
-            "before": before[:7],
-            "after": after[:7],
-            "error": f"임포트 검증 실패로 자동 롤백됨: {imp_msg}",
-        }
-
-    logger.info(
-        "Self-update verified (%s -> %s). Exiting in 1s for Task Scheduler relaunch.",
-        before[:7],
-        after[:7],
-    )
-    _schedule_detached_restart(repo, port=port)
-    return {
-        "ok": True,
-        "updated": changed,
-        "restarting": True,
-        "before": before[:7],
-        "after": after[:7],
-        "message": "업데이트 검증 완료. 3초 후 v3 서버가 자동 재기동됩니다.",
-    }

@@ -165,7 +165,7 @@
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
       return data;
     }
 

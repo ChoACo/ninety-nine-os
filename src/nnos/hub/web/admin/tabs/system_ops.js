@@ -9,14 +9,26 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
   document.getElementById("createTokForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const label = document.getElementById("tokLabel").value.trim();
+    if (!label) {
+      showToast(toastHost, "토큰 이름을 입력하세요.", "error");
+      return;
+    }
     const store_scope = document.getElementById("tokScope").value;
-    await client.apiFetch("/api/hub/tokens", {
-      method: "POST",
-      body: JSON.stringify({ label, role: "pickup", store_scope }),
-    });
-    showToast(toastHost, "새 매장 픽업 토큰이 발급되었습니다.", { kind: "success" });
-    client.invalidateCache("/api/hub/tokens");
-    void renderSystemView();
+    const submitBtn = e.currentTarget?.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await client.apiFetch("/api/hub/tokens", {
+        method: "POST",
+        body: JSON.stringify({ label, role: "pickup", store_scope }),
+      });
+      showToast(toastHost, "새 매장 픽업 토큰이 발급되었습니다.", { kind: "success" });
+      client.invalidateCache("/api/hub/tokens");
+      void renderSystemView();
+    } catch (err) {
+      showToast(toastHost, `토큰 발급 실패: ${err?.message || err}`, "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   document.getElementById("openApkQrBtn")?.addEventListener("click", () => {
@@ -46,25 +58,38 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
 
   host.querySelectorAll(".rot-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/rotate`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      showToast(toastHost, "토큰이 재발급되었습니다.", { kind: "success" });
-      client.invalidateCache("/api/hub/tokens");
-      void renderSystemView();
+      btn.disabled = true;
+      try {
+        await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/rotate`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        showToast(toastHost, "토큰이 재발급되었습니다.", { kind: "success" });
+        client.invalidateCache("/api/hub/tokens");
+        void renderSystemView();
+      } catch (err) {
+        showToast(toastHost, `토큰 재발급 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
+      }
     });
   });
 
   host.querySelectorAll(".rev-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/revoke`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      showToast(toastHost, "토큰이 즉시 폐기되었습니다.", { kind: "warning" });
-      client.invalidateCache("/api/hub/tokens");
-      void renderSystemView();
+      if (!window.confirm("이 픽업 토큰을 즉시 폐기하시겠습니까?")) return;
+      btn.disabled = true;
+      try {
+        await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/revoke`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        showToast(toastHost, "토큰이 즉시 폐기되었습니다.", { kind: "warning" });
+        client.invalidateCache("/api/hub/tokens");
+        void renderSystemView();
+      } catch (err) {
+        showToast(toastHost, `토큰 폐기 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
+      }
     });
   });
 }

@@ -27,13 +27,13 @@ import {
   updateLiveBandJob,
   updateLiveRotJob,
   updateMobileNavIndicators,
-} from "./core/live_ops.js?v=304";
+} from "./core/live_ops.js?v=306";
 import "./core/qr_modal.js?v=304";
-import { renderControlView } from "./tabs/control.js?v=304";
-import { renderInventoryView } from "./tabs/inventory.js?v=307";
-import { renderBandView } from "./tabs/band.js?v=305";
-import { renderRotationView } from "./tabs/rotation.js?v=305";
-import { renderSystemView } from "./tabs/system.js?v=305";
+import { renderControlView } from "./tabs/control.js?v=306";
+import { renderInventoryView } from "./tabs/inventory.js?v=308";
+import { renderBandView } from "./tabs/band.js?v=307";
+import { renderRotationView } from "./tabs/rotation.js?v=306";
+import { renderSystemView } from "./tabs/system.js?v=306";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores

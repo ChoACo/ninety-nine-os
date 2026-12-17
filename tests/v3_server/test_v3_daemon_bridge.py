@@ -65,10 +65,14 @@ def _make_settings(tmp_path: Path, *, dry_run: bool = False) -> ServerSettings:
 
 def test_detached_daemon_returns_503(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path, dry_run=True))
+    headers = {"Authorization": "Bearer tok-4"}
     with TestClient(app) as client:
-        st = client.get("/api/v3/daemon/status").json()
+        st = client.get("/api/v3/daemon/status", headers=headers).json()
         assert st["daemon"]["attached"] is False
-        assert client.get("/api/v3/channels/damine/band/overview").status_code == 503
+        assert (
+            client.get("/api/v3/channels/damine/band/overview", headers=headers).status_code
+            == 503
+        )
 
 
 def test_attached_daemon_channels_and_job_delegation(tmp_path: Path) -> None:
@@ -76,11 +80,11 @@ def test_attached_daemon_channels_and_job_delegation(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path, dry_run=False), daemon=fake)
     headers = {"Authorization": "Bearer tok-4"}
     with TestClient(app) as client:
-        st = client.get("/api/v3/daemon/status").json()
+        st = client.get("/api/v3/daemon/status", headers=headers).json()
         assert st["daemon"]["attached"] is True
         assert st["daemon"]["loop_running"] is True
 
-        ov = client.get("/api/v3/channels/damine/band/overview?limit=15").json()
+        ov = client.get("/api/v3/channels/damine/band/overview?limit=15", headers=headers).json()
         assert ov["data"]["posts"] == 12
 
         p_res = client.post(
@@ -98,7 +102,7 @@ def test_attached_daemon_channels_and_job_delegation(tmp_path: Path) -> None:
         )
         job_id = job_res.json()["job"]["job_id"]
         for _ in range(20):
-            cur = client.get(f"/api/v3/jobs/{job_id}").json()["job"]
+            cur = client.get(f"/api/v3/jobs/{job_id}", headers=headers).json()["job"]
             if cur["status"] == "completed":
                 break
             time.sleep(0.05)

@@ -9,13 +9,21 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from nnos.domain.damine_lockout import is_damine_lockout_window_kst
+
 log = logging.getLogger("nnos.v3_server.system.reboot")
 _KST = timezone(timedelta(hours=9))
 
 
 def is_damine_reboot_lockout(now_kst: datetime | None = None) -> bool:
-    """Protect Damine 20:55~21:35 and 21:55~22:05 KST closing/reopening windows."""
+    """Protect Damine 20:55~21:35 & 21:55~22:05 KST windows and canonical close lockouts."""
     dt = now_kst or datetime.now(_KST)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_KST)
+    else:
+        dt = dt.astimezone(_KST)
+    if is_damine_lockout_window_kst(dt):
+        return True
     mins = dt.hour * 60 + dt.minute
     return ((20 * 60 + 55) <= mins <= (21 * 60 + 35)) or (
         (21 * 60 + 55) <= mins <= (22 * 60 + 5)

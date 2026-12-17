@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import random
 import sqlite3
-import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
+from nnos.ledger.connection import get_shared_sqlite_write_lock
 from nnos.v3_server.config import StoreConfig
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
@@ -19,7 +23,7 @@ class StoreDatabase:
 
     def __init__(self, store: StoreConfig) -> None:
         self.store = store
-        self._write_lock = threading.RLock()
+        self._write_lock = get_shared_sqlite_write_lock(self.db_path)
 
     @property
     def db_path(self) -> Path:
@@ -41,7 +45,11 @@ class StoreDatabase:
                 conn.execute("PRAGMA query_only = ON;")
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=15.0,
+                isolation_level=None,
+            )
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA busy_timeout = 15000;")
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -59,18 +67,38 @@ class StoreDatabase:
             conn.close()
 
     def run_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
-        """Execute a transactional write under the per-store single-writer lock."""
+        """Execute a transactional write under the shared per-path single-writer lock."""
         with self._write_lock:
-            conn = self._connect(readonly=False)
-            try:
-                result = fn(conn)
-                conn.commit()
-                return result
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
+            max_attempts = 6
+            for attempt in range(max_attempts):
+                conn = self._connect(readonly=False)
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    result = fn(conn)
+                    if conn.in_transaction:
+                        conn.execute("COMMIT;")
+                    return result
+                except sqlite3.OperationalError as exc:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
+                        time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.04))
+                        continue
+                    raise
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+            raise RuntimeError("Unreachable write retry exit")
 
     def snapshot_health(self) -> dict[str, Any]:
         """Return lightweight DB metrics without mutating the database."""

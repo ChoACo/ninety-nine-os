@@ -4,7 +4,7 @@
 import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
 import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=304";
-import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=304";
+import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=306";
 
 export function openBandDetailSheet(p, { onResolved } = {}) {
   if (!p) return;
@@ -114,6 +114,17 @@ export async function renderBandView(signal) {
   const sid = encodeURIComponent(state.activeStore);
   const url = `/api/stores/${sid}/band/overview`;
   const data = await client.apiFetchCached(url, signal ? { signal } : {});
+  if (String(data?.status || "").toLowerCase() === "warming") {
+    client.invalidateCache?.(url);
+    if (host && !host.dataset.bandReadyOnce) {
+      host.innerHTML = `<div class="card"><div class="card-title"><span>네이버밴드 현황</span></div><div style="padding:18px;font-size:12px;color:rgb(var(--theme-muted));">밴드 데이터를 예열 중입니다. 잠시 후 자동 갱신됩니다...</div></div>`;
+    }
+    window.setTimeout(() => {
+      if (state.activeTab === "band" && !document.hidden) void renderBandView();
+    }, 1200);
+    return;
+  }
+  if (host) host.dataset.bandReadyOnce = "1";
   const accts = data.accounts || [];
   const dm = data.damine_closing || {};
   const counts = data.counts || {};
@@ -271,6 +282,7 @@ export async function renderBandView(signal) {
         openBandDetailSheet(p, { onResolved: refreshBandView });
         return;
       }
+      btn.disabled = true;
       try {
         await client.apiFetch(`/api/stores/${sid}/band/unconfirmed/${encodeURIComponent(String(p.band_pid || ""))}/resolve`, {
           method: "POST",
@@ -284,6 +296,7 @@ export async function renderBandView(signal) {
         await refreshBandView();
       } catch (err) {
         showToast(toastHost, `낙찰 확정 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
       }
     });
   });
@@ -292,6 +305,7 @@ export async function renderBandView(signal) {
       e.stopPropagation();
       const p = list[Number(btn.dataset.idx)];
       if (!p) return;
+      btn.disabled = true;
       try {
         await client.apiFetch(`/api/stores/${sid}/band/unconfirmed/${encodeURIComponent(String(p.band_pid || ""))}/resolve`, {
           method: "POST",
@@ -301,10 +315,12 @@ export async function renderBandView(signal) {
         await refreshBandView();
       } catch (err) {
         showToast(toastHost, `취소 실패: ${err?.message || err}`, "error");
+        btn.disabled = false;
       }
     });
   });
-  const triggerScan = async (mode, days) => {
+  const triggerScan = async (mode, days, btn) => {
+    if (btn) btn.disabled = true;
     try {
       client.invalidateCache?.(`/api/stores/${sid}/band/overview`);
       const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
@@ -316,8 +332,10 @@ export async function renderBandView(signal) {
       showToast(toastHost, `밴드 ${days}일 스캔을 시작했습니다.`);
     } catch (err) {
       showToast(toastHost, `밴드 스캔 시작 실패: ${err?.message || err}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
     }
   };
-  document.getElementById("bandScanQuickBtn")?.addEventListener("click", () => void triggerScan("incremental", 3));
-  document.getElementById("bandScanFullBtn")?.addEventListener("click", () => void triggerScan("full", 30));
+  document.getElementById("bandScanQuickBtn")?.addEventListener("click", (e) => void triggerScan("incremental", 3, e.currentTarget));
+  document.getElementById("bandScanFullBtn")?.addEventListener("click", (e) => void triggerScan("full", 30, e.currentTarget));
 }

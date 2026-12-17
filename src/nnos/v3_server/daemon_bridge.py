@@ -128,9 +128,40 @@ class DaemonBridge:
             )
             self._daemon.start()
             logger.info("HeadlessHubDaemon attached and started (%s).", list(runtimes))
+            if self._settings.env != "test" and not self._settings.dry_run:
+                self._spawn_cache_prewarm(list(runtimes.keys()))
         except Exception as exc:
             self._boot_error = str(exc)
             logger.exception("Failed to attach HeadlessHubDaemon: %s", exc)
+
+    def _spawn_cache_prewarm(self, store_ids: list[str]) -> None:
+        import threading
+
+        def _prewarm() -> None:
+            from nnos.v3_server.cache import get_hub_cache
+
+            daemon = self._daemon
+            if daemon is None:
+                return
+            cache = get_hub_cache()
+            for sid in store_ids:
+                try:
+                    cache.get_or_set_swr(
+                        f"mc:{sid}", 5.0, 300.0, lambda s=sid: dict(daemon.get_mission_control(s))
+                    )
+                    cache.get_or_set_swr(
+                        f"live:{sid}", 5.0, 300.0, lambda s=sid: dict(daemon.get_live_ops_status(s))
+                    )
+                    cache.get_or_set_swr(
+                        f"band:{sid}:40",
+                        10.0,
+                        300.0,
+                        lambda s=sid: dict(daemon.get_band_overview(s, limit=40)),
+                    )
+                except Exception as exc:
+                    logger.debug("Cache prewarm skipped for %s: %s", sid, exc)
+
+        threading.Thread(target=_prewarm, name="nnos-cache-prewarm", daemon=True).start()
 
     def stop(self) -> None:
         if self._daemon is not None:
@@ -197,7 +228,11 @@ class DaemonBridge:
         if d is None:
             return {"dry_run": True, "action": "band_scan", "store_id": job.store_id}
         mode = str(job.payload.get("mode", "incremental"))
-        res = dict(d.start_band_scan(job.store_id, mode=mode))
+        days = int(job.payload.get("days", 3) or 3)
+        try:
+            res = dict(d.start_band_scan(job.store_id, mode=mode, days=days))
+        except TypeError:
+            res = dict(d.start_band_scan(job.store_id, mode=mode))
         return self._wait_for_job_completion(
             res, getattr(d, "get_band_scan_status", None), job.store_id
         )

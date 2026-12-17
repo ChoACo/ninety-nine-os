@@ -48,6 +48,21 @@ class LedgerMigrationError(RuntimeError):
     """Raised when schema migration integrity fails."""
 
 
+_PATH_WRITE_LOCKS_GUARD = threading.Lock()
+_PATH_WRITE_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def get_shared_sqlite_write_lock(db_path: str | Path) -> threading.RLock:
+    """Return the process-wide single-writer RLock for a resolved SQLite path."""
+    resolved = Path(db_path).expanduser().resolve(strict=False)
+    with _PATH_WRITE_LOCKS_GUARD:
+        lock = _PATH_WRITE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_WRITE_LOCKS[resolved] = lock
+        return lock
+
+
 class LedgerDatabase:
     """Thread-safe, sleep-resilient SQLite WAL database coordinator."""
 
@@ -62,11 +77,12 @@ class LedgerDatabase:
         self.managed_media_roots: tuple[Path, ...] = ()
         self.managed_hot_media_root: Path | None = None
         self.busy_timeout_ms = max(1_000, int(busy_timeout_ms))
-        self._write_lock = threading.RLock()
+        self._write_lock = get_shared_sqlite_write_lock(self.db_path)
         self._registry_lock = threading.Lock()
         self._local = threading.local()
         self._open_connections: set[sqlite3.Connection] = set()
         self._conn_locks: dict[sqlite3.Connection, threading.RLock] = {}
+        self._conn_threads: dict[sqlite3.Connection, int] = {}
         self._closed = False
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,10 +118,46 @@ class LedgerDatabase:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute(f"PRAGMA cache_size = -{_resolve_sqlite_cache_size_kb()};")
         conn.execute("PRAGMA temp_store = MEMORY;")
+        tid = threading.get_ident()
         with self._registry_lock:
             self._open_connections.add(conn)
             self._conn_locks[conn] = threading.RLock()
+            self._conn_threads[conn] = tid
+        self._prune_dead_thread_connections()
         return conn
+
+    def _prune_dead_thread_connections(self) -> int:
+        """Close SQLite connections owned by threads that have already exited."""
+        alive_ids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        reap: list[tuple[sqlite3.Connection, threading.RLock | None]] = []
+        with self._registry_lock:
+            for c, owner_tid in list(self._conn_threads.items()):
+                if owner_tid not in alive_ids:
+                    reap.append((c, self._conn_locks.get(c)))
+        closed = 0
+        for c, c_lock in reap:
+            acquired = True if c_lock is None else c_lock.acquire(blocking=False)
+            if not acquired:
+                continue
+            try:
+                with self._registry_lock:
+                    self._open_connections.discard(c)
+                    self._conn_locks.pop(c, None)
+                    self._conn_threads.pop(c, None)
+                try:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                try:
+                    c.close()
+                    closed += 1
+                except sqlite3.Error:
+                    pass
+            finally:
+                if c_lock is not None:
+                    c_lock.release()
+        return closed
 
     def _get_thread_connection(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -357,6 +409,7 @@ class LedgerDatabase:
                     for conn in list(self._open_connections)
                 ]
                 self._open_connections.clear()
+                self._conn_threads.clear()
             for conn, conn_lock in entries:
                 acquired = True
                 if conn_lock is not None:

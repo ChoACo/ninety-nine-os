@@ -9,7 +9,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$RepoRoot = "",
     [string]$ServerUrl = "https://os.ninety-nine-vintage.store",
     [string]$Branch = "v3",
     [string]$AdminToken = $env:NNOS_ADMIN_TOKEN,
@@ -21,6 +21,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $RepoRoot = Split-Path -Parent $scriptDir
+}
 
 function Resolve-AdminToken([string]$Root, [string]$TokenArg) {
     if ($TokenArg -and $TokenArg.Trim()) { return $TokenArg.Trim() }

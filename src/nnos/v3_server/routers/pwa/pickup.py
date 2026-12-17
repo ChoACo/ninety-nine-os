@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.ledger.mobile_pickup_repo import record_pickup_cancellation_on_conn
 from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
-from nnos.v3_server.security import verify_any_token
+from nnos.v3_server.security import require_store_access, verify_any_token
 
 router = APIRouter()
 
@@ -29,7 +30,7 @@ class PickupCancelSaleRequest(BaseModel):
     reason: str = Field(default="노쇼/판매불가")
 
 
-@router.get("/api/stores/{store_id}/pickup/sold", dependencies=[Depends(verify_any_token)])
+@router.get("/api/stores/{store_id}/pickup/sold")
 def pwa_pickup_sold(
     store_id: str,
     request: Request,
@@ -37,7 +38,9 @@ def pwa_pickup_sold(
     period: str = Query(default="7d"),
     date: str = Query(default=""),
     target_date: str = Query(default=""),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     d = require_daemon(request)
     eff_date = date or target_date
     return dict(
@@ -51,12 +54,14 @@ def pwa_pickup_sold(
     )
 
 
-@router.post("/api/stores/{store_id}/pickup/toggle", dependencies=[Depends(verify_any_token)])
+@router.post("/api/stores/{store_id}/pickup/toggle")
 def pwa_pickup_toggle(
     store_id: str,
     body: PickupToggleRequest,
     request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     d = require_daemon(request)
     return dict(
         call_daemon(
@@ -103,12 +108,14 @@ def _fallback_cancel_sale_in_db(
     return {"ok": True, "store_id": store_id, **res, "mode": "db_fallback"}
 
 
-@router.post("/api/stores/{store_id}/pickup/cancel-sale", dependencies=[Depends(verify_any_token)])
+@router.post("/api/stores/{store_id}/pickup/cancel-sale")
 def pwa_pickup_cancel_sale(
     store_id: str,
     body: PickupCancelSaleRequest,
     request: Request,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
+    require_store_access(store_id, principal)
     bridge = request.app.state.daemon_bridge
     if bridge.is_attached and hasattr(bridge.daemon, "cancel_pickup_sale"):
         result = dict(

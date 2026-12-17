@@ -436,6 +436,74 @@ def read_other_channel_month_sales(
     return cnt, rev
 
 
+def read_channel_month_sales(
+    conn: sqlite3.Connection,
+    captured_date: str,
+    channel_code: str,
+) -> tuple[int, int]:
+    """Return (count, revenue_krw) for this-month sales of a specific channel_code."""
+    target = str(channel_code or "").strip().upper()
+    if not target:
+        return 0, 0
+    cnt = 0
+    rev = 0
+    try:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(final_sold_price_krw), 0) AS rev
+            FROM sale_outcomes
+            WHERE UPPER(COALESCE(channel_code, '')) = ?
+              AND date(substr(sold_at, 1, 10)) >= date(?, 'start of month');
+            """,
+            (target, captured_date),
+        ).fetchone()
+        if row is not None:
+            cnt += int(row["cnt"] or 0)
+            rev += int(row["rev"] or 0)
+    except sqlite3.OperationalError as exc:
+        logger.debug(
+            "Ignored %s in read_channel_month_sales(%s): %s",
+            type(exc).__name__,
+            target,
+            exc,
+        )
+    try:
+        fb = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(COALESCE(s.final_sold_price, s.base_list_price_krw, 0)), 0) AS rev
+            FROM skus AS s
+            WHERE s.state IN ('SOLD', 'LIQUIDATED')
+              AND UPPER(COALESCE(s.sold_channel, '')) = ?
+              AND date(substr(COALESCE(NULLIF(s.sold_at, ''), s.updated_at), 1, 10))
+                  >= date(?, 'start of month')
+              AND NOT EXISTS (
+                  SELECT 1 FROM sale_outcomes AS so WHERE so.sku_id = s.sku_id
+              );
+            """,
+            (target, captured_date),
+        ).fetchone()
+        if fb is not None:
+            cnt += int(fb["cnt"] or 0)
+            rev += int(fb["rev"] or 0)
+    except sqlite3.OperationalError as exc:
+        logger.debug(
+            "Ignored %s in read_channel_month_sales(skus, %s): %s",
+            type(exc).__name__,
+            target,
+            exc,
+        )
+    return cnt, rev
+
+
+def read_offline_month_sales(
+    conn: sqlite3.Connection,
+    captured_date: str,
+) -> tuple[int, int]:
+    """Return (count, revenue_krw) specifically for this-month Offline (매장) sales."""
+    return read_channel_month_sales(conn, captured_date, "OFFLINE")
+
+
 def read_karrot_month_sales(
     conn: sqlite3.Connection,
     captured_date: str,
@@ -548,6 +616,8 @@ __all__ = [
     "DailyPlatformSalesRow",
     "PlatformStatusSnapshot",
     "read_daily_platform_sales",
+    "read_karrot_month_sales",
+    "read_offline_month_sales",
     "read_ops_health_summary",
     "read_other_channel_month_sales",
     "read_platform_status_snapshots",

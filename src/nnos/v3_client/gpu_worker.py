@@ -41,8 +41,20 @@ def push_analyzed_garment(
     client: ServerApiClient,
     garment: AnalyzedGarmentOutput,
 ) -> dict[str, Any]:
-    """Push finished Main PC GPU analysis result one-way to the Server PC ledger."""
-    media_hashes = hash_media_files(garment.photo_paths)
+    """Push finished Main PC GPU analysis result + raw media one-way to Server PC."""
+    media_hashes: list[str] = []
+    for p in garment.photo_paths:
+        if not p.is_file():
+            continue
+        raw = p.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        media_hashes.append(digest)
+        client.upload_media_bytes(
+            garment.store_id,
+            sha256=digest,
+            filename=p.name,
+            data=raw,
+        )
     return client.upload_analyzed_sku(
         store_id=garment.store_id,
         sku_code=garment.sku_code,
