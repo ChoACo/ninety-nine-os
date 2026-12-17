@@ -697,11 +697,16 @@ class HeadlessHubDaemon:
             "month": now.month,
             "bunjang": asdict(bj),
             "band": asdict(bd),
-            "karrot_channels": {"sold_count": karrot_cnt, "revenue_krw": karrot_rev},
-            "offline_channels": {"sold_count": offline_cnt, "revenue_krw": offline_rev},
-            "other_channels": {
-                "sold_count": max(0, other_cnt - karrot_cnt - offline_cnt),
-                "revenue_krw": max(0, other_rev - karrot_rev - offline_rev),
+            "karrot_channels": {"sold_count": karrot_cnt, "revenue_krw": karrot_rev},
+
+            "offline_channels": {"sold_count": offline_cnt, "revenue_krw": offline_rev},
+
+            "other_channels": {
+
+                "sold_count": max(0, other_cnt - karrot_cnt - offline_cnt),
+
+                "revenue_krw": max(0, other_rev - karrot_rev - offline_rev),
+
             },
             "combined_month_revenue_krw": (
                 bj.sold_30d_revenue_krw + bd.sold_30d_revenue_krw + other_rev
@@ -4856,9 +4861,9 @@ class HeadlessHubDaemon:
                             ):
                                 fb_page = ctx.new_page()
                                 try:
-                                    fb_page.set_default_timeout(15_000)
+                                    fb_page.set_default_timeout(6_000)
                                     fb_page.goto(url, wait_until="domcontentloaded")
-                                    fb_page.wait_for_timeout(700)
+                                    fb_page.wait_for_timeout(500)
                                     fb_live = extract_live_winner_from_scope(
                                         fb_page,
                                         seller_identities=seller_identities,
@@ -4878,19 +4883,26 @@ class HeadlessHubDaemon:
                             if not live.get("has_winner") or live.get("already_posted"):
                                 skipped += 1
                                 slot["skipped"] += 1
-                                details.append(
-                                    {
-                                        "post_url": url,
-                                        "status": "SKIPPED",
-                                        "comment_count": int(live.get("comment_count") or 0),
-                                        "badge_comment_count": badge_cnt,
-                                        "reason": (
-                                            "이미 낙찰 댓글 완료"
-                                            if live.get("already_posted")
-                                            else "유효 입찰 없음"
-                                        ),
-                                    }
-                                )
+                                skip_item: dict[str, Any] = {
+                                    "post_url": url,
+                                    "status": "SKIPPED",
+                                    "comment_count": int(live.get("comment_count") or 0),
+                                    "badge_comment_count": badge_cnt,
+                                    "reason": (
+                                        "이미 낙찰 댓글 완료"
+                                        if live.get("already_posted")
+                                        else "유효 입찰 없음"
+                                    ),
+                                }
+                                if dry_run:
+                                    skip_item["extracted_comments"] = (
+                                        live.get("extracted_comments") or []
+                                    )[:4]
+                                    if live.get("debug_comment_html"):
+                                        skip_item["debug_html"] = str(
+                                            live["debug_comment_html"]
+                                        )[:220]
+                                details.append(skip_item)
                                 continue
 
                             if live.get("needs_review"):

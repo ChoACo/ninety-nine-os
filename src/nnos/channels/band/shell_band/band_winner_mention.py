@@ -432,11 +432,14 @@ def expand_all_card_comments(page: Any, card: Any, *, max_clicks: int = 10) -> i
             for idx in range(toggle.count()):
                 btn = toggle.nth(idx)
                 if btn.is_visible() and btn.is_enabled():
-                    btn.click()
+                    try:
+                        btn.evaluate("el => el.click()")
+                    except Exception:
+                        btn.click(timeout=2000)
                     clicks += 1
                     expanded = True
                     try:
-                        page.wait_for_timeout(650)
+                        page.wait_for_timeout(500)
                     except Exception:
                         pass
                     break
