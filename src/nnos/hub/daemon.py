@@ -4574,32 +4574,38 @@ class HeadlessHubDaemon:
             for (const btn of buttons) {
                 const label = (btn.innerText || '').trim();
                 if (label !== '댓글쓰기' && label !== '표정짓기') continue;
-                let cur = btn.parentElement;
-                for (let depth = 0; cur && depth < 12; depth++) {
-                    const t = (cur.innerText || '');
-                    if (
-                        t.includes('표정짓기')
-                        && t.includes('댓글쓰기')
-                        && t.length < 15000
-                    ) {
-                        const rect = cur.getBoundingClientRect();
-                        if (rect.height >= 120 && rect.width >= 300) {
-                            if (!seen.has(cur)) {
-                                seen.add(cur);
-                                cards.push(cur);
+                let cur = btn.closest('article.cContentsCard._postMainWrap, article.cContentsCard, article, div.cCard');
+                if (!cur) {
+                    cur = btn.parentElement;
+                    for (let depth = 0; cur && depth < 12; depth++) {
+                        const t = (cur.innerText || '');
+                        if (
+                            t.includes('표정짓기')
+                            && t.includes('댓글쓰기')
+                            && t.length < 15000
+                        ) {
+                            const rect = cur.getBoundingClientRect();
+                            if (rect.height >= 120 && rect.width >= 300) {
+                                break;
                             }
-                            break;
                         }
+                        cur = cur.parentElement;
                     }
-                    cur = cur.parentElement;
+                }
+                if (cur && !seen.has(cur)) {
+                    seen.add(cur);
+                    cards.push(cur);
                 }
             }
             return cards.map((card, idx) => {
                 card.setAttribute('data-nnos-batch-idx', String(idx));
                 const link = card.querySelector('a[href*="/post/"]');
+                const cntBtn = card.querySelector('button.comment._commentCountBtn span.count, button.comment._commentCountBtn');
+                const cntMatch = cntBtn ? (cntBtn.textContent || '').match(/(\d+)/) : null;
                 return {
                     idx,
                     url: link && link.href ? link.href : '',
+                    comment_badge_count: cntMatch ? parseInt(cntMatch[1], 10) : 0,
                     text: (card.innerText || '')
                         .replace(/\s+/g, ' ').trim().slice(0, 600),
                 };
@@ -4841,6 +4847,34 @@ class HeadlessHubDaemon:
                                 allow_seller_bids=False,
                                 starting_price_krw=start_price,
                             )
+                            used_post_fallback = False
+                            badge_cnt = int(meta.get("comment_badge_count") or 0)
+                            if (
+                                url
+                                and badge_cnt > 0
+                                and int(live.get("comment_count") or 0) == 0
+                            ):
+                                fb_page = ctx.new_page()
+                                try:
+                                    fb_page.set_default_timeout(15_000)
+                                    fb_page.goto(url, wait_until="domcontentloaded")
+                                    fb_page.wait_for_timeout(700)
+                                    fb_live = extract_live_winner_from_scope(
+                                        fb_page,
+                                        seller_identities=seller_identities,
+                                        allow_seller_bids=False,
+                                        starting_price_krw=start_price,
+                                    )
+                                    if int(fb_live.get("comment_count") or 0) > 0:
+                                        live = fb_live
+                                        used_post_fallback = True
+                                except Exception as fb_exc:
+                                    logger.debug("Post URL comment fallback failed (%s): %s", url, fb_exc)
+                                finally:
+                                    try:
+                                        fb_page.close()
+                                    except Exception:
+                                        pass
                             if not live.get("has_winner") or live.get("already_posted"):
                                 skipped += 1
                                 slot["skipped"] += 1
@@ -4848,6 +4882,8 @@ class HeadlessHubDaemon:
                                     {
                                         "post_url": url,
                                         "status": "SKIPPED",
+                                        "comment_count": int(live.get("comment_count") or 0),
+                                        "badge_comment_count": badge_cnt,
                                         "reason": (
                                             "이미 낙찰 댓글 완료"
                                             if live.get("already_posted")
@@ -4901,15 +4937,37 @@ class HeadlessHubDaemon:
                                 buyer_nickname=str(live["buyer_nickname"]),
                                 winning_price_krw=int(live["winning_price_krw"]),
                             )
-                            res = post_winner_mention_in_card(
-                                page,
-                                card,
-                                target,
-                                require_mention_tag=True,
-                                dry_run=dry_run,
-                                skip_if_already_posted=True,
-                                seller_identities=seller_identities,
-                            )
+                            if used_post_fallback and url:
+                                from nnos.channels.band.shell_band.band_winner_mention import (
+                                    post_winner_mention_comment,
+                                )
+
+                                fb_post_page = ctx.new_page()
+                                try:
+                                    fb_post_page.set_default_timeout(15_000)
+                                    res = post_winner_mention_comment(
+                                        fb_post_page,
+                                        target,
+                                        require_mention_tag=True,
+                                        dry_run=dry_run,
+                                        skip_if_already_posted=True,
+                                        seller_identities=seller_identities,
+                                    )
+                                finally:
+                                    try:
+                                        fb_post_page.close()
+                                    except Exception:
+                                        pass
+                            else:
+                                res = post_winner_mention_in_card(
+                                    page,
+                                    card,
+                                    target,
+                                    require_mention_tag=True,
+                                    dry_run=dry_run,
+                                    skip_if_already_posted=True,
+                                    seller_identities=seller_identities,
+                                )
                             if res.status in {"POSTED", "DRY_RUN"}:
                                 posted += 1
                                 slot["posted"] += 1

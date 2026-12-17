@@ -411,45 +411,56 @@ def expand_all_card_comments(page: Any, card: Any, *, max_clicks: int = 10) -> i
     """Expand compact '-commentSimple' previews and '이전 댓글 더보기' buttons inside a feed card."""
     clicks = 0
     try:
-        needs_expand = (
-            card.locator(".cComment.-commentSimple").count() > 0
-            or card.locator('[data-viewname="DCommentListCollectionView"]').count() == 0
+        has_simple = card.locator(".cComment.-commentSimple").count() > 0
+        has_views = (
+            card.locator(
+                '[data-viewname="DCommentListCollectionView"] [data-viewname="DCommentView"]'
+            ).count()
+            > 0
         )
+        needs_expand = has_simple or not has_views
     except Exception:
         needs_expand = True
 
     if needs_expand:
         expanded = False
-        for label in ("댓글쓰기", "댓글 쓰기"):
-            try:
-                btns = card.get_by_role("button", name=label, exact=True)
-                for idx in range(btns.count()):
-                    btn = btns.nth(idx)
-                    if btn.is_visible() and btn.is_enabled():
-                        btn.click()
-                        clicks += 1
-                        expanded = True
-                        try:
-                            page.wait_for_timeout(650)
-                        except Exception:
-                            pass
-                        break
-                if expanded:
-                    break
-            except Exception:
-                continue
-        if not expanded:
-            try:
-                toggle = card.locator("button._commentToggleBtn, button._commentCountBtn")
-                if toggle.count() > 0 and toggle.first.is_visible():
-                    toggle.first.click()
+        try:
+            toggle = card.locator(
+                "button.commentToggle._commentToggleBtn, "
+                "button._commentToggleBtn, button._commentCountBtn"
+            )
+            for idx in range(toggle.count()):
+                btn = toggle.nth(idx)
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click()
                     clicks += 1
+                    expanded = True
                     try:
                         page.wait_for_timeout(650)
                     except Exception:
                         pass
-            except Exception:
-                pass
+                    break
+        except Exception:
+            pass
+        if not expanded:
+            for label in ("댓글쓰기", "댓글 쓰기"):
+                try:
+                    btns = card.get_by_role("button", name=label, exact=True)
+                    for idx in range(btns.count()):
+                        btn = btns.nth(idx)
+                        if btn.is_visible() and btn.is_enabled():
+                            btn.click()
+                            clicks += 1
+                            expanded = True
+                            try:
+                                page.wait_for_timeout(650)
+                            except Exception:
+                                pass
+                            break
+                    if expanded:
+                        break
+                except Exception:
+                    continue
 
     more_selectors = (
         'button:has-text("이전 댓글")',
