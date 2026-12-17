@@ -1071,7 +1071,11 @@ class HeadlessHubDaemon:
                 try:
                     hide_fn([entry.sku_id])
                 except Exception as exc:
-                    logger.warning("예외 숨김 처리 중 번장 숨김 호출 경고 (%s): %s", entry.sku_id, exc)
+                    logger.warning(
+                        "예외 숨김 처리 중 번장 숨김 호출 경고 (%s): %s",
+                        entry.sku_id,
+                        exc,
+                    )
             now_iso = now.isoformat(timespec="seconds")
             with runtime.db.write_transaction() as conn:
                 if entry.listing_id:
@@ -2862,7 +2866,11 @@ class HeadlessHubDaemon:
                         f"밴드 예약 발행 완료: 성공 {queued_cnt}건"
                         + (f" · 실패 {failed_cnt}건" if failed_cnt > 0 else "")
                         + (f" · 제외 {len(rejected_entries)}건" if rejected_entries else "")
-                        + (f" ({first_reason[:120]})" if first_reason and (failed_cnt > 0 or rejected_entries) else "")
+                        + (
+                            f" ({first_reason[:120]})"
+                            if first_reason and (failed_cnt > 0 or rejected_entries)
+                            else ""
+                        )
                     )
 
                 with self._lock:
