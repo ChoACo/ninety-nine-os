@@ -122,6 +122,7 @@ export function createUnconfirmedWinnerView({
     const items = Array.isArray(currentData.items) ? currentData.items : [];
     const closing = currentData.closing_status || {};
     const commentsClosed = Boolean(closing.comments_closed_now);
+    const unconfirmedCountAvailable = closing.unconfirmed_count_available !== false;
     const emergencyTime = closing.emergency_open_time || "22:00";
 
     const headerHtml = `
@@ -130,7 +131,9 @@ export function createUnconfirmedWinnerView({
           <div style="font-size:16px;font-weight:800;">⚠️ 다미네 미확인 낙찰자 확인 (${items.length}건)</div>
           <div style="font-size:12px;color:rgb(var(--theme-muted));margin-top:4px;">
             ${
-              commentsClosed
+              !unconfirmedCountAvailable
+                ? "⚠️ 미확인 판매 건수를 확인할 수 없어 자동 댓글 오픈이 보류됩니다. 원장 상태를 확인해 주세요."
+                : commentsClosed
                 ? `🔒 현재 밴드 댓글 마감 중 · 미확인 건 처리 완료 시 동기화 후 자동 오픈 (${escapeHtml(emergencyTime)} 비상 자동 오픈)`
                 : `🔓 현재 밴드 댓글 오픈 상태 (${escapeHtml(emergencyTime)} 안전장치 활성)`
             }

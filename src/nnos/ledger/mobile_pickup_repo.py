@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
@@ -272,6 +273,18 @@ _BAND_NOTICE_KEYWORDS: tuple[str, ...] = (
     "오늘 오후",
     "오전.",
 )
+_BAND_PRODUCT_PRICE_RE = re.compile(
+    r"(?:\d{1,3}(?:[,.]\d{3})+|\d{4,6}\s*원(?:대)?)",
+    re.IGNORECASE,
+)
+_BAND_PRODUCT_SIZE_RE = re.compile(
+    r"(?:\b(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|FREE)\b|"
+    r"(?:44|55|66|77|88|90|95|100|105|110)\s*[-~]\s*"
+    r"(?:44|55|66|77|88|90|95|100|105|110)|"
+    r"사이즈\s*[:：]?\s*(?:Free|프리|\d{2,3}|[XSML]))",
+    re.IGNORECASE,
+)
+_BAND_PRODUCT_BRAND_RE = re.compile(r"(?<![A-Za-z])[A-Z][A-Z0-9&'-]{1,}(?![A-Za-z])")
 
 
 def is_non_product_band_notice(
@@ -289,6 +302,12 @@ def is_non_product_band_notice(
     norm = str(title or "").strip().lower()
     if not norm:
         return True
+    if (
+        _BAND_PRODUCT_PRICE_RE.search(norm)
+        or _BAND_PRODUCT_SIZE_RE.search(norm)
+        or _BAND_PRODUCT_BRAND_RE.search(str(title or ""))
+    ):
+        return False
     return any(kw in norm for kw in _BAND_NOTICE_KEYWORDS)
 
 

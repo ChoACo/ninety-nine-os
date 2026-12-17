@@ -89,6 +89,115 @@ def extract_last_commenter_nickname(
             return first
     return ""
 
+
+_LIVE_ACTIVE_BAND_POSTS_SQL = """
+SELECT bp.band_pid,
+       bp.post_url,
+       bp.account_id,
+       bp.title,
+       bp.brand,
+       bp.size,
+       bp.list_price_krw,
+       bp.sold_price_krw,
+       bp.post_status,
+       bp.comment_count,
+       bp.comments_summary,
+       bp.thumbnail_path,
+       bp.photo_urls_json,
+       COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at) AS posted_at,
+       ccl.sku_id AS linked_sku_id,
+       COALESCE(s.sku_code, '') AS sku_code,
+       COALESCE(s.title, '') AS sku_title,
+       COALESCE(s.brand, '') AS sku_brand,
+       COALESCE(s.size, '') AS sku_size
+FROM band_ledger_posts AS bp
+LEFT JOIN cross_channel_links AS ccl
+  ON ccl.remote_pid = bp.band_pid
+ AND UPPER(ccl.channel_code) = 'BAND'
+LEFT JOIN skus AS s ON s.sku_id = ccl.sku_id
+WHERE UPPER(bp.post_status) IN ('ACTIVE', 'BIDDING')
+  AND (s.sku_id IS NULL OR UPPER(COALESCE(s.state, '')) NOT IN ('SOLD', 'LIQUIDATED'))
+  AND (
+      ccl.sku_id IS NULL
+      OR NOT EXISTS (
+          SELECT 1
+          FROM cross_channel_links AS newer_link
+          JOIN band_ledger_posts AS newer_post
+            ON newer_post.band_pid = newer_link.remote_pid
+          WHERE newer_link.sku_id = ccl.sku_id
+            AND UPPER(newer_link.channel_code) = 'BAND'
+            AND UPPER(newer_post.post_status) IN ('ACTIVE', 'BIDDING')
+            AND (
+                COALESCE(NULLIF(newer_post.posted_at, ''), newer_post.updated_at)
+                    > COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                OR (
+                    COALESCE(NULLIF(newer_post.posted_at, ''), newer_post.updated_at)
+                        = COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                    AND newer_post.band_pid > bp.band_pid
+                )
+            )
+      )
+  )
+ORDER BY CASE WHEN UPPER(bp.post_status) = 'BIDDING' THEN 0 ELSE 1 END,
+         posted_at DESC;
+"""
+
+
+def read_live_active_band_posts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Return the canonical, deduplicated live Band product posts (ACTIVE + BIDDING)."""
+    rows = conn.execute(_LIVE_ACTIVE_BAND_POSTS_SQL).fetchall()
+    return [
+        row
+        for row in rows
+        if not is_non_product_band_notice(
+            str(row["title"] or ""),
+            list_price_krw=int(row["list_price_krw"] or 0),
+            sold_price_krw=int(row["sold_price_krw"] or 0),
+            linked_sku_id=str(row["linked_sku_id"] or ""),
+        )
+    ]
+
+
+def read_live_active_band_metrics(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Return canonical live Band post count and listed-value sum for dashboard KPIs."""
+    rows = read_live_active_band_posts(conn)
+    return len(rows), sum(max(0, int(row["list_price_krw"] or 0)) for row in rows)
+
+
+def count_today_unconfirmed_band_sold(conn: sqlite3.Connection, today: str) -> int | None:
+    """Return today's canonical SOLD rows without a buyer; None means schema unavailable."""
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table';").fetchall()
+    }
+    if "band_ledger_posts" not in tables:
+        return None
+    columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(band_ledger_posts);").fetchall()
+    }
+    if not {"post_status", "updated_at", "posted_at", "buyer_name"}.issubset(columns):
+        return None
+    exclude_bunjang_sold = (
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM cross_channel_links AS ccl "
+        "JOIN skus AS s ON s.sku_id = ccl.sku_id "
+        "WHERE ccl.remote_pid = bp.band_pid "
+        "AND UPPER(ccl.channel_code) = 'BAND' "
+        "AND LOWER(COALESCE(s.sold_channel, '')) = 'bunjang')"
+        if {"cross_channel_links", "skus"}.issubset(tables)
+        else ""
+    )
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM band_ledger_posts AS bp "
+        "WHERE UPPER(COALESCE(bp.post_status, '')) = 'SOLD' "
+        "AND substr(COALESCE(NULLIF(bp.updated_at, ''), bp.posted_at, ''), 1, 10) = ? "
+        "AND COALESCE(bp.buyer_name, '') IN ('', '미확인 낙찰자') "
+        + exclude_bunjang_sold
+        + ";",
+        (today,),
+    ).fetchone()
+    return int(row["cnt"] or 0) if row else 0
+
 def is_damine_lockout_now(store_id: str, now: datetime | None = None) -> bool:
     """Return True when Damine's 21:00/22:00 Band permission window is active."""
     if str(store_id or "").strip().lower() != "damine":
@@ -206,76 +315,7 @@ def read_band_monitor_snapshot(
         total_unconfirmed_count = 0
 
         try:
-            active_rows = list(
-                conn.execute(
-                    """
-                    SELECT bp.band_pid,
-                           bp.post_url,
-                           bp.account_id,
-                           bp.title,
-                           bp.brand,
-                           bp.size,
-                           bp.list_price_krw,
-                           bp.sold_price_krw,
-                           bp.post_status,
-                           bp.comment_count,
-                           bp.comments_summary,
-                           bp.thumbnail_path,
-                           bp.photo_urls_json,
-                           COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at) AS posted_at,
-                           ccl.sku_id AS linked_sku_id,
-                           COALESCE(s.sku_code, '') AS sku_code,
-                           COALESCE(s.title, '') AS sku_title,
-                           COALESCE(s.brand, '') AS sku_brand,
-                           COALESCE(s.size, '') AS sku_size
-                    FROM band_ledger_posts AS bp
-                    LEFT JOIN cross_channel_links AS ccl
-                      ON ccl.remote_pid = bp.band_pid
-                     AND UPPER(ccl.channel_code) = 'BAND'
-                    LEFT JOIN skus AS s
-                      ON s.sku_id = ccl.sku_id
-                    WHERE UPPER(bp.post_status) IN ('ACTIVE', 'BIDDING')
-                      AND (
-                          s.sku_id IS NULL
-                          OR UPPER(COALESCE(s.state, '')) NOT IN ('SOLD', 'LIQUIDATED')
-                      )
-                      AND (
-                          ccl.sku_id IS NULL
-                          OR NOT EXISTS (
-                              SELECT 1
-                              FROM cross_channel_links AS c2
-                              JOIN band_ledger_posts AS bp2
-                                ON bp2.band_pid = c2.remote_pid
-                              WHERE c2.sku_id = ccl.sku_id
-                                AND UPPER(c2.channel_code) = 'BAND'
-                                AND UPPER(bp2.post_status) IN ('ACTIVE', 'BIDDING')
-                                AND (
-                                    COALESCE(NULLIF(bp2.posted_at, ''), bp2.updated_at)
-                                    > COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
-                                    OR (
-                                        COALESCE(NULLIF(bp2.posted_at, ''), bp2.updated_at)
-                                        = COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
-                                        AND bp2.band_pid > bp.band_pid
-                                    )
-                                )
-                          )
-                      )
-                    ORDER BY CASE WHEN UPPER(bp.post_status) = 'BIDDING'
-                                  THEN 0 ELSE 1 END,
-                             posted_at DESC;
-                    """
-                ).fetchall()
-            )
-            active_rows = [
-                r
-                for r in active_rows
-                if not is_non_product_band_notice(
-                    str(r["title"] or ""),
-                    list_price_krw=int(r["list_price_krw"] or 0),
-                    sold_price_krw=int(r["sold_price_krw"] or 0),
-                    linked_sku_id=str(r["linked_sku_id"] or ""),
-                )
-            ]
+            active_rows = read_live_active_band_posts(conn)
             total_active_count = len(active_rows)
             active_rows = active_rows[:limit]
 

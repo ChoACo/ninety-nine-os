@@ -4132,32 +4132,40 @@ class HeadlessHubDaemon:
             [row for row in items if str(row.get("status") or "PENDING") == "PENDING"]
         )
         closing_status = self.get_damine_closing_status(store_id)
+        unconfirmed_sold_count = closing_status.get("unconfirmed_sold_count")
+        count_available = bool(closing_status.get("unconfirmed_count_available", True))
         return {
             "ok": True,
             "store_id": store_id,
             "pending_count": pending_count,
-            "unconfirmed_sold_count": int(closing_status.get("unconfirmed_sold_count") or 0),
-            "total_unconfirmed_count": pending_count
-            + int(closing_status.get("unconfirmed_sold_count") or 0),
+            "unconfirmed_sold_count": unconfirmed_sold_count,
+            "unconfirmed_count_available": count_available,
+            "total_unconfirmed_count": (
+                pending_count + int(unconfirmed_sold_count)
+                if count_available and unconfirmed_sold_count is not None
+                else None
+            ),
             "closing_status": closing_status,
             "items": items,
         }
 
-    def _count_today_unconfirmed_band_sold(self, runtime: Any) -> int:
+    def _count_today_unconfirmed_band_sold(self, runtime: Any) -> int | None:
+        """Count today's unconfirmed canonical Band SOLD rows; None means unsafe to decide."""
         try:
+            from nnos.ledger.mobile_band_repo import count_today_unconfirmed_band_sold
+
             today = kst_now().date().isoformat()
             with runtime.db.read_connection() as conn:
-                rows = conn.execute(
-                    "SELECT COUNT(*) FROM sales_events "
-                    "WHERE channel_code = 'band' "
-                    "AND substr(coalesce(sold_at, created_at, ''), 1, 10) = ? "
-                    "AND coalesce(buyer_nickname, '') IN ('', '미확인 낙찰자')",
-                    (today,),
-                ).fetchone()
-            return int(rows[0] or 0) if rows else 0
+                count = count_today_unconfirmed_band_sold(conn, today)
+            if count is None:
+                logger.error(
+                    "Cannot count today's unconfirmed Band sales: "
+                    "canonical Band ledger schema unavailable"
+                )
+            return count
         except Exception:
             logger.warning("Failed counting today's unconfirmed band sold", exc_info=True)
-            return 0
+            return None
 
     def get_damine_closing_status(self, store_id: str) -> dict[str, Any]:
         """Return Damine 21:00 close / event-driven reopen status and unconfirmed counts."""
@@ -4173,7 +4181,7 @@ class HeadlessHubDaemon:
         close_done = str(completed.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
         open_done = str(completed.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
         unconfirmed_sold = (
-            self._count_today_unconfirmed_band_sold(runtime) if runtime is not None else 0
+            self._count_today_unconfirmed_band_sold(runtime) if runtime is not None else None
         )
         return {
             "date_kst": today,
@@ -4181,6 +4189,7 @@ class HeadlessHubDaemon:
             "open_done": open_done,
             "comments_closed_now": bool(close_done and not open_done),
             "unconfirmed_sold_count": unconfirmed_sold,
+            "unconfirmed_count_available": unconfirmed_sold is not None,
             "emergency_open_time": "22:00",
         }
 
@@ -4243,6 +4252,31 @@ class HeadlessHubDaemon:
 
         q_info = self.list_damine_winner_review_queue(store_id, include_resolved=False)
         pending_review = int(q_info.get("pending_count") or 0)
+        if q_info.get("unconfirmed_count_available") is False or (
+            "unconfirmed_sold_count" in q_info
+            and q_info.get("unconfirmed_sold_count") is None
+        ):
+            alert_payload = {
+                "source": source,
+                "pending_count": pending_review,
+                "unconfirmed_sold_count": None,
+                "total_unconfirmed_count": None,
+                "message": (
+                    "미확인 판매 건수를 확인할 수 없어 댓글 재오픈을 보류했습니다. "
+                    "원장 상태를 확인해 주세요."
+                ),
+            }
+            self._event_bus.publish(
+                "damine_unconfirmed_winner_alert", "damine", alert_payload
+            )
+            return {
+                "ok": False,
+                "reopened": False,
+                "reason": "UNCONFIRMED_COUNT_UNAVAILABLE",
+                "sync_ok": sync_ok,
+                "sync_error": sync_error,
+                **alert_payload,
+            }
         unconfirmed_sold = int(q_info.get("unconfirmed_sold_count") or 0)
         total_unconfirmed = pending_review + unconfirmed_sold
 
@@ -4340,7 +4374,11 @@ class HeadlessHubDaemon:
                     if str(row.get("status") or "PENDING") == "PENDING"
                 ]
             closing = self.get_damine_closing_status(store_id)
-            if not remaining and closing.get("comments_closed_now"):
+            if (
+                not remaining
+                and closing.get("comments_closed_now")
+                and closing.get("unconfirmed_count_available", True)
+            ):
                 auto_reopen_triggered = True
                 threading.Thread(
                     target=self._check_damine_unconfirmed_and_maybe_reopen,
@@ -4404,7 +4442,11 @@ class HeadlessHubDaemon:
                     if str(row.get("status") or "PENDING") == "PENDING"
                 ]
             closing = self.get_damine_closing_status(store_id)
-            if not remaining and closing.get("comments_closed_now"):
+            if (
+                not remaining
+                and closing.get("comments_closed_now")
+                and closing.get("unconfirmed_count_available", True)
+            ):
                 auto_reopen_triggered = True
                 threading.Thread(
                     target=self._check_damine_unconfirmed_and_maybe_reopen,

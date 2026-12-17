@@ -246,14 +246,16 @@ def read_store_snapshot(
     band_reserved = 0
     band_sold = 0
     band_last_synced = ""
-    if "band_ledger_posts" in tables:
+    if {"band_ledger_posts", "cross_channel_links", "skus"}.issubset(tables):
+        from nnos.ledger.mobile_band_repo import read_live_active_band_metrics
+
+        try:
+            band_active, _band_inventory_value = read_live_active_band_metrics(conn)
+        except sqlite3.OperationalError:
+            band_active = 0
         bd_row = conn.execute(
             """
             SELECT
-                COALESCE(SUM(CASE WHEN UPPER(post_status) = 'ACTIVE'
-                                       AND (posted_at = ''
-                                            OR date(substr(posted_at, 1, 10)) >= date(?, '-30 day'))
-                                  THEN 1 ELSE 0 END), 0) AS active_cnt,
                 COALESCE(SUM(CASE WHEN UPPER(post_status) = 'SOLD'
                                        AND date(substr(
                                            COALESCE(NULLIF(posted_at, ''), updated_at), 1, 10
@@ -262,10 +264,9 @@ def read_store_snapshot(
                 COALESCE(MAX(COALESCE(last_synced_at, updated_at, '')), '') AS last_synced
             FROM band_ledger_posts;
             """,
-            (captured_date, captured_date),
+            (captured_date,),
         ).fetchone()
         if bd_row is not None:
-            band_active = int(bd_row["active_cnt"] or 0)
             band_sold = int(bd_row["sold_cnt"] or 0)
             band_last_synced = str(bd_row["last_synced"] or "")
 

@@ -140,43 +140,35 @@ def test_daemon_stop_and_bridge_cleanup_bunjang_orphans(monkeypatch, tmp_path: P
 
 def test_count_today_unconfirmed_band_sold_uses_runtime_db(tmp_path: Path) -> None:
     db = LedgerDatabase(tmp_path / "sold.db")
-    today = kst_now().date().isoformat()
-    with db.write_transaction() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sales_events (
-                sale_event_id TEXT PRIMARY KEY,
-                channel_code TEXT,
-                account_id TEXT,
-                buyer_nickname TEXT,
-                sold_price_krw INTEGER,
-                sold_at TEXT,
-                created_at TEXT
-            );
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO sales_events (
-                sale_event_id, channel_code, account_id, buyer_nickname,
-                sold_price_krw, sold_at, created_at
-            ) VALUES
-                ('s1', 'band', 'default', '', 15000, ?, ?),
-                ('s2', 'band', 'default', '미확인 낙찰자', 20000, ?, ?),
-                ('s3', 'band', 'default', '홍길동', 25000, ?, ?),
-                ('s4', 'bunjang', 'default', '', 30000, ?, ?)
-            """,
-            (
-                f"{today}T10:00:00+09:00",
-                f"{today}T10:00:00+09:00",
-                f"{today}T11:00:00+09:00",
-                f"{today}T11:00:00+09:00",
-                f"{today}T12:00:00+09:00",
-                f"{today}T12:00:00+09:00",
-                f"{today}T13:00:00+09:00",
-                f"{today}T13:00:00+09:00",
+    repo = BandLedgerRepository(db)
+    repo.upsert_posts(
+        [
+            BandLedgerPost(
+                band_pid="band-unconfirmed-empty",
+                post_uid="unconfirmed-empty",
+                post_url="https://www.band.us/band/1/post/501",
+                title="NIKE 재킷 L",
+                post_status="SOLD",
+                buyer_name="",
             ),
-        )
+            BandLedgerPost(
+                band_pid="band-unconfirmed-placeholder",
+                post_uid="unconfirmed-placeholder",
+                post_url="https://www.band.us/band/1/post/502",
+                title="POLO 셔츠 L",
+                post_status="SOLD",
+                buyer_name="미확인 낙찰자",
+            ),
+            BandLedgerPost(
+                band_pid="band-confirmed",
+                post_uid="confirmed",
+                post_url="https://www.band.us/band/1/post/503",
+                title="ADIDAS 셔츠 L",
+                post_status="SOLD",
+                buyer_name="홍길동",
+            ),
+        ]
+    )
 
     rt = SimpleNamespace(db=db)
     daemon = HeadlessHubDaemon(runtimes={"damine": rt}, tick_interval_sec=60.0)

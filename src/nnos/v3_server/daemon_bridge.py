@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from nnos.hub.event_bus import HubEventBus
@@ -60,6 +61,28 @@ class DaemonBridge:
         except Exception as exc:
             logger.warning("Orphan Bunjang Chrome cleanup ignored: %s", exc)
 
+    @staticmethod
+    def _validate_runtime_database_path(
+        store_id: str,
+        store_config: Any,
+        runtime: Any,
+        opened_paths: dict[Path, str],
+    ) -> None:
+        """Reject FastAPI/daemon DB path splits and accidental cross-store DB sharing."""
+        expected = Path(store_config.db_path).resolve(strict=False)
+        actual = Path(runtime.db.db_path).resolve(strict=False)
+        other_store = opened_paths.get(actual)
+        if other_store is not None and other_store != store_id:
+            raise RuntimeError(
+                f"Stores {other_store} and {store_id} resolve to the same SQLite database: {actual}"
+            )
+        if actual != expected:
+            raise RuntimeError(
+                f"Store DB path mismatch for {store_id}: API registry={expected}, "
+                f"daemon runtime={actual}"
+            )
+        opened_paths[actual] = store_id
+
     def start(self) -> None:
         if self._daemon is not None:
             return
@@ -78,6 +101,7 @@ class DaemonBridge:
             os.environ.setdefault("NNOS_DISABLE_LEARNING_LOOP", "1")
             os.environ.setdefault("NNOS_SQLITE_CACHE_KB", "8000")
             runtimes: dict[str, Any] = {}
+            opened_db_paths: dict[Path, str] = {}
             for store_id, cfg in self._settings.stores.items():
                 storage = StorageConfig.load(app_root=cfg.data_dir)
                 rt = build_runtime(
@@ -85,6 +109,12 @@ class DaemonBridge:
                     plain_description=cfg.is_damine,
                     force_disable_watermark=cfg.is_damine,
                     store_id=store_id,
+                )
+                self._validate_runtime_database_path(
+                    store_id,
+                    cfg,
+                    rt,
+                    opened_db_paths,
                 )
                 set_bg = getattr(rt, "set_chrome_background_mode", None)
                 if callable(set_bg):

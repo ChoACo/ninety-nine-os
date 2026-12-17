@@ -134,17 +134,12 @@ def _read_band_status(
     inventory_value_krw = 0
     last_synced_at = ""
     try:
+        from nnos.ledger.mobile_band_repo import read_live_active_band_metrics
+
+        active_count, inventory_value_krw = read_live_active_band_metrics(conn)
         row = conn.execute(
             """
             SELECT
-                COALESCE(SUM(CASE WHEN UPPER(post_status) = 'ACTIVE'
-                                       AND (posted_at = ''
-                                            OR date(substr(posted_at, 1, 10)) >= date(?, '-30 day'))
-                                  THEN 1 ELSE 0 END), 0) AS active_count,
-                COALESCE(SUM(CASE WHEN UPPER(post_status) = 'ACTIVE'
-                                       AND (posted_at = ''
-                                            OR date(substr(posted_at, 1, 10)) >= date(?, '-30 day'))
-                                  THEN COALESCE(list_price_krw, 0) ELSE 0 END), 0) AS inv_value,
                 COALESCE(SUM(CASE WHEN UPPER(post_status) = 'SOLD'
                                        AND date(substr(COALESCE(NULLIF(posted_at, ''), updated_at),
                                                        1, 10)) >= date(?, 'start of month')
@@ -171,11 +166,9 @@ def _read_band_status(
                 COALESCE(MAX(last_synced_at), '') AS last_synced_at
             FROM band_ledger_posts;
             """,
-            (captured_date, captured_date, captured_date, captured_date),
+            (captured_date, captured_date),
         ).fetchone()
         if row is not None:
-            active_count = int(row["active_count"] or 0)
-            inventory_value_krw = int(row["inv_value"] or 0)
             sold_30d_count = int(row["sold_cnt"] or 0)
             sold_30d_revenue_krw = int(row["sold_rev"] or 0)
             last_synced_at = str(row["last_synced_at"] or "")
