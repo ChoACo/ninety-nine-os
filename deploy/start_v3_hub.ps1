@@ -31,24 +31,33 @@ $failCount = 0
 
 Set-Location $V3Repo
 while ($true) {
-    $startedAt = Get-Date
-    Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on port $Port..." -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $PyExe `
-        -ArgumentList "-m", "nnos.v3_server", "--env-file", $EnvFile, "--port", "$Port" `
-        -WorkingDirectory $V3Repo `
-        -RedirectStandardOutput $stdoutLog `
-        -RedirectStandardError $stderrLog `
-        -PassThru -Wait -NoNewWindow
+    try {
+        $startedAt = Get-Date
+        Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on port $Port..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $PyExe `
+            -ArgumentList "-m", "nnos.v3_server", "--env-file", $EnvFile, "--port", "$Port" `
+            -WorkingDirectory $V3Repo `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog `
+            -PassThru -NoNewWindow
 
-    $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
-    $ranSec = ((Get-Date) - $startedAt).TotalSeconds
-    if ($ranSec -ge 120) {
-        $failCount = 0
-    } else {
-        $failCount = [Math]::Min($failCount + 1, $backoffSec.Count - 1)
+        while (-not $proc.HasExited) {
+            Start-Sleep -Seconds 2
+        }
+
+        $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
+        $ranSec = ((Get-Date) - $startedAt).TotalSeconds
+        if ($ranSec -ge 120) {
+            $failCount = 0
+        } else {
+            $failCount = [Math]::Min($failCount + 1, $backoffSec.Count - 1)
+        }
+        $wait = $backoffSec[$failCount]
+        $ranFmt = "{0:N1}" -f $ranSec
+        Write-Warning "nnos.v3_server exited (code=$exitCode, uptime=${ranFmt}s). Restarting in ${wait}s..."
+        Start-Sleep -Seconds $wait
+    } catch {
+        Write-Warning $_
+        Start-Sleep -Seconds 5
     }
-    $wait = $backoffSec[$failCount]
-    $ranFmt = "{0:N1}" -f $ranSec
-    Write-Warning "nnos.v3_server exited (code=$exitCode, uptime=${ranFmt}s). Restarting in ${wait}s..."
-    Start-Sleep -Seconds $wait
 }

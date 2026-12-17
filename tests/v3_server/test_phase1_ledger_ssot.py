@@ -228,3 +228,47 @@ def test_chrome_guard_unblock_heavy_resources_detaches_routes() -> None:
     unblock_heavy_resources(page)
     assert page.unrouted == ["ignoreErrors"]
     assert page._nnos_heavy_resources_blocked is False
+
+
+def test_sold_sku_unpublished_bunjang_draft_is_idempotently_delisted(
+    tmp_path: Path,
+) -> None:
+    db = LedgerDatabase(tmp_path / "phase1_sold_draft_cleanup.db")
+    skus = SkuRepository(db)
+    listings = ListingRepository(db)
+    sku = skus.create_sku(
+        sku_id="sku-sold-draft",
+        content_uid="cnt-sold-draft",
+        sku_code="SOLD-DRAFT-01",
+        title="판매 완료 상품",
+        brand="POLO",
+        category="SHIRT",
+        size="L",
+        base_list_price_krw=30000,
+        state=SkuState.ANALYZED,
+    )
+    skus.update_sku(
+        sku.sku_id,
+        expected_lock_version=sku.lock_version,
+        state=SkuState.SOLD,
+        sold_channel=ChannelCode.BUNJANG,
+        final_sold_price=30000,
+        sold_at="2026-12-17T13:00:00+09:00",
+    )
+    draft = listings.create_listing(
+        sku_id=sku.sku_id,
+        channel_code=ChannelCode.BUNJANG,
+        account_id="default",
+        remote_listing_id="",
+        listed_price_krw=30000,
+        listing_status=ListingStatus.DRAFT,
+    )
+    runtime = _StubRuntime(db, _StubBunjangAdapter([]), tmp_path)
+
+    first_sync = runtime.sync_bunjang_live_listings()
+    assert first_sync["sold_draft_cleanup_count"] == 1
+    assert listings.get_listing(draft.listing_id).listing_status == ListingStatus.DELISTED
+
+    second_sync = runtime.sync_bunjang_live_listings()
+    assert second_sync["sold_draft_cleanup_count"] == 0
+    assert listings.get_listing(draft.listing_id).listing_status == ListingStatus.DELISTED

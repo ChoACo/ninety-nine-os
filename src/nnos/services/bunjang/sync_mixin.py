@@ -628,6 +628,23 @@ class BunjangSyncMixin(RuntimeServiceMixin):
             "scanned_rows": scanned_rows,
             "synced_sku_ids": sorted(synced_sku_ids),
         }
+        with self.db.write_transaction() as conn:
+            cleanup_cursor = conn.execute(
+                """
+                UPDATE channel_listings
+                SET listing_status = 'DELISTED', updated_at = ?
+                WHERE LOWER(channel_code) = 'bunjang'
+                  AND listing_status = 'DRAFT'
+                  AND COALESCE(remote_listing_id, '') = ''
+                  AND EXISTS (
+                      SELECT 1 FROM skus
+                      WHERE skus.sku_id = channel_listings.sku_id
+                        AND skus.state IN ('SOLD', 'LIQUIDATED')
+                  );
+                """,
+                (kst_now().isoformat(timespec="seconds"),),
+            )
+            result["sold_draft_cleanup_count"] = max(0, int(cleanup_cursor.rowcount or 0))
         if failures:
             result["failed_count"] = len(failures)
             result["failed"] = failures
