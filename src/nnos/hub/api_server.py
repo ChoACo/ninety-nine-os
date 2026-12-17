@@ -90,6 +90,7 @@ class _StoreSnapshotCache:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._inflight_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._refreshing: set[tuple[str, str]] = set()
         self._max_entries = max(16, int(max_entries))
 
     def _get_key_lock(self, cache_key: tuple[str, str]) -> threading.Lock:
@@ -129,6 +130,50 @@ class _StoreSnapshotCache:
                 self._entries[cache_key] = (time.monotonic(), value)
             return value
 
+    def get_or_compute_swr_async(
+        self,
+        store_id: str,
+        key: str,
+        ttl_sec: float,
+        loader: Callable[[], dict[str, Any]],
+        *,
+        fallback: dict[str, Any],
+        force_refresh: bool = False,
+        on_refresh: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Serve stale/cold fallback immediately and refresh with per-key single-flight."""
+        cache_key = (store_id, key)
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(cache_key)
+            if hit is not None and now - hit[0] < ttl_sec and not force_refresh:
+                return hit[1]
+            if cache_key not in self._refreshing:
+                self._refreshing.add(cache_key)
+
+                def _refresh() -> None:
+                    try:
+                        value = loader()
+                        with self._lock:
+                            if len(self._entries) >= self._max_entries:
+                                oldest = min(self._entries.items(), key=lambda item: item[1][0])[0]
+                                self._entries.pop(oldest, None)
+                            self._entries[cache_key] = (time.monotonic(), value)
+                        if on_refresh is not None:
+                            on_refresh(value)
+                    except Exception as exc:
+                        logger.debug("Snapshot refresh failed for %s: %s", cache_key, exc)
+                    finally:
+                        with self._lock:
+                            self._refreshing.discard(cache_key)
+
+                threading.Thread(
+                    target=_refresh,
+                    name=f"nnos-api-swr-{store_id}-{key[:20]}",
+                    daemon=True,
+                ).start()
+            return hit[1] if hit is not None else dict(fallback)
+
     def invalidate(self, store_id: str | None = None) -> None:
         with self._lock:
             if not store_id or store_id == "all":
@@ -151,6 +196,10 @@ class _StoreSnapshotCache:
     def on_event(self, event: Any) -> None:
         etype = str(getattr(event, "event_type", "") or "")
         sid = str(getattr(event, "store_id", "") or "all")
+        if etype == "ledger_changed" and bool(
+            getattr(event, "payload", {}).get("cache_refresh")
+        ):
+            return
         if etype == "media_synced":
             # Photo uploads should only refresh live-ops, not wipe entire dashboard snapshots
             self.invalidate_keys(sid, ("live-ops",))
@@ -851,11 +900,41 @@ class HubApiServer:
                 if path == "/api/hub/diagnostics":
                     if not self._require_admin(principal):
                         return
-                    diag = daemon.get_hub_diagnostics()
-                    diag["sse_clients"] = server_ref._active_sse_clients
-                    diag["max_sse_clients"] = server_ref._max_sse_clients
-                    diag["push_subscriptions_total"] = (
-                        server_ref._push_manager.total_subscription_count
+                    qs = parse_qs(parsed.query)
+                    force_refresh = str((qs.get("refresh") or [""])[0]).lower() in {
+                        "1", "true", "yes"
+                    }
+
+                    def _load_diagnostics() -> dict[str, Any]:
+                        diag = daemon.get_hub_diagnostics()
+                        diag["sse_clients"] = server_ref._active_sse_clients
+                        diag["max_sse_clients"] = server_ref._max_sse_clients
+                        diag["push_subscriptions_total"] = (
+                            server_ref._push_manager.total_subscription_count
+                        )
+                        return diag
+
+                    def _publish_diagnostics_refresh(_value: dict[str, Any]) -> None:
+                        store_ids = tuple(getattr(daemon, "store_ids", ())) or ("all",)
+                        for sid in store_ids:
+                            daemon.publish_event(
+                                "ledger_changed",
+                                sid,
+                                {
+                                    "store_id": sid,
+                                    "action": "diagnostics_refreshed",
+                                    "cache_refresh": True,
+                                },
+                            )
+
+                    diag = server_ref._snapshot_cache.get_or_compute_swr_async(
+                        "all",
+                        "diagnostics",
+                        10.0,
+                        _load_diagnostics,
+                        fallback={"ok": True, "status": "warming"},
+                        force_refresh=force_refresh,
+                        on_refresh=_publish_diagnostics_refresh,
                     )
                     self._send_json(200, diag)
                     return
@@ -992,11 +1071,31 @@ class HubApiServer:
                             )
                             return
                         if resource == "live-ops":
-                            data = server_ref._snapshot_cache.get_or_compute(
+                            qs = parse_qs(parsed.query)
+                            force_refresh = str((qs.get("refresh") or [""])[0]).lower() in {
+                                "1", "true", "yes"
+                            }
+                            data = server_ref._snapshot_cache.get_or_compute_swr_async(
                                 store_id,
                                 "live-ops",
-                                10.0,
+                                5.0,
                                 lambda: daemon.get_live_ops_status(store_id),
+                                fallback={
+                                    "store_id": store_id,
+                                    "status": "warming",
+                                    "channels": {},
+                                    "live_feed": [],
+                                },
+                                force_refresh=force_refresh,
+                                on_refresh=lambda _value: daemon.publish_event(
+                                    "ledger_changed",
+                                    store_id,
+                                    {
+                                        "store_id": store_id,
+                                        "action": "live_ops_refreshed",
+                                        "cache_refresh": True,
+                                    },
+                                ),
                             )
                             self._send_json(200, data)
                             return
@@ -1085,6 +1184,32 @@ class HubApiServer:
                     self._send_security_headers()
                     self.end_headers()
                     self.wfile.write(raw_bytes)
+                    return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["sync", "media-check"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    raw_names = (
+                        qs.get("filenames")
+                        or qs.get("files")
+                        or qs.get("filename")
+                        or []
+                    )
+                    try:
+                        result = daemon.sync_check_missing_media(
+                            store_id, [str(item) for item in raw_names]
+                        )
+                        result["exists"] = bool(raw_names) and not bool(
+                            result.get("missing")
+                        )
+                        self._send_json(200, result)
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
                     return
                 if (
                     len(parts) == 5
@@ -1183,17 +1308,57 @@ class HubApiServer:
                     qs = parse_qs(parsed.query)
                     try:
                         limit = int((qs.get("limit") or ["40"])[0])
-                        data = server_ref._snapshot_cache.get_or_compute(
+                        force_refresh = str((qs.get("refresh") or [""])[0]).lower() in {
+                            "1", "true", "yes"
+                        }
+                        data = server_ref._snapshot_cache.get_or_compute_swr_async(
                             store_id,
                             f"band-overview:{limit}",
-                            4.0,
+                            10.0,
                             lambda: daemon.get_band_overview(store_id, limit=limit),
+                            fallback={
+                                "store_id": store_id,
+                                "status": "warming",
+                                "accounts": [],
+                                "scan_job": {"status": "warming"},
+                                "store_snapshot": {},
+                            },
+                            force_refresh=force_refresh,
+                            on_refresh=lambda _value: daemon.publish_event(
+                                "ledger_changed",
+                                store_id,
+                                {
+                                    "store_id": store_id,
+                                    "action": "band_overview_refreshed",
+                                    "cache_refresh": True,
+                                },
+                            ),
                         )
                         self._send_json(200, data)
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
+                    return
+                if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "stores"]
+                    and parts[3:] == ["band", "accounts"]
+                ):
+                    if not self._require_admin(principal):
+                        return
+                    store_id = unquote(parts[2])
+                    qs = parse_qs(parsed.query)
+                    force_refresh = str((qs.get("refresh") or [""])[0]).lower() in {
+                        "1", "true", "yes"
+                    }
+                    try:
+                        self._send_json(
+                            200,
+                            daemon.get_band_accounts(store_id, refresh=force_refresh),
+                        )
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
                     return
                 if (
                     len(parts) == 6
@@ -2016,13 +2181,40 @@ class HubApiServer:
                     and parts[3:] == ["sync", "media-check"]
                 ):
                     store_id = unquote(parts[2])
-                    raw_names = body.get("filenames")
-                    filenames = [str(x) for x in raw_names] if isinstance(raw_names, list) else []
+                    raw_names = body.get(
+                        "filenames",
+                        body.get(
+                            "files",
+                            body.get(
+                                "names",
+                                body.get(
+                                    "filename",
+                                    (
+                                        parse_qs(urlparse(self.path).query).get("filenames")
+                                        or parse_qs(urlparse(self.path).query).get("files")
+                                        or parse_qs(urlparse(self.path).query).get("names")
+                                        or parse_qs(urlparse(self.path).query).get("filename")
+                                        or []
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    filenames = (
+                        [str(raw_names)]
+                        if isinstance(raw_names, str)
+                        else [str(x) for x in raw_names if x is not None]
+                        if isinstance(raw_names, list)
+                        else []
+                    )
                     try:
-                        self._send_json(
-                            200,
-                            daemon.sync_check_missing_media(store_id, filenames),
+                        result = daemon.sync_check_missing_media(store_id, filenames)
+                        result["exists"] = (
+                            bool(filenames)
+                            and int(result.get("existing_count", 0) or 0) > 0
+                            and not bool(result.get("missing"))
                         )
+                        self._send_json(200, result)
                     except KeyError as exc:
                         self._send_json(404, {"error": str(exc)})
                     except (ValueError, TypeError) as exc:

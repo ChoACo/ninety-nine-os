@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Consolidated & Damine Unconfirmed session controllers.
  */
-import { escapeHtml } from "/shared/api.js";
+import { escapeHtml } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
 import { client, hooks, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=304";
 

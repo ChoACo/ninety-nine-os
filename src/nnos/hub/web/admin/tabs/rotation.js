@@ -1,7 +1,7 @@
 /**
  * Admin Command Center v3 — Rotation scheduled publisher tab (Main PC OS parity).
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
 import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=304";
 import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=304";

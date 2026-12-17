@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Summary bar, list rendering, pickup toggles, and data loading.
  */
-import { escapeHtml, formatKrw } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { renderSkeletonCards } from "/shared/gestures.js?v=167";
 import { showToast } from "/shared/hud.js";
 import {

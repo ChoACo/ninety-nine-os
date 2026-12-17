@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
 from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.system import get_system_metrics
@@ -171,9 +171,32 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
 
 @router.get("/api/hub/diagnostics")
 @router.get("/api/v3/diagnostics")
-def get_diagnostics(request: Request) -> dict[str, Any]:
+def get_diagnostics(
+    request: Request,
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
     if request.app.state.settings.env == "test":
         return _compute_fast_diagnostics(request)
-    return get_hub_cache().get_or_set_swr(
-        "diag:hub", 10.0, 120.0, lambda: _compute_fast_diagnostics(request)
+    def _publish_refresh(_value: dict[str, Any]) -> None:
+        stores = getattr(request.app.state.settings, "stores", {})
+        store_ids = list(stores) or ["system"]
+        for store_id in store_ids:
+            request.app.state.event_bus.publish(
+                "ledger_changed",
+                store_id,
+                {
+                    "store_id": store_id,
+                    "action": "diagnostics_refreshed",
+                    "cache_refresh": True,
+                },
+            )
+
+    return get_hub_cache().get_or_set_swr_async(
+        "diag:hub",
+        10.0,
+        120.0,
+        lambda: _compute_fast_diagnostics(request),
+        fallback={"ok": True, "status": "warming", "stores": []},
+        force_refresh=refresh,
+        on_refresh=_publish_refresh,
     )

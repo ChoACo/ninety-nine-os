@@ -121,7 +121,8 @@ export function createHubClient(surface = "admin") {
   function connectSse({ onStatus, onEvent } = {}) {
     let es = null;
     let retryTimer = null;
-    let retryMs = 1500;
+    const retryDelaysMs = [2000, 5000, 15000, 30000];
+    let retryIndex = 0;
     let closed = false;
 
     const cleanup = () => {
@@ -136,7 +137,7 @@ export function createHubClient(surface = "admin") {
     };
 
     const open = () => {
-      if (closed) return;
+      if (closed || document.visibilityState !== "visible") return;
       cleanup();
       const tok = getToken();
       if (!tok) {
@@ -146,15 +147,22 @@ export function createHubClient(surface = "admin") {
       onStatus?.("warn", "연결 중");
       es = new EventSource(withTokenUrl("/api/events"));
       es.onopen = () => {
-        retryMs = 1500;
+        retryIndex = 0;
         onStatus?.("live", "실시간");
       };
       es.onerror = () => {
         onStatus?.("warn", "재연결");
-        cleanup();
-        if (!closed) {
-          retryTimer = setTimeout(open, retryMs);
-          retryMs = Math.min(15000, Math.round(retryMs * 1.6));
+        if (es) {
+          es.close();
+          es = null;
+        }
+        if (!closed && document.visibilityState === "visible" && !retryTimer) {
+          const delay = retryDelaysMs[Math.min(retryIndex, retryDelaysMs.length - 1)];
+          retryIndex = Math.min(retryIndex + 1, retryDelaysMs.length - 1);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            open();
+          }, delay);
         }
       };
       const eventTypes = [
@@ -199,7 +207,9 @@ export function createHubClient(surface = "admin") {
     };
 
     const onVis = () => {
-      if (document.visibilityState === "visible" && !closed) {
+      if (document.visibilityState !== "visible") {
+        cleanup();
+      } else if (!closed) {
         open();
       }
     };

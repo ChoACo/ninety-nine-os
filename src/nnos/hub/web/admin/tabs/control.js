@@ -1,7 +1,7 @@
 /**
  * Admin Command Center v3 — Control Dashboard tab.
  */
-import { escapeHtml, formatKrw } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
 import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=304";
 import {

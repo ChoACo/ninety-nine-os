@@ -1,7 +1,7 @@
 /**
  * Admin Command Center v3 — Tokens, Diagnostics & Server PC Control tab (Progressive Skeleton Hydration).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { client, state, storeLabel } from "../core/context.js?v=304";
 import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=305";
 

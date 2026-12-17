@@ -7,7 +7,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from nnos.v3_server.cache import get_hub_cache
-from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
+from nnos.v3_server.routers.pwa._helpers import (
+    call_daemon,
+    publish_cache_refresh,
+    require_daemon,
+)
 from nnos.v3_server.security import verify_admin_token, verify_any_token
 
 router = APIRouter()
@@ -18,15 +22,42 @@ def pwa_band_overview(
     store_id: str,
     request: Request,
     limit: int = Query(default=40, ge=1, le=200),
+    refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
     d = require_daemon(request)
     if request.app.state.settings.env == "test":
         return dict(call_daemon(d.get_band_overview, store_id, limit=limit))
-    return get_hub_cache().get_or_set(
+    return get_hub_cache().get_or_set_swr_async(
         f"band:{store_id}:{limit}",
         10.0,
+        300.0,
         lambda: dict(call_daemon(d.get_band_overview, store_id, limit=limit)),
+        fallback={
+            "store_id": store_id,
+            "status": "warming",
+            "accounts": [],
+            "scan_job": {"status": "warming"},
+            "store_snapshot": {},
+        },
+        force_refresh=refresh,
+        on_refresh=lambda _value: publish_cache_refresh(
+            request, store_id, "band_overview_refreshed"
+        ),
     )
+
+
+@router.get(
+    "/api/stores/{store_id}/band/accounts",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_band_accounts(
+    store_id: str,
+    request: Request,
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Return cached Band login status; a cold probe is started without blocking."""
+    d = require_daemon(request)
+    return dict(call_daemon(d.get_band_accounts, store_id, refresh=refresh))
 
 
 @router.get("/api/stores/{store_id}/band/scan/status", dependencies=[Depends(verify_admin_token)])

@@ -31,7 +31,13 @@ class TtlCache:
         self._refreshing: set[str] = set()
 
     def _spawn_background_refresh_unlocked(
-        self, key: str, fresh_ttl: float, stale_ttl: float, loader: Callable[[], T]
+        self,
+        key: str,
+        fresh_ttl: float,
+        stale_ttl: float,
+        loader: Callable[[], T],
+        *,
+        on_refresh: Callable[[T], None] | None = None,
     ) -> None:
         if key in self._refreshing:
             return
@@ -47,6 +53,11 @@ class TtlCache:
                         stale_until=now + fresh_ttl + stale_ttl,
                         value=val,
                     )
+                if on_refresh is not None:
+                    try:
+                        on_refresh(val)
+                    except Exception as exc:
+                        logger.debug("SWR refresh callback failed for %s: %s", key, exc)
             except Exception as exc:
                 logger.debug("SWR background refresh failed for %s: %s", key, exc)
             finally:
@@ -125,6 +136,36 @@ class TtlCache:
         loader: Callable[[], T],
     ) -> T:
         return self.get_or_set(key, fresh_ttl_sec, loader, stale_ttl_sec=stale_ttl_sec)
+
+    def get_or_set_swr_async(
+        self,
+        key: str,
+        fresh_ttl_sec: float,
+        stale_ttl_sec: float,
+        loader: Callable[[], T],
+        *,
+        fallback: T,
+        force_refresh: bool = False,
+        on_refresh: Callable[[T], None] | None = None,
+    ) -> T:
+        """Return a cached/fallback value immediately and refresh in a single-flight thread."""
+        fresh_ttl = max(0.0, float(fresh_ttl_sec))
+        stale_ttl = max(0.0, float(stale_ttl_sec))
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None and hit.fresh_until > now and not force_refresh:
+                return hit.value  # type: ignore[return-value]
+            self._spawn_background_refresh_unlocked(
+                key,
+                fresh_ttl,
+                stale_ttl,
+                loader,
+                on_refresh=on_refresh,
+            )
+            if hit is not None:
+                return hit.value  # type: ignore[return-value]
+        return fallback
 
     def invalidate(self, prefix: str = "") -> None:
         with self._lock:

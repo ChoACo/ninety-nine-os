@@ -31,6 +31,22 @@ def call_daemon(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def publish_cache_refresh(request: Request, store_id: str, action: str) -> None:
+    """Notify SSE listeners after an async read snapshot has been refreshed."""
+    event_bus = getattr(request.app.state, "event_bus", None)
+    publish = getattr(event_bus, "publish", None)
+    if callable(publish):
+        publish(
+            "ledger_changed",
+            str(store_id or "system"),
+            {
+                "store_id": str(store_id or "system"),
+                "action": action,
+                "cache_refresh": True,
+            },
+        )
+
+
 def serve_media(
     d: Any,
     *,

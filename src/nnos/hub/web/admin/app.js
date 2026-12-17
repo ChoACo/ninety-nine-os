@@ -1,7 +1,7 @@
 /**
  * Ninety-Nine OS Admin Command Center v3.2 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js";
+import { escapeHtml } from "/shared/api.js?v=208";
 import { initBackNav } from "/shared/backnav.js";
 import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js";
 import { openQrScanner } from "/shared/qr_scanner.js";

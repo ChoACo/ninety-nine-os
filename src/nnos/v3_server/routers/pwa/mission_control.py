@@ -10,6 +10,7 @@ from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import (
     call_daemon,
     enrich_v3_live_ops,
+    publish_cache_refresh,
     require_daemon,
 )
 from nnos.v3_server.security import verify_admin_token
@@ -37,18 +38,34 @@ def pwa_mission_control(store_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/stores/{store_id}/live-ops", dependencies=[Depends(verify_admin_token)])
-def pwa_live_ops(store_id: str, request: Request) -> dict[str, Any]:
+def pwa_live_ops(
+    store_id: str,
+    request: Request,
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
     d = require_daemon(request)
     if request.app.state.settings.env == "test":
         return enrich_v3_live_ops(
             request, store_id, dict(call_daemon(d.get_live_ops_status, store_id))
         )
-    return get_hub_cache().get_or_set_swr(
+    return get_hub_cache().get_or_set_swr_async(
         "live:" + store_id,
         5.0,
         300.0,
         lambda: enrich_v3_live_ops(
             request, store_id, dict(call_daemon(d.get_live_ops_status, store_id))
+        ),
+        fallback={
+            "store_id": store_id,
+            "status": "warming",
+            "channels": {},
+            "media_pipeline": {},
+            "active_jobs": {},
+            "live_feed": [],
+        },
+        force_refresh=refresh,
+        on_refresh=lambda _value: publish_cache_refresh(
+            request, store_id, "live_ops_refreshed"
         ),
     )
 

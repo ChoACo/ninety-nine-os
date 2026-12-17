@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Card templates (compact & large), photo carousels, detail sheet, and celebration FX.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=208";
 import {
   buyerLabel,
   channelMeta,

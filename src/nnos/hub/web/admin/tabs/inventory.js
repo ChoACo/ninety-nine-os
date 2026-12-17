@@ -1,7 +1,7 @@
 /**
  * Admin Command Center v3 — Unified Multi-Channel Inventory Matrix (Main PC OS parity).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
 import { client, hooks, lightbox, state, toastHost } from "../core/context.js?v=304";
 

@@ -5,7 +5,7 @@ import {
   createHubClient,
   photoOrigUrls,
   photoThumbUrl,
-} from "/shared/api.js";
+} from "/shared/api.js?v=208";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
 import { initPwaAndNotifications } from "/shared/pwa.js";

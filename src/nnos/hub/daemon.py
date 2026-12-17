@@ -1905,47 +1905,48 @@ class HeadlessHubDaemon:
         key: str,
         loader: Any,
         thread_prefix: str,
+        fallback: Any,
         force_refresh: bool = False,
         ttl_sec: float = 30.0,
     ) -> Any:
-        if not key or force_refresh:
-            fresh = loader()
-            if key:
-                with self._lock:
-                    cache[key] = (time.monotonic(), fresh)
-            return fresh
-
         now = time.monotonic()
         with self._lock:
             cached = cache.get(key)
-            if cached is not None:
-                if (now - cached[0]) < ttl_sec:
-                    return cached[1]
-                if key not in refreshing:
-                    refreshing.add(key)
-
-                    def _bg_probe() -> None:
-                        try:
-                            refreshed = loader()
-                            with self._lock:
-                                cache[key] = (time.monotonic(), refreshed)
-                        except Exception as exc:
-                            logger.debug("Background %s failed for %s: %s", thread_prefix, key, exc)
-                        finally:
-                            with self._lock:
-                                refreshing.discard(key)
-
-                    threading.Thread(
-                        target=_bg_probe,
-                        name=f"{thread_prefix}-{key}",
-                        daemon=True,
-                    ).start()
+            if cached is not None and (now - cached[0]) < ttl_sec and not force_refresh:
                 return cached[1]
+            if not key:
+                return fallback
+            if key not in refreshing:
+                refreshing.add(key)
 
-        fresh = loader()
-        with self._lock:
-            cache[key] = (time.monotonic(), fresh)
-        return fresh
+                def _bg_probe() -> None:
+                    try:
+                        refreshed = loader()
+                        with self._lock:
+                            cache[key] = (time.monotonic(), refreshed)
+                        self._event_bus.publish(
+                            "ledger_changed",
+                            key,
+                            {
+                                "store_id": key,
+                                "action": f"{thread_prefix}_refreshed",
+                                "cache_refresh": True,
+                            },
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Background %s failed for %s: %s", thread_prefix, key, exc
+                        )
+                    finally:
+                        with self._lock:
+                            refreshing.discard(key)
+
+                threading.Thread(
+                    target=_bg_probe,
+                    name=f"{thread_prefix}-{key}",
+                    daemon=True,
+                ).start()
+            return cached[1] if cached is not None else fallback
 
     def _probe_band_accounts(
         self,
@@ -1961,10 +1962,39 @@ class HeadlessHubDaemon:
             key=str(store_id or "").strip(),
             loader=lambda: self._probe_band_accounts_uncached(runtime),
             thread_prefix="nnos-band-probe",
+            fallback=[
+                {
+                    "account_id": account_id,
+                    "label": label,
+                    "status": "warming",
+                    "connected": False,
+                }
+                for account_id, label in (("default", "밴드 계정 1"), ("slot2", "밴드 계정 2"))
+            ],
             force_refresh=force_refresh,
             ttl_sec=ttl_sec,
         )
         return [dict(a) for a in result]
+
+    def get_band_accounts(
+        self, store_id: str, *, refresh: bool = False
+    ) -> dict[str, Any]:
+        """Return the latest Band account status without waiting for Chrome probes."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        accounts = self._probe_band_accounts(
+            runtime,
+            store_id=store_id,
+            force_refresh=refresh,
+        )
+        warming = any(str(account.get("status") or "") == "warming" for account in accounts)
+        return {
+            "store_id": store_id,
+            "status": "warming" if warming else "ready",
+            "accounts": accounts,
+        }
 
     def _probe_bunjang_status_uncached(self, runtime: Any) -> tuple[bool, str]:
         open_fn = getattr(runtime, "open_channel_login", None)
@@ -2006,6 +2036,7 @@ class HeadlessHubDaemon:
             key=str(store_id or "").strip(),
             loader=lambda: self._probe_bunjang_status_uncached(runtime),
             thread_prefix="nnos-bj-probe",
+            fallback=(False, "warming"),
             ttl_sec=ttl_sec,
         )
 
@@ -3589,6 +3620,7 @@ class HeadlessHubDaemon:
         )
         return {
             "store_id": store_id,
+            "exists": bool(seen) and not missing,
             "missing": missing,
             "missing_count": len(missing),
             "existing_count": len(seen) - len(missing),
