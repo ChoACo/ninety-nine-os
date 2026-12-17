@@ -95,6 +95,7 @@ class BandLedgerServiceMixin:
             BandLedgerPost,
             BandLedgerRepository,
             extract_band_pid,
+            is_band_notice,
             normalize_band_url,
         )
 
@@ -162,6 +163,14 @@ class BandLedgerServiceMixin:
                 if status_label == "입찰 후보"
                 else "ACTIVE"
             )
+            body_text = str(row.get("body_text") or row.get("content") or "").strip()
+            if is_band_notice(
+                title=title,
+                body_text=body_text,
+                list_price_krw=list_price,
+                brand=inferred.brand,
+            ):
+                post_status = "NOTICE"
             standalone_posts.append(
                 BandLedgerPost(
                     band_pid=extract_band_pid(url),
@@ -169,6 +178,7 @@ class BandLedgerServiceMixin:
                     post_url=url,
                     account_id=str(row.get("account_id") or "default") or "default",
                     title=title,
+                    body_text=body_text,
                     brand=inferred.brand,
                     category=inferred.category,
                     gender_target=inferred.gender_target.value,
@@ -180,6 +190,7 @@ class BandLedgerServiceMixin:
                     post_status=post_status,
                     comment_count=max(0, int(row.get("comment_count") or 0)),
                     comments_summary=str(row.get("comments_summary") or ""),
+                    buyer_name=str(row.get("buyer_name") or ""),
                     winning_comment=str(row.get("winning_or_last_comment") or ""),
                     thumbnail_path=str(row.get("thumbnail_path") or ""),
                     photo_urls=tuple(
@@ -238,6 +249,7 @@ class BandLedgerServiceMixin:
         repaired_meta = (
             0 if incremental else band_repo.repair_all_metadata(days=max(days, 90))
         )
+        notice_posts = band_repo.reconcile_notice_posts()
 
         backed_up_photos = 0
         storage = getattr(self, "storage", None)
@@ -255,11 +267,13 @@ class BandLedgerServiceMixin:
                     continue
 
         link_result = ChannelCrossLinker(self.db).reconcile_band_to_skus(days=days)
+        notice_auto_links = band_repo.unlink_notice_auto_matches()
         from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
 
         band_sold_synced = CoreSyncOrchestrator(self.db).reconcile_band_sold_to_os(
             grace_days=7
         )
+        listing_reconcile = band_repo.reconcile_channel_listings()
         return {
             "total_posts": int(scan.get("total", len(rows))),
             "matched_skus": int(link_result.get("linked_1to1", 0)),
@@ -271,6 +285,9 @@ class BandLedgerServiceMixin:
             "confirmed_sold": int(scan.get("confirmed", 0)),
             "bid_candidates": int(scan.get("candidates", 0)),
             "band_sold_synced": band_sold_synced,
+            "notice_posts": notice_posts,
+            "notice_auto_links_removed": notice_auto_links,
+            "band_listing_reconcile": listing_reconcile,
             "deleted_posts": len(deleted_pids),
             "days": days,
         }

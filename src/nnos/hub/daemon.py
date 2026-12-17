@@ -255,6 +255,21 @@ class HeadlessHubDaemon:
         self._event_bus.publish("ledger_changed", store_id, event_payload)
         return event_payload
 
+    @staticmethod
+    def _reconcile_band_ledger_ssot(runtime: Any) -> dict[str, int]:
+        """Repair legacy notices and Band listing state after scan/rotation writes."""
+        from nnos.ledger.band_ledger_repo import BandLedgerRepository
+
+        repo = BandLedgerRepository(runtime.db)
+        notices = repo.reconcile_notice_posts()
+        unlinked_notices = repo.unlink_notice_auto_matches()
+        listing_changes = repo.reconcile_channel_listings()
+        return {
+            "notices_classified": notices,
+            "notice_auto_links_removed": unlinked_notices,
+            **listing_changes,
+        }
+
     def _ensure_media_telemetry(self, store_id: str) -> dict[str, Any]:
         with self._lock:
             entry = self._media_telemetry.get(store_id)
@@ -821,9 +836,9 @@ class HeadlessHubDaemon:
                            JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid
                            WHERE ccl.sku_id = s.sku_id
                              AND UPPER(ccl.channel_code) = 'BAND'
-                             AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
-                                 'SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'
-                             )
+                              AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
+                                  'SOLD', 'DELETED', 'ENDED', 'CANCELLED', 'DISMISSED', 'NOTICE'
+                              )
                        ) AS band_ledger_active,
                        COALESCE(
                            (
@@ -831,9 +846,9 @@ class HeadlessHubDaemon:
                                JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid
                                WHERE ccl.sku_id = s.sku_id
                                  AND UPPER(ccl.channel_code) = 'BAND'
-                                 AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
-                                     'SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'
-                                 )
+                                  AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
+                                      'SOLD', 'DELETED', 'ENDED', 'CANCELLED', 'DISMISSED', 'NOTICE'
+                                  )
                                ORDER BY ccl.verified_at DESC LIMIT 1
                            ),
                            ''
@@ -885,8 +900,8 @@ class HeadlessHubDaemon:
                                    WHERE cl.sku_id = s.sku_id
                                      AND LOWER(cl.channel_code) = 'bunjang'
                                      AND COALESCE(cl.remote_listing_id, '') != ''
-                                   ORDER BY CASE WHEN cl.listing_status = 'ACTIVE' THEN 0 ELSE 1 END,
-                                            cl.updated_at DESC
+                            ORDER BY CASE WHEN cl.listing_status = 'ACTIVE' THEN 0 ELSE 1 END,
+                                     cl.updated_at DESC
                                    LIMIT 1
                                ),
                                ''
@@ -900,7 +915,9 @@ class HeadlessHubDaemon:
                                            json_extract(cl.channel_payload_json, '$.hidden'), 0
                                        ) = 1 THEN 1
                                        WHEN COALESCE(
-                                           json_extract(cl.channel_payload_json, '$.bunjang_hidden'), 0
+                                    json_extract(
+                                        cl.channel_payload_json, '$.bunjang_hidden'
+                                    ), 0
                                        ) = 1 THEN 1
                                        ELSE 0
                                    END
@@ -1346,7 +1363,8 @@ class HeadlessHubDaemon:
                 with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
                     unhide_res = unhide_fn([norm_sku], hidden=False)
                 bunjang_unhidden = bool(
-                    isinstance(unhide_res, dict) and (unhide_res.get("updated") or unhide_res.get("ok"))
+                    isinstance(unhide_res, dict)
+                    and (unhide_res.get("updated") or unhide_res.get("ok"))
                 )
             except Exception as exc:
                 bunjang_error = str(exc)
@@ -2400,12 +2418,15 @@ class HeadlessHubDaemon:
                         res = self.trigger_gear(store_id, gear_id="band_incremental_sync")
                         summary = str(res.get("summary") or res.get("detail") or "밴드 스캔 완료")
 
+                ssot_reconcile = self._reconcile_band_ledger_ssot(runtime)
+
                 with self._lock:
                     state = self._band_scan_jobs[store_id]
                     state["status"] = "COMPLETED"
                     state["progress_pct"] = 100
                     state["message"] = summary or "밴드 스캔 완료"
                     state["result_summary"] = summary or "밴드 스캔 완료"
+                    state["ssot_reconcile"] = ssot_reconcile
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("band_scan_finished", store_id, snap)
@@ -3009,6 +3030,8 @@ class HeadlessHubDaemon:
                         )
                     )
 
+                ssot_reconcile = self._reconcile_band_ledger_ssot(runtime)
+
                 with self._lock:
                     state = self._rotation_jobs[store_id]
                     state["status"] = job_status
@@ -3022,6 +3045,7 @@ class HeadlessHubDaemon:
                     state["progress_pct"] = 100
                     state["message"] = summary
                     state["result_summary"] = summary
+                    state["ssot_reconcile"] = ssot_reconcile
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("band_rotation_finished", store_id, snap)

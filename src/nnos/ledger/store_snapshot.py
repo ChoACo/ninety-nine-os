@@ -74,7 +74,7 @@ def has_band_ledger_sql(
         f"JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid "
         f"WHERE ccl.sku_id = {alias}.sku_id AND UPPER(ccl.channel_code) = 'BAND' "
         f"AND UPPER(COALESCE(bp.post_status, '')) NOT IN "
-        f"('SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'))"
+        f"('SOLD', 'DELETED', 'ENDED', 'CANCELLED', 'DISMISSED', 'NOTICE'))"
     )
 
 

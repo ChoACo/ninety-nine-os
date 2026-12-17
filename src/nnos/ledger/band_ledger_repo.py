@@ -62,6 +62,83 @@ def extract_band_post_title(body_text: object) -> str:
     return ""
 
 
+_BAND_NOTICE_RE = re.compile(
+    r"업뎃|좋은\s*아침|마감했|공지|휴무|안녕하세요|안내드립니다|감사합니다",
+    re.IGNORECASE,
+)
+_BAND_PRODUCT_SIZE_RE = re.compile(
+    r"(?:\b(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|FREE)\b|"
+    r"(?:44|55|66|77|88|90|95|100|105|110)(?:\s*[-~]\s*(?:44|55|66|77|88|90|95|100|105|110))?"
+    r"\s*(?:사이즈|가능|정도|까지)?|사이즈\s*[:：]?\s*(?:Free|프리|\d{2,3}|[XSML]))",
+    re.IGNORECASE,
+)
+_BAND_PRODUCT_PRICE_RE = re.compile(
+    r"(?:\d{1,3}(?:[,.]\d{3})+\s*(?:원)?|\d{4,6}\s*원|\d{4,6}\s*원대)"
+)
+_BAND_PRODUCT_BRAND_RE = re.compile(r"(?<![A-Za-z])[A-Z][A-Z0-9&'-]{1,}(?![A-Za-z])")
+
+
+def is_band_notice(
+    *,
+    title: object = "",
+    body_text: object = "",
+    list_price_krw: object = 0,
+    brand: object = "",
+) -> bool:
+    """Identify clear no-price notices without treating short manual listings as notices."""
+    try:
+        price = int(list_price_krw or 0)
+    except (TypeError, ValueError):
+        price = 0
+    if price > 0:
+        return False
+    text = " ".join((str(title or ""), str(body_text or ""))).strip()
+    if not text or not _BAND_NOTICE_RE.search(text):
+        return False
+    if (
+        _BAND_PRODUCT_SIZE_RE.search(text)
+        or _BAND_PRODUCT_PRICE_RE.search(text)
+        or _BAND_PRODUCT_BRAND_RE.search(text)
+    ):
+        return False
+    clean_brand = str(brand or "").strip().upper()
+    return clean_brand in {"", "기타", "UNKNOWN", "UNBRANDED", "NONE"}
+
+
+def _extract_post_buyer_name(
+    comments_summary: object,
+    winning_comment: object,
+    *,
+    account_id: object = "",
+) -> str:
+    """Extract a commenter nickname while ignoring known operator-account comments."""
+    from nnos.ledger.mobile_band_repo import extract_last_commenter_nickname
+
+    raw = str(comments_summary or "").strip() or str(winning_comment or "").strip()
+    if not raw:
+        return ""
+    account = str(account_id or "").strip().casefold()
+    operator_tokens = ("다미네계정", "운영자", "관리자", "밴드지기")
+    for part in re.split(r"[\r\n]+", raw):
+        candidate_text = part.strip()
+        if not candidate_text:
+            continue
+        candidate = extract_last_commenter_nickname(candidate_text, explicit_buyer="")
+        normalized = str(candidate or "").strip().casefold()
+        if not normalized:
+            continue
+        if normalized == account or any(token in normalized for token in operator_tokens):
+            continue
+        if account and account in candidate_text.casefold():
+            continue
+        return str(candidate).strip()
+    candidate = extract_last_commenter_nickname(raw, explicit_buyer="")
+    normalized = str(candidate or "").strip().casefold()
+    if normalized and not any(token in normalized for token in operator_tokens):
+        return str(candidate).strip()
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class BandLedgerPost:
     """One standalone 1st-class Naver Band ledger record with its own PID and metadata."""
@@ -226,7 +303,7 @@ class BandLedgerRepository:
                 band_pid = post.band_pid or extract_band_pid(url, post.post_uid)
                 existing = conn.execute(
                     "SELECT post_status, sold_price_krw, winning_comment, "
-                    "buyer_name, comment_count "
+                    "buyer_name, comments_summary, comment_count "
                     "FROM band_ledger_posts "
                     "WHERE band_pid = ? OR post_url = ? LIMIT 1;",
                     (band_pid, url),
@@ -234,6 +311,13 @@ class BandLedgerRepository:
                 status = post.post_status
                 sold_price = post.sold_price_krw
                 buyer_name = post.buyer_name
+                if is_band_notice(
+                    title=post.title,
+                    body_text=post.body_text,
+                    list_price_krw=post.list_price_krw,
+                    brand=post.brand,
+                ) and status not in {"SOLD", "DELETED", "ENDED"}:
+                    status = "NOTICE"
                 if existing is not None and str(existing["post_status"]) == "DISMISSED":
                     if post.comment_count <= int(existing["comment_count"] or 0):
                         status = "DISMISSED"
@@ -259,11 +343,18 @@ class BandLedgerRepository:
                         status = "SOLD"
                         if sold_price is None and existing["sold_price_krw"] is not None:
                             sold_price = int(existing["sold_price_krw"])
-                if status == "BID_CANDIDATE" and not str(buyer_name or "").strip():
-                    from nnos.ledger.mobile_band_repo import extract_last_commenter_nickname
-
-                    buyer_name = extract_last_commenter_nickname(
-                        post.comments_summary or post.winning_comment
+                if (
+                    status in {"BIDDING", "SOLD", "BID_CANDIDATE"}
+                    and post.comment_count >= 1
+                    and not str(buyer_name or "").strip()
+                ):
+                    buyer_name = _extract_post_buyer_name(
+                        post.comments_summary or str(existing["comments_summary"] or "")
+                        if existing is not None
+                        else post.comments_summary,
+                        post.winning_comment
+                        or (str(existing["winning_comment"] or "") if existing else ""),
+                        account_id=post.account_id,
                     )
                 conn.execute(
                     """
@@ -458,7 +549,14 @@ class BandLedgerRepository:
             explicit_confirmed = (
                 str(row["unsold_reason"] or "") == "CONFIRMED_BAND_ONLY"
             )
-            if explicit_confirmed or signal.status_label == "낙찰 확정":
+            if is_band_notice(
+                title=title,
+                body_text=body_text,
+                list_price_krw=list_price,
+                brand=str(row["brand"] or ""),
+            ):
+                post_status = "NOTICE"
+            elif explicit_confirmed or signal.status_label == "낙찰 확정":
                 post_status = "SOLD"
             elif signal.status_label == "입찰중 (마감전)":
                 post_status = "BIDDING"
@@ -504,6 +602,153 @@ class BandLedgerRepository:
                 last_synced_at=str(row["scraped_at"] or ""),
             )
         return self.upsert_posts(list(deduped.values()))
+
+    def reconcile_notice_posts(self) -> int:
+        """Classify legacy no-price announcement/greeting rows as NOTICE."""
+        now_iso = kst_now_iso()
+        changed = 0
+        with self._db.write_transaction() as conn:
+            rows = conn.execute(
+                "SELECT band_pid, title, body_text, list_price_krw, brand, post_status "
+                "FROM band_ledger_posts;"
+            ).fetchall()
+            for row in rows:
+                status = str(row["post_status"] or "").upper()
+                notice = is_band_notice(
+                    title=row["title"],
+                    body_text=row["body_text"],
+                    list_price_krw=row["list_price_krw"],
+                    brand=row["brand"],
+                )
+                if not notice or status in {"SOLD", "DELETED", "ENDED", "DISMISSED"}:
+                    continue
+                if status != "NOTICE":
+                    conn.execute(
+                        "UPDATE band_ledger_posts SET post_status = 'NOTICE', updated_at = ? "
+                        "WHERE band_pid = ?;",
+                        (now_iso, str(row["band_pid"])),
+                    )
+                    changed += 1
+        return changed
+
+    def unlink_notice_auto_matches(self) -> int:
+        """Prevent auto-matching/pickup of notice posts while preserving manual links."""
+        now_iso = kst_now_iso()
+        with self._db.write_transaction() as conn:
+            rows = conn.execute(
+                "SELECT band_pid FROM band_ledger_posts "
+                "WHERE UPPER(COALESCE(post_status, '')) = 'NOTICE';"
+            ).fetchall()
+            pids = [str(row["band_pid"] or "") for row in rows if row["band_pid"]]
+            if not pids:
+                return 0
+            placeholders = ",".join("?" for _ in pids)
+            links = conn.execute(
+                f"SELECT sku_id, remote_pid, account_id FROM cross_channel_links "
+                f"WHERE LOWER(channel_code) = 'band' AND remote_pid IN ({placeholders}) "
+                "AND UPPER(COALESCE(match_status, '')) NOT IN ('MANUAL', 'CONFIRMED', 'UNLINKED');",
+                tuple(pids),
+            ).fetchall()
+            if not links:
+                return 0
+            for link in links:
+                conn.execute(
+                    "UPDATE cross_channel_links SET match_status = 'UNLINKED', confidence = 0, "
+                    "match_rationale = '비상품 공지글 자동연결 제외', verified_at = ? "
+                    "WHERE LOWER(channel_code) = 'band' AND remote_pid = ?;",
+                    (now_iso, str(link["remote_pid"])),
+                )
+                conn.execute(
+                    "UPDATE channel_listings SET listing_status = 'DELISTED', updated_at = ? "
+                    "WHERE sku_id = ? AND LOWER(channel_code) = 'band' "
+                    "AND account_id = ? AND listing_status IN ('ACTIVE', 'RESERVED') "
+                    "AND (remote_listing_id = ? OR remote_url = (SELECT post_url "
+                    "FROM band_ledger_posts WHERE band_pid = ?));",
+                    (
+                        now_iso,
+                        str(link["sku_id"]),
+                        str(link["account_id"] or "default"),
+                        str(link["remote_pid"]),
+                        str(link["remote_pid"]),
+                    ),
+                )
+            return len(links)
+
+    def reconcile_channel_listings(self) -> dict[str, int]:
+        """Keep Band channel_listings aligned with post status and dedupe ACTIVE rows."""
+        now_iso = kst_now_iso()
+        with self._db.write_transaction() as conn:
+            notice_listings = conn.execute(
+                """
+                UPDATE channel_listings AS listing
+                SET listing_status = 'DELISTED', updated_at = ?
+                WHERE LOWER(listing.channel_code) = 'band'
+                  AND listing.listing_status IN ('ACTIVE', 'RESERVED')
+                  AND EXISTS (
+                      SELECT 1 FROM band_ledger_posts AS post
+                      WHERE UPPER(COALESCE(post.post_status, '')) = 'NOTICE'
+                        AND (listing.remote_listing_id = post.band_pid
+                             OR RTRIM(COALESCE(listing.remote_url, ''), '/') =
+                                RTRIM(COALESCE(post.post_url, ''), '/'))
+                  );
+                """,
+                (now_iso,),
+            ).rowcount
+            terminal = conn.execute(
+                """
+                UPDATE channel_listings AS listing
+                SET listing_status = CASE UPPER(post.post_status)
+                        WHEN 'SOLD' THEN 'SOLD_HERE'
+                        WHEN 'DELETED' THEN 'DELISTED'
+                        WHEN 'ENDED' THEN 'DELISTED'
+                        ELSE listing.listing_status
+                    END,
+                    updated_at = ?
+                FROM cross_channel_links AS link
+                JOIN band_ledger_posts AS post ON post.band_pid = link.remote_pid
+                WHERE LOWER(listing.channel_code) = 'band'
+                  AND LOWER(link.channel_code) = 'band'
+                  AND link.match_status != 'UNLINKED'
+                  AND listing.sku_id = link.sku_id
+                  AND COALESCE(listing.account_id, 'default') = COALESCE(link.account_id, 'default')
+                  AND (COALESCE(listing.remote_listing_id, '') = link.remote_pid
+                       OR RTRIM(COALESCE(listing.remote_url, ''), '/') =
+                          RTRIM(COALESCE(link.remote_url, post.post_url, ''), '/'))
+                  AND UPPER(post.post_status) IN ('SOLD', 'DELETED', 'ENDED')
+                  AND listing.listing_status != CASE UPPER(post.post_status)
+                        WHEN 'SOLD' THEN 'SOLD_HERE' ELSE 'DELISTED' END;
+                """,
+                (now_iso,),
+            ).rowcount
+            duplicate_rows = conn.execute(
+                """
+                SELECT listing_id FROM (
+                    SELECT listing_id,
+                            ROW_NUMBER() OVER (
+                               PARTITION BY sku_id, LOWER(channel_code),
+                                            COALESCE(account_id, 'default')
+                               ORDER BY COALESCE(updated_at, '') DESC,
+                                        COALESCE(published_at, '') DESC,
+                                        listing_id DESC
+                           ) AS row_num
+                    FROM channel_listings
+                    WHERE LOWER(channel_code) = 'band' AND listing_status = 'ACTIVE'
+                ) WHERE row_num > 1;
+                """
+            ).fetchall()
+            listing_ids = [str(row["listing_id"]) for row in duplicate_rows]
+            if listing_ids:
+                placeholders = ",".join("?" for _ in listing_ids)
+                conn.execute(
+                    f"UPDATE channel_listings SET listing_status = 'DELISTED', updated_at = ? "
+                    f"WHERE listing_id IN ({placeholders});",
+                    (now_iso, *listing_ids),
+                )
+        return {
+            "status_transitions": max(0, int(terminal or 0)),
+            "notice_listings_delisted": max(0, int(notice_listings or 0)),
+            "duplicates_delisted": len(listing_ids),
+        }
 
     def repair_all_metadata(self, *, days: int = 90) -> int:
         """Re-run deterministic metadata repair on existing standalone Band posts."""
@@ -1088,24 +1333,32 @@ class BandLedgerRepository:
 
     def summarize(self, *, days: int = 30) -> dict[str, Any]:
         posts = self.list_posts(days=days)
+        product_posts = [post for post in posts if post.post_status.upper() != "NOTICE"]
         sold_revenue = sum(
             int(p.sold_price_krw or p.list_price_krw or 0)
-            for p in posts
+            for p in product_posts
             if p.post_status == "SOLD"
         )
         return {
-            "total": len(posts),
-            "active": sum(1 for p in posts if p.post_status != "SOLD"),
-            "sold": sum(1 for p in posts if p.post_status == "SOLD"),
-            "sold_revenue_krw": sold_revenue,
-            "linked": sum(1 for p in posts if bool(p.linked_sku_id)),
-            "band_only": sum(1 for p in posts if not p.linked_sku_id),
-            "missing_photo_count": sum(
-                1 for p in posts if not p.thumbnail_path and not p.photo_urls
+            "total": len(product_posts),
+            "active": sum(
+                1 for p in product_posts
+                if p.post_status.upper() not in {"SOLD", "DELETED", "ENDED", "DISMISSED"}
             ),
-            "missing_brand_count": sum(1 for p in posts if not str(p.brand or "").strip()),
+            "sold": sum(1 for p in product_posts if p.post_status == "SOLD"),
+            "sold_revenue_krw": sold_revenue,
+            "linked": sum(1 for p in product_posts if bool(p.linked_sku_id)),
+            "band_only": sum(1 for p in product_posts if not p.linked_sku_id),
+            "missing_photo_count": sum(
+                1 for p in product_posts if not p.thumbnail_path and not p.photo_urls
+            ),
+            "missing_brand_count": sum(
+                1 for p in product_posts if not str(p.brand or "").strip()
+            ),
             "commented_active_count": sum(
-                1 for p in posts if p.post_status != "SOLD" and int(p.comment_count or 0) > 0
+                1 for p in product_posts
+                if p.post_status.upper() in {"ACTIVE", "BIDDING"}
+                and int(p.comment_count or 0) > 0
             ),
         }
 
@@ -1117,5 +1370,6 @@ __all__ = [
     "extract_band_pid",
     "extract_band_post_title",
     "format_short_band_pid",
+    "is_band_notice",
     "normalize_band_url",
 ]
