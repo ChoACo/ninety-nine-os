@@ -403,7 +403,17 @@ export async function renderRotationView(signal) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      updateLiveRotJob(res?.job || res || { status: "RUNNING", requested_count: skuIds.length, completed_count: 0 });
+      const job = res?.job || res || { status: "RUNNING", requested_count: skuIds.length, completed_count: 0 };
+      updateLiveRotJob(job);
+      const st = String(job.status || "").toUpperCase();
+      if (st === "FAILED" || st === "SKIPPED_LOCKOUT" || (job.error && !job.queued_count)) {
+        showToast(toastHost, job.message || job.error || "밴드 예약 발행이 거부되었습니다.", {
+          kind: "error",
+          durationMs: 4500,
+        });
+        if (btn) btn.disabled = false;
+        return;
+      }
       hud.setJob(`로테이션 예약 시작 (${skuIds.length}건)...`);
       showToast(toastHost, `${skuIds.length}건 밴드 예약 발행을 시작했습니다.`, { kind: "success" });
       state.rotSelected.clear();

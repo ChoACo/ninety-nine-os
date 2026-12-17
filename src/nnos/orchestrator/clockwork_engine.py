@@ -353,6 +353,13 @@ class AutonomousClockworkEngine:
             # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
             if gear.gear_id == "band_incremental_sync" and mutated:
                 self._next_due["band_sold_bunjang_hide"] = current
+            if status == "OK":
+                logger.info(
+                    "자율 톱니바퀴 [%s/%s] 완료: %s",
+                    self.store_profile_id,
+                    gear.gear_id,
+                    summary,
+                )
             result = ClockworkRunResult(
                 gear_id=gear.gear_id,
                 label=gear.label,
@@ -368,6 +375,7 @@ class AutonomousClockworkEngine:
                 gear.gear_id,
                 gear.error_backoff_sec,
                 exc,
+                exc_info=True,
             )
             self._next_due[gear.gear_id] = current + timedelta(
                 seconds=gear.error_backoff_sec
@@ -393,8 +401,11 @@ class AutonomousClockworkEngine:
             if bool(sku.attributes.get("bunjang_deleted_after_3d")):
                 continue
             for listing in listing_repo.list_for_sku(sku.sku_id):
+                payload = getattr(listing, "channel_payload", None) or {}
                 is_hidden = bool(
-                    getattr(listing, "channel_payload", {}).get("hidden")
+                    payload.get("bunjang_hidden")
+                    or payload.get("hidden")
+                    or sku.attributes.get("bunjang_hidden")
                 )
                 if (
                     listing.channel_code == ChannelCode.BUNJANG

@@ -40,21 +40,21 @@ def test_lightweight_flags_applied_only_in_background_mode(
         target_url="https://www.band.us",
         background=True,
     )
-    assert "--headless=new" in bg_args
+    assert "--headless=new" not in bg_args
     for flag in LIGHTWEIGHT_AUTOMATION_FLAGS:
         assert flag in bg_args
     assert "--renderer-process-limit=2" in bg_args
 
-    monkeypatch.setenv("BAND_CHROME_HEADLESS", "0")
-    headed_bg_args = build_chrome_launch_arguments(
+    monkeypatch.setenv("BAND_CHROME_HEADLESS", "1")
+    headless_bg_args = build_chrome_launch_arguments(
         chrome_executable=Path("chrome.exe"),
         profile_dir=tmp_path / "prof",
         target_url="https://www.band.us",
         background=True,
     )
-    assert "--headless=new" not in headed_bg_args
+    assert "--headless=new" in headless_bg_args
     for flag in LIGHTWEIGHT_AUTOMATION_FLAGS:
-        assert flag in headed_bg_args
+        assert flag in headless_bg_args
 
     gui_args = build_chrome_launch_arguments(
         chrome_executable=Path("chrome.exe"),
@@ -108,13 +108,13 @@ def test_band_session_open_applies_flags_and_headless_switch(
         return launched
 
     args = _run_open(tmp_path / "prof1", env_headless=None)
-    assert "--headless=new" in args
+    assert "--headless=new" not in args
     assert "--renderer-process-limit=2" in args
     assert "--disable-gpu" in args
 
-    headed_args = _run_open(tmp_path / "prof2", env_headless="0")
-    assert "--headless=new" not in headed_args
-    assert "--renderer-process-limit=2" in headed_args
+    headless_args = _run_open(tmp_path / "prof2", env_headless="1")
+    assert "--headless=new" in headless_args
+    assert "--renderer-process-limit=2" in headless_args
 
     manual_args = _run_open(
         tmp_path / "prof3",

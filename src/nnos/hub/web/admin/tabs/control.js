@@ -155,14 +155,28 @@ export async function renderControlView(signal) {
   });
   host.querySelectorAll(".exc-act-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const payload = { item_id: btn.dataset.id, action: btn.dataset.act };
-      if (btn.dataset.price) payload.price_krw = Number(btn.dataset.price);
-      await client.apiFetch(`/api/stores/${sid}/exceptions/action`, {
-        method: "POST",
-        body: JSON.stringify(payload),
+      const card = btn.closest(".kpi-tile");
+      const cardBtns = card ? Array.from(card.querySelectorAll(".exc-act-btn")) : [btn];
+      cardBtns.forEach((b) => {
+        b.disabled = true;
       });
-      showToast(toastHost, `예외 항목(${btn.dataset.act})을 처리했습니다.`);
-      void hooks.refreshActiveTab();
+      try {
+        const payload = { item_id: btn.dataset.id, action: btn.dataset.act };
+        if (btn.dataset.price) payload.price_krw = Number(btn.dataset.price);
+        const res = await client.apiFetch(`/api/stores/${sid}/exceptions/action`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        client.invalidate?.(`/api/stores/${sid}/mission-control`);
+        client.invalidate?.(`/api/stores/${sid}/exceptions`);
+        showToast(toastHost, res?.detail || `예외 항목(${btn.dataset.act})을 처리했습니다.`);
+        await hooks.refreshActiveTab();
+      } catch (err) {
+        showToast(toastHost, `예외 처리 실패: ${err?.message || err}`, "error");
+        cardBtns.forEach((b) => {
+          b.disabled = false;
+        });
+      }
     });
   });
 }

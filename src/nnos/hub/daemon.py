@@ -396,27 +396,33 @@ class HeadlessHubDaemon:
                 try:
                     self._maybe_run_daily_backup()
                 except Exception as exc:
-                    logger.debug("Daily SQLite backup check failed: %s", exc)
+                    logger.warning("Daily SQLite backup check failed: %s", exc, exc_info=True)
             if not self._stop_event.is_set():
                 try:
                     self._maybe_run_damine_comment_permission()
                 except Exception as exc:
-                    logger.debug("Damine 21:00/21:30 permission check failed: %s", exc)
+                    logger.warning(
+                        "Damine 21:00/21:30 permission check failed: %s", exc, exc_info=True
+                    )
             if not self._stop_event.is_set():
                 try:
                     self._maybe_run_damine_2105_winner_mentions()
                 except Exception as exc:
-                    logger.debug("Damine 21:05 winner mention check failed: %s", exc)
+                    logger.warning(
+                        "Damine 21:05 winner mention check failed: %s", exc, exc_info=True
+                    )
             if not self._stop_event.is_set():
                 try:
                     self._maybe_run_channel_session_watchdog()
                 except Exception as exc:
-                    logger.debug("Channel session watchdog check failed: %s", exc)
+                    logger.warning(
+                        "Channel session watchdog check failed: %s", exc, exc_info=True
+                    )
             if not self._stop_event.is_set():
                 try:
                     self._maybe_run_storage_janitor()
                 except Exception as exc:
-                    logger.debug("Storage janitor check failed: %s", exc)
+                    logger.warning("Storage janitor check failed: %s", exc, exc_info=True)
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
@@ -957,6 +963,8 @@ class HeadlessHubDaemon:
         if action_key not in {
             "confirm_sold",
             "confirm_bid",
+            "hide",
+            "dismiss",
             "requeue",
             "release_unlisted",
             "release_all_unlisted",
@@ -1057,6 +1065,79 @@ class HeadlessHubDaemon:
                 )
             )
             detail = f"판매 확정 ({final_price:,}원)"
+        elif action_key == "hide":
+            hide_fn = getattr(runtime, "hide_bunjang_skus", None)
+            if callable(hide_fn) and entry.sku_id:
+                try:
+                    hide_fn([entry.sku_id])
+                except Exception as exc:
+                    logger.warning("예외 숨김 처리 중 번장 숨김 호출 경고 (%s): %s", entry.sku_id, exc)
+            now_iso = now.isoformat(timespec="seconds")
+            with runtime.db.write_transaction() as conn:
+                if entry.listing_id:
+                    conn.execute(
+                        """
+                        UPDATE channel_listings
+                        SET listing_status = 'DELISTED',
+                            error_detail = '',
+                            updated_at = ?
+                        WHERE listing_id = ?;
+                        """,
+                        (now_iso, entry.listing_id),
+                    )
+                if entry.job_id:
+                    conn.execute(
+                        """
+                        UPDATE outbox_jobs
+                        SET status = 'CANCELLED',
+                            last_error = '',
+                            updated_at = ?
+                        WHERE job_id = ?;
+                        """,
+                        (now_iso, entry.job_id),
+                    )
+            detail = "연결 상품 숨김 및 예외 해제 완료"
+        elif action_key == "dismiss":
+            now_iso = now.isoformat(timespec="seconds")
+            with runtime.db.write_transaction() as conn:
+                if entry.listing_id:
+                    conn.execute(
+                        """
+                        UPDATE channel_listings
+                        SET listing_status = CASE
+                                WHEN listing_status = 'RECONCILE_REQUIRED' THEN 'ACTIVE'
+                                ELSE listing_status
+                            END,
+                            error_detail = '',
+                            updated_at = ?
+                        WHERE listing_id = ?;
+                        """,
+                        (now_iso, entry.listing_id),
+                    )
+                if entry.job_id:
+                    conn.execute(
+                        """
+                        UPDATE outbox_jobs
+                        SET status = 'CANCELLED',
+                            last_error = '',
+                            updated_at = ?
+                        WHERE job_id = ?;
+                        """,
+                        (now_iso, entry.job_id),
+                    )
+                if entry.kind == "bid" and entry.sku_id:
+                    conn.execute(
+                        """
+                        UPDATE band_rotation_state
+                        SET highest_bid_krw = NULL,
+                            winning_bidder_name = NULL,
+                            winning_comment_text = NULL,
+                            updated_at = ?
+                        WHERE sku_id = ?;
+                        """,
+                        (now_iso, entry.sku_id),
+                    )
+            detail = "예외 항목 무시(해제) 완료"
         elif action_key == "requeue":
             if entry.job_id is None:
                 raise ValueError("No outbox job_id available to requeue")
@@ -2733,6 +2814,21 @@ class HeadlessHubDaemon:
                     else {"sku_id": "", "error": str(entry).strip()}
                     for entry in (raw_failed if isinstance(raw_failed, (list, tuple)) else ())[:30]
                 ]
+                raw_rejected = list(data.get("skipped_ineligible") or ()) + list(
+                    data.get("blocked") or ()
+                )
+                rejected_entries = [
+                    {
+                        "sku_id": str(entry.get("sku_id") or ""),
+                        "error": str(
+                            entry.get("reason") or entry.get("error") or "밴드 예약 대상 제외"
+                        ).strip(),
+                    }
+                    if isinstance(entry, dict)
+                    else {"sku_id": "", "error": str(entry).strip()}
+                    for entry in raw_rejected[:30]
+                ]
+                combined_failed = failed_entries + rejected_entries
                 raw_messages = data.get("messages") or ()
                 msg_entries = [
                     str(m).strip()
@@ -2749,24 +2845,35 @@ class HeadlessHubDaemon:
                     if isinstance(q, dict)
                 ]
                 first_reason = next(
-                    (e["error"] for e in failed_entries if e.get("error")),
+                    (e["error"] for e in combined_failed if e.get("error")),
                     msg_entries[0] if msg_entries else "",
                 )
-                summary = (
-                    f"밴드 예약 발행 완료: 성공 {queued_cnt}건"
-                    + (f" · 실패 {failed_cnt}건" if failed_cnt > 0 else "")
-                    + (f" ({first_reason[:120]})" if failed_cnt > 0 and first_reason else "")
-                )
+                rejected_zero = queued_cnt == 0 and (failed_cnt > 0 or len(rejected_entries) > 0)
+                if rejected_zero:
+                    job_status = "FAILED"
+                    eff_failed_cnt = max(failed_cnt, len(combined_failed))
+                    err_msg = first_reason or "예약 가능한 상품이 없습니다."
+                    summary = f"밴드 예약 발행 실패: {err_msg[:120]}"
+                else:
+                    job_status = "COMPLETED"
+                    eff_failed_cnt = failed_cnt
+                    err_msg = first_reason if failed_cnt > 0 else ""
+                    summary = (
+                        f"밴드 예약 발행 완료: 성공 {queued_cnt}건"
+                        + (f" · 실패 {failed_cnt}건" if failed_cnt > 0 else "")
+                        + (f" · 제외 {len(rejected_entries)}건" if rejected_entries else "")
+                        + (f" ({first_reason[:120]})" if first_reason and (failed_cnt > 0 or rejected_entries) else "")
+                    )
 
                 with self._lock:
                     state = self._rotation_jobs[store_id]
-                    state["status"] = "COMPLETED"
+                    state["status"] = job_status
                     state["queued_count"] = queued_cnt
-                    state["failed_count"] = failed_cnt
-                    state["failed"] = failed_entries
+                    state["failed_count"] = eff_failed_cnt
+                    state["failed"] = combined_failed
                     state["messages"] = msg_entries
                     state["queued"] = queued_entries
-                    state["error"] = first_reason if failed_cnt > 0 else ""
+                    state["error"] = err_msg
                     state["progress_current"] = len(cleaned_ids)
                     state["progress_pct"] = 100
                     state["message"] = summary

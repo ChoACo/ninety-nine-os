@@ -99,7 +99,7 @@ def pwa_exceptions_action(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.handle_exception_action,
             store_id,
@@ -108,3 +108,7 @@ def pwa_exceptions_action(
             price_krw=body.get("price_krw"),
         )
     )
+    cache = get_hub_cache()
+    cache.invalidate(f"mc:{store_id}")
+    cache.invalidate(f"live:{store_id}")
+    return res

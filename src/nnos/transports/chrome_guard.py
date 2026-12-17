@@ -21,18 +21,17 @@ _LIGHTWEIGHT_BASE_FLAGS: tuple[str, ...] = (
     "--disable-background-networking",
     "--disable-dev-shm-usage",
     "--renderer-process-limit=2",
-    "--blink-settings=imagesEnabled=false",
     "--window-size=1440,1000",
 )
 LIGHTWEIGHT_AUTOMATION_FLAGS: tuple[str, ...] = _LIGHTWEIGHT_BASE_FLAGS
 _HEADLESS_FLAG = "--headless=new"
-_FALSY_HEADLESS_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUTHY_HEADLESS_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def is_band_chrome_headless_enabled() -> bool:
-    """Return whether automation Chrome uses ``--headless=new`` (default: on)."""
-    raw = os.environ.get("BAND_CHROME_HEADLESS", "1").strip().lower()
-    return raw not in _FALSY_HEADLESS_VALUES
+    """Return whether automation Chrome uses ``--headless=new`` (default: off for stability)."""
+    raw = os.environ.get("BAND_CHROME_HEADLESS", "0").strip().lower()
+    return raw in _TRUTHY_HEADLESS_VALUES
 
 
 def automation_chrome_flags(*, headless: bool | None = None) -> tuple[str, ...]:
