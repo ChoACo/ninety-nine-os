@@ -326,3 +326,69 @@ def test_phase3_4_5_lockout_rbac_ip_and_binary_ingest(tmp_path: Path) -> None:
             assert row is not None
             assert not str(row[0]).startswith("ingest://")
             assert Path(str(row[0])).is_file()
+
+
+def test_migration_024_with_populated_child_fk_rows(tmp_path: Path) -> None:
+    """Ensure 024_offline_channel.sql succeeds on live DBs that have child FK rows."""
+    db_file = tmp_path / "populated.sqlite3"
+    db = LedgerDatabase(db_file, auto_migrate=False)
+    try:
+        from nnos.ledger.connection import MIGRATIONS_DIR
+
+        # Apply migrations 001..023 only
+        for sql_file in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            if sql_file.name.startswith("024_"):
+                continue
+            sql_text = sql_file.read_text(encoding="utf-8")
+            with db.write_transaction() as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations "
+                    "(version TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL);"
+                )
+                db._execute_sql_script_in_tx(conn, sql_text)
+                import hashlib as _hl
+
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?);",
+                    (
+                        sql_file.name,
+                        _hl.sha256(sql_text.encode("utf-8")).hexdigest(),
+                        "2026-12-17T00:00:00+09:00",
+                    ),
+                )
+
+        # Populate child rows referencing skus (channel_listings, sku_media, sale_outcomes)
+        with db.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO skus (
+                    sku_id, sku_code, content_uid, state, lock_version, title,
+                    sourced_at, updated_at
+                ) VALUES ('s1', 'SKU-1', 'c1', 'LISTED', 1, 'Test', '2026-12-17', '2026-12-17');
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO channel_listings (
+                    listing_id, sku_id, channel_code, account_id,
+                    listed_price_krw, listing_status, updated_at
+                ) VALUES ('l1', 's1', 'bunjang', 'default', 10000, 'ACTIVE', '2026-12-17');
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO sale_outcomes (
+                    outcome_id, sku_id, channel_code, initial_list_price_krw,
+                    final_sold_price_krw, sold_at, source
+                ) VALUES ('o1', 's1', 'KARROT', 10000, 9000, '2026-12-17', 'MANUAL_CONFIRM');
+                """
+            )
+
+        applied = db.migrate()
+        assert applied == ["024_offline_channel.sql"]
+        with db.read_connection() as conn:
+            assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM channel_listings;").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM sale_outcomes;").fetchone()[0] == 1
+    finally:
+        db.close()

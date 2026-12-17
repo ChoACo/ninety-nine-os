@@ -278,6 +278,7 @@ class LedgerDatabase:
             raise LedgerMigrationError(f"No migration SQL files found in {source_dir}")
 
         applied_now: list[str] = []
+        pending: list[tuple[str, str, str]] = []
         with self.write_transaction() as conn:
             conn.execute(
                 """
@@ -305,14 +306,26 @@ class LedgerDatabase:
                             f"expected {existing[version]}, got {checksum}"
                         )
                     continue
+                pending.append((version, sql_text, checksum))
 
-                # Execute each statement inside the current BEGIN IMMEDIATE transaction.
-                self._execute_sql_script_in_tx(conn, sql_text)
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?);",
-                    (version, checksum, kst_now_iso()),
-                )
-                applied_now.append(version)
+        for version, sql_text, checksum in pending:
+            needs_fk_off = "pragma foreign_keys = off" in sql_text.lower()
+            with self._write_lock:
+                raw_conn = self._get_thread_connection()
+                if needs_fk_off:
+                    raw_conn.execute("PRAGMA foreign_keys = OFF;")
+                try:
+                    with self.write_transaction() as tx_conn:
+                        self._execute_sql_script_in_tx(tx_conn, sql_text)
+                        tx_conn.execute(
+                            "INSERT INTO schema_migrations (version, sha256, applied_at) "
+                            "VALUES (?, ?, ?);",
+                            (version, checksum, kst_now_iso()),
+                        )
+                    applied_now.append(version)
+                finally:
+                    if needs_fk_off:
+                        raw_conn.execute("PRAGMA foreign_keys = ON;")
 
         return applied_now
 
