@@ -7,7 +7,11 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from nnos.transports.chrome_guard import acquire_global_chrome_lock, block_heavy_resources
+from nnos.transports.chrome_guard import (
+    acquire_global_chrome_lock,
+    block_heavy_resources,
+    unblock_heavy_resources,
+)
 
 from .band_inventory import ACTIVE, BandInventoryStore
 from .band_jobs import KST, load_jobs, save_jobs
@@ -397,6 +401,7 @@ class BandSoldScanner:
                                                           max(1, len(active_accounts) * total)))
                         finally:
                             try:
+                                unblock_heavy_resources(page)
                                 browser.close()
                             except Exception:
                                 pass

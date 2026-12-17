@@ -971,6 +971,9 @@ class WebCDPTransport:
                 continue
             if self.is_owned_page_url(other.url) or is_blank_or_newtab_url(other.url):
                 try:
+                    from nnos.transports.chrome_guard import unblock_heavy_resources
+
+                    unblock_heavy_resources(other)
                     other.close()
                 except Exception as _exc:
                     logger.debug("web_cdp ignored error: %s", _exc)
@@ -1120,6 +1123,13 @@ class WebCDPTransport:
             return
         if count_as_stale:
             self._disposed_stale_handles += 1
+        try:
+            from nnos.transports.chrome_guard import unblock_heavy_resources
+
+            for page in handle.pages():
+                unblock_heavy_resources(page)
+        except Exception:
+            pass
         try:
             handle.disconnect()
         except Exception:

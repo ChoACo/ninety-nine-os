@@ -365,6 +365,19 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 == remote_id
                 or current_sku.sku_code.strip() == remote_id
             )
+            existing = [
+                listing
+                for listing in listings.list_for_sku(sku.sku_id)
+                if listing.channel_code == ChannelCode.BUNJANG
+                and listing.account_id == account_id
+                and (
+                    not str(listing.remote_listing_id or "").strip()
+                    or listing.listing_status == ListingStatus.DRAFT
+                )
+            ]
+            has_draft_listing = any(
+                listing.listing_status == ListingStatus.DRAFT for listing in existing
+            )
             if (
                 current_sku is None
                 or current_sku.state
@@ -378,8 +391,9 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 or (
                     not matches_remote_pid
                     if allow_existing_pid_match
-                    else bool(
-                        str(current_sku.attributes.get("bunjang_pid") or "").strip()
+                    else (
+                        bool(str(current_sku.attributes.get("bunjang_pid") or "").strip())
+                        and not has_draft_listing
                     )
                 )
             ):
@@ -392,15 +406,6 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 )
                 is not None
             ):
-                return None
-            existing = [
-                listing
-                for listing in listings.list_for_sku(sku.sku_id)
-                if listing.channel_code == ChannelCode.BUNJANG
-                and listing.account_id == account_id
-                and not listing.remote_listing_id
-            ]
-            if len(existing) > 1:
                 return None
             if existing:
                 current_listing = existing[0]

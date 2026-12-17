@@ -676,9 +676,13 @@ class BandHistoryCollector:
 
     def _close_session(self, account_id: str) -> None:
         active = getattr(self, "_active_sessions", {}).pop(account_id, None)
-        getattr(self, "_active_pages", {}).pop(account_id, None)
+        page = getattr(self, "_active_pages", {}).pop(account_id, None)
         guard = getattr(self, "_active_session_guards", {}).pop(account_id, None)
         try:
+            if page is not None:
+                from nnos.transports.chrome_guard import unblock_heavy_resources
+
+                unblock_heavy_resources(page)
             if active is not None:
                 prune_guard = None
                 if len(active) == 3:

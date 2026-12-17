@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,12 +23,18 @@ from nnos.v3_server.config import ServerSettings, StoreConfig
 from nnos.v3_server.daemon_bridge import DaemonBridge
 
 
-def test_chrome_guard_absorbs_cancelled_error_on_route_abort() -> None:
+def test_chrome_guard_absorbs_route_exception_and_unblocks() -> None:
     captured_handler = {}
 
     class FakePage:
+        def __init__(self) -> None:
+            self.unrouted = []
+
         def route(self, pattern: str, handler) -> None:
             captured_handler["fn"] = handler
+
+        def unroute_all(self, *, behavior: str = "default") -> None:
+            self.unrouted.append(behavior)
 
     page = FakePage()
     block_heavy_resources(page)
@@ -39,12 +44,11 @@ def test_chrome_guard_absorbs_cancelled_error_on_route_abort() -> None:
         request = SimpleNamespace(resource_type="image")
 
         def abort(self) -> None:
-            raise asyncio.CancelledError("Target page, context or browser has been closed")
+            raise RuntimeError("Target closed")
 
         def continue_(self) -> None:
-            raise asyncio.CancelledError("Target page, context or browser has been closed")
+            raise RuntimeError("Target closed")
 
-    # Must not raise asyncio.CancelledError
     handler(FakeRoute())
 
 

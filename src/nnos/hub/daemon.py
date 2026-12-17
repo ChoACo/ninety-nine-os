@@ -552,13 +552,33 @@ class HeadlessHubDaemon:
             raise KeyError(f"Unknown store_id: {store_id}")
         now = kst_now()
         ledger_data = MissionControlReadRepository(runtime.db).read_ledger_data(now)
+        from nnos.ledger.store_snapshot import read_store_snapshot
+
+        with runtime.db.read_connection() as conn:
+            ssot = read_store_snapshot(conn, now=now)
         clockwork_info = self.get_clockwork_status(store_id, activity_limit=15)
+        inv_counts = dict(ledger_data.inventory.counts)
+        inv_counts.update(
+            {
+                "total": ssot.total_skus,
+                "active": ssot.active_skus,
+                "sold": ssot.sold_skus,
+                "both": ssot.both,
+                "bunjang_only": ssot.bunjang_only,
+                "band_only": ssot.band_only,
+                "unlisted": ssot.unlisted,
+            }
+        )
+        bj_dict = asdict(ledger_data.bunjang_status)
+        bj_dict["active_count"] = ssot.bunjang_active
+        bj_dict["hidden_or_reserved_count"] = ssot.bunjang_hidden
+        bj_dict["last_synced_at"] = ssot.bunjang_last_synced_at
         return {
             "store_id": store_id,
             "captured_at": ledger_data.captured_at.isoformat(),
             "month": ledger_data.captured_at.month,
             "inventory": {
-                "counts": dict(ledger_data.inventory.counts),
+                "counts": inv_counts,
                 "revenue_krw": ledger_data.inventory.revenue_krw,
                 "cost_krw": ledger_data.inventory.cost_krw,
                 "net_margin_krw": ledger_data.inventory.net_margin_krw,
@@ -578,7 +598,7 @@ class HeadlessHubDaemon:
             "channel_health": [asdict(c) for c in ledger_data.channel_health],
             "business": asdict(ledger_data.business),
             "portfolio": [asdict(p) for p in ledger_data.portfolio],
-            "bunjang": asdict(ledger_data.bunjang_status),
+            "bunjang": bj_dict,
             "band": asdict(ledger_data.band_status),
             "other_channels": {
                 "sold_count": ledger_data.other_month_sold_count,
@@ -739,7 +759,9 @@ class HeadlessHubDaemon:
         where_clauses = ["s.state != 'LIQUIDATED'"]
         params: list[Any] = []
         if st == "ACTIVE":
-            where_clauses.append("s.state IN ('ANALYZED', 'LISTED', 'ROTATING', 'DRAFT')")
+            where_clauses.append(
+                "s.state IN ('ANALYZED', 'LISTED', 'ROTATING', 'DRAFT', 'SOURCED', 'PHOTOGRAPHED')"
+            )
         elif st == "SOLD":
             where_clauses.append("s.state = 'SOLD'")
         if q:
@@ -751,26 +773,22 @@ class HeadlessHubDaemon:
             params.extend([like, like, like, like, like])
         where_sql = " AND ".join(where_clauses)
 
+        from nnos.ledger.store_snapshot import (
+            existing_table_names,
+            has_band_sql,
+            has_bunjang_sql,
+            read_store_snapshot,
+        )
+
         with runtime.db.read_connection() as conn:
-            existing_tables = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table';"
-                ).fetchall()
-            }
-            counts_row = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN state = 'SOLD' THEN 1 ELSE 0 END) AS sold,
-                    SUM(CASE WHEN state != 'SOLD' AND state != 'LIQUIDATED' THEN 1 ELSE 0 END)
-                        AS active,
-                    SUM(CASE WHEN state = 'SOLD' AND LOWER(COALESCE(sold_channel, '')) = 'karrot'
-                        THEN 1 ELSE 0 END) AS karrot_sold
-                FROM skus
-                WHERE state != 'LIQUIDATED';
-                """
-            ).fetchone()
+            existing_tables = existing_table_names(conn)
+            ssot = read_store_snapshot(
+                conn,
+                now=kst_now(),
+                state_filter=st,
+                query=q,
+                existing_tables=existing_tables,
+            )
             band_select_sql = (
                 """
                        EXISTS (
@@ -813,39 +831,8 @@ class HeadlessHubDaemon:
                 if "band_rotation_state" in existing_tables
                 else "0 AS band_exposure_count,"
             )
-            has_bunjang_sql = """(
-                EXISTS (
-                    SELECT 1 FROM channel_listings AS cl
-                    WHERE cl.sku_id = s.sku_id
-                      AND LOWER(cl.channel_code) = 'bunjang'
-                      AND cl.listing_status = 'ACTIVE'
-                )
-                OR EXISTS (
-                    SELECT 1 FROM channel_listings AS cl2
-                    WHERE cl2.sku_id = s.sku_id
-                      AND LOWER(cl2.channel_code) = 'bunjang'
-                      AND COALESCE(cl2.remote_listing_id, '') != ''
-                      AND cl2.listing_status != 'DELISTED'
-                )
-            )"""
-            has_band_ledger_sql = (
-                "EXISTS (SELECT 1 FROM cross_channel_links AS ccl "
-                "JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid "
-                "WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND' "
-                "AND UPPER(COALESCE(bp.post_status, '')) NOT IN "
-                "('SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'))"
-                if {"cross_channel_links", "band_ledger_posts"}.issubset(existing_tables)
-                else "0"
-            )
-            has_band_sql = f"""(
-                EXISTS (
-                    SELECT 1 FROM channel_listings AS clb
-                    WHERE clb.sku_id = s.sku_id
-                      AND LOWER(clb.channel_code) = 'band'
-                      AND clb.listing_status IN ('ACTIVE', 'RESERVED')
-                )
-                OR {has_band_ledger_sql}
-            )"""
+            has_bunjang_sql_expr = has_bunjang_sql("s")
+            has_band_sql_expr = has_band_sql("s", existing_tables)
             channel_filter_sql = {
                 "BOTH": " AND state != 'SOLD' AND has_bunjang AND has_band",
                 "BUNJANG_ONLY": " AND state != 'SOLD' AND has_bunjang AND NOT has_band",
@@ -859,8 +846,8 @@ class HeadlessHubDaemon:
                            s.state, s.base_list_price_krw, s.final_sold_price,
                            s.sold_channel, s.sold_at, s.updated_at,
                            s.attributes_json,
-                           {has_bunjang_sql} AS has_bunjang,
-                           {has_band_sql} AS has_band,
+                           {has_bunjang_sql_expr} AS has_bunjang,
+                           {has_band_sql_expr} AS has_band,
                            EXISTS (
                                SELECT 1 FROM channel_listings AS cl
                                WHERE cl.sku_id = s.sku_id
@@ -937,27 +924,6 @@ class HeadlessHubDaemon:
                 (*params, cap),
             ).fetchall()
 
-            channel_counts_row = conn.execute(
-                f"""
-                WITH scoped AS (
-                    SELECT s.sku_id,
-                           s.state,
-                           {has_bunjang_sql} AS has_bunjang,
-                           {has_band_sql} AS has_band
-                    FROM skus AS s
-                    WHERE {where_sql}
-                )
-                SELECT
-                    COUNT(*) AS channel_all,
-                    SUM(CASE WHEN state != 'SOLD' AND has_bunjang AND has_band THEN 1 ELSE 0 END) AS both_cnt,
-                    SUM(CASE WHEN state != 'SOLD' AND has_bunjang AND NOT has_band THEN 1 ELSE 0 END) AS bj_only_cnt,
-                    SUM(CASE WHEN state != 'SOLD' AND NOT has_bunjang AND has_band THEN 1 ELSE 0 END) AS band_only_cnt,
-                    SUM(CASE WHEN state != 'SOLD' AND NOT has_bunjang AND NOT has_band THEN 1 ELSE 0 END) AS unlisted_cnt
-                FROM scoped;
-                """,
-                tuple(params),
-            ).fetchone()
-
         items = []
         for r in rows:
             sid_val = str(r["sku_id"] or "")
@@ -1001,15 +967,18 @@ class HeadlessHubDaemon:
             "state": st,
             "channel": ch,
             "counts": {
-                "total": int((counts_row["total"] if counts_row else 0) or 0),
-                "active": int((counts_row["active"] if counts_row else 0) or 0),
-                "sold": int((counts_row["sold"] if counts_row else 0) or 0),
-                "karrot_sold": int((counts_row["karrot_sold"] if counts_row else 0) or 0),
-                "channel_all": int((channel_counts_row["channel_all"] if channel_counts_row else 0) or 0),
-                "both": int((channel_counts_row["both_cnt"] if channel_counts_row else 0) or 0),
-                "bunjang_only": int((channel_counts_row["bj_only_cnt"] if channel_counts_row else 0) or 0),
-                "band_only": int((channel_counts_row["band_only_cnt"] if channel_counts_row else 0) or 0),
-                "unlisted": int((channel_counts_row["unlisted_cnt"] if channel_counts_row else 0) or 0),
+                "total": ssot.total_skus,
+                "active": ssot.active_skus,
+                "sold": ssot.sold_skus,
+                "karrot_sold": ssot.karrot_sold_skus,
+                "channel_all": ssot.channel_all,
+                "both": ssot.both,
+                "bunjang_only": ssot.bunjang_only,
+                "band_only": ssot.band_only,
+                "unlisted": ssot.unlisted,
+                "bunjang_active": ssot.bunjang_active,
+                "bunjang_hidden": ssot.bunjang_hidden,
+                "bunjang_last_synced_at": ssot.bunjang_last_synced_at,
             },
             "items": items,
         }
@@ -2228,6 +2197,18 @@ class HeadlessHubDaemon:
         )
         snapshot["accounts"] = self._probe_band_accounts(runtime, store_id=store_id)
         snapshot["scan_job"] = self.get_band_scan_status(store_id)
+        from nnos.ledger.store_snapshot import read_store_snapshot
+
+        with runtime.db.read_connection() as conn:
+            ssot = read_store_snapshot(conn, now=kst_now())
+        snapshot["store_snapshot"] = {
+            "band_active": ssot.band_active,
+            "band_reserved": ssot.band_reserved,
+            "band_sold": ssot.band_sold,
+            "band_last_synced_at": ssot.band_last_synced_at,
+            "both": ssot.both,
+            "band_only": ssot.band_only,
+        }
         return snapshot
 
     def resolve_unconfirmed_band_post(
@@ -3118,6 +3099,13 @@ class HeadlessHubDaemon:
             self._bunjang_sync_jobs[store_id] = job
 
         self._event_bus.publish("bunjang_sync_progress", store_id, dict(job))
+        logger.info("Server PC Bunjang sync (%s) started for store=%s", norm_mode, store_id)
+        self._append_live_op(
+            source="bunjang",
+            kind=f"bunjang_sync_start_{norm_mode}",
+            message=mode_labels[norm_mode],
+            store_id=store_id,
+        )
 
         def _worker() -> None:
             parts_summary: list[str] = []
@@ -3200,6 +3188,21 @@ class HeadlessHubDaemon:
                     state["result"] = result_payload
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
+                logger.info(
+                    "Server PC Bunjang sync (%s) completed for store=%s: %s",
+                    norm_mode,
+                    store_id,
+                    summary,
+                )
+                try:
+                    from nnos.v3_server.cache import get_hub_cache
+
+                    cache = get_hub_cache()
+                    cache.invalidate(f"mc:{store_id}")
+                    cache.invalidate(f"live:{store_id}")
+                    cache.invalidate(f"band:{store_id}:")
+                except Exception:
+                    pass
                 self._append_live_op(
                     source="bunjang",
                     kind=f"bunjang_sync_{norm_mode}",
@@ -4795,6 +4798,12 @@ class HeadlessHubDaemon:
 
                     active_slots = next_round
             finally:
+                try:
+                    from nnos.transports.chrome_guard import unblock_heavy_resources
+
+                    unblock_heavy_resources(ctx)
+                except Exception:
+                    pass
                 for tab in opened_tabs:
                     try:
                         tab.close()

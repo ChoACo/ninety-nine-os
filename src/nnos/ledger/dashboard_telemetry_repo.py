@@ -53,55 +53,9 @@ def _read_bunjang_status(
     conn: sqlite3.Connection,
     captured_date: str,
 ) -> PlatformStatusSnapshot:
-    inv_row = conn.execute(
-        """
-        WITH listing_state AS (
-            SELECT l.sku_id,
-                   MAX(CASE WHEN COALESCE(l.remote_listing_id, '') != ''
-                                 OR l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE')
-                            THEN 1 ELSE 0 END) AS registered,
-                   MAX(CASE WHEN l.listing_status = 'ACTIVE'
-                                 AND COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'),
-                                    json_extract(l.channel_payload_json, '$.bunjang_hidden'),
-                                              json_extract(l.channel_payload_json, '$.hidden'),
-                                              0) = 0
-                            THEN 1 ELSE 0 END) AS selling,
-                   MAX(CASE WHEN l.listing_status = 'DELISTED'
-                                 OR COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'),
-                                    json_extract(l.channel_payload_json, '$.bunjang_hidden'),
-                                             json_extract(l.channel_payload_json, '$.hidden'),
-                                             0) = 1
-                            THEN 1 ELSE 0 END) AS hidden,
-                   MAX(COALESCE(l.last_synced_at, '')) AS last_synced_at
-            FROM channel_listings AS l
-            JOIN skus AS s ON s.sku_id = l.sku_id
-            WHERE LOWER(l.channel_code) = 'bunjang'
-            GROUP BY l.sku_id
-        )
-        SELECT
-            COALESCE(SUM(CASE WHEN ls.registered = 1
-                                   AND s.state NOT IN ('SOLD', 'LIQUIDATED')
-                                   AND ls.selling = 1 AND ls.hidden = 0
-                              THEN 1 ELSE 0 END), 0) AS active_count,
-            COALESCE(SUM(CASE WHEN ls.registered = 1
-                                   AND s.state != 'LIQUIDATED'
-                                   AND ls.hidden = 1
-                              THEN 1 ELSE 0 END), 0) AS hidden_count,
-            COALESCE(SUM(CASE WHEN ls.registered = 1
-                                   AND s.state NOT IN ('SOLD', 'LIQUIDATED')
-                                   AND (COALESCE(json_extract(s.attributes_json,
-                                            '$.bunjang_sync_dirty'), 0) = 1
-                                        OR COALESCE(json_array_length(json_extract(
-                                            s.attributes_json, '$.bunjang_dirty_fields')), 0) > 0)
-                              THEN 1 ELSE 0 END), 0) AS dirty_count,
-            COALESCE(SUM(CASE WHEN ls.registered = 1
-                                   AND s.state NOT IN ('SOLD', 'LIQUIDATED')
-                              THEN s.base_list_price_krw ELSE 0 END), 0) AS inventory_value_krw,
-            COALESCE(MAX(ls.last_synced_at), '') AS last_synced_at
-        FROM skus AS s
-        JOIN listing_state AS ls ON ls.sku_id = s.sku_id;
-        """
-    ).fetchone()
+    from nnos.ledger.store_snapshot import read_store_snapshot
+
+    snap = read_store_snapshot(conn)
 
     sold_row = conn.execute(
         """
@@ -131,13 +85,13 @@ def _read_bunjang_status(
 
     return PlatformStatusSnapshot(
         channel_code="bunjang",
-        active_count=int(inv_row["active_count"] or 0) if inv_row is not None else 0,
-        hidden_or_reserved_count=int(inv_row["hidden_count"] or 0) if inv_row is not None else 0,
-        dirty_or_linked_count=int(inv_row["dirty_count"] or 0) if inv_row is not None else 0,
+        active_count=snap.bunjang_active,
+        hidden_or_reserved_count=snap.bunjang_hidden,
+        dirty_or_linked_count=snap.bunjang_dirty,
         sold_30d_count=int(sold_row["cnt"] or 0) if sold_row is not None else 0,
         sold_30d_revenue_krw=int(sold_row["rev"] or 0) if sold_row is not None else 0,
-        inventory_value_krw=int(inv_row["inventory_value_krw"] or 0) if inv_row is not None else 0,
-        last_synced_at=str(inv_row["last_synced_at"] or "") if inv_row is not None else "",
+        inventory_value_krw=snap.bunjang_inventory_value_krw,
+        last_synced_at=snap.bunjang_last_synced_at,
     )
 
 

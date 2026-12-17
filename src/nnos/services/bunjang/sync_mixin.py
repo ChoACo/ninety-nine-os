@@ -217,7 +217,16 @@ class BunjangSyncMixin(RuntimeServiceMixin):
             statuses=frozenset(ListingStatus),
         )
         linked_sku_ids = {
-            listing.sku_id for listing in bunjang_listings if listing.remote_listing_id
+            listing.sku_id
+            for listing in bunjang_listings
+            if str(listing.remote_listing_id or "").strip()
+            and listing.listing_status != ListingStatus.DRAFT
+        }
+        draft_or_unlinked_sku_ids = {
+            listing.sku_id
+            for listing in bunjang_listings
+            if not str(listing.remote_listing_id or "").strip()
+            or listing.listing_status == ListingStatus.DRAFT
         }
         eligible_skus = [
             sku
@@ -233,8 +242,11 @@ class BunjangSyncMixin(RuntimeServiceMixin):
         local_match_skus = [
             sku
             for sku in eligible_skus
-            if not str(sku.attributes.get("bunjang_pid") or "").strip()
-            and sku.sku_id not in linked_sku_ids
+            if sku.sku_id not in linked_sku_ids
+            and (
+                not str(sku.attributes.get("bunjang_pid") or "").strip()
+                or sku.sku_id in draft_or_unlinked_sku_ids
+            )
         ]
         account_ids = {listing.account_id for listing in bunjang_listings}
         initial_default_only = not account_ids
@@ -343,9 +355,12 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 for sku in local_match_skus
                 if sku.sku_id not in linked_sku_ids
                 and sku.sku_id not in exact_match_sku_ids
-                and not str(sku.attributes.get("bunjang_pid") or "").strip()
+                and (
+                    not str(sku.attributes.get("bunjang_pid") or "").strip()
+                    or sku.sku_id in draft_or_unlinked_sku_ids
+                )
                 and not any(
-                    listing.remote_listing_id
+                    str(listing.remote_listing_id or "").strip()
                     for listing in listings.list_for_sku(sku.sku_id)
                     if listing.channel_code == ChannelCode.BUNJANG
                 )

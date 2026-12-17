@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 import os
@@ -88,12 +87,11 @@ def block_heavy_resources(target: Any) -> None:
             if getattr(req, "resource_type", "") in BLOCKED_SCAN_RESOURCE_TYPES:
                 route.abort()
                 return
-        except (Exception, asyncio.CancelledError) as exc:
+        except Exception as exc:
             logger.debug("Resource route inspect ignored: %s", exc)
-            return
         try:
             route.continue_()
-        except (Exception, asyncio.CancelledError) as exc:
+        except Exception as exc:
             logger.debug("Resource route continue ignored: %s", exc)
 
     try:
@@ -101,3 +99,20 @@ def block_heavy_resources(target: Any) -> None:
         target._nnos_heavy_resources_blocked = True
     except Exception as exc:
         logger.debug("Failed to attach resource blocker: %s", exc)
+
+
+def unblock_heavy_resources(target: Any) -> None:
+    """Detach resource-blocking routes before closing a page/context."""
+    if target is None:
+        return
+    unroute_all = getattr(target, "unroute_all", None)
+    if callable(unroute_all):
+        try:
+            unroute_all(behavior="ignoreErrors")
+        except Exception as exc:
+            logger.debug("Failed to unroute heavy resources: %s", exc)
+    if hasattr(target, "_nnos_heavy_resources_blocked"):
+        try:
+            target._nnos_heavy_resources_blocked = False
+        except Exception:
+            pass
