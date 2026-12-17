@@ -84,7 +84,7 @@ def _read_bunjang_status(
                                    AND ls.selling = 1 AND ls.hidden = 0
                               THEN 1 ELSE 0 END), 0) AS active_count,
             COALESCE(SUM(CASE WHEN ls.registered = 1
-                                   AND s.state NOT IN ('SOLD', 'LIQUIDATED')
+                                   AND s.state != 'LIQUIDATED'
                                    AND ls.hidden = 1
                               THEN 1 ELSE 0 END), 0) AS hidden_count,
             COALESCE(SUM(CASE WHEN ls.registered = 1

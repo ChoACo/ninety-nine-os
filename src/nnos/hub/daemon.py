@@ -3691,8 +3691,10 @@ class HeadlessHubDaemon:
             runtime, store_id=store_id
         )
         bj_job = self._bunjang_sync_jobs.get(store_id) or {}
-        if not bj_last_sync and str(bj_job.get("status") or "").upper() == "COMPLETED":
-            bj_last_sync = str(bj_job.get("finished_at") or "")
+        if str(bj_job.get("status") or "").upper() == "COMPLETED":
+            job_fin = str(bj_job.get("finished_at") or "")
+            if job_fin and (not bj_last_sync or job_fin > bj_last_sync):
+                bj_last_sync = job_fin
 
         band_accounts = self._probe_band_accounts(runtime, store_id=store_id)
 

@@ -8,7 +8,6 @@ from difflib import SequenceMatcher
 
 from .. import (
     DEFAULT_MIN_MARKDOWN_PRICE_KRW,
-    UTC,
     Any,
     BunjangAdapter,
     Callable,
@@ -227,14 +226,32 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 remaining_skus, remaining_products
             )
         )
+        matched_sku_ids_sim = {sku.sku_id for sku, _ in matches}
+        matched_remote_ids_sim = {
+            str(product.get("remote_listing_id") or "") for _, product in matches
+        }
+        still_skus = [s for s in remaining_skus if s.sku_id not in matched_sku_ids_sim]
+        still_products = [
+            p
+            for p in remaining_products
+            if str(p.get("remote_listing_id") or "") not in matched_remote_ids_sim
+        ]
+        if still_skus and still_products:
+            matches.extend(
+                BunjangCommonMixin._similar_title_matches(
+                    still_skus, still_products, require_same_price=False
+                )
+            )
         return matches
 
     @staticmethod
     def _similar_title_matches(
         local_skus: Sequence[Sku],
         remote_products: Sequence[Mapping[str, Any]],
+        *,
+        require_same_price: bool = True,
     ) -> list[tuple[Sku, Mapping[str, Any]]]:
-        """Match only mutually-unique best same-price similarity candidates."""
+        """Match only mutually-unique best similarity candidates."""
         product_by_id = {
             str(product.get("remote_listing_id") or ""): product
             for product in remote_products
@@ -250,7 +267,7 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                     not isinstance(remote_price, int)
                     or isinstance(remote_price, bool)
                     or remote_price <= 0
-                    or sku.base_list_price_krw != remote_price
+                    or (require_same_price and sku.base_list_price_krw != remote_price)
                 ):
                     continue
                 remote_id = str(product.get("remote_listing_id") or "")
@@ -260,11 +277,19 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                         str(product.get("bunjang_remote_title") or "")
                     ),
                 )
-                if not (
-                    ratio >= 0.72
-                    or jaccard >= 0.50
-                    or (shared >= 2 and containment >= 0.75)
-                ):
+                if require_same_price:
+                    passed = (
+                        ratio >= 0.72
+                        or jaccard >= 0.50
+                        or (shared >= 2 and containment >= 0.75)
+                    )
+                else:
+                    passed = (
+                        ratio >= 0.85
+                        or jaccard >= 0.65
+                        or (shared >= 2 and containment >= 0.85)
+                    )
+                if not passed:
                     continue
                 score = max(
                     ratio,
@@ -325,7 +350,7 @@ class BunjangCommonMixin(RuntimeServiceMixin):
             return None
         remote_url = f"https://m.bunjang.co.kr/products/{remote_id}"
         target_status = ListingStatus.DELISTED if hidden else ListingStatus.ACTIVE
-        now = datetime.now(UTC).isoformat(timespec="milliseconds")
+        now = kst_now().isoformat(timespec="seconds")
         initial_payload: dict[str, Any] = {
             "bunjang_auto_matched": True,
             "bunjang_hidden": hidden,
@@ -430,6 +455,15 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 attributes=attributes,
             )
             current_state = current_sku.state
+            if current_state == SkuState.SOURCED:
+                self.unit_of_work.transition_sku_state(
+                    current_sku.sku_id,
+                    SkuState.PHOTOGRAPHED,
+                    event_type="BUNJANG_AUTO_PID_MATCH_PHOTOGRAPHED",
+                    actor="bunjang_live_sync",
+                    payload={"remote_listing_id": remote_id},
+                )
+                current_state = SkuState.PHOTOGRAPHED
             if current_state == SkuState.PHOTOGRAPHED:
                 self.unit_of_work.transition_sku_state(
                     current_sku.sku_id,

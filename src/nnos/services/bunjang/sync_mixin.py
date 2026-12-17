@@ -8,7 +8,6 @@ from typing import cast
 from .. import (
     _BUNJANG_FOLDER_NAME,
     _BUNJANG_IMAGE_SUFFIXES,
-    UTC,
     Any,
     BunjangAdapter,
     Callable,
@@ -27,7 +26,6 @@ from .. import (
     SkuState,
     _recovery_image_sort_key,
     _sha256_path,
-    datetime,
     ingest_paths_to_vault_parallel,
     json,
     logger,
@@ -402,7 +400,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 visible_count += int(not hidden)
                 synced_sku_ids.add(listing.sku_id)
 
-                synced_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+                synced_at = kst_now().isoformat(timespec="seconds")
                 payload = dict(listing.channel_payload)
                 payload.update(
                     {
@@ -520,7 +518,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
             for remote_id, missing_listing in missing_active.items():
                 if remote_id not in recent_sold_pids:
                     continue
-                synced_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+                synced_at = kst_now().isoformat(timespec="seconds")
                 try:
                     with self.db.write_transaction():
                         current_listing = listings.get_listing(

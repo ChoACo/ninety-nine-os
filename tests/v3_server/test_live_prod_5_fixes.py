@@ -300,7 +300,10 @@ def test_sync_bunjang_live_listings_links_draft_and_reports_scanned_counts(tmp_p
 
     class DummyRuntime(BunjangSyncMixin, BunjangCommonMixin):
         def __init__(self) -> None:
+            from nnos.ledger.unit_of_work import LedgerUnitOfWork
+
             self.db = db
+            self.unit_of_work = LedgerUnitOfWork(db)
             self.channel_registry = FakeRegistry()
 
         def _mark_bunjang_session_verified(self) -> None:
@@ -419,3 +422,79 @@ def test_band_30d_scan_marks_deleted_posts_and_delists_channel_listing(
     assert deleted_row["post_status"] == "DELETED"
     assert keep_row["post_status"] == "ACTIVE"
     assert lst_row["listing_status"] == ListingStatus.DELISTED.value
+
+
+def test_bunjang_auto_match_links_analyzed_sku_with_price_diff_and_kst_sync(
+    tmp_path: Path,
+) -> None:
+    db = LedgerDatabase(tmp_path / "bj_analyzed.db")
+    skus = SkuRepository(db)
+    sku = skus.create_sku(
+        sku_id="sku-an-1",
+        content_uid="cnt-an-1",
+        sku_code="NN-B0BB026E61FA63F7",
+        title="미샤 울 모직 테일러드 자켓 블랙",
+        brand="MICHAA",
+        category="OUTER",
+        size="55",
+        base_list_price_krw=89000,
+        state=SkuState.ANALYZED,
+    )
+    from nnos.services.bunjang.common import BunjangCommonMixin
+
+    matches = BunjangCommonMixin._match_bunjang_unlinked_products(
+        [sku],
+        [
+            {
+                "remote_listing_id": "311223344",
+                "bunjang_remote_title": "미샤 울 모직 테일러드 자켓 블랙 55",
+                "bunjang_remote_price_krw": 79000,
+                "bunjang_hidden": False,
+            }
+        ],
+    )
+    assert len(matches) == 1
+    assert matches[0][0].sku_id == "sku-an-1"
+
+
+def test_bunjang_status_snapshot_counts_all_hidden_and_kst_last_synced(
+    tmp_path: Path,
+) -> None:
+    from nnos.ledger.dashboard_telemetry_repo import read_platform_status_snapshots
+
+    db = LedgerDatabase(tmp_path / "bj_snap.db")
+    skus = SkuRepository(db)
+    skus.create_sku(
+        sku_id="sku-hid-sold",
+        content_uid="cnt-hs-1",
+        sku_code="HS001",
+        title="숨김 판매완료 상품",
+        brand="COS",
+        category="TOP",
+        size="M",
+        base_list_price_krw=50000,
+        state=SkuState.SOLD,
+        final_sold_price=50000,
+        sold_channel=ChannelCode.BAND,
+    )
+    kst_ts = kst_now().isoformat(timespec="seconds")
+    with db.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO channel_listings (
+                listing_id, sku_id, channel_code, account_id,
+                remote_listing_id, listing_status, listed_price_krw,
+                channel_payload_json, last_synced_at, updated_at
+            ) VALUES (
+                'lst-hs-1', 'sku-hid-sold', 'bunjang', 'default',
+                '555001', 'DELISTED', 50000,
+                '{"bunjang_hidden": true}', ?, ?
+            )
+            """,
+            (kst_ts, kst_ts),
+        )
+    with db.read_connection() as conn:
+        bj_snap, _ = read_platform_status_snapshots(conn, kst_now())
+    assert bj_snap.hidden_or_reserved_count == 1
+    assert bj_snap.last_synced_at == kst_ts
+
