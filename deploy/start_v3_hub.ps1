@@ -44,6 +44,7 @@ while ($true) {
         $failCount = [Math]::Min($failCount + 1, $backoffSec.Count - 1)
     }
     $wait = $backoffSec[$failCount]
-    Write-Warning "nnos.v3_server exited (code=$exitCode, uptime=${ranSec:N1}s). Restarting in ${wait}s..."
+    $ranFmt = "{0:N1}" -f $ranSec
+    Write-Warning "nnos.v3_server exited (code=$exitCode, uptime=${ranFmt}s). Restarting in ${wait}s..."
     Start-Sleep -Seconds $wait
 }

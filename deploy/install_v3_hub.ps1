@@ -16,8 +16,8 @@ $ErrorActionPreference = "Stop"
 $launcher = Join-Path $V3Repo "deploy\start_v3_hub.ps1"
 if (-not (Test-Path $launcher)) { throw "start_v3_hub.ps1 없음: $launcher" }
 
-$pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue)?.Source
-if (-not $pwshExe) { $pwshExe = "powershell.exe" }
+$pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
+if ($pwshCmd) { $pwshExe = $pwshCmd.Source } else { $pwshExe = "powershell.exe" }
 
 $action = New-ScheduledTaskAction -Execute $pwshExe `
     -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$launcher`" -V3Repo `"$V3Repo`" -Port $Port" `
