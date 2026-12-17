@@ -242,6 +242,31 @@ def read_band_monitor_snapshot(
                     LEFT JOIN skus AS s
                       ON s.sku_id = ccl.sku_id
                     WHERE UPPER(bp.post_status) IN ('ACTIVE', 'BIDDING')
+                      AND (
+                          s.sku_id IS NULL
+                          OR UPPER(COALESCE(s.state, '')) NOT IN ('SOLD', 'LIQUIDATED')
+                      )
+                      AND (
+                          ccl.sku_id IS NULL
+                          OR NOT EXISTS (
+                              SELECT 1
+                              FROM cross_channel_links AS c2
+                              JOIN band_ledger_posts AS bp2
+                                ON bp2.band_pid = c2.remote_pid
+                              WHERE c2.sku_id = ccl.sku_id
+                                AND UPPER(c2.channel_code) = 'BAND'
+                                AND UPPER(bp2.post_status) IN ('ACTIVE', 'BIDDING')
+                                AND (
+                                    COALESCE(NULLIF(bp2.posted_at, ''), bp2.updated_at)
+                                    > COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                                    OR (
+                                        COALESCE(NULLIF(bp2.posted_at, ''), bp2.updated_at)
+                                        = COALESCE(NULLIF(bp.posted_at, ''), bp.updated_at)
+                                        AND bp2.band_pid > bp.band_pid
+                                    )
+                                )
+                          )
+                      )
                     ORDER BY CASE WHEN UPPER(bp.post_status) = 'BIDDING'
                                   THEN 0 ELSE 1 END,
                              posted_at DESC;

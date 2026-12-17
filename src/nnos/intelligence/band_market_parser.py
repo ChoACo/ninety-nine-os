@@ -648,9 +648,35 @@ def _extract_author(card: Any) -> str:
 def _extract_comments(card: Any) -> list[str]:
     comments: list[str] = []
     seen: set[str] = set()
+    try:
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            parse_comments_from_comment_view_html,
+        )
+
+        for item in parse_comments_from_comment_view_html(str(card)):
+            body = clean_band_comment_text(item.body)
+            author = clean_band_comment_text(item.author)
+            if not body:
+                continue
+            formatted = (
+                f"{author}: {body}"
+                if author and not body.startswith(author) and "@" not in body
+                else body
+            )
+            if formatted not in seen:
+                seen.add(formatted)
+                comments.append(formatted)
+                if len(comments) >= 20:
+                    return comments
+        if comments:
+            return comments
+    except Exception:
+        pass
+
     selectors = (
         f'{COMMENT_COLLECTION_SELECTOR} .comment',
         f'{COMMENT_COLLECTION_SELECTOR} li',
+        '[data-viewname="DCommentView"]',
         ".commentItem",
         ".comment_item",
         "li.comment",
@@ -659,7 +685,27 @@ def _extract_comments(card: Any) -> list[str]:
     for selector in selectors:
         for node in card.select(selector):
             text = clean_band_comment_text(node.get_text(" ", strip=True))
-            if not text or text in seen:
+            if not text:
+                continue
+            author_text = ""
+            for a_sel in (
+                ".name",
+                ".author",
+                ".writer",
+                "strong",
+                'a[href*="/member/"]',
+                '[class*="author"]',
+                '[class*="writer"]',
+            ):
+                a_node = node.select_one(a_sel)
+                if a_node is not None:
+                    cand_a = clean_band_comment_text(a_node.get_text(" ", strip=True))
+                    if cand_a and len(cand_a) <= 24:
+                        author_text = cand_a
+                        break
+            if author_text and not text.startswith(author_text) and "@" not in text:
+                text = f"{author_text}: {text}"
+            if text in seen:
                 continue
             seen.add(text)
             comments.append(text)
@@ -667,6 +713,52 @@ def _extract_comments(card: Any) -> list[str]:
                 return comments
     return comments
 
+
+def parse_post_detail_comments(
+    html: str,
+    *,
+    list_price_krw: int = 0,
+    posted_at: str = "",
+    now_kst: datetime | None = None,
+    seller_identities: Sequence[str] = (),
+) -> tuple[int, list[str], BandSaleSignal]:
+    """Parse comments and evaluate sale signal from a full single-post HTML page."""
+    soup = BeautifulSoup(str(html or ""), "html.parser")
+    comments: list[str] = []
+    seen: set[str] = set()
+    try:
+        from nnos.channels.band.shell_band.band_winner_mention import (
+            parse_comments_from_comment_view_html,
+        )
+
+        for item in parse_comments_from_comment_view_html(
+            str(html or ""), seller_identities=seller_identities
+        ):
+            body = clean_band_comment_text(item.body)
+            author = clean_band_comment_text(item.author)
+            if not body:
+                continue
+            formatted = (
+                f"{author}: {body}"
+                if author and not body.startswith(author) and "@" not in body
+                else body
+            )
+            if formatted not in seen:
+                seen.add(formatted)
+                comments.append(formatted)
+    except Exception:
+        pass
+    if not comments:
+        comments = _extract_comments(soup)
+    count = max(_extract_comment_count(soup), len(comments))
+    signal = evaluate_band_sale_signal(
+        comments,
+        comment_count=count,
+        list_price_krw=list_price_krw,
+        posted_at=posted_at,
+        now_kst=now_kst,
+    )
+    return count, comments, signal
 
 def _extract_thumbnail(card: Any) -> str:
     image_selectors = (

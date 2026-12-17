@@ -12,7 +12,7 @@ let invChannelFilter = "ALL";
 function deriveChannelStatus(it) {
   const isSold = String(it.state || "").toUpperCase() === "SOLD";
   const hasBunjang = Boolean(it.bunjang_active || it.bunjang_pid);
-  const hasBand = Boolean(it.band_active || it.band_post_url || Number(it.band_exposure_count || 0) > 0);
+  const hasBand = Boolean(it.band_active);
   if (isSold) {
     const ch = String(it.sold_channel || "");
     return {
@@ -75,9 +75,11 @@ export async function renderInventoryView(signal) {
     return it._ch.key === invChannelFilter;
   });
 
-  const bothCount = enriched.filter((i) => i._ch.key === "BOTH").length;
-  const bunjangOnlyCount = enriched.filter((i) => i._ch.key === "BUNJANG_ONLY").length;
-  const bandOnlyCount = enriched.filter((i) => i._ch.key === "BAND_ONLY").length;
+  const channelAllCount = counts.channel_all ?? enriched.length;
+  const bothCount = counts.both ?? enriched.filter((i) => i._ch.key === "BOTH").length;
+  const bunjangOnlyCount = counts.bunjang_only ?? enriched.filter((i) => i._ch.key === "BUNJANG_ONLY").length;
+  const bandOnlyCount = counts.band_only ?? enriched.filter((i) => i._ch.key === "BAND_ONLY").length;
+  const unlistedCount = counts.unlisted ?? enriched.filter((i) => i._ch.key === "UNLISTED").length;
 
   const rowsHtml = items.length
     ? items
@@ -132,10 +134,11 @@ export async function renderInventoryView(signal) {
         </div>
       </div>
       <div class="filter-chips-row">
-        <button type="button" class="filter-chip-btn ${invChannelFilter === "ALL" ? "active" : ""}" data-chfilter="ALL">전체 채널 (${enriched.length})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "ALL" ? "active" : ""}" data-chfilter="ALL">전체 채널 (${channelAllCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "BOTH" ? "active" : ""}" data-chfilter="BOTH">번장+밴드 동시 (${bothCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 단독 (${bunjangOnlyCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "BAND_ONLY" ? "active" : ""}" data-chfilter="BAND_ONLY">밴드 단독 (${bandOnlyCount})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "UNLISTED" ? "active" : ""}" data-chfilter="UNLISTED">대기(미발행) (${unlistedCount})</button>
       </div>
     </div>
 

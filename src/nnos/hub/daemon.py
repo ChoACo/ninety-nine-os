@@ -764,13 +764,18 @@ class HeadlessHubDaemon:
                            WHERE ccl.sku_id = s.sku_id
                              AND UPPER(ccl.channel_code) = 'BAND'
                              AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
-                                 'SOLD', 'DELETED', 'CANCELLED'
+                                 'SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'
                              )
                        ) AS band_ledger_active,
                        COALESCE(
                            (
                                SELECT ccl.remote_url FROM cross_channel_links AS ccl
-                               WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND'
+                               JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid
+                               WHERE ccl.sku_id = s.sku_id
+                                 AND UPPER(ccl.channel_code) = 'BAND'
+                                 AND UPPER(COALESCE(bp.post_status, '')) NOT IN (
+                                     'SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'
+                                 )
                                ORDER BY ccl.verified_at DESC LIMIT 1
                            ),
                            ''
@@ -844,13 +849,14 @@ class HeadlessHubDaemon:
                            SELECT 1 FROM channel_listings AS clb
                            WHERE clb.sku_id = s.sku_id
                              AND LOWER(clb.channel_code) = 'band'
-                             AND clb.listing_status IN ('ACTIVE', 'RESERVED', 'SOLD_HERE')
+                             AND clb.listing_status IN ('ACTIVE', 'RESERVED')
                        ) AS band_listing_active,
                        COALESCE(
                            (
                                SELECT clb.remote_url FROM channel_listings AS clb
                                WHERE clb.sku_id = s.sku_id
                                  AND LOWER(clb.channel_code) = 'band'
+                                 AND clb.listing_status IN ('ACTIVE', 'RESERVED')
                                  AND COALESCE(clb.remote_url, '') != ''
                                ORDER BY clb.updated_at DESC LIMIT 1
                            ),
@@ -871,13 +877,59 @@ class HeadlessHubDaemon:
                 (*params, cap),
             ).fetchall()
 
+            channel_counts_row = conn.execute(
+                f"""
+                WITH scoped AS (
+                    SELECT s.sku_id,
+                           s.state,
+                           (
+                               EXISTS (
+                                   SELECT 1 FROM channel_listings AS cl
+                                   WHERE cl.sku_id = s.sku_id
+                                     AND LOWER(cl.channel_code) = 'bunjang'
+                                     AND cl.listing_status = 'ACTIVE'
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM channel_listings AS cl2
+                                   WHERE cl2.sku_id = s.sku_id
+                                     AND LOWER(cl2.channel_code) = 'bunjang'
+                                     AND COALESCE(cl2.remote_listing_id, '') != ''
+                                     AND cl2.listing_status != 'DELISTED'
+                               )
+                           ) AS has_bunjang,
+                           (
+                               EXISTS (
+                                   SELECT 1 FROM channel_listings AS clb
+                                   WHERE clb.sku_id = s.sku_id
+                                     AND LOWER(clb.channel_code) = 'band'
+                                     AND clb.listing_status IN ('ACTIVE', 'RESERVED')
+                               )
+                               OR {"EXISTS (SELECT 1 FROM cross_channel_links AS ccl JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND' AND UPPER(COALESCE(bp.post_status, '')) NOT IN ('SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'))" if {"cross_channel_links", "band_ledger_posts"}.issubset(existing_tables) else "0"}
+                           ) AS has_band
+                    FROM skus AS s
+                    WHERE {where_sql}
+                )
+                SELECT
+                    COUNT(*) AS channel_all,
+                    SUM(CASE WHEN state != 'SOLD' AND has_bunjang AND has_band THEN 1 ELSE 0 END) AS both_cnt,
+                    SUM(CASE WHEN state != 'SOLD' AND has_bunjang AND NOT has_band THEN 1 ELSE 0 END) AS bj_only_cnt,
+                    SUM(CASE WHEN state != 'SOLD' AND NOT has_bunjang AND has_band THEN 1 ELSE 0 END) AS band_only_cnt,
+                    SUM(CASE WHEN state != 'SOLD' AND NOT has_bunjang AND NOT has_band THEN 1 ELSE 0 END) AS unlisted_cnt
+                FROM scoped;
+                """,
+                tuple(params),
+            ).fetchone()
+
         items = []
         for r in rows:
             sid_val = str(r["sku_id"] or "")
             has_photo = bool(r["has_photo"])
             band_url = str(r["band_listing_url"] or r["band_link_url"] or "")
             band_exp = int(r["band_exposure_count"] or 0)
-            band_active = bool(r["band_listing_active"] or r["band_ledger_active"] or band_url)
+            is_terminal = str(r["state"] or "").upper() in {"SOLD", "LIQUIDATED"}
+            band_active = bool(
+                not is_terminal and (r["band_listing_active"] or r["band_ledger_active"])
+            )
             items.append(
                 {
                     "sku_id": sid_val,
@@ -914,6 +966,11 @@ class HeadlessHubDaemon:
                 "active": int((counts_row["active"] if counts_row else 0) or 0),
                 "sold": int((counts_row["sold"] if counts_row else 0) or 0),
                 "karrot_sold": int((counts_row["karrot_sold"] if counts_row else 0) or 0),
+                "channel_all": int((channel_counts_row["channel_all"] if channel_counts_row else 0) or 0),
+                "both": int((channel_counts_row["both_cnt"] if channel_counts_row else 0) or 0),
+                "bunjang_only": int((channel_counts_row["bj_only_cnt"] if channel_counts_row else 0) or 0),
+                "band_only": int((channel_counts_row["band_only_cnt"] if channel_counts_row else 0) or 0),
+                "unlisted": int((channel_counts_row["unlisted_cnt"] if channel_counts_row else 0) or 0),
             },
             "items": items,
         }

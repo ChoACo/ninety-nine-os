@@ -499,7 +499,31 @@ class AutonomousClockworkEngine:
             sold_fn = getattr(self._runtime, "run_bunjang_sync_sold", None)
             if not callable(sold_fn):
                 return "NOOP", "번장 판매동기화 미연결", False
-            sold_fn()
+            sold_res = sold_fn()
+            sold_cnt = (
+                int(sold_res.get("newly_sold_count", 0) or 0)
+                if isinstance(sold_res, dict)
+                else 0
+            )
+            live_note = ""
+            live_mutated = False
+            live_fn = getattr(self._runtime, "sync_bunjang_live_listings", None)
+            if callable(live_fn):
+                try:
+                    live_res = live_fn()
+                    if isinstance(live_res, dict):
+                        live_sold = int(live_res.get("sold_detected_count", 0) or 0)
+                        live_hidden = int(live_res.get("hidden_count", 0) or 0)
+                        live_visible = int(live_res.get("visible_count", 0) or 0)
+                        live_mutated = bool(
+                            live_sold > 0 or int(live_res.get("auto_linked_count", 0) or 0) > 0
+                        )
+                        live_note = (
+                            f" · 실시간(노출 {live_visible}/숨김 {live_hidden}"
+                            f"/판매감지 {live_sold})"
+                        )
+                except Exception as exc:
+                    logger.warning("번장 실시간 목록 동기화 보류: %s", exc)
             # Bidirectional loop: propagate Bunjang SOLD -> cancel/delete Band posts
             band_cleanup_note = ""
             if not is_in_damine_band_lockout(self.store_profile_id):
@@ -531,7 +555,11 @@ class AutonomousClockworkEngine:
                             )
                     except Exception as exc:
                         logger.warning("번장 판매→밴드 양방향 정리 보류: %s", exc)
-            return "OK", f"번장 판매완료 증분 동기화 완료{band_cleanup_note}", True
+            return (
+                "OK",
+                f"번장 판매완료 증분 동기화 완료(신규 {sold_cnt}건){live_note}{band_cleanup_note}",
+                bool(sold_cnt > 0 or live_mutated),
+            )
 
         if gear_id in {"band_7d_grace_cleanup", "band_3d_grace_cleanup"}:
             list_fn = getattr(

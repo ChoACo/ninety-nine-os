@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import Any
 
 from nnos.domain.entities import kst_now
@@ -97,14 +98,41 @@ class BandLedgerServiceMixin:
             normalize_band_url,
         )
 
+        incremental = days <= 7
+        extra_unconfirmed_urls: list[tuple[str, str]] = []
+        if incremental:
+            cutoff_30d = (kst_now() - timedelta(days=30)).isoformat(timespec="seconds")
+            with self.db.read_connection() as conn:
+                cand_rows = conn.execute(
+                    """
+                    SELECT account_id, post_url
+                    FROM band_ledger_posts
+                    WHERE UPPER(post_status) = 'BID_CANDIDATE'
+                      AND COALESCE(post_url, '') != ''
+                      AND (posted_at = '' OR posted_at >= ?)
+                      AND (
+                          COALESCE(buyer_name, '') = ''
+                          OR COALESCE(winning_comment, '') NOT LIKE '%@%'
+                      )
+                    ORDER BY posted_at DESC
+                    LIMIT 20;
+                    """,
+                    (cutoff_30d,),
+                ).fetchall()
+            extra_unconfirmed_urls = [
+                (str(r["account_id"] or "default"), str(r["post_url"] or ""))
+                for r in cand_rows
+                if str(r["post_url"] or "").strip()
+            ]
+
         scan = self.scan_band_own_posts_with_matches(  # type: ignore[attr-defined]
             days=days,
             background=background,
+            extra_unconfirmed_urls=extra_unconfirmed_urls,
             progress_callback=progress_callback,
         )
         rows = scan.get("rows", []) if isinstance(scan, dict) else []
         band_repo = BandLedgerRepository(self.db)
-        incremental = days <= 7
         if not incremental:
             band_repo.backfill_from_band_market_posts(days=max(days, 90))
 

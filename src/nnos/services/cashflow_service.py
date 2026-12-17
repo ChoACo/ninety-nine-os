@@ -529,6 +529,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
         *,
         days: int = 30,
         background: bool | None = None,
+        extra_unconfirmed_urls: Sequence[tuple[str, str]] = (),
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Scan both owned BAND accounts, then return every post with its match.
@@ -556,6 +557,7 @@ class CashflowServiceMixin(BandLedgerServiceMixin, RuntimeServiceMixin):
             accounts=("default", "slot2"),
             days=days,
             background=active_background,
+            extra_unconfirmed_urls=extra_unconfirmed_urls,
             progress_callback=progress_callback,
         )
         service = CashflowService(self.db)

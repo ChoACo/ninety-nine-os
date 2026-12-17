@@ -204,6 +204,8 @@ class BandHistoryCollector:
         max_posts: int = 2_000,
         *,
         background: bool = True,
+        extra_unconfirmed_urls: Sequence[tuple[str, str]] = (),
+        max_detail_lookups: int = 30,
         progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> list[BandMarketPost]:
         """Scan ``/my/post`` for each account across full infinite scroll up to ``days``.
@@ -280,9 +282,27 @@ class BandHistoryCollector:
                             break
                     else:
                         stale_scrolls = 0
+                acct_extra = [
+                    url
+                    for acc_id, url in extra_unconfirmed_urls
+                    if (not acc_id or acc_id == account_id) and str(url or "").strip()
+                ]
+                self._enrich_posts_via_direct_url(
+                    page,
+                    account_id=account_id,
+                    seen=seen,
+                    extra_urls=acct_extra,
+                    max_detail_lookups=max_detail_lookups,
+                )
+                extra_set = {u.split("#", 1)[0].rstrip("/") for u in acct_extra}
                 for post in seen.values():
+                    norm_u = str(post.post_url or "").split("#", 1)[0].rstrip("/")
                     posted = parse_posted_at(post.posted_at, now=self._now())
-                    if posted and datetime.fromisoformat(posted) < cutoff:
+                    if (
+                        norm_u not in extra_set
+                        and posted
+                        and datetime.fromisoformat(posted) < cutoff
+                    ):
                         continue
                     collected[post.post_uid] = post
             finally:
@@ -526,6 +546,133 @@ class BandHistoryCollector:
                     logger.warning("BAND learning Playwright cleanup failed: %s", exc)
             guard.__exit__(None, None, None)
             raise
+
+    def _enrich_posts_via_direct_url(
+        self,
+        page: Any,
+        *,
+        account_id: str,
+        seen: dict[str, BandMarketPost],
+        extra_urls: Sequence[str] = (),
+        max_detail_lookups: int = 30,
+    ) -> int:
+        """Visit individual post_url pages when list-card comment toggles missed comments."""
+        from dataclasses import replace
+
+        from nnos.intelligence.band_market_parser import (
+            clean_band_comment_text,
+            parse_band_posts_html,
+            parse_post_detail_comments,
+        )
+        from nnos.ledger.mobile_band_repo import extract_last_commenter_nickname
+
+        cap = max(0, int(max_detail_lookups))
+        if cap == 0:
+            return 0
+
+        targets: list[tuple[str, BandMarketPost | None]] = []
+        queued_urls: set[str] = set()
+        by_url: dict[str, BandMarketPost] = {
+            str(p.post_url or "").split("#", 1)[0].rstrip("/"): p
+            for p in seen.values()
+            if str(p.post_url or "").strip()
+        }
+
+        for raw_u in extra_urls:
+            norm_u = str(raw_u or "").split("#", 1)[0].rstrip("/")
+            if not norm_u or norm_u in queued_urls:
+                continue
+            queued_urls.add(norm_u)
+            targets.append((norm_u, by_url.get(norm_u)))
+
+        for post in seen.values():
+            norm_u = str(post.post_url or "").split("#", 1)[0].rstrip("/")
+            if not norm_u or norm_u in queued_urls:
+                continue
+            if int(post.comment_count or 0) <= 0:
+                continue
+            summary = str(post.comments_summary or "").strip()
+            has_mention = "@" in summary
+            has_nick = bool(extract_last_commenter_nickname(summary))
+            if not summary or (not has_mention and not has_nick):
+                queued_urls.add(norm_u)
+                targets.append((norm_u, post))
+
+        if not targets:
+            return 0
+
+        enriched = 0
+        for post_url, existing in targets[:cap]:
+            try:
+                page.goto(post_url, wait_until="domcontentloaded", timeout=15_000)
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    pass
+                self._expand_single_post_comments(page)
+                html = page.content()
+            except Exception as exc:
+                logger.debug("Direct Band post lookup failed for %s: %s", post_url, exc)
+                continue
+
+            if existing is None:
+                parsed_list = parse_band_posts_html(
+                    html, account_id=account_id, is_own_post=True, now=self._now()
+                )
+                if parsed_list:
+                    existing = parsed_list[0]
+
+            list_price = int(existing.list_price_krw) if existing is not None else 0
+            posted_at = str(existing.posted_at) if existing is not None else ""
+            count, comments, signal = parse_post_detail_comments(
+                html,
+                list_price_krw=list_price,
+                posted_at=posted_at,
+                now_kst=self._now(),
+            )
+            if existing is None:
+                continue
+            new_summary = clean_band_comment_text("\n".join(comments))[:1_000]
+            if not new_summary and not existing.comments_summary:
+                continue
+            updated = replace(
+                existing,
+                comment_count=max(int(existing.comment_count or 0), count),
+                comments_summary=new_summary or existing.comments_summary,
+                is_sold=1 if signal.is_sold else int(existing.is_sold),
+                sold_price_krw=(
+                    signal.sold_price_krw
+                    if signal.sold_price_krw is not None
+                    else existing.sold_price_krw
+                ),
+            )
+            seen[updated.post_uid] = updated
+            enriched += 1
+        return enriched
+
+    @staticmethod
+    def _expand_single_post_comments(page: Any) -> None:
+        """Expand '이전 댓글 더보기' or collapsed comment sections on a single post page."""
+        try:
+            page.evaluate(
+                """() => {
+                    const labels = ['이전 댓글 더보기', '댓글 더보기', '더보기'];
+                    const btns = Array.from(document.querySelectorAll('button, a'));
+                    let clicks = 0;
+                    for (const b of btns) {
+                        const t = (b.innerText || '').trim();
+                        if (labels.some((lbl) => t.includes(lbl))) {
+                            b.click();
+                            clicks += 1;
+                            if (clicks >= 3) break;
+                        }
+                    }
+                    return clicks;
+                }"""
+            )
+            page.wait_for_timeout(400)
+        except Exception:
+            pass
 
     def _close_session(self, account_id: str) -> None:
         active = getattr(self, "_active_sessions", {}).pop(account_id, None)
