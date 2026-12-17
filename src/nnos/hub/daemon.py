@@ -385,6 +385,15 @@ class HeadlessHubDaemon:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_sec)
         self._thread = None
+        with self._lock:
+            runtimes = list(self._runtimes.values())
+        for runtime in runtimes:
+            close_fn = getattr(runtime, "close_transports", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.warning("Failed closing runtime transports on stop: %s", exc)
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -712,6 +721,7 @@ class HeadlessHubDaemon:
         *,
         query: str = "",
         state: str = "ALL",
+        channel: str = "ALL",
         limit: int = 120,
     ) -> dict[str, Any]:
         """Return Server-PC authoritative unified inventory list for 24/7 Web management."""
@@ -721,6 +731,9 @@ class HeadlessHubDaemon:
             raise KeyError(f"Unknown store_id: {store_id}")
         q = str(query or "").strip()
         st = str(state or "ALL").strip().upper()
+        ch = str(channel or "ALL").strip().upper()
+        if ch not in {"ALL", "BOTH", "BUNJANG_ONLY", "BAND_ONLY", "UNLISTED"}:
+            ch = "ALL"
         cap = max(1, min(int(limit or 120), 300))
 
         where_clauses = ["s.state != 'LIQUIDATED'"]
@@ -800,80 +813,125 @@ class HeadlessHubDaemon:
                 if "band_rotation_state" in existing_tables
                 else "0 AS band_exposure_count,"
             )
+            has_bunjang_sql = """(
+                EXISTS (
+                    SELECT 1 FROM channel_listings AS cl
+                    WHERE cl.sku_id = s.sku_id
+                      AND LOWER(cl.channel_code) = 'bunjang'
+                      AND cl.listing_status = 'ACTIVE'
+                )
+                OR EXISTS (
+                    SELECT 1 FROM channel_listings AS cl2
+                    WHERE cl2.sku_id = s.sku_id
+                      AND LOWER(cl2.channel_code) = 'bunjang'
+                      AND COALESCE(cl2.remote_listing_id, '') != ''
+                      AND cl2.listing_status != 'DELISTED'
+                )
+            )"""
+            has_band_ledger_sql = (
+                "EXISTS (SELECT 1 FROM cross_channel_links AS ccl "
+                "JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid "
+                "WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND' "
+                "AND UPPER(COALESCE(bp.post_status, '')) NOT IN "
+                "('SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'))"
+                if {"cross_channel_links", "band_ledger_posts"}.issubset(existing_tables)
+                else "0"
+            )
+            has_band_sql = f"""(
+                EXISTS (
+                    SELECT 1 FROM channel_listings AS clb
+                    WHERE clb.sku_id = s.sku_id
+                      AND LOWER(clb.channel_code) = 'band'
+                      AND clb.listing_status IN ('ACTIVE', 'RESERVED')
+                )
+                OR {has_band_ledger_sql}
+            )"""
+            channel_filter_sql = {
+                "BOTH": " AND state != 'SOLD' AND has_bunjang AND has_band",
+                "BUNJANG_ONLY": " AND state != 'SOLD' AND has_bunjang AND NOT has_band",
+                "BAND_ONLY": " AND state != 'SOLD' AND NOT has_bunjang AND has_band",
+                "UNLISTED": " AND state != 'SOLD' AND NOT has_bunjang AND NOT has_band",
+            }.get(ch, "")
             rows = conn.execute(
                 f"""
-                SELECT s.sku_id, s.sku_code, s.title, s.brand, s.size, s.category,
-                       s.state, s.base_list_price_krw, s.final_sold_price,
-                       s.sold_channel, s.sold_at, s.updated_at,
-                       s.attributes_json,
-                       EXISTS (
-                           SELECT 1 FROM channel_listings AS cl
-                           WHERE cl.sku_id = s.sku_id
-                             AND LOWER(cl.channel_code) = 'bunjang'
-                             AND cl.listing_status = 'ACTIVE'
-                       ) AS bunjang_active,
-                       COALESCE(
-                           (
-                               SELECT cl.remote_listing_id FROM channel_listings AS cl
+                WITH scoped_items AS (
+                    SELECT s.sku_id, s.sku_code, s.title, s.brand, s.size, s.category,
+                           s.state, s.base_list_price_krw, s.final_sold_price,
+                           s.sold_channel, s.sold_at, s.updated_at,
+                           s.attributes_json,
+                           {has_bunjang_sql} AS has_bunjang,
+                           {has_band_sql} AS has_band,
+                           EXISTS (
+                               SELECT 1 FROM channel_listings AS cl
                                WHERE cl.sku_id = s.sku_id
                                  AND LOWER(cl.channel_code) = 'bunjang'
-                                 AND COALESCE(cl.remote_listing_id, '') != ''
-                               ORDER BY CASE WHEN cl.listing_status = 'ACTIVE' THEN 0 ELSE 1 END,
-                                        cl.updated_at DESC
-                               LIMIT 1
-                           ),
-                           ''
-                       ) AS bunjang_pid,
-                       COALESCE(
-                           (
-                               SELECT CASE
-                                   WHEN cl.listing_status IN ('DELISTED', 'DELIST_QUEUED')
-                                       THEN 1
-                                   WHEN COALESCE(
-                                       json_extract(cl.channel_payload_json, '$.hidden'), 0
-                                   ) = 1 THEN 1
-                                   WHEN COALESCE(
-                                       json_extract(cl.channel_payload_json, '$.bunjang_hidden'), 0
-                                   ) = 1 THEN 1
-                                   ELSE 0
-                               END
-                               FROM channel_listings AS cl
-                               WHERE cl.sku_id = s.sku_id
-                                 AND LOWER(cl.channel_code) = 'bunjang'
-                               ORDER BY cl.updated_at DESC LIMIT 1
-                           ),
-                           CAST(
-                               COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), 0)
-                               AS INTEGER
-                           )
-                       ) AS bunjang_hidden,
-                       EXISTS (
-                           SELECT 1 FROM channel_listings AS clb
-                           WHERE clb.sku_id = s.sku_id
-                             AND LOWER(clb.channel_code) = 'band'
-                             AND clb.listing_status IN ('ACTIVE', 'RESERVED')
-                       ) AS band_listing_active,
-                       COALESCE(
-                           (
-                               SELECT clb.remote_url FROM channel_listings AS clb
+                                 AND cl.listing_status = 'ACTIVE'
+                           ) AS bunjang_active,
+                           COALESCE(
+                               (
+                                   SELECT cl.remote_listing_id FROM channel_listings AS cl
+                                   WHERE cl.sku_id = s.sku_id
+                                     AND LOWER(cl.channel_code) = 'bunjang'
+                                     AND COALESCE(cl.remote_listing_id, '') != ''
+                                   ORDER BY CASE WHEN cl.listing_status = 'ACTIVE' THEN 0 ELSE 1 END,
+                                            cl.updated_at DESC
+                                   LIMIT 1
+                               ),
+                               ''
+                           ) AS bunjang_pid,
+                           COALESCE(
+                               (
+                                   SELECT CASE
+                                       WHEN cl.listing_status IN ('DELISTED', 'DELIST_QUEUED')
+                                           THEN 1
+                                       WHEN COALESCE(
+                                           json_extract(cl.channel_payload_json, '$.hidden'), 0
+                                       ) = 1 THEN 1
+                                       WHEN COALESCE(
+                                           json_extract(cl.channel_payload_json, '$.bunjang_hidden'), 0
+                                       ) = 1 THEN 1
+                                       ELSE 0
+                                   END
+                                   FROM channel_listings AS cl
+                                   WHERE cl.sku_id = s.sku_id
+                                     AND LOWER(cl.channel_code) = 'bunjang'
+                                   ORDER BY cl.updated_at DESC LIMIT 1
+                               ),
+                               CAST(
+                                   COALESCE(json_extract(s.attributes_json, '$.bunjang_hidden'), 0)
+                                   AS INTEGER
+                               )
+                           ) AS bunjang_hidden,
+                           EXISTS (
+                               SELECT 1 FROM channel_listings AS clb
                                WHERE clb.sku_id = s.sku_id
                                  AND LOWER(clb.channel_code) = 'band'
                                  AND clb.listing_status IN ('ACTIVE', 'RESERVED')
-                                 AND COALESCE(clb.remote_url, '') != ''
-                               ORDER BY clb.updated_at DESC LIMIT 1
-                           ),
-                           ''
-                       ) AS band_listing_url,
-                       {band_select_sql}
-                       {band_rot_sql}
-                       EXISTS (
-                           SELECT 1 FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
-                       ) AS has_photo
-                FROM skus AS s
-                WHERE {where_sql}
+                           ) AS band_listing_active,
+                           COALESCE(
+                               (
+                                   SELECT clb.remote_url FROM channel_listings AS clb
+                                   WHERE clb.sku_id = s.sku_id
+                                     AND LOWER(clb.channel_code) = 'band'
+                                     AND clb.listing_status IN ('ACTIVE', 'RESERVED')
+                                     AND COALESCE(clb.remote_url, '') != ''
+                                   ORDER BY clb.updated_at DESC LIMIT 1
+                               ),
+                               ''
+                           ) AS band_listing_url,
+                           {band_select_sql}
+                           {band_rot_sql}
+                           EXISTS (
+                               SELECT 1 FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
+                           ) AS has_photo
+                    FROM skus AS s
+                    WHERE {where_sql}
+                )
+                SELECT * FROM scoped_items
+                WHERE 1=1{channel_filter_sql}
                 ORDER BY
-                    CASE WHEN s.state = 'SOLD' THEN 1 ELSE 0 END ASC,
-                    s.updated_at DESC
+                    CASE WHEN state = 'SOLD' THEN 1 ELSE 0 END ASC,
+                    updated_at DESC
                 LIMIT ?;
                 """,
                 (*params, cap),
@@ -884,30 +942,8 @@ class HeadlessHubDaemon:
                 WITH scoped AS (
                     SELECT s.sku_id,
                            s.state,
-                           (
-                               EXISTS (
-                                   SELECT 1 FROM channel_listings AS cl
-                                   WHERE cl.sku_id = s.sku_id
-                                     AND LOWER(cl.channel_code) = 'bunjang'
-                                     AND cl.listing_status = 'ACTIVE'
-                               )
-                               OR EXISTS (
-                                   SELECT 1 FROM channel_listings AS cl2
-                                   WHERE cl2.sku_id = s.sku_id
-                                     AND LOWER(cl2.channel_code) = 'bunjang'
-                                     AND COALESCE(cl2.remote_listing_id, '') != ''
-                                     AND cl2.listing_status != 'DELISTED'
-                               )
-                           ) AS has_bunjang,
-                           (
-                               EXISTS (
-                                   SELECT 1 FROM channel_listings AS clb
-                                   WHERE clb.sku_id = s.sku_id
-                                     AND LOWER(clb.channel_code) = 'band'
-                                     AND clb.listing_status IN ('ACTIVE', 'RESERVED')
-                               )
-                               OR {"EXISTS (SELECT 1 FROM cross_channel_links AS ccl JOIN band_ledger_posts AS bp ON bp.band_pid = ccl.remote_pid WHERE ccl.sku_id = s.sku_id AND UPPER(ccl.channel_code) = 'BAND' AND UPPER(COALESCE(bp.post_status, '')) NOT IN ('SOLD', 'DELETED', 'CANCELLED', 'DISMISSED'))" if {"cross_channel_links", "band_ledger_posts"}.issubset(existing_tables) else "0"}
-                           ) AS has_band
+                           {has_bunjang_sql} AS has_bunjang,
+                           {has_band_sql} AS has_band
                     FROM skus AS s
                     WHERE {where_sql}
                 )
@@ -963,6 +999,7 @@ class HeadlessHubDaemon:
             "store_id": store_id,
             "query": q,
             "state": st,
+            "channel": ch,
             "counts": {
                 "total": int((counts_row["total"] if counts_row else 0) or 0),
                 "active": int((counts_row["active"] if counts_row else 0) or 0),
@@ -4008,13 +4045,14 @@ class HeadlessHubDaemon:
     def _count_today_unconfirmed_band_sold(self, runtime: Any) -> int:
         try:
             today = kst_now().date().isoformat()
-            rows = runtime.conn.execute(
-                "SELECT COUNT(*) FROM sales_events "
-                "WHERE channel_code = 'band' "
-                "AND substr(coalesce(sold_at, created_at, ''), 1, 10) = ? "
-                "AND coalesce(buyer_nickname, '') IN ('', '미확인 낙찰자')",
-                (today,),
-            ).fetchone()
+            with runtime.db.read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT COUNT(*) FROM sales_events "
+                    "WHERE channel_code = 'band' "
+                    "AND substr(coalesce(sold_at, created_at, ''), 1, 10) = ? "
+                    "AND coalesce(buyer_nickname, '') IN ('', '미확인 낙찰자')",
+                    (today,),
+                ).fetchone()
             return int(rows[0] or 0) if rows else 0
         except Exception:
             logger.warning("Failed counting today's unconfirmed band sold", exc_info=True)

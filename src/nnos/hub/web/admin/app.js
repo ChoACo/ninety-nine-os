@@ -30,8 +30,8 @@ import {
 } from "./core/live_ops.js?v=304";
 import "./core/qr_modal.js?v=304";
 import { renderControlView } from "./tabs/control.js?v=304";
-import { renderInventoryView } from "./tabs/inventory.js?v=306";
-import { renderBandView } from "./tabs/band.js?v=304";
+import { renderInventoryView } from "./tabs/inventory.js?v=307";
+import { renderBandView } from "./tabs/band.js?v=305";
 import { renderRotationView } from "./tabs/rotation.js?v=305";
 import { renderSystemView } from "./tabs/system.js?v=305";
 
@@ -214,7 +214,8 @@ async function bootstrap() {
             onAction: () => switchTab("band"),
           });
           pwaNotif.recordNotification("밴드 스캔 완료");
-          void refreshActiveTab();
+          client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+          void refreshActiveTab({ force: true });
         } else if (evt === "rotation_publish_progress" || evt === "band_rotation_progress") {
           const p = data.payload || {};
           const cur = p.completed_count ?? p.progress_current ?? p.done;
@@ -249,7 +250,8 @@ async function bootstrap() {
             { kind: failed ? "error" : "success", durationMs: 4800 },
           );
           scheduleLiveOpsRefresh(450);
-          void refreshActiveTab();
+          client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+          void refreshActiveTab({ force: true });
         } else if (evt === "sku_synced" || evt === "media_synced") {
           scheduleLiveOpsRefresh(450);
         } else if (

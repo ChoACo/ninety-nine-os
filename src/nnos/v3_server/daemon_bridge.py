@@ -37,12 +37,36 @@ class DaemonBridge:
     def daemon(self) -> Any | None:
         return self._daemon
 
+    def _cleanup_bunjang_orphan_chromes(self) -> None:
+        if self._settings.dry_run:
+            return
+        try:
+            from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
+
+            roots = [
+                cfg.data_dir / "profiles" / "bunjang"
+                for cfg in self._settings.stores.values()
+                if getattr(cfg, "data_dir", None) is not None
+            ]
+            if roots:
+                res = cleanup_stale_chrome_processes(roots, dry_run=False)
+                terminated = res.get("terminated_pids") or []
+                if terminated:
+                    logger.info(
+                        "Cleaned up %d orphan Bunjang Chrome process(es): %s",
+                        len(terminated),
+                        terminated,
+                    )
+        except Exception as exc:
+            logger.warning("Orphan Bunjang Chrome cleanup ignored: %s", exc)
+
     def start(self) -> None:
         if self._daemon is not None:
             return
         if not self._settings.attach_daemon:
             logger.info("DaemonBridge running in detached mode (NNOS_ATTACH_DAEMON=false).")
             return
+        self._cleanup_bunjang_orphan_chromes()
         try:
             from nnos.bootstrap import build_runtime
             from nnos.config.paths import StorageConfig
@@ -79,12 +103,12 @@ class DaemonBridge:
             logger.exception("Failed to attach HeadlessHubDaemon: %s", exc)
 
     def stop(self) -> None:
-        if self._daemon is None:
-            return
-        try:
-            self._daemon.stop(timeout_sec=3.0)
-        except Exception as exc:
-            logger.warning("Error stopping HeadlessHubDaemon: %s", exc)
+        if self._daemon is not None:
+            try:
+                self._daemon.stop(timeout_sec=3.0)
+            except Exception as exc:
+                logger.warning("Error stopping HeadlessHubDaemon: %s", exc)
+        self._cleanup_bunjang_orphan_chromes()
 
     def status_snapshot(self) -> dict[str, Any]:
         if self._daemon is None:

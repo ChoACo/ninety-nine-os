@@ -306,6 +306,7 @@ export async function renderBandView(signal) {
   });
   const triggerScan = async (mode, days) => {
     try {
+      client.invalidateCache?.(`/api/stores/${sid}/band/overview`);
       const res = await client.apiFetch(`/api/stores/${sid}/band/scan/start`, {
         method: "POST",
         body: JSON.stringify({ mode, days }),

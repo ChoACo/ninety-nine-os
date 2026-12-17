@@ -61,6 +61,7 @@ export async function renderInventoryView(signal) {
   const qs = new URLSearchParams({
     q: invSearchQuery,
     state: invStateFilter,
+    channel: invChannelFilter,
     limit: "300",
   });
   const data = await client.apiFetch(
@@ -127,10 +128,11 @@ export async function renderInventoryView(signal) {
     <div class="card" style="padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <input id="invSearchInput" class="input" type="search" value="${escapeHtml(invSearchQuery)}" placeholder="상품명 · 브랜드 · SKU 코드 검색..." style="flex:1;min-width:180px;" />
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm ${invStateFilter === "ACTIVE" ? "btn-primary" : ""} inv-filter-btn" data-st="ACTIVE">판매중</button>
           <button type="button" class="btn btn-sm ${invStateFilter === "SOLD" ? "btn-primary" : ""} inv-filter-btn" data-st="SOLD">판매완료</button>
           <button type="button" class="btn btn-sm ${invStateFilter === "ALL" ? "btn-primary" : ""} inv-filter-btn" data-st="ALL">전체</button>
+          <button type="button" class="btn btn-sm" id="invBunjangSyncBtn">⚡ 번장 동기화</button>
         </div>
       </div>
       <div class="filter-chips-row">
@@ -186,6 +188,23 @@ export async function renderInventoryView(signal) {
       invChannelFilter = btn.dataset.chfilter || "ALL";
       void hooks.refreshActiveTab({ force: true });
     });
+  });
+  host.querySelector("#invBunjangSyncBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await client.apiFetch(
+        `/api/stores/${encodeURIComponent(sid)}/bunjang/sync/start?mode=live`,
+        { method: "POST" },
+      );
+      showToast(toastHost, res?.message || "번개장터 실시간 동기화를 시작했습니다.", "success");
+      client.invalidateCache(`/api/stores/${encodeURIComponent(sid)}`);
+      void hooks.refreshActiveTab({ force: true });
+    } catch (err) {
+      showToast(toastHost, `번장 동기화 시작 실패: ${err?.message || err}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
   });
   host.querySelectorAll(".inv-sell-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {

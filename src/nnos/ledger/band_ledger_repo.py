@@ -360,6 +360,48 @@ class BandLedgerRepository:
                 upserted += 1
         return upserted
 
+    def mark_missing_posts_deleted(
+        self,
+        *,
+        active_band_pids: set[str],
+        days: int = 30,
+        scanned_accounts: set[str] | None = None,
+    ) -> list[str]:
+        """Mark ACTIVE/BIDDING/BID_CANDIDATE posts missing from a full scan as DELETED."""
+        accounts = {str(a).strip() for a in (scanned_accounts or set()) if str(a).strip()}
+        if not accounts or not active_band_pids:
+            return []
+        cutoff = (kst_now() - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+        now_iso = kst_now_iso()
+        acct_placeholders = ",".join("?" for _ in accounts)
+        pid_placeholders = ",".join("?" for _ in active_band_pids)
+        with self._db.write_transaction() as conn:
+            missing_rows = conn.execute(
+                f"""
+                SELECT band_pid
+                FROM band_ledger_posts
+                WHERE account_id IN ({acct_placeholders})
+                  AND UPPER(COALESCE(post_status, '')) IN ('ACTIVE', 'BIDDING', 'BID_CANDIDATE')
+                  AND (COALESCE(posted_at, '') = '' OR posted_at >= ?)
+                  AND band_pid NOT IN ({pid_placeholders});
+                """,
+                (*sorted(accounts), cutoff, *sorted(active_band_pids)),
+            ).fetchall()
+            deleted_pids = [str(r["band_pid"]) for r in missing_rows if str(r["band_pid"] or "")]
+            if not deleted_pids:
+                return []
+            del_placeholders = ",".join("?" for _ in deleted_pids)
+            conn.execute(
+                f"""
+                UPDATE band_ledger_posts
+                SET post_status = 'DELETED',
+                    updated_at = ?
+                WHERE band_pid IN ({del_placeholders});
+                """,
+                (now_iso, *deleted_pids),
+            )
+            return deleted_pids
+
     def backfill_from_band_market_posts(self, *, days: int = 90) -> int:
         """Promote own posts from legacy ``band_market_posts`` into ``band_ledger_posts``."""
         from nnos.intelligence.band_market_learner import evaluate_band_sale_signal

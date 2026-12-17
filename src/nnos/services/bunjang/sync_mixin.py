@@ -224,6 +224,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
         eligible_skus = [
             sku
             for state in (
+                SkuState.SOURCED,
                 SkuState.PHOTOGRAPHED,
                 SkuState.ANALYZED,
                 SkuState.LISTED,
@@ -252,6 +253,8 @@ class BunjangSyncMixin(RuntimeServiceMixin):
         matched_count = 0
         visible_count = 0
         hidden_count = 0
+        scanned_visible_count = 0
+        scanned_hidden_count = 0
         unregistered_count = 0
         auto_linked_count = 0
         unconfirmed_count = 0
@@ -384,11 +387,14 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 if not remote_id:
                     continue
                 remote_pids.add(remote_id)
+                hidden = raw_product.get("bunjang_hidden")
+                if isinstance(hidden, bool):
+                    scanned_hidden_count += int(hidden)
+                    scanned_visible_count += int(not hidden)
                 listing = by_pid.get(remote_id)
                 if listing is None:
                     unregistered_count += 1
                     continue
-                hidden = raw_product.get("bunjang_hidden")
                 if not isinstance(hidden, bool):
                     continue
                 matched_count += 1
@@ -595,9 +601,12 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 )
 
         result: dict[str, Any] = {
+            "total": matched_count,
             "matched_count": matched_count,
             "visible_count": visible_count,
             "hidden_count": hidden_count,
+            "scanned_visible_count": scanned_visible_count,
+            "scanned_hidden_count": scanned_hidden_count,
             "unregistered_count": unregistered_count,
             "auto_linked_count": auto_linked_count,
             "unconfirmed_count": unconfirmed_count,

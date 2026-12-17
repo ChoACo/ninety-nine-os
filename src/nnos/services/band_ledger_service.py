@@ -192,6 +192,46 @@ class BandLedgerServiceMixin:
             )
         if standalone_posts:
             band_repo.upsert_posts(standalone_posts)
+        deleted_pids: list[str] = []
+        if not incremental and standalone_posts:
+            scanned_accounts = {post.account_id for post in standalone_posts if post.account_id}
+            active_pids = {post.band_pid for post in standalone_posts if post.band_pid}
+            deleted_pids = band_repo.mark_missing_posts_deleted(
+                active_band_pids=active_pids,
+                days=days,
+                scanned_accounts=scanned_accounts,
+            )
+            if deleted_pids:
+                listings = ListingRepository(self.db)
+                del_placeholders = ",".join("?" for _ in deleted_pids)
+                with self.db.read_connection() as conn:
+                    linked_skus = [
+                        str(r["sku_id"])
+                        for r in conn.execute(
+                            f"""
+                            SELECT DISTINCT sku_id FROM cross_channel_links
+                            WHERE UPPER(channel_code) = 'BAND'
+                              AND remote_pid IN ({del_placeholders});
+                            """,
+                            tuple(deleted_pids),
+                        ).fetchall()
+                        if str(r["sku_id"] or "")
+                    ]
+                for sku_id in linked_skus:
+                    for listing in listings.list_for_sku(sku_id):
+                        if listing.channel_code == ChannelCode.BAND and listing.listing_status in {
+                            ListingStatus.ACTIVE,
+                            ListingStatus.RESERVED,
+                        }:
+                            try:
+                                listings.transition_listing(
+                                    listing.listing_id,
+                                    ListingStatus.DELISTED,
+                                    expected_from=listing.listing_status,
+                                    error_detail="DELETED_ON_BAND",
+                                )
+                            except Exception:
+                                pass
         from nnos.ledger.hub_sync_repo import backfill_band_ledger_photos_from_market_posts
 
         backfill_band_ledger_photos_from_market_posts(self.db)
@@ -231,6 +271,7 @@ class BandLedgerServiceMixin:
             "confirmed_sold": int(scan.get("confirmed", 0)),
             "bid_candidates": int(scan.get("candidates", 0)),
             "band_sold_synced": band_sold_synced,
+            "deleted_posts": len(deleted_pids),
             "days": days,
         }
 

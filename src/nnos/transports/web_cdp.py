@@ -617,6 +617,9 @@ class WebCDPTransport:
         self._active_page: CdpPageHandle | None = None
         self._active_thread_id: int | None = None
         self._handle_lock = threading.RLock()
+        self._idle_timer: threading.Timer | None = None
+        self._idle_generation: int = 0
+        self._session_depth: int = 0
         self._disposed_stale_handles: int = 0
         self._last_launch_arguments: tuple[str, ...] = ()
         self._chrome_pid: int | None = None
@@ -701,6 +704,9 @@ class WebCDPTransport:
                 timeout_sec=timeout_sec,
                 blocking=blocking,
             ) as lease:
+                with self._handle_lock:
+                    self._cancel_idle_close_locked()
+                    self._session_depth += 1
                 try:
                     yield lease
                 except Exception as exc:
@@ -733,6 +739,15 @@ class WebCDPTransport:
                     # Playwright's sync API is thread-affine. A completed worker must
                     # not leave its session for the next QThread/button invocation.
                     self._discard_active_handle(count_as_stale=False)
+                    with self._handle_lock:
+                        self._session_depth = max(0, self._session_depth - 1)
+                        should_schedule_idle = (
+                            self._session_depth == 0
+                            and self._background
+                            and self._running_background is not False
+                        )
+                    if should_schedule_idle:
+                        self._schedule_idle_close()
 
     def _probe_verified_endpoint(self) -> _VerifiedEndpoint | None:
         """Verify ``DevToolsActivePort`` against ``/json/version`` session identity."""
@@ -1190,8 +1205,72 @@ class WebCDPTransport:
         except OSError as _exc:
             logger.debug("web_cdp ignored error: %s", _exc)
 
+    def _cancel_idle_close_locked(self) -> None:
+        self._idle_generation += 1
+        timer = self._idle_timer
+        self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_idle_close(self) -> None:
+        from nnos.transports.chrome_guard import get_band_chrome_idle_sec
+
+        delay = get_band_chrome_idle_sec()
+        if delay <= 0:
+            self._close_safely()
+            return
+        with self._handle_lock:
+            self._idle_generation += 1
+            generation = self._idle_generation
+            previous = self._idle_timer
+            self._idle_timer = None
+            if previous is not None:
+                previous.cancel()
+            timer = threading.Timer(
+                delay,
+                self._run_idle_close,
+                args=(generation,),
+            )
+            timer.daemon = True
+            timer.name = f"nnos-cdp-idle-{self._channel_name}-{self._account_id}"
+            self._idle_timer = timer
+        timer.start()
+
+    def _run_idle_close(self, generation: int) -> None:
+        from nnos.transports.chrome_guard import acquire_global_chrome_lock
+
+        with acquire_global_chrome_lock():
+            with self._handle_lock:
+                if (
+                    generation != self._idle_generation
+                    or self._idle_timer is None
+                    or self._session_depth > 0
+                ):
+                    return
+                self._idle_timer = None
+                self._idle_generation += 1
+            self._close_safely()
+
+    def _close_safely(self) -> None:
+        try:
+            self.close()
+        except Exception as exc:
+            logger.warning(
+                "On-demand WebCDP Chrome close failed, force-killing (%s): %s",
+                self.transport_id,
+                exc,
+            )
+            kill_prof = getattr(self._launcher, "kill_profile_processes", None)
+            if callable(kill_prof):
+                try:
+                    kill_prof(self._profile_dir)
+                except Exception:
+                    logger.debug("kill_profile_processes ignored error", exc_info=True)
+
     def open(self, *, background: bool | None = None) -> TransportHealth:
         """Open or reuse the dedicated Chrome profile without ``--restore-last-session``."""
+        with self._handle_lock:
+            self._cancel_idle_close_locked()
         use_background = self._background if background is None else bool(background)
         verified = self._probe_verified_endpoint()
         persisted_mode = self._read_persisted_chrome_mode()
@@ -1446,6 +1525,8 @@ class WebCDPTransport:
 
     def close(self) -> None:
         """Flush cookies, send ``Browser.close`` absorbing socket errors, and await lock release."""
+        with self._handle_lock:
+            self._cancel_idle_close_locked()
         if not self.has_live_or_stale_session():
             self._running_background = None
             self._clear_persisted_chrome_mode()

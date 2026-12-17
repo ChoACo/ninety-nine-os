@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -87,11 +88,12 @@ def block_heavy_resources(target: Any) -> None:
             if getattr(req, "resource_type", "") in BLOCKED_SCAN_RESOURCE_TYPES:
                 route.abort()
                 return
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.debug("Resource route inspect ignored: %s", exc)
+            return
         try:
             route.continue_()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.debug("Resource route continue ignored: %s", exc)
 
     try:

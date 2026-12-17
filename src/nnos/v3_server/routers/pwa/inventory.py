@@ -43,7 +43,17 @@ def pwa_inventory(
     request: Request,
     q: str = Query(default=""),
     state: str = Query(default="ALL"),
+    channel: str = Query(default="ALL"),
     limit: int = Query(default=120, ge=1, le=500),
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(call_daemon(d.get_inventory_catalog, store_id, query=q, state=state, limit=limit))
+    return dict(
+        call_daemon(
+            d.get_inventory_catalog,
+            store_id,
+            query=q,
+            state=state,
+            channel=channel,
+            limit=limit,
+        )
+    )

@@ -344,6 +344,7 @@ class BunjangCommonMixin(RuntimeServiceMixin):
                 current_sku is None
                 or current_sku.state
                 not in {
+                    SkuState.SOURCED,
                     SkuState.PHOTOGRAPHED,
                     SkuState.ANALYZED,
                     SkuState.LISTED,

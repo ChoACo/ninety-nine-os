@@ -515,12 +515,14 @@ class AutonomousClockworkEngine:
                         live_sold = int(live_res.get("sold_detected_count", 0) or 0)
                         live_hidden = int(live_res.get("hidden_count", 0) or 0)
                         live_visible = int(live_res.get("visible_count", 0) or 0)
+                        live_unreg = int(live_res.get("unregistered_count", 0) or 0)
                         live_mutated = bool(
                             live_sold > 0 or int(live_res.get("auto_linked_count", 0) or 0) > 0
                         )
+                        unreg_note = f"/미등록 {live_unreg}" if live_unreg > 0 else ""
                         live_note = (
                             f" · 실시간(노출 {live_visible}/숨김 {live_hidden}"
-                            f"/판매감지 {live_sold})"
+                            f"{unreg_note}/판매감지 {live_sold})"
                         )
                 except Exception as exc:
                     logger.warning("번장 실시간 목록 동기화 보류: %s", exc)
