@@ -6,12 +6,16 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$V3Repo = (Split-Path -Parent $PSScriptRoot),
+    [string]$V3Repo = "",
     [string]$EnvFile = "",
     [int]$Port = 8799
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($V3Repo)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $V3Repo = Split-Path -Parent $scriptDir
+}
 if (-not $EnvFile) { $EnvFile = Join-Path $V3Repo ".env.prod" }
 $PyExe = Join-Path $V3Repo ".venv-hub\Scripts\python.exe"
 if (-not (Test-Path $PyExe)) { throw ".venv-hub python.exe 없음: $PyExe" }

@@ -7,12 +7,16 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$V3Repo = (Split-Path -Parent $PSScriptRoot),
+    [string]$V3Repo = "",
     [string]$TaskName = "NinetyNineOS_v3_24x7_Hub",
     [int]$Port = 8799
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($V3Repo)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $V3Repo = Split-Path -Parent $scriptDir
+}
 $launcher = Join-Path $V3Repo "deploy\start_v3_hub.ps1"
 if (-not (Test-Path $launcher)) { throw "start_v3_hub.ps1 없음: $launcher" }
 
