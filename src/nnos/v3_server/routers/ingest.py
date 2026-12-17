@@ -31,6 +31,28 @@ class SkuIngestPayload(BaseModel):
     media_hashes: list[str] = Field(default_factory=list)
 
 
+def _persist_media_hashes(
+    conn: sqlite3.Connection,
+    sku_id: str,
+    media_hashes: list[str],
+    now_iso: str,
+) -> None:
+    for idx, raw_hash in enumerate(media_hashes):
+        h = str(raw_hash or "").strip()
+        if not h:
+            continue
+        media_id = f"med_{hashlib.sha256(f'{sku_id}:{h}'.encode()).hexdigest()[:16]}"
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO sku_media (
+                media_id, sku_id, sort_order, shot_type, media_role,
+                original_path, original_sha256, is_primary, storage_tier, created_at
+            ) VALUES (?, ?, ?, 'ETC', 'ORIGINAL', ?, ?, ?, 'HOT_SSD', ?);
+            """,
+            (media_id, sku_id, idx, f"ingest://{h}", h, 1 if idx == 0 else 0, now_iso),
+        )
+
+
 def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, str]:
     now_iso = datetime.now(KST).isoformat(timespec="seconds")
     existing = conn.execute(
@@ -60,6 +82,7 @@ def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, 
                 sku_id,
             ),
         )
+        _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso)
         return sku_id, "updated"
 
     sku_id = f"sku_{uuid.uuid4().hex[:16]}"
@@ -89,6 +112,7 @@ def _upsert_sku(conn: sqlite3.Connection, body: SkuIngestPayload) -> tuple[str, 
             now_iso,
         ),
     )
+    _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso)
     return sku_id, "created"
 
 

@@ -186,15 +186,17 @@ class BandRotationRepository:
                 if not is_live_future:
                     new_status = "ACTIVE" if has_remote else "DELISTED"
                     conn.execute(
-                        "UPDATE channel_listings SET listing_status = ? WHERE listing_id = ?;",
-                        (new_status, str(r["listing_id"])),
+                        "UPDATE channel_listings SET listing_status = ?, updated_at = ? "
+                        "WHERE listing_id = ?;",
+                        (new_status, current.isoformat(), str(r["listing_id"])),
                     )
 
             # 2) Reset SCHEDULED rotation rows without any live RESERVED Band listing.
             cursor = conn.execute(
                 """
                 UPDATE band_rotation_state
-                SET rotation_status = 'ELIGIBLE'
+                SET rotation_status = 'ELIGIBLE',
+                    updated_at = ?
                 WHERE rotation_status = 'SCHEDULED'
                   AND NOT EXISTS (
                       SELECT 1
@@ -203,7 +205,8 @@ class BandRotationRepository:
                         AND LOWER(cl.channel_code) = 'band'
                         AND cl.listing_status = 'RESERVED'
                   );
-                """
+                """,
+                (current.isoformat(),),
             )
             return int(cursor.rowcount or 0)
 

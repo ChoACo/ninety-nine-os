@@ -194,8 +194,20 @@ def record_pickup_cancellation_on_conn(
                     END,
                     final_sold_price = NULL,
                     sold_channel = NULL,
+                    lock_version = lock_version + 1,
                     updated_at = ?
-                WHERE sku_id = ?;
+                WHERE sku_id = ?
+                  AND state != 'LIQUIDATED';
+                """,
+                (cancelled_at, norm_sku),
+            )
+            conn.execute(
+                """
+                UPDATE band_rotation_state
+                SET rotation_status = 'ELIGIBLE',
+                    updated_at = ?
+                WHERE sku_id = ?
+                  AND rotation_status = 'SOLD';
                 """,
                 (cancelled_at, norm_sku),
             )

@@ -256,8 +256,11 @@ def update_skus_band_start_price(
         cur = conn.execute(
             f"""
             UPDATE skus
-            SET band_list_price_krw = ?, updated_at = ?
-            WHERE sku_id IN ({placeholders});
+            SET band_list_price_krw = ?,
+                lock_version = lock_version + 1,
+                updated_at = ?
+            WHERE sku_id IN ({placeholders})
+              AND state NOT IN ('SOLD', 'LIQUIDATED');
             """,
             (int(start_price_krw), ts, *sku_ids),
         )

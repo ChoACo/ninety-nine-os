@@ -765,13 +765,17 @@ def upsert_band_posts_from_workstation(
                         str(bp.get("band_pid") or ""),
                         str(bp.get("post_uid") or ""),
                         str(bp.get("post_url") or ""),
-                        str(bp.get("account_id") or ""),
+                        str(bp.get("account_id") or "default"),
                         str(bp.get("title") or ""),
                         str(bp.get("brand") or ""),
                         str(bp.get("size") or ""),
                         int(bp.get("list_price_krw") or 0),
-                        int(bp.get("sold_price_krw") or 0),
-                        str(bp.get("post_status") or "ACTIVE"),
+                        (
+                            int(bp["sold_price_krw"])
+                            if bp.get("sold_price_krw") is not None
+                            else None
+                        ),
+                        str(bp.get("post_status") or "ACTIVE").upper(),
                         int(bp.get("comment_count") or 0),
                         str(bp.get("buyer_name") or ""),
                         str(bp.get("winning_comment") or ""),

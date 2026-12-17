@@ -1303,7 +1303,26 @@ class HeadlessHubDaemon:
                 reason=reason,
                 cancelled_at=now_iso,
             )
-        payload = {"store_id": store_id, **res}
+        bunjang_unhidden = False
+        bunjang_error = ""
+        norm_sku = str(res.get("sku_id") or "").strip()
+        unhide_fn = getattr(runtime, "set_bunjang_hidden_batch", None)
+        if norm_sku and callable(unhide_fn):
+            try:
+                with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
+                    unhide_res = unhide_fn([norm_sku], hidden=False)
+                bunjang_unhidden = bool(
+                    isinstance(unhide_res, dict) and (unhide_res.get("updated") or unhide_res.get("ok"))
+                )
+            except Exception as exc:
+                bunjang_error = str(exc)
+                logger.warning("cancel_pickup_sale bunjang unhide failed for %s: %s", norm_sku, exc)
+        payload = {
+            "store_id": store_id,
+            **res,
+            "bunjang_unhidden": bunjang_unhidden,
+            "bunjang_error": bunjang_error,
+        }
         self._event_bus.publish("pickup_updated", store_id, payload)
         return payload
 

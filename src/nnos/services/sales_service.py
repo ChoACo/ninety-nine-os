@@ -227,6 +227,7 @@ class SalesServiceMixin(RuntimeServiceMixin):
                 "sku_events",
                 "grouping_boundary_history",
                 "skus",
+                "band_ledger_posts",
                 "scheduler_checkpoints",
             ]
             # The immutable-event trigger permits event deletion only for draft and
@@ -335,7 +336,9 @@ class SalesServiceMixin(RuntimeServiceMixin):
                     UPDATE skus
                     SET base_list_price_krw = ?, band_list_price_krw = ?,
                         attributes_json = ?, lock_version = lock_version + 1, updated_at = ?
-                    WHERE sku_id = ? AND lock_version = ?;
+                    WHERE sku_id = ?
+                      AND lock_version = ?
+                      AND state NOT IN ('SOLD', 'LIQUIDATED');
                     """,
                     (
                         target,
