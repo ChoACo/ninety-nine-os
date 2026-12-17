@@ -82,6 +82,16 @@ function switchTab(tab) {
   void refreshActiveTab({ force: !renderedSameStore });
 }
 
+function invalidateStoreAndRefresh(eventStoreId, delayMs = 300) {
+  const sid = String(eventStoreId || "");
+  if (sid && sid !== "all" && sid !== state.activeStore) {
+    return;
+  }
+  client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+  client.invalidateCache("/api/consolidated/");
+  scheduleSseRefresh(delayMs);
+}
+
 function scheduleSseRefresh(delayMs = 450) {
   client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
   client.invalidateCache("/api/consolidated/");
@@ -214,8 +224,7 @@ async function bootstrap() {
             onAction: () => switchTab("band"),
           });
           pwaNotif.recordNotification("밴드 스캔 완료");
-          client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
-          void refreshActiveTab({ force: true });
+          invalidateStoreAndRefresh(data?.store_id, 150);
         } else if (evt === "rotation_publish_progress" || evt === "band_rotation_progress") {
           const p = data.payload || {};
           const cur = p.completed_count ?? p.progress_current ?? p.done;
@@ -250,18 +259,18 @@ async function bootstrap() {
             { kind: failed ? "error" : "success", durationMs: 4800 },
           );
           scheduleLiveOpsRefresh(450);
-          client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
-          void refreshActiveTab({ force: true });
+          invalidateStoreAndRefresh(data?.store_id, 150);
         } else if (evt === "sku_synced" || evt === "media_synced") {
           scheduleLiveOpsRefresh(450);
         } else if (
+          evt === "ledger_changed" ||
           evt === "pickup_updated" ||
           evt === "sale_confirmed" ||
           evt === "band_posts_synced" ||
           evt === "band_sold_detected" ||
           evt === "bunjang_sold_detected"
         ) {
-          scheduleSseRefresh(450);
+          invalidateStoreAndRefresh(data?.store_id, 300);
         }
       },
     });

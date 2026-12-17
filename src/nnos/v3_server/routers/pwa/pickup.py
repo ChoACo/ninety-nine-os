@@ -130,19 +130,19 @@ def pwa_pickup_cancel_sale(
             sku_id=body.sku_id,
             reason=body.reason,
         )
-
-    cache = get_hub_cache()
-    cache.invalidate("mc:")
-    cache.invalidate("live:")
-    cache.invalidate("diag:")
-    event_bus = getattr(request.app.state, "event_bus", None)
-    if event_bus is not None and hasattr(event_bus, "publish"):
-        try:
-            event_bus.publish(
-                "pickup_updated",
-                store_id,
-                {"store_id": store_id, "item_key": body.item_key, "cancelled": True},
-            )
-        except Exception:
-            pass
+        get_hub_cache().invalidate_store(store_id)
+        event_bus = getattr(request.app.state, "event_bus", None)
+        if event_bus is not None and hasattr(event_bus, "publish"):
+            try:
+                event_bus.publish(
+                    "ledger_changed",
+                    store_id,
+                    {
+                        "store_id": store_id,
+                        "action": "pickup_cancel_sale",
+                        "item_key": body.item_key,
+                    },
+                )
+            except Exception:
+                pass
     return {"ok": True, **result, "cancelled": True, "reason": body.reason}

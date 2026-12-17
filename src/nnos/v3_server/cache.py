@@ -134,6 +134,25 @@ class TtlCache:
             for k in [k for k in self._entries if k.startswith(prefix)]:
                 self._entries.pop(k, None)
 
+    def invalidate_store(self, store_id: str) -> None:
+        """Invalidate all read caches associated with ``store_id``."""
+        sid = str(store_id or "").strip()
+        if not sid:
+            self.invalidate("")
+            return
+        prefixes = (
+            f"mc:{sid}",
+            f"live:{sid}",
+            f"band:{sid}:",
+            f"inventory:{sid}:",
+            f"pickup:{sid}:",
+            "consolidated:",
+            "diag:",
+        )
+        with self._lock:
+            for k in [k for k in self._entries if k.startswith(prefixes)]:
+                self._entries.pop(k, None)
+
 
 _GLOBAL_CACHE = TtlCache()
 

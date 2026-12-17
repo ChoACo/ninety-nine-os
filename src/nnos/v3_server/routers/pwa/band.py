@@ -47,8 +47,7 @@ def pwa_band_scan_start(
     eff_mode = str((body or {}).get("mode") or mode or "incremental")
     eff_days = max(1, min(30, int((body or {}).get("days") or days or 3)))
     res = dict(call_daemon(d.start_band_scan, store_id, mode=eff_mode, days=eff_days))
-    get_hub_cache().invalidate(f"band:{store_id}:")
-    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate_store(store_id)
     return res
 
 
@@ -66,8 +65,7 @@ def pwa_band_permission(
             target_label=str(body.get("target_label") or ""),
         )
     )
-    get_hub_cache().invalidate(f"band:{store_id}:")
-    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate_store(store_id)
     return res
 
 
@@ -112,8 +110,7 @@ def pwa_winner_review_resolve(
             dry_run=bool(body.get("dry_run", False)),
         )
     )
-    get_hub_cache().invalidate(f"band:{store_id}:")
-    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate_store(store_id)
     return res
 
 
@@ -135,8 +132,7 @@ def pwa_winner_auto_close(
             target_date=str(body.get("target_date") or ""),
         )
     )
-    get_hub_cache().invalidate(f"band:{store_id}:")
-    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate_store(store_id)
     return res
 
 
@@ -152,8 +148,7 @@ def pwa_winner_batch(
     d = require_daemon(request)
     rows = list(body.get("rows") or [])
     res = dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))
-    get_hub_cache().invalidate(f"band:{store_id}:")
-    get_hub_cache().invalidate(f"mc:{store_id}")
+    get_hub_cache().invalidate_store(store_id)
     return res
 
 
@@ -168,7 +163,7 @@ def pwa_band_unconfirmed_resolve(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    res = dict(
+    return dict(
         call_daemon(
             d.resolve_unconfirmed_band_post,
             store_id,
@@ -178,8 +173,3 @@ def pwa_band_unconfirmed_resolve(
             sold_price_krw=body.get("sold_price_krw"),
         )
     )
-    cache = get_hub_cache()
-    cache.invalidate(f"band:{store_id}:")
-    cache.invalidate(f"mc:{store_id}")
-    cache.invalidate(f"pickup:{store_id}:")
-    return res

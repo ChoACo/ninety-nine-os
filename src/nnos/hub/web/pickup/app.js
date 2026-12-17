@@ -153,16 +153,24 @@ async function bootstrap() {
           return;
         }
         if (
+          evt === "ledger_changed" ||
           evt === "pickup_updated" ||
           evt === "sale_confirmed" ||
           evt === "band_sold_detected" ||
           evt === "bunjang_sold_detected" ||
           evt === "band_posts_synced"
         ) {
+          const evSid = String(data?.store_id || "");
+          if (evSid && evSid !== "all" && state.activeStore && evSid !== state.activeStore) {
+            return;
+          }
           pwaNotif.recordNotification("새 매장 픽업 목록이 갱신되었습니다.");
+          if (state.activeStore) {
+            client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
+          }
           client.invalidateCache("/api/consolidated/");
           if (!refreshConsolidatedIfActive()) {
-            schedulePickupReload(450);
+            schedulePickupReload(350);
           }
         }
       },

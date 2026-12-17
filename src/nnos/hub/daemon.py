@@ -230,6 +230,31 @@ class HeadlessHubDaemon:
         """Broadcast an external desktop/ledger event to connected SSE clients."""
         self._event_bus.publish(event_type, store_id, dict(payload or {}))
 
+    def emit_store_mutation(
+        self,
+        store_id: str,
+        action: str,
+        *,
+        sku_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Single mutation post-hook: invalidate all store read caches and emit ledger_changed."""
+        try:
+            from nnos.v3_server.cache import get_hub_cache
+
+            get_hub_cache().invalidate_store(store_id)
+        except Exception:
+            pass
+        event_payload: dict[str, Any] = {
+            **dict(payload or {}),
+            "store_id": store_id,
+            "action": action,
+            "sku_id": sku_id or "",
+            "ts_kst": kst_now().isoformat(timespec="seconds"),
+        }
+        self._event_bus.publish("ledger_changed", store_id, event_payload)
+        return event_payload
+
     def _ensure_media_telemetry(self, store_id: str) -> dict[str, Any]:
         with self._lock:
             entry = self._media_telemetry.get(store_id)
@@ -456,7 +481,7 @@ class HeadlessHubDaemon:
         payload = _serialize_clockwork_result(result)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
-            self._event_bus.publish("ledger_changed", store_id, payload)
+            self.emit_store_mutation(store_id, f"clockwork_tick_{gear.gear_id}", payload=payload)
         return payload
 
     def trigger_gear(self, store_id: str, gear_id: str | None = None) -> dict[str, Any]:
@@ -483,7 +508,7 @@ class HeadlessHubDaemon:
         payload = _serialize_clockwork_result(result, executed=True)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
-            self._event_bus.publish("ledger_changed", store_id, payload)
+            self.emit_store_mutation(store_id, f"clockwork_{gear.gear_id}", payload=payload)
         return payload
 
     def health_snapshot(self) -> dict[str, Any]:
@@ -731,7 +756,7 @@ class HeadlessHubDaemon:
             "recorded": bool(result is not None),
         }
         self._event_bus.publish("sale_confirmed", store_id, payload)
-        self._event_bus.publish("ledger_changed", store_id, payload)
+        self.emit_store_mutation(store_id, "sale_confirmed", sku_id=sku_id, payload=payload)
         return payload
 
 
@@ -1083,7 +1108,9 @@ class HeadlessHubDaemon:
             }
             self._event_bus.publish("exception_resolved", store_id, payload)
             if released > 0:
-                self._event_bus.publish("ledger_changed", store_id, payload)
+                self.emit_store_mutation(
+                    store_id, "exception_release_all_unlisted", payload=payload
+                )
             return payload
 
         entry = entries_by_id.get(item_id)
@@ -1236,7 +1263,7 @@ class HeadlessHubDaemon:
             "detail": detail,
         }
         self._event_bus.publish("exception_resolved", store_id, payload)
-        self._event_bus.publish("ledger_changed", store_id, payload)
+        self.emit_store_mutation(store_id, f"exception_{action_key}", payload=payload)
         return payload
 
 
@@ -1283,6 +1310,7 @@ class HeadlessHubDaemon:
         )
         payload = {"store_id": store_id, **result}
         self._event_bus.publish("pickup_updated", store_id, payload)
+        self.emit_store_mutation(store_id, "pickup_toggle", payload=payload)
         return payload
 
     def cancel_pickup_sale(
@@ -1330,6 +1358,12 @@ class HeadlessHubDaemon:
             "bunjang_error": bunjang_error,
         }
         self._event_bus.publish("pickup_updated", store_id, payload)
+        self.emit_store_mutation(
+            store_id,
+            "pickup_cancel_sale",
+            sku_id=norm_sku,
+            payload=payload,
+        )
         return payload
 
     def _consolidated_storage_db(self) -> Any:
@@ -2238,6 +2272,7 @@ class HeadlessHubDaemon:
         self._event_bus.publish("band_updated", store_id, payload)
         if res.get("post_status") == "SOLD":
             self._event_bus.publish("pickup_updated", store_id, payload)
+        self.emit_store_mutation(store_id, f"band_unconfirmed_{action}", payload=payload)
         return payload
 
     def start_band_scan(
@@ -2374,7 +2409,7 @@ class HeadlessHubDaemon:
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("band_scan_finished", store_id, snap)
-                self._event_bus.publish("ledger_changed", store_id, snap)
+                self.emit_store_mutation(store_id, f"band_scan_{norm_mode}", payload=snap)
             except Exception as exc:
                 logger.exception("Mobile Band scan failed for store=%s", store_id)
                 with self._lock:
@@ -2990,7 +3025,7 @@ class HeadlessHubDaemon:
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("band_rotation_finished", store_id, snap)
-                self._event_bus.publish("ledger_changed", store_id, snap)
+                self.emit_store_mutation(store_id, "band_rotation_publish", payload=snap)
             except Exception as exc:
                 logger.exception("Mobile Band rotation publish failed for store=%s", store_id)
                 with self._lock:
@@ -3194,15 +3229,6 @@ class HeadlessHubDaemon:
                     store_id,
                     summary,
                 )
-                try:
-                    from nnos.v3_server.cache import get_hub_cache
-
-                    cache = get_hub_cache()
-                    cache.invalidate(f"mc:{store_id}")
-                    cache.invalidate(f"live:{store_id}")
-                    cache.invalidate(f"band:{store_id}:")
-                except Exception:
-                    pass
                 self._append_live_op(
                     source="bunjang",
                     kind=f"bunjang_sync_{norm_mode}",
@@ -3210,7 +3236,7 @@ class HeadlessHubDaemon:
                     store_id=store_id,
                 )
                 self._event_bus.publish("bunjang_sync_finished", store_id, snap)
-                self._event_bus.publish("ledger_changed", store_id, snap)
+                self.emit_store_mutation(store_id, f"bunjang_sync_{norm_mode}", payload=snap)
             except Exception as exc:
                 logger.exception(
                     "Server PC Bunjang sync (%s) failed for store=%s",
@@ -3310,7 +3336,11 @@ class HeadlessHubDaemon:
             message=f"번개장터 원격 작업({act}) 완료 ({len(sku_ids)}건)",
             store_id=store_id,
         )
-        self._event_bus.publish("ledger_changed", store_id, {"action": act, "count": len(sku_ids)})
+        self.emit_store_mutation(
+            store_id,
+            f"bunjang_action_{act}",
+            payload={"action": act, "count": len(sku_ids)},
+        )
         return {"ok": True, "action": act, "result": res}
 
 
@@ -3423,7 +3453,7 @@ class HeadlessHubDaemon:
                     state["finished_at"] = kst_now().isoformat(timespec="seconds")
                     snap = dict(state)
                 self._event_bus.publish("bunjang_publish_finished", store_id, snap)
-                self._event_bus.publish("ledger_changed", store_id, snap)
+                self.emit_store_mutation(store_id, "bunjang_publish", payload=snap)
             except Exception as exc:
                 logger.exception("Server PC Bunjang publish failed for store=%s", store_id)
                 with self._lock:
@@ -3458,7 +3488,12 @@ class HeadlessHubDaemon:
         )
         event_payload = {"store_id": store_id, **result}
         self._event_bus.publish("sku_synced", store_id, event_payload)
-        self._event_bus.publish("ledger_changed", store_id, event_payload)
+        self.emit_store_mutation(
+            store_id,
+            "sku_synced",
+            sku_id=str(event_payload.get("sku_id") or ""),
+            payload=event_payload,
+        )
         return event_payload
 
     def sync_upsert_band_posts(
@@ -3481,7 +3516,7 @@ class HeadlessHubDaemon:
             )
             event_payload = {"store_id": store_id, **result}
             self._event_bus.publish("band_posts_synced", store_id, event_payload)
-            self._event_bus.publish("ledger_changed", store_id, event_payload)
+            self.emit_store_mutation(store_id, "band_posts_synced", payload=event_payload)
             return event_payload
         return {"store_id": store_id, "applied": 0}
 
@@ -3611,7 +3646,12 @@ class HeadlessHubDaemon:
         )
         event_payload = {"store_id": store_id, **reg}
         self._event_bus.publish("media_synced", store_id, event_payload)
-        self._event_bus.publish("ledger_changed", store_id, event_payload)
+        self.emit_store_mutation(
+            store_id,
+            "media_synced",
+            sku_id=str(event_payload.get("sku_id") or ""),
+            payload=event_payload,
+        )
         return event_payload
 
     def get_sync_delta(
