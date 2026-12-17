@@ -1093,7 +1093,9 @@ class HeadlessHubDaemon:
                     conn.execute(
                         """
                         UPDATE outbox_jobs
-                        SET status = 'CANCELLED',
+                        SET status = 'DONE',
+                            lease_expires_at = NULL,
+                            locked_by = NULL,
                             last_error = '',
                             updated_at = ?
                         WHERE job_id = ?;
@@ -1122,7 +1124,9 @@ class HeadlessHubDaemon:
                     conn.execute(
                         """
                         UPDATE outbox_jobs
-                        SET status = 'CANCELLED',
+                        SET status = 'DONE',
+                            lease_expires_at = NULL,
+                            locked_by = NULL,
                             last_error = '',
                             updated_at = ?
                         WHERE job_id = ?;
