@@ -7,12 +7,34 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("nnos.v3_server.self_update")
 
 _TASK_NAME = "NinetyNineOS_v3_24x7_Hub"
+_UPDATE_LOCK = threading.Lock()
+
+
+def _clear_stale_git_index_lock(repo: Path, *, max_age_sec: float = 120.0) -> bool:
+    """Remove a stale .git/index.lock left by an interrupted git process."""
+    lock_file = repo / ".git" / "index.lock"
+    if not lock_file.is_file():
+        return False
+    try:
+        age = time.time() - lock_file.stat().st_mtime
+    except OSError:
+        return False
+    if age < max_age_sec:
+        return False
+    try:
+        lock_file.unlink(missing_ok=True)
+        logger.warning("Removed stale .git/index.lock (age=%.1fs)", age)
+        return True
+    except OSError as exc:
+        logger.warning("Failed to remove stale .git/index.lock: %s", exc)
+        return False
 
 
 def _repo_root() -> Path:
@@ -87,17 +109,19 @@ def run_v3_self_update(
             "message": "dry_run 모드: 실제 git pull 및 재기동을 건너뛰었습니다.",
         }
 
-    before = _git_head(repo)
-    fetch = _run(["git", "fetch", "origin", branch], cwd=repo, timeout=45.0)
-    if fetch.returncode != 0:
-        return {
-            "ok": False,
-            "updated": False,
-            "before": before[:7],
-            "error": (fetch.stderr or fetch.stdout).strip()[-400:],
-        }
+    with _UPDATE_LOCK:
+        _clear_stale_git_index_lock(repo)
+        before = _git_head(repo)
+        fetch = _run(["git", "fetch", "origin", branch], cwd=repo, timeout=45.0)
+        if fetch.returncode != 0:
+            return {
+                "ok": False,
+                "updated": False,
+                "before": before[:7],
+                "error": (fetch.stderr or fetch.stdout).strip()[-400:],
+            }
 
-    pull = _run(["git", "pull", "--ff-only", "origin", branch], cwd=repo, timeout=45.0)
+        pull = _run(["git", "pull", "--ff-only", "origin", branch], cwd=repo, timeout=45.0)
     if pull.returncode != 0:
         return {
             "ok": False,
