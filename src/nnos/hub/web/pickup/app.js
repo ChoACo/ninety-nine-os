@@ -1,11 +1,11 @@
 /**
  * Ninety-Nine OS Store Pickup Floor App v4.1 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=212";
+import { escapeHtml } from "/shared/api.js?v=331";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=213";
-import { openQrScanner } from "/shared/qr_scanner.js?v=213";
-import { attachPullToRefresh } from "/shared/gestures.js?v=167";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=331";
+import { openQrScanner } from "/shared/qr_scanner.js?v=331";
+import { attachPullToRefresh } from "/shared/gestures.js?v=331";
 import { showToast } from "/shared/hud.js";
 
 import {
@@ -27,13 +27,13 @@ import {
   updateScopeKpi,
   VIEW_MODE_KEY,
   wakeLockBtn,
-} from "./core/context.js?v=310";
+} from "./core/context.js?v=331";
 import {
   bindOfflineQueueListeners,
   enqueueOfflineToggle,
   flushOfflineQueue,
   syncOfflineQueueBadge,
-} from "./modules/offline_queue.js?v=305";
+} from "./modules/offline_queue.js?v=331";
 import {
   batchTogglePickup,
   cancelSale,
@@ -41,7 +41,7 @@ import {
   renderList,
   schedulePickupReload,
   togglePickup,
-} from "./modules/pickup_actions.js?v=306";
+} from "./modules/pickup_actions.js?v=331";
 import {
   checkDamineUnconfirmedQueue,
   mountConsolidatedSessionIfAllowed,
@@ -50,7 +50,7 @@ import {
   refreshUnconfirmedIfActive,
   switchPickupSession,
   teardownConsolidatedSession,
-} from "./modules/sessions.js?v=306";
+} from "./modules/sessions.js?v=331";
 
 hooks.loadPickup = loadPickup;
 hooks.renderList = renderList;
@@ -242,9 +242,7 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
       client.setToken(token);
       if (authTokenInput) authTokenInput.value = "";
       await bootstrap();
-      if (window.location.hostname === "os.ninety-nine-vintage.store") {
-        void enforceApkOrAllowedIpGate();
-      }
+      void enforceApkOrAllowedIpGate();
     },
   });
 });

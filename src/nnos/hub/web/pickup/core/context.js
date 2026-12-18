@@ -5,10 +5,10 @@ import {
   createHubClient,
   photoOrigUrls,
   photoThumbUrl,
-} from "/shared/api.js?v=208";
+} from "/shared/api.js?v=331";
 import { initHudBar, showToast } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
-import { initPwaAndNotifications } from "/shared/pwa.js?v=219";
+import { initPwaAndNotifications } from "/shared/pwa.js?v=331";
 import { createBottomSheet } from "/shared/sheet.js";
 import { initTheme } from "/shared/theme.js";
 

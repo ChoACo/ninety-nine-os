@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Naver Band management tab.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=208";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
 import { showToast } from "/shared/hud.js";
-import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=310";
-import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=307";
+import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=331";
+import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=331";
 
 export function openBandDetailSheet(p, { onResolved } = {}) {
   if (!p) return;

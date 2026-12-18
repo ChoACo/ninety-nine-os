@@ -119,13 +119,6 @@ export function openQrScanner({ onDetected, toastHost } = {}) {
 
   async function startLiveCamera() {
     if (!navigator.mediaDevices?.getUserMedia) {
-      if (!window.isSecureContext && window.location.hostname === "192.168.219.105") {
-        if (placeholderEl) placeholderEl.textContent = "보안 카메라 환경(HTTPS)으로 전환 중...";
-        const target = new URL(`https://os.ninety-nine-vintage.store${window.location.pathname}${window.location.search}`);
-        target.searchParams.set("auto_qr", "1");
-        window.location.replace(target.toString());
-        return;
-      }
       if (placeholderEl) placeholderEl.textContent = "실시간 카메라 미지원 환경입니다.";
       if (statusEl) statusEl.textContent = "아래 [📸 카메라 촬영 / 갤러리에서 QR 인식] 버튼을 눌러주세요.";
       return;

@@ -1,11 +1,11 @@
 /**
  * Ninety-Nine OS Admin Command Center v3.2 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=212";
+import { escapeHtml } from "/shared/api.js?v=331";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=213";
-import { openQrScanner } from "/shared/qr_scanner.js?v=213";
-import { attachPullToRefresh } from "/shared/gestures.js?v=167";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=331";
+import { openQrScanner } from "/shared/qr_scanner.js?v=331";
+import { attachPullToRefresh } from "/shared/gestures.js?v=331";
 import { showToast } from "/shared/hud.js";
 
 import {
@@ -21,19 +21,19 @@ import {
   storeLabel,
   storeTabsEl,
   toastHost,
-} from "./core/context.js?v=310";
+} from "./core/context.js?v=331";
 import {
   refreshLiveOpsCardOnly,
   updateLiveBandJob,
   updateLiveRotJob,
   updateMobileNavIndicators,
-} from "./core/live_ops.js?v=307";
-import "./core/qr_modal.js?v=305";
-import { renderControlView } from "./tabs/control.js?v=307";
-import { renderInventoryView } from "./tabs/inventory.js?v=309";
-import { renderBandView } from "./tabs/band.js?v=308";
-import { renderRotationView } from "./tabs/rotation.js?v=309";
-import { renderSystemView } from "./tabs/system.js?v=310";
+} from "./core/live_ops.js?v=331";
+import "./core/qr_modal.js?v=331";
+import { renderControlView } from "./tabs/control.js?v=331";
+import { renderInventoryView } from "./tabs/inventory.js?v=331";
+import { renderBandView } from "./tabs/band.js?v=331";
+import { renderRotationView } from "./tabs/rotation.js?v=331";
+import { renderSystemView } from "./tabs/system.js?v=331";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores
@@ -304,9 +304,7 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
       client.setToken(token);
       if (authTokenInput) authTokenInput.value = "";
       await bootstrap();
-      if (window.location.hostname === "os.ninety-nine-vintage.store") {
-        void enforceApkOrAllowedIpGate();
-      }
+      void enforceApkOrAllowedIpGate();
     },
   });
 });

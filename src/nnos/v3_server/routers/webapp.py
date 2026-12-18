@@ -86,6 +86,72 @@ _STEALTH_404_HTML = (
     "<hr><center>nginx</center></body></html>"
 )
 
+_LEGACY_LAN_HOST = "192.168.219.105"
+_CANONICAL_ORIGIN = "https://os.ninety-nine-vintage.store"
+_LEGACY_HANDOFF_HTML = """<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow">
+<title>HTTPS로 이동 중...</title>
+</head>
+<body>
+<p>보안 연결(HTTPS)로 이동 중입니다...</p>
+<script>
+(function () {
+  var origin = "__CANONICAL_ORIGIN__";
+  var target = origin + location.pathname + location.search;
+  var hash = "";
+  try {
+    var t = (
+      localStorage.getItem("nnos_token_admin") ||
+      localStorage.getItem("nnos_token_pickup") ||
+      localStorage.getItem("nnos_mobile_api_token") ||
+      ""
+    ).trim();
+    var s = localStorage.getItem("nnos_handoff_store") || "";
+    var tab = localStorage.getItem("nnos_handoff_tab") || "";
+    if (t || s || tab) {
+      var bytes = new TextEncoder().encode(JSON.stringify({ t: t, s: s, tab: tab }));
+      var bin = "";
+      for (var i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+      var enc = btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+      hash = "#nnos_handoff=" + enc;
+    } else if (location.hash) {
+      hash = location.hash;
+    }
+  } catch (e) {}
+  location.replace(target + hash);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _request_hostname(request: Request) -> str:
+    raw = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    if raw.startswith("["):
+        return raw.split("]", 1)[0] + "]"
+    return raw.rsplit(":", 1)[0] if ":" in raw else raw
+
+
+def _is_legacy_lan_html_request(request: Request, route: str) -> bool:
+    if _request_hostname(request) != _LEGACY_LAN_HOST:
+        return False
+    last = route.rstrip("/").rsplit("/", 1)[-1]
+    suffix = last.rsplit(".", 1)[-1].lower() if "." in last else ""
+    return suffix in {"", "html", "htm"}
+
+
+def _legacy_lan_handoff_response() -> Response:
+    html = _LEGACY_HANDOFF_HTML.replace("__CANONICAL_ORIGIN__", _CANONICAL_ORIGIN)
+    return Response(
+        content=html,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
 
 @router.get("/")
 @router.get("/index.html")
@@ -104,6 +170,8 @@ def web_manifest_disabled() -> Response:
 @router.get("/admin/{subpath:path}")
 def web_admin(request: Request, subpath: str = "") -> Response:
     route = f"/admin/{subpath}" if subpath else "/admin"
+    if _is_legacy_lan_html_request(request, route):
+        return _legacy_lan_handoff_response()
     return _serve_asset(route, versioned=bool(request and request.query_params.get("v")))
 
 
@@ -111,6 +179,8 @@ def web_admin(request: Request, subpath: str = "") -> Response:
 @router.get("/pickup/{subpath:path}")
 def web_pickup(request: Request, subpath: str = "") -> Response:
     route = f"/pickup/{subpath}" if subpath else "/pickup"
+    if _is_legacy_lan_html_request(request, route):
+        return _legacy_lan_handoff_response()
     return _serve_asset(route, versioned=bool(request and request.query_params.get("v")))
 
 
@@ -128,19 +198,8 @@ def web_icons(subpath: str) -> Response:
 
 @router.get("/sw.js")
 def web_sw() -> Response:
-    cleanup_sw = (
-        "self.addEventListener('install', () => self.skipWaiting());\n"
-        "self.addEventListener('activate', (e) => {\n"
-        "  e.waitUntil(self.registration.unregister()"
-        ".then(() => self.clients.matchAll())"
-        ".then((cs) => cs.forEach((c) => c.navigate(c.url))));\n"
-        "});\n"
-    )
-    return Response(
-        content=cleanup_sw,
-        media_type="application/javascript; charset=utf-8",
-        headers={"Cache-Control": "no-store"},
-    )
+    # Notification Service Worker for browser Web Push. Native APK uses FCM instead.
+    return _serve_asset("/sw.js")
 
 
 @router.get("/icon.svg")

@@ -1,15 +1,15 @@
 /**
  * Admin Command Center v3 — Control Dashboard tab.
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=331";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=310";
+import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=331";
 import {
   ensureLiveOpsPolling,
   refreshLiveOpsCardOnly,
   renderLiveOpsCardHtml,
   updateMobileNavIndicators,
-} from "../core/live_ops.js?v=307";
+} from "../core/live_ops.js?v=331";
 
 export async function renderControlView(signal) {
   const host = document.getElementById("view-control");

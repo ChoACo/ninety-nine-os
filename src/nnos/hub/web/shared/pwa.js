@@ -4,7 +4,7 @@ import { popOverlay, pushOverlay } from "/shared/backnav.js";
  * Modeled on ninety-nine-vintage MobilePwaProvider + NotificationExperienceProvider.
  */
 
-import { escapeHtml } from "/shared/api.js?v=208";
+import { escapeHtml } from "/shared/api.js?v=331";
 import { showToast } from "/shared/hud.js";
 
 function urlBase64ToUint8Array(base64String) {
@@ -35,17 +35,60 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     }
   };
 
-  // 1. Deprecate PWA Service Worker: unregister any existing SW & purge old caches
+  async function getReadySwRegistration(timeoutMs = 5000) {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) return null;
+    try {
+      if (!swReg) {
+        const existing = await navigator.serviceWorker.getRegistration("/");
+        if (existing) swReg = existing;
+      }
+      if (!swReg) {
+        const regPromise = navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        const reg = await Promise.race([
+          regPromise,
+          new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+        ]);
+        if (reg) swReg = reg;
+      }
+      if (!swReg) return null;
+      if (swReg.active) return swReg;
+      const ready = await Promise.race([
+        Promise.resolve(navigator.serviceWorker.ready).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+      return ready || null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 1. Service Worker policy: browser = Web Push SW, native APK = unregister SW (FCM only)
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker
-      .getRegistrations()
-      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-      .catch(() => {});
+    if (isCapacitorNative()) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+    } else {
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then((reg) => {
+          swReg = reg;
+        })
+        .catch(() => {});
+    }
   }
   if ("caches" in window) {
+    const cachePrefix = isCapacitorNative() ? "" : "nnos-";
     window.caches
       .keys()
-      .then((keys) => Promise.all(keys.map((k) => window.caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => !cachePrefix || k.startsWith(cachePrefix))
+            .map((k) => window.caches.delete(k)),
+        ),
+      )
       .catch(() => {});
   }
 
@@ -206,8 +249,11 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
 
   async function getLocalSubscriptionSafe() {
     try {
-      if (!("serviceWorker" in navigator) || !("PushManager" in window)) return null;
-      const reg = swReg || (await navigator.serviceWorker.ready);
+      const reg = await getReadySwRegistration(4000);
+      if (!reg || !reg.pushManager) {
+        localEndpoint = "";
+        return null;
+      }
       swReg = reg;
       const sub = await reg.pushManager.getSubscription();
       localEndpoint = sub?.endpoint || "";
@@ -456,6 +502,13 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     renderInstallGuidance();
     try {
       const nativeMode = isCapacitorNative() && Boolean(getNativePushPlugin());
+      const browserPushSupported = Boolean(
+        window.isSecureContext &&
+          typeof Notification !== "undefined" &&
+          "serviceWorker" in navigator &&
+          "PushManager" in window,
+      );
+      const hasPush = nativeMode || browserPushSupported;
       let perm = "unsupported";
       if (nativeMode) {
         const st = await getNativePushPlugin()?.checkPermissions?.().catch(() => null);
@@ -463,9 +516,18 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         if (perm === "granted" && !localEndpoint && pendingNativeFcmToken && !nativeDisabledByUser) {
           await registerNativeFcmTokenWithServer(pendingNativeFcmToken);
         }
-      } else if (typeof Notification !== "undefined") {
+      } else if (hasPush && typeof Notification !== "undefined") {
         perm = Notification.permission;
       }
+
+      // Resolve local subscription BEFORE rendering the device list so "현재 기기" is accurate.
+      const localSub = nativeMode
+        ? localEndpoint
+          ? { endpoint: localEndpoint }
+          : null
+        : hasPush
+          ? await getLocalSubscriptionSafe()
+          : null;
 
       const [data, subs] = await Promise.all([
         client.apiFetch("/api/push/preferences"),
@@ -474,14 +536,6 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       const prefs = data.preferences || {};
       const metas = data.categories_meta || [];
       const subCount = Number(data.subscription_count || subs.length || 0);
-      const hasPush = nativeMode || ("PushManager" in window && "serviceWorker" in navigator);
-      const localSub = nativeMode
-        ? localEndpoint
-          ? { endpoint: localEndpoint }
-          : null
-        : hasPush
-          ? await getLocalSubscriptionSafe()
-          : null;
       const isRegisteredOnServer = Boolean(
         localEndpoint &&
           Array.isArray(subs) &&
@@ -490,11 +544,16 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       const thisDeviceActive = Boolean(localSub && perm === "granted" && isRegisteredOnServer);
 
       if (!hasPush) {
-        pushStatusChip.textContent = "미지원 브라우저";
+        pushStatusChip.textContent = isCapacitorNative() ? "APK 업데이트 필요" : "Chrome/APK에서 설정";
         pushStatusChip.className = "chip warn";
         pushEnableBtn.style.display = "none";
         pushDisableBtn.style.display = "none";
-        setPushHint("Android 전용 앱(99 OS / 99 픽업)에서 잠금화면 푸시를 켜주세요.", true);
+        setPushHint(
+          window.isSecureContext
+            ? "이 브라우저에서는 백그라운드 푸시를 직접 켤 수 없습니다. Chrome/Safari 또는 99 OS APK에서 알림을 켜주세요."
+            : "HTTPS 보안 연결 또는 99 OS APK에서 알림을 켤 수 있습니다.",
+          true,
+        );
       } else if (perm === "denied") {
         pushStatusChip.textContent = "알림 차단됨";
         pushStatusChip.className = "chip err";
@@ -633,8 +692,13 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         await refreshPushAndPrefs();
         return true;
       }
-      if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
-        const msg = "이 브라우저는 백그라운드 푸시를 지원하지 않습니다. Chrome으로 열어주세요.";
+      if (
+        !window.isSecureContext ||
+        !("Notification" in window) ||
+        !("serviceWorker" in navigator) ||
+        !("PushManager" in window)
+      ) {
+        const msg = "이 환경에서는 백그라운드 푸시를 사용할 수 없습니다. HTTPS Chrome/Safari 또는 99 OS APK에서 설정해주세요.";
         setPushHint(msg, true);
         showToast(toastHost, msg);
         return false;
@@ -654,7 +718,13 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         await refreshPushAndPrefs();
         return false;
       }
-      const reg = swReg || (await navigator.serviceWorker.ready);
+      const reg = await getReadySwRegistration(6000);
+      if (!reg) {
+        const msg = "Service Worker 준비에 실패했습니다. 페이지를 새로고침 후 다시 시도해주세요.";
+        setPushHint(msg, true);
+        showToast(toastHost, msg, { durationMs: 5500 });
+        return false;
+      }
       swReg = reg;
       const { public_key: publicKey } = await client.apiFetch("/api/push/vapid-public-key");
       if (!publicKey) {
@@ -730,7 +800,12 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         return;
       }
     } else {
-      if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      if (
+        !window.isSecureContext ||
+        !("Notification" in window) ||
+        !("serviceWorker" in navigator) ||
+        !("PushManager" in window)
+      ) {
         return;
       }
       if (Notification.permission === "denied") return;
@@ -809,8 +884,8 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         await refreshPushAndPrefs();
         return;
       }
-      const reg = swReg || (await navigator.serviceWorker.ready);
-      const sub = await reg.pushManager.getSubscription();
+      const reg = await getReadySwRegistration(4000);
+      const sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
       if (sub) {
         await client.apiFetch("/api/push/unsubscribe", {
           method: "POST",

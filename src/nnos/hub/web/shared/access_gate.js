@@ -1,9 +1,8 @@
 /**
- * PR-155 / PR-156: APK-Only Stealth Access Gate & Seamless LAN/Cloud Origin Switcher
+ * PR-155 / PR-156: APK-Only Stealth Access Gate & Canonical HTTPS Origin
  */
 
 const LAN_HOST = "192.168.219.105";
-const LAN_ORIGIN = "http://192.168.219.105:8799";
 const CLOUD_HOST = "os.ninety-nine-vintage.store";
 const CLOUD_ORIGIN = "https://os.ninety-nine-vintage.store";
 const HANDOFF_PARAM = "nnos_handoff=";
@@ -80,19 +79,6 @@ export function buildOriginHandoffUrl(targetOrigin) {
   }
 }
 
-export function maybeSwitchToCloudFromLan() {
-  if (window.location.hostname !== LAN_HOST) return false;
-  try {
-    const lastHop = Number(sessionStorage.getItem("nnos_cloud_hop_ts") || 0);
-    if (Date.now() - lastHop < 15000) return false;
-    sessionStorage.setItem("nnos_cloud_hop_ts", String(Date.now()));
-  } catch {
-    // Ignore sessionStorage errors.
-  }
-  window.location.replace(buildOriginHandoffUrl(CLOUD_ORIGIN));
-  return true;
-}
-
 restoreOriginHandoff();
 
 export function isNativeAndroidApk() {
@@ -132,57 +118,43 @@ export function applyApkQrOnlyLoginUi() {
 
 export async function enforceApkOrAllowedIpGate() {
   restoreOriginHandoff();
+  const host = String(window.location.hostname || "").toLowerCase();
+  // Legacy direct-IP HTTP entry: hand off stored tokens to the single canonical HTTPS origin.
+  if (host === LAN_HOST) {
+    window.location.replace(buildOriginHandoffUrl(CLOUD_ORIGIN));
+    return false;
+  }
   const isApk = isNativeAndroidApk();
   if (isApk) {
     applyApkQrOnlyLoginUi();
   }
-  const host = String(window.location.hostname || "").toLowerCase();
-  const isLanOrigin = host === LAN_HOST;
   const isCloudOrigin = host === CLOUD_HOST;
 
   if (isCloudOrigin && window.location.search.includes("auto_qr=1")) {
     return true;
   }
-  if (isCloudOrigin && document.referrer && document.referrer.startsWith(LAN_ORIGIN)) {
-    try {
-      sessionStorage.setItem("nnos_lan_skip_until", String(Date.now() + 30000));
-    } catch {
-      // Ignore sessionStorage errors.
-    }
-  }
 
   try {
     const controller = new AbortController();
-    const timer = isLanOrigin ? setTimeout(() => controller.abort(), 1800) : null;
-    const res = await fetch("/api/client/access-check", {
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (timer) clearTimeout(timer);
+    const timer = setTimeout(() => controller.abort(), 2500);
+    let res;
+    try {
+      res = await fetch("/api/client/access-check", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (res.ok) {
       const data = await res.json();
       if (data.web_allowed || isApk) {
-        if (isCloudOrigin && data.prefer_lan && data.lan_origin) {
-          let skipUntil = 0;
-          try {
-            skipUntil = Number(sessionStorage.getItem("nnos_lan_skip_until") || 0);
-          } catch {
-            skipUntil = 0;
-          }
-          if (Date.now() >= skipUntil) {
-            window.location.replace(buildOriginHandoffUrl(data.lan_origin));
-            return false;
-          }
-        }
         return true;
       }
       renderStealthNotFound();
       return false;
     }
   } catch {
-    if (isLanOrigin && maybeSwitchToCloudFromLan()) {
-      return false;
-    }
     if (isApk) return true;
     // Fail closed with stealth 404 outside APK.
   }

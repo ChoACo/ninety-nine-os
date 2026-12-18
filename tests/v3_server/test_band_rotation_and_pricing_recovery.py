@@ -249,12 +249,13 @@ def test_access_check_lan_vs_external_ip() -> None:
 
     lan_data = compat_access_check(_req("127.0.0.1", {"cf-connecting-ip": "192.168.219.103"}))
     assert lan_data["web_allowed"] is True
-    assert lan_data["prefer_lan"] is True
-    assert lan_data["lan_origin"] == "http://192.168.219.105:8799"
+    assert lan_data["prefer_lan"] is False
+    assert lan_data["lan_origin"] == ""
+    assert lan_data["canonical_origin"] == "https://os.ninety-nine-vintage.store"
 
     wan_home_data = compat_access_check(_req("127.0.0.1", {"cf-connecting-ip": "112.150.97.68"}))
     assert wan_home_data["web_allowed"] is True
-    assert wan_home_data["prefer_lan"] is True
+    assert wan_home_data["prefer_lan"] is False
 
     ext_data = compat_access_check(_req("127.0.0.1", {"cf-connecting-ip": "8.8.8.8"}))
     assert ext_data["web_allowed"] is False

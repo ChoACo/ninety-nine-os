@@ -1,0 +1,28 @@
+{
+	admin 127.0.0.1:2019
+	auto_https disable_redirects
+	storage file_system "C:/ProgramData/NNOS/caddy/data"
+	log {
+		output file "C:/ProgramData/NNOS/caddy/logs/caddy.log" {
+			roll_size 5mb
+			roll_keep 3
+			roll_keep_for 168h
+		}
+		level INFO
+	}
+}
+
+https://os.ninety-nine-vintage.store {
+	tls {
+		dns cloudflare {env.CF_DNS_API_TOKEN}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+	reverse_proxy 127.0.0.1:8799 {
+		flush_interval -1
+		header_up -CF-Connecting-IP
+		header_up -X-Real-IP
+		header_up -X-Forwarded-For
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+}

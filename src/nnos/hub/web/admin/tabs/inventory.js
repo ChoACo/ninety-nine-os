@@ -1,9 +1,9 @@
 /**
  * Admin Command Center v3 — Unified Multi-Channel Inventory Matrix (Main PC OS parity).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=331";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=310";
+import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=331";
 
 let invSearchQuery = "";
 let invStateFilter = "ACTIVE";

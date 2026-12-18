@@ -7,7 +7,7 @@
  * - Responsive across compact phones, Galaxy Fold (cover / unfolded portrait & landscape), tablets, and desktop.
  */
 
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=208";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
 
 const KO_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 

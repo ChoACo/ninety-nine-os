@@ -1,134 +1,45 @@
 /**
- * Ninety-Nine OS v3 Service Worker (PR-125 Step 4)
- * - App-shell static asset caching (stale-while-revalidate)
- * - LRU thumbnail image cache (max 180 entries)
- * - Lock-screen Web Push notifications & click-to-focus routing
+ * Ninety-Nine OS v3 Notification Service Worker
+ * - Browser Web Push delivery / lock-screen notifications / click-to-focus routing
+ * - Intentionally NO fetch/asset caching (network-first app freshness; avoids stale assets)
+ * - Native APK uses FCM and removes service workers separately.
  */
 
-const SHELL_CACHE = "nnos-shell-v4-zq";
-const MEDIA_CACHE = "nnos-media-v4-zo";
-const MAX_MEDIA_ENTRIES = 180;
+const CACHE_PREFIX = "nnos-";
 
-const SHELL_ASSETS = [
-  "/shared/tokens.css",
-  "/shared/layout.css",
-  "/shared/theme.js",
-  "/shared/api.js?v=208",
-  "/shared/hud.js",
-  "/shared/lightbox.js",
-  "/shared/pwa.js",
-  "/shared/sheet.js",
-  "/shared/gestures.js",
-  "/shared/backnav.js",
-  "/shared/qr_scanner.js",
-  "/shared/access_gate.js",
-  "/shared/consolidated_view.js",
-  "/admin/app.js",
-  "/admin/admin.css",
-  "/pickup/app.js",
-  "/icons/admin-192.png",
-  "/icons/pickup-192.png",
-  "/icons/badge-96.png",
-];
-
-function normalizedMediaCacheKey(reqUrl) {
-  const clean = new URL(reqUrl.href);
-  clean.searchParams.delete("token");
-  return clean.href;
-}
-
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) =>
-        Promise.allSettled(
-          SHELL_ASSETS.map((asset) => cache.add(asset)),
-        ),
-      )
-      .then(() => self.skipWaiting()),
-  );
+self.addEventListener("install", () => {
+  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((names) =>
-        Promise.all(
-          names
-            .filter((n) => n.startsWith("nnos-") && n !== SHELL_CACHE && n !== MEDIA_CACHE)
-            .map((n) => caches.delete(n)),
-        ),
-      )
-      .then(() => self.clients.claim()),
+    (async () => {
+      try {
+        if (typeof caches !== "undefined") {
+          const keys = await caches.keys();
+          await Promise.all(
+            keys.filter((key) => key.startsWith(CACHE_PREFIX)).map((key) => caches.delete(key)),
+          );
+        }
+      } catch {
+        // Ignore cache cleanup errors.
+      }
+      await self.clients.claim();
+    })(),
   );
 });
 
-async function trimCache(cache, maxEntries) {
-  const keys = await cache.keys();
-  const overflow = keys.length - maxEntries;
-  if (overflow <= 0) return;
-  await Promise.all(keys.slice(0, overflow).map((req) => cache.delete(req)));
-}
-
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-
-  // Static app-shell assets: stale-while-revalidate
-  if (
-    url.pathname.startsWith("/shared/") ||
-    url.pathname.startsWith("/icons/") ||
-    url.pathname.endsWith("/app.js")
-  ) {
-    event.respondWith(
-      caches.open(SHELL_CACHE).then(async (cache) => {
-        const cached = await cache.match(req);
-        const net = fetch(req)
-          .then((res) => {
-            if (res.ok) cache.put(req, res.clone());
-            return res;
-          })
-          .catch(() => null);
-        return cached || (await net) || Response.error();
-      }),
-    );
-    return;
-  }
-
-  // Thumbnail media cache (LRU, normalized key without ?token= so token rotation keeps cache warm)
-  if (url.pathname.includes("/media/") && !url.searchParams.get("size")?.includes("full")) {
-    const cacheKey = normalizedMediaCacheKey(url);
-    event.respondWith(
-      caches.open(MEDIA_CACHE).then(async (cache) => {
-        const cached = await cache.match(cacheKey);
-        if (cached) return cached;
-        try {
-          const res = await fetch(req);
-          if (res.ok) {
-            await cache.put(cacheKey, res.clone());
-            await trimCache(cache, MAX_MEDIA_ENTRIES);
-          }
-          return res;
-        } catch {
-          return Response.error();
-        }
-      }),
-    );
-  }
-});
-
 self.addEventListener("push", (event) => {
-  const payload = (() => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch {
     try {
-      return event.data?.json() || {};
+      payload = { body: event.data ? event.data.text() : "" };
     } catch {
-      return { body: event.data?.text() || "" };
+      payload = {};
     }
-  })();
+  }
   const title = payload.title || "Ninety-Nine OS";
   const body = payload.body || "새로운 운영 알림이 도착했습니다.";
   const icon = payload.icon || "/icons/admin-192.png";
@@ -155,9 +66,7 @@ self.addEventListener("push", (event) => {
         .matchAll({ type: "window", includeUncontrolled: true })
         .then((clients) => {
           for (const client of clients) {
-            client.postMessage({
-              type: "nnos_push_history_sync",
-            });
+            client.postMessage({ type: "nnos_push_history_sync" });
           }
         })
         .catch(() => {}),

@@ -47,31 +47,20 @@ def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
         return False, client_ip
 
 
-def _is_lan_client_ip(client_ip: str) -> bool:
-    import ipaddress
-
-    ip = str(client_ip or "").strip()
-    if ip in {"112.150.97.68", "192.168.219.107", "192.168.219.103", "192.168.219.105"}:
-        return True
-    try:
-        addr = ipaddress.ip_address(ip)
-        return bool(addr.is_private or addr.is_loopback)
-    except ValueError:
-        return False
-
-
 @router.get("/api/client/access-check")
 def compat_access_check(request: Request) -> dict[str, Any]:
     web_allowed, client_ip = _is_local_or_allowed_ip(request)
-    prefer_lan = bool(web_allowed and _is_lan_client_ip(client_ip))
+    # Keep the single canonical HTTPS origin on both LAN and WAN. LAN split-DNS routes
+    # the canonical hostname directly to the server PC instead of redirecting origins.
     return {
         "ok": True,
         "allowed": web_allowed,
         "web_allowed": web_allowed,
         "client_ip": client_ip,
-        "prefer_lan": prefer_lan,
-        "lan_origin": "http://192.168.219.105:8799",
+        "prefer_lan": False,
+        "lan_origin": "",
         "cloud_origin": "https://os.ninety-nine-vintage.store",
+        "canonical_origin": "https://os.ninety-nine-vintage.store",
     }
 
 
