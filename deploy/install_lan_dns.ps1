@@ -45,13 +45,36 @@ $launcher = Join-Path (Join-Path $V3Repo "deploy") "start_lan_dns.ps1"
 if (-not (Test-Path -LiteralPath $launcher)) { throw "LAN DNS launcher not found: $launcher" }
 
 # --- Ensure dnslib ---
-& $pyExe -c "import dnslib" 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+# Windows PowerShell 5.1 turns native stderr into a terminating error while
+# $ErrorActionPreference is Stop, so keep EAP Continue around native probes/pip.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $probeOut = & $pyExe -c "import dnslib" 2>&1 | Out-String
+    $probeCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($probeCode -ne 0) {
     Write-Host "[1/4] Installing dnslib into .venv-hub..."
-    & $pyExe -m pip install --disable-pip-version-check "dnslib>=0.9.25,<1"
-    if ($LASTEXITCODE -ne 0) { throw "Failed to install dnslib into .venv-hub." }
-    & $pyExe -c "import dnslib" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "dnslib import still fails after installation." }
+    $ErrorActionPreference = "Continue"
+    try {
+        $pipOut = & $pyExe -m pip install --disable-pip-version-check "dnslib>=0.9.25,<1" 2>&1 | Out-String
+        $pipCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pipCode -ne 0) {
+        throw "Failed to install dnslib into .venv-hub (exit=$pipCode): $($pipOut.Trim())"
+    }
+    $ErrorActionPreference = "Continue"
+    try {
+        $probeOut = & $pyExe -c "import dnslib" 2>&1 | Out-String
+        $probeCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($probeCode -ne 0) { throw "dnslib import still fails after installation: $($probeOut.Trim())" }
 } else {
     Write-Host "[1/4] dnslib already available in .venv-hub."
 }
@@ -110,7 +133,7 @@ if (-not $SkipStart) {
 
     # --- Verify local answer + NODATA for AAAA via real UDP query to 127.0.0.1 ---
     $verifyPy = Join-Path ([IO.Path]::GetTempPath()) ("nnos-dns-verify-" + [Guid]::NewGuid().ToString("N") + ".py")
-    $verifyCode = @"
+    $verifyScript = @"
 from dnslib import DNSRecord
 v4 = DNSRecord.parse(DNSRecord.question(r'''$Domain''', 'A').send('127.0.0.1', $Port, timeout=4))
 a4 = [str(rr.rdata) for rr in v4.rr if int(rr.rtype) == 1]
@@ -121,11 +144,17 @@ https = DNSRecord.parse(DNSRecord.question(r'''$Domain''', 65).send('127.0.0.1',
 assert int(https.header.rcode) == 0 and len(https.rr) == 0, (https.header.rcode, len(https.rr))
 print('DNS_VERIFY_OK')
 "@
-    [IO.File]::WriteAllText($verifyPy, $verifyCode, (New-Object System.Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($verifyPy, $verifyScript, (New-Object System.Text.UTF8Encoding($false)))
     try {
-        $out = & $pyExe $verifyPy 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $out -notmatch 'DNS_VERIFY_OK') {
-            throw "LAN DNS verification failed: $($out.Trim())"
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = & $pyExe $verifyPy 2>&1 | Out-String
+            $verifyExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($verifyExit -ne 0 -or $out -notmatch 'DNS_VERIFY_OK') {
+            throw "LAN DNS verification failed (exit=$verifyExit): $($out.Trim())"
         }
     } finally {
         Remove-Item -LiteralPath $verifyPy -Force -ErrorAction SilentlyContinue

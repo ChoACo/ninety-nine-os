@@ -89,12 +89,18 @@ function Redact-Secret([string]$Text, [string]$Secret) {
 }
 
 function Get-CaddyModules([string]$Exe) {
+    # Windows PowerShell 5.1: native stderr becomes terminating under EAP Stop.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        $output = & $Exe list-modules 2>$null | Out-String
-        if ($LASTEXITCODE -ne 0) { return "" }
+        $output = & $Exe list-modules 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { return "" }
         return $output
     } catch {
         return ""
+    } finally {
+        $ErrorActionPreference = $prev
     }
 }
 
@@ -162,7 +168,7 @@ if ($needDownload) {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
     $url = "https://caddyserver.com/api/download?os=windows&arch=$arch&p=github.com/caddy-dns/cloudflare"
     $tmpId = [Guid]::NewGuid().ToString("N")
-    $tmpFile = Join-Path ([IO.Path]::GetTempPath()) "nnos-caddy-$tmpId.download"
+    $tmpFile = Join-Path ([IO.Path]::GetTempPath()) "nnos-caddy-$tmpId.zip"
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) "nnos-caddy-$tmpId"
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     try {
@@ -209,8 +215,15 @@ $caddyfile = Join-Path $InstallDir "Caddyfile"
 Write-Host "[2/5] Rendered Caddyfile: $caddyfile"
 
 # --- Validate Caddyfile ---
-$valOut = & $caddyExe validate --config $caddyfile --adapter caddyfile 2>&1 | Out-String
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $valOut = & $caddyExe validate --config $caddyfile --adapter caddyfile 2>&1 | Out-String
+    $valExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($valExit -ne 0) {
     throw "Caddy config validation failed: $(Redact-Secret $valOut $token)"
 }
 Write-Host "[3/5] Caddyfile validation passed."
@@ -264,8 +277,14 @@ if (-not $SkipStart) {
         $readyDeadline = (Get-Date).AddSeconds($WaitReadySec)
         $lastErr = ""
         while ((Get-Date) -lt $readyDeadline) {
-            $probeOut = & $curlExe -sS --max-time 8 --resolve "${Domain}:443:127.0.0.1" -A "Mozilla/5.0 NinetyNineOS-LAN-Installer" -o NUL -w "%{http_code}" "https://$Domain/api/client/access-check" 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -and $probeOut.Trim() -eq "200") {
+            $ErrorActionPreference = "Continue"
+            try {
+                $probeOut = & $curlExe -sS --max-time 8 --resolve "${Domain}:443:127.0.0.1" -A "Mozilla/5.0 NinetyNineOS-LAN-Installer" -o NUL -w "%{http_code}" "https://$Domain/api/client/access-check" 2>&1 | Out-String
+                $probeExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($probeExit -eq 0 -and $probeOut.Trim() -eq "200") {
                 $ready = $true
                 break
             }
