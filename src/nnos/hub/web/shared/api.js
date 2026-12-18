@@ -2,6 +2,8 @@
  * Scoped Hub API Client & SSE Stream Manager (PR-123 Step 2)
  */
 
+import { maybeSwitchToCloudFromLan } from "/shared/access_gate.js?v=209";
+
 const LEGACY_TOKEN_KEY = "nnos_mobile_api_token";
 
 export function createHubClient(surface = "admin") {
@@ -108,6 +110,17 @@ export function createHubClient(surface = "admin") {
           throw err;
         }
         lastErr = err;
+        if (attempt >= maxRetries && !err?.status && window.location.hostname === "192.168.219.105") {
+          try {
+            const hc = new AbortController();
+            const ht = setTimeout(() => hc.abort(), 1500);
+            const hRes = await fetch("/api/v3/health", { cache: "no-store", signal: hc.signal });
+            clearTimeout(ht);
+            if (!hRes.ok) maybeSwitchToCloudFromLan();
+          } catch {
+            maybeSwitchToCloudFromLan();
+          }
+        }
         if (attempt < maxRetries && !err?.status) {
           await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));
           continue;

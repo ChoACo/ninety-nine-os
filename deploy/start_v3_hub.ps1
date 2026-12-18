@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Ninety-Nine OS v3 서버 PC 24x7 자동 재시작(Crash-Backoff) 슈퍼바이저 런처
 .EXAMPLE
@@ -8,6 +8,7 @@
 param(
     [string]$V3Repo = "",
     [string]$EnvFile = "",
+    [string]$BindHost = "0.0.0.0",
     [int]$Port = 8799
 )
 
@@ -46,18 +47,30 @@ while ($true) {
     try {
         $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
         if ($busy) {
-            Write-Warning "Port $Port is already bound (PID=$($busy[0].OwningProcess)). Waiting 5s..."
-            Start-Sleep -Seconds 5
-            continue
+            for ($w = 0; $w -lt 8; $w++) {
+                Start-Sleep -Milliseconds 500
+                $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+                if (-not $busy) { break }
+            }
+        }
+        if ($busy) {
+            $stalePids = $busy | Select-Object -ExpandProperty OwningProcess -Unique
+            foreach ($sp in $stalePids) {
+                if ($sp -and $sp -gt 0 -and $sp -ne $PID) {
+                    Write-Warning "Port $Port still bound by stale PID=$sp. Stopping stale listener..."
+                    Stop-Process -Id $sp -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Start-Sleep -Milliseconds 800
         }
 
         Rotate-IfLarge $stdoutLog
         Rotate-IfLarge $stderrLog
 
         $startedAt = Get-Date
-        Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on port $Port..." -ForegroundColor Cyan
+        Write-Host "[$($startedAt.ToString('yyyy-MM-dd HH:mm:ss'))] Starting nnos.v3_server on ${BindHost}:${Port}..." -ForegroundColor Cyan
         $proc = Start-Process -FilePath $PyExe `
-            -ArgumentList "-m", "nnos.v3_server", "--env-file", $EnvFile, "--port", "$Port" `
+            -ArgumentList "-m", "nnos.v3_server", "--env-file", $EnvFile, "--host", $BindHost, "--port", "$Port" `
             -WorkingDirectory $V3Repo `
             -RedirectStandardOutput $stdoutLog `
             -RedirectStandardError $stderrLog `
@@ -71,7 +84,7 @@ while ($true) {
         $ranSec = ((Get-Date) - $startedAt).TotalSeconds
         if ($exitCode -eq 0 -or $exitCode -eq 42) {
             $failCount = 0
-            $wait = 2
+            $wait = 1
             Write-Host "nnos.v3_server clean/self-update exit (code=$exitCode). Restarting in ${wait}s..." -ForegroundColor Yellow
             Start-Sleep -Seconds $wait
             continue

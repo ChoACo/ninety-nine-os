@@ -2861,10 +2861,11 @@ class HeadlessHubDaemon:
         store_id: str,
         *,
         sort_by: str = "ai",
-        limit: int = 80,
+        limit: int = 200,
         search: str = "",
+        include_unlisted: bool = True,
     ) -> dict[str, Any]:
-        """Return Bunjang active inventory candidates for mobile Band rotation."""
+        """Return Band rotation candidates using Legacy OS tiering, sold guards, and pricing."""
         with self._lock:
             runtime = self._runtimes.get(store_id)
         if runtime is None:
@@ -2875,6 +2876,7 @@ class HeadlessHubDaemon:
             sort_by=sort_by,
             limit=limit,
             search=search,
+            include_unlisted=include_unlisted,
             captured_at=kst_now(),
         )
         data["damine_lockout"] = is_damine_lockout_now(store_id)
@@ -2993,7 +2995,8 @@ class HeadlessHubDaemon:
                         band_start_hour_kst=start_h,
                         band_start_minute_kst=start_m,
                         band_interval_minutes=interval,
-                        cutoff_date_kst=str(schedule_date or "").strip() or None,
+                        band_schedule_date_kst=str(schedule_date or "").strip() or None,
+                        band_price_override_krw=price_override,
                     )
                 except Exception:
                     policy = None

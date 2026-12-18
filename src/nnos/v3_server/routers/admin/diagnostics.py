@@ -176,8 +176,9 @@ def get_diagnostics(
     request: Request,
     refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
-    if request.app.state.settings.env == "test":
+    if request.app.state.settings.env == "test" and not refresh:
         return _compute_fast_diagnostics(request)
+
     def _publish_refresh(_value: dict[str, Any]) -> None:
         stores = getattr(request.app.state.settings, "stores", {})
         store_ids = list(stores) or ["system"]
@@ -194,8 +195,8 @@ def get_diagnostics(
 
     return get_hub_cache().get_or_set_swr_async(
         "diag:hub",
-        10.0,
-        120.0,
+        5.0,
+        30.0,
         lambda: _compute_fast_diagnostics(request),
         fallback={"ok": True, "status": "warming", "stores": []},
         force_refresh=refresh,

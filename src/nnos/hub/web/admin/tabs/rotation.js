@@ -6,7 +6,7 @@ import { showToast } from "/shared/hud.js";
 import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=304";
 import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=306";
 
-let rotSortBy = "ai";
+let rotSortBy = "tier";
 let rotIncludeUnlistedBunjang = true;
 
 export function buildRotationTimelineText(count, dateStr, timeStr, intervalMin, accountMode, customPrice) {
@@ -72,7 +72,7 @@ export async function renderRotationView(signal) {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
   const data = await client.apiFetchCached(
-    `/api/stores/${sid}/rotation/candidates?limit=80&sort_by=${encodeURIComponent(rotSortBy)}&search=${encodeURIComponent(state.rotQuery)}`,
+    `/api/stores/${sid}/rotation/candidates?limit=200&sort_by=${encodeURIComponent(rotSortBy)}&search=${encodeURIComponent(state.rotQuery)}&include_unlisted=${rotIncludeUnlistedBunjang ? "true" : "false"}`,
     signal ? { signal } : {},
   );
   if (data.publish_job) state.rotPublishJob = data.publish_job;
@@ -94,13 +94,17 @@ export async function renderRotationView(signal) {
     .reduce((acc, c) => acc + Number(c.suggested_band_price_krw || 0), 0);
   const rotRows = items.map((c, idx) => {
     const exp = Number(c.exposure_count || 0);
+    const selectable = c.selectable !== false;
+    const rotState = c.rotation_status_label || (exp > 0 ? `노출 ${exp}회` : "신규 대기");
+    const acctBadge = c.planned_account ? ` · ${c.planned_account}` : "";
     return {
       c,
       idx,
-      checked: state.rotSelected.has(c.sku_id),
+      selectable,
+      checked: selectable && state.rotSelected.has(c.sku_id),
       thumb: photoThumbUrl(c, client),
       exp,
-      rotState: exp > 0 ? `노출 ${exp}회` : "신규 대기",
+      rotState: `${rotState}${acctBadge}`,
       reasonText: c.reason || c.ai_reason || "-",
     };
   });
@@ -119,15 +123,18 @@ export async function renderRotationView(signal) {
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <input id="rotSearchInput" class="input" style="flex:1;min-width:150px;" placeholder="로테이션 후보 검색..." value="${escapeHtml(state.rotQuery)}" />
         <select id="rotSortSelect" class="select" style="width:auto;">
-          <option value="ai" ${rotSortBy === "ai" ? "selected" : ""}>AI 추천순</option>
+          <option value="tier" ${rotSortBy === "tier" ? "selected" : ""}>Tier+AI 추천순</option>
+          <option value="ai" ${rotSortBy === "ai" ? "selected" : ""}>AI 점수순</option>
           <option value="oldest" ${rotSortBy === "oldest" ? "selected" : ""}>체류일 오래된순</option>
           <option value="price_asc" ${rotSortBy === "price_asc" ? "selected" : ""}>가격 낮은순</option>
+          <option value="price_desc" ${rotSortBy === "price_desc" ? "selected" : ""}>가격 높은순</option>
         </select>
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
           <input type="checkbox" id="rotUnlistedChk" ${rotIncludeUnlistedBunjang ? "checked" : ""} />
           <span>번장 미등록 포함</span>
         </label>
-        <button type="button" class="btn" id="rotSelectAllBtn">현재 목록 전체 선택 (${Math.min(60, items.length)})</button>
+        <button type="button" class="btn btn-primary" id="rotAuto60Btn">🎯 오늘 60벌 자동 편성</button>
+        <button type="button" class="btn" id="rotSelectAllBtn">현재 목록 선택 (${Math.min(60, items.filter((c) => c.selectable !== false).length)})</button>
         <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
       </div>
       <div class="filter-chips-row">
@@ -156,9 +163,9 @@ export async function renderRotationView(signal) {
         <tbody>
           ${
             rotRows
-              .map(({ c, idx, checked, thumb, exp, rotState, reasonText }) => {
-                return `<tr style="border-bottom:1px solid rgb(var(--theme-line));">
-                  <td style="padding:8px;"><input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:17px;height:17px;accent-color:var(--accent-emerald);" /></td>
+              .map(({ c, idx, selectable, checked, thumb, exp, rotState, reasonText }) => {
+                return `<tr style="border-bottom:1px solid rgb(var(--theme-line));${selectable ? "" : "opacity:0.55;"}">
+                  <td style="padding:8px;"><input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:17px;height:17px;accent-color:var(--accent-emerald);" /></td>
                   <td style="padding:8px;">
                     <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;">
                       ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:8px;" />` : `<div style="width:44px;height:44px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🏷️</div>`}
@@ -188,10 +195,10 @@ export async function renderRotationView(signal) {
     <div class="admin-item-grid rot-mobile-list">
       ${
         rotRows
-          .map(({ c, idx, checked, thumb, exp, rotState, reasonText }) => {
-            return `<div class="admin-item-card rot-mobile-card ${checked ? "selected" : ""}" data-sku="${escapeHtml(c.sku_id)}">
+          .map(({ c, idx, selectable, checked, thumb, exp, rotState, reasonText }) => {
+            return `<div class="admin-item-card rot-mobile-card ${checked ? "selected" : ""}" data-sku="${escapeHtml(c.sku_id)}" style="${selectable ? "" : "opacity:0.55;"}">
               <div class="rot-card-top">
-                <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
+                <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
                 <button type="button" class="rot-photo-btn rot-card-thumb-btn" data-idx="${idx}">
                   ${thumb ? `<img class="rot-card-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" />` : `<div class="rot-card-thumb-empty">🏷️</div>`}
                 </button>
@@ -329,10 +336,24 @@ export async function renderRotationView(signal) {
     rotIncludeUnlistedBunjang = Boolean(e.target.checked);
     void renderRotationView();
   });
-  document.getElementById("rotSelectAllBtn")?.addEventListener("click", () => {
-    items.slice(0, 60).forEach((c) => state.rotSelected.add(c.sku_id));
+  document.getElementById("rotAuto60Btn")?.addEventListener("click", () => {
+    state.rotSelected.clear();
+    const autoBatch = items.filter((c) => c.selectable !== false && c.in_auto_batch);
+    const chosen = (autoBatch.length ? autoBatch : items.filter((c) => c.selectable !== false)).slice(0, 60);
+    chosen.forEach((c) => state.rotSelected.add(c.sku_id));
     host.querySelectorAll(".rot-chk").forEach((chk) => {
-      chk.checked = state.rotSelected.has(chk.dataset.sku);
+      chk.checked = !chk.disabled && state.rotSelected.has(chk.dataset.sku);
+    });
+    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+      card.classList.toggle("selected", state.rotSelected.has(card.dataset.sku));
+    });
+    syncRotSelUi();
+    showToast(toastHost, `오늘 ${chosen.length}벌 자동 편성 완료 (계정1·2 교차)`, { kind: "success" });
+  });
+  document.getElementById("rotSelectAllBtn")?.addEventListener("click", () => {
+    items.filter((c) => c.selectable !== false).slice(0, 60).forEach((c) => state.rotSelected.add(c.sku_id));
+    host.querySelectorAll(".rot-chk").forEach((chk) => {
+      chk.checked = !chk.disabled && state.rotSelected.has(chk.dataset.sku);
     });
     host.querySelectorAll(".rot-mobile-card").forEach((card) => {
       card.classList.toggle("selected", state.rotSelected.has(card.dataset.sku));

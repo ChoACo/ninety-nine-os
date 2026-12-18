@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     로컬 v3 검증(ruff/pytest) → origin/v3 푸시 → 서버 PC 원격 자가업데이트(/api/hub/self-update) 및 헬스체크 대기 스크립트
 .EXAMPLE
@@ -10,7 +10,9 @@
 [CmdletBinding()]
 param(
     [string]$RepoRoot = "",
-    [string]$ServerUrl = "https://os.ninety-nine-vintage.store",
+    [string]$ServerUrl = "auto",
+    [string]$LanServerUrl = "http://192.168.219.105:8799",
+    [string]$CloudServerUrl = "https://os.ninety-nine-vintage.store",
     [string]$Branch = "v3",
     [string]$AdminToken = $env:NNOS_ADMIN_TOKEN,
     [string]$CommitMessage = "",
@@ -46,6 +48,24 @@ function Resolve-AdminToken([string]$Root, [string]$TokenArg) {
 Set-Location $RepoRoot
 $PyExe = Join-Path $RepoRoot ".venv-hub\Scripts\python.exe"
 $BaseUrl = $ServerUrl.TrimEnd("/")
+if ([string]::IsNullOrWhiteSpace($BaseUrl) -or $BaseUrl -eq "auto") {
+    $lanCandidate = $LanServerUrl.TrimEnd("/")
+    $cloudCandidate = $CloudServerUrl.TrimEnd("/")
+    $lanOk = $false
+    try {
+        $lanHealth = Invoke-RestMethod -Method Get -Uri "$lanCandidate/api/v3/health" -TimeoutSec 2 -ErrorAction Stop
+        if ($lanHealth -and $lanHealth.ok) { $lanOk = $true }
+    } catch {
+        $lanOk = $false
+    }
+    if ($lanOk) {
+        $BaseUrl = $lanCandidate
+        Write-Host "[LAN] 내부 직통 서버 연결 사용: $BaseUrl" -ForegroundColor Green
+    } else {
+        $BaseUrl = $cloudCandidate
+        Write-Host "[CLOUD] 외부 터널 서버 연결 사용: $BaseUrl" -ForegroundColor Yellow
+    }
+}
 
 if (-not $SkipVerify) {
     if (-not (Test-Path $PyExe)) { throw ".venv-hub python을 찾을 수 없습니다: $PyExe" }

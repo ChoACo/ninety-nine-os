@@ -300,14 +300,28 @@ export async function renderSystemView(signal) {
     })
     .catch(() => {});
 
-  client
-    .apiFetchCached("/api/hub/diagnostics", reqOpts)
-    .then((diag) => {
+  const loadDiag = async (attempt = 0) => {
+    try {
+      const diag = await client.apiFetchCached("/api/hub/diagnostics", {
+        ...reqOpts,
+        force: attempt > 0,
+        ttlMs: 3000,
+        swr: false,
+      });
       if (signal?.aborted) return;
+      if (diag?.status === "warming" && !diag?.system_metrics && attempt < 4) {
+        setTimeout(() => {
+          if (!signal?.aborted) void loadDiag(attempt + 1);
+        }, 350);
+        return;
+      }
       const diagCard = document.getElementById("sysDiagCard");
       if (diagCard) diagCard.innerHTML = renderDiagnosticsSectionHtml(diag);
-    })
-    .catch(() => {});
+    } catch {
+      // Ignore transient errors.
+    }
+  };
+  void loadDiag(0);
 
   client
     .apiFetchCached("/api/hub/ai-usage/summary", { ...reqOpts, ttlMs: 15000 })

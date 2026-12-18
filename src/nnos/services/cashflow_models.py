@@ -296,7 +296,7 @@ def _compute_band_price_krw(
     likes: int = 0,
     learned_pricer: Any | None = None,
 ) -> int:
-    """Return the fixed Band price for padding/coats or all other clothing."""
+    """Return the default Band base price (10,000 for padding/coats, 5,000 for others)."""
     del tier, current_price, band_floor, policy, age_days, views, likes, learned_pricer
     return 10_000 if _is_band_padding_or_coat(sku) else 5_000
 
@@ -746,13 +746,34 @@ def _snap_interval_to_ten(value: object, default: int = 10) -> int:
 
 
 def _earliest_band_schedule(
-    now_kst: datetime, *, hour: int, minute: int
+    now_kst: datetime,
+    *,
+    hour: int,
+    minute: int,
+    schedule_date_kst: str | None = None,
 ) -> datetime:
-    """Mirror shell ``earliest_schedule``: today if now <= slot - 40 minutes."""
+    """Resolve Band reservation start datetime in KST (honoring explicit schedule_date_kst)."""
+    from datetime import date
+
     now_kst = now_kst.astimezone(KST)
     target_hour = max(0, min(23, int(hour)))
     target_minute = _snap_minute_to_ten(minute)
     target_time = time(hour=target_hour, minute=target_minute)
+
+    explicit_date: date | None = None
+    raw_date = str(schedule_date_kst or "").strip()
+    if raw_date:
+        try:
+            explicit_date = date.fromisoformat(raw_date[:10])
+        except ValueError:
+            explicit_date = None
+
+    if explicit_date is not None:
+        candidate = datetime.combine(explicit_date, target_time, KST)
+        if explicit_date == now_kst.date() and now_kst > candidate - timedelta(minutes=40):
+            candidate += timedelta(days=1)
+        return candidate
+
     candidate = datetime.combine(now_kst.date(), target_time, KST)
     while now_kst > candidate - timedelta(minutes=40):
         candidate += timedelta(days=1)
@@ -775,6 +796,8 @@ class CashflowPolicy:
     band_start_hour_kst: int = 10
     band_start_minute_kst: int = 0
     band_interval_minutes: int = 10
+    band_schedule_date_kst: str | None = None
+    band_price_override_krw: int | None = None
     allow_below_floor: bool = False
     band_max_bunjang_price_for_mainstream_krw: int = 45_000
     band_min_price_krw: int = 3_000

@@ -398,7 +398,18 @@ class CashflowCandidateMixin:
             bunjang_pct = 0
             ai_price_rationale = "밴드 전용 · 번개 대상 아님"
 
-        if band_eligible:
+        existing_band_price = (
+            int(sku.band_list_price_krw)
+            if sku.band_list_price_krw is not None and int(sku.band_list_price_krw) >= 1_000
+            else 0
+        )
+        if policy.band_price_override_krw and int(policy.band_price_override_krw) >= 1_000:
+            recommended_band = int(policy.band_price_override_krw)
+            band_rationale = f"사용자 지정가 · {recommended_band:,}원"
+        elif existing_band_price > 0:
+            recommended_band = existing_band_price
+            band_rationale = f"기존 밴드 지정가 · {recommended_band:,}원"
+        elif band_eligible:
             recommended_band = _compute_band_price_krw(
                 sku,
                 tier,
@@ -411,9 +422,9 @@ class CashflowCandidateMixin:
                 learned_pricer=learned_pricer,
             )
             band_rationale = (
-                "패딩·코트 고정가 · 10,000원"
+                f"패딩·코트 기준가 · {recommended_band:,}원"
                 if _is_band_padding_or_coat(sku)
-                else "일반 의류 고정가 · 5,000원"
+                else f"밴드 학습·등급가 · {recommended_band:,}원"
             )
         else:
             recommended_band = None

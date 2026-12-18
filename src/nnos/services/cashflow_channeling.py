@@ -349,15 +349,18 @@ class CashflowChannelingMixin:
             candidates = candidates[:60]
         else:
             candidates.sort(key=lambda item: (-item.liquidity_score, item.sku_id))
-        skipped_ineligible = [
-            {
-                "sku_id": item.sku_id,
-                "reason": item.band_ineligible_reason or "밴드 판매 대상 제외",
-            }
-            for item in candidates
-            if not item.band_eligible
-        ]
-        candidates = [item for item in candidates if item.band_eligible]
+        if allow_excluded:
+            skipped_ineligible = []
+        else:
+            skipped_ineligible = [
+                {
+                    "sku_id": item.sku_id,
+                    "reason": item.band_ineligible_reason or "밴드 판매 대상 제외",
+                }
+                for item in candidates
+                if not item.band_eligible
+            ]
+            candidates = [item for item in candidates if item.band_eligible]
         if not candidates:
             return {
                 "queued_count": 0,
@@ -398,6 +401,7 @@ class CashflowChannelingMixin:
             now,
             hour=active_policy.band_start_hour_kst,
             minute=active_policy.band_start_minute_kst,
+            schedule_date_kst=active_policy.band_schedule_date_kst,
         )
         sold_ids = self._sold_or_unavailable_sku_ids()
         sold_blocked = [
@@ -423,6 +427,7 @@ class CashflowChannelingMixin:
             if direct_shell
             else self._reserved_slots_on(base_start.date().isoformat())
         )
+        account_slot_counts: dict[str, int] = {}
         with self.db.write_transaction():
             for candidate_index, candidate in enumerate(candidates, start=1):
                 self._emit_progress(
@@ -447,7 +452,24 @@ class CashflowChannelingMixin:
                         }
                     )
                     continue
-                price = candidate.recommended_band_price_krw
+                override_price = (
+                    int(active_policy.band_price_override_krw)
+                    if active_policy.band_price_override_krw is not None
+                    and int(active_policy.band_price_override_krw) >= 1_000
+                    else 0
+                )
+                existing_sku_band_price = (
+                    int(sku.band_list_price_krw)
+                    if sku.band_list_price_krw is not None
+                    and int(sku.band_list_price_krw) >= 1_000
+                    else 0
+                )
+                if override_price > 0:
+                    price = override_price
+                elif existing_sku_band_price > 0:
+                    price = existing_sku_band_price
+                else:
+                    price = candidate.recommended_band_price_krw
                 if (
                     isinstance(price, bool)
                     or not isinstance(price, int)
@@ -464,7 +486,12 @@ class CashflowChannelingMixin:
                     candidate.band_floor_krw,
                     10_000 if _is_band_padding_or_coat(sku) else 5_000,
                 )
-                if not allow_below_floor and price < band_floor:
+                if (
+                    not allow_below_floor
+                    and override_price <= 0
+                    and existing_sku_band_price <= 0
+                    and price < band_floor
+                ):
                     blocked.append(
                         {
                             "sku_id": sku.sku_id,
@@ -498,7 +525,9 @@ class CashflowChannelingMixin:
                             account_id = "default"
                         else:
                             account_id = "slot2"
-                    scheduled = base_start
+                    slot_idx = account_slot_counts.get(account_id, 0)
+                    account_slot_counts[account_id] = slot_idx + 1
+                    scheduled = base_start + timedelta(minutes=interval * slot_idx)
                 else:
                     day_offset = schedule_index // round_capacity
                     slot_in_round = schedule_index % round_capacity

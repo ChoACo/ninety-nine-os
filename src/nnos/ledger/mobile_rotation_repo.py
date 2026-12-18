@@ -6,10 +6,26 @@ import json
 from datetime import datetime
 from typing import Any
 
-from nnos.domain.entities import kst_now
+from nnos.domain.band_rotation_planner import (
+    assign_two_account_slots,
+    classify_rotation_slot,
+    inspect_band_listings_for_rotation,
+    interleave_rotation_batch,
+)
+from nnos.domain.entities import Sku, kst_now
+from nnos.domain.enums import ChannelCode, GenderTarget, SkuState
+from nnos.intelligence.band_market_pricer import BandLearnedPricer
+from nnos.ledger.listing_repo import ListingRepository
 from nnos.ledger.mobile_pickup_repo import _build_sku_photo_entries, _load_sku_media_map
+from nnos.services.band_rotation_queries import (
+    load_band_ledger_exposure_history,
+    load_sold_or_unavailable_sku_ids,
+)
+from nnos.services.cashflow_models import CashflowPolicy, _compute_band_price_krw
 
-VALID_ROTATION_SORTS = frozenset({"ai", "age", "oldest", "price_asc", "price_desc"})
+VALID_ROTATION_SORTS = frozenset(
+    {"tier", "ai", "age", "oldest", "price_asc", "price_desc"}
+)
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any]:
@@ -37,13 +53,29 @@ def _snap_1000(amount: int) -> int:
     return max(3_000, int(round(amount / 1_000.0)) * 1_000)
 
 
-def _suggest_band_price(current_price_krw: int, band_list_price_krw: int) -> int:
-    if band_list_price_krw > 0:
+def _suggest_band_price(
+    current_price_krw: int,
+    band_list_price_krw: int,
+    *,
+    sku: Sku | None = None,
+    learned_pricer: BandLearnedPricer | None = None,
+    policy: CashflowPolicy | None = None,
+) -> int:
+    if band_list_price_krw >= 1_000:
         return int(band_list_price_krw)
+    if sku is not None:
+        return _compute_band_price_krw(
+            sku,
+            "NON_MAINSTREAM",
+            int(current_price_krw or 0),
+            0,
+            policy or CashflowPolicy(),
+            learned_pricer=learned_pricer,
+        )
     if current_price_krw <= 0:
-        return 10_000
+        return 5_000
     raw = int(round(current_price_krw * 0.5))
-    return max(5_000, min(30_000, _snap_1000(raw)))
+    return max(5_000, min(20_000, _snap_1000(raw)))
 
 
 def _score_band_recommendation(
@@ -92,6 +124,21 @@ def _score_band_recommendation(
     return clamped, reason_text
 
 
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _max_dt(*values: datetime | None) -> datetime | None:
+    valid = [v for v in values if v is not None]
+    return max(valid) if valid else None
+
+
 def list_bunjang_rotation_candidates(
     db: Any,
     *,
@@ -99,24 +146,35 @@ def list_bunjang_rotation_candidates(
     sort_by: str = "ai",
     limit: int = 80,
     search: str = "",
+    include_unlisted: bool = True,
     captured_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Return active Bunjang inventory candidates for mobile Band rotation selection."""
+    """Return Band rotation candidates with Legacy OS tiering, sold guards, and 30+30 slots."""
     norm_sort = str(sort_by or "ai").strip().lower()
     if norm_sort not in VALID_ROTATION_SORTS:
         raise ValueError(f"Unsupported sort_by: {sort_by!r}")
     if norm_sort == "oldest":
         norm_sort = "age"
     now = captured_at or kst_now()
-    cap = max(1, min(200, int(limit)))
+    cap = max(1, min(300, int(limit)))
     q = str(search or "").strip().lower()
+    policy = CashflowPolicy()
 
+    sold_ids = load_sold_or_unavailable_sku_ids(db)
+    ledger_exposure = load_band_ledger_exposure_history(db)
+
+    join_clause = (
+        "LEFT JOIN channel_listings AS cl"
+        if include_unlisted
+        else "JOIN channel_listings AS cl"
+    )
     with db.read_connection() as conn:
         rows = list(
             conn.execute(
-                """
+                f"""
                 SELECT s.sku_id,
                        s.sku_code,
+                       s.state,
                        s.title,
                        s.brand,
                        s.size,
@@ -129,35 +187,75 @@ def list_bunjang_rotation_candidates(
                        cl.remote_listing_id AS bj_pid,
                        cl.channel_payload_json AS bj_payload_json,
                        COALESCE(brs.exposure_count, 0) AS exposure_count,
+                       COALESCE(brs.last_posted_at, '') AS brs_last_posted_at,
+                       COALESCE(brs.next_account_slot, 'default') AS next_account_slot,
                        COALESCE(brs.rotation_status, 'ELIGIBLE') AS rotation_status
                 FROM skus AS s
-                JOIN channel_listings AS cl
+                {join_clause}
                   ON cl.sku_id = s.sku_id
                  AND LOWER(cl.channel_code) = 'bunjang'
                  AND cl.listing_status = 'ACTIVE'
                 LEFT JOIN band_rotation_state AS brs
                   ON brs.sku_id = s.sku_id
                 WHERE s.state IN ('LISTED', 'ROTATING', 'ANALYZED')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM channel_listings AS cl_b
-                      WHERE cl_b.sku_id = s.sku_id
-                        AND LOWER(cl_b.channel_code) = 'band'
-                        AND cl_b.listing_status IN ('RESERVED', 'ACTIVE', 'SOLD_HERE')
-                  )
                 ORDER BY listed_since ASC;
                 """
             ).fetchall()
         )
 
-        sku_ids = [str(r["sku_id"]) for r in rows]
-        media_map = _load_sku_media_map(conn, sku_ids)
+        candidate_ids = [
+            str(r["sku_id"]) for r in rows if str(r["sku_id"]) not in sold_ids
+        ]
+        media_map = _load_sku_media_map(conn, candidate_ids)
+
+    listing_repo = ListingRepository(db)
+    band_listings_by_sku: dict[str, list[Any]] = {}
+    for sku_id in candidate_ids:
+        band_listings_by_sku[sku_id] = [
+            lst
+            for lst in listing_repo.list_for_sku(sku_id)
+            if lst.channel_code is ChannelCode.BAND
+        ]
+
+    learned_pricer = BandLearnedPricer(db)
+    try:
+        learned_pricer.prepare(
+            [
+                Sku(
+                    sku_id=str(r["sku_id"]),
+                    sku_code=str(r["sku_code"] or str(r["sku_id"])),
+                    content_uid=str(r["sku_id"]),
+                    state=SkuState(str(r["state"] or "LISTED")),
+                    title=str(r["title"] or ""),
+                    brand=str(r["brand"] or ""),
+                    size=str(r["size"] or "Free"),
+                    category=str(r["category"] or "기타"),
+                    gender_target=GenderTarget(str(r["gender_target"] or "WOMEN")),
+                )
+                for r in rows
+                if str(r["sku_id"]) not in sold_ids
+            ],
+            days=60,
+        )
+    except Exception:
+        learned_pricer = None
 
     items: list[dict[str, Any]] = []
     for row in rows:
         sku_id = str(row["sku_id"])
+        if sku_id in sold_ids:
+            continue
+        if str(row["rotation_status"] or "").upper() == "SOLD":
+            continue
         title = str(row["title"] or "상품명 미상")
         brand = str(row["brand"] or "")
         size = str(row["size"] or "Free")
+        category = str(row["category"] or "기타")
+        gender_raw = str(row["gender_target"] or "WOMEN").upper()
+        try:
+            gender_enum = GenderTarget(gender_raw)
+        except ValueError:
+            gender_enum = GenderTarget.WOMEN
         sku_code = str(row["sku_code"] or "")
         if q:
             hay = f"{title} {brand} {size} {sku_code}".lower()
@@ -169,8 +267,51 @@ def list_bunjang_rotation_candidates(
         likes = int(payload.get("likes") or payload.get("favorite_count") or 0)
         age_days = _calc_age_days(str(row["listed_since"] or ""), now)
         current_price = int(row["bj_listed_price_krw"] or row["base_list_price_krw"] or 0)
-        band_price = _suggest_band_price(current_price, int(row["band_list_price_krw"] or 0))
-        exposure_count = int(row["exposure_count"] or 0)
+
+        sku_obj = Sku(
+            sku_id=sku_id,
+            sku_code=sku_code or sku_id,
+            content_uid=sku_id,
+            state=SkuState(str(row["state"] or "LISTED")),
+            title=title,
+            brand=brand,
+            size=size,
+            category=category,
+            gender_target=gender_enum,
+            base_list_price_krw=int(row["base_list_price_krw"] or 0),
+            band_list_price_krw=int(row["band_list_price_krw"] or 0) or None,
+        )
+        band_price = _suggest_band_price(
+            current_price,
+            int(row["band_list_price_krw"] or 0),
+            sku=sku_obj,
+            learned_pricer=learned_pricer,
+            policy=policy,
+        )
+
+        listing_info = inspect_band_listings_for_rotation(
+            band_listings_by_sku.get(sku_id, ()),
+            now_kst=now,
+        )
+        ledger_cnt, ledger_dt = ledger_exposure.get(sku_id, (0, None))
+        exposure_count = max(
+            int(row["exposure_count"] or 0),
+            int(listing_info.past_post_count or 0),
+            int(ledger_cnt or 0),
+        )
+        latest_posted = _max_dt(
+            _parse_iso_dt(row["brs_last_posted_at"]),
+            listing_info.latest_posted_at,
+            ledger_dt,
+        )
+        slot_info = classify_rotation_slot(
+            exposure_count=exposure_count,
+            last_posted_at=latest_posted,
+            has_active_future_reservation=listing_info.has_active_future_reservation,
+            active_reservation_at=listing_info.active_reservation_scheduled_at,
+            now_kst=now,
+            cooldown_days=7,
+        )
 
         ai_score, ai_reason = _score_band_recommendation(
             age_days=age_days,
@@ -179,9 +320,13 @@ def list_bunjang_rotation_candidates(
             likes=likes,
             current_price_krw=current_price,
         )
+        combined_reason = f"{slot_info.status_label} · {ai_reason}"
 
         sku_photos = media_map.get(sku_id, [])
         photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))
+        preferred_slot = (
+            "slot2" if str(row["next_account_slot"] or "") == "slot2" else "default"
+        )
 
         items.append(
             {
@@ -193,45 +338,102 @@ def list_bunjang_rotation_candidates(
                 "title": title,
                 "brand": brand,
                 "size": size,
-                "category": str(row["category"] or "기타"),
+                "category": category,
+                "gender_target": gender_enum.value,
                 "current_price_krw": current_price,
                 "suggested_band_price_krw": band_price,
+                "band_list_price_krw": int(row["band_list_price_krw"] or 0),
                 "age_days": age_days,
                 "views": views,
                 "likes": likes,
                 "exposure_count": exposure_count,
+                "last_posted_at": (
+                    latest_posted.isoformat(timespec="seconds") if latest_posted else ""
+                ),
+                "days_since_post": slot_info.days_since_post,
+                "rotation_tier": slot_info.tier,
+                "rotation_status_label": slot_info.status_label,
+                "selectable": slot_info.selectable,
                 "rotation_status": str(row["rotation_status"] or "ELIGIBLE"),
+                "preferred_slot": preferred_slot,
+                "planned_account": "",
+                "in_auto_batch": False,
                 "ai_recommend_score": ai_score,
-                "ai_reason": ai_reason,
-                "reason": ai_reason,
+                "ai_reason": combined_reason,
+                "reason": combined_reason,
                 "thumbnail_url": photos[0]["thumb_url"] if photos else "",
                 "photo_count": len(photos),
                 "photos": photos,
             }
         )
 
-    if norm_sort == "ai":
-        items.sort(
-            key=lambda it: (it["ai_recommend_score"], it["age_days"], -it["exposure_count"]),
-            reverse=True,
+    selectable_items = [it for it in items if it["selectable"]]
+    locked_items = [it for it in items if not it["selectable"]]
+
+    if norm_sort in {"tier", "ai"}:
+        selectable_items.sort(
+            key=lambda it: (
+                it["rotation_tier"],
+                -it["ai_recommend_score"],
+                -it["age_days"],
+                it["exposure_count"],
+                it["sku_id"],
+            )
         )
     elif norm_sort == "age":
-        items.sort(
+        selectable_items.sort(
             key=lambda it: (it["age_days"], it["ai_recommend_score"]),
             reverse=True,
         )
     elif norm_sort == "price_asc":
-        items.sort(key=lambda it: (it["current_price_krw"], -it["age_days"]))
+        selectable_items.sort(key=lambda it: (it["current_price_krw"], -it["age_days"]))
     else:
-        items.sort(key=lambda it: (it["current_price_krw"], it["age_days"]), reverse=True)
+        selectable_items.sort(
+            key=lambda it: (it["current_price_krw"], it["age_days"]),
+            reverse=True,
+        )
 
-    sliced = items[:cap]
+    locked_items.sort(key=lambda it: (it["rotation_tier"], it["sku_id"]))
+
+    if norm_sort in {"tier", "ai"} and selectable_items:
+        planned_top = interleave_rotation_batch(
+            selectable_items,
+            key_fn=lambda it: (it["brand"], it["category"], it["gender_target"]),
+            max_count=60,
+        )
+        planned_ids = {it["sku_id"] for it in planned_top}
+        remaining_selectable = [it for it in selectable_items if it["sku_id"] not in planned_ids]
+        ordered_selectable = [*planned_top, *remaining_selectable]
+    else:
+        ordered_selectable = selectable_items
+
+    account_assignments = assign_two_account_slots(
+        ordered_selectable[:60],
+        preferred_slot_fn=lambda it: it["preferred_slot"],
+        per_account=30,
+    )
+    for it, slot_name in account_assignments:
+        it["planned_account"] = "계정2" if slot_name == "slot2" else "계정1"
+        it["in_auto_batch"] = True
+
+    all_ordered = [*ordered_selectable, *locked_items]
+    sliced = all_ordered[:cap]
+    tier_counts = {
+        "new": sum(1 for it in all_ordered if it["rotation_tier"] == 0),
+        "recycle_7d": sum(1 for it in all_ordered if it["rotation_tier"] == 1),
+        "refill_3d": sum(1 for it in all_ordered if it["rotation_tier"] == 2),
+        "fill_60": sum(1 for it in all_ordered if it["rotation_tier"] == 3),
+        "locked": len(locked_items),
+        "selectable": len(ordered_selectable),
+    }
     return {
         "store_id": store_id,
         "sort_by": norm_sort,
+        "include_unlisted": bool(include_unlisted),
         "captured_at": now.isoformat(),
-        "total_count": len(items),
+        "total_count": len(all_ordered),
         "returned_count": len(sliced),
+        "tier_counts": tier_counts,
         "defaults": {
             "schedule_date": now.date().isoformat(),
             "start_time": "10:00",

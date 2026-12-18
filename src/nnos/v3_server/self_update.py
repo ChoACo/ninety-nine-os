@@ -73,8 +73,8 @@ def _verify_v3_imports(repo: Path) -> tuple[bool, str]:
 
 
 def _graceful_self_exit() -> None:
-    """Trigger FastAPI/uvicorn lifespan shutdown cleanly before hard-exit fallback."""
-    fallback = threading.Timer(8.0, lambda: os._exit(42))
+    """Trigger FastAPI/uvicorn lifespan shutdown cleanly before fast hard-exit fallback."""
+    fallback = threading.Timer(2.5, lambda: os._exit(42))
     fallback.daemon = True
     fallback.start()
     try:
@@ -87,10 +87,10 @@ def _graceful_self_exit() -> None:
 
 
 def _schedule_detached_restart(repo: Path, port: int) -> None:
-    """Exit self cleanly after 1s; supervisor restarts immediately or Task Scheduler relaunches."""
+    """Exit cleanly after 0.6s; supervisor restarts immediately or Task Scheduler relaunches."""
     del port
     if os.getenv("NNOS_SUPERVISOR_MANAGED", "").strip() != "1":
-        cmd_line = f"timeout /t 9 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
+        cmd_line = f"timeout /t 4 /nobreak >nul && schtasks /run /tn {_TASK_NAME}"
         creationflags = 0
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
@@ -103,7 +103,7 @@ def _schedule_detached_restart(repo: Path, port: int) -> None:
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
         )
-    timer = threading.Timer(1.0, _graceful_self_exit)
+    timer = threading.Timer(0.6, _graceful_self_exit)
     timer.daemon = True
     timer.start()
 

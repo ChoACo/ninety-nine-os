@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     서버 PC에 NinetyNineOS_v3_24x7_Hub Windows 작업 스케줄러를 등록합니다.
     (v3_server/self_update.py의 schtasks /run /tn NinetyNineOS_v3_24x7_Hub 자동 재기동과 연동)
@@ -37,4 +37,11 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($triggerLogon, $triggerBoot) -Settings $settings -Force | Out-Null
+$fwRuleName = "NinetyNineOS_v3_LAN_$Port"
+$existingRule = Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue
+if ($existingRule) {
+    Remove-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress @("192.168.219.0/24", "127.0.0.1") -Profile Any -ErrorAction SilentlyContinue | Out-Null
+Write-Host "[OK] 방화벽 규칙 '$fwRuleName' 등록 완료 (내부망 192.168.219.0/24 -> TCP $Port)." -ForegroundColor Green
 Write-Host "[OK] 작업 스케줄러 '$TaskName' 등록 완료 (AtLogOn + crash-backoff 슈퍼바이저)." -ForegroundColor Green

@@ -30,9 +30,10 @@ def pwa_rotation_candidates(
     store_id: str,
     request: Request,
     sort_by: str = Query(default="ai"),
-    limit: int = Query(default=80, ge=1, le=300),
+    limit: int = Query(default=200, ge=1, le=300),
     search: str = Query(default=""),
     q: str = Query(default=""),
+    include_unlisted: bool = Query(default=True),
 ) -> dict[str, Any]:
     d = require_daemon(request)
     eff_search = (search or q).strip()
@@ -43,6 +44,7 @@ def pwa_rotation_candidates(
             sort_by=sort_by,
             limit=limit,
             search=eff_search,
+            include_unlisted=include_unlisted,
         )
     )
 
