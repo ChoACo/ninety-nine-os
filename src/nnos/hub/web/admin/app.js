@@ -21,7 +21,7 @@ import {
   storeLabel,
   storeTabsEl,
   toastHost,
-} from "./core/context.js?v=304";
+} from "./core/context.js?v=305";
 import {
   refreshLiveOpsCardOnly,
   updateLiveBandJob,

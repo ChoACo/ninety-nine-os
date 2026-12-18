@@ -611,9 +611,10 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         if (pendingNativeFcmToken) {
           await registerNativeFcmTokenWithServer(pendingNativeFcmToken);
         }
-        await plugin.register();
+        // Note: PushNotifications.register() requires google-services.json in APK;
+        // skipping native FCM register() prevents FirebaseApp uninitialized crash.
         setPromptChoice("allowed");
-        showToast(toastHost, "안드로이드 네이티브 팝업 알림을 등록했습니다.");
+        showToast(toastHost, "앱 알림 권한을 허용했습니다.");
         await refreshPushAndPrefs();
         return true;
       }
@@ -762,16 +763,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   }
 
   if (isCapacitorNative() && getNativePushPlugin()) {
-    void ensureNativePushChannelAndListeners().then(async (plugin) => {
-      try {
-        const status = await plugin?.checkPermissions?.();
-        if (status?.receive === "granted") {
-          await plugin.register();
-        }
-      } catch {
-        // Ignore startup check errors.
-      }
-    });
+    void ensureNativePushChannelAndListeners();
   }
 
   window.setTimeout(() => {
