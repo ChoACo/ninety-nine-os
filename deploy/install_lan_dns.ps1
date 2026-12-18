@@ -134,13 +134,13 @@ if (-not $SkipStart) {
     # --- Verify local answer + NODATA for AAAA via real UDP query to 127.0.0.1 ---
     $verifyPy = Join-Path ([IO.Path]::GetTempPath()) ("nnos-dns-verify-" + [Guid]::NewGuid().ToString("N") + ".py")
     $verifyScript = @"
-from dnslib import DNSRecord
+from dnslib import DNSQuestion, DNSRecord
 v4 = DNSRecord.parse(DNSRecord.question(r'''$Domain''', 'A').send('127.0.0.1', $Port, timeout=4))
 a4 = [str(rr.rdata) for rr in v4.rr if int(rr.rtype) == 1]
 assert r'''$ServerLanIp''' in a4, a4
-v6 = DNSRecord.parse(DNSRecord.question(r'''$Domain''', 'AAAA').send('127.0.0.1', $Port, timeout=4))
+v6 = DNSRecord.parse(DNSRecord(q=DNSQuestion(r'''$Domain''', 28)).send('127.0.0.1', $Port, timeout=4))
 assert int(v6.header.rcode) == 0 and len(v6.rr) == 0, (v6.header.rcode, len(v6.rr))
-https = DNSRecord.parse(DNSRecord.question(r'''$Domain''', 65).send('127.0.0.1', $Port, timeout=4))
+https = DNSRecord.parse(DNSRecord(q=DNSQuestion(r'''$Domain''', 65)).send('127.0.0.1', $Port, timeout=4))
 assert int(https.header.rcode) == 0 and len(https.rr) == 0, (https.header.rcode, len(https.rr))
 print('DNS_VERIFY_OK')
 "@

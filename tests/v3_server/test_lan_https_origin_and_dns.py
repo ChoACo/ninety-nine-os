@@ -358,6 +358,7 @@ def test_lan_install_scripts_are_ascii_and_parse_in_windows_powershell_51(tmp_pa
     assert "192.168.219.0/24" in install_https
     assert "192.168.219.0/24" in install_dns
     assert "dnslib" in install_dns
+    assert "DNSQuestion" in install_dns
 
     ps_exe = shutil.which("powershell")
     if not ps_exe:
