@@ -59,6 +59,7 @@ from nnos.ledger.mobile_pickup_repo import (
     list_band_media_files,
     list_band_remote_urls,
     list_sku_band_remote_urls,
+    list_sku_bunjang_remote_urls,
     list_sku_media_candidates,
     list_sku_media_files,
     list_sold_pickup_items,
@@ -998,9 +999,26 @@ class HeadlessHubDaemon:
                            ) AS band_listing_url,
                            {band_select_sql}
                            {band_rot_sql}
+                           (
+                               SELECT COUNT(*) FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
+                           ) AS media_count,
                            EXISTS (
-                               SELECT 1 FROM sku_media AS sm WHERE sm.sku_id = s.sku_id
-                           ) AS has_photo
+                               SELECT 1 FROM channel_listings AS clm
+                               WHERE clm.sku_id = s.sku_id
+                                 AND LOWER(clm.channel_code) = 'bunjang'
+                                 AND (
+                                     COALESCE(
+                                         json_extract(
+                                             clm.channel_payload_json, '$.bunjang_image_url'
+                                         ), ''
+                                     ) != ''
+                                     OR COALESCE(
+                                         json_array_length(
+                                             json_extract(clm.channel_payload_json, '$.image_urls')
+                                         ), 0
+                                     ) > 0
+                                 )
+                           ) AS has_bunjang_remote_photo
                     FROM skus AS s
                     WHERE {where_sql}
                 )
@@ -1017,7 +1035,26 @@ class HeadlessHubDaemon:
         items = []
         for r in rows:
             sid_val = str(r["sku_id"] or "")
-            has_photo = bool(r["has_photo"])
+            media_cnt = int(r["media_count"] or 0)
+            has_remote_fallback = bool(
+                r["has_bunjang_remote_photo"]
+                or r["band_listing_active"]
+                or r["band_ledger_active"]
+            )
+            effective_photo_count = media_cnt if media_cnt > 0 else (1 if has_remote_fallback else 0)
+            has_photo = effective_photo_count > 0
+            photos = (
+                [
+                    {
+                        "index": idx,
+                        "thumb_url": f"/api/stores/{store_id}/media/sku/{sid_val}/{idx}?size=thumb",
+                        "orig_url": f"/api/stores/{store_id}/media/sku/{sid_val}/{idx}?size=orig",
+                    }
+                    for idx in range(effective_photo_count)
+                ]
+                if has_photo and sid_val
+                else []
+            )
             band_url = str(r["band_listing_url"] or r["band_link_url"] or "")
             band_exp = int(r["band_exposure_count"] or 0)
             is_terminal = str(r["state"] or "").upper() in {"SOLD", "LIQUIDATED"}
@@ -1044,6 +1081,8 @@ class HeadlessHubDaemon:
                     "band_active": band_active,
                     "band_post_url": band_url,
                     "band_exposure_count": band_exp,
+                    "photo_count": len(photos),
+                    "photos": photos,
                     "thumbnail_url": (
                         f"/api/stores/{store_id}/media/sku/{sid_val}/0?thumb=1"
                         if has_photo and sid_val
@@ -1787,13 +1826,14 @@ class HeadlessHubDaemon:
                     served_via = "main_pc"
                     break
 
-            # Priority 2: Hub autonomous remote fetch & local cache (works when Main PC is offline)
+            # Priority 2/3: Hub autonomous remote fetch & local cache (Band -> Bunjang CDN)
             if safe_path is None and allowed_roots:
-                remote_urls = (
-                    list_band_remote_urls(runtime.db, entity_id)
-                    if norm_kind == "band"
-                    else list_sku_band_remote_urls(runtime.db, entity_id)
-                )
+                if norm_kind == "band":
+                    remote_urls = list_band_remote_urls(runtime.db, entity_id)
+                else:
+                    remote_urls = list_sku_band_remote_urls(runtime.db, entity_id)
+                    if not remote_urls:
+                        remote_urls = list_sku_bunjang_remote_urls(runtime.db, entity_id)
                 if remote_urls:
                     picked_url = (
                         remote_urls[index] if 0 <= index < len(remote_urls) else remote_urls[0]

@@ -256,6 +256,7 @@ class BandLedgerServiceMixin:
             0 if incremental else band_repo.repair_all_metadata(days=max(days, 90))
         )
         notice_posts = band_repo.reconcile_notice_posts()
+        sanitized_photos = band_repo.sanitize_band_photo_urls()
 
         backed_up_photos = 0
         storage = getattr(self, "storage", None)
@@ -292,6 +293,7 @@ class BandLedgerServiceMixin:
             "bid_candidates": int(scan.get("candidates", 0)),
             "band_sold_synced": band_sold_synced,
             "notice_posts": notice_posts,
+            "sanitized_photo_rows": int(sanitized_photos.get("cleaned_rows") or 0),
             "notice_auto_links_removed": notice_auto_links,
             "band_listing_reconcile": listing_reconcile,
             "deleted_posts": len(deleted_pids),

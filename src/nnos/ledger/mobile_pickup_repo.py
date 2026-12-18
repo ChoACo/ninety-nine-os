@@ -418,28 +418,59 @@ def _build_band_photo_entries(
 ) -> list[dict[str, Any]]:
     enc_store = quote(store_id, safe="")
     enc_pid = quote(band_pid, safe="")
-    entries: list[dict[str, Any]] = []
-    for idx in range(len(local_paths)):
-        entries.append(
-            {
-                "index": idx,
-                "thumb_url": f"/api/stores/{enc_store}/media/band/{enc_pid}/{idx}?size=thumb",
-                "orig_url": f"/api/stores/{enc_store}/media/band/{enc_pid}/{idx}?size=orig",
-            }
-        )
-    if not entries:
-        for idx, url in enumerate(remote_urls):
-            entries.append(
-                {
-                    "index": idx,
-                    "thumb_url": url,
-                    "orig_url": url,
-                }
+    total_slots = max(len(local_paths), len(remote_urls))
+    return [
+        {
+            "index": idx,
+            "thumb_url": f"/api/stores/{enc_store}/media/band/{enc_pid}/{idx}?size=thumb",
+            "orig_url": f"/api/stores/{enc_store}/media/band/{enc_pid}/{idx}?size=orig",
+        }
+        for idx in range(total_slots)
+    ]
+
+
+_BAND_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"})
+
+
+def _expand_band_backup_siblings(raw_path: str) -> list[str]:
+    """If ``raw_path`` is inside a ``band_backup/<date>/<pid>/`` folder, list all sibling photos."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return []
+    norm = cleaned.replace("\\", "/")
+    if "/band_backup/" not in norm.lower():
+        return [cleaned]
+    try:
+        from pathlib import Path
+
+        p = Path(cleaned)
+        parent = p.parent
+        if parent.is_dir():
+            siblings = sorted(
+                (
+                    child
+                    for child in parent.iterdir()
+                    if child.is_file()
+                    and child.suffix.lower() in _BAND_IMAGE_EXTS
+                    and child.stat().st_size > 0
+                ),
+                key=lambda c: (0 if c.name.startswith("00_") else 1, c.name.lower()),
             )
-    return entries
+            if siblings:
+                ordered = [str(p)] if p.is_file() else []
+                for child in siblings:
+                    s = str(child)
+                    if s not in ordered:
+                        ordered.append(s)
+                return ordered
+    except OSError:
+        pass
+    return [cleaned]
 
 
 def _split_band_paths(thumbnail_path: str, photo_urls_json: Any) -> tuple[list[str], list[str]]:
+    from nnos.intelligence.band_market_parser import is_non_product_band_image_url
+
     local_paths: list[str] = []
     remote_urls: list[str] = []
     seen_local: set[str] = set()
@@ -451,13 +482,16 @@ def _split_band_paths(thumbnail_path: str, photo_urls_json: Any) -> tuple[list[s
             return
         lower = val.lower()
         if lower.startswith("http://") or lower.startswith("https://"):
+            if is_non_product_band_image_url(val):
+                return
             if val not in seen_remote:
                 seen_remote.add(val)
                 remote_urls.append(val)
         else:
-            if val not in seen_local:
-                seen_local.add(val)
-                local_paths.append(val)
+            for expanded in _expand_band_backup_siblings(val):
+                if expanded not in seen_local:
+                    seen_local.add(expanded)
+                    local_paths.append(expanded)
 
     _add(thumbnail_path)
     for item in _parse_photo_json(photo_urls_json):
@@ -565,6 +599,51 @@ def list_sku_band_remote_urls(db: Any, sku_id: str) -> list[str]:
         )
         for u in remote_u:
             if u not in urls:
+                urls.append(u)
+    return urls
+
+
+def list_sku_bunjang_remote_urls(db: Any, sku_id: str) -> list[str]:
+    """Return remote Bunjang CDN image URLs recorded in channel_listings for a SKU."""
+    sid = str(sku_id or "").strip()
+    if not sid:
+        return []
+    with db.read_connection() as conn:
+        try:
+            rows = conn.execute(
+                """
+                SELECT channel_payload_json
+                FROM channel_listings
+                WHERE sku_id = ?
+                  AND LOWER(channel_code) = 'bunjang'
+                ORDER BY updated_at DESC
+                LIMIT 3;
+                """,
+                (sid,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+    urls: list[str] = []
+    for row in rows:
+        raw_payload = row["channel_payload_json"]
+        if not raw_payload:
+            continue
+        try:
+            payload = json.loads(str(raw_payload))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for list_key in ("image_urls", "bunjang_image_urls"):
+            items = payload.get(list_key)
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    u = str(item or "").strip()
+                    if u.startswith(("http://", "https://")) and u not in urls:
+                        urls.append(u)
+        for single_key in ("bunjang_image_url", "image_url", "product_image"):
+            u = str(payload.get(single_key) or "").strip()
+            if u.startswith(("http://", "https://")) and u not in urls:
                 urls.append(u)
     return urls
 

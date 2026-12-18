@@ -887,6 +887,14 @@ class ProshopSyncMixin(ProshopCommonMixin):
                 else:
                     image_urls.append(resolved_template)
 
+        expected_image_count = 0
+        raw_count_top = product.get("imageCount") or product.get("image_cnt")
+        try:
+            if raw_count_top is not None:
+                expected_image_count = max(0, min(12, int(raw_count_top)))
+        except (TypeError, ValueError):
+            expected_image_count = 0
+
         return {
             "pid": pid,
             "title": title,
@@ -896,6 +904,7 @@ class ProshopSyncMixin(ProshopCommonMixin):
             "brand_name": brand_name,
             "keywords": tuple(keywords),
             "image_urls": tuple(dict.fromkeys(image_urls)),
+            "image_count": max(expected_image_count, len(image_urls)),
         }
 
     def fetch_proshop_product_details(
@@ -954,7 +963,12 @@ class ProshopSyncMixin(ProshopCommonMixin):
                 detail["image_url_candidates"] = tuple(
                     (url,) for url in detail["image_urls"]
                 )
-                needs_dom_fallback = not detail["image_urls"] or not detail["description"]
+                expected_img_cnt = int(detail.get("image_count") or 0)
+                needs_dom_fallback = (
+                    not detail["image_urls"]
+                    or not detail["description"]
+                    or (expected_img_cnt > 1 and len(detail["image_urls"]) < expected_img_cnt)
+                )
                 if needs_dom_fallback:
                     detail_url = f"https://m.bunjang.co.kr/products/{pid}"
                     try:

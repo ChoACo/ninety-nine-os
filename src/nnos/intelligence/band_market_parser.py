@@ -760,53 +760,136 @@ def parse_post_detail_comments(
     )
     return count, comments, signal
 
-def _extract_thumbnail(card: Any) -> str:
-    image_selectors = (
-        '[data-viewname="DPostPhotoListView"] img',
-        '[data-viewname*="Photo"] img',
-        'figure img',
-        '.postPhoto img',
-        'img',
-    )
-    for selector in image_selectors:
-        for node in card.select(selector):
-            for attribute in ("src", "data-src", "data-original", "data-lazy-src"):
-                value = str(node.get(attribute) or "").strip()
-                lowered = value.casefold()
-                if not value.startswith(("http://", "https://")):
-                    continue
-                if any(
-                    token in lowered
-                    for token in (
-                        "icon", "emoji", "sticker", "emoticon", "profile", "logo", "badge"
-                    )
-                ):
-                    continue
-                return value
-    for node in card.select('[style*="background-image"]'):
-        style = str(node.get("style") or "")
-        match = re.search(r"url\(['\"]?([^'\")]+)", style)
-        if match and match.group(1).startswith(("http://", "https://")):
-            return match.group(1)
-    return ""
+_NON_PRODUCT_IMAGE_URL_TOKENS: tuple[str, ...] = (
+    "icon",
+    "emoji",
+    "sticker",
+    "emoticon",
+    "profile",
+    "logo",
+    "badge",
+    "spr_svg",
+    "type=s75",
+    "type=f75",
+    "type=w75",
+    "type=s50",
+    "type=f50",
+    "type=s40",
+    "type=s36",
+)
+_NON_PRODUCT_ANCESTOR_VIEWNAMES: frozenset[str] = frozenset(
+    {
+        "DProfileImageView",
+        "DCommentListCollectionView",
+        "DCommentView",
+    }
+)
+_NON_PRODUCT_ANCESTOR_CLASS_TOKENS: tuple[str, ...] = (
+    "uprofile",
+    "profile",
+    "comment",
+    "author",
+    "emoji",
+    "sticker",
+    "badge",
+    "gsronly",
+    "blind",
+)
+
+
+def is_non_product_band_image_url(url: str) -> bool:
+    """Return True if ``url`` is a BAND avatar (?type=s75), icon, sticker, or invalid URL."""
+    cleaned = str(url or "").strip()
+    if not cleaned.startswith(("http://", "https://")):
+        return True
+    lowered = cleaned.casefold()
+    return any(token in lowered for token in _NON_PRODUCT_IMAGE_URL_TOKENS)
+
+
+def _is_non_product_img_node(node: Any) -> bool:
+    """Return True if a BeautifulSoup image node sits inside a profile/comment/avatar wrapper."""
+    cur = node
+    for _ in range(7):
+        if cur is None or not hasattr(cur, "get"):
+            break
+        viewname = str(cur.get("data-viewname") or "").strip()
+        if viewname in _NON_PRODUCT_ANCESTOR_VIEWNAMES:
+            return True
+        classes = cur.get("class")
+        if isinstance(classes, (list, tuple)):
+            cls_str = " ".join(str(c) for c in classes).casefold()
+        else:
+            cls_str = str(classes or "").casefold()
+        if cls_str and any(tok in cls_str for tok in _NON_PRODUCT_ANCESTOR_CLASS_TOKENS):
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
 
 
 def _extract_photo_urls(card: Any) -> tuple[str, ...]:
     photos: list[str] = []
-    for node in card.select(
-        '[data-viewname="DPostPhotoListView"] img, [data-viewname*="Photo"] img, '
-        'figure img, .postPhoto img, img'
-    ):
-        for attribute in ("src", "data-src", "data-original", "data-lazy-src"):
-            value = str(node.get(attribute) or "").strip()
-            lowered = value.casefold()
-            if value.startswith(("http://", "https://")) and not any(
-                word in lowered for word in ("icon", "emoji", "sticker", "profile", "logo", "badge")
-            ):
-                if value not in photos:
-                    photos.append(value)
-                break
+    seen_base: set[str] = set()
+
+    def _add_url(raw: str) -> None:
+        val = str(raw or "").strip()
+        if is_non_product_band_image_url(val):
+            return
+        base_key = val.split("?", 1)[0].casefold()
+        if base_key in seen_base or val in photos:
+            return
+        seen_base.add(base_key)
+        photos.append(val)
+
+    def _collect_from_nodes(nodes: Sequence[Any]) -> None:
+        for node in nodes:
+            if _is_non_product_img_node(node):
+                continue
+            for attribute in ("src", "data-src", "data-original", "data-lazy-src"):
+                value = str(node.get(attribute) or "").strip()
+                if value and not is_non_product_band_image_url(value):
+                    _add_url(value)
+                    break
+
+    # 1. Explicit BAND photo container selectors (multi-photo collage & single-photo post)
+    _collect_from_nodes(
+        card.select(
+            '[data-viewname="DPostPhotoListView"] img, '
+            '[data-viewname*="Photo"] img, '
+            '.postPhoto img, .collage img, .photoWrap img, figure img'
+        )
+    )
+    # 2. Fallback to any non-profile, non-comment <img> inside the card
+    if not photos:
+        _collect_from_nodes(card.select("img"))
+    # 3. Fallback to CSS background-image on photo/cover wrappers (single-photo layouts)
+    if not photos:
+        for node in card.select('[style*="background-image"]'):
+            if _is_non_product_img_node(node):
+                continue
+            style = str(node.get("style") or "")
+            match = re.search(r"url\(['\"]?([^'\")]+)", style)
+            if match:
+                _add_url(match.group(1))
     return tuple(photos)
+
+
+def _extract_thumbnail(card: Any) -> str:
+    photos = _extract_photo_urls(card)
+    return photos[0] if photos else ""
+
+
+def extract_post_detail_photo_urls(html: str) -> tuple[str, ...]:
+    """Extract clean product photo URLs from a full BAND single-post detail HTML document."""
+    if not html:
+        return ()
+    soup = BeautifulSoup(str(html), "html.parser")
+    root = (
+        soup.select_one('[data-viewname="DPostDetailView"]')
+        or soup.select_one("article.cContentsCard")
+        or soup.select_one("main")
+        or soup
+    )
+    return _extract_photo_urls(root)
 
 
 def _extract_posted_at(card: Any, *, now: datetime) -> str:

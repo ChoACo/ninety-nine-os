@@ -566,9 +566,12 @@ class BandHistoryCollector:
 
         from nnos.intelligence.band_market_parser import (
             clean_band_comment_text,
+            extract_post_detail_photo_urls,
+            is_non_product_band_image_url,
             parse_band_posts_html,
             parse_post_detail_comments,
         )
+        from nnos.ledger.band_ledger_repo import is_band_notice
         from nnos.ledger.mobile_band_repo import extract_last_commenter_nickname
 
         cap = max(0, int(max_detail_lookups))
@@ -594,12 +597,25 @@ class BandHistoryCollector:
             norm_u = str(post.post_url or "").split("#", 1)[0].rstrip("/")
             if not norm_u or norm_u in queued_urls:
                 continue
-            if int(post.comment_count or 0) <= 0:
-                continue
-            summary = str(post.comments_summary or "").strip()
-            has_mention = "@" in summary
-            has_nick = bool(extract_last_commenter_nickname(summary))
-            if not summary or (not has_mention and not has_nick):
+            valid_photos = [
+                u for u in (post.photo_urls or ()) if not is_non_product_band_image_url(u)
+            ]
+            body_txt = str(getattr(post, "body_text", "") or "")
+            first_line = body_txt.splitlines()[0].strip() if body_txt.strip() else ""
+            needs_photo_enrich = not valid_photos and not is_band_notice(
+                title=str(getattr(post, "title", "") or first_line),
+                body_text=body_txt,
+                list_price_krw=int(post.list_price_krw or 0),
+                brand=str(getattr(post, "brand", "") or ""),
+            )
+            needs_comment_enrich = False
+            if int(post.comment_count or 0) > 0:
+                summary = str(post.comments_summary or "").strip()
+                has_mention = "@" in summary
+                has_nick = bool(extract_last_commenter_nickname(summary))
+                if not summary or (not has_mention and not has_nick):
+                    needs_comment_enrich = True
+            if needs_comment_enrich or needs_photo_enrich:
                 queued_urls.add(norm_u)
                 targets.append((norm_u, post))
 
@@ -637,8 +653,18 @@ class BandHistoryCollector:
             )
             if existing is None:
                 continue
+            existing_valid_photos = tuple(
+                u for u in (existing.photo_urls or ()) if not is_non_product_band_image_url(u)
+            )
+            detail_photos = extract_post_detail_photo_urls(html)
+            best_photos = (
+                detail_photos
+                if len(detail_photos) > len(existing_valid_photos)
+                else existing_valid_photos
+            )
+            photo_improved = len(best_photos) > len(existing_valid_photos)
             new_summary = clean_band_comment_text("\n".join(comments))[:1_000]
-            if not new_summary and not existing.comments_summary:
+            if not new_summary and not existing.comments_summary and not photo_improved:
                 continue
             updated = replace(
                 existing,
@@ -650,6 +676,7 @@ class BandHistoryCollector:
                     if signal.sold_price_krw is not None
                     else existing.sold_price_krw
                 ),
+                photo_urls=best_photos if best_photos else existing.photo_urls,
             )
             seen[updated.post_uid] = updated
             enriched += 1

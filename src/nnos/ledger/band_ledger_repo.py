@@ -1284,11 +1284,16 @@ class BandLedgerRepository:
                 saved.append(str(dest))
 
         # 2. Download remote photo_urls into band_backup (idempotent, fail-safe)
-        if download_remote and post.photo_urls:
+        from nnos.intelligence.band_market_parser import is_non_product_band_image_url
+
+        clean_remote_urls = [
+            u
+            for u in (post.photo_urls or ())
+            if isinstance(u, str) and not is_non_product_band_image_url(u)
+        ]
+        if download_remote and clean_remote_urls:
             target_dir.mkdir(parents=True, exist_ok=True)
-            for idx, url in enumerate(post.photo_urls[:8], start=1):
-                if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-                    continue
+            for idx, url in enumerate(clean_remote_urls[:8], start=1):
                 dest = target_dir / f"{idx:02d}.jpg"
                 if dest.exists() and dest.stat().st_size > 0:
                     saved.append(str(dest))
@@ -1306,6 +1311,72 @@ class BandLedgerRepository:
         if saved and (not post.thumbnail_path or not Path(post.thumbnail_path).is_file()):
             self.update_post_metadata(post.band_pid, thumbnail_path=saved[0])
         return saved
+
+    def sanitize_band_photo_urls(self) -> dict[str, int]:
+        """Strip BAND profile avatars (?type=s75 etc.) from band_ledger_posts.photo_urls_json."""
+        from nnos.intelligence.band_market_parser import is_non_product_band_image_url
+
+        cleaned_rows = 0
+        removed_urls = 0
+        now_iso = kst_now_iso()
+        with self._db.write_transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT band_pid, photo_urls_json, thumbnail_path
+                FROM band_ledger_posts
+                WHERE photo_urls_json IS NOT NULL
+                  AND photo_urls_json NOT IN ('', '[]', 'null');
+                """
+            ).fetchall()
+            for row in rows:
+                raw_json = str(row["photo_urls_json"] or "")
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception:
+                    continue
+                if not isinstance(parsed, list):
+                    continue
+                filtered = [
+                    str(u).strip()
+                    for u in parsed
+                    if isinstance(u, str)
+                    and str(u).strip()
+                    and not is_non_product_band_image_url(str(u).strip())
+                ]
+                if len(filtered) == len(parsed):
+                    continue
+                removed_urls += len(parsed) - len(filtered)
+                cleaned_rows += 1
+                thumb = str(row["thumbnail_path"] or "").strip()
+                if thumb.startswith(("http://", "https://")) and is_non_product_band_image_url(
+                    thumb
+                ):
+                    thumb = filtered[0] if filtered else ""
+                elif not filtered and thumb:
+                    thumb_p = Path(thumb)
+                    if thumb_p.is_file() and thumb_p.stat().st_size < 12_000:
+                        try:
+                            thumb_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        thumb = ""
+                conn.execute(
+                    """
+                    UPDATE band_ledger_posts
+                    SET photo_urls_json = ?,
+                        thumbnail_path = ?,
+                        updated_at = ?
+                    WHERE band_pid = ?;
+                    """
+                    ,
+                    (
+                        json.dumps(filtered, ensure_ascii=False),
+                        thumb,
+                        now_iso,
+                        str(row["band_pid"]),
+                    ),
+                )
+        return {"cleaned_rows": cleaned_rows, "removed_urls": removed_urls}
 
     def mark_band_post_sold(
         self,

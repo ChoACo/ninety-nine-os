@@ -444,6 +444,25 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 modified = raw_product.get("bunjang_modified_at")
                 if isinstance(modified, str) and modified:
                     payload["bunjang_modified_at"] = modified
+                remote_img = str(
+                    raw_product.get("bunjang_image_url") or raw_product.get("image_url") or ""
+                ).strip()
+                if remote_img.startswith(("http://", "https://")):
+                    payload["bunjang_image_url"] = remote_img
+                    existing_imgs = payload.get("image_urls")
+                    if not isinstance(existing_imgs, list) or not existing_imgs:
+                        payload["image_urls"] = [remote_img]
+                raw_img_list = raw_product.get("image_urls")
+                if isinstance(raw_img_list, (list, tuple)):
+                    clean_imgs = [
+                        str(u).strip()
+                        for u in raw_img_list
+                        if str(u).strip().startswith(("http://", "https://"))
+                    ]
+                    if clean_imgs:
+                        payload["image_urls"] = clean_imgs
+                        if not payload.get("bunjang_image_url"):
+                            payload["bunjang_image_url"] = clean_imgs[0]
 
                 with self.db.write_transaction():
                     current = listings.get_listing(listing.listing_id)

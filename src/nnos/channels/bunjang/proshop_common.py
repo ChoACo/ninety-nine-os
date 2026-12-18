@@ -744,6 +744,26 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
         else:
             api_hidden = api_record.get("isHidden") if api_record is not None else None
             hidden = api_hidden if isinstance(api_hidden, bool) else False
+        image_url = ""
+        if api_record is not None:
+            for key in ("imageUrl", "productImage", "product_image", "thumbnailUrl", "image"):
+                cand = str(api_record.get(key) or "").strip()
+                if cand.startswith(("http://", "https://")):
+                    image_url = cand.replace("{res}", "856")
+                    break
+        if not image_url:
+            try:
+                imgs = row.locator("img")
+                if imgs.count() > 0:
+                    src = str(
+                        imgs.first.get_attribute("src")
+                        or imgs.first.get_attribute("data-src")
+                        or ""
+                    ).strip()
+                    if src.startswith(("http://", "https://")):
+                        image_url = src
+            except Exception:
+                pass
         return {
             "remote_listing_id": remote_id,
             "bunjang_remote_title": title,
@@ -753,6 +773,7 @@ class ProshopCommonMixin(ChannelAdapter[WebCDPTransport]):
             "bunjang_modified_at": modified,
             "bunjang_views": views,
             "bunjang_likes": likes,
+            "bunjang_image_url": image_url,
             "sale_status": cls._manage_cell_value(
                 cells.nth(columns["판매상태"])
             ),
