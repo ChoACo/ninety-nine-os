@@ -4607,10 +4607,13 @@ class HeadlessHubDaemon:
                 const link = card.querySelector('a[href*="/post/"]');
                 const cntBtn = card.querySelector('button.comment._commentCountBtn span.count, button.comment._commentCountBtn');
                 const cntMatch = cntBtn ? (cntBtn.textContent || '').match(/(\d+)/) : null;
+                const hasCommentView = !!card.querySelector('[data-viewname="DCommentView"]');
                 return {
                     idx,
                     url: link && link.href ? link.href : '',
                     comment_badge_count: cntMatch ? parseInt(cntMatch[1], 10) : 0,
+                    has_cnt_btn: !!cntBtn,
+                    has_comment_view: hasCommentView,
                     text: (card.innerText || '')
                         .replace(/\s+/g, ' ').trim().slice(0, 600),
                 };
@@ -4841,6 +4844,25 @@ class HeadlessHubDaemon:
                             slot["local_seen"].add(key)
                             global_seen_urls.add(key)
 
+                            badge_cnt = int(meta.get("comment_badge_count") or 0)
+                            if (
+                                badge_cnt == 0
+                                and meta.get("has_cnt_btn")
+                                and not meta.get("has_comment_view")
+                            ):
+                                skipped += 1
+                                slot["skipped"] += 1
+                                details.append(
+                                    {
+                                        "post_url": url,
+                                        "status": "SKIPPED",
+                                        "comment_count": 0,
+                                        "badge_comment_count": 0,
+                                        "reason": "유효 입찰 없음",
+                                    }
+                                )
+                                continue
+
                             card = page.locator(f'[data-nnos-batch-idx="{meta["idx"]}"]').first
                             expand_all_card_comments(page, card)
                             start_price = parse_post_starting_price_krw(
@@ -4853,7 +4875,6 @@ class HeadlessHubDaemon:
                                 starting_price_krw=start_price,
                             )
                             used_post_fallback = False
-                            badge_cnt = int(meta.get("comment_badge_count") or 0)
                             if (
                                 url
                                 and badge_cnt > 0
