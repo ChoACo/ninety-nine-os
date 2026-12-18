@@ -384,7 +384,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     try {
       const [histRes, subRes] = await Promise.all([
         client.apiFetch("/api/push/history?limit=30"),
-        client.apiFetch("/api/push/subscriptions"),
+        client.apiFetch(`/api/push/subscriptions${surface === "admin" ? "?include_all=true" : ""}`),
       ]);
       serverHistory = Array.isArray(histRes.items) ? histRes.items : [];
       updateUnreadBadge(histRes.unread_count || 0);
@@ -493,7 +493,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         pushStatusChip.className = "chip warn";
         pushEnableBtn.style.display = "none";
         pushDisableBtn.style.display = "none";
-        setPushHint("크롬(Chrome) 브라우저에서 열거나 홈 화면에 '앱 설치' 후 푸시를 켜주세요.", true);
+        setPushHint("Android 전용 앱(99 OS / 99 픽업)에서 잠금화면 푸시를 켜주세요.", true);
       } else if (perm === "denied") {
         pushStatusChip.textContent = "알림 차단됨";
         pushStatusChip.className = "chip err";
@@ -622,6 +622,10 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
         }
         if (await isFcmSupportedApk()) {
           await plugin.register();
+          const waitUntil = Date.now() + 2500;
+          while (!localEndpoint && Date.now() < waitUntil) {
+            await new Promise((r) => setTimeout(r, 200));
+          }
         }
         setPromptChoice("allowed");
         showToast(toastHost, "안드로이드 네이티브 팝업 알림을 등록했습니다.");

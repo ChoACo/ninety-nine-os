@@ -96,6 +96,7 @@ def download_apk(request: Request) -> FileResponse:
         path=str(apk_path),
         media_type="application/vnd.android.package-archive",
         filename="99-os.apk",
+        headers={"Cache-Control": "no-store, max-age=0"},
     )
 
 
@@ -111,4 +112,5 @@ def download_pickup_apk(request: Request) -> FileResponse:
         path=str(apk_path),
         media_type="application/vnd.android.package-archive",
         filename="99-pickup.apk",
+        headers={"Cache-Control": "no-store, max-age=0"},
     )

@@ -4,7 +4,7 @@
 import { createHubClient } from "/shared/api.js?v=208";
 import { initHudBar } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
-import { initPwaAndNotifications } from "/shared/pwa.js?v=217";
+import { initPwaAndNotifications } from "/shared/pwa.js?v=218";
 import { createBottomSheet } from "/shared/sheet.js";
 import { initTheme } from "/shared/theme.js";
 
