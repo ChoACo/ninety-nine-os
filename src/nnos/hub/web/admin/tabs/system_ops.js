@@ -32,12 +32,13 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
   });
 
   document.getElementById("openApkQrBtn")?.addEventListener("click", () => {
+    const publicOrigin = "https://os.ninety-nine-vintage.store";
     openQrModal({
       tokenId: "apk",
       title: "📱 99 OS Android 앱 다운로드 QR",
       subtitle: "폰 기본 카메라로 스캔하면 앱(.apk) 다운로드로 바로 연결됩니다.",
-      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(origin)}`,
-      displayValue: `${origin}/download/99-os.apk`,
+      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}`,
+      displayValue: `${publicOrigin}/download/99-os.apk`,
       isApk: true,
     });
   });

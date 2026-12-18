@@ -26,31 +26,18 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     Boolean(window.Capacitor?.isNativePlatform && window.Capacitor.isNativePlatform());
   const getNativePushPlugin = () => window.Capacitor?.Plugins?.PushNotifications || null;
 
-  // 1. Register Service Worker (web browsers only; unregister stale SW inside Capacitor native APK to prevent Web Push conflict)
+  // 1. Deprecate PWA Service Worker: unregister any existing SW & purge old caches
   if ("serviceWorker" in navigator) {
-    if (isCapacitorNative()) {
-      navigator.serviceWorker
-        .getRegistrations()
-        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-        .catch(() => {});
-    } else {
-      const hadController = Boolean(navigator.serviceWorker.controller);
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (hadController && toastHost) {
-          showToast(toastHost, "새 버전이 적용되었습니다.", {
-            durationMs: 8000,
-            actionLabel: "지금 새로고침",
-            onAction: () => window.location.reload(),
-          });
-        }
-      });
-      navigator.serviceWorker
-        .register("/sw.js", { scope: "/" })
-        .then((reg) => {
-          swReg = reg;
-        })
-        .catch(() => {});
-    }
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {});
+  }
+  if ("caches" in window) {
+    window.caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((k) => window.caches.delete(k))))
+      .catch(() => {});
   }
 
   // Bind Android hardware back button once inside Capacitor native APK
@@ -72,11 +59,7 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
     });
   }
 
-  // 2. Capture Android install prompt
-  window.addEventListener("beforeinstallprompt", (e) => {
-    e.preventDefault();
-    deferredInstallPrompt = e;
-  });
+  // 2. PWA web-app install disabled (APK + regular browser only)
 
   // 3. Build Notification & PWA Modal
   let modal = document.getElementById("nnosNotifModal");

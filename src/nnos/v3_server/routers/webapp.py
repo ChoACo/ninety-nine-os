@@ -94,6 +94,12 @@ def web_root() -> Response:
     return Response(content=_STEALTH_404_HTML, status_code=404, media_type="text/html")
 
 
+@router.get("/admin/manifest.json")
+@router.get("/pickup/manifest.json")
+def web_manifest_disabled() -> Response:
+    return Response(content=_STEALTH_404_HTML, status_code=404, media_type="text/html")
+
+
 @router.get("/admin")
 @router.get("/admin/{subpath:path}")
 def web_admin(request: Request, subpath: str = "") -> Response:
@@ -122,7 +128,19 @@ def web_icons(subpath: str) -> Response:
 
 @router.get("/sw.js")
 def web_sw() -> Response:
-    return _serve_asset("/sw.js")
+    cleanup_sw = (
+        "self.addEventListener('install', () => self.skipWaiting());\n"
+        "self.addEventListener('activate', (e) => {\n"
+        "  e.waitUntil(self.registration.unregister()"
+        ".then(() => self.clients.matchAll())"
+        ".then((cs) => cs.forEach((c) => c.navigate(c.url))));\n"
+        "});\n"
+    )
+    return Response(
+        content=cleanup_sw,
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/icon.svg")

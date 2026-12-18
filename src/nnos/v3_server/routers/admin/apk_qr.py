@@ -43,7 +43,11 @@ def get_apk_qr(
     request: Request,
     origin: str = Query(default=""),
 ) -> Response:
-    base = origin.rstrip("/") if origin else str(request.base_url).rstrip("/")
+    raw = origin.strip().rstrip("/")
+    if not raw or "192.168." in raw or "127.0.0.1" in raw or "localhost" in raw:
+        base = "https://os.ninety-nine-vintage.store"
+    else:
+        base = raw
     url = f"{base}/download/99-os.apk"
     svg = render_qr_svg(url)
     return Response(content=svg, media_type="image/svg+xml")
