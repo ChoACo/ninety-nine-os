@@ -28,7 +28,10 @@ def _resolve_apk_path(request: Request) -> Path:
         state_dir = getattr(settings, "state_dir", None)
         if state_dir is not None:
             candidates.append(Path(state_dir) / "apk" / "99-os.apk")
-    candidates.append(Path(__file__).resolve().parents[4] / "dist" / "99-os.apk")
+    repo_root = Path(__file__).resolve().parents[5]
+    candidates.append(repo_root / "dist" / "99-os.apk")
+    candidates.append(repo_root / "downloads" / "99-os.apk")
+    candidates.append(repo_root.parent / "data" / "downloads" / "99-os.apk")
     for p in candidates:
         if p.is_file():
             return p
