@@ -31,14 +31,24 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
     }
   });
 
-  document.getElementById("openApkQrBtn")?.addEventListener("click", () => {
-    const publicOrigin = "https://os.ninety-nine-vintage.store";
+  const publicOrigin = "https://os.ninety-nine-vintage.store";
+  document.getElementById("openApkAdminQrBtn")?.addEventListener("click", () => {
     openQrModal({
-      tokenId: "apk",
-      title: "📱 99 OS Android 앱 다운로드 QR",
-      subtitle: "폰 기본 카메라로 스캔하면 앱(.apk) 다운로드로 바로 연결됩니다.",
-      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}`,
+      tokenId: "apk-admin",
+      title: "📱 99 OS (어드민 전용) 앱 다운로드 QR",
+      subtitle: "어드민 관제·로테이션·재고·밴드 제어용 Android 앱 (/admin)",
+      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}&target=admin`,
       displayValue: `${publicOrigin}/download/99-os.apk`,
+      isApk: true,
+    });
+  });
+  document.getElementById("openApkPickupQrBtn")?.addEventListener("click", () => {
+    openQrModal({
+      tokenId: "apk-pickup",
+      title: "📦 99 픽업 (매장 픽업 전용) 앱 다운로드 QR",
+      subtitle: "매장 직원 픽업 체크·입금확인 전용 Android 앱 (/pickup)",
+      qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}&target=pickup`,
+      displayValue: `${publicOrigin}/download/99-pickup.apk`,
       isApk: true,
     });
   });

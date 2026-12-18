@@ -3,7 +3,7 @@
  */
 import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { client, state, storeLabel } from "../core/context.js?v=304";
-import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=307";
+import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=308";
 
 function renderSkeletonTile(label, msg = "불러오는 중...") {
   return `
@@ -22,12 +22,13 @@ function renderTokensSectionHtml(tokData, origin) {
 
     <div class="kpi-tile" style="margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>📱 Android 전용 앱(.apk) 직접 다운로드 QR</strong>
-        <span class="chip ok">APK</span>
+        <strong>📱 Android 전용 앱(.apk) 직접 다운로드 QR (어드민 / 픽업 분리)</strong>
+        <span class="chip ok">APK 2종</span>
       </div>
-      <div style="font-size:11px;color:rgb(var(--theme-muted));">폰 기본 카메라로 스캔하면 99 OS 안드로이드 앱(.apk) 다운로드로 바로 연결됩니다.</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" class="btn btn-emerald" id="openApkQrBtn">📱 앱 다운로드 QR 보기</button>
+      <div style="font-size:11px;color:rgb(var(--theme-muted));">폰 카메라로 스캔하면 어드민 전용(99 OS) 또는 매장 픽업 전용(99 픽업) 앱을 각각 설치할 수 있습니다.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="openApkAdminQrBtn">📱 99 OS (어드민용) QR</button>
+        <button type="button" class="btn btn-emerald" id="openApkPickupQrBtn">📦 99 픽업 (픽업용) QR</button>
       </div>
     </div>
 

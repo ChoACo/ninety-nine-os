@@ -33,7 +33,7 @@ import { renderControlView } from "./tabs/control.js?v=306";
 import { renderInventoryView } from "./tabs/inventory.js?v=308";
 import { renderBandView } from "./tabs/band.js?v=307";
 import { renderRotationView } from "./tabs/rotation.js?v=308";
-import { renderSystemView } from "./tabs/system.js?v=308";
+import { renderSystemView } from "./tabs/system.js?v=309";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores
