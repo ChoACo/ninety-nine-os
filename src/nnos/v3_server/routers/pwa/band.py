@@ -156,12 +156,19 @@ def pwa_winner_auto_close(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
+    kwargs: dict[str, Any] = {
+        "dry_run": bool(body.get("dry_run", False)),
+        "target_date": str(body.get("target_date") or ""),
+    }
+    if body.get("max_posts") is not None:
+        kwargs["max_posts"] = int(body["max_posts"])
+    if body.get("max_posts_per_account") is not None:
+        kwargs["max_posts_per_account"] = int(body["max_posts_per_account"])
     res = dict(
         call_daemon(
             d.run_damine_auto_close_winner_mentions,
             store_id,
-            dry_run=bool(body.get("dry_run", False)),
-            target_date=str(body.get("target_date") or ""),
+            **kwargs,
         )
     )
     get_hub_cache().invalidate_store(store_id)
