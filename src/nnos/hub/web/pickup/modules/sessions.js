@@ -3,7 +3,7 @@
  */
 import { escapeHtml } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=304";
+import { client, hooks, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=310";
 
 let consolidatedCtrl = null;
 let consolidatedHostEl = null;

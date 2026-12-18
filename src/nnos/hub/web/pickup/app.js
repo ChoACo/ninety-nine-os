@@ -27,13 +27,13 @@ import {
   updateScopeKpi,
   VIEW_MODE_KEY,
   wakeLockBtn,
-} from "./core/context.js?v=309";
+} from "./core/context.js?v=310";
 import {
   bindOfflineQueueListeners,
   enqueueOfflineToggle,
   flushOfflineQueue,
   syncOfflineQueueBadge,
-} from "./modules/offline_queue.js?v=304";
+} from "./modules/offline_queue.js?v=305";
 import {
   batchTogglePickup,
   cancelSale,
@@ -41,7 +41,7 @@ import {
   renderList,
   schedulePickupReload,
   togglePickup,
-} from "./modules/pickup_actions.js?v=305";
+} from "./modules/pickup_actions.js?v=306";
 import {
   checkDamineUnconfirmedQueue,
   mountConsolidatedSessionIfAllowed,
@@ -50,7 +50,7 @@ import {
   refreshUnconfirmedIfActive,
   switchPickupSession,
   teardownConsolidatedSession,
-} from "./modules/sessions.js?v=305";
+} from "./modules/sessions.js?v=306";
 
 hooks.loadPickup = loadPickup;
 hooks.renderList = renderList;

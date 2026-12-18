@@ -38,20 +38,33 @@ def _resolve_apk_path(request: Request, filename: str = "99-os.apk") -> Path:
     return candidates[0] if candidates else Path(filename)
 
 
+def _apk_build_tag(apk_path: Path) -> str:
+    try:
+        st = apk_path.stat()
+    except OSError:
+        return ""
+    return f"{int(st.st_mtime)}-{st.st_size}"
+
+
+def _versioned_download_url(request: Request, filename: str) -> str:
+    apk_path = _resolve_apk_path(request, filename)
+    tag = _apk_build_tag(apk_path)
+    return f"/download/{filename}?v={tag}" if tag else f"/download/{filename}"
+
+
 @router.get("/api/hub/apk-qr", dependencies=[Depends(verify_admin_token)])
 def get_apk_qr(
     request: Request,
     origin: str = Query(default=""),
     target: str = Query(default="admin"),
 ) -> Response:
-    del request
     raw = origin.strip().rstrip("/")
     if not raw or "192.168." in raw or "127.0.0.1" in raw or "localhost" in raw:
         base = "https://os.ninety-nine-vintage.store"
     else:
         base = raw
     filename = "99-pickup.apk" if str(target).strip().lower() == "pickup" else "99-os.apk"
-    url = f"{base}/download/{filename}"
+    url = f"{base}{_versioned_download_url(request, filename)}"
     svg = render_qr_svg(url)
     return Response(content=svg, media_type="image/svg+xml")
 
@@ -64,12 +77,14 @@ def _apk_status_response(request: Request, filename: str) -> dict[str, Any]:
             "available": True,
             "size_bytes": st.st_size,
             "size_mb": round(st.st_size / (1024 * 1024), 2),
-            "download_url": f"/download/{filename}",
+            "version": _apk_build_tag(apk_path),
+            "download_url": _versioned_download_url(request, filename),
         }
     return {
         "available": False,
         "size_bytes": 0,
         "size_mb": 0.0,
+        "version": "",
         "download_url": f"/download/{filename}",
     }
 

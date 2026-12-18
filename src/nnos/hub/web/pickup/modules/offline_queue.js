@@ -8,7 +8,7 @@ import {
   hooks,
   offlineQueueBadge,
   toastHost,
-} from "../core/context.js?v=304";
+} from "../core/context.js?v=310";
 
 export function readOfflineQueue() {
   try {

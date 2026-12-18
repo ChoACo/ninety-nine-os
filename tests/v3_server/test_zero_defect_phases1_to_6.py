@@ -8,9 +8,10 @@ import sqlite3
 import threading
 from datetime import timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+
 from nnos.domain.enums import ChannelCode, SkuState
 from nnos.hub.auth_tokens import ROLE_PICKUP, HubTokenRegistry
 from nnos.ledger.connection import LedgerDatabase
@@ -63,7 +64,7 @@ def test_phase1_frontend_sse_and_module_versions() -> None:
     ):
         txt = (web_root / rel).read_text(encoding="utf-8")
         versions.update(re.findall(r"live_ops\.js\?v=(\d+)", txt))
-    assert versions == {"306"}
+    assert versions == {"307"}
 
 
 def test_phase1_push_remote_login_apk_and_offline_sale(tmp_path: Path) -> None:
@@ -154,8 +155,35 @@ def test_phase1_push_remote_login_apk_and_offline_sale(tmp_path: Path) -> None:
         apk_file.write_bytes(b"PK\x03\x04apk-bytes")
         st1 = client.get("/download/99-os.apk/status")
         assert st1.status_code == 200 and st1.json()["available"] is True
+        st1_json = st1.json()
+        assert st1_json["version"]
+        assert st1_json["download_url"] == f"/download/99-os.apk?v={st1_json['version']}"
         dl = client.get("/download/99-os.apk")
         assert dl.status_code == 200 and dl.content == b"PK\x03\x04apk-bytes"
+        assert dl.headers["cache-control"] == "no-store, max-age=0"
+        dl_v = client.get(st1_json["download_url"])
+        assert dl_v.status_code == 200 and dl_v.content == b"PK\x03\x04apk-bytes"
+        assert dl_v.headers["cache-control"] == "no-store, max-age=0"
+
+        captured_qr: dict[str, str] = {}
+
+        def _fake_qr(url: str) -> str:
+            captured_qr["url"] = url
+            return "<svg/>"
+
+        with patch(
+            "nnos.v3_server.routers.admin.apk_qr.render_qr_svg",
+            side_effect=_fake_qr,
+        ):
+            qr_res = client.get(
+                "/api/hub/apk-qr?origin=https://os.ninety-nine-vintage.store&target=admin",
+                headers={"Authorization": "Bearer admin-tok"},
+            )
+        assert qr_res.status_code == 200
+        assert (
+            f"https://os.ninety-nine-vintage.store/download/99-os.apk?v={st1_json['version']}"
+            == captured_qr["url"]
+        )
 
 
 def test_offline_channel_formal_sale_and_sku_edit(tmp_path: Path) -> None:

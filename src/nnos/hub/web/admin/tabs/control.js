@@ -3,13 +3,13 @@
  */
 import { escapeHtml, formatKrw } from "/shared/api.js?v=208";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=304";
+import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=310";
 import {
   ensureLiveOpsPolling,
   refreshLiveOpsCardOnly,
   renderLiveOpsCardHtml,
   updateMobileNavIndicators,
-} from "../core/live_ops.js?v=306";
+} from "../core/live_ops.js?v=307";
 
 export async function renderControlView(signal) {
   const host = document.getElementById("view-control");

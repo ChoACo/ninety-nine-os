@@ -21,19 +21,19 @@ import {
   storeLabel,
   storeTabsEl,
   toastHost,
-} from "./core/context.js?v=309";
+} from "./core/context.js?v=310";
 import {
   refreshLiveOpsCardOnly,
   updateLiveBandJob,
   updateLiveRotJob,
   updateMobileNavIndicators,
-} from "./core/live_ops.js?v=306";
-import "./core/qr_modal.js?v=304";
-import { renderControlView } from "./tabs/control.js?v=306";
-import { renderInventoryView } from "./tabs/inventory.js?v=308";
-import { renderBandView } from "./tabs/band.js?v=307";
-import { renderRotationView } from "./tabs/rotation.js?v=308";
-import { renderSystemView } from "./tabs/system.js?v=309";
+} from "./core/live_ops.js?v=307";
+import "./core/qr_modal.js?v=305";
+import { renderControlView } from "./tabs/control.js?v=307";
+import { renderInventoryView } from "./tabs/inventory.js?v=309";
+import { renderBandView } from "./tabs/band.js?v=308";
+import { renderRotationView } from "./tabs/rotation.js?v=309";
+import { renderSystemView } from "./tabs/system.js?v=310";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores

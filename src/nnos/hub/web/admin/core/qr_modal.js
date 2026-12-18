@@ -3,7 +3,7 @@
  */
 import { popOverlay, pushOverlay } from "/shared/backnav.js";
 import { showToast } from "/shared/hud.js";
-import { client, state, toastHost } from "./context.js?v=304";
+import { client, state, toastHost } from "./context.js?v=310";
 
 const qrModal = document.getElementById("qrModal");
 const qrModalTitle = document.getElementById("qrModalTitle");

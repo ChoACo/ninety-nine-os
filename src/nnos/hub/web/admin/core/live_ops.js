@@ -2,7 +2,7 @@
  * Admin Command Center v3 — Live-Ops telemetry card, mobile nav badges, & job progress cards.
  */
 import { escapeHtml } from "/shared/api.js?v=208";
-import { client, state } from "./context.js?v=304";
+import { client, state } from "./context.js?v=310";
 
 export function formatLiveSourceBadge(source) {
   const s = String(source || "hub");

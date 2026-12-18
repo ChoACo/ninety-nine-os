@@ -300,13 +300,14 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
       void fetchApkStatusOnce().then((st) => {
         if (!st?.available) return;
         const sizeTxt = st.size_mb ? ` (${st.size_mb}MB)` : "";
+        const downloadUrl = String(st.download_url || "/download/99-os.apk");
         installBox.style.display = "flex";
         installBox.innerHTML = `
           <strong style="font-size:13px;">📲 Android 전용 앱(.apk) 직접 다운로드</strong>
           <div style="font-size:11px;color:rgb(var(--theme-muted));line-height:1.45;">
             크롬 로고 없이 99 전용 아이콘과 상단 팝업 알림이 바로 작동하는 안드로이드 앱입니다.
           </div>
-          <a href="/download/99-os.apk" download="99-os.apk" class="btn btn-emerald" style="text-align:center;text-decoration:none;">⬇ 99 OS 앱 다운로드${escapeHtml(sizeTxt)}</a>`;
+          <a href="${escapeHtml(downloadUrl)}" download="99-os.apk" class="btn btn-emerald" style="text-align:center;text-decoration:none;">⬇ 99 OS 앱 다운로드${escapeHtml(sizeTxt)}</a>`;
       });
     }
 

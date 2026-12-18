@@ -14,7 +14,7 @@ import {
   sheet,
   state,
   storeLabel,
-} from "../core/context.js?v=304";
+} from "../core/context.js?v=310";
 
 export function triggerProgressCelebration(pct, isMilestone = false) {
   const wrap = document.getElementById("pickupProgressWrap");

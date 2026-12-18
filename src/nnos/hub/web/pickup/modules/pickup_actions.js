@@ -15,16 +15,16 @@ import {
   pickupListEl,
   state,
   toastHost,
-} from "../core/context.js?v=304";
-import { enqueueOfflineToggle, flushOfflineQueue, readOfflineQueue, syncOfflineQueueBadge } from "./offline_queue.js?v=304";
-import { getDateScopedItems, renderDateStrip } from "./date_strip.js?v=304";
+} from "../core/context.js?v=310";
+import { enqueueOfflineToggle, flushOfflineQueue, readOfflineQueue, syncOfflineQueueBadge } from "./offline_queue.js?v=305";
+import { getDateScopedItems, renderDateStrip } from "./date_strip.js?v=305";
 import {
   bindPhotoCarousels,
   buildItemCardHtml,
   bumpComboStreak,
   openItemDetailSheet,
   triggerProgressCelebration,
-} from "./cards.js?v=305";
+} from "./cards.js?v=306";
 
 export function updateSummaryBar({ celebrate = false } = {}) {
   const scopedItems = getDateScopedItems().filter(

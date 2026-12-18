@@ -2,8 +2,25 @@
  * Admin Command Center v3 — Tokens & Server PC Control tab event handlers.
  */
 import { showToast } from "/shared/hud.js";
-import { client, toastHost } from "../core/context.js?v=304";
-import { openQrModal } from "../core/qr_modal.js?v=304";
+import { client, toastHost } from "../core/context.js?v=310";
+import { openQrModal } from "../core/qr_modal.js?v=305";
+
+const publicOrigin = "https://os.ninety-nine-vintage.store";
+
+async function resolveApkDownloadUrl(filename) {
+  try {
+    const res = await fetch(`/download/${filename}/status`, { cache: "no-store" });
+    if (res.ok) {
+      const st = await res.json();
+      if (st?.available && st?.download_url) {
+        return `${publicOrigin}${st.download_url}`;
+      }
+    }
+  } catch {
+    // Fall back to the stable download path below.
+  }
+  return `${publicOrigin}/download/${filename}`;
+}
 
 export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
   document.getElementById("createTokForm")?.addEventListener("submit", async (e) => {
@@ -31,24 +48,25 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
     }
   });
 
-  const publicOrigin = "https://os.ninety-nine-vintage.store";
-  document.getElementById("openApkAdminQrBtn")?.addEventListener("click", () => {
+  document.getElementById("openApkAdminQrBtn")?.addEventListener("click", async () => {
+    const displayValue = await resolveApkDownloadUrl("99-os.apk");
     openQrModal({
       tokenId: "apk-admin",
       title: "📱 99 OS (어드민 전용) 앱 다운로드 QR",
       subtitle: "어드민 관제·로테이션·재고·밴드 제어용 Android 앱 (/admin)",
       qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}&target=admin`,
-      displayValue: `${publicOrigin}/download/99-os.apk`,
+      displayValue,
       isApk: true,
     });
   });
-  document.getElementById("openApkPickupQrBtn")?.addEventListener("click", () => {
+  document.getElementById("openApkPickupQrBtn")?.addEventListener("click", async () => {
+    const displayValue = await resolveApkDownloadUrl("99-pickup.apk");
     openQrModal({
       tokenId: "apk-pickup",
       title: "📦 99 픽업 (매장 픽업 전용) 앱 다운로드 QR",
       subtitle: "매장 직원 픽업 체크·입금확인 전용 Android 앱 (/pickup)",
       qrUrlOverride: `/api/hub/apk-qr?origin=${encodeURIComponent(publicOrigin)}&target=pickup`,
-      displayValue: `${publicOrigin}/download/99-pickup.apk`,
+      displayValue,
       isApk: true,
     });
   });
