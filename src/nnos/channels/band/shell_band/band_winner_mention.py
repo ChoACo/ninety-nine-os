@@ -746,6 +746,11 @@ def _ensure_comment_editor_visible(page: Any, scope: Any) -> Any:
 
 
 _MENTION_POPUP_CONTAINER_SELECTORS: tuple[str, ...] = (
+    ".mention_target_wrap._mentionTargetList",
+    "._mentionTargetList",
+    "ul._targetMentionUl",
+    ".lyAutoComplete._mentionListParent",
+    ".lyAutoComplete",
     ".mentions-autocomplete-list",
     "[role='listbox']",
     ".mentionLayer",
@@ -762,6 +767,10 @@ _MENTION_POPUP_CONTAINER_SELECTORS: tuple[str, ...] = (
 )
 
 _MENTION_POPUP_ITEM_SELECTORS: tuple[str, ...] = (
+    "ul._targetMentionUl li",
+    "._mentionTargetList li",
+    ".lyAutoComplete li",
+    "ul._targetMentionUl button, ul._targetMentionUl a",
     ".mentions-autocomplete-list li",
     ".mentions-autocomplete-list button",
     ".mentions-autocomplete-list a",
@@ -983,7 +992,7 @@ def _verify_mention_tag_inserted(
 
 
 def _type_mention_query(editor: Any, query: str, *, delay: int = 55) -> None:
-    """Type '@' first and then the member query so BAND autocomplete reliably triggers."""
+    """Type '@' + member query and emit a trusted Shift keyup for BAND's _use_keyup_event."""
     clean_query = str(query or "").strip().lstrip("@")
     try:
         editor.click()
@@ -995,6 +1004,12 @@ def _type_mention_query(editor: Any, query: str, *, delay: int = 55) -> None:
             editor.type(clean_query, delay=delay)
     except Exception:
         editor.fill(f"@{clean_query}")
+    # Playwright's insertText for Hangul/IME characters does not emit a trusted keyup event,
+    # which BAND's textarea._use_keyup_event requires to populate ul._targetMentionUl.
+    try:
+        editor.press("Shift")
+    except Exception:
+        pass
 
 
 def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:

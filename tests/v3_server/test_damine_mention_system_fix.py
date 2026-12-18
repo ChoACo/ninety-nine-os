@@ -235,6 +235,7 @@ def test_submit_mention_retries_and_posts_when_dom_verify_succeeds_on_second_try
     assert res.status == "POSTED"
     assert res.mention_selected is True
     assert submit_btn.clicked == 1
+    assert "Shift" in editor.pressed
     assert any("12" in chunk for chunk in editor.typed)
 
 
