@@ -50,7 +50,7 @@ import {
   refreshUnconfirmedIfActive,
   switchPickupSession,
   teardownConsolidatedSession,
-} from "./modules/sessions.js?v=331";
+} from "./modules/sessions.js?v=332";
 
 hooks.loadPickup = loadPickup;
 hooks.renderList = renderList;

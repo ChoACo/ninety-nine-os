@@ -213,7 +213,7 @@ export async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (unconfirmedHostEl) unconfirmedHostEl.style.display = "";
     if (!unconfirmedCtrl && unconfirmedHostEl) {
-      const mod = await import("/shared/unconfirmed_winner_view.js?v=331");
+      const mod = await import("/shared/unconfirmed_winner_view.js?v=332");
       unconfirmedCtrl = mod.createUnconfirmedWinnerView({
         container: unconfirmedHostEl,
         client,

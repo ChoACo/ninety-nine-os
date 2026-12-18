@@ -147,6 +147,33 @@ def check_damine_unconfirmed_and_maybe_reopen(
     }
 
 
+def is_damine_2105_priority_window(daemon: Any, now: Any | None = None) -> bool:
+    """Return True during 21:04~21:15 KST while Damine's 21:05 mention run is still pending."""
+    with daemon._lock:
+        runtime = daemon._runtimes.get("damine")
+    if runtime is None:
+        return False
+    current = now if now is not None else kst_now()
+    if current.hour != 21 or not (4 <= current.minute <= 15):
+        return False
+
+    today_key = current.date().isoformat()
+    from nnos.domain.enums import SchedulerTaskStatus
+    from nnos.ledger.checkpoint_repo import CheckpointRepository
+
+    try:
+        cp = CheckpointRepository(runtime.db).get_checkpoint("damine_winner_mention_2105")
+        if (
+            cp is not None
+            and cp.last_planned_for_date == today_key
+            and cp.status == SchedulerTaskStatus.SUCCEEDED
+        ):
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
     """Server-owned 21:05 KST automatic closing winner-mention scheduler for Damine."""
     with daemon._lock:
@@ -184,16 +211,25 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
         fatal_error = False
         summary: dict[str, Any] = {}
         started_iso = kst_now().isoformat(timespec="seconds")
+        logger.info("[damine-2105] starting auto winner mentions at %s", started_iso)
         try:
             summary = daemon.run_damine_auto_close_winner_mentions(
                 "damine",
                 dry_run=False,
                 max_posts=600,
                 max_posts_per_account=60,
-                max_tabs=4,
+                max_tabs=2,
                 use_uploader_urls=True,
             )
             completed_scan = True
+            logger.info(
+                "[damine-2105] scan finished: scanned=%s posted=%s skipped=%s review=%s failed=%s",
+                summary.get("scanned_today_posts"),
+                summary.get("posted"),
+                summary.get("skipped"),
+                summary.get("queued_review"),
+                summary.get("failed"),
+            )
             if int(summary.get("failed") or 0) > 0:
                 for item in summary.get("details") or ():
                     if str(item.get("status") or "") == "FAILED":
@@ -201,21 +237,33 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
                         post_uid = (
                             fail_url.rstrip("/").rsplit("/", 1)[-1] if fail_url else "unknown"
                         )
+                        orig_title = str(item.get("title") or "").strip()
+                        display_title = (
+                            orig_title
+                            if orig_title
+                            else f"[멘션 실패 재확인] {item.get('buyer_nickname') or ''}".strip()
+                        )
                         daemon._upsert_damine_review_item(
                             "damine",
                             {
                                 "review_id": f"{today_key}-fail-{post_uid}",
                                 "status": "PENDING",
                                 "post_url": fail_url,
-                                "title": f"[멘션 실패 재확인] {item.get('buyer_nickname') or ''}",
-                                "starting_price_krw": int(item.get("winning_price_krw") or 0),
+                                "title": display_title,
+                                "starting_price_krw": int(
+                                    item.get("starting_price_krw")
+                                    or item.get("winning_price_krw")
+                                    or 0
+                                ),
                                 "suggested_buyer": str(item.get("buyer_nickname") or ""),
                                 "suggested_price_krw": int(item.get("winning_price_krw") or 0),
                                 "review_reason": (
                                     f"자동 멘션 실패: {item.get('error') or '확인 필요'}"
                                 ),
-                                "candidates": [],
-                                "extracted_comments": [],
+                                "candidates": list(item.get("candidates") or []),
+                                "extracted_comments": list(
+                                    item.get("extracted_comments") or []
+                                ),
                                 "created_at": kst_now().isoformat(),
                             },
                         )
@@ -233,7 +281,7 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
             with daemon._lock:
                 daemon._damine_mention_thread = None
                 if fatal_error or not completed_scan:
-                    daemon._damine_mention_retry_after = time.monotonic() + 180.0
+                    daemon._damine_mention_retry_after = time.monotonic() + 60.0
                 else:
                     daemon._damine_mention_retry_after = 0.0
             finished_iso = kst_now().isoformat(timespec="seconds")

@@ -98,13 +98,27 @@ export function createUnconfirmedWinnerView({
           }),
         }
       );
+      if (res && res.ok === false) {
+        const failMsg =
+          res?.result?.error ||
+          res?.error ||
+          "낙찰 @멘션 등록에 실패했습니다. 밴드 게시글을 확인 후 다시 시도해 주세요.";
+        showToast?.(`등록 실패: ${failMsg}`, "error");
+        await load({ force: true });
+        return;
+      }
       if (res?.auto_reopen_triggered) {
         showToast?.(
           "마지막 미확인 낙찰자 처리 완료! 밴드 동기화 후 댓글이 자동 오픈됩니다.",
           "ok"
         );
       } else if (action === "post") {
-        showToast?.("낙찰 @멘션 등록 완료!", "ok");
+        const st = String(res?.result?.status || "");
+        if (st === "SKIPPED") {
+          showToast?.("이미 낙찰 댓글이 등록되어 있어 완료 처리했습니다.", "ok");
+        } else {
+          showToast?.("낙찰 @멘션 등록 완료!", "ok");
+        }
       } else {
         showToast?.("건너뛰기 처리 완료", "ok");
       }

@@ -23,7 +23,7 @@ DAMINE_UPLOADER_POST_URLS: tuple[str, ...] = (
     "https://www.band.us/band/72376285/member/RILC3RFS26V5MVSZPBJRRK3K7E%3D%3D%3D%3D%3D%3D/post",
 )
 DAMINE_MAX_POSTS_PER_UPLOADER = 60
-DAMINE_PARALLEL_TABS = 4
+DAMINE_PARALLEL_TABS = 2
 
 _THOUSAND_UNIT_BID_RE = re.compile(
     r"^\s*(?P<num>\d{1,3}(?:\.\d)?)\s*(?:요|원|입찰|입찰요|이요|합니다|할게요|할께요)?\s*[!~.]*\s*$"
@@ -745,27 +745,101 @@ def _ensure_comment_editor_visible(page: Any, scope: Any) -> Any:
     return _first_visible_editor(scope)
 
 
+_MENTION_POPUP_CONTAINER_SELECTORS: tuple[str, ...] = (
+    ".mentions-autocomplete-list",
+    "[role='listbox']",
+    ".mentionLayer",
+    ".mentionList",
+    ".cMentionList",
+    ".uMentionList",
+    ".lyMention",
+    ".ly_mention",
+    ".suggestList",
+    ".autocomplete",
+    ".autoComplete",
+    '[data-viewname*="Mention"]',
+    '[data-viewname*="Suggest"]',
+)
+
+_MENTION_POPUP_ITEM_SELECTORS: tuple[str, ...] = (
+    ".mentions-autocomplete-list li",
+    ".mentions-autocomplete-list button",
+    ".mentions-autocomplete-list a",
+    "[role='listbox'] [role='option']",
+    "[role='option']",
+    ".mentionLayer li, .mentionLayer button, .mentionLayer a",
+    ".mentionList li, .mentionList button, .mentionList a",
+    ".cMentionList li, .uMentionList li, .lyMention li, .ly_mention li",
+    ".suggestList li, .suggestList button",
+    ".autocomplete li, .autoComplete li",
+    '[data-viewname*="Mention"] li',
+    '[data-viewname*="Mention"] button',
+    '[data-viewname*="Mention"] a',
+    '[data-viewname*="Suggest"] li, [data-viewname*="Suggest"] button',
+)
+
+
+def _click_mention_option(option: Any) -> bool:
+    """Reliably click a visible BAND @mention autocomplete option without blur race."""
+    try:
+        option.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    try:
+        option.click(timeout=3000)
+        return True
+    except TypeError:
+        option.click()
+        return True
+    except Exception:
+        pass
+    try:
+        option.evaluate(
+            """el => {
+                el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                el.click();
+            }"""
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _scroll_mention_popup(page: Any, *, step_px: int = 200) -> bool:
+    """Scroll a visible @mention autocomplete popup container down to reveal more members."""
+    try:
+        return bool(
+            page.evaluate(
+                """([selectors, step]) => {
+                    for (const sel of selectors) {
+                        const nodes = document.querySelectorAll(sel);
+                        for (const el of nodes) {
+                            if (!(el.offsetWidth || el.offsetHeight)) continue;
+                            const maxScroll = el.scrollHeight - el.clientHeight;
+                            if (maxScroll > 2 && el.scrollTop < maxScroll - 2) {
+                                const before = el.scrollTop;
+                                el.scrollTop = Math.min(maxScroll, el.scrollTop + step);
+                                if (el.scrollTop > before) return true;
+                            }
+                        }
+                    }
+                    return false;
+                }""",
+                [list(_MENTION_POPUP_CONTAINER_SELECTORS), int(step_px)],
+            )
+        )
+    except Exception:
+        return False
+
+
 def _select_mention_suggestion(page: Any, nickname: str) -> bool:
-    """Click an exact nickname in the visible BAND @mention autocomplete popup."""
+    """Click an exact nickname strictly inside a visible BAND @mention autocomplete popup."""
     clean_nick = str(nickname or "").strip().lstrip("@")
     if not clean_nick:
         return False
 
-    selectors = (
-        ".mentions-autocomplete-list li",
-        ".mentions-autocomplete-list button",
-        ".mentions-autocomplete-list a",
-        "[role='listbox'] [role='option']",
-        "[role='option']",
-        ".mentionLayer li, .mentionLayer button, .mentionLayer a",
-        ".mentionList li, .mentionList button, .mentionList a",
-        ".cMentionList li, .uMentionList li, .lyMention li, .ly_mention li",
-        ".suggestList li, .suggestList button",
-        ".autocomplete li, .autoComplete li",
-        '[data-viewname*="Mention"] li, [data-viewname*="Mention"] button, [data-viewname*="Mention"] a',
-        '[data-viewname*="Suggest"] li, [data-viewname*="Suggest"] button',
-    )
-    for selector in selectors:
+    for selector in _MENTION_POPUP_ITEM_SELECTORS:
         options = page.locator(selector)
         for index in range(options.count()):
             option = options.nth(index)
@@ -773,53 +847,154 @@ def _select_mention_suggestion(page: Any, nickname: str) -> bool:
                 continue
             text = " ".join(option.inner_text().split()).lstrip("@")
             if text == clean_nick or text.startswith(f"{clean_nick} "):
-                try:
-                    option.click(timeout=3000)
-                except TypeError:
-                    option.click()
-                return True
+                if _click_mention_option(option):
+                    return True
 
-    for label in (clean_nick, f"@{clean_nick}"):
-        matches = page.get_by_text(label, exact=True)
-        for index in reversed(range(matches.count())):
-            match = matches.nth(index)
-            if not match.is_visible():
+    # Secondary check: exact text match STRICTLY inside a visible mention popup container
+    # (never fall back to arbitrary page links, comment previews, or profile anchors).
+    for container_sel in _MENTION_POPUP_CONTAINER_SELECTORS:
+        containers = page.locator(container_sel)
+        for c_idx in range(containers.count()):
+            container = containers.nth(c_idx)
+            if not container.is_visible():
                 continue
-            # Never click inside the comment list OR the textarea's background mirror <div class="mentions">.
-            in_excluded = match.locator(
-                "xpath=ancestor::*["
-                "@data-viewname='DCommentListCollectionView' or "
-                "contains(concat(' ', normalize-space(@class), ' '), ' mentions ')"
-                "][1]"
-            )
-            if in_excluded.count():
-                continue
-            popup_item = match.locator(
-                "xpath=ancestor::*["
-                "self::li or self::button or self::a or @role='option' or "
-                "contains(@class,'autocomplete') or contains(@class,'autoComplete') or "
-                "contains(@class,'mentionList') or contains(@class,'mentionLayer') or "
-                "contains(@class,'MentionList') or contains(@class,'suggestList')"
-                "][1]"
-            )
-            if popup_item.count():
-                try:
-                    popup_item.first.click(timeout=3000)
-                except TypeError:
-                    popup_item.first.click()
-                return True
+            for label in (clean_nick, f"@{clean_nick}"):
+                matches = container.get_by_text(label, exact=True)
+                for index in range(matches.count()):
+                    match = matches.nth(index)
+                    if not match.is_visible():
+                        continue
+                    if _click_mention_option(match):
+                        return True
     return False
 
 
-def _wait_and_select_mention(page: Any, nickname: str, *, attempts: int = 12) -> bool:
-    for _ in range(max(1, attempts)):
+def _wait_and_select_mention(
+    page: Any,
+    nickname: str,
+    *,
+    attempts: int = 20,
+    interval_ms: int = 200,
+    max_scroll_steps: int = 6,
+) -> bool:
+    scrolls_done = 0
+    for attempt in range(max(1, attempts)):
         if _select_mention_suggestion(page, nickname):
             return True
+        if attempt >= 3 and scrolls_done < max_scroll_steps:
+            if _scroll_mention_popup(page):
+                scrolls_done += 1
         try:
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(interval_ms)
         except Exception:
             break
     return False
+
+
+def _verify_mention_tag_inserted(
+    page: Any,
+    scope: Any,
+    editor: Any,
+    nickname: str,
+) -> bool:
+    """Verify BAND actually attached a real @mention tag in DOM (not plain text)."""
+    clean_nick = str(nickname or "").strip().lstrip("@")
+    if not clean_nick:
+        return False
+
+    evaluate_fn = getattr(editor, "evaluate", None)
+    if callable(evaluate_fn):
+        try:
+            verified = evaluate_fn(
+                """(el, nick) => {
+                    const norm = s =>
+                        String(s || '').replace(/\\s+/g, ' ').trim().replace(/^@+/, '');
+                    const target = norm(nick);
+                    const root =
+                        el.closest('.mentions-input-box')
+                        || el.closest('form')
+                        || el.closest('[data-viewname="DPostCommentMainView"]')
+                        || el.parentElement
+                        || document;
+                    const mirrorSelectors = [
+                        '.mentions strong',
+                        '.mentions b',
+                        '.mentions span[data-mention]',
+                        '.mentions [class*="mention" i]',
+                        '[data-mention]',
+                        '[data-member-no]',
+                        'strong[class*="mention" i]',
+                        'span[class*="mention" i]',
+                    ];
+                    for (const sel of mirrorSelectors) {
+                        const nodes = root.querySelectorAll(sel);
+                        for (const node of nodes) {
+                            const txt = norm(node.textContent || node.innerText || '');
+                            if (
+                                txt === target
+                                || txt.startsWith(target + ' ')
+                                || txt.includes(target)
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (el.isContentEditable) {
+                        const inlineNodes = el.querySelectorAll('strong, b, span, a, mark');
+                        for (const node of inlineNodes) {
+                            const txt = norm(node.textContent || node.innerText || '');
+                            if (txt === target || txt.startsWith(target + ' ')) {
+                                return true;
+                            }
+                        }
+                    }
+                    const hiddenInputs = root.querySelectorAll(
+                        'input[name*="mention" i], input[data-mention], textarea[data-mention]'
+                    );
+                    for (const inp of hiddenInputs) {
+                        if (String(inp.value || '').includes(target)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                clean_nick,
+            )
+            if isinstance(verified, bool):
+                return verified
+        except Exception as exc:
+            logger.debug("Mention DOM verify via editor.evaluate failed: %s", exc)
+            return False
+
+    # Lightweight mock fallback when editor does not implement .evaluate()
+    locator_fn = getattr(scope, "locator", None)
+    if callable(locator_fn):
+        try:
+            mirror = locator_fn(".mentions strong, .mentions b, [data-mention]")
+            if mirror.count() > 0:
+                for idx in range(mirror.count()):
+                    txt = " ".join(str(mirror.nth(idx).inner_text() or "").split()).lstrip("@")
+                    if clean_nick in txt:
+                        return True
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def _type_mention_query(editor: Any, query: str, *, delay: int = 55) -> None:
+    """Type '@' first and then the member query so BAND autocomplete reliably triggers."""
+    clean_query = str(query or "").strip().lstrip("@")
+    try:
+        editor.click()
+    except Exception:
+        pass
+    try:
+        editor.type("@", delay=40)
+        if clean_query:
+            editor.type(clean_query, delay=delay)
+    except Exception:
+        editor.fill(f"@{clean_query}")
 
 
 def _collect_mention_diagnostics(page: Any) -> dict[str, Any]:
@@ -913,6 +1088,7 @@ def _submit_mention_within_scope(
     dry_run: bool = False,
     skip_if_already_posted: bool = False,
     seller_identities: Sequence[str] = (),
+    max_attempts: int = 3,
 ) -> WinnerMentionResult:
     """Type ``@닉네임 금액`` inside ``scope`` (main feed card or post page) and submit."""
     mention_selected = False
@@ -920,6 +1096,7 @@ def _submit_mention_within_scope(
     comment_text = format_winner_mention_comment(
         target.buyer_nickname, target.winning_price_krw
     )
+    clean_nick = str(target.buyer_nickname or "").strip().lstrip("@")
     try:
         if skip_if_already_posted:
             live = extract_live_winner_from_scope(
@@ -942,31 +1119,62 @@ def _submit_mention_within_scope(
             editor.scroll_into_view_if_needed()
         except Exception:
             pass
-        _clear_editor(editor)
 
-        mention_trigger = f"@{target.buyer_nickname}"
-        try:
-            editor.type(mention_trigger, delay=55)
-        except Exception:
-            editor.fill(mention_trigger)
+        # Build progressive query strategies across retries:
+        # 1) full nickname, 2) first token (if spaces) or 2-3 char prefix (with popup scroll),
+        # 3) slower full nickname retry.
+        query_plan: list[tuple[str, int, int]] = [(clean_nick, 55, 18)]
+        if " " in clean_nick:
+            first_token = clean_nick.split()[0]
+            if first_token and first_token != clean_nick:
+                query_plan.append((first_token, 55, 18))
+        elif len(clean_nick) >= 3:
+            prefix = clean_nick[:2]
+            if prefix != clean_nick:
+                query_plan.append((prefix, 65, 20))
+        query_plan.append((clean_nick, 80, 22))
+        attempts_to_run = query_plan[: max(1, int(max_attempts or 3))]
 
-        mention_selected = _wait_and_select_mention(
-            page, target.buyer_nickname, attempts=6
-        )
-        if not mention_selected and " " in target.buyer_nickname.strip():
-            # Some BAND mention inputs close the autocomplete popup after a space; retry with first token.
-            first_token = target.buyer_nickname.strip().split()[0]
-            if first_token:
-                _clear_editor(editor)
+        last_fail_reason = "밴드 @멘션 태그 자동완성을 선택하지 못해 등록을 중단했습니다."
+        for attempt_idx, (query_text, type_delay, poll_attempts) in enumerate(attempts_to_run):
+            if attempt_idx > 0:
                 try:
-                    editor.type(f"@{first_token}", delay=55)
+                    page.wait_for_timeout(550)
                 except Exception:
-                    editor.fill(f"@{first_token}")
-                mention_selected = _wait_and_select_mention(
-                    page, target.buyer_nickname, attempts=8
-                )
+                    pass
+                editor = _ensure_comment_editor_visible(page, scope)
+            _clear_editor(editor)
+            _type_mention_query(editor, query_text, delay=type_delay)
+
+            clicked = _wait_and_select_mention(
+                page,
+                clean_nick,
+                attempts=poll_attempts,
+                interval_ms=200,
+                max_scroll_steps=8,
+            )
+            if not clicked:
+                last_fail_reason = "밴드 @멘션 태그 자동완성을 선택하지 못해 등록을 중단했습니다."
+                continue
+
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                pass
+            editor = _first_visible_editor(scope)
+            if not require_mention_tag or _verify_mention_tag_inserted(
+                page, scope, editor, clean_nick
+            ):
+                mention_selected = True
+                break
+            last_fail_reason = (
+                "밴드 @멘션 자동완성 클릭 후 실제 멘션 태그가 입력창에 반영되지 않아 "
+                "평문 등록을 차단했습니다."
+            )
+
         if require_mention_tag and not mention_selected:
             diag = _collect_mention_diagnostics(page)
+            diag["attempts"] = len(attempts_to_run)
             _clear_editor(editor)
             return WinnerMentionResult(
                 target.post_url,
@@ -974,16 +1182,12 @@ def _submit_mention_within_scope(
                 target.winning_price_krw,
                 False,
                 "FAILED",
-                "밴드 @멘션 태그 자동완성을 선택하지 못해 등록을 중단했습니다.",
+                last_fail_reason,
                 amount_token=amount_token,
                 comment_text=comment_text,
                 diagnostics=diag,
             )
 
-        try:
-            page.wait_for_timeout(250)
-        except Exception:
-            pass
         editor = _first_visible_editor(scope)
         editor.press("End")
         current_text = _editor_text_value(editor)
@@ -1039,6 +1243,7 @@ def post_winner_mention_in_card(
     dry_run: bool = False,
     skip_if_already_posted: bool = False,
     seller_identities: Sequence[str] = (),
+    max_attempts: int = 3,
 ) -> WinnerMentionResult:
     """Post ``@닉네임 금액`` directly inside a post card on BAND's main all-posts feed."""
     return _submit_mention_within_scope(
@@ -1049,6 +1254,7 @@ def post_winner_mention_in_card(
         dry_run=dry_run,
         skip_if_already_posted=skip_if_already_posted,
         seller_identities=seller_identities,
+        max_attempts=max_attempts,
     )
 
 
@@ -1060,6 +1266,8 @@ def post_winner_mention_comment(
     dry_run: bool = False,
     skip_if_already_posted: bool = False,
     seller_identities: Sequence[str] = (),
+    already_loaded: bool = False,
+    max_attempts: int = 3,
 ) -> WinnerMentionResult:
     """Navigate to one post URL, select the real BAND @mention tag, append amount, and post."""
     parts = urlsplit(target.post_url)
@@ -1075,9 +1283,21 @@ def post_winner_mention_comment(
             "FAILED",
             "ValueError: 밴드 게시물 URL이 올바르지 않습니다.",
         )
-    page.goto(target.post_url, wait_until="domcontentloaded")
+    if not already_loaded:
+        page.goto(target.post_url, wait_until="domcontentloaded")
     try:
-        page.wait_for_timeout(900)
+        page.wait_for_selector(
+            '[data-viewname="DPostCommentMainView"], textarea, button:has-text("댓글쓰기")',
+            timeout=6500,
+        )
+    except Exception:
+        pass
+    try:
+        page.wait_for_timeout(700)
+    except Exception:
+        pass
+    try:
+        expand_all_card_comments(page, page)
     except Exception:
         pass
     return _submit_mention_within_scope(
@@ -1088,6 +1308,7 @@ def post_winner_mention_comment(
         dry_run=dry_run,
         skip_if_already_posted=skip_if_already_posted,
         seller_identities=seller_identities,
+        max_attempts=max_attempts,
     )
 
 

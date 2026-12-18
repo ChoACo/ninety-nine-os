@@ -159,6 +159,7 @@ class HeadlessHubDaemon:
         self._started_at = time.monotonic()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._closing_watcher_thread: threading.Thread | None = None
         self._band_scan_jobs: dict[str, dict[str, Any]] = {}
         self._rotation_jobs: dict[str, dict[str, Any]] = {}
         self._bunjang_publish_jobs: dict[str, dict[str, Any]] = {}
@@ -421,12 +422,24 @@ class HeadlessHubDaemon:
             daemon=True,
         )
         self._thread.start()
+        self._closing_watcher_thread = threading.Thread(
+            target=self._run_closing_watcher_loop,
+            name="nnos-damine-closing-watcher",
+            daemon=True,
+        )
+        self._closing_watcher_thread.start()
 
     def stop(self, *, timeout_sec: float = 3.0) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_sec)
         self._thread = None
+        if (
+            self._closing_watcher_thread is not None
+            and self._closing_watcher_thread.is_alive()
+        ):
+            self._closing_watcher_thread.join(timeout=timeout_sec)
+        self._closing_watcher_thread = None
         with self._lock:
             runtimes = list(self._runtimes.values())
         for runtime in runtimes:
@@ -436,6 +449,24 @@ class HeadlessHubDaemon:
                     close_fn()
                 except Exception as exc:
                     logger.warning("Failed closing runtime transports on stop: %s", exc)
+
+    def _run_closing_watcher_loop(self) -> None:
+        """Independent lightweight 5s loop so 21:00 close / 21:05 mentions never block on gears."""
+        while not self._stop_event.is_set():
+            try:
+                self._maybe_run_damine_comment_permission()
+            except Exception as exc:
+                logger.warning(
+                    "Damine 21:00/22:00 permission watcher failed: %s", exc, exc_info=True
+                )
+            if not self._stop_event.is_set():
+                try:
+                    self._maybe_run_damine_2105_winner_mentions()
+                except Exception as exc:
+                    logger.warning(
+                        "Damine 21:05 winner mention watcher failed: %s", exc, exc_info=True
+                    )
+            self._stop_event.wait(5.0)
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -477,6 +508,10 @@ class HeadlessHubDaemon:
             self._stop_event.wait(self._tick_interval_sec)
 
     def tick_store_once(self, store_id: str) -> dict[str, Any] | None:
+        from nnos.hub.services.closing_service import is_damine_2105_priority_window
+
+        if is_damine_2105_priority_window(self):
+            return None
         with self._lock:
             engine = self._engines.get(store_id)
         if engine is None:
@@ -2713,7 +2748,18 @@ class HeadlessHubDaemon:
                 if explicit_url:
                     page.goto(explicit_url, wait_until="domcontentloaded")
                     try:
-                        page.wait_for_timeout(1000)
+                        page.wait_for_selector(
+                            '[data-viewname="DPostCommentMainView"], textarea, button:has-text("댓글쓰기")',
+                            timeout=6500,
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        page.wait_for_timeout(700)
+                    except Exception:
+                        pass
+                    try:
+                        expand_all_card_comments(page, page)
                     except Exception:
                         pass
                     if not nick or price <= 0:
@@ -2750,6 +2796,8 @@ class HeadlessHubDaemon:
                         dry_run=bool(dry_run),
                         skip_if_already_posted=bool(skip_if_already_posted),
                         seller_identities=seller_identities,
+                        already_loaded=True,
+                        max_attempts=3,
                     )
                 else:
                     # Always operate on BAND's main all-posts feed (not /my/post).
@@ -4445,7 +4493,10 @@ class HeadlessHubDaemon:
             raise ValueError("수동 확정 시 buyer_nickname과 winning_price_krw(>0)가 필요합니다.")
 
         post_url = str(target_item.get("post_url") or "").strip()
-        title_query = str(target_item.get("title") or "").strip()[:30]
+        raw_title = str(target_item.get("title") or "").strip()
+        if raw_title.startswith("[멘션 실패 재확인]"):
+            raw_title = raw_title[len("[멘션 실패 재확인]") :].strip()
+        title_query = raw_title[:30]
         res = self.test_damine_winner_mention(
             store_id,
             post_url=post_url,
@@ -4508,10 +4559,10 @@ class HeadlessHubDaemon:
         max_posts: int = 300,
         max_posts_per_account: int = 60,
         target_date: str = "",
-        max_tabs: int = 4,
+        max_tabs: int = 2,
         use_uploader_urls: bool = True,
     ) -> dict[str, Any]:
-        """Scan Damine uploader post URLs (up to 4 tabs in Account 1) and post @mentions."""
+        """Scan Damine uploader post URLs (up to 2 tabs in Account 1) and post @mentions."""
         import random
 
         from nnos.channels.band.shell_band.band_accounts import BandAccounts
@@ -4650,9 +4701,6 @@ class HeadlessHubDaemon:
                 raise RuntimeError("다미네 밴드 계정 1 전용 Chrome 연결을 확인하지 못했습니다.")
             browser = playwright.chromium.connect_over_cdp(state["endpoint"])
             ctx = browser.contexts[0]
-            from nnos.transports.chrome_guard import block_heavy_resources
-
-            block_heavy_resources(ctx)
             opened_tabs: list[Any] = []
             try:
                 pending_urls = list(feed_urls)
@@ -4973,27 +5021,33 @@ class HeadlessHubDaemon:
                                 buyer_nickname=str(live["buyer_nickname"]),
                                 winning_price_krw=int(live["winning_price_krw"]),
                             )
-                            if used_post_fallback and url:
-                                from nnos.channels.band.shell_band.band_winner_mention import (
-                                    post_winner_mention_comment,
-                                )
+                            from nnos.channels.band.shell_band.band_winner_mention import (
+                                post_winner_mention_comment,
+                            )
 
+                            def _post_via_fresh_post_page(
+                                mention_target: WinnerMentionTarget,
+                            ) -> Any:
                                 fb_post_page = ctx.new_page()
                                 try:
                                     fb_post_page.set_default_timeout(15_000)
-                                    res = post_winner_mention_comment(
+                                    return post_winner_mention_comment(
                                         fb_post_page,
-                                        target,
+                                        mention_target,
                                         require_mention_tag=True,
                                         dry_run=dry_run,
                                         skip_if_already_posted=True,
                                         seller_identities=seller_identities,
+                                        max_attempts=3,
                                     )
                                 finally:
                                     try:
                                         fb_post_page.close()
                                     except Exception:
                                         pass
+
+                            if used_post_fallback and url:
+                                res = _post_via_fresh_post_page(target)
                             else:
                                 res = post_winner_mention_in_card(
                                     page,
@@ -5003,7 +5057,16 @@ class HeadlessHubDaemon:
                                     dry_run=dry_run,
                                     skip_if_already_posted=True,
                                     seller_identities=seller_identities,
+                                    max_attempts=3,
                                 )
+                                if res.status == "FAILED" and url:
+                                    logger.info(
+                                        "[damine-2105] in-card mention failed (%s), "
+                                        "retrying on fresh post URL: %s",
+                                        res.error,
+                                        url,
+                                    )
+                                    res = _post_via_fresh_post_page(target)
                             if res.status in {"POSTED", "DRY_RUN"}:
                                 posted += 1
                                 slot["posted"] += 1
@@ -5016,11 +5079,19 @@ class HeadlessHubDaemon:
                             details.append(
                                 {
                                     "post_url": res.post_url,
+                                    "title": card_text[:100],
+                                    "starting_price_krw": start_price,
                                     "status": res.status,
                                     "buyer_nickname": res.buyer_nickname,
                                     "winning_price_krw": res.winning_price_krw,
                                     "comment_text": res.comment_text,
+                                    "mention_selected": res.mention_selected,
                                     "error": res.error,
+                                    "candidates": list(live.get("candidates") or []),
+                                    "extracted_comments": list(
+                                        live.get("extracted_comments") or []
+                                    ),
+                                    "diagnostics": dict(res.diagnostics or {}),
                                 }
                             )
                             if not dry_run:
@@ -5057,12 +5128,6 @@ class HeadlessHubDaemon:
 
                     active_slots = next_round
             finally:
-                try:
-                    from nnos.transports.chrome_guard import unblock_heavy_resources
-
-                    unblock_heavy_resources(ctx)
-                except Exception:
-                    pass
                 for tab in opened_tabs:
                     try:
                         tab.close()
@@ -5439,91 +5504,6 @@ class HeadlessHubDaemon:
         from nnos.hub.services.closing_service import maybe_run_damine_2105_winner_mentions
 
         return maybe_run_damine_2105_winner_mentions(self)
-        with self._lock:
-            runtime = self._runtimes.get("damine")
-            active_thread = self._damine_mention_thread
-            retry_after = self._damine_mention_retry_after
-        if runtime is None:
-            return False
-        if active_thread is not None and active_thread.is_alive():
-            return False
-        if time.monotonic() < retry_after:
-            return False
-
-        now = kst_now()
-        # Run between 21:05:00 and 21:55:00 KST (after 21:00 close, before 22:00 emergency reopen).
-        if now.hour != 21 or not (5 <= now.minute <= 55):
-            return False
-
-        today_key = now.date().isoformat()
-        from nnos.domain.enums import SchedulerTaskStatus
-        from nnos.ledger.checkpoint_repo import CheckpointRepository
-
-        try:
-            cp = CheckpointRepository(runtime.db).get_checkpoint("damine_winner_mention_2105")
-            if (
-                cp is not None
-                and cp.last_planned_for_date == today_key
-                and cp.status == SchedulerTaskStatus.SUCCEEDED
-            ):
-                return False
-        except Exception:
-            logger.warning("Failed checking 21:05 mention checkpoint", exc_info=True)
-
-        def _worker() -> None:
-            succeeded = False
-            summary: dict[str, Any] = {}
-            started_iso = kst_now().isoformat(timespec="seconds")
-            try:
-                summary = self.run_damine_auto_close_winner_mentions(
-                    "damine",
-                    dry_run=False,
-                    max_posts=600,
-                    max_posts_per_account=60,
-                    max_tabs=4,
-                    use_uploader_urls=True,
-                )
-                reopen_summary = self._check_damine_unconfirmed_and_maybe_reopen(
-                    "damine",
-                    trigger_sync=True,
-                    source="2105_auto",
-                )
-                summary["reopen_gate"] = reopen_summary
-                succeeded = bool(summary.get("ok"))
-            except Exception as exc:
-                logger.warning("Damine 21:05 auto winner mention failed: %s", exc, exc_info=True)
-                summary = {"error": f"{type(exc).__name__}: {exc}"}
-            finally:
-                with self._lock:
-                    self._damine_mention_thread = None
-                    if not succeeded:
-                        self._damine_mention_retry_after = time.monotonic() + 180.0
-                    else:
-                        self._damine_mention_retry_after = 0.0
-                if succeeded:
-                    finished_iso = kst_now().isoformat(timespec="seconds")
-                    try:
-                        CheckpointRepository(runtime.db).upsert_checkpoint(
-                            "damine_winner_mention_2105",
-                            status=SchedulerTaskStatus.SUCCEEDED,
-                            last_planned_for_date=today_key,
-                            last_started_at=started_iso,
-                            last_succeeded_at=finished_iso,
-                            detail=summary,
-                        )
-                    except Exception:
-                        logger.warning("Failed to record 21:05 mention checkpoint", exc_info=True)
-                self._event_bus.publish("damine_winner_mention_finished", "damine", summary)
-
-        thread = threading.Thread(
-            target=_worker,
-            name="hub-damine-2105-mentions",
-            daemon=True,
-        )
-        with self._lock:
-            self._damine_mention_thread = thread
-        thread.start()
-        return True
 
     def _maybe_run_damine_comment_permission(self) -> bool:
         """Server-owned Damine 21:00 close / 21:30 reopen Pre-Arm & Fire scheduler."""
