@@ -108,8 +108,11 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     assert 20_000 <= stale_95d_pad <= 30_000
 
     # Explicit override and schedule_date with zero interval must use exact start_time
+    from nnos.domain.entities import kst_now
+
     svc = CashflowService(db)
-    now = datetime(2026, 12, 18, 9, 0, tzinfo=KST)
+    now = kst_now().replace(hour=9, minute=0, second=0, microsecond=0)
+    target_sched_date = (now.date() + timedelta(days=7)).isoformat()
     res = svc.enqueue_band_channeling_reservations(
         [men_padding.sku_id, women_tee.sku_id],
         policy=CashflowPolicy(
@@ -117,7 +120,7 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
             band_start_hour_kst=11,
             band_start_minute_kst=20,
             band_interval_minutes=0,
-            band_schedule_date_kst="2026-12-25",
+            band_schedule_date_kst=target_sched_date,
             band_price_override_krw=13_000,
         ),
         now_kst=now,
@@ -127,8 +130,8 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     assert res["queued_count"] == 2
     assert [q["price_krw"] for q in res["queued"]] == [13_000, 13_000]
     assert [q["scheduled_for_kst"] for q in res["queued"]] == [
-        "2026-12-25T11:20:00+09:00",
-        "2026-12-25T11:20:00+09:00",
+        f"{target_sched_date}T11:20:00+09:00",
+        f"{target_sched_date}T11:20:00+09:00",
     ]
     assert skus.get_sku(men_padding.sku_id).band_list_price_krw == 13_000
     assert skus.get_sku(women_tee.sku_id).band_list_price_krw == 13_000
