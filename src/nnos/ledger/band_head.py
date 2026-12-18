@@ -252,7 +252,7 @@ def reconcile_live_reservations(
                 promoted_published += 1
 
             if "band_rotation_state" in tables and sku_id:
-                cooldown_until = (ref + timedelta(days=3)).isoformat(timespec="seconds")
+                cooldown_until = (ref + timedelta(days=7)).isoformat(timespec="seconds")
                 conn.execute(
                     """
                     UPDATE band_rotation_state

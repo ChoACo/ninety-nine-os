@@ -37,6 +37,58 @@ def ensure_windows_pagefile(
         return {"pagefile_ok": False, "pagefile_spec": spec, "error": str(exc)}
 
 
+def inspect_windows_boot_config(
+    reboot_time: str = "03:00",
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Read-only check of Windows AutoAdminLogon and daily reboot task without modifying OS."""
+    result: dict[str, Any] = {
+        "ok": False,
+        "platform": sys.platform,
+        "autologon_ok": False,
+        "daily_reboot_ok": False,
+        "daily_reboot_time": reboot_time,
+        "username": getpass.getuser(),
+        "appliance_mode": False,
+    }
+    if dry_run or sys.platform != "win32":
+        result["ok"] = True
+        result["autologon_ok"] = True
+        result["daily_reboot_ok"] = True
+        result["dry_run"] = True
+        return result
+
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "AutoAdminLogon")
+            result["autologon_ok"] = str(val).strip() == "1"
+    except Exception:
+        result["autologon_ok"] = False
+
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Query", "/TN", _DAILY_REBOOT_TASK_NAME],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        result["daily_reboot_ok"] = proc.returncode == 0
+    except Exception:
+        result["daily_reboot_ok"] = False
+
+    result["ok"] = bool(result["autologon_ok"] and result["daily_reboot_ok"])
+    return result
+
+
 def ensure_windows_autologon_and_daily_reboot(
     reboot_time: str = "03:00",
     *,
@@ -117,5 +169,12 @@ def ensure_windows_autologon_and_daily_reboot(
     result["pagefile_spec"] = str(pf.get("pagefile_spec", ""))
     if pf.get("error"):
         result["errors"].append(f"pagefile: {pf['error']}")
+    if not result["autologon_ok"] or not result["daily_reboot_ok"]:
+        inspected = inspect_windows_boot_config(reboot_time, dry_run=dry_run)
+        result["autologon_ok"] = bool(result["autologon_ok"] or inspected.get("autologon_ok"))
+        result["daily_reboot_ok"] = bool(
+            result["daily_reboot_ok"] or inspected.get("daily_reboot_ok")
+        )
+    result["appliance_mode"] = True
     result["ok"] = bool(result["autologon_ok"] and result["daily_reboot_ok"])
     return result

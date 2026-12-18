@@ -70,15 +70,17 @@ def _suggest_band_price(
     season_status: str = "SHOULDER",
     learned_pricer: BandLearnedPricer | None = None,
     policy: CashflowPolicy | None = None,
+    manual_override: bool = False,
 ) -> tuple[int, str]:
-    del learned_pricer, policy
+    del policy
     is_synced_copy = (
         band_list_price_krw >= 15_000
         and base_list_price_krw > 0
         and band_list_price_krw == base_list_price_krw
     )
-    if band_list_price_krw >= 1_000 and not is_synced_copy:
-        return int(band_list_price_krw), f"기존 지정가 {int(band_list_price_krw):,}원"
+    prev_band_price = 0 if is_synced_copy else max(0, int(band_list_price_krw or 0))
+    if manual_override and prev_band_price >= 1_000:
+        return prev_band_price, f"수동 시작가 (이번 회차) {prev_band_price:,}원"
     if sku is not None:
         return compute_band_ai_price_with_rationale(
             sku,
@@ -89,6 +91,8 @@ def _suggest_band_price(
             likes=likes,
             exposure_count=exposure_count,
             season_status=season_status,
+            prev_band_price_krw=prev_band_price,
+            learned_pricer=learned_pricer,
         )
     if current_price_krw <= 0:
         return 5_000, "일반 의류 기본가 5,000원"
@@ -391,12 +395,19 @@ def list_bunjang_rotation_candidates(
 
         raw_band_list_price = int(row["band_list_price_krw"] or 0)
         base_price_val = int(row["base_list_price_krw"] or 0)
+        try:
+            sku_attrs = json.loads(str(row["attributes_json"] or "{}") or "{}")
+            if not isinstance(sku_attrs, dict):
+                sku_attrs = {}
+        except Exception:
+            sku_attrs = {}
         is_synced_copy = (
             raw_band_list_price >= 15_000
             and base_price_val > 0
             and raw_band_list_price == base_price_val
         )
-        is_custom_band_price = raw_band_list_price >= 1_000 and not is_synced_copy
+        manual_override = bool(sku_attrs.get("band_price_manual_override") is True)
+        is_custom_band_price = manual_override and raw_band_list_price >= 1_000 and not is_synced_copy
 
         sku_obj = Sku(
             sku_id=sku_id,
@@ -424,6 +435,7 @@ def list_bunjang_rotation_candidates(
             season_status=season_status,
             learned_pricer=learned_pricer,
             policy=policy,
+            manual_override=manual_override,
         )
 
         ai_score, ai_reason = _score_band_recommendation(
@@ -544,6 +556,7 @@ def list_bunjang_rotation_candidates(
     }
     default_reserved = 0
     slot2_reserved = 0
+    reserved_ledger: list[dict[str, Any]] = []
     with db.read_connection() as conn:
         res_rows = conn.execute(
             """
@@ -562,6 +575,39 @@ def list_bunjang_rotation_candidates(
             else:
                 default_reserved += cnt_val
 
+        res_ledger_rows = conn.execute(
+            """
+            SELECT cl.sku_id,
+                   COALESCE(s.sku_code, cl.sku_id) AS sku_code,
+                   COALESCE(s.title, '') AS title,
+                   COALESCE(cl.account_id, 'default') AS account_id,
+                   COALESCE(cl.listed_price_krw, 0) AS listed_price_krw,
+                   COALESCE(json_extract(cl.channel_payload_json, '$.scheduled_for_kst'), '') AS scheduled_for_kst,
+                   COALESCE(cl.updated_at, '') AS updated_at
+            FROM channel_listings AS cl
+            LEFT JOIN skus AS s
+              ON s.sku_id = cl.sku_id
+            WHERE LOWER(cl.channel_code) = 'band'
+              AND cl.listing_status = 'RESERVED'
+            ORDER BY COALESCE(json_extract(cl.channel_payload_json, '$.scheduled_for_kst'), cl.updated_at) ASC;
+            """
+        ).fetchall()
+        for rlr in res_ledger_rows:
+            reserved_ledger.append(
+                {
+                    "sku_id": str(rlr["sku_id"] or ""),
+                    "sku_code": str(rlr["sku_code"] or ""),
+                    "title": str(rlr["title"] or ""),
+                    "account_id": str(rlr["account_id"] or "default"),
+                    "listed_price_krw": int(rlr["listed_price_krw"] or 0),
+                    "scheduled_for_kst": str(rlr["scheduled_for_kst"] or ""),
+                }
+            )
+
+    reserved_summary = {
+        "count": len(reserved_ledger),
+        "price_sum_krw": sum(int(item.get("listed_price_krw") or 0) for item in reserved_ledger),
+    }
     account_slots = {
         "default": {
             "used": default_reserved,
@@ -583,6 +629,8 @@ def list_bunjang_rotation_candidates(
         "returned_count": len(sliced),
         "tier_counts": tier_counts,
         "account_slots": account_slots,
+        "reserved_ledger": reserved_ledger,
+        "reserved_summary": reserved_summary,
         "defaults": {
             "schedule_date": now.date().isoformat(),
             "start_time": "10:00",
@@ -634,6 +682,7 @@ def update_skus_band_start_price(
                     """
                     UPDATE skus
                     SET band_list_price_krw = ?,
+                        attributes_json = json_set(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override', json('true')),
                         lock_version = lock_version + 1,
                         updated_at = ?
                     WHERE sku_id = ?
@@ -650,6 +699,7 @@ def update_skus_band_start_price(
                 f"""
                 UPDATE skus
                 SET band_list_price_krw = 0,
+                    attributes_json = json_remove(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override'),
                     lock_version = lock_version + 1,
                     updated_at = ?
                 WHERE sku_id IN ({placeholders})
@@ -665,6 +715,7 @@ def update_skus_band_start_price(
             f"""
             UPDATE skus
             SET band_list_price_krw = ?,
+                attributes_json = json_set(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override', json('true')),
                 lock_version = lock_version + 1,
                 updated_at = ?
             WHERE sku_id IN ({placeholders})

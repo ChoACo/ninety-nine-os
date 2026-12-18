@@ -428,7 +428,7 @@ class BandLedgerServiceMixin:
                 )
             from datetime import timedelta
 
-            eligible_iso = (service._now() + timedelta(days=3)).isoformat(
+            eligible_iso = (service._now() + timedelta(days=7)).isoformat(
                 timespec="seconds"
             )
             sold_attrs = dict(sku.attributes)
@@ -449,6 +449,23 @@ class BandLedgerServiceMixin:
                 attributes=sold_attrs,
             )
             marked.append(sku_id)
+            try:
+                from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
+
+                SaleOutcomeRepository(self.db).upsert_sale_outcome(
+                    sku_id=sku_id,
+                    channel_code=ChannelCode.BAND.value,
+                    initial_list_price_krw=int(sku.base_list_price_krw or confirmed_price or 0),
+                    final_sold_price_krw=int(confirmed_price or sku.band_list_price_krw or 0),
+                    sold_at=now_iso,
+                    source="MANUAL_CONFIRM",
+                    brand=sku.brand or "",
+                    category=sku.category or "",
+                    size=sku.size or "",
+                    gender_target=sku.gender_target.value if sku.gender_target else "",
+                )
+            except Exception as exc:
+                logger.debug("Ignored %s recording band sale outcome: %s", type(exc).__name__, exc)
             post_url = str(getattr(candidate, "post_url", "") or "")
             if post_url:
                 try:

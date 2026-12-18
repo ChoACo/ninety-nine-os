@@ -174,6 +174,8 @@ export function createHubClient(surface = "admin") {
         "bunjang_sold_detected",
         "band_posts_synced",
         "band_updated",
+        "rotation_start_price_updated",
+        "cache_warmed",
         "band_scan_progress",
         "band_scan_finished",
         "rotation_publish_progress",

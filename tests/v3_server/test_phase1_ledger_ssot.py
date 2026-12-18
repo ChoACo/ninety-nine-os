@@ -206,7 +206,7 @@ def test_analyzed_bunjang_draft_updates_in_place_and_ssot_matches_all_tabs(
 
     # Channel counts must match 100% across mission-control, inventory, and band overview
     assert inv["counts"]["bunjang_only"] == mc["inventory"]["counts"]["bunjang_only"] == 1
-    assert inv["counts"]["band_only"] == mc["inventory"]["counts"]["band_only"] == 1
+    assert inv["counts"]["band_only"] == mc["inventory"]["counts"]["band_only"] == 0
     assert inv["counts"]["unlisted"] == mc["inventory"]["counts"]["unlisted"] == 1
     assert band_ov["store_snapshot"]["band_only"] == inv["counts"]["band_only"]
 

@@ -1,9 +1,9 @@
 /**
  * Admin Command Center v3 — Unified Multi-Channel Inventory Matrix (Main PC OS parity).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=331";
+import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=340";
 
 let invSearchQuery = "";
 let invStateFilter = "ACTIVE";
@@ -40,10 +40,12 @@ function deriveChannelStatus(it) {
   }
   if (hasBand) {
     return {
-      key: "BAND_ONLY",
-      bunjangBadge: "미등록",
-      bandBadge: "노출중",
-      syncChip: `<span class="chip warn">밴드 단독</span>`,
+      key: "BOTH",
+      bunjangBadge: hasBunjang ? (it.bunjang_hidden ? "숨김" : "노출중") : "대조필요",
+      bandBadge: "연결됨",
+      syncChip: hasBunjang
+        ? `<span class="chip ok">번장+밴드 동시</span>`
+        : `<span class="chip warn">1:1 대조 필요</span>`,
     };
   }
   return {
@@ -79,7 +81,7 @@ export async function renderInventoryView(signal) {
   const channelAllCount = counts.channel_all ?? enriched.length;
   const bothCount = counts.both ?? enriched.filter((i) => i._ch.key === "BOTH").length;
   const bunjangOnlyCount = counts.bunjang_only ?? enriched.filter((i) => i._ch.key === "BUNJANG_ONLY").length;
-  const bandOnlyCount = counts.band_only ?? enriched.filter((i) => i._ch.key === "BAND_ONLY").length;
+  const unlinkedBandCount = counts.unlinked_band_posts ?? 0;
   const unlistedCount = counts.unlisted ?? enriched.filter((i) => i._ch.key === "UNLISTED").length;
 
   const rowsHtml = items.length
@@ -129,7 +131,7 @@ export async function renderInventoryView(signal) {
   host.innerHTML = `
     <div class="grid-kpi" style="margin-bottom:12px;">
       <div class="kpi-tile"><div class="kpi-label">v3 원장 전체 SKU</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">서버 PC 단일 원장 (SSOT)</div></div>
-      <div class="kpi-tile"><div class="kpi-label">판매중 (ACTIVE)</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">동시 ${bothCount} · 번장단독 ${bunjangOnlyCount} · 밴드단독 ${bandOnlyCount}</div></div>
+      <div class="kpi-tile"><div class="kpi-label">판매중 (ACTIVE)</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">동시 ${bothCount} · 번장게시 ${bunjangOnlyCount} · 미매칭 ${unlinkedBandCount}</div></div>
       <div class="kpi-tile"><div class="kpi-label">판매완료 (SOLD)</div><div class="kpi-val" style="color:var(--accent-emerald);">${counts.sold || 0}</div><div class="kpi-meta">당근 ${counts.karrot_sold || 0}건 포함</div></div>
     </div>
 
@@ -146,8 +148,7 @@ export async function renderInventoryView(signal) {
       <div class="filter-chips-row">
         <button type="button" class="filter-chip-btn ${invChannelFilter === "ALL" ? "active" : ""}" data-chfilter="ALL">전체 채널 (${channelAllCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "BOTH" ? "active" : ""}" data-chfilter="BOTH">번장+밴드 동시 (${bothCount})</button>
-        <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 단독 (${bunjangOnlyCount})</button>
-        <button type="button" class="filter-chip-btn ${invChannelFilter === "BAND_ONLY" ? "active" : ""}" data-chfilter="BAND_ONLY">밴드 단독 (${bandOnlyCount})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 게시중 (${bunjangOnlyCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "UNLISTED" ? "active" : ""}" data-chfilter="UNLISTED">대기(미발행) (${unlistedCount})</button>
       </div>
     </div>

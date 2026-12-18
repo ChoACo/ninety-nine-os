@@ -5,7 +5,7 @@
  * - 1-click manual '지금 댓글 오픈' button (Band permission -> 모든 멤버)
  */
 
-import { escapeHtml, formatKrw } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
 
 export function createUnconfirmedWinnerView({
   container,

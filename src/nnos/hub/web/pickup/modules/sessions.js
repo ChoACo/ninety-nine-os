@@ -1,9 +1,9 @@
 /**
  * Store Pickup Floor App v4.1 — Consolidated & Damine Unconfirmed session controllers.
  */
-import { escapeHtml } from "/shared/api.js?v=331";
+import { escapeHtml } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=331";
+import { client, hooks, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=340";
 
 let consolidatedCtrl = null;
 let consolidatedHostEl = null;
@@ -193,7 +193,7 @@ export async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (consolidatedHostEl) consolidatedHostEl.style.display = "";
     if (!consolidatedCtrl && consolidatedHostEl) {
-      const mod = await import("/shared/consolidated_view.js?v=331");
+      const mod = await import("/shared/consolidated_view.js?v=340");
       consolidatedCtrl = mod.createConsolidatedBuyerView({
         container: consolidatedHostEl,
         client,
@@ -213,7 +213,7 @@ export async function switchPickupSession(mode) {
     if (pill) pill.style.display = "none";
     if (unconfirmedHostEl) unconfirmedHostEl.style.display = "";
     if (!unconfirmedCtrl && unconfirmedHostEl) {
-      const mod = await import("/shared/unconfirmed_winner_view.js?v=332");
+      const mod = await import("/shared/unconfirmed_winner_view.js?v=340");
       unconfirmedCtrl = mod.createUnconfirmedWinnerView({
         container: unconfirmedHostEl,
         client,

@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from nnos.v3_server.cache import get_hub_cache
+from nnos.v3_server.job_queue import is_damine_lockout_window
 from nnos.v3_server.maintenance import cleanup_stale_chrome_processes
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_admin_token
@@ -17,6 +18,11 @@ router = APIRouter()
 
 @router.post("/api/hub/chrome/cleanup", dependencies=[Depends(verify_admin_token)])
 def pwa_chrome_cleanup(request: Request) -> dict[str, Any]:
+    if is_damine_lockout_window():
+        raise HTTPException(
+            status_code=423,
+            detail="다미네 9시/22시 마감 보호 구간에는 Chrome 정리를 차단합니다.",
+        )
     settings = request.app.state.settings
     roots = [cfg.data_dir for cfg in settings.stores.values()]
     res = cleanup_stale_chrome_processes(roots, dry_run=settings.dry_run)
@@ -93,6 +99,31 @@ def pwa_sessions_health(request: Request) -> dict[str, Any]:
             notify_on_logout=False,
         )
     )
+
+
+@router.post("/api/hub/sessions/watchdog", dependencies=[Depends(verify_admin_token)])
+def pwa_sessions_watchdog(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if is_damine_lockout_window():
+        raise HTTPException(
+            status_code=423,
+            detail="다미네 9시/22시 마감 보호 구간에는 세션 워치독을 차단합니다.",
+        )
+    d = require_daemon(request)
+    payload = body or {}
+    fn = getattr(d, "run_channel_session_watchdog", None) or getattr(
+        d, "check_all_channel_sessions", None
+    )
+    if not callable(fn):
+        raise HTTPException(status_code=501, detail="Session watchdog unavailable")
+    try:
+        res = dict(call_daemon(fn, notify_on_logout=bool(payload.get("notify_on_logout", True))))
+    except TypeError:
+        res = dict(call_daemon(fn))
+    get_hub_cache().invalidate("diag:")
+    return {"ok": True, **res}
 
 
 @router.get("/api/hub/remote-login/status", dependencies=[Depends(verify_admin_token)])

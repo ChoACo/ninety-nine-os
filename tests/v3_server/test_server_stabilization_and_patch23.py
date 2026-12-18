@@ -322,7 +322,7 @@ def test_patch23_cancel_sale_persistence_and_web_fixes(tmp_path: Path) -> None:
         # Verify pickup_actions.js imports formatKrw and exports cancelSale
         pa = client.get("/pickup/modules/pickup_actions.js")
         assert pa.status_code == 200
-        assert "import { escapeHtml, formatKrw }" in pa.text
+        assert "import { escapeHtml, formatKrw, photoOrigUrls }" in pa.text
         assert "export async function cancelSale" in pa.text
 
         # Verify rotation.js uses search= and system_ops.js passes subtitle:

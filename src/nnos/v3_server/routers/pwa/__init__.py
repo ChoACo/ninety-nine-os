@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from nnos.v3_server.routers.pwa import (
+    ai_learning,
     band,
     bunjang,
     consolidated,
@@ -28,5 +29,6 @@ router.include_router(rotation.router)
 router.include_router(bunjang.router)
 router.include_router(media.router)
 router.include_router(hub_ops.router)
+router.include_router(ai_learning.router)
 
 __all__ = ["router"]

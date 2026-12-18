@@ -119,7 +119,8 @@ def test_slow_read_apis_return_warming_and_refresh_in_background(monkeypatch) ->
                 event = events.get(timeout=0.1)
             except Exception:
                 continue
-            if event.event_type == "ledger_changed":
+            assert event.event_type != "ledger_changed"
+            if event.event_type == "cache_warmed":
                 completed.add(str(event.payload.get("action") or ""))
         assert {
             "band_overview_refreshed",
@@ -204,14 +205,12 @@ def test_sse_heartbeat_and_static_cache_headers(monkeypatch) -> None:
 
         versioned = client.get("/shared/api.js?v=208")
         assert versioned.status_code == 200
-        assert versioned.headers["cache-control"] == (
-            "public, max-age=86400, stale-while-revalidate=604800"
-        )
+        assert versioned.headers["cache-control"] == "public, max-age=0, must-revalidate"
+        assert "etag" in versioned.headers
         versioned_css = client.get("/shared/tokens.css?v=208")
         assert versioned_css.status_code == 200
-        assert versioned_css.headers["cache-control"] == (
-            "public, max-age=86400, stale-while-revalidate=604800"
-        )
+        assert versioned_css.headers["cache-control"] == "public, max-age=0, must-revalidate"
+        assert "etag" in versioned_css.headers
         icon = client.get("/icons/admin-192.png")
         assert icon.status_code == 200
         assert icon.headers["cache-control"].startswith("public, max-age=86400")

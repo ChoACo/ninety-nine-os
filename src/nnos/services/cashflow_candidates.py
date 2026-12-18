@@ -338,23 +338,13 @@ class CashflowCandidateMixin:
         )
         bunjang_listing = ChannelCode.BUNJANG.value in active_channels
         bunjang_pid = str(attributes.get("bunjang_pid") or "").strip()
-        declared_target = str(
-            attributes.get("cashflow_channel")
-            or attributes.get("channel_target")
-            or attributes.get("channel_mode")
-            or ""
-        ).strip().upper().replace("-", "_").replace(" ", "_")
-        band_only = bool(
-            attributes.get("band_only") is True
-            or declared_target in {"BAND", "BAND_ONLY", "밴드", "밴드만"}
-        )
         explicit_bunjang_eligible = attributes.get("bunjang_eligible")
         if bunjang_pid or bunjang_listing or not band_eligible:
             bunjang_eligible = True
         elif isinstance(explicit_bunjang_eligible, bool):
             bunjang_eligible = explicit_bunjang_eligible
         else:
-            bunjang_eligible = not band_only
+            bunjang_eligible = True
 
         if bunjang_eligible:
             recommended_bunjang, ai_price_rationale = _compute_ai_optimal_price_krw(
@@ -407,12 +397,13 @@ class CashflowCandidateMixin:
             and int(sku.base_list_price_krw or 0) == raw_band_price
         )
         existing_band_price = 0 if is_synced_base_copy else raw_band_price
+        manual_override = bool(attributes.get("band_price_manual_override") is True)
         if policy.band_price_override_krw and int(policy.band_price_override_krw) >= 1_000:
             recommended_band = int(policy.band_price_override_krw)
             band_rationale = f"사용자 지정가 · {recommended_band:,}원"
-        elif existing_band_price > 0:
+        elif manual_override and existing_band_price > 0:
             recommended_band = existing_band_price
-            band_rationale = f"기존 밴드 지정가 · {recommended_band:,}원"
+            band_rationale = f"수동 시작가 (이번 회차) · {recommended_band:,}원"
         elif band_eligible:
             from .cashflow_models import compute_band_ai_price_with_rationale
 
@@ -424,6 +415,7 @@ class CashflowCandidateMixin:
                 views=views,
                 likes=likes,
                 season_status=season_status,
+                prev_band_price_krw=existing_band_price,
             )
         else:
             recommended_band = None

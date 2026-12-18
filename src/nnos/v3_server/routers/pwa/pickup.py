@@ -63,7 +63,7 @@ def pwa_pickup_toggle(
 ) -> dict[str, Any]:
     require_store_access(store_id, principal)
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.toggle_pickup_mark,
             store_id,
@@ -72,6 +72,8 @@ def pwa_pickup_toggle(
             picked_up=body.picked_up,
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
 
 
 def _fallback_cancel_sale_in_db(
@@ -137,7 +139,7 @@ def pwa_pickup_cancel_sale(
             sku_id=body.sku_id,
             reason=body.reason,
         )
-        get_hub_cache().invalidate_store(store_id)
+        get_hub_cache().invalidate_store(store_id, hard=True)
         event_bus = getattr(request.app.state, "event_bus", None)
         if event_bus is not None and hasattr(event_bus, "publish"):
             try:

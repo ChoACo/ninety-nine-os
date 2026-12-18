@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from nnos.hub.auth_tokens import render_qr_svg
@@ -37,6 +37,20 @@ def create_sub_token(body: CreateTokenRequest, request: Request) -> dict[str, An
     return {"ok": True, "token": created}
 
 
+@router.post("/api/hub/token/rotate", dependencies=[Depends(verify_admin_token)])
+def rotate_master_token(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    reg = request.app.state.token_registry
+    new_tok = str((body or {}).get("new_token") or "").strip() or None
+    rotated = reg.rotate_master_token(new_tok)
+    bus = getattr(request.app.state, "event_bus", None)
+    if bus is not None and hasattr(bus, "publish"):
+        bus.publish("token_rotated", "system", {"kind": "master"})
+    return {"ok": True, "master": reg.master_info(), "token": rotated}
+
+
 @router.post("/api/hub/tokens/{token_id}/rotate", dependencies=[Depends(verify_admin_token)])
 def rotate_sub_token(token_id: str, request: Request) -> dict[str, Any]:
     reg = request.app.state.token_registry
@@ -58,11 +72,27 @@ def revoke_sub_token(token_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/hub/tokens/{token_id}/qr", dependencies=[Depends(verify_admin_token)])
-def get_token_qr(token_id: str, request: Request) -> Response:
+def get_token_qr(
+    token_id: str,
+    request: Request,
+    origin: str = Query(default=""),
+) -> Response:
     reg = request.app.state.token_registry
     try:
         info = reg.get_token_info(token_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    svg = render_qr_svg(str(info.get("token") or ""))
+    raw_tok = str(info.get("token") or "")
+    role = str(info.get("role") or "pickup").lower()
+    entry_path = "/admin" if role == "admin" else "/pickup"
+    raw_origin = origin.strip().rstrip("/")
+    base = (
+        raw_origin
+        if raw_origin and not any(h in raw_origin for h in ("127.0.0.1", "localhost"))
+        else "https://os.ninety-nine-vintage.store"
+    )
+    from urllib.parse import quote
+
+    qr_target = f"{base}{entry_path}?token={quote(raw_tok, safe='')}" if raw_tok else base
+    svg = render_qr_svg(qr_target)
     return Response(content=svg, media_type="image/svg+xml")

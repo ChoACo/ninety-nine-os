@@ -193,7 +193,11 @@ class TtlCache:
             f"live:{sid}",
             f"band:{sid}:",
             f"inventory:{sid}:",
+            f"rotation:{sid}:",
             f"pickup:{sid}:",
+            f"hub:ai:{sid}",
+            "hub:ai:all",
+            "hub:storage",
             "consolidated:",
             "diag:",
         )

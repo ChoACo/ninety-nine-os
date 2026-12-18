@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from typing import Any
 
-from fastapi import Header, HTTPException, Query, Request, Response, status
-from starlette.middleware.base import BaseHTTPMiddleware
+from fastapi import Header, HTTPException, Query, Request, status
 
 from nnos.hub.auth_tokens import AuthPrincipal
+
+_ACCESS_LOGGER = logging.getLogger("nnos.v3_server.access")
 
 
 class AuthRateLimiter:
@@ -88,27 +91,105 @@ class AuthRateLimiter:
                 self._failures.pop(ip, None)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Adds standard hardening headers and enforces max request body size."""
+class _PayloadTooLargeError(Exception):
+    """Raised when a streaming HTTP request body exceeds max_body_bytes."""
 
-    def __init__(self, app: object, *, max_body_bytes: int = 16 * 1024 * 1024) -> None:
-        super().__init__(app)  # type: ignore[arg-type]
-        self._max_body_bytes = max_body_bytes
 
-    async def dispatch(
-        self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        content_len = request.headers.get("content-length")
-        if content_len and content_len.isdigit() and int(content_len) > self._max_body_bytes:
-            return Response(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE, content="Payload too large"
-            )
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding hardening headers, body-size limits, and slow/5xx logging."""
 
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        return response
+    def __init__(self, app: Any, *, max_body_bytes: int = 16 * 1024 * 1024) -> None:
+        self.app = app
+        self._max_body_bytes = max(1024, int(max_body_bytes))
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Any],
+        send: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = scope.get("headers") or []
+        for k, v in headers:
+            if k.lower() == b"content-length":
+                raw_len = v.decode("latin-1").strip()
+                if raw_len.isdigit() and int(raw_len) > self._max_body_bytes:
+                    await self._send_413(send)
+                    return
+                break
+
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET")
+        is_stream = path in {"/api/events", "/api/v3/events"}
+        started = time.monotonic()
+        received_bytes = 0
+        response_started = False
+        status_code = 200
+
+        async def guarded_receive() -> dict[str, Any]:
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                received_bytes += len(body)
+                if received_bytes > self._max_body_bytes:
+                    raise _PayloadTooLargeError()
+            return message
+
+        async def wrapped_send(message: dict[str, Any]) -> None:
+            nonlocal response_started, status_code
+            if message.get("type") == "http.response.start":
+                response_started = True
+                status_code = int(message.get("status") or 200)
+                raw_headers = list(message.get("headers") or [])
+                existing_names = {h[0].lower() for h in raw_headers}
+                defaults = (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"SAMEORIGIN"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                )
+                for h_name, h_val in defaults:
+                    if h_name not in existing_names:
+                        raw_headers.append((h_name, h_val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, wrapped_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                await self._send_413(send)
+            return
+        finally:
+            if not is_stream:
+                elapsed = time.monotonic() - started
+                if status_code >= 500 or elapsed >= 1.0:
+                    _ACCESS_LOGGER.warning(
+                        "%s %s -> %d (%.2fs)",
+                        method,
+                        path,
+                        status_code,
+                        elapsed,
+                    )
+
+    @staticmethod
+    async def _send_413(send: Callable[[dict[str, Any]], Any]) -> None:
+        body = b"Payload too large"
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status.HTTP_413_CONTENT_TOO_LARGE,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"x-content-type-options", b"nosniff"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
 
 def _extract_token(authorization: str | None, query_token: str | None) -> str:

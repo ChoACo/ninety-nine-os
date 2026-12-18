@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Rotation scheduled publisher tab (High-End AI + Custom Start Price).
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
-import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=331";
-import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=331";
+import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=340";
+import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=340";
 
 let rotSortBy = "tier";
 let rotIncludeUnlistedBunjang = true;
@@ -234,6 +234,11 @@ export async function renderRotationView(signal) {
     default: { used: 0, limit: 30, remaining: 30 },
     slot2: { used: 0, limit: 30, remaining: 30 },
   };
+  const reservedLedger = Array.isArray(data.reserved_ledger) ? data.reserved_ledger : [];
+  const reservedSummary = data.reserved_summary || {
+    count: reservedLedger.length,
+    price_sum_krw: reservedLedger.reduce((acc, r) => acc + Number(r.listed_price_krw || 0), 0),
+  };
   const selectedSum = items
     .filter((c) => state.rotSelected.has(c.sku_id))
     .reduce((acc, c) => acc + Number(c.suggested_band_price_krw || 0), 0);
@@ -275,8 +280,30 @@ export async function renderRotationView(signal) {
 
     <div class="grid-kpi" style="margin-bottom:12px;">
       <div class="kpi-tile"><div class="kpi-label">밴드 대상 풀</div><div class="kpi-val">${rawItems.length}건</div><div class="kpi-meta">5~7일+ 진입 · 기존노출 포함</div></div>
-      <div class="kpi-tile"><div class="kpi-label">이번 회차 예약 예정</div><div class="kpi-val" style="color:var(--accent-blue);">${state.rotSelected.size}건</div><div class="kpi-meta">시작가 합계 ${formatKrw(selectedSum)}</div></div>
+      <div class="kpi-tile"><div class="kpi-label">이번 회차 예약 예정</div><div id="rotPlannedCountVal" class="kpi-val" style="color:var(--accent-blue);">${state.rotSelected.size}건</div><div id="rotPlannedSumMeta" class="kpi-meta">시작가 합계 ${formatKrw(selectedSum)}</div></div>
       <div class="kpi-tile"><div class="kpi-label">계정 예약 슬롯 잔여</div><div class="kpi-val" style="color:var(--accent-emerald);font-size:16px;">계정1 ${acctSlots.default?.used ?? 0}/30 · 계정2 ${acctSlots.slot2?.used ?? 0}/30</div><div class="kpi-meta">잔여 ${acctSlots.default?.remaining ?? 30} + ${acctSlots.slot2?.remaining ?? 30}건</div></div>
+    </div>
+
+    <div id="rotReservedLedgerCard" class="card" style="margin-bottom:12px;padding:10px 12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13px;">📋 예약예정 원장 (${reservedSummary.count}건 · 시작가 합계 ${formatKrw(reservedSummary.price_sum_krw)})</strong>
+        <span style="font-size:11px;color:rgb(var(--theme-muted));">DB RESERVED 실원장 기준</span>
+      </div>
+      ${
+        reservedLedger.length > 0
+          ? `<div style="margin-top:8px;max-height:150px;overflow-y:auto;display:grid;gap:4px;font-size:12px;">
+              ${reservedLedger
+                .map(
+                  (r) =>
+                    `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:6px;background:rgba(148,163,184,0.08);">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${escapeHtml(r.sku_code || r.sku_id)}</strong> · ${escapeHtml(r.title || "")}</span>
+                      <span style="white-space:nowrap;font-family:var(--font-mono);color:var(--accent-emerald);">${escapeHtml(r.account_id === "slot2" ? "계정2" : "계정1")} · ${formatKrw(r.listed_price_krw)}${r.scheduled_for_kst ? ` · ${escapeHtml(String(r.scheduled_for_kst).slice(5, 16))}` : ""}</span>
+                    </div>`,
+                )
+                .join("")}
+            </div>`
+          : `<div style="margin-top:6px;font-size:12px;color:rgb(var(--theme-muted));">현재 예약 대기 중인 밴드 원장이 없습니다.</div>`
+      }
     </div>
 
     <div class="card" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
@@ -440,6 +467,18 @@ export async function renderRotationView(signal) {
 
   const syncRotSelUi = () => {
     const count = state.rotSelected.size;
+    const batchOverride = Number(rotScheduleState.startPrice || 0);
+    const liveSelectedSum = items
+      .filter((c) => state.rotSelected.has(c.sku_id))
+      .reduce(
+        (acc, c) =>
+          acc + (batchOverride >= 1000 ? batchOverride : Number(c.suggested_band_price_krw || 0)),
+        0,
+      );
+    const plannedCntEl = document.getElementById("rotPlannedCountVal");
+    if (plannedCntEl) plannedCntEl.textContent = `${count}건`;
+    const plannedSumEl = document.getElementById("rotPlannedSumMeta");
+    if (plannedSumEl) plannedSumEl.textContent = `시작가 합계 ${formatKrw(liveSelectedSum)}`;
     const btn = document.getElementById("rotPublishBtn");
     if (btn) btn.disabled = count === 0;
     const bulkBtn = document.getElementById("rotBulkPriceBtn");

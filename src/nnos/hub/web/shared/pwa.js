@@ -4,7 +4,7 @@ import { popOverlay, pushOverlay } from "/shared/backnav.js";
  * Modeled on ninety-nine-vintage MobilePwaProvider + NotificationExperienceProvider.
  */
 
-import { escapeHtml } from "/shared/api.js?v=331";
+import { escapeHtml } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
 
 function urlBase64ToUint8Array(base64String) {

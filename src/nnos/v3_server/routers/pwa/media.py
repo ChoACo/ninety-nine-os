@@ -54,14 +54,8 @@ def pwa_media_proxy(
     )
 
 
-@router.post(
-    "/api/stores/{store_id}/sync/media-check",
-    dependencies=[Depends(verify_any_token)],
-)
-@router.get(
-    "/api/stores/{store_id}/sync/media-check",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.post("/api/stores/{store_id}/sync/media-check")
+@router.get("/api/stores/{store_id}/sync/media-check")
 def pwa_sync_media_check(
     store_id: str,
     request: Request,
@@ -69,8 +63,10 @@ def pwa_sync_media_check(
     filenames_query: Annotated[list[str] | None, Query(alias="filenames")] = None,
     files_query: Annotated[list[str] | None, Query(alias="files")] = None,
     filename_query: Annotated[str | None, Query(alias="filename")] = None,
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
     """Check media presence; missing files are a normal 200 result, not an HTTP error."""
+    require_store_access(store_id, principal)
     payload = body or {}
     raw_names = payload.get(
         "filenames",

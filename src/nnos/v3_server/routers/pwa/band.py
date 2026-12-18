@@ -192,6 +192,38 @@ def pwa_winner_batch(
 
 
 @router.post(
+    "/api/stores/{store_id}/band/winner-mention/test",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_winner_test(
+    store_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    raw_price = body.get("winning_price_krw")
+    price_val = (
+        int(raw_price) if raw_price is not None and str(raw_price).strip() != "" else None
+    )
+    fn = getattr(d, "test_damine_winner_mention", None)
+    if callable(fn):
+        res = dict(
+            call_daemon(
+                fn,
+                store_id,
+                post_url=str(body.get("post_url") or ""),
+                buyer_nickname=str(body.get("buyer_nickname") or ""),
+                winning_price_krw=price_val,
+                dry_run=bool(body.get("dry_run", True)),
+                account_id=str(body.get("account_id") or "default"),
+            )
+        )
+        get_hub_cache().invalidate_store(store_id, hard=True)
+        return res
+    return {"ok": False, "error": "test_damine_winner_mention unavailable"}
+
+
+@router.post(
     "/api/stores/{store_id}/band/unconfirmed/{band_pid}/resolve",
     dependencies=[Depends(verify_admin_token)],
 )
@@ -202,7 +234,7 @@ def pwa_band_unconfirmed_resolve(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.resolve_unconfirmed_band_post,
             store_id,
@@ -212,3 +244,5 @@ def pwa_band_unconfirmed_resolve(
             sold_price_krw=body.get("sold_price_krw"),
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res

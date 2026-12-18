@@ -184,7 +184,7 @@ def get_diagnostics(
         store_ids = list(stores) or ["system"]
         for store_id in store_ids:
             request.app.state.event_bus.publish(
-                "ledger_changed",
+                "cache_warmed",
                 store_id,
                 {
                     "store_id": store_id,
@@ -193,7 +193,7 @@ def get_diagnostics(
                 },
             )
 
-    return get_hub_cache().get_or_set_swr_async(
+    res = get_hub_cache().get_or_set_swr_async(
         "diag:hub",
         5.0,
         30.0,
@@ -202,3 +202,15 @@ def get_diagnostics(
         force_refresh=refresh,
         on_refresh=_publish_refresh,
     )
+    if isinstance(res, dict) and res.get("status") != "warming":
+        started_at = float(getattr(request.app.state, "started_at", time.monotonic()))
+        res = dict(res)
+        res["uptime_sec"] = round(max(0.0, time.monotonic() - started_at), 1)
+        res["sse_clients"] = int(getattr(request.app.state.event_bus, "subscriber_count", 0))
+        notifs = getattr(request.app.state, "notifications", None)
+        if notifs is not None and hasattr(notifs, "unread_count"):
+            res["unread_notifications"] = notifs.unread_count()
+        bridge = getattr(request.app.state, "daemon_bridge", None)
+        if bridge is not None and hasattr(bridge, "status_snapshot"):
+            res["daemon"] = bridge.status_snapshot()
+    return res

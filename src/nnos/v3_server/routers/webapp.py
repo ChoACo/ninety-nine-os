@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 from pathlib import Path
 
@@ -57,7 +58,12 @@ def _load_nested_web_asset(path: str) -> tuple[bytes, str] | None:
     return candidate.read_bytes(), content_type
 
 
-def _serve_asset(path: str, *, versioned: bool = False) -> Response:
+def _serve_asset(
+    path: str,
+    *,
+    request: Request | None = None,
+    versioned: bool = False,
+) -> Response:
     loaded = load_web_asset(path)
     if loaded is None:
         loaded = _load_nested_web_asset(path)
@@ -65,18 +71,29 @@ def _serve_asset(path: str, *, versioned: bool = False) -> Response:
         raise HTTPException(status_code=404, detail=f"Asset not found: {path}")
     data, content_type = loaded
     ext = Path(path.split("?", 1)[0]).suffix.lower()
-    if content_type.startswith("text/html"):
+    etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+    if path == "/sw.js" or content_type.startswith("text/html"):
         cache_control = "no-cache"
     elif path.startswith("/icons/") or content_type.startswith(("image/", "font/")):
         cache_control = "public, max-age=86400, stale-while-revalidate=604800"
-    elif versioned and ext in {".js", ".mjs", ".css"}:
-        cache_control = "public, max-age=86400, stale-while-revalidate=604800"
+    elif ext in {".js", ".mjs", ".css"}:
+        cache_control = "public, max-age=0, must-revalidate"
     else:
         cache_control = "no-cache"
+    del versioned
+    if request is not None:
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm:
+            candidates = [part.strip().removeprefix("W/").strip() for part in inm.split(",")]
+            if etag in candidates or "*" in candidates:
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": cache_control},
+                )
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Cache-Control": cache_control},
+        headers={"Cache-Control": cache_control, "ETag": etag},
     )
 
 
@@ -172,7 +189,11 @@ def web_admin(request: Request, subpath: str = "") -> Response:
     route = f"/admin/{subpath}" if subpath else "/admin"
     if _is_legacy_lan_html_request(request, route):
         return _legacy_lan_handoff_response()
-    return _serve_asset(route, versioned=bool(request and request.query_params.get("v")))
+    return _serve_asset(
+        route,
+        request=request,
+        versioned=bool(request and request.query_params.get("v")),
+    )
 
 
 @router.get("/pickup")
@@ -181,19 +202,25 @@ def web_pickup(request: Request, subpath: str = "") -> Response:
     route = f"/pickup/{subpath}" if subpath else "/pickup"
     if _is_legacy_lan_html_request(request, route):
         return _legacy_lan_handoff_response()
-    return _serve_asset(route, versioned=bool(request and request.query_params.get("v")))
+    return _serve_asset(
+        route,
+        request=request,
+        versioned=bool(request and request.query_params.get("v")),
+    )
 
 
 @router.get("/shared/{subpath:path}")
 def web_shared(subpath: str, request: Request) -> Response:
     return _serve_asset(
-        f"/shared/{subpath}", versioned=bool(request.query_params.get("v"))
+        f"/shared/{subpath}",
+        request=request,
+        versioned=bool(request.query_params.get("v")),
     )
 
 
 @router.get("/icons/{subpath:path}")
-def web_icons(subpath: str) -> Response:
-    return _serve_asset(f"/icons/{subpath}")
+def web_icons(subpath: str, request: Request) -> Response:
+    return _serve_asset(f"/icons/{subpath}", request=request)
 
 
 @router.get("/sw.js")

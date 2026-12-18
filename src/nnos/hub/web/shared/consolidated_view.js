@@ -7,7 +7,7 @@
  * - Responsive across compact phones, Galaxy Fold (cover / unfolded portrait & landscape), tablets, and desktop.
  */
 
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
 
 const KO_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
@@ -877,6 +877,10 @@ export function createConsolidatedBuyerView({ container, client, lightbox, showT
             </div>
             <div class="cv-photo-foot">
               <div class="cv-mini-title" title="${escapeHtml(it.title || "")}">${escapeHtml(it.title || "(상품명 없음)")}</div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 4px;font-size:10px;">
+                ${it.sku_code ? `<span style="padding:1px 5px;border-radius:999px;background:rgba(148,163,184,0.14);color:#cbd5e1;">🔗 ${escapeHtml(it.sku_code)}</span>` : `<span style="padding:1px 5px;border-radius:999px;background:rgba(245,158,11,0.16);color:#fbbf24;">⚠ 1:1 미매칭</span>`}
+                ${it.bunjang_pid ? `<span style="padding:1px 5px;border-radius:999px;background:${it.bunjang_hidden ? "rgba(52,211,153,0.14);color:#34d399" : "rgba(245,158,11,0.16);color:#fbbf24"};">${it.bunjang_hidden ? "🙈 숨김완료" : "⚡ 번장노출중"}</span>` : ""}
+              </div>
               ${actionBtn}
             </div>
           </article>

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from nnos.hub.auth_tokens import AuthPrincipal
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon, serve_media
 from nnos.v3_server.security import require_consolidated_access, verify_any_token
 
@@ -42,7 +43,7 @@ def pwa_consolidated_toggle(
 ) -> dict[str, Any]:
     require_consolidated_access(principal)
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.toggle_consolidated_pickup,
             source_store=body.source_store,
@@ -50,12 +51,11 @@ def pwa_consolidated_toggle(
             picked_up=body.picked_up,
         )
     )
+    get_hub_cache().invalidate_store(body.source_store, hard=True)
+    return res
 
 
-@router.get(
-    "/api/consolidated/media/{store_id}/{kind}/{entity_id}/{idx}",
-    dependencies=[Depends(verify_any_token)],
-)
+@router.get("/api/consolidated/media/{store_id}/{kind}/{entity_id}/{idx}")
 def pwa_consolidated_media(
     store_id: str,
     kind: str,
@@ -63,7 +63,9 @@ def pwa_consolidated_media(
     idx: int,
     request: Request,
     size: str = Query(default="thumb"),
+    principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> Response:
+    require_consolidated_access(principal)
     return serve_media(
         require_daemon(request),
         store_id=store_id,

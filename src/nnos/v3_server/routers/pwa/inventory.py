@@ -29,7 +29,7 @@ def pwa_sales_confirm(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.confirm_remote_sale,
             store_id,
@@ -39,6 +39,8 @@ def pwa_sales_confirm(
             hide_bunjang=bool(body.get("hide_bunjang", True)),
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
 
 
 @router.get("/api/stores/{store_id}/inventory", dependencies=[Depends(verify_admin_token)])
@@ -107,9 +109,35 @@ def pwa_edit_sku(
     params.extend([now_iso, sku_id])
 
     def _apply(conn: Any) -> dict[str, Any]:
+        import json
+
+        cur_row = conn.execute(
+            "SELECT attributes_json FROM skus WHERE sku_id = ?;",
+            (sku_id,),
+        ).fetchone()
+        if cur_row is None:
+            raise KeyError(f"SKU not found: {sku_id}")
+        try:
+            attrs = json.loads(str(cur_row["attributes_json"] or "{}"))
+            if not isinstance(attrs, dict):
+                attrs = {}
+        except Exception:
+            attrs = {}
+        dirty_fields = list(attrs.get("bunjang_dirty_fields") or [])
+        for field_flag, val in (
+            ("title", body.title),
+            ("brand", body.brand),
+            ("size", body.size),
+            ("price", body.base_list_price_krw),
+        ):
+            if val is not None and field_flag not in dirty_fields:
+                dirty_fields.append(field_flag)
+        attrs["bunjang_sync_dirty"] = True
+        attrs["bunjang_dirty_fields"] = dirty_fields
+
         cur = conn.execute(
-            f"UPDATE skus SET {', '.join(updates)} WHERE sku_id = ?;",
-            params,
+            f"UPDATE skus SET {', '.join(updates)}, attributes_json = ? WHERE sku_id = ?;",
+            [*params[:-1], json.dumps(attrs, ensure_ascii=False), params[-1]],
         )
         if int(cur.rowcount or 0) == 0:
             raise KeyError(f"SKU not found: {sku_id}")
@@ -125,7 +153,20 @@ def pwa_edit_sku(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    get_hub_cache().invalidate_store(store_id)
+    bridge = getattr(request.app.state, "daemon_bridge", None)
+    daemon = getattr(bridge, "daemon", None) if bridge is not None else None
+    runtime = getattr(daemon, "_runtimes", {}).get(store_id) if daemon is not None else None
+    if runtime is not None and getattr(runtime, "db", None) is not None:
+        try:
+            from nnos.services.core_sync_orchestrator import CoreSyncOrchestrator
+
+            CoreSyncOrchestrator(runtime.db, store_profile_id=store_id).propagate_os_sku_to_band(
+                sku_id
+            )
+        except Exception:
+            pass
+
+    get_hub_cache().invalidate_store(store_id, hard=True)
     bus = getattr(request.app.state, "event_bus", None)
     if bus is not None and hasattr(bus, "publish"):
         bus.publish(

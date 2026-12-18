@@ -4,13 +4,46 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Body, Depends, Request
 
 from nnos.hub.auth_tokens import AuthPrincipal
 from nnos.v3_server import __version__
-from nnos.v3_server.security import _TRUSTED_PROXY_HOSTS, verify_any_token
+from nnos.v3_server.security import (
+    _TRUSTED_PROXY_HOSTS,
+    verify_admin_token,
+    verify_any_token,
+)
 
 router = APIRouter(tags=["legacy-compat"])
+
+_DEFAULT_LAN_IPS = ("112.150.97.68", "192.168.219.107", "192.168.219.103", "192.168.219.105")
+
+
+def _allowlist_file(request: Request) -> Any:
+    from pathlib import Path
+
+    app = getattr(request, "app", None)
+    app_state = getattr(app, "state", None)
+    settings = getattr(app_state, "settings", None)
+    state_dir = getattr(settings, "state_dir", None) if settings is not None else None
+    return (Path(state_dir) if state_dir is not None else Path("logs")) / "web_ip_allowlist.json"
+
+
+def _load_persisted_ips(request: Request) -> list[str]:
+    import json
+
+    p = _allowlist_file(request)
+    if not p.is_file():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x or "").strip()]
+        if isinstance(raw, dict) and isinstance(raw.get("ips"), list):
+            return [str(x).strip() for x in raw["ips"] if str(x or "").strip()]
+    except Exception:
+        pass
+    return []
 
 
 def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
@@ -29,10 +62,11 @@ def _is_local_or_allowed_ip(request: Request) -> tuple[bool, str]:
     client_ip = cf_ip or xff or raw_host
 
     allow_env = os.getenv("NNOS_WEB_ALLOWED_IPS", "")
-    lan_ips = {"112.150.97.68", "192.168.219.107", "192.168.219.103", "192.168.219.105"}
-    extra_ips = lan_ips | {
-        x.strip() for x in allow_env.split(",") if x.strip()
-    }
+    extra_ips = (
+        set(_DEFAULT_LAN_IPS)
+        | set(_load_persisted_ips(request))
+        | {x.strip() for x in allow_env.split(",") if x.strip()}
+    )
     if client_ip and client_ip in extra_ips:
         return True, client_ip
 
@@ -113,3 +147,30 @@ def compat_whoami(
         }
     pub = principal.to_public_dict(available_stores=store_ids)
     return {"ok": True, "auth_required": True, **pub}
+
+
+@router.get("/api/hub/web-ip-allowlist", dependencies=[Depends(verify_admin_token)])
+def get_web_ip_allowlist(request: Request) -> dict[str, Any]:
+    persisted = _load_persisted_ips(request)
+    return {
+        "ok": True,
+        "ips": persisted,
+        "default_lan_ips": list(_DEFAULT_LAN_IPS),
+    }
+
+
+@router.post("/api/hub/web-ip-allowlist", dependencies=[Depends(verify_admin_token)])
+def update_web_ip_allowlist(
+    request: Request,
+    body: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    import json
+
+    raw_ips = body.get("ips")
+    if not isinstance(raw_ips, list):
+        raw_ips = []
+    cleaned = list(dict.fromkeys(str(x).strip() for x in raw_ips if str(x or "").strip()))
+    p = _allowlist_file(request)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"ips": cleaned}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "ips": cleaned}

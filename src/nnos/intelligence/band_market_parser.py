@@ -418,6 +418,13 @@ def detect_brand(text: str) -> str:
 def _size_candidates(text: str) -> list[str]:
     source = str(text or "")
     found: list[str] = []
+    waist_match = re.search(
+        r"(?<![A-Za-z0-9])W(\d{2})(?:\s*L\d{2})?(?![A-Za-z0-9])",
+        source,
+        re.IGNORECASE,
+    )
+    if waist_match:
+        found.append(waist_match.group(1))
     labeled = re.search(
         r"(?:사이즈|size)\s*[:：]?\s*"
         r"(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|프리|FREE|원사이즈)",
@@ -427,7 +434,7 @@ def _size_candidates(text: str) -> list[str]:
     if labeled:
         found.append(labeled.group(1))
     for match in re.finditer(
-        r"(?<![A-Za-z])(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?![A-Za-z])",
+        r"(?<![A-Za-z0-9])(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?![A-Za-z0-9])",
         source,
         re.IGNORECASE,
     ):

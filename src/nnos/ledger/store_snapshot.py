@@ -39,6 +39,7 @@ class StoreLedgerSnapshot:
     both: int = 0
     bunjang_only: int = 0
     band_only: int = 0
+    unlinked_band_posts: int = 0
     unlisted: int = 0
     bunjang_active: int = 0
     bunjang_hidden: int = 0
@@ -126,6 +127,26 @@ def read_store_snapshot(
 
     bj = read_bunjang_head_metrics(conn)
     bd = read_band_head_metrics(conn, now=ref_now, existing_tables=tables)
+    unlinked_band_posts = 0
+    if {"band_ledger_posts", "cross_channel_links"}.issubset(tables):
+        try:
+            u_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM band_ledger_posts AS bp
+                LEFT JOIN cross_channel_links AS ccl
+                  ON ccl.remote_pid = bp.band_pid
+                 AND UPPER(ccl.channel_code) = 'BAND'
+                 AND ccl.match_status != 'UNLINKED'
+                WHERE UPPER(COALESCE(bp.post_status, '')) NOT IN (
+                    'NOTICE', 'DELETED', 'ENDED', 'CANCELLED', 'DISMISSED', 'SUPERSEDED'
+                )
+                  AND COALESCE(ccl.sku_id, '') = '';
+                """
+            ).fetchone()
+            unlinked_band_posts = int(u_row["cnt"] or 0) if u_row is not None else 0
+        except sqlite3.OperationalError:
+            unlinked_band_posts = 0
 
     return StoreLedgerSnapshot(
         total_skus=sku_counts["total"],
@@ -135,7 +156,8 @@ def read_store_snapshot(
         channel_all=int((ch_row["channel_all"] if ch_row else 0) or 0),
         both=int((ch_row["both_cnt"] if ch_row else 0) or 0),
         bunjang_only=int((ch_row["bj_only_cnt"] if ch_row else 0) or 0),
-        band_only=int((ch_row["band_only_cnt"] if ch_row else 0) or 0),
+        band_only=0,
+        unlinked_band_posts=unlinked_band_posts,
         unlisted=int((ch_row["unlisted_cnt"] if ch_row else 0) or 0),
         bunjang_active=int(bj["active"]),
         bunjang_hidden=int(bj["hidden"]),

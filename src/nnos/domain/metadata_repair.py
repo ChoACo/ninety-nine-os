@@ -43,7 +43,7 @@ _SKIP_BRACKET_TOKENS = frozenset(
 _SIZE_TOKEN_RE = re.compile(
     r"^(?:XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|FREE|F\d?|ONE|OS|원사이즈|프리|"
     r"\d{1,3}(?:[-~/]\d{1,3}[A-Z]?)?(?:세|호|개월|Y|M|T)?|"
-    r"\d{2}x\d{2}|W\d{2}(?:L\d{2})?)$",
+    r"\d{2}x\d{2}|W\d{2}(?:\s*L\d{2})?)$",
     re.IGNORECASE,
 )
 
@@ -186,7 +186,6 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("무신사 스탠다드", "무신사스탠다드"),
     ("POLO RALPH LAUREN", "폴로랄프로렌"),
     ("RALPH LAUREN", "폴로랄프로렌"),
-    ("폴로", "폴로랄프로렌"),
     ("LACOSTE", "라코스테"),
     ("라코스테", "라코스테"),
     ("BEANPOLE", "빈폴"),
@@ -203,6 +202,7 @@ _KNOWN_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ("럭키슈에뜨", "럭키슈에뜨"),
     ("DAKS", "닥스"),
     ("닥스", "닥스"),
+    ("폴로", "폴로랄프로렌"),
     ("UMBRO", "엄브로"),
     ("엄브로", "엄브로"),
     ("TOMMY HILFIGER", "타미힐피거"),
@@ -317,6 +317,14 @@ def is_bogus_brand(value: str) -> bool:
 
 def _brand_pattern_matches(pattern: str, haystack: str) -> bool:
     token = pattern.upper()
+    if token == "폴로":
+        # Avoid misclassifying generic '폴로 티셔츠/카라티/셔츠' when not Ralph Lauren.
+        cleaned = re.sub(
+            r"폴로\s*(?:티셔츠|티|카라티|셔츠|피케|니트)",
+            " ",
+            haystack,
+        )
+        return "폴로" in cleaned
     # Short ASCII brand abbreviations require word boundaries to prevent substring collisions.
     if len(token) <= 4 and token.isascii() and token.replace("-", "").isalnum():
         return re.search(rf"(?<![A-Z0-9]){re.escape(token)}(?![A-Z0-9])", haystack) is not None

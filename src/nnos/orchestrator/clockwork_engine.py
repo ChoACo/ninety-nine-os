@@ -113,6 +113,14 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         priority=8,
         uses_band_cdp=False,
     ),
+    ClockworkGear(
+        gear_id="ai_optimization_diagnose",
+        label="학습 AI 매물 진단 · 추천가 갱신",
+        interval_sec=3600,
+        priority=9,
+        uses_band_cdp=False,
+        channel_scope="ledger",
+    ),
 )
 
 
@@ -709,5 +717,14 @@ class AutonomousClockworkEngine:
             res = cleanup_fn(grace_days=7)
             deleted = int(res.get("deleted_count", 0) or 0) if isinstance(res, dict) else 0
             return "OK", f"7일 경과 번장 자동 삭제 {deleted}건", deleted > 0
+
+        if gear_id == "ai_optimization_diagnose":
+            from nnos.intelligence.optimization_advisor import OptimizationAdvisor
+
+            advisor = OptimizationAdvisor(self._db)
+            proposals = advisor.diagnose()
+            if not proposals:
+                return "NOOP", "신규 AI 최적화 제안 없음", False
+            return "OK", f"학습 AI 진단 완료 (신규 제안 {len(proposals)}건)", True
 
         return "NOOP", f"알 수 없는 기어: {gear_id}", False

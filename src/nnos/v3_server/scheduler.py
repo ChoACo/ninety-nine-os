@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import threading
@@ -59,6 +60,36 @@ class MaintenanceScheduler:
         self._last_backup_date: str | None = None
         self._last_backup_summary: dict[str, Any] | None = None
         self._last_archive_summary: dict[str, Any] | None = None
+        self._state_path = self._settings.state_dir / "scheduler_state.json"
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self._state_path.is_file():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._last_backup_date = raw.get("last_backup_date")
+                if isinstance(raw.get("last_backup_summary"), dict):
+                    self._last_backup_summary = raw["last_backup_summary"]
+                if isinstance(raw.get("last_archive_summary"), dict):
+                    self._last_archive_summary = raw["last_archive_summary"]
+        except Exception as exc:
+            logger.debug("Failed loading scheduler state: %s", exc)
+
+    def _save_state(self) -> None:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "last_backup_date": self._last_backup_date,
+                "last_backup_summary": self._last_backup_summary,
+                "last_archive_summary": self._last_archive_summary,
+            }
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except Exception as exc:
+            logger.debug("Failed saving scheduler state: %s", exc)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -100,6 +131,10 @@ class MaintenanceScheduler:
                     retention_days=self._settings.backup_retention_days,
                 )
                 res["mirrored_path"] = mirrored_path
+                try:
+                    res["wal_checkpoint"] = store_db.checkpoint_and_optimize()
+                except Exception as ck_exc:
+                    logger.debug("WAL checkpoint skipped for %s: %s", store_id, ck_exc)
                 results[store_id] = res
                 if not res.get("ok"):
                     all_ok = False
@@ -114,6 +149,9 @@ class MaintenanceScheduler:
             "stores": results,
         }
         self._last_backup_summary = summary
+        if all_ok:
+            self._last_backup_date = datetime.now(KST).strftime("%Y-%m-%d")
+        self._save_state()
         self._notifications.record(
             level="info" if all_ok else "error",
             category="backup",
@@ -164,6 +202,7 @@ class MaintenanceScheduler:
             "stores": results,
         }
         self._last_archive_summary = summary
+        self._save_state()
         self._notifications.record(
             level="info" if all_ok else "error",
             category="archive",
@@ -206,5 +245,6 @@ class MaintenanceScheduler:
                     if self._settings.archive_mirror_dir is not None:
                         self.run_cold_archive_now()
                     self._last_backup_date = today
+                    self._save_state()
             except Exception as exc:
                 logger.exception("Maintenance scheduler tick error: %s", exc)

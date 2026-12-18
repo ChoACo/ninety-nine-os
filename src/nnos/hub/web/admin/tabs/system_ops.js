@@ -2,8 +2,8 @@
  * Admin Command Center v3 — Tokens & Server PC Control tab event handlers.
  */
 import { showToast } from "/shared/hud.js";
-import { client, toastHost } from "../core/context.js?v=331";
-import { openQrModal } from "../core/qr_modal.js?v=331";
+import { client, toastHost } from "../core/context.js?v=340";
+import { openQrModal } from "../core/qr_modal.js?v=340";
 
 const publicOrigin = "https://os.ninety-nine-vintage.store";
 

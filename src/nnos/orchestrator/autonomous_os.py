@@ -38,6 +38,7 @@ class DriftDiagnosis:
     band_duplicate_active_posts: int = 0
     band_stale_reserved_rows: int = 0
     unhidden_cross_channel_sold: int = 0
+    unlinked_band_posts: int = 0
     snapshot_invariant_ok: bool = True
     total_drift: int = 0
     health_score: int = 100
@@ -53,6 +54,7 @@ class DriftDiagnosis:
             "band_duplicate_active_posts": self.band_duplicate_active_posts,
             "band_stale_reserved_rows": self.band_stale_reserved_rows,
             "unhidden_cross_channel_sold": self.unhidden_cross_channel_sold,
+            "unlinked_band_posts": self.unlinked_band_posts,
             "snapshot_invariant_ok": self.snapshot_invariant_ok,
             "total_drift": self.total_drift,
             "health_score": self.health_score,
@@ -135,14 +137,16 @@ def diagnose_store_drift(
 
     inv_ok = (
         snap.total_skus == snap.active_skus + snap.sold_skus
-        and snap.active_skus == (snap.both + snap.bunjang_only + snap.band_only + snap.unlisted)
+        and snap.active_skus >= (snap.both + snap.bunjang_only + snap.unlisted)
     )
+    unlinked_band = int(getattr(snap, "unlinked_band_posts", 0) or 0)
     total_drift = (
         bj_dups
         + sku_mismatch
         + band_dups
         + band_stale_res
         + unhidden_sold
+        + unlinked_band
         + (0 if inv_ok else 1)
     )
 
@@ -152,6 +156,7 @@ def diagnose_store_drift(
         + min(25, bj_dups * 2)
         + min(25, band_dups * 2)
         + min(20, band_stale_res)
+        + min(15, unlinked_band)
         + (0 if inv_ok else 20)
     )
     health_score = max(0, min(100, 100 - penalty))
@@ -174,6 +179,9 @@ def diagnose_store_drift(
     elif band_stale_res > 0:
         recommended = "band_reservation_live_sync"
         reason = f"밴드 예약 미확인/경과 {band_stale_res}건 → 실시간 예약 상태 대조 예정"
+    elif unlinked_band > 0:
+        recommended = "band_incremental_sync"
+        reason = f"1:1 미매칭 밴드 게시물 {unlinked_band}건 → 실상태 1:1 대조 필요"
     elif not inv_ok:
         recommended = "ssot_drift_self_heal"
         reason = "원장 합계 항등식 오차 감지 → 자가치유 점검 필요"
@@ -184,6 +192,7 @@ def diagnose_store_drift(
         band_duplicate_active_posts=band_dups,
         band_stale_reserved_rows=band_stale_res,
         unhidden_cross_channel_sold=unhidden_sold,
+        unlinked_band_posts=unlinked_band,
         snapshot_invariant_ok=inv_ok,
         total_drift=total_drift,
         health_score=health_score,

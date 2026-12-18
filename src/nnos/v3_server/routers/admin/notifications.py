@@ -42,7 +42,9 @@ def mark_push_history_read(
     push_mgr = getattr(request.app.state, "push_manager", None)
     if push_mgr is not None and hasattr(push_mgr, "mark_history_read") and principal is not None:
         return dict(push_mgr.mark_history_read(principal))
-    return {"ok": True, "unread_count": 0}
+    store = request.app.state.notifications
+    store.mark_read(None)
+    return {"ok": True, "unread_count": store.unread_count()}
 
 
 @router.get("/api/v3/notifications", dependencies=[Depends(verify_any_token)])

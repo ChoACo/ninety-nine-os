@@ -36,15 +36,17 @@ def get_logs_tail(
 @router.post("/api/hub/backup/run", dependencies=[Depends(verify_admin_token)])
 @router.post("/api/v3/ops/backup-all", dependencies=[Depends(verify_admin_token)])
 def run_all_backups(request: Request) -> dict[str, Any]:
-    get_hub_cache().invalidate("diag:")
-    return request.app.state.scheduler.run_all_backups_now()
+    res = request.app.state.scheduler.run_all_backups_now()
+    get_hub_cache().invalidate("diag:", hard=True)
+    return res
 
 
 @router.post("/api/hub/archive/run", dependencies=[Depends(verify_admin_token)])
 @router.post("/api/v3/ops/cold-archive", dependencies=[Depends(verify_admin_token)])
 def run_cold_archive(request: Request) -> dict[str, Any]:
-    get_hub_cache().invalidate("diag:")
-    return request.app.state.scheduler.run_cold_archive_now()
+    res = request.app.state.scheduler.run_cold_archive_now()
+    get_hub_cache().invalidate("diag:", hard=True)
+    return res
 
 
 @router.post("/api/hub/system/reboot", dependencies=[Depends(verify_admin_token)])

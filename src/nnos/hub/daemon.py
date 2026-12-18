@@ -475,19 +475,19 @@ class HeadlessHubDaemon:
                 if self._stop_event.is_set():
                     break
                 self.tick_store_once(store_id)
-            if not self._stop_event.is_set():
+            if not self._stop_event.is_set() and self._mode != "v3_fastapi_hub":
                 try:
                     self._maybe_run_daily_backup()
                 except Exception as exc:
                     logger.warning("Daily SQLite backup check failed: %s", exc, exc_info=True)
-            if not self._stop_event.is_set():
+            if not self._stop_event.is_set() and self._mode != "v3_fastapi_hub":
                 try:
                     self._maybe_run_damine_comment_permission()
                 except Exception as exc:
                     logger.warning(
                         "Damine 21:00/21:30 permission check failed: %s", exc, exc_info=True
                     )
-            if not self._stop_event.is_set():
+            if not self._stop_event.is_set() and self._mode != "v3_fastapi_hub":
                 try:
                     self._maybe_run_damine_2105_winner_mentions()
                 except Exception as exc:
@@ -555,8 +555,13 @@ class HeadlessHubDaemon:
             gear = engine.pick_next_due_gear() or (gears[0] if gears else None)
         if gear is None:
             return {"executed": False, "detail": "No gear available"}
+        from contextlib import ExitStack
+
         channel = "band" if getattr(gear, "uses_band_cdp", False) else "bunjang"
-        with self._acquire_channel_session_lock(store_id, channel, "default"):
+        with ExitStack() as stack:
+            stack.enter_context(self._acquire_channel_session_lock(store_id, channel, "default"))
+            if channel == "band":
+                stack.enter_context(self._acquire_channel_session_lock(store_id, "band", "slot2"))
             result = engine.run_gear(gear)
         payload = _serialize_clockwork_result(result, executed=True)
         self._event_bus.publish("clockwork_finished", store_id, payload)
@@ -567,15 +572,38 @@ class HeadlessHubDaemon:
     def health_snapshot(self) -> dict[str, Any]:
         with self._lock:
             engines_copy = dict(self._engines)
+            acct_cache = dict(getattr(self, "_band_accounts_cache", {}) or {})
         stores_info: dict[str, Any] = {}
+        band_session_alerts: list[dict[str, Any]] = []
         for store_id, engine in engines_copy.items():
-            stores_info[store_id] = dict(engine.telemetry_status())
+            info = dict(engine.telemetry_status())
+            cached_accts = acct_cache.get(store_id)
+            acct_list = list(cached_accts.get("accounts") or []) if isinstance(cached_accts, dict) else []
+            if acct_list:
+                band_total = len(acct_list)
+                band_connected = sum(1 for a in acct_list if bool(a.get("connected")))
+                for a in acct_list:
+                    if not a.get("connected"):
+                        band_session_alerts.append(
+                            {
+                                "store_id": store_id,
+                                "account_id": str(a.get("account_id") or "default"),
+                                "status": str(a.get("status") or "로그아웃"),
+                            }
+                        )
+            else:
+                band_total = 0
+                band_connected = 0
+            info["band_connected"] = band_connected
+            info["band_total"] = band_total
+            stores_info[store_id] = info
         return {
             "ok": True,
             "mode": self._mode,
             "uptime_sec": self.uptime_sec,
             "subscribers": self._event_bus.subscriber_count,
             "stores": stores_info,
+            "band_session_alerts": band_session_alerts,
         }
 
     def get_clockwork_status(self, store_id: str, *, activity_limit: int = 20) -> dict[str, Any]:
@@ -1109,7 +1137,8 @@ class HeadlessHubDaemon:
                 "channel_all": ssot.channel_all,
                 "both": ssot.both,
                 "bunjang_only": ssot.bunjang_only,
-                "band_only": ssot.band_only,
+                "band_only": 0,
+                "unlinked_band_posts": ssot.unlinked_band_posts,
                 "unlisted": ssot.unlisted,
                 "bunjang_active": ssot.bunjang_active,
                 "bunjang_hidden": ssot.bunjang_hidden,
@@ -1271,7 +1300,8 @@ class HeadlessHubDaemon:
             hide_fn = getattr(runtime, "hide_bunjang_skus", None)
             if callable(hide_fn) and entry.sku_id:
                 try:
-                    hide_fn([entry.sku_id])
+                    with self._acquire_channel_session_lock(store_id, "bunjang", "default"):
+                        hide_fn([entry.sku_id])
                 except Exception as exc:
                     logger.warning(
                         "예외 숨김 처리 중 번장 숨김 호출 경고 (%s): %s",
@@ -2384,7 +2414,8 @@ class HeadlessHubDaemon:
             "band_sold": ssot.band_sold,
             "band_last_synced_at": ssot.band_last_synced_at,
             "both": ssot.both,
-            "band_only": ssot.band_only,
+            "band_only": 0,
+            "unlinked_band_posts": ssot.unlinked_band_posts,
         }
         return snapshot
 
@@ -3137,7 +3168,13 @@ class HeadlessHubDaemon:
                 except Exception:
                     policy = None
 
-                with self._acquire_channel_session_lock(store_id, "band", "default"):
+                from contextlib import ExitStack
+
+                with ExitStack() as lock_stack:
+                    for acct_id in band_accounts:
+                        lock_stack.enter_context(
+                            self._acquire_channel_session_lock(store_id, "band", acct_id)
+                        )
                     result = enqueue_fn(
                         cleaned_ids,
                         policy=policy,

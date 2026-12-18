@@ -212,6 +212,16 @@ def record_pickup_cancellation_on_conn(
                 """,
                 (cancelled_at, norm_sku),
             )
+            if norm_channel == "band":
+                conn.execute(
+                    """
+                    UPDATE band_ledger_posts
+                    SET post_status = 'CANCELLED',
+                        updated_at = ?
+                    WHERE band_pid = ?;
+                    """,
+                    (cancelled_at, norm_key),
+                )
         except sqlite3.OperationalError:
             pass
     return {
@@ -908,7 +918,7 @@ def _query_band_sold_items(
                     GROUP BY sku_id
                 ) AS so
                   ON so.sku_id = ccl.sku_id
-                WHERE UPPER(bp.post_status) = 'SOLD'
+                WHERE (UPPER(bp.post_status) = 'SOLD' OR (UPPER(bp.post_status) = 'CANCELLED' AND EXISTS (SELECT 1 FROM pickup_cancellations AS pc WHERE pc.item_key = bp.band_pid AND LOWER(pc.channel_code) = 'band')))
                   AND date(
                       substr(
                           COALESCE(
@@ -985,7 +995,32 @@ def _query_band_sold_items(
     for sid_m in title_to_sku_id.values():
         linked_sku_ids.append(sid_m)
 
-    sku_media_map = _load_sku_media_map(conn, list(dict.fromkeys(linked_sku_ids)))
+    unique_linked_skus = list(dict.fromkeys(linked_sku_ids))
+    sku_media_map = _load_sku_media_map(conn, unique_linked_skus)
+    bunjang_state_map: dict[str, tuple[str, bool]] = {}
+    if unique_linked_skus:
+        placeholders = ",".join("?" for _ in unique_linked_skus)
+        try:
+            bj_rows = conn.execute(
+                f"""
+                SELECT sku_id, remote_listing_id, listing_status
+                FROM channel_listings
+                WHERE sku_id IN ({placeholders})
+                  AND LOWER(channel_code) = 'bunjang'
+                ORDER BY updated_at DESC
+                """,
+                tuple(unique_linked_skus),
+            ).fetchall()
+            for b_row in bj_rows:
+                b_sid = str(b_row["sku_id"] or "")
+                if b_sid and b_sid not in bunjang_state_map:
+                    b_status = str(b_row["listing_status"] or "").upper()
+                    bunjang_state_map[b_sid] = (
+                        str(b_row["remote_listing_id"] or ""),
+                        b_status in {"HIDDEN", "DELETED", "ARCHIVED", "SOLD_HIDDEN", "DELISTED"},
+                    )
+        except sqlite3.OperationalError:
+            pass
 
     for row in raw_band_rows:
         band_pid = str(row["band_pid"])
@@ -1014,6 +1049,7 @@ def _query_band_sold_items(
             )
 
         picked_up, picked_up_at = marks.get(band_pid, (False, ""))
+        bj_pid, is_hid = bunjang_state_map.get(sku_id, ("", False)) if sku_id else ("", False)
         items.append(
             {
                 "item_key": band_pid,
@@ -1021,6 +1057,9 @@ def _query_band_sold_items(
                 "band_pid": band_pid,
                 "sku_id": sku_id,
                 "sku_code": str(row["sku_code"] or ""),
+                "bunjang_pid": bj_pid,
+                "bunjang_hidden": is_hid,
+                "link_verified": bool(sku_id),
                 "title": str(row["title"] or row["sku_title"] or "상품명 미상"),
                 "brand": str(row["brand"] or row["sku_brand"] or ""),
                 "size": str(row["size"] or row["sku_size"] or "Free"),

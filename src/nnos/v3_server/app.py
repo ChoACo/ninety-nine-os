@@ -40,6 +40,7 @@ from nnos.v3_server.security import AuthRateLimiter, SecurityHeadersMiddleware
 from nnos.v3_server.system_guard import (
     SystemOverloadGuard,
     ensure_windows_autologon_and_daily_reboot,
+    inspect_windows_boot_config,
 )
 
 
@@ -84,7 +85,12 @@ def create_app(
     log_file = configure_v3_logging(resolved.state_dir)
     event_bus = HubEventBus()
     db_registry = DatabaseRegistry(resolved.stores)
-    job_queue = SerialJobQueue(event_bus, dry_run=resolved.dry_run)
+    q_path = resolved.state_dir / "job_queue_v3.json" if resolved.env != "test" else None
+    job_queue = SerialJobQueue(
+        event_bus,
+        dry_run=resolved.dry_run,
+        persistence_path=q_path,
+    )
     daemon_bridge = DaemonBridge(resolved, event_bus, daemon=daemon)
     daemon_bridge.register_job_handlers(job_queue)
     rate_limiter = AuthRateLimiter()
@@ -114,11 +120,14 @@ def create_app(
         app.state.system_guard.start()
         if resolved.env != "test":
             try:
-                cfg = ensure_windows_autologon_and_daily_reboot("03:00")
+                if resolved.appliance_mode:
+                    cfg = ensure_windows_autologon_and_daily_reboot("03:00")
+                else:
+                    cfg = inspect_windows_boot_config("03:00")
                 app.state.system_guard.set_boot_config(cfg)
             except Exception as exc:
                 logging.getLogger(__name__).warning(
-                    "Failed configuring 03:00 daily reboot: %s", exc
+                    "Failed inspecting/configuring 03:00 daily reboot: %s", exc
                 )
         try:
             yield
@@ -151,6 +160,9 @@ def create_app(
         daemon_bridge=daemon_bridge,
         notifications=notifications,
         daily_reboot_time="03:00",
+        disk_check_path=resolved.state_dir,
+        disk_warn_free_gb=resolved.disk_warn_free_gb,
+        heartbeat_ping_url=resolved.heartbeat_ping_url,
         enabled=(resolved.env != "test"),
     )
     app.state.system_guard = system_guard

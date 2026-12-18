@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_admin_token
 
@@ -30,9 +31,14 @@ def pwa_bunjang_sync_start(
     request: Request,
     mode: str = Query(default="full"),
     days: int = Query(default=30, ge=1, le=365),
+    body: Annotated[dict[str, Any] | None, Body()] = None,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(call_daemon(d.start_bunjang_full_sync, store_id, mode=mode, days=days))
+    eff_mode = str((body or {}).get("mode") or mode or "full")
+    eff_days = max(1, min(365, int((body or {}).get("days") or days or 30)))
+    res = dict(call_daemon(d.start_bunjang_full_sync, store_id, mode=eff_mode, days=eff_days))
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
 
 
 @router.get(
@@ -54,7 +60,7 @@ def pwa_bunjang_publish(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.start_bunjang_publish,
             store_id,
@@ -64,6 +70,8 @@ def pwa_bunjang_publish(
             submit=bool(body.get("submit", True)),
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
 
 
 @router.post(
@@ -76,7 +84,7 @@ def pwa_bunjang_action(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.run_bunjang_remote_action,
             store_id,
@@ -84,3 +92,5 @@ def pwa_bunjang_action(
             body.get("payload"),
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res

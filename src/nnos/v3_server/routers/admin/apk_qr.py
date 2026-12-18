@@ -129,3 +129,28 @@ def download_pickup_apk(request: Request) -> FileResponse:
         filename="99-pickup.apk",
         headers={"Cache-Control": "no-store, max-age=0"},
     )
+
+
+@router.post("/api/hub/upload-apk", dependencies=[Depends(verify_admin_token)])
+async def upload_apk(
+    request: Request,
+    target: str = Query(default="admin"),
+) -> dict[str, Any]:
+    filename = "99-pickup.apk" if str(target).strip().lower() == "pickup" else "99-os.apk"
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty APK payload")
+    settings = getattr(request.app.state, "settings", None)
+    dest_dir = Path(settings.state_dir) / "apk" if settings is not None else Path("dist")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / filename
+    tmp_path = dest_dir / f".{filename}.tmp"
+    tmp_path.write_bytes(raw)
+    tmp_path.replace(dest_path)
+    return {
+        "ok": True,
+        "filename": filename,
+        "size_bytes": len(raw),
+        "version": _apk_build_tag(dest_path),
+        "download_url": _versioned_download_url(request, filename),
+    }

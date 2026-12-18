@@ -90,14 +90,14 @@ def damine_band_lockout_reason(
     close_done = str(completed_dates.get(DAMINE_BAND_COMMENT_CLOSE_KEY) or "") == today
     open_done = str(completed_dates.get(DAMINE_BAND_COMMENT_OPEN_KEY) or "") == today
 
-    if not close_done and DAMINE_LOCKOUT_CLOSE_TIME <= current <= time(21, 0, 15):
+    if not close_done and time(20, 57, 30) <= current < time(21, 1, 30):
         return (
-            "다미네 9시 마감 보호 구간(20:58~21:00)입니다. "
+            "다미네 9시 마감 보호 구간(20:57:30~21:01:30)입니다. "
             "21:00:00 정각 댓글 마감 완료 후 일반 밴드 작업을 실행해 주세요."
         )
-    if not open_done and DAMINE_LOCKOUT_OPEN_TIME <= current <= time(22, 0, 15):
+    if not open_done and time(21, 57, 30) <= current < time(22, 1, 30):
         return (
-            "다미네 22시 비상 댓글 열기 보호 구간(21:58~22:00)입니다. "
+            "다미네 22시 비상 댓글 열기 보호 구간(21:57:30~22:01:30)입니다. "
             "22:00:00 댓글 열기 완료 후 일반 밴드 작업을 실행해 주세요."
         )
     return None

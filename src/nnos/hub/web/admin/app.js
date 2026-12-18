@@ -1,11 +1,11 @@
 /**
  * Ninety-Nine OS Admin Command Center v3.2 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=331";
+import { escapeHtml } from "/shared/api.js?v=340";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=331";
-import { openQrScanner } from "/shared/qr_scanner.js?v=331";
-import { attachPullToRefresh } from "/shared/gestures.js?v=331";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=340";
+import { openQrScanner } from "/shared/qr_scanner.js?v=340";
+import { attachPullToRefresh } from "/shared/gestures.js?v=340";
 import { showToast } from "/shared/hud.js";
 
 import {
@@ -21,19 +21,19 @@ import {
   storeLabel,
   storeTabsEl,
   toastHost,
-} from "./core/context.js?v=331";
+} from "./core/context.js?v=340";
 import {
   refreshLiveOpsCardOnly,
   updateLiveBandJob,
   updateLiveRotJob,
   updateMobileNavIndicators,
-} from "./core/live_ops.js?v=331";
-import "./core/qr_modal.js?v=331";
-import { renderControlView } from "./tabs/control.js?v=333";
-import { renderInventoryView } from "./tabs/inventory.js?v=331";
-import { renderBandView } from "./tabs/band.js?v=331";
-import { renderRotationView } from "./tabs/rotation.js?v=332";
-import { renderSystemView } from "./tabs/system.js?v=331";
+} from "./core/live_ops.js?v=340";
+import "./core/qr_modal.js?v=340";
+import { renderControlView } from "./tabs/control.js?v=340";
+import { renderInventoryView } from "./tabs/inventory.js?v=340";
+import { renderBandView } from "./tabs/band.js?v=340";
+import { renderRotationView } from "./tabs/rotation.js?v=340";
+import { renderSystemView } from "./tabs/system.js?v=340";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores
@@ -242,7 +242,7 @@ async function bootstrap() {
             actionLabel: "결과 보기",
             onAction: () => switchTab("rotation"),
           });
-          void refreshActiveTab();
+          invalidateStoreAndRefresh(data?.store_id, 150);
         } else if (evt === "bunjang_sync_progress") {
           const p = data.payload || {};
           hud.setJob(p.message || "서버 PC 번개장터 동기화 진행 중...");
@@ -267,6 +267,9 @@ async function bootstrap() {
           evt === "pickup_updated" ||
           evt === "sale_confirmed" ||
           evt === "band_posts_synced" ||
+          evt === "band_updated" ||
+          evt === "rotation_start_price_updated" ||
+          evt === "clockwork_finished" ||
           evt === "band_sold_detected" ||
           evt === "bunjang_sold_detected"
         ) {

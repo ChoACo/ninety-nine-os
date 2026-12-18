@@ -98,7 +98,6 @@ class DaemonBridge:
             os.environ["NNOS_CHROME_BACKGROUND_MODE"] = "true"
             os.environ.setdefault("NNOS_SERVER_HEADLESS_HUB", "1")
             os.environ.setdefault("NNOS_DISABLE_LOCAL_SIGLIP", "1")
-            os.environ.setdefault("NNOS_DISABLE_LEARNING_LOOP", "1")
             os.environ.setdefault("NNOS_SQLITE_CACHE_KB", "8000")
             runtimes: dict[str, Any] = {}
             opened_db_paths: dict[Path, str] = {}
@@ -215,7 +214,7 @@ class DaemonBridge:
         current = dict(initial)
         while time.monotonic() < deadline:
             status = str(current.get("status") or "").upper()
-            if status in {"COMPLETED", "FAILED", "CANCELLED", "IDLE"}:
+            if status in {"COMPLETED", "FAILED", "CANCELLED", "IDLE", "SKIPPED_LOCKOUT"}:
                 return current
             time.sleep(0.5)
             snap = status_fn(store_id)
@@ -257,7 +256,19 @@ class DaemonBridge:
                 "store_id": job.store_id,
                 "sku_count": len(sku_ids),
             }
-        res = dict(d.start_rotation_publish(job.store_id, sku_ids=sku_ids))
+        raw_price = job.payload.get("start_price_krw")
+        start_price = int(raw_price) if raw_price is not None and int(raw_price) > 0 else None
+        res = dict(
+            d.start_rotation_publish(
+                job.store_id,
+                sku_ids=sku_ids,
+                schedule_date=str(job.payload.get("schedule_date") or ""),
+                start_time=str(job.payload.get("start_time") or "10:00"),
+                interval_minutes=int(job.payload.get("interval_minutes") or 0),
+                start_price_krw=start_price,
+                account_mode=str(job.payload.get("account_mode") or "both"),
+            )
+        )
         return self._wait_for_job_completion(
             res, getattr(d, "get_rotation_publish_status", None), job.store_id
         )

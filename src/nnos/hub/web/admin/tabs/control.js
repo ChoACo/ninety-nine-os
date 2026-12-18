@@ -1,15 +1,15 @@
 /**
  * Admin Command Center v3 — Control Dashboard tab.
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=331";
+import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=340";
 import {
   ensureLiveOpsPolling,
   refreshLiveOpsCardOnly,
   renderLiveOpsCardHtml,
   updateMobileNavIndicators,
-} from "../core/live_ops.js?v=331";
+} from "../core/live_ops.js?v=340";
 
 export async function renderControlView(signal) {
   const host = document.getElementById("view-control");
@@ -27,9 +27,6 @@ export async function renderControlView(signal) {
   const bj = mc.bunjang || {};
   const bd = mc.band || {};
   const ops = mc.ops_health || {};
-  updateMobileNavIndicators({
-    exceptionCount: Number(mc.exception_count ?? exceptions.length ?? 0),
-  });
   const mcCw = mc.clockwork || {};
   const tel = mcCw.telemetry || {};
   const cwState = String(tel.state || (mcCw.paused ? "PAUSED" : "IDLE")).toUpperCase();
@@ -37,6 +34,9 @@ export async function renderControlView(signal) {
   const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
   const recentActivity = Array.isArray(mcCw.recent_activity) ? mcCw.recent_activity : [];
   const exceptions = Array.isArray(mc.exceptions_preview) ? mc.exceptions_preview : [];
+  updateMobileNavIndicators({
+    exceptionCount: Number(mc.exception_count ?? exceptions.length ?? 0),
+  });
 
   const badge = document.getElementById("excBadgeSide");
   if (badge) {
@@ -104,7 +104,7 @@ export async function renderControlView(signal) {
       <div class="card">
         <div class="card-title"><span>AI 자율 OS · 톱니바퀴 · 최근 활동</span></div>
         ${(() => {
-          const aos = cw.autonomous_os || liveOps?.autonomous_os || {};
+          const aos = mcCw.autonomous_os || liveOps?.autonomous_os || {};
           const score = Number.isFinite(Number(aos.health_score)) ? Number(aos.health_score) : null;
           const drift = Number(aos.total_drift || 0);
           const reason = aos.policy_reason || "원장 가계도 정상 감시 중";

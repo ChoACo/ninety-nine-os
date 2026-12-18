@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import gc
 import logging
+import shutil
 import threading
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from nnos.v3_server.system.metrics import get_system_metrics
@@ -29,6 +32,9 @@ class SystemOverloadGuard:
         sustained_ticks: int = 3,
         cooldown_sec: float = 600.0,
         daily_reboot_time: str = "03:00",
+        disk_check_path: Path | None = None,
+        disk_warn_free_gb: float = 15.0,
+        heartbeat_ping_url: str = "",
         enabled: bool = True,
     ) -> None:
         self._daemon_bridge = daemon_bridge
@@ -39,6 +45,11 @@ class SystemOverloadGuard:
         self._sustained_ticks = sustained_ticks
         self._cooldown_sec = cooldown_sec
         self._daily_reboot_time = daily_reboot_time
+        self._disk_check_path = disk_check_path
+        self._disk_warn_free_gb = max(1.0, float(disk_warn_free_gb))
+        self._heartbeat_ping_url = heartbeat_ping_url.strip()
+        self._last_disk_warn_mono = 0.0
+        self._last_heartbeat_mono = 0.0
         self._enabled = enabled
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -78,8 +89,52 @@ class SystemOverloadGuard:
         while not self._stop.wait(self._interval_sec):
             try:
                 self.evaluate_sample(get_system_metrics(bucket="guard"))
+                self._check_disk_headroom()
+                self._send_heartbeat_ping()
             except Exception as exc:
                 log.debug("SystemOverloadGuard tick error: %s", exc)
+
+    def _check_disk_headroom(self) -> None:
+        if self._disk_check_path is None:
+            return
+        try:
+            usage = shutil.disk_usage(self._disk_check_path)
+            free_gb = usage.free / (1024**3)
+        except Exception:
+            return
+        if free_gb >= self._disk_warn_free_gb:
+            return
+        now = time.monotonic()
+        if self._last_disk_warn_mono > 0.0 and (now - self._last_disk_warn_mono) < 3600.0:
+            return
+        self._last_disk_warn_mono = now
+        msg = f"디스크 여유 공간 부족 ({free_gb:.1f}GB < {self._disk_warn_free_gb:.0f}GB)"
+        log.warning("Low disk headroom: %s", msg)
+        try:
+            if self._notifications is not None and hasattr(self._notifications, "record"):
+                self._notifications.record(
+                    level="warning",
+                    category="storage",
+                    title="⚠️ 서버 디스크 여유 공간 부족",
+                    message=msg,
+                    store_id="system",
+                )
+        except Exception:
+            pass
+
+    def _send_heartbeat_ping(self) -> None:
+        if not self._heartbeat_ping_url:
+            return
+        now = time.monotonic()
+        if self._last_heartbeat_mono > 0.0 and (now - self._last_heartbeat_mono) < 300.0:
+            return
+        self._last_heartbeat_mono = now
+        try:
+            req = urllib.request.Request(self._heartbeat_ping_url, method="GET")
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+        except Exception as exc:
+            log.debug("Heartbeat ping failed: %s", exc)
 
     def evaluate_sample(self, metrics: dict[str, Any], *, now_mono: float | None = None) -> bool:
         """Evaluate one CPU/RAM sample; returns True if overload intervention fired."""

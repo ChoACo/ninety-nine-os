@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import random
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
-from nnos.ledger.connection import get_shared_sqlite_write_lock
+from nnos.ledger.connection import _resolve_sqlite_cache_size_kb, get_shared_sqlite_write_lock
 from nnos.v3_server.config import StoreConfig
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,9 @@ class StoreDatabase:
     def __init__(self, store: StoreConfig) -> None:
         self.store = store
         self._write_lock = get_shared_sqlite_write_lock(self.db_path)
+        self._local = threading.local()
+        self._ro_lock = threading.Lock()
+        self._ro_conns: dict[int, sqlite3.Connection] = {}
 
     @property
     def db_path(self) -> Path:
@@ -51,20 +55,66 @@ class StoreDatabase:
                 isolation_level=None,
             )
             conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 15000;")
             conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA cache_size = -4000;")
+        conn.execute(f"PRAGMA cache_size = -{_resolve_sqlite_cache_size_kb()};")
         conn.execute("PRAGMA temp_store = MEMORY;")
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _prune_dead_ro_conns(self) -> None:
+        alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        stale: list[sqlite3.Connection] = []
+        with self._ro_lock:
+            for tid in [k for k in self._ro_conns if k not in alive_tids]:
+                c = self._ro_conns.pop(tid, None)
+                if c is not None:
+                    stale.append(c)
+        for c in stale:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect(readonly=True)
-        try:
-            yield conn
-        finally:
-            conn.close()
+        tid = threading.get_ident()
+        conn: sqlite3.Connection | None = getattr(self._local, "ro_conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1;")
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+        if conn is None:
+            conn = self._connect(readonly=True)
+            self._local.ro_conn = conn
+            with self._ro_lock:
+                self._ro_conns[tid] = conn
+            self._prune_dead_ro_conns()
+        yield conn
+
+    def checkpoint_and_optimize(self) -> dict[str, Any]:
+        """Truncate WAL and run PRAGMA optimize under the shared writer lock."""
+        if not self.exists():
+            return {"ok": False, "skipped": "db_missing"}
+        with self._write_lock:
+            conn = self._connect(readonly=False)
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                conn.execute("PRAGMA optimize;")
+                return {
+                    "ok": True,
+                    "busy": int(row[0]) if row else 0,
+                    "log_frames": int(row[1]) if row else 0,
+                    "checkpointed_frames": int(row[2]) if row else 0,
+                }
+            finally:
+                conn.close()
 
     def run_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """Execute a transactional write under the shared per-path single-writer lock."""

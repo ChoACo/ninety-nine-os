@@ -442,5 +442,22 @@ class CoreSyncOrchestrator:
                     sold_at=sold_at_raw,
                     attributes=attrs,
                 )
+            try:
+                from nnos.ledger.sale_outcome_repo import SaleOutcomeRepository
+
+                SaleOutcomeRepository(self._db).upsert_sale_outcome(
+                    sku_id=sku.sku_id,
+                    channel_code=ChannelCode.BAND.value,
+                    initial_list_price_krw=int(sku.base_list_price_krw or sold_price or 0),
+                    final_sold_price_krw=int(sold_price or 0),
+                    sold_at=sold_at_raw,
+                    source="MANUAL_CONFIRM",
+                    brand=sku.brand or "",
+                    category=sku.category or "",
+                    size=sku.size or "",
+                    gender_target=sku.gender_target.value if sku.gender_target else "",
+                )
+            except Exception:
+                pass
             updated += 1
         return updated

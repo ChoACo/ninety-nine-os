@@ -30,7 +30,6 @@ from .cashflow_models import (
     _bunjang_title_with_same_day_tag,
     _date_prefix,
     _earliest_band_schedule,
-    _is_band_padding_or_coat,
     _is_excluded_attribute,
     _snap_interval_to_ten,
 )
@@ -469,9 +468,10 @@ class CashflowChannelingMixin:
                     and int(sku.base_list_price_krw or 0) == raw_sku_band_price
                 )
                 existing_sku_band_price = 0 if is_synced_base_copy else raw_sku_band_price
+                manual_override = bool(sku.attributes.get("band_price_manual_override") is True)
                 if override_price > 0:
                     price = override_price
-                elif existing_sku_band_price > 0:
+                elif manual_override and existing_sku_band_price > 0:
                     price = existing_sku_band_price
                 else:
                     price = candidate.recommended_band_price_krw
@@ -484,25 +484,6 @@ class CashflowChannelingMixin:
                         {
                             "sku_id": sku.sku_id,
                             "error": "밴드 급매가가 양의 정수 KRW가 아닙니다.",
-                        }
-                    )
-                    continue
-                band_floor = min(
-                    candidate.band_floor_krw,
-                    10_000 if _is_band_padding_or_coat(sku) else 5_000,
-                )
-                if (
-                    not allow_below_floor
-                    and override_price <= 0
-                    and existing_sku_band_price <= 0
-                    and price < band_floor
-                ):
-                    blocked.append(
-                        {
-                            "sku_id": sku.sku_id,
-                            "reason": f"밴드 최저 방어가 {band_floor:,}원 미만",
-                            "price_krw": price,
-                            "floor_krw": band_floor,
                         }
                     )
                     continue
@@ -545,9 +526,12 @@ class CashflowChannelingMixin:
                 body = self._band_copy_body(sku, band_price=price)
                 scheduled_text = scheduled.isoformat(timespec="seconds")
                 try:
+                    next_attrs = dict(sku.attributes)
+                    next_attrs.pop("band_price_manual_override", None)
                     skus.update_sku(
                         sku.sku_id,
                         expected_lock_version=sku.lock_version,
+                        attributes=next_attrs,
                         band_list_price_krw=price,
                     )
                     payload: dict[str, Any] = {
@@ -657,7 +641,6 @@ class CashflowChannelingMixin:
         requested_ids = tuple(dict.fromkeys(str(value).strip() for value in sku_ids))
         requested_ids = tuple(value for value in requested_ids if value)
         skus = SkuRepository(self.db)
-        listings = ListingRepository(self.db)
         now = self._now()
         policy = CashflowPolicy(exclude_new_sourcing=False)
         channels = self._active_channels_for(requested_ids)
@@ -682,11 +665,6 @@ class CashflowChannelingMixin:
                 )
                 continue
 
-            active_bunjang = any(
-                listing.channel_code is ChannelCode.BUNJANG
-                and listing.listing_status is ListingStatus.ACTIVE
-                for listing in listings.list_for_sku(sku_id)
-            )
             price_source = (
                 band_price_override_krw
                 if band_price_override_krw is not None
@@ -702,7 +680,7 @@ class CashflowChannelingMixin:
                 else max(10_000, int(price_source or 10_000))
             )
             attributes = dict(sku.attributes)
-            attributes["band_only"] = not active_bunjang
+            attributes.pop("band_only", None)
             try:
                 skus.update_sku(
                     sku_id,

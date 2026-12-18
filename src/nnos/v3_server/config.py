@@ -30,13 +30,6 @@ class StoreConfig:
         return self.data_dir / "ledger" / "nnos.sqlite3"
 
 
-def _safe_is_dir(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
-
-
 @dataclass(frozen=True, slots=True)
 class ServerSettings:
     """Runtime settings for the v3 Headless Hub Server."""
@@ -53,6 +46,9 @@ class ServerSettings:
     archive_mirror_dir: Path | None = None
     cold_archive_after_days: int = 30
     state_dir: Path = Path("logs")
+    appliance_mode: bool = False
+    disk_warn_free_gb: float = 15.0
+    heartbeat_ping_url: str = ""
     stores: dict[str, StoreConfig] = field(default_factory=dict)
 
     @classmethod
@@ -95,6 +91,16 @@ class ServerSettings:
         main_dir = Path(os.getenv("NNOS_DATA_MAIN", r"D:\OS\staging_v3\data"))
         damine_dir = Path(os.getenv("NNOS_DATA_DAMINE", r"D:\OS\staging_v3\data_damine"))
         state_dir = Path(os.getenv("NNOS_V3_STATE_DIR", str(main_dir / "v3_state")))
+        appliance_mode = os.getenv("NNOS_APPLIANCE_MODE", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        try:
+            disk_warn_free_gb = max(1.0, float(os.getenv("NNOS_DISK_WARN_FREE_GB", "15.0")))
+        except ValueError:
+            disk_warn_free_gb = 15.0
+        heartbeat_ping_url = os.getenv("NNOS_HEARTBEAT_PING_URL", "").strip()
 
         stores = {
             "ninety_nine": StoreConfig(
@@ -122,5 +128,8 @@ class ServerSettings:
             archive_mirror_dir=archive_dir,
             cold_archive_after_days=cold_days,
             state_dir=state_dir,
+            appliance_mode=appliance_mode,
+            disk_warn_free_gb=disk_warn_free_gb,
+            heartbeat_ping_url=heartbeat_ping_url,
             stores=stores,
         )

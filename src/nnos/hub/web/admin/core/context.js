@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Shared runtime context, state, and UI singletons.
  */
-import { createHubClient } from "/shared/api.js?v=331";
+import { createHubClient } from "/shared/api.js?v=340";
 import { initHudBar } from "/shared/hud.js";
 import { createLightbox } from "/shared/lightbox.js";
-import { initPwaAndNotifications } from "/shared/pwa.js?v=331";
+import { initPwaAndNotifications } from "/shared/pwa.js?v=340";
 import { createBottomSheet } from "/shared/sheet.js";
 import { initTheme } from "/shared/theme.js";
 

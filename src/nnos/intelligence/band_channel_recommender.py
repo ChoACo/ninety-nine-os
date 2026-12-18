@@ -44,12 +44,9 @@ class BandChannelRecommender:
 
         price = max(0, int(sku.base_list_price_krw or 0))
         brand_count = self._brand_count(sku.brand, band_sold_brand_stats)
-        band_only = sku.attributes.get("band_only") is True
         verified_brand = brand_count >= 2 and price <= 39_000
-        if price <= 25_000 or band_only or verified_brand:
+        if price <= 25_000 or verified_brand:
             reasons: list[str] = []
-            if band_only:
-                reasons.append("밴드 단독 상품")
             if price <= 25_000:
                 reasons.append(f"저단가 {price:,}원")
             if verified_brand:

@@ -125,9 +125,7 @@ def test_push(
     delay_seconds = int((body or {}).get("delay_seconds", 0) or 0)
     if hasattr(mgr, "send_test_push"):
         return dict(mgr.send_test_push(principal, delay_seconds=delay_seconds))
-    if hasattr(mgr, "send_test"):
-        return dict(mgr.send_test(principal))
-    return {"ok": True, "sent": 0}
+    raise HTTPException(status_code=501, detail="send_test_push unavailable")
 
 
 @router.post("/send-custom")
@@ -151,7 +149,13 @@ def send_custom_push(
         bus.publish(
             "custom_alert",
             "global",
-            {"title": body.title, "body": body.body, "urgent": bool(body.urgent)},
+            {
+                "title": body.title,
+                "body": body.body,
+                "urgent": bool(body.urgent),
+                "target_token_id": body.target_token_id,
+                "url": body.url,
+            },
         )
     if hasattr(mgr, "send_custom_push"):
         caller_id = str(getattr(principal, "token_id", "") or "")
@@ -165,9 +169,7 @@ def send_custom_push(
                 caller_token_id=caller_id,
             )
         )
-    if hasattr(mgr, "send_custom"):
-        return dict(mgr.send_custom(title=body.title, body=body.body, url=body.url))
-    return {"ok": True, "sent": 0}
+    raise HTTPException(status_code=501, detail="send_custom_push unavailable")
 
 
 @router.post("/subscribe-native")
@@ -200,11 +202,9 @@ def remove_push_subscription(
     sub_id = str(body.get("endpoint_id") or body.get("sub_id") or "")
     if sub_id and hasattr(mgr, "remove_subscription_by_id"):
         return dict(mgr.remove_subscription_by_id(principal, sub_id))
-    if hasattr(mgr, "remove_subscription"):
-        return dict(mgr.remove_subscription(principal, sub_id=sub_id, endpoint=endpoint))
     if endpoint and hasattr(mgr, "unsubscribe"):
         return dict(mgr.unsubscribe(principal, endpoint=endpoint))
-    return {"ok": True, "removed": 0}
+    raise HTTPException(status_code=400, detail="endpoint or endpoint_id is required")
 
 
 @router.post("/subscriptions/clear-all")
@@ -215,6 +215,4 @@ def clear_all_push_subscriptions(
     mgr = _get_push(request)
     if hasattr(mgr, "clear_all_subscriptions"):
         return dict(mgr.clear_all_subscriptions(principal))
-    if hasattr(mgr, "clear_subscriptions"):
-        return dict(mgr.clear_subscriptions(principal))
-    return {"ok": True, "removed": 0}
+    raise HTTPException(status_code=501, detail="clear_all_subscriptions unavailable")

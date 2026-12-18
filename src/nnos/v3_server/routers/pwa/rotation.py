@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.routers.pwa._helpers import call_daemon, require_daemon
 from nnos.v3_server.security import verify_admin_token
 
@@ -74,7 +75,7 @@ def pwa_rotation_publish_start(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.start_rotation_publish,
             store_id,
@@ -86,6 +87,8 @@ def pwa_rotation_publish_start(
             account_mode=body.account_mode,
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
 
 
 @router.post(
@@ -98,7 +101,7 @@ def pwa_rotation_update_start_price(
     request: Request,
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
+    res = dict(
         call_daemon(
             d.update_rotation_start_prices,
             store_id,
@@ -107,3 +110,5 @@ def pwa_rotation_update_start_price(
             discount_pct=body.discount_pct,
         )
     )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res

@@ -294,11 +294,19 @@ def compute_band_ai_price_with_rationale(
     likes: int = 0,
     exposure_count: int = 0,
     season_status: str = "SHOULDER",
+    prev_band_price_krw: int = 0,
+    learned_pricer: Any | None = None,
 ) -> tuple[int, str]:
-    """Compute Band starting price: <40k uses 5k/10k base; >=40k uses 50-80% AI markdown."""
+    """Compute Band starting price: <40k uses 5k/10k base; >=40k uses 50-80% AI markdown.
+
+    Previous unsold Band price (`prev_band_price_krw`) is NEVER a floor/defense;
+    if the item was already exposed and unsold, it acts as a resistance ceiling
+    to lower the next Band starting price toward base_band.
+    """
     base_band = 10_000 if _is_band_padding_or_coat(sku) else 5_000
     price = max(0, int(current_price or sku.base_list_price_krw or 0))
     days = max(0, int(age_days or 0))
+    prev_ref = max(0, int(prev_band_price_krw or 0))
 
     # High-price items (>= 40,000 KRW): 50%~80% multi-factor AI markdown for Band auction entry
     if price >= 40_000:
@@ -328,10 +336,38 @@ def compute_band_ai_price_with_rationale(
         clamped_pct = max(50.0, min(80.0, discount_pct))
         raw_target = int(round(price * (100.0 - clamped_pct) / 100.0))
         final_price = max(base_band, _round_1000(raw_target, min_krw=base_band))
+
+        learned_note = ""
+        if learned_pricer is not None:
+            try:
+                rec = learned_pricer.recommend(sku, floor_krw=base_band)
+                rec_price = int(getattr(rec, "recommended_price_krw", 0) or 0)
+                rec_conf = float(getattr(rec, "confidence", 0.0) or 0.0)
+                if rec_price >= base_band and rec_conf >= 0.45:
+                    avg_price = int(round((final_price + rec_price) / 2.0))
+                    blended = _round_1000(avg_price, min_krw=base_band)
+                    if blended != final_price:
+                        final_price = max(base_band, blended)
+                        learned_note = " · 학습보정"
+            except Exception:
+                pass
+
+        resistance_note = ""
+        if exposure_count >= 1 and prev_ref > base_band:
+            resistance_cap = max(base_band, prev_ref - 2_000)
+            if final_price > resistance_cap:
+                final_price = resistance_cap
+                resistance_note = f" · 이전 {prev_ref:,}원 미판매 감가"
+
         actual_pct = max(0, int(round((price - final_price) * 100 / price)))
-        return final_price, f"AI -{actual_pct}% (4만원+ 감가 · {days}일 체류)"
+        rationale = (
+            f"AI -{actual_pct}% (4만원+ 감가 · {days}일 체류{learned_note}{resistance_note})"
+        )
+        return final_price, rationale
 
     label = "패딩·코트 기본가 10,000원" if base_band == 10_000 else "일반 의류 기본가 5,000원"
+    if exposure_count >= 1 and prev_ref > base_band:
+        label = f"{label} (이전 {prev_ref:,}원 미판매→기본가)"
     return base_band, label
 
 
@@ -349,8 +385,8 @@ def _compute_band_price_krw(
     season_status: str = "SHOULDER",
     learned_pricer: Any | None = None,
 ) -> int:
-    """Compute Band starting price using default 5k/10k base + 30-80% AI stale high-price drop."""
-    del band_floor, policy, learned_pricer
+    """Compute Band starting price using default 5k/10k base + 50-80% AI stale high-price drop."""
+    del band_floor, policy
     price, _ = compute_band_ai_price_with_rationale(
         sku,
         tier=tier,
@@ -360,6 +396,7 @@ def _compute_band_price_krw(
         likes=likes,
         exposure_count=exposure_count,
         season_status=season_status,
+        learned_pricer=learned_pricer,
     )
     return price
 

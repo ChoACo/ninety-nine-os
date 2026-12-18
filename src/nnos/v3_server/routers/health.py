@@ -16,9 +16,10 @@ KST = timezone(timedelta(hours=9))
 router = APIRouter(tags=["health"])
 
 
+@router.get("/health")
 @router.get("/api/health")
 @router.get("/api/v3/health")
-def get_health(request: Request) -> dict[str, Any]:
+async def get_health(request: Request) -> dict[str, Any]:
     settings = request.app.state.settings
     bus = request.app.state.event_bus
     bridge = getattr(request.app.state, "daemon_bridge", None)

@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Card templates (compact & large), photo carousels, detail sheet, and celebration FX.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
 import {
   buyerLabel,
   channelMeta,
@@ -14,7 +14,7 @@ import {
   sheet,
   state,
   storeLabel,
-} from "../core/context.js?v=331";
+} from "../core/context.js?v=340";
 
 export function triggerProgressCelebration(pct, isMilestone = false) {
   const wrap = document.getElementById("pickupProgressWrap");
@@ -92,7 +92,8 @@ export function openItemDetailSheet(item) {
         <div><span style="color:rgb(var(--theme-muted));">판매가</span><div style="font-weight:800;margin-top:2px;font-variant-numeric:tabular-nums;">${formatKrw(item.sold_price_krw)}</div></div>
         <div><span style="color:rgb(var(--theme-muted));">판매 채널</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(chLabel)}</div></div>
         <div><span style="color:rgb(var(--theme-muted));">판매 일시</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(String(item.sold_at || "-").replace("T", " ").slice(0, 16))}</div></div>
-        ${item.sku_code ? `<div><span style="color:rgb(var(--theme-muted));">SKU</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(item.sku_code)}</div></div>` : ""}
+        ${item.sku_code ? `<div><span style="color:rgb(var(--theme-muted));">1:1 연결 SKU</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(item.sku_code)}</div></div>` : `<div><span style="color:rgb(var(--theme-muted));">원장 1:1 대조</span><div style="font-weight:700;margin-top:2px;color:var(--accent-amber);">⚠ 미매칭 확인필요</div></div>`}
+        ${item.bunjang_pid ? `<div><span style="color:rgb(var(--theme-muted));">번개장터 상태</span><div style="font-weight:700;margin-top:2px;">${item.bunjang_hidden ? "🙈 숨김완료" : "⚡ 노출중"} (${escapeHtml(item.bunjang_pid)})</div></div>` : ""}
         ${item.brand ? `<div><span style="color:rgb(var(--theme-muted));">브랜드</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(item.brand)}</div></div>` : ""}
         ${item.size ? `<div><span style="color:rgb(var(--theme-muted));">사이즈</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(item.size)}</div></div>` : ""}
       </div>
@@ -193,7 +194,8 @@ export function buildCompactCardHtml(it, idx) {
           const cm = channelMeta(it.channel_code || state.channel);
           return `<span class="chip ${cm.cls}">${cm.icon} ${escapeHtml(cm.label)}</span>`;
         })()}
-        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
+        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : `<span class="chip warn">⚠ 1:1 미매칭</span>`}
+        ${it.bunjang_pid ? `<span class="chip ${it.bunjang_hidden ? "emerald" : "warn"}">${it.bunjang_hidden ? "번장 숨김" : "번장 노출중"}</span>` : ""}
       </div>
     </div>
   </article>`;
@@ -248,7 +250,8 @@ export function buildLargeCardHtml(it, idx) {
         })()}
         ${it.brand ? `<span class="chip">${escapeHtml(it.brand)}</span>` : ""}
         ${it.size ? `<span class="chip">${escapeHtml(it.size)}</span>` : ""}
-        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : ""}
+        ${it.sku_code ? `<span class="chip sky" style="font-family:var(--font-mono);">${escapeHtml(it.sku_code)}</span>` : `<span class="chip warn">⚠ 1:1 미매칭</span>`}
+        ${it.bunjang_pid ? `<span class="chip ${it.bunjang_hidden ? "emerald" : "warn"}">${it.bunjang_hidden ? "번장 숨김" : "번장 노출중"}</span>` : ""}
         ${it.sold_at ? `<span style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);margin-left:auto;">${escapeHtml(String(it.sold_at).replace("T", " ").slice(5, 16))}</span>` : ""}
       </div>
     </div>

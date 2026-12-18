@@ -11,6 +11,7 @@ from nnos.v3_server.system.reboot import (
 from nnos.v3_server.system.windows_boot import (
     ensure_windows_autologon_and_daily_reboot,
     ensure_windows_pagefile,
+    inspect_windows_boot_config,
 )
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "ensure_windows_autologon_and_daily_reboot",
     "ensure_windows_pagefile",
     "get_system_metrics",
+    "inspect_windows_boot_config",
     "is_damine_reboot_lockout",
     "schedule_windows_reboot",
 ]

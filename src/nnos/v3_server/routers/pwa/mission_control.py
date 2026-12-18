@@ -131,7 +131,5 @@ def pwa_exceptions_action(
             price_krw=body.get("price_krw"),
         )
     )
-    cache = get_hub_cache()
-    cache.invalidate(f"mc:{store_id}")
-    cache.invalidate(f"live:{store_id}")
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res

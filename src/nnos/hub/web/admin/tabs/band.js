@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Naver Band management tab.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=331";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
 import { showToast } from "/shared/hud.js";
-import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=331";
-import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=331";
+import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=340";
+import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=340";
 
 export function openBandDetailSheet(p, { onResolved } = {}) {
   if (!p) return;
@@ -30,6 +30,7 @@ export function openBandDetailSheet(p, { onResolved } = {}) {
         <div><span style="color:rgb(var(--theme-muted));">상태</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(isUnconfirmed ? "낙찰 미확인 (@멘션 없음)" : p.post_status || p.rotation_status || state.bandSubTab)}</div></div>
         ${buyer ? `<div><span style="color:rgb(var(--theme-muted));">${isUnconfirmed ? "추출 닉네임" : "구매자"}</span><div style="font-weight:800;margin-top:2px;">${isUnconfirmed ? escapeHtml(buyer) : `@${escapeHtml(buyer)}`}</div></div>` : ""}
         ${p.account_id ? `<div><span style="color:rgb(var(--theme-muted));">계정</span><div style="font-weight:700;margin-top:2px;">${p.account_id === "slot2" ? "계정 2" : "계정 1"}</div></div>` : ""}
+        ${p.sku_code ? `<div><span style="color:rgb(var(--theme-muted));">1:1 연결 SKU</span><div style="font-weight:700;margin-top:2px;font-family:var(--font-mono);">${escapeHtml(p.sku_code)}</div></div>` : `<div><span style="color:rgb(var(--theme-muted));">원장 1:1 대조</span><div style="font-weight:700;margin-top:2px;color:var(--accent-amber);">⚠ 미매칭 확인필요</div></div>`}
         ${p.brand ? `<div><span style="color:rgb(var(--theme-muted));">브랜드</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(p.brand)}</div></div>` : ""}
         ${p.size ? `<div><span style="color:rgb(var(--theme-muted));">사이즈</span><div style="font-weight:700;margin-top:2px;">${escapeHtml(p.size)}</div></div>` : ""}
       </div>
@@ -225,7 +226,7 @@ export async function renderBandView(signal) {
                 </button>
                 <div class="admin-item-body">
                   <div class="admin-item-title">${escapeHtml(p.title || p.band_pid || "")}</div>
-                  <div class="admin-item-meta">${formatKrw(priceVal)}${buyer ? ` · ${state.bandSubTab === "unconfirmed" ? `닉네임 ${escapeHtml(buyer)}` : `@${escapeHtml(buyer)}`}` : state.bandSubTab === "unconfirmed" ? " · 닉네임 확인필요" : ""}${tsRaw ? ` · ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""}</div>
+                  <div class="admin-item-meta">${formatKrw(priceVal)}${buyer ? ` · ${state.bandSubTab === "unconfirmed" ? `닉네임 ${escapeHtml(buyer)}` : `@${escapeHtml(buyer)}`}` : state.bandSubTab === "unconfirmed" ? " · 닉네임 확인필요" : ""}${tsRaw ? ` · ${escapeHtml(String(tsRaw).replace("T", " ").slice(5, 16))}` : ""} ${p.sku_code ? `· <span class="chip sky" style="padding:1px 6px;font-size:10px;">SKU ${escapeHtml(p.sku_code)}</span>` : `· <span class="chip warn" style="padding:1px 6px;font-size:10px;">⚠ 1:1 대조필요</span>`}</div>
                   ${unconfirmedActions}
                 </div>
               </div>`;

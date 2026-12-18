@@ -527,8 +527,20 @@ class ChannelCrossLinker:
             "total_band_posts": len(posts),
             "linked_1to1": linked_count,
             "visual_linked": visual_linked,
-            "band_only": max(0, len(posts) - linked_count),
+            "unlinked_band_posts": max(0, len(posts) - linked_count),
             "created_listings": created_listings,
+        }
+
+    def reconcile_live_first_1to1(self, *, days: int = 90) -> dict[str, int]:
+        """Re-parse notice posts, repair metadata, and perform 1:1 reconciliation."""
+        notice_count = self._band_repo.reconcile_notice_posts()
+        repaired_count = self._band_repo.repair_all_metadata(days=days)
+        self._band_repo.unlink_notice_auto_matches()
+        res = self.reconcile_band_to_skus(days=days)
+        return {
+            **res,
+            "notice_posts_separated": int(notice_count),
+            "repaired_metadata": int(repaired_count),
         }
 
 

@@ -63,7 +63,7 @@ def extract_band_post_title(body_text: object) -> str:
 
 
 _BAND_NOTICE_RE = re.compile(
-    r"업뎃|좋은\s*아침|마감했|공지|휴무|안녕하세요|안내드립니다|감사합니다",
+    r"업뎃|업데이트|좋은\s*아침|마감|공지|휴무|안녕하세요|안내|감사|고맙|택배|발송|배송|입금|정산|잠시뒤|잠시\s*후",
     re.IGNORECASE,
 )
 _BAND_PRODUCT_SIZE_RE = re.compile(
