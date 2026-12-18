@@ -396,7 +396,7 @@ class CashflowChannelingMixin:
             round_capacity = min(
                 requested_round_limit, per_account * len(accounts)
             )
-        interval = _snap_interval_to_ten(active_policy.band_interval_minutes)
+        interval = max(0, int(active_policy.band_interval_minutes or 0))
         base_start = _earliest_band_schedule(
             now,
             hour=active_policy.band_start_hour_kst,

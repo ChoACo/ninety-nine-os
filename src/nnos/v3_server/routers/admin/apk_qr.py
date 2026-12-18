@@ -21,7 +21,10 @@ def _resolve_apk_path(request: Request) -> Path:
         for cfg in getattr(settings, "stores", {}).values():
             data_dir = getattr(cfg, "data_dir", None)
             if data_dir is not None:
-                candidates.append(Path(data_dir) / "apk" / "99-os.apk")
+                p_dir = Path(data_dir)
+                candidates.append(p_dir / "apk" / "99-os.apk")
+                candidates.append(p_dir / "downloads" / "99-os.apk")
+                candidates.append(p_dir.parent / "downloads" / "99-os.apk")
         state_dir = getattr(settings, "state_dir", None)
         if state_dir is not None:
             candidates.append(Path(state_dir) / "apk" / "99-os.apk")

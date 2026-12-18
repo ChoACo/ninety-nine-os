@@ -1,9 +1,9 @@
 /**
  * Ninety-Nine OS Admin Command Center v3.2 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=210";
+import { escapeHtml } from "/shared/api.js?v=211";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=210";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=211";
 import { openQrScanner } from "/shared/qr_scanner.js";
 import { attachPullToRefresh } from "/shared/gestures.js?v=167";
 import { showToast } from "/shared/hud.js";
@@ -32,7 +32,7 @@ import "./core/qr_modal.js?v=304";
 import { renderControlView } from "./tabs/control.js?v=306";
 import { renderInventoryView } from "./tabs/inventory.js?v=308";
 import { renderBandView } from "./tabs/band.js?v=307";
-import { renderRotationView } from "./tabs/rotation.js?v=307";
+import { renderRotationView } from "./tabs/rotation.js?v=308";
 import { renderSystemView } from "./tabs/system.js?v=307";
 
 function renderStoreTabs() {

@@ -107,7 +107,7 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     )
     assert 20_000 <= stale_95d_pad <= 30_000
 
-    # Explicit override and schedule_date + interval must NOT be overwritten by 5k/10k
+    # Explicit override and schedule_date with zero interval must use exact start_time
     svc = CashflowService(db)
     now = datetime(2026, 12, 18, 9, 0, tzinfo=KST)
     res = svc.enqueue_band_channeling_reservations(
@@ -116,7 +116,7 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
             band_accounts=("default",),
             band_start_hour_kst=11,
             band_start_minute_kst=20,
-            band_interval_minutes=20,
+            band_interval_minutes=0,
             band_schedule_date_kst="2026-12-25",
             band_price_override_krw=13_000,
         ),
@@ -128,7 +128,7 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     assert [q["price_krw"] for q in res["queued"]] == [13_000, 13_000]
     assert [q["scheduled_for_kst"] for q in res["queued"]] == [
         "2026-12-25T11:20:00+09:00",
-        "2026-12-25T11:40:00+09:00",
+        "2026-12-25T11:20:00+09:00",
     ]
     assert skus.get_sku(men_padding.sku_id).band_list_price_krw == 13_000
     assert skus.get_sku(women_tee.sku_id).band_list_price_krw == 13_000

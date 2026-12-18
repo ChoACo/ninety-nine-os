@@ -798,12 +798,14 @@ def _snap_minute_to_ten(value: object, default: int = 0) -> int:
     return (minute // 10) * 10
 
 
-def _snap_interval_to_ten(value: object, default: int = 10) -> int:
+def _snap_interval_to_ten(value: object, default: int = 0) -> int:
     try:
         interval = int(value)
     except (TypeError, ValueError):
         interval = default
-    return max(10, (max(10, interval) // 10) * 10)
+    if interval <= 0:
+        return 0
+    return (interval // 10) * 10
 
 
 def _earliest_band_schedule(
@@ -856,7 +858,7 @@ class CashflowPolicy:
     band_accounts: tuple[str, ...] = ("default", "slot2")
     band_start_hour_kst: int = 10
     band_start_minute_kst: int = 0
-    band_interval_minutes: int = 10
+    band_interval_minutes: int = 0
     band_schedule_date_kst: str | None = None
     band_price_override_krw: int | None = None
     allow_below_floor: bool = False

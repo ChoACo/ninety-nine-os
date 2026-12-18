@@ -475,7 +475,7 @@ def list_bunjang_rotation_candidates(
         "defaults": {
             "schedule_date": now.date().isoformat(),
             "start_time": "10:00",
-            "interval_minutes": 10,
+            "interval_minutes": 0,
             "account_mode": "both",
         },
         "items": sliced,

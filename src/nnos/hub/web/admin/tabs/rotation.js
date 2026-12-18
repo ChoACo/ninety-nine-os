@@ -13,7 +13,7 @@ export function buildRotationTimelineText(count, dateStr, timeStr, intervalMin, 
   if (count <= 0) return "";
   const [hh, mm] = String(timeStr || "10:00").split(":").map((n) => Number(n || 0));
   const startTotal = hh * 60 + mm;
-  const iv = Math.max(10, Number(intervalMin || 10));
+  const iv = Math.max(0, Number(intervalMin || 0));
   const endTotal = startTotal + Math.max(0, count - 1) * iv;
   const fmt = (mins) =>
     `${String(Math.floor(mins / 60) % 24).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
@@ -23,8 +23,9 @@ export function buildRotationTimelineText(count, dateStr, timeStr, intervalMin, 
       : accountMode === "slot2"
         ? "계정 2 단독"
         : "계정 1 단독";
-  const priceText = customPrice > 0 ? ` · 일괄 시작가 ${formatKrw(customPrice)}` : " · 추천가 기준";
-  return `🗓 ${String(dateStr || "").slice(5)} ${fmt(startTotal)} ~ ${fmt(endTotal)} · ${count}건 (${iv}분 간격) · ${acctText}${priceText}`;
+  const priceText = customPrice > 0 ? ` · 일괄 시작가 ${formatKrw(customPrice)}` : " · 기본/AI 인하가 기준";
+  const timeRange = iv > 0 ? `${fmt(startTotal)} ~ ${fmt(endTotal)} (${iv}분 간격)` : `${fmt(startTotal)} 일괄 예약 (간격 없음)`;
+  return `🗓 ${String(dateStr || "").slice(5)} ${timeRange} · ${count}건 · ${acctText}${priceText}`;
 }
 
 export function openRotationDetailSheet(c) {
@@ -237,8 +238,9 @@ export async function renderRotationView(signal) {
             <input id="rotTime" type="time" class="input" value="10:00" />
           </label>
           <label class="rot-option-field">
-            <span>간격 (분)</span>
-            <input id="rotInterval" type="number" class="input" value="10" min="10" max="120" title="간격(분)" />
+            <span>예약 간격</span>
+            <input id="rotInterval" type="hidden" value="0" />
+            <div class="input" style="display:flex;align-items:center;opacity:0.85;font-size:12px;">간격 없음 (일괄 예약)</div>
           </label>
           <label class="rot-option-field">
             <span>시작가 (선택)</span>
@@ -416,7 +418,7 @@ export async function renderRotationView(signal) {
         sku_ids: skuIds,
         schedule_date: document.getElementById("rotDate").value,
         start_time: document.getElementById("rotTime").value,
-        interval_minutes: Math.max(10, Number(document.getElementById("rotInterval").value || 10)),
+        interval_minutes: 0,
         account_mode: document.getElementById("rotAccount").value,
       };
       if (rawPrice >= 1000) body.start_price_krw = rawPrice;

@@ -17,7 +17,7 @@ class RotationPublishRequest(BaseModel):
     sku_ids: list[str] = Field(default_factory=list)
     schedule_date: str = ""
     start_time: str = "10:00"
-    interval_minutes: int = 10
+    interval_minutes: int = 0
     start_price_krw: int | None = None
     account_mode: str = "both"
 

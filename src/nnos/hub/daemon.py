@@ -2890,7 +2890,7 @@ class HeadlessHubDaemon:
         sku_ids: list[str],
         schedule_date: str = "",
         start_time: str = "10:00",
-        interval_minutes: int = 10,
+        interval_minutes: int = 0,
         start_price_krw: int | None = None,
         account_mode: str = "both",
     ) -> dict[str, Any]:
@@ -2911,7 +2911,7 @@ class HeadlessHubDaemon:
         else:
             raise ValueError(f"Unsupported account_mode: {account_mode!r}")
 
-        interval = max(10, min(120, int(interval_minutes or 10)))
+        interval = 0
         start_h, start_m = 10, 0
         raw_time = str(start_time or "10:00").strip()
         if ":" in raw_time:
