@@ -28,7 +28,8 @@ export function initPwaAndNotifications({ client, surface, hudBtn, installBtn = 
   const isFcmSupportedApk = async () => {
     try {
       const info = await window.Capacitor?.Plugins?.App?.getInfo?.();
-      return String(info?.id || "") === "store.ninetynine.os";
+      const pkg = String(info?.id || "");
+      return pkg === "store.ninetynine.os" || pkg === "store.ninetynine.pickup";
     } catch {
       return false;
     }
