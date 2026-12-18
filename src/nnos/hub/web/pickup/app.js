@@ -27,7 +27,7 @@ import {
   updateScopeKpi,
   VIEW_MODE_KEY,
   wakeLockBtn,
-} from "./core/context.js?v=306";
+} from "./core/context.js?v=307";
 import {
   bindOfflineQueueListeners,
   enqueueOfflineToggle,
