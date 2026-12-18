@@ -29,10 +29,10 @@ import {
   updateMobileNavIndicators,
 } from "./core/live_ops.js?v=331";
 import "./core/qr_modal.js?v=331";
-import { renderControlView } from "./tabs/control.js?v=331";
+import { renderControlView } from "./tabs/control.js?v=333";
 import { renderInventoryView } from "./tabs/inventory.js?v=331";
 import { renderBandView } from "./tabs/band.js?v=331";
-import { renderRotationView } from "./tabs/rotation.js?v=331";
+import { renderRotationView } from "./tabs/rotation.js?v=332";
 import { renderSystemView } from "./tabs/system.js?v=331";
 
 function renderStoreTabs() {

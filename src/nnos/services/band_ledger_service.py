@@ -281,6 +281,10 @@ class BandLedgerServiceMixin:
             grace_days=7
         )
         listing_reconcile = band_repo.reconcile_channel_listings()
+        from nnos.ledger.band_head import deduplicate_active_band_posts
+
+        with self.db.write_transaction() as conn:
+            band_dedup = deduplicate_active_band_posts(conn)
         return {
             "total_posts": int(scan.get("total", len(rows))),
             "matched_skus": int(link_result.get("linked_1to1", 0)),
@@ -296,8 +300,74 @@ class BandLedgerServiceMixin:
             "sanitized_photo_rows": int(sanitized_photos.get("cleaned_rows") or 0),
             "notice_auto_links_removed": notice_auto_links,
             "band_listing_reconcile": listing_reconcile,
+            "superseded_duplicate_posts": int(band_dedup.get("superseded_posts", 0)),
             "deleted_posts": len(deleted_pids),
             "days": days,
+        }
+
+    def sync_band_live_reservations(
+        self,
+        *,
+        accounts: Sequence[str] = ("default", "slot2"),
+        background: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect live Band '예약된 게시글' per account and reconcile DB RESERVED rows."""
+        self._assert_not_in_damine_band_lockout()
+        from nnos.channels.band.shell_band.band_batch import inspect_account_reservations
+        from nnos.channels.band.shell_band.band_session import BandSession
+        from nnos.ledger.band_head import (
+            deduplicate_active_band_posts,
+            reconcile_live_reservations,
+        )
+        from nnos.transports.chrome_guard import acquire_global_chrome_lock
+
+        storage = getattr(self, "storage", None)
+        app_root = getattr(storage, "app_root", None) if storage is not None else None
+        per_account: dict[str, dict[str, Any]] = {}
+        total_live = 0
+        total_promoted = 0
+        total_cancelled = 0
+        total_deduped = 0
+
+        for raw_acct in accounts:
+            acc = str(raw_acct or "default").strip() or "default"
+            session_root = (app_root / "band" / acc) if app_root is not None else None
+            if acc != "default" and session_root is not None and not session_root.exists():
+                continue
+            session = BandSession(root=session_root)
+            try:
+                with acquire_global_chrome_lock():
+                    info = inspect_account_reservations(session, background=background)
+            except Exception as exc:
+                logger.warning("Band reservation live sync failed (%s): %s", acc, exc)
+                per_account[acc] = {"logged_in": False, "error": f"{type(exc).__name__}: {exc}"}
+                continue
+            if not info.get("logged_in"):
+                per_account[acc] = {"logged_in": False, "reserved_count": None}
+                continue
+            live_posts = list(info.get("reserved_posts") or ())
+            with self.db.write_transaction() as conn:
+                rec = reconcile_live_reservations(
+                    conn,
+                    account_id=acc,
+                    live_reserved_posts=live_posts,
+                )
+            per_account[acc] = {"logged_in": True, **rec}
+            total_live += int(rec.get("live_reserved_count", 0))
+            total_promoted += int(rec.get("promoted_published", 0))
+            total_cancelled += int(rec.get("cancelled_on_band", 0))
+            total_deduped += int(rec.get("deduped_existing", 0))
+
+        with self.db.write_transaction() as conn:
+            band_dedup = deduplicate_active_band_posts(conn)
+
+        return {
+            "accounts": per_account,
+            "live_reserved_count": total_live,
+            "promoted_published": total_promoted,
+            "cancelled_on_band": total_cancelled,
+            "deduped_existing": total_deduped,
+            "superseded_posts": int(band_dedup.get("superseded_posts", 0)),
         }
 
     def import_band_incremental_ledger(

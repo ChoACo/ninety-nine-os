@@ -420,6 +420,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 payload.update(
                     {
                         "bunjang_hidden": hidden,
+                        "bunjang_remote_absent": False,
                         "bunjang_metrics_synced_at": synced_at,
                     }
                 )
@@ -496,6 +497,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                         attributes.update(
                             {
                                 "bunjang_hidden": hidden,
+                                "bunjang_remote_absent": False,
                                 "bunjang_metrics_synced_at": synced_at,
                             }
                         )
@@ -625,6 +627,17 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                     )
             sold_detected_count += len(detected_sold_pids)
             unconfirmed_count += len(set(missing_active).difference(detected_sold_pids))
+            if remote_pids and not failures:
+                from nnos.ledger.bunjang_head import mark_remote_absent_listings
+
+                with self.db.write_transaction() as conn:
+                    mark_remote_absent_listings(
+                        conn,
+                        account_id=adapter.account_id,
+                        live_remote_pids=remote_pids,
+                        recent_sold_pids=recent_sold_pids,
+                        now_iso=kst_now().isoformat(timespec="seconds"),
+                    )
             if progress_callback is not None:
                 progress_callback(
                     adapter_index,
@@ -664,6 +677,14 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 (kst_now().isoformat(timespec="seconds"),),
             )
             result["sold_draft_cleanup_count"] = max(0, int(cleanup_cursor.rowcount or 0))
+            from nnos.ledger.bunjang_head import deduplicate_bunjang_listings
+            from nnos.ledger.sku_head import reconcile_sku_state_invariants
+
+            now_sync_iso = kst_now().isoformat(timespec="seconds")
+            bj_dedup = deduplicate_bunjang_listings(conn, now_iso=now_sync_iso)
+            sku_heal = reconcile_sku_state_invariants(conn, now_iso=now_sync_iso)
+            result["bunjang_dedup_removed"] = int(bj_dedup.get("removed_rows", 0))
+            result["sku_state_healed"] = int(sku_heal.get("total_healed", 0))
         if failures:
             result["failed_count"] = len(failures)
             result["failed"] = failures

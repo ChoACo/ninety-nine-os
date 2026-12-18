@@ -22,6 +22,12 @@ class RotationPublishRequest(BaseModel):
     account_mode: str = "both"
 
 
+class RotationStartPriceRequest(BaseModel):
+    sku_ids: list[str] = Field(default_factory=list)
+    start_price_krw: int | None = None
+    discount_pct: float | None = None
+
+
 @router.get(
     "/api/stores/{store_id}/rotation/candidates",
     dependencies=[Depends(verify_admin_token)],
@@ -78,5 +84,26 @@ def pwa_rotation_publish_start(
             interval_minutes=body.interval_minutes,
             start_price_krw=body.start_price_krw,
             account_mode=body.account_mode,
+        )
+    )
+
+
+@router.post(
+    "/api/stores/{store_id}/rotation/start-price",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_rotation_update_start_price(
+    store_id: str,
+    body: RotationStartPriceRequest,
+    request: Request,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    return dict(
+        call_daemon(
+            d.update_rotation_start_prices,
+            store_id,
+            sku_ids=body.sku_ids,
+            start_price_krw=body.start_price_krw,
+            discount_pct=body.discount_pct,
         )
     )

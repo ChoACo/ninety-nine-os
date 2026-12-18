@@ -255,12 +255,78 @@ class BandPublisher:
         return f"reserved://{job.account_id or 'default'}/{job.scheduled_at}/{first_line}"
 
     @staticmethod
-    def _pick_date(page, when: datetime) -> None:
-        # Filled only when the native date entry is editable; reject unsupported UI.
+    def _matches_date_value(raw: str, when: datetime) -> bool:
+        digits = [int(x) for x in re.findall(r"\d+", str(raw or ""))]
+        if len(digits) < 3:
+            return False
+        return digits[0] == when.year and digits[1] == when.month and digits[2] == when.day
+
+    @classmethod
+    def _pick_date(cls, page, when: datetime) -> None:
+        """Select ``when`` via BAND's calendar popup or editable date input and verify."""
         date_input = page.get_by_role("textbox", name="날짜 설정", exact=True)
+        target_ym = (when.year, when.month)
+
+        # 1. Try visible calendar popup first (handles readonly inputs & updates React/Backbone state)
+        try:
+            cal_root = page.locator(
+                ".calendar, .uCalendar, .datePicker, [class*='calendar' i], "
+                "[class*='datePicker' i], [data-viewname*='Calendar' i]"
+            ).filter(has_text=re.compile(r"20\d{2}"))
+            if cal_root.count() > 0 and cal_root.first.is_visible():
+                cal = cal_root.first
+                for _ in range(14):
+                    header_txt = cal.inner_text()
+                    ym_match = re.search(r"(20\d{2})\s*[.\-년]\s*(\d{1,2})", header_txt)
+                    if not ym_match:
+                        break
+                    cur_ym = (int(ym_match.group(1)), int(ym_match.group(2)))
+                    if cur_ym == target_ym:
+                        break
+                    btn_pattern = (
+                        re.compile(r"다음|next|>", re.IGNORECASE)
+                        if cur_ym < target_ym
+                        else re.compile(r"이전|prev|<", re.IGNORECASE)
+                    )
+                    nav_btn = cal.get_by_role("button", name=btn_pattern)
+                    if nav_btn.count() > 0 and nav_btn.first.is_visible():
+                        nav_btn.first.click()
+                        page.wait_for_timeout(180)
+                    else:
+                        break
+                day_str = str(when.day)
+                day_btns = cal.get_by_role("button", name=day_str, exact=True)
+                for idx in range(day_btns.count()):
+                    btn = day_btns.nth(idx)
+                    if btn.is_visible() and btn.is_enabled():
+                        btn.click()
+                        page.wait_for_timeout(200)
+                        if cls._matches_date_value(date_input.input_value(), when):
+                            return
+                        break
+        except Exception:
+            pass
+
+        # 2. Editable native textbox fallback with explicit change/blur events + post-verification
         if date_input.get_attribute("readonly") is None:
-            date_input.fill(f"{when.year}. {when.month:02d}. {when.day:02d}.")
+            formatted = f"{when.year}. {when.month:02d}. {when.day:02d}."
+            date_input.fill(formatted)
+            try:
+                date_input.evaluate(
+                    """el => {
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }"""
+                )
+            except Exception:
+                pass
+            date_input.press("Enter")
             date_input.press("Tab")
-            page.wait_for_timeout(150)
-            return
+            page.wait_for_timeout(200)
+            if cls._matches_date_value(date_input.input_value(), when):
+                return
+            raise RuntimeError(
+                f"예약 날짜 적용 검증 실패: 요청={when.date().isoformat()}, "
+                f"입력값={date_input.input_value()!r}"
+            )
         raise RuntimeError("날짜 선택기 구조 확인이 필요합니다. 게시글은 저장하지 않았습니다.")

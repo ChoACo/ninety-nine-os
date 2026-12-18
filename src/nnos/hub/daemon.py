@@ -598,9 +598,15 @@ class HeadlessHubDaemon:
         ]
         limit = max(1, int(activity_limit))
         recent = _normalize_activity_items(engine.recent_activity(limit=limit))
+        aos_health = (
+            engine.autonomous_os_health()
+            if callable(getattr(engine, "autonomous_os_health", None))
+            else {}
+        )
         return {
             "store_id": store_id,
             "telemetry": status,
+            "autonomous_os": aos_health,
             "gears": gears,
             "recent_activity": recent,
         }
@@ -2971,6 +2977,48 @@ class HeadlessHubDaemon:
         data["publish_job"] = self.get_rotation_publish_status(store_id)
         return data
 
+    def update_rotation_start_prices(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str],
+        start_price_krw: int | None = None,
+        discount_pct: float | None = None,
+    ) -> dict[str, Any]:
+        """Update or reset Band starting prices for selected rotation SKUs and notify UI."""
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        clean_ids = list(
+            dict.fromkeys(str(s).strip() for s in (sku_ids or []) if str(s or "").strip())
+        )
+        if not clean_ids:
+            raise ValueError("최소 1개 이상의 상품을 선택해 주세요.")
+        updated = update_skus_band_start_price(
+            runtime.db,
+            clean_ids,
+            start_price_krw=start_price_krw,
+            discount_pct=discount_pct,
+        )
+        self.emit_store_mutation(
+            store_id,
+            "rotation_start_price_updated",
+            sku_id=clean_ids[0] if len(clean_ids) == 1 else None,
+            payload={
+                "updated_count": updated,
+                "start_price_krw": start_price_krw,
+                "discount_pct": discount_pct,
+            },
+        )
+        return {
+            "ok": True,
+            "store_id": store_id,
+            "updated_count": updated,
+            "start_price_krw": start_price_krw,
+            "discount_pct": discount_pct,
+        }
+
     def start_rotation_publish(
         self,
         store_id: str,
@@ -3941,6 +3989,11 @@ class HeadlessHubDaemon:
             source_label = "사진 요청 대기 중 (메인 PC 우선 → 서버 자체 폴백)"
 
         cw_tel = dict(engine.telemetry_status()) if engine is not None else {}
+        aos_health = (
+            engine.autonomous_os_health()
+            if engine is not None and callable(getattr(engine, "autonomous_os_health", None))
+            else {}
+        )
         band_scan_job = self.get_band_scan_status(store_id)
         rotation_job = self.get_rotation_publish_status(store_id)
 
@@ -3990,6 +4043,7 @@ class HeadlessHubDaemon:
                 "last_at": str(mt.get("last_at") or ""),
                 "last_detail": str(mt.get("last_detail") or ""),
             },
+            "autonomous_os": aos_health,
             "active_jobs": {
                 "clockwork": {
                     "state": str(cw_tel.get("state") or "IDLE"),

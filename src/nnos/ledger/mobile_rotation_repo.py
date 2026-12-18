@@ -102,42 +102,86 @@ def _score_band_recommendation(
     views: int,
     likes: int,
     current_price_krw: int,
+    season_status: str = "SHOULDER",
 ) -> tuple[int, str]:
-    """Compute transparent 0..100 Band rotation recommendation score and concise Korean reason."""
-    score = 20
+    """Compute high-end 6-factor 0..100 Band rotation AI score and concise Korean rationale."""
     reasons: list[str] = []
 
-    if age_days >= 30:
-        score += 40
-        reasons.append(f"장기 체류 {age_days}일")
+    # 1. Age decay pressure (0..30)
+    if age_days >= 60:
+        age_pts = 30
+        reasons.append(f"장기체류 {age_days}일")
+    elif age_days >= 30:
+        age_pts = 27
+        reasons.append(f"체류 {age_days}일")
     elif age_days >= 14:
-        score += 28
+        age_pts = 22
         reasons.append(f"체류 {age_days}일")
     elif age_days >= 7:
-        score += 15
+        age_pts = 14
         reasons.append(f"체류 {age_days}일")
-
-    if exposure_count == 0:
-        score += 20
-        reasons.append("밴드 미노출")
-    elif exposure_count == 1:
-        score += 8
-        reasons.append("밴드 1회 노출")
+    elif age_days >= 5:
+        age_pts = 8
     else:
-        score -= min(15, exposure_count * 5)
+        age_pts = 0
 
-    if age_days >= 10 and views <= 15 and likes <= 1:
-        score += 12
+    # 2. Bunjang liquidity stagnation (-8..+20)
+    daily_views = float(views) / float(max(1, age_days))
+    like_rate = float(likes) / float(max(1, views))
+    if age_days >= 7 and daily_views < 1.5 and likes <= 1:
+        stag_pts = 20
         reasons.append("번장 반응 정체")
-    elif likes >= 5:
-        score -= 8
+    elif age_days >= 5 and views <= 15 and likes == 0:
+        stag_pts = 14
+        reasons.append("초기 저반응")
+    elif likes >= 5 or (views >= 15 and like_rate >= 0.12):
+        stag_pts = -8
+        reasons.append("번장 인기")
+    else:
+        stag_pts = 6
 
-    if 10_000 <= current_price_krw <= 45_000:
-        score += 8
-        reasons.append("밴드 적합 가격대")
+    # 3. Band exposure & recycle balance (4..20)
+    if exposure_count == 0:
+        exp_pts = 20
+        reasons.append("미노출")
+    elif exposure_count == 1:
+        exp_pts = 15
+        reasons.append("재노출 1회")
+    elif exposure_count == 2:
+        exp_pts = 10
+        reasons.append("재노출 2회")
+    else:
+        exp_pts = 4
 
-    clamped = max(0, min(100, score))
-    reason_text = " · ".join(reasons[:2]) if reasons else "밴드 전환 가능"
+    # 4. Seasonality golden-time (-8..+14)
+    norm_season = str(season_status or "SHOULDER").strip().upper()
+    if norm_season == "PEAK":
+        season_pts = 14
+        reasons.append("성수기")
+    elif norm_season == "OFF_SEASON":
+        season_pts = -8
+    else:
+        season_pts = 6
+
+    # 5. Price elasticity & 40k+ markdown attractiveness (4..10)
+    if current_price_krw >= 40_000:
+        price_pts = 10
+        reasons.append("4만원+ 감가")
+    elif 10_000 <= current_price_krw < 40_000:
+        price_pts = 8
+    else:
+        price_pts = 4
+
+    # 6. Capital velocity bonus (0..6)
+    if current_price_krw >= 40_000 and age_days >= 30:
+        cap_pts = 6
+    elif current_price_krw >= 25_000 and age_days >= 14:
+        cap_pts = 3
+    else:
+        cap_pts = 0
+
+    clamped = max(0, min(100, age_pts + stag_pts + exp_pts + season_pts + price_pts + cap_pts))
+    reason_text = " · ".join(reasons[:3]) if reasons else "밴드 전환 적합"
     return clamped, reason_text
 
 
@@ -296,7 +340,9 @@ def list_bunjang_rotation_candidates(
         )
         market_tier = str(attrs.get("market_tier") or "NON_MAINSTREAM").strip().upper()
         season_status = str(attrs.get("season_status") or "SHOULDER").strip().upper()
-        age_days = _calc_age_days(str(row["listed_since"] or ""), now)
+        bunjang_reg_iso = str(payload.get("bunjang_registered_at") or "").strip()
+        effective_since = bunjang_reg_iso or str(row["listed_since"] or "")
+        age_days = _calc_age_days(effective_since, now)
         current_price = int(row["bj_listed_price_krw"] or row["base_list_price_krw"] or 0)
 
         listing_info = inspect_band_listings_for_rotation(
@@ -323,6 +369,35 @@ def list_bunjang_rotation_candidates(
             cooldown_days=7,
         )
 
+        # Bunjang 5~7 day maturity guard for Bunjang-listed never-posted items
+        # (existing Band items with exposure_count >= 1 remain counted under Band cooldown rules;
+        # ANALYZED items not listed on Bunjang are immediately eligible for Band)
+        eff_selectable = slot_info.selectable
+        eff_tier = slot_info.tier
+        eff_status_label = slot_info.status_label
+        is_bunjang_listed = bool(row["bj_pid"]) or str(row["state"] or "").upper() == "LISTED"
+        if exposure_count == 0 and eff_selectable and is_bunjang_listed:
+            if age_days < 5:
+                eff_selectable = False
+                eff_tier = 9
+                eff_status_label = f"신상 보호 ({age_days}일/5일 미만)"
+            elif age_days < 7:
+                if views <= 15 and likes == 0:
+                    eff_status_label = f"조기 진입 ({age_days}일 · 저반응)"
+                else:
+                    eff_selectable = False
+                    eff_tier = 8
+                    eff_status_label = f"번장 활성 ({age_days}일/7일 대기)"
+
+        raw_band_list_price = int(row["band_list_price_krw"] or 0)
+        base_price_val = int(row["base_list_price_krw"] or 0)
+        is_synced_copy = (
+            raw_band_list_price >= 15_000
+            and base_price_val > 0
+            and raw_band_list_price == base_price_val
+        )
+        is_custom_band_price = raw_band_list_price >= 1_000 and not is_synced_copy
+
         sku_obj = Sku(
             sku_id=sku_id,
             sku_code=sku_code or sku_id,
@@ -333,13 +408,13 @@ def list_bunjang_rotation_candidates(
             size=size,
             category=category,
             gender_target=gender_enum,
-            base_list_price_krw=int(row["base_list_price_krw"] or 0),
-            band_list_price_krw=int(row["band_list_price_krw"] or 0) or None,
+            base_list_price_krw=base_price_val,
+            band_list_price_krw=raw_band_list_price or None,
         )
         band_price, price_reason = _suggest_band_price(
             current_price,
-            int(row["band_list_price_krw"] or 0),
-            base_list_price_krw=int(row["base_list_price_krw"] or 0),
+            raw_band_list_price,
+            base_list_price_krw=base_price_val,
             sku=sku_obj,
             age_days=age_days,
             views=views,
@@ -357,8 +432,9 @@ def list_bunjang_rotation_candidates(
             views=views,
             likes=likes,
             current_price_krw=current_price,
+            season_status=season_status,
         )
-        combined_reason = f"{slot_info.status_label} · {price_reason} · {ai_reason}"
+        combined_reason = f"{eff_status_label} · {price_reason} · {ai_reason}"
 
         sku_photos = media_map.get(sku_id, [])
         photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))
@@ -380,7 +456,9 @@ def list_bunjang_rotation_candidates(
                 "gender_target": gender_enum.value,
                 "current_price_krw": current_price,
                 "suggested_band_price_krw": band_price,
-                "band_list_price_krw": int(row["band_list_price_krw"] or 0),
+                "band_list_price_krw": raw_band_list_price,
+                "is_custom_band_price": is_custom_band_price,
+                "price_reason": price_reason,
                 "age_days": age_days,
                 "views": views,
                 "likes": likes,
@@ -389,9 +467,9 @@ def list_bunjang_rotation_candidates(
                     latest_posted.isoformat(timespec="seconds") if latest_posted else ""
                 ),
                 "days_since_post": slot_info.days_since_post,
-                "rotation_tier": slot_info.tier,
-                "rotation_status_label": slot_info.status_label,
-                "selectable": slot_info.selectable,
+                "rotation_tier": eff_tier,
+                "rotation_status_label": eff_status_label,
+                "selectable": eff_selectable,
                 "rotation_status": str(row["rotation_status"] or "ELIGIBLE"),
                 "preferred_slot": preferred_slot,
                 "planned_account": "",
@@ -464,6 +542,38 @@ def list_bunjang_rotation_candidates(
         "locked": len(locked_items),
         "selectable": len(ordered_selectable),
     }
+    default_reserved = 0
+    slot2_reserved = 0
+    with db.read_connection() as conn:
+        res_rows = conn.execute(
+            """
+            SELECT COALESCE(account_id, 'default') AS account_id, COUNT(*) AS cnt
+            FROM channel_listings
+            WHERE LOWER(channel_code) = 'band'
+              AND listing_status = 'RESERVED'
+            GROUP BY COALESCE(account_id, 'default');
+            """
+        ).fetchall()
+        for rr in res_rows:
+            aid = str(rr["account_id"] or "default").strip().lower()
+            cnt_val = int(rr["cnt"] or 0)
+            if aid == "slot2":
+                slot2_reserved += cnt_val
+            else:
+                default_reserved += cnt_val
+
+    account_slots = {
+        "default": {
+            "used": default_reserved,
+            "limit": 30,
+            "remaining": max(0, 30 - default_reserved),
+        },
+        "slot2": {
+            "used": slot2_reserved,
+            "limit": 30,
+            "remaining": max(0, 30 - slot2_reserved),
+        },
+    }
     return {
         "store_id": store_id,
         "sort_by": norm_sort,
@@ -472,6 +582,7 @@ def list_bunjang_rotation_candidates(
         "total_count": len(all_ordered),
         "returned_count": len(sliced),
         "tier_counts": tier_counts,
+        "account_slots": account_slots,
         "defaults": {
             "schedule_date": now.date().isoformat(),
             "start_time": "10:00",
@@ -485,14 +596,71 @@ def list_bunjang_rotation_candidates(
 def update_skus_band_start_price(
     db: Any,
     sku_ids: list[str],
-    start_price_krw: int,
+    start_price_krw: int | None = None,
+    *,
+    discount_pct: float | None = None,
 ) -> int:
-    """Persist user-chosen Band starting price on selected SKUs before reservation publish."""
-    if not sku_ids or start_price_krw <= 0:
+    """Persist custom Band start price, apply Bunjang discount_pct, or reset to AI (None/0)."""
+    clean_ids = list(dict.fromkeys(str(s).strip() for s in (sku_ids or []) if str(s or "").strip()))
+    if not clean_ids:
         return 0
     ts = kst_now().isoformat()
-    placeholders = ",".join("?" for _ in sku_ids)
-    with db.write_connection() as conn:
+    placeholders = ",".join("?" for _ in clean_ids)
+
+    if discount_pct is not None:
+        pct = max(10.0, min(90.0, float(discount_pct)))
+        updated = 0
+        with db.write_transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT s.sku_id,
+                       COALESCE(cl.listed_price_krw, s.base_list_price_krw, 0) AS ref_price
+                FROM skus AS s
+                LEFT JOIN channel_listings AS cl
+                  ON cl.sku_id = s.sku_id
+                 AND LOWER(cl.channel_code) = 'bunjang'
+                 AND cl.listing_status = 'ACTIVE'
+                WHERE s.sku_id IN ({placeholders})
+                  AND s.state NOT IN ('SOLD', 'LIQUIDATED');
+                """,
+                tuple(clean_ids),
+            ).fetchall()
+            for r in rows:
+                ref_price = int(r["ref_price"] or 0)
+                if ref_price <= 0:
+                    continue
+                target = _snap_1000(int(round(ref_price * (100.0 - pct) / 100.0)))
+                cur = conn.execute(
+                    """
+                    UPDATE skus
+                    SET band_list_price_krw = ?,
+                        lock_version = lock_version + 1,
+                        updated_at = ?
+                    WHERE sku_id = ?
+                      AND state NOT IN ('SOLD', 'LIQUIDATED');
+                    """,
+                    (target, ts, str(r["sku_id"])),
+                )
+                updated += int(cur.rowcount or 0)
+        return updated
+
+    if start_price_krw is None or int(start_price_krw) <= 0:
+        with db.write_transaction() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE skus
+                SET band_list_price_krw = 0,
+                    lock_version = lock_version + 1,
+                    updated_at = ?
+                WHERE sku_id IN ({placeholders})
+                  AND state NOT IN ('SOLD', 'LIQUIDATED');
+                """,
+                (ts, *clean_ids),
+            )
+            return int(cur.rowcount or 0)
+
+    snapped = max(1_000, int(round(int(start_price_krw) / 1_000.0)) * 1_000)
+    with db.write_transaction() as conn:
         cur = conn.execute(
             f"""
             UPDATE skus
@@ -502,7 +670,7 @@ def update_skus_band_start_price(
             WHERE sku_id IN ({placeholders})
               AND state NOT IN ('SOLD', 'LIQUIDATED');
             """,
-            (int(start_price_krw), ts, *sku_ids),
+            (snapped, ts, *clean_ids),
         )
         return int(cur.rowcount or 0)
 

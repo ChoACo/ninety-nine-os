@@ -90,17 +90,21 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     men_pad_price = _compute_band_price_krw(
         men_padding, "MAINSTREAM", 42_000, 0, policy
     )
+    men_pad_under40k = _compute_band_price_krw(
+        men_padding, "MAINSTREAM", 35_000, 0, policy
+    )
     women_tee_price = _compute_band_price_krw(
         women_tee, "NON_MAINSTREAM", 18_000, 0, policy
     )
-    assert men_pad_price == 10_000
-    assert women_tee_price == 5_000
+    assert men_pad_price == 21_000  # >=40k: 50% AI markdown
+    assert men_pad_under40k == 10_000  # <40k padding base
+    assert women_tee_price == 5_000  # <40k normal base
 
     # Stale high-price SKUs must apply 30%~80% AI markdown floored at base price
     stale_45d = _compute_band_price_krw(
         women_tee, "MAINSTREAM", 42_000, 0, policy, age_days=45
     )
-    assert 15_000 <= stale_45d <= 25_000
+    assert 8_000 <= stale_45d <= 21_000
 
     stale_95d_pad = _compute_band_price_krw(
         men_padding, "NON_MAINSTREAM", 100_000, 0, policy, age_days=95, exposure_count=2

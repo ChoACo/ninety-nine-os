@@ -66,26 +66,51 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         uses_band_cdp=False,
     ),
     ClockworkGear(
+        gear_id="ssot_drift_self_heal",
+        label="원장 가계도 자가치유 · 30일 폐기",
+        interval_sec=1800,
+        priority=3,
+        uses_band_cdp=False,
+        channel_scope="ledger",
+    ),
+    ClockworkGear(
+        gear_id="band_reservation_live_sync",
+        label="밴드 예약글 실시간 상태 대조",
+        interval_sec=600,
+        priority=4,
+        uses_band_cdp=True,
+        channel_scope="band",
+    ),
+    ClockworkGear(
         gear_id="band_incremental_sync",
         label="밴드 최근 3일 증분 동기화",
         interval_sec=600,
-        priority=3,
+        priority=5,
         uses_band_cdp=True,
         channel_scope="band",
     ),
     ClockworkGear(
         gear_id="bunjang_sold_sync",
-        label="번장 판매완료 증분 동기화",
+        label="번장 실시간 · 판매완료 통합 동기화",
         interval_sec=900,
-        priority=4,
+        priority=6,
         uses_band_cdp=False,
         channel_scope="both",
+    ),
+    ClockworkGear(
+        gear_id="band_30d_full_reconcile",
+        label="밴드 30일 삭제·원장 일일 대조",
+        interval_sec=86400,
+        priority=7,
+        uses_band_cdp=True,
+        channel_scope="band",
+        error_backoff_sec=1800,
     ),
     ClockworkGear(
         gear_id="band_7d_grace_cleanup",
         label="밴드 판매 7일 경과 번장 자동 삭제",
         interval_sec=3600,
-        priority=5,
+        priority=8,
         uses_band_cdp=False,
     ),
 )
@@ -139,6 +164,9 @@ class AutonomousClockworkEngine:
         self.last_result: ClockworkRunResult | None = None
         self._activity_log: deque[ClockworkRunResult] = deque(maxlen=25)
         self._paused: bool = False
+        self._last_run_at: dict[str, datetime] = {}
+        self._last_error_until: dict[str, datetime] = {}
+        self._last_self_heal_at: str = ""
 
     def _record_result(self, result: ClockworkRunResult) -> None:
         self.last_result = result
@@ -285,8 +313,24 @@ class AutonomousClockworkEngine:
             "double_sale_warning_count": self.count_double_sale_warnings(),
         }
 
+    def autonomous_os_health(self, now: datetime | None = None) -> dict[str, Any]:
+        """Return real-time Autonomous OS drift diagnosis and health score."""
+        from nnos.orchestrator.autonomous_os import diagnose_store_drift
+
+        try:
+            diag = diagnose_store_drift(self._db, now=now or self._now_provider()).as_dict()
+        except Exception as exc:
+            diag = {
+                "health_score": 100,
+                "total_drift": 0,
+                "policy_reason": f"진단 대기 ({type(exc).__name__})",
+            }
+        diag["last_self_heal_at"] = self._last_self_heal_at
+        diag["gear_count"] = len(self._gears)
+        return diag
+
     def pick_next_due_gear(self, now: datetime | None = None) -> ClockworkGear | None:
-        """Pick the highest-priority due gear respecting Damine Band lockout."""
+        """Pick the highest-priority due gear using AI drift policy + Damine Band lockout."""
         if self._paused:
             return None
         current = now or self._now_provider()
@@ -294,6 +338,28 @@ class AutonomousClockworkEngine:
             return None
         band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
         band_delegated = bool(getattr(self._runtime, "_remote_cdp_delegated", False))
+
+        # AI Drift Fast-Track: pull urgent self-heal / hide / reservation sync forward
+        # without waiting for fixed timers (respecting 90s cooldown & error backoff).
+        try:
+            from nnos.orchestrator.autonomous_os import diagnose_store_drift
+
+            diag = diagnose_store_drift(self._db, now=current)
+            rec_id = diag.recommended_gear_id
+            if rec_id:
+                rec_gear = next((g for g in self._gears if g.gear_id == rec_id), None)
+                if rec_gear is not None and not (
+                    rec_gear.uses_band_cdp and (band_locked or band_delegated)
+                ):
+                    err_until = self._last_error_until.get(rec_id)
+                    last_ran = self._last_run_at.get(rec_id)
+                    in_backoff = err_until is not None and current < err_until
+                    in_cooldown = last_ran is not None and (current - last_ran).total_seconds() < 90
+                    if not in_backoff and not in_cooldown:
+                        return rec_gear
+        except Exception:
+            pass
+
         for gear in self._gears:
             if gear.uses_band_cdp and (band_locked or band_delegated):
                 continue
@@ -353,6 +419,8 @@ class AutonomousClockworkEngine:
                     self.last_result = result
                     return result
                 status, summary, mutated = self._dispatch_gear(gear.gear_id)
+            self._last_run_at[gear.gear_id] = current
+            self._last_error_until.pop(gear.gear_id, None)
             self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
             # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
             if gear.gear_id == "band_incremental_sync" and mutated:
@@ -381,9 +449,9 @@ class AutonomousClockworkEngine:
                 exc,
                 exc_info=True,
             )
-            self._next_due[gear.gear_id] = current + timedelta(
-                seconds=gear.error_backoff_sec
-            )
+            backoff_until = current + timedelta(seconds=gear.error_backoff_sec)
+            self._last_error_until[gear.gear_id] = backoff_until
+            self._next_due[gear.gear_id] = backoff_until
             result = ClockworkRunResult(
                 gear_id=gear.gear_id,
                 label=gear.label,
@@ -474,6 +542,64 @@ class AutonomousClockworkEngine:
                 return "NOOP", "번장 수정 푸시 서비스 미연결", False
             push_fn(dirty_ids)
             return "OK", f"번장 수정 미반영 자동 반영 {len(dirty_ids)}건", True
+
+        if gear_id == "ssot_drift_self_heal":
+            from nnos.orchestrator.autonomous_os import run_ssot_self_heal
+
+            res = run_ssot_self_heal(self._db, retention_days=30, now=self._now_provider())
+            self._last_self_heal_at = str(res.get("healed_at") or "")
+            changed = int(res.get("total_changed", 0) or 0)
+            if changed == 0:
+                return "NOOP", "원장 가계도 드리프트 0건 (정상)", False
+            parts = []
+            if res.get("bunjang_dup_removed"):
+                parts.append(f"번장중복 {res['bunjang_dup_removed']}")
+            if res.get("sku_state_healed"):
+                parts.append(f"상태교정 {res['sku_state_healed']}")
+            if res.get("band_dup_superseded"):
+                parts.append(f"밴드중복 {res['band_dup_superseded']}")
+            purged = (
+                int(res.get("bunjang_30d_purged", 0))
+                + int(res.get("band_30d_purged_posts", 0))
+                + int(res.get("band_30d_purged_listings", 0))
+            )
+            if purged:
+                parts.append(f"30일폐기 {purged}")
+            detail = " · ".join(parts) if parts else f"정리 {changed}건"
+            return "OK", f"원장 자가치유 완료 ({detail})", True
+
+        if gear_id == "band_reservation_live_sync":
+            res_fn = getattr(self._runtime, "sync_band_live_reservations", None)
+            if not callable(res_fn):
+                return "NOOP", "밴드 예약 동기화 서비스 미연결", False
+            res = res_fn(background=True)
+            data = res if isinstance(res, dict) else {}
+            live_cnt = int(data.get("live_reserved_count", 0) or 0)
+            promoted = int(data.get("promoted_published", 0) or 0)
+            cancelled = int(data.get("cancelled_on_band", 0) or 0)
+            deduped = int(data.get("deduped_existing", 0) or 0)
+            superseded = int(data.get("superseded_posts", 0) or 0)
+            mutated = bool(promoted or cancelled or deduped or superseded)
+            return (
+                "OK",
+                f"밴드 예약 대조(실예약 {live_cnt} · 발행전환 {promoted} · 취소 {cancelled})",
+                mutated,
+            )
+
+        if gear_id == "band_30d_full_reconcile":
+            full_fn = getattr(self._runtime, "import_band_30d_ledger", None)
+            if not callable(full_fn):
+                return "NOOP", "밴드 30일 대조 서비스 미연결", False
+            res = full_fn(days=30, background=True)
+            data = res if isinstance(res, dict) else {}
+            deleted = int(data.get("deleted_posts", 0) or 0)
+            superseded = int(data.get("superseded_duplicate_posts", 0) or 0)
+            total = int(data.get("total_posts", 0) or 0)
+            return (
+                "OK",
+                f"밴드 30일 대조 {total}건 · 삭제정리 {deleted}건 · 중복정리 {superseded}건",
+                bool(deleted or superseded or int(data.get("band_sold_synced", 0) or 0)),
+            )
 
         if gear_id == "band_incremental_sync":
             inc_fn = getattr(self._runtime, "import_band_incremental_ledger", None)

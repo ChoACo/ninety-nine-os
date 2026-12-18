@@ -102,7 +102,21 @@ export async function renderControlView(signal) {
         }
       </div>
       <div class="card">
-        <div class="card-title"><span>자율 톱니바퀴 · 최근 활동</span></div>
+        <div class="card-title"><span>AI 자율 OS · 톱니바퀴 · 최근 활동</span></div>
+        ${(() => {
+          const aos = cw.autonomous_os || liveOps?.autonomous_os || {};
+          const score = Number.isFinite(Number(aos.health_score)) ? Number(aos.health_score) : null;
+          const drift = Number(aos.total_drift || 0);
+          const reason = aos.policy_reason || "원장 가계도 정상 감시 중";
+          const resSync = aos.band_reserved_synced_at ? ` · 예약대조 ${String(aos.band_reserved_synced_at).slice(5, 16)}` : "";
+          const badgeColor = score === null ? "var(--theme-muted)" : score >= 95 ? "var(--accent-emerald)" : score >= 75 ? "var(--accent-amber)" : "var(--accent-rose)";
+          return score !== null
+            ? `<div style="font-size:12px;margin-bottom:10px;padding:8px 10px;border-radius:10px;border:1px solid rgb(var(--theme-line));background:rgba(255,255,255,0.02);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div><strong style="color:${badgeColor};">🧠 자율 OS 헬스 ${score}점</strong> · 드리프트 <strong>${drift}건</strong></div>
+                <div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(reason)}${escapeHtml(resSync)}</div>
+              </div>`
+            : "";
+        })()}
         ${
           gears.length
             ? `<div class="gear-grid">${gears
