@@ -48,12 +48,10 @@ from .cashflow_models import (
     _band_price_bounds,
     _ceil_1000,
     _compute_ai_optimal_price_krw,
-    _compute_band_price_krw,
     _date_prefix,
     _estimate_garment_weight_kg,
     _fee_basis_points,
     _is_band_padding,
-    _is_band_padding_or_coat,
     _is_excluded_attribute,
     _normalize_tier,
     _resolve_band_gender,
@@ -398,11 +396,17 @@ class CashflowCandidateMixin:
             bunjang_pct = 0
             ai_price_rationale = "밴드 전용 · 번개 대상 아님"
 
-        existing_band_price = (
+        raw_band_price = (
             int(sku.band_list_price_krw)
             if sku.band_list_price_krw is not None and int(sku.band_list_price_krw) >= 1_000
             else 0
         )
+        # Treat band_list_price_krw copied 1:1 from high base_list_price_krw as unset
+        is_synced_base_copy = (
+            raw_band_price >= 15_000
+            and int(sku.base_list_price_krw or 0) == raw_band_price
+        )
+        existing_band_price = 0 if is_synced_base_copy else raw_band_price
         if policy.band_price_override_krw and int(policy.band_price_override_krw) >= 1_000:
             recommended_band = int(policy.band_price_override_krw)
             band_rationale = f"사용자 지정가 · {recommended_band:,}원"
@@ -410,21 +414,16 @@ class CashflowCandidateMixin:
             recommended_band = existing_band_price
             band_rationale = f"기존 밴드 지정가 · {recommended_band:,}원"
         elif band_eligible:
-            recommended_band = _compute_band_price_krw(
+            from .cashflow_models import compute_band_ai_price_with_rationale
+
+            recommended_band, band_rationale = compute_band_ai_price_with_rationale(
                 sku,
-                tier,
-                current_price,
-                band_floor,
-                policy,
+                tier=tier,
+                current_price=current_price,
                 age_days=age_days,
                 views=views,
                 likes=likes,
-                learned_pricer=learned_pricer,
-            )
-            band_rationale = (
-                f"패딩·코트 기준가 · {recommended_band:,}원"
-                if _is_band_padding_or_coat(sku)
-                else f"밴드 학습·등급가 · {recommended_band:,}원"
+                season_status=season_status,
             )
         else:
             recommended_band = None

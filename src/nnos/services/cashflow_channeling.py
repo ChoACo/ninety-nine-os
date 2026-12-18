@@ -458,12 +458,17 @@ class CashflowChannelingMixin:
                     and int(active_policy.band_price_override_krw) >= 1_000
                     else 0
                 )
-                existing_sku_band_price = (
+                raw_sku_band_price = (
                     int(sku.band_list_price_krw)
                     if sku.band_list_price_krw is not None
                     and int(sku.band_list_price_krw) >= 1_000
                     else 0
                 )
+                is_synced_base_copy = (
+                    raw_sku_band_price >= 15_000
+                    and int(sku.base_list_price_krw or 0) == raw_sku_band_price
+                )
+                existing_sku_band_price = 0 if is_synced_base_copy else raw_sku_band_price
                 if override_price > 0:
                     price = override_price
                 elif existing_sku_band_price > 0:

@@ -1,9 +1,9 @@
 /**
  * Ninety-Nine OS Store Pickup Floor App v4.1 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=209";
+import { escapeHtml } from "/shared/api.js?v=210";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=209";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=210";
 import { openQrScanner } from "/shared/qr_scanner.js";
 import { attachPullToRefresh } from "/shared/gestures.js?v=167";
 import { showToast } from "/shared/hud.js";

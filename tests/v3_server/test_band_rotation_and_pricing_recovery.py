@@ -96,6 +96,17 @@ def test_legacy_band_pricing_bounds_and_override_preservation(tmp_path: Path) ->
     assert men_pad_price == 10_000
     assert women_tee_price == 5_000
 
+    # Stale high-price SKUs must apply 30%~80% AI markdown floored at base price
+    stale_45d = _compute_band_price_krw(
+        women_tee, "MAINSTREAM", 42_000, 0, policy, age_days=45
+    )
+    assert 15_000 <= stale_45d <= 25_000
+
+    stale_95d_pad = _compute_band_price_krw(
+        men_padding, "NON_MAINSTREAM", 100_000, 0, policy, age_days=95, exposure_count=2
+    )
+    assert 20_000 <= stale_95d_pad <= 30_000
+
     # Explicit override and schedule_date + interval must NOT be overwritten by 5k/10k
     svc = CashflowService(db)
     now = datetime(2026, 12, 18, 9, 0, tzinfo=KST)

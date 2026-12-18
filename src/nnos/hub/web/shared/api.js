@@ -2,7 +2,7 @@
  * Scoped Hub API Client & SSE Stream Manager (PR-123 Step 2)
  */
 
-import { maybeSwitchToCloudFromLan } from "/shared/access_gate.js?v=209";
+import { maybeSwitchToCloudFromLan } from "/shared/access_gate.js?v=210";
 
 const LEGACY_TOKEN_KEY = "nnos_mobile_api_token";
 

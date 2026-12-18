@@ -81,7 +81,6 @@ export function buildOriginHandoffUrl(targetOrigin) {
 }
 
 export function maybeSwitchToCloudFromLan() {
-  if (isNativeAndroidApk()) return false;
   if (window.location.hostname !== LAN_HOST) return false;
   try {
     const lastHop = Number(sessionStorage.getItem("nnos_cloud_hop_ts") || 0);
@@ -133,9 +132,9 @@ export function applyApkQrOnlyLoginUi() {
 
 export async function enforceApkOrAllowedIpGate() {
   restoreOriginHandoff();
-  if (isNativeAndroidApk()) {
+  const isApk = isNativeAndroidApk();
+  if (isApk) {
     applyApkQrOnlyLoginUi();
-    return true;
   }
   const host = String(window.location.hostname || "").toLowerCase();
   const isLanOrigin = host === LAN_HOST;
@@ -159,7 +158,7 @@ export async function enforceApkOrAllowedIpGate() {
     if (timer) clearTimeout(timer);
     if (res.ok) {
       const data = await res.json();
-      if (data.web_allowed) {
+      if (data.web_allowed || isApk) {
         if (isCloudOrigin && data.prefer_lan && data.lan_origin) {
           let skipUntil = 0;
           try {
@@ -181,8 +180,10 @@ export async function enforceApkOrAllowedIpGate() {
     if (isLanOrigin && maybeSwitchToCloudFromLan()) {
       return false;
     }
+    if (isApk) return true;
     // Fail closed with stealth 404 outside APK.
   }
+  if (isApk) return true;
   renderStealthNotFound();
   return false;
 }

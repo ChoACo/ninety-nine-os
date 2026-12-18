@@ -21,7 +21,10 @@ from nnos.services.band_rotation_queries import (
     load_band_ledger_exposure_history,
     load_sold_or_unavailable_sku_ids,
 )
-from nnos.services.cashflow_models import CashflowPolicy, _compute_band_price_krw
+from nnos.services.cashflow_models import (
+    CashflowPolicy,
+    compute_band_ai_price_with_rationale,
+)
 
 VALID_ROTATION_SORTS = frozenset(
     {"tier", "ai", "age", "oldest", "price_asc", "price_desc"}
@@ -57,25 +60,39 @@ def _suggest_band_price(
     current_price_krw: int,
     band_list_price_krw: int,
     *,
+    base_list_price_krw: int = 0,
     sku: Sku | None = None,
+    age_days: int = 0,
+    views: int = 0,
+    likes: int = 0,
+    exposure_count: int = 0,
+    tier: str = "NON_MAINSTREAM",
+    season_status: str = "SHOULDER",
     learned_pricer: BandLearnedPricer | None = None,
     policy: CashflowPolicy | None = None,
-) -> int:
-    if band_list_price_krw >= 1_000:
-        return int(band_list_price_krw)
+) -> tuple[int, str]:
+    del learned_pricer, policy
+    is_synced_copy = (
+        band_list_price_krw >= 15_000
+        and base_list_price_krw > 0
+        and band_list_price_krw == base_list_price_krw
+    )
+    if band_list_price_krw >= 1_000 and not is_synced_copy:
+        return int(band_list_price_krw), f"기존 지정가 {int(band_list_price_krw):,}원"
     if sku is not None:
-        return _compute_band_price_krw(
+        return compute_band_ai_price_with_rationale(
             sku,
-            "NON_MAINSTREAM",
-            int(current_price_krw or 0),
-            0,
-            policy or CashflowPolicy(),
-            learned_pricer=learned_pricer,
+            tier=tier,
+            current_price=int(current_price_krw or 0),
+            age_days=age_days,
+            views=views,
+            likes=likes,
+            exposure_count=exposure_count,
+            season_status=season_status,
         )
     if current_price_krw <= 0:
-        return 5_000
-    raw = int(round(current_price_krw * 0.5))
-    return max(5_000, min(20_000, _snap_1000(raw)))
+        return 5_000, "일반 의류 기본가 5,000원"
+    return 5_000, "일반 의류 기본가 5,000원"
 
 
 def _score_band_recommendation(
@@ -182,6 +199,7 @@ def list_bunjang_rotation_candidates(
                        s.gender_target,
                        s.base_list_price_krw,
                        s.band_list_price_krw,
+                       s.attributes_json,
                        COALESCE(NULLIF(s.first_listed_at, ''), s.sourced_at) AS listed_since,
                        cl.listed_price_krw AS bj_listed_price_krw,
                        cl.remote_listing_id AS bj_pid,
@@ -263,31 +281,23 @@ def list_bunjang_rotation_candidates(
                 continue
 
         payload = _safe_json_dict(row["bj_payload_json"])
-        views = int(payload.get("views") or payload.get("view_count") or 0)
-        likes = int(payload.get("likes") or payload.get("favorite_count") or 0)
+        attrs = _safe_json_dict(row["attributes_json"])
+        views = int(
+            payload.get("views")
+            or payload.get("view_count")
+            or attrs.get("bunjang_views")
+            or 0
+        )
+        likes = int(
+            payload.get("likes")
+            or payload.get("favorite_count")
+            or attrs.get("bunjang_likes")
+            or 0
+        )
+        market_tier = str(attrs.get("market_tier") or "NON_MAINSTREAM").strip().upper()
+        season_status = str(attrs.get("season_status") or "SHOULDER").strip().upper()
         age_days = _calc_age_days(str(row["listed_since"] or ""), now)
         current_price = int(row["bj_listed_price_krw"] or row["base_list_price_krw"] or 0)
-
-        sku_obj = Sku(
-            sku_id=sku_id,
-            sku_code=sku_code or sku_id,
-            content_uid=sku_id,
-            state=SkuState(str(row["state"] or "LISTED")),
-            title=title,
-            brand=brand,
-            size=size,
-            category=category,
-            gender_target=gender_enum,
-            base_list_price_krw=int(row["base_list_price_krw"] or 0),
-            band_list_price_krw=int(row["band_list_price_krw"] or 0) or None,
-        )
-        band_price = _suggest_band_price(
-            current_price,
-            int(row["band_list_price_krw"] or 0),
-            sku=sku_obj,
-            learned_pricer=learned_pricer,
-            policy=policy,
-        )
 
         listing_info = inspect_band_listings_for_rotation(
             band_listings_by_sku.get(sku_id, ()),
@@ -313,6 +323,34 @@ def list_bunjang_rotation_candidates(
             cooldown_days=7,
         )
 
+        sku_obj = Sku(
+            sku_id=sku_id,
+            sku_code=sku_code or sku_id,
+            content_uid=sku_id,
+            state=SkuState(str(row["state"] or "LISTED")),
+            title=title,
+            brand=brand,
+            size=size,
+            category=category,
+            gender_target=gender_enum,
+            base_list_price_krw=int(row["base_list_price_krw"] or 0),
+            band_list_price_krw=int(row["band_list_price_krw"] or 0) or None,
+        )
+        band_price, price_reason = _suggest_band_price(
+            current_price,
+            int(row["band_list_price_krw"] or 0),
+            base_list_price_krw=int(row["base_list_price_krw"] or 0),
+            sku=sku_obj,
+            age_days=age_days,
+            views=views,
+            likes=likes,
+            exposure_count=exposure_count,
+            tier=market_tier,
+            season_status=season_status,
+            learned_pricer=learned_pricer,
+            policy=policy,
+        )
+
         ai_score, ai_reason = _score_band_recommendation(
             age_days=age_days,
             exposure_count=exposure_count,
@@ -320,7 +358,7 @@ def list_bunjang_rotation_candidates(
             likes=likes,
             current_price_krw=current_price,
         )
-        combined_reason = f"{slot_info.status_label} · {ai_reason}"
+        combined_reason = f"{slot_info.status_label} · {price_reason} · {ai_reason}"
 
         sku_photos = media_map.get(sku_id, [])
         photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))

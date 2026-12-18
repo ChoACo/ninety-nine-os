@@ -284,6 +284,55 @@ def _band_price_bounds(gender: str, is_padding: bool) -> tuple[int, int, int]:
     return bounds.get((str(gender).upper(), bool(is_padding)), bounds[("WOMEN", False)])
 
 
+def compute_band_ai_price_with_rationale(
+    sku: Sku,
+    *,
+    tier: str = "NON_MAINSTREAM",
+    current_price: int = 0,
+    age_days: int = 0,
+    views: int = 0,
+    likes: int = 0,
+    exposure_count: int = 0,
+    season_status: str = "SHOULDER",
+) -> tuple[int, str]:
+    """Compute Band starting price: 5k/10k base, or 30-80% AI markdown for stale high-price SKUs."""
+    base_band = 10_000 if _is_band_padding_or_coat(sku) else 5_000
+    price = max(0, int(current_price or sku.base_list_price_krw or 0))
+    days = max(0, int(age_days or 0))
+
+    # Apply 30%~80% AI markdown for long-unsold high-price items (age >= 14d, price >= 25,000)
+    if price >= 25_000 and days >= 14:
+        # Base age curve: 14-29d -> 30-42%, 30-59d -> 45-60%, 60-89d -> 60-72%, 90d+ -> 72-78%
+        if days < 30:
+            discount_pct = 30.0 + (days - 14) * 12.0 / 16.0
+        elif days < 60:
+            discount_pct = 45.0 + (days - 30) * 15.0 / 30.0
+        elif days < 90:
+            discount_pct = 60.0 + (days - 60) * 12.0 / 30.0
+        else:
+            discount_pct = 72.0 + min(6.0, (days - 90) * 6.0 / 60.0)
+
+        if views >= 30 or likes >= 3:
+            discount_pct += 5.0
+        if exposure_count >= 2:
+            discount_pct += min(8.0, float(exposure_count) * 2.5)
+        if str(season_status).upper() == "OFF_SEASON":
+            discount_pct += 5.0
+        elif str(season_status).upper() == "PEAK":
+            discount_pct -= 4.0
+        if str(tier).upper() == "HIGH_END":
+            discount_pct -= 5.0
+
+        clamped_pct = max(30.0, min(80.0, discount_pct))
+        raw_target = int(round(price * (100.0 - clamped_pct) / 100.0))
+        final_price = max(base_band, _round_1000(raw_target, min_krw=base_band))
+        actual_pct = max(0, int(round((price - final_price) * 100 / price)))
+        return final_price, f"AI -{actual_pct}% ({days}일 체류 고가 인하)"
+
+    label = "패딩·코트 기본가 10,000원" if base_band == 10_000 else "일반 의류 기본가 5,000원"
+    return base_band, label
+
+
 def _compute_band_price_krw(
     sku: Sku,
     tier: str,
@@ -294,11 +343,23 @@ def _compute_band_price_krw(
     age_days: int = 0,
     views: int = 0,
     likes: int = 0,
+    exposure_count: int = 0,
+    season_status: str = "SHOULDER",
     learned_pricer: Any | None = None,
 ) -> int:
-    """Return the default Band base price (10,000 for padding/coats, 5,000 for others)."""
-    del tier, current_price, band_floor, policy, age_days, views, likes, learned_pricer
-    return 10_000 if _is_band_padding_or_coat(sku) else 5_000
+    """Compute Band starting price using default 5k/10k base + 30-80% AI stale high-price drop."""
+    del band_floor, policy, learned_pricer
+    price, _ = compute_band_ai_price_with_rationale(
+        sku,
+        tier=tier,
+        current_price=current_price,
+        age_days=age_days,
+        views=views,
+        likes=likes,
+        exposure_count=exposure_count,
+        season_status=season_status,
+    )
+    return price
 
 
 def _band_eligibility(
