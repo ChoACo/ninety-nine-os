@@ -140,6 +140,9 @@ export async function enforceApkOrAllowedIpGate() {
   const isLanOrigin = host === LAN_HOST;
   const isCloudOrigin = host === CLOUD_HOST;
 
+  if (isCloudOrigin && window.location.search.includes("auto_qr=1")) {
+    return true;
+  }
   if (isCloudOrigin && document.referrer && document.referrer.startsWith(LAN_ORIGIN)) {
     try {
       sessionStorage.setItem("nnos_lan_skip_until", String(Date.now() + 30000));

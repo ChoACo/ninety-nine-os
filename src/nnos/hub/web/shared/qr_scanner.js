@@ -119,13 +119,24 @@ export function openQrScanner({ onDetected, toastHost } = {}) {
 
   async function startLiveCamera() {
     if (!navigator.mediaDevices?.getUserMedia) {
+      if (!window.isSecureContext && window.location.hostname === "192.168.219.105") {
+        if (placeholderEl) placeholderEl.textContent = "보안 카메라 환경(HTTPS)으로 전환 중...";
+        const target = new URL(`https://os.ninety-nine-vintage.store${window.location.pathname}${window.location.search}`);
+        target.searchParams.set("auto_qr", "1");
+        window.location.replace(target.toString());
+        return;
+      }
       if (placeholderEl) placeholderEl.textContent = "실시간 카메라 미지원 환경입니다.";
       if (statusEl) statusEl.textContent = "아래 [📸 카메라 촬영 / 갤러리에서 QR 인식] 버튼을 눌러주세요.";
       return;
     }
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 1280 },
+        },
         audio: false,
       });
       if (closed) {
@@ -144,21 +155,47 @@ export function openQrScanner({ onDetected, toastHost } = {}) {
         return;
       }
 
+      if (statusEl) statusEl.textContent = "카메라 초점을 맞추는 중입니다...";
+      await new Promise((r) => setTimeout(r, 500));
+      if (closed) return;
+      if (statusEl) statusEl.textContent = "관리자 화면의 토큰 QR코드를 네모 안에 비춰주세요.";
+
       let busy = false;
+      let lastCandidate = "";
+      let stableCount = 0;
+      const frameEl = overlay.querySelector("#qrScanFrame");
       scanTimer = window.setInterval(async () => {
         if (closed || busy || videoEl.readyState < 2) return;
         busy = true;
         try {
           const codes = await detector.detect(videoEl);
-          if (codes && codes.length > 0 && codes[0].rawValue) {
-            finishWithValue(codes[0].rawValue);
+          const raw = codes && codes.length > 0 ? String(codes[0].rawValue || "").trim() : "";
+          const tok = extractScannedToken(raw);
+          if (tok && tok.length >= 8) {
+            if (tok === lastCandidate) {
+              stableCount += 1;
+            } else {
+              lastCandidate = tok;
+              stableCount = 1;
+              if (statusEl) statusEl.textContent = "QR 감지됨 — 초점 확인 중...";
+              if (frameEl) frameEl.style.borderColor = "#fbbf24";
+            }
+            if (stableCount >= 2) {
+              if (frameEl) frameEl.style.borderColor = "#34d399";
+              if (statusEl) statusEl.textContent = "QR 인식 완료! 로그인 중...";
+              finishWithValue(raw);
+            }
+          } else {
+            lastCandidate = "";
+            stableCount = 0;
+            if (frameEl) frameEl.style.borderColor = "#10b981";
           }
         } catch {
           // Ignore single-frame detection errors.
         } finally {
           busy = false;
         }
-      }, 180);
+      }, 280);
     } catch {
       if (placeholderEl) placeholderEl.textContent = "카메라 권한이 없거나 열 수 없습니다.";
       if (statusEl) {

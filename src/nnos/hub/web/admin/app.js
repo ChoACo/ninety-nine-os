@@ -3,8 +3,8 @@
  */
 import { escapeHtml } from "/shared/api.js?v=212";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=212";
-import { openQrScanner } from "/shared/qr_scanner.js";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=213";
+import { openQrScanner } from "/shared/qr_scanner.js?v=213";
 import { attachPullToRefresh } from "/shared/gestures.js?v=167";
 import { showToast } from "/shared/hud.js";
 
@@ -304,6 +304,9 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
       client.setToken(token);
       if (authTokenInput) authTokenInput.value = "";
       await bootstrap();
+      if (window.location.hostname === "os.ninety-nine-vintage.store") {
+        void enforceApkOrAllowedIpGate();
+      }
     },
   });
 });
@@ -313,6 +316,12 @@ void enforceApkOrAllowedIpGate().then((allowed) => {
   initBackNav({ toastHost });
   attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
   void bootstrap();
+  const curUrl = new URL(window.location.href);
+  if (curUrl.searchParams.get("auto_qr") === "1") {
+    curUrl.searchParams.delete("auto_qr");
+    window.history.replaceState({}, "", curUrl.pathname + curUrl.search + curUrl.hash);
+    setTimeout(() => document.getElementById("authScanQrBtn")?.click(), 120);
+  }
 });
 
 
