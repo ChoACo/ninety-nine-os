@@ -1,15 +1,15 @@
 /**
  * Admin Command Center v3 — Control Dashboard tab.
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=341";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=340";
+import { client, hooks, state, storeLabel, toastHost } from "../core/context.js?v=341";
 import {
   ensureLiveOpsPolling,
   refreshLiveOpsCardOnly,
   renderLiveOpsCardHtml,
   updateMobileNavIndicators,
-} from "../core/live_ops.js?v=340";
+} from "../core/live_ops.js?v=341";
 
 export async function renderControlView(signal) {
   const host = document.getElementById("view-control");
@@ -30,6 +30,7 @@ export async function renderControlView(signal) {
   const mcCw = mc.clockwork || {};
   const tel = mcCw.telemetry || {};
   const cwState = String(tel.state || (mcCw.paused ? "PAUSED" : "IDLE")).toUpperCase();
+  const cwStateKo = { IDLE: "대기 중", RUNNING: "실행 중", PAUSED: "일시정지" }[cwState] || cwState;
   const paused = cwState === "PAUSED" || Boolean(tel.paused) || Boolean(mcCw.paused);
   const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
   const recentActivity = Array.isArray(mcCw.recent_activity) ? mcCw.recent_activity : [];
@@ -80,7 +81,7 @@ export async function renderControlView(signal) {
           </div>
         </div>
         <div style="font-size:12px;color:rgb(var(--theme-muted));margin-bottom:10px;">
-          자율 엔진: <strong>${escapeHtml(cwState)}</strong> · ${escapeHtml(tel.active_label || tel.last_summary || "대기 중")}
+          자율 엔진: <strong>${escapeHtml(cwStateKo)}</strong> · ${escapeHtml(tel.active_label || (tel.last_summary ? `최근: ${tel.last_summary}` : "대기 중"))}
         </div>
         ${
           exceptions.length === 0
@@ -132,7 +133,7 @@ export async function renderControlView(signal) {
             .map(
               (act) => `<div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgb(var(--theme-line));padding-bottom:6px;">
                 <span>${escapeHtml(act.message || act.summary || act.gear_id || act.event || "활동")}</span>
-                <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;white-space:nowrap;">${escapeHtml((act.timestamp || act.at || "").slice(11, 19))}</span>
+                <span style="color:rgb(var(--theme-muted));font-family:var(--font-mono);font-size:11px;white-space:nowrap;">${escapeHtml(String(act.finished_at || act.started_at || act.timestamp || act.at || "").replace("T", " ").slice(5, 19))}</span>
               </div>`,
             )
             .join("") || `<div style="color:rgb(var(--theme-muted));font-size:12px;">최근 활동 기록 없음</div>`}
@@ -140,9 +141,9 @@ export async function renderControlView(signal) {
       </div>
     </div>
     <div class="card" style="margin-top:14px;">
-      <div class="card-title">
+      <div class="card-title" style="flex-wrap:wrap;gap:6px;">
         <span>💰 자금흐름 · 마진 정산 요약</span>
-        <span style="font-size:11px;color:rgb(var(--theme-muted));">누적 매출 ${formatKrw(mc.inventory?.revenue_krw || 0)} · 사입원가 ${formatKrw(mc.inventory?.cost_krw || 0)} · 순마진 ${formatKrw(mc.inventory?.net_margin_krw || 0)}</span>
+        <span style="font-size:11px;color:rgb(var(--theme-muted));">누적 매출 ${formatKrw(mc.inventory?.revenue_krw || 0)} · 사입원가(1kg당 5,000원 자동) ${formatKrw(mc.inventory?.cost_krw || 0)} · 순마진 ${formatKrw(mc.inventory?.net_margin_krw || 0)}</span>
       </div>
       ${
         Array.isArray(mc.daily_sales_14d) && mc.daily_sales_14d.length

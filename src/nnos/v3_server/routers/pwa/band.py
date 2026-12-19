@@ -22,7 +22,7 @@ router = APIRouter()
 def pwa_band_overview(
     store_id: str,
     request: Request,
-    limit: int = Query(default=40, ge=1, le=200),
+    limit: int = Query(default=200, ge=1, le=1000),
     refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
     d = require_daemon(request)

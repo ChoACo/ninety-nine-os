@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Naver Band management tab.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=341";
 import { showToast } from "/shared/hud.js";
-import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=340";
-import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=340";
+import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=341";
+import { renderJobCardHtml, updateLiveBandJob, updateMobileNavIndicators } from "../core/live_ops.js?v=341";
 
 export function openBandDetailSheet(p, { onResolved } = {}) {
   if (!p) return;
@@ -151,9 +151,13 @@ export async function renderBandView(signal) {
       )
     : rawList;
 
+  const statusKo =
+    { IDLE: "대기 중", RUNNING: "실행 중", SUCCEEDED: "정상 완료", FAILED: "오류", SKIPPED: "건너뜀" }[
+      String(dm.last_status || "").toUpperCase()
+    ] || (dm.last_status || "대기 중");
   const dmLast = dm.last_succeeded_at
-    ? `최근 완료: ${String(dm.last_succeeded_at).replace("T", " ").slice(5, 16)} (${dm.last_status || "OK"})`
-    : `상태: ${dm.last_status || "대기"}`;
+    ? `최근 완료: ${String(dm.last_succeeded_at).replace("T", " ").slice(5, 16)} (${statusKo})`
+    : `상태: ${statusKo}`;
 
   host.innerHTML = `
     <div class="card">
@@ -170,7 +174,7 @@ export async function renderBandView(signal) {
           <div style="font-weight:800;font-size:12px;">${escapeHtml(dm.window_label || (state.activeStore === "damine" ? "다미네 21:00 마감 / 21:30 열기" : "상시 운영 (나인티나인)"))}</div>
           <div class="kpi-meta">${escapeHtml(dmLast)}</div>
         </div>
-        <span class="chip ${dm.lockout_active ? "rose" : "emerald"}">${dm.lockout_active ? "🔒 락아웃 보호 중" : dm.is_damine ? "✓ 정상 대기" : "상시 운영"}</span>
+        <span class="chip ${dm.lockout_active ? "rose" : "emerald"}">${dm.lockout_active ? "🔒 락아웃 보호 중" : dm.is_damine ? "✓ 정상 대기" : "✓ 정상 가동"}</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center;">
         ${accts

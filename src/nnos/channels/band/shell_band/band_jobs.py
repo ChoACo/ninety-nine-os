@@ -100,8 +100,8 @@ class BandJob:
     post_key: str = ""
 
     def validate(self) -> None:
-        if not 3 <= len(self.photos) <= 10:
-            raise ValueError("한 벌의 사진은 3~10장이어야 합니다.")
+        if not 1 <= len(self.photos) <= 10:
+            raise ValueError("한 벌의 사진은 1~10장이어야 합니다.")
         if len(set(self.photos)) != len(self.photos):
             raise ValueError("같은 사진을 한 벌에 중복 첨부할 수 없습니다.")
         if not self.content.strip():
@@ -117,8 +117,6 @@ class BandJob:
         now_kst = datetime.now(KST)
         if when <= now_kst:
             raise ValueError("예약 시간은 현재 시각보다 미래여야 합니다.")
-        if when.hour == 10 and when.minute == 0 and when < earliest_schedule(now_kst, hour=10, minute=0):
-            raise ValueError("오전 9시 20분 이후에는 다음날부터 예약할 수 있습니다.")
         for photo in self.photos:
             path = Path(photo)
             if not path.is_file() or path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):

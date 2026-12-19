@@ -441,6 +441,12 @@ body.surface-admin .kpi-val {
   }
 }
 
+body.surface-admin .kpi-val.kpi-val--compact {
+  font-size: clamp(13px, 3.6vw, 17px) !important;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
 body.surface-admin .kpi-meta {
   font-size: 11.5px;
   color: rgb(var(--theme-muted));
@@ -631,7 +637,7 @@ body.surface-admin .gear-grid {
   margin-bottom: 16px;
 }
 
-@media (min-width: 480px) {
+@media (min-width: 340px) {
   body.surface-admin .gear-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -838,9 +844,9 @@ body.surface-admin .rot-card-sku {
   font-size: 11px;
   color: rgb(var(--theme-muted));
   font-family: var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: keep-all;
+  line-height: 1.35;
 }
 body.surface-admin .rot-card-state {
   flex-shrink: 0;
@@ -878,10 +884,30 @@ body.surface-admin .rot-footer-bar {
 body.surface-admin .rot-footer-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   min-width: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+}
+body.surface-admin .inv-desktop-table-wrap {
+  display: block;
+}
+body.surface-admin .inv-mobile-list {
+  display: none;
+}
+@media (max-width: 1023px) {
+  body.surface-admin .inv-desktop-table-wrap {
+    display: none;
+  }
+  body.surface-admin .inv-mobile-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding-bottom: 16px;
+  }
+  body.surface-admin .rot-mobile-list {
+    padding-bottom: 92px;
+  }
 }
 body.surface-admin .rot-options-panel {
   display: flex;

@@ -14,8 +14,8 @@ from nnos.ledger.mobile_pickup_repo import (
     _build_band_photo_entries,
     _build_sku_photo_entries,
     _load_sku_media_map,
-    _load_title_to_sku_id_map,
-    _resolve_title_fallback_sku_id,
+    _load_title_to_sku_info_map,
+    _resolve_title_fallback_sku_info,
     _split_band_paths,
     is_non_product_band_notice,
 )
@@ -497,8 +497,8 @@ def read_band_monitor_snapshot(
             for r in (*active_rows, *unconfirmed_rows, *sold_rows)
             if not str(r["linked_sku_id"] or "").strip()
         ]
-        title_to_sku_id = _load_title_to_sku_id_map(conn, unlinked_titles)
-        for sid_m in title_to_sku_id.values():
+        title_to_sku_info = _load_title_to_sku_info_map(conn, unlinked_titles)
+        for sid_m, _ in title_to_sku_info.values():
             sku_ids.append(sid_m)
         sku_media_map = _load_sku_media_map(conn, list(dict.fromkeys(sku_ids)))
 
@@ -508,9 +508,14 @@ def read_band_monitor_snapshot(
     bidding_count = 0
     for row in active_rows:
         band_pid = str(row["band_pid"])
-        sku_id = str(row["linked_sku_id"] or "").strip() or _resolve_title_fallback_sku_id(
-            str(row["title"] or ""), title_to_sku_id
-        )
+        sku_id = str(row["linked_sku_id"] or "").strip()
+        sku_code = str(row["sku_code"] or "").strip()
+        if not sku_id:
+            sku_id, fb_code = _resolve_title_fallback_sku_info(
+                str(row["title"] or ""), title_to_sku_info
+            )
+            if not sku_code and fb_code:
+                sku_code = fb_code
         status = str(row["post_status"] or "ACTIVE").upper()
         if status in {"BIDDING", "BID_CANDIDATE"}:
             bidding_count += 1
@@ -527,7 +532,7 @@ def read_band_monitor_snapshot(
             {
                 "band_pid": band_pid,
                 "sku_id": sku_id,
-                "sku_code": str(row["sku_code"] or ""),
+                "sku_code": sku_code,
                 "account_id": str(row["account_id"] or "default"),
                 "title": str(row["title"] or row["sku_title"] or "상품명 미상"),
                 "brand": str(row["brand"] or row["sku_brand"] or ""),
@@ -576,8 +581,10 @@ def read_band_monitor_snapshot(
     sold_revenue = 0
     for row in sold_rows:
         band_pid = str(row["band_pid"])
-        sku_id = str(row["linked_sku_id"] or "").strip() or _resolve_title_fallback_sku_id(
-            str(row["title"] or ""), title_to_sku_id
+        sku_id, _fb_code = (
+            (str(row["linked_sku_id"] or "").strip(), "")
+            if str(row["linked_sku_id"] or "").strip()
+            else _resolve_title_fallback_sku_info(str(row["title"] or ""), title_to_sku_info)
         )
         sold_price = int(row["sold_price_krw"] or row["list_price_krw"] or 0)
         sold_revenue += sold_price
@@ -617,8 +624,10 @@ def read_band_monitor_snapshot(
     unconfirmed_items: list[dict[str, Any]] = []
     for row in unconfirmed_rows:
         band_pid = str(row["band_pid"])
-        sku_id = str(row["linked_sku_id"] or "").strip() or _resolve_title_fallback_sku_id(
-            str(row["title"] or ""), title_to_sku_id
+        sku_id, _fb_code = (
+            (str(row["linked_sku_id"] or "").strip(), "")
+            if str(row["linked_sku_id"] or "").strip()
+            else _resolve_title_fallback_sku_info(str(row["title"] or ""), title_to_sku_info)
         )
         est_price = int(row["sold_price_krw"] or row["list_price_krw"] or 0)
         buyer = extract_last_commenter_nickname(

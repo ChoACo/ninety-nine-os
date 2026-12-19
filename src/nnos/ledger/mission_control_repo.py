@@ -206,20 +206,35 @@ class MissionControlReadRepository:
                 "SELECT state, COUNT(*) AS count FROM skus GROUP BY state;"
             ).fetchall()
             counts_by_state = {str(row["state"]): int(row["count"]) for row in rows}
-            sold = conn.execute(
+            sold_rows = conn.execute(
                 """
-                SELECT COALESCE(SUM(final_sold_price), 0) AS revenue,
-                       COALESCE(SUM(sourcing_cost_krw), 0) AS cost
+                SELECT category, title, final_sold_price, sourcing_cost_krw
                 FROM skus WHERE state = 'SOLD';
                 """
-            ).fetchone()
+            ).fetchall()
+            sold_revenue = 0
+            sold_cost = 0
+            try:
+                from nnos.services.cashflow_models import _estimate_garment_weight_kg
+            except Exception:
+                _estimate_garment_weight_kg = None
+            for s_row in sold_rows:
+                sold_revenue += int(s_row["final_sold_price"] or 0)
+                explicit_cost = int(s_row["sourcing_cost_krw"] or 0)
+                if explicit_cost > 0:
+                    sold_cost += explicit_cost
+                elif _estimate_garment_weight_kg is not None:
+                    w_kg = _estimate_garment_weight_kg(
+                        str(s_row["category"] or ""), str(s_row["title"] or "")
+                    )
+                    sold_cost += int(round(w_kg * 5_000))
             inventory = InventorySnapshot(
                 counts=tuple(
                     (state.value, counts_by_state.get(state.value, 0)) for state in INVENTORY_STATES
                 ),
-                revenue_krw=int(sold["revenue"]),
-                cost_krw=int(sold["cost"]),
-                net_margin_krw=int(sold["revenue"]) - int(sold["cost"]),
+                revenue_krw=sold_revenue,
+                cost_krw=sold_cost,
+                net_margin_krw=sold_revenue - sold_cost,
             )
             budget_rows = conn.execute(
                 """

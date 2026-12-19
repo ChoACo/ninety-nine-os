@@ -1,11 +1,11 @@
 /**
  * Ninety-Nine OS Admin Command Center v3.2 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=340";
+import { escapeHtml } from "/shared/api.js?v=341";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=340";
-import { openQrScanner } from "/shared/qr_scanner.js?v=340";
-import { attachPullToRefresh } from "/shared/gestures.js?v=340";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=341";
+import { openQrScanner } from "/shared/qr_scanner.js?v=341";
+import { attachPullToRefresh } from "/shared/gestures.js?v=341";
 import { showToast } from "/shared/hud.js";
 
 import {
@@ -21,19 +21,19 @@ import {
   storeLabel,
   storeTabsEl,
   toastHost,
-} from "./core/context.js?v=340";
+} from "./core/context.js?v=341";
 import {
   refreshLiveOpsCardOnly,
   updateLiveBandJob,
   updateLiveRotJob,
   updateMobileNavIndicators,
-} from "./core/live_ops.js?v=340";
-import "./core/qr_modal.js?v=340";
-import { renderControlView } from "./tabs/control.js?v=340";
-import { renderInventoryView } from "./tabs/inventory.js?v=340";
-import { renderBandView } from "./tabs/band.js?v=340";
-import { renderRotationView } from "./tabs/rotation.js?v=340";
-import { renderSystemView } from "./tabs/system.js?v=340";
+} from "./core/live_ops.js?v=341";
+import "./core/qr_modal.js?v=341";
+import { renderControlView } from "./tabs/control.js?v=341";
+import { renderInventoryView } from "./tabs/inventory.js?v=341";
+import { renderBandView } from "./tabs/band.js?v=341";
+import { renderRotationView } from "./tabs/rotation.js?v=341";
+import { renderSystemView } from "./tabs/system.js?v=341";
 
 function renderStoreTabs() {
   storeTabsEl.innerHTML = state.stores
@@ -64,6 +64,13 @@ const ADMIN_TAB_TITLES = {
 function switchTab(tab) {
   const changed = state.activeTab !== tab;
   state.activeTab = tab;
+  if (changed) {
+    try {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+  }
   const titleEl = document.getElementById("adminTabTitle");
   if (titleEl) titleEl.textContent = ADMIN_TAB_TITLES[tab] || "관제 대시보드";
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
@@ -165,23 +172,48 @@ async function refreshActiveTab({ force = false } = {}) {
   }
 }
 
-async function bootstrap() {
+async function bootstrap(gatePromise = null) {
   client.captureUrlToken();
   if (!client.getToken()) {
+    if (gatePromise) {
+      const ok = await gatePromise;
+      if (!ok) return;
+    }
     openAuth();
     return;
   }
   try {
-    const me = await client.whoami();
+    const cachedStore = (() => {
+      try {
+        return localStorage.getItem("nnos_last_store_admin") || state.activeStore || "ninety_nine";
+      } catch {
+        return state.activeStore || "ninety_nine";
+      }
+    })();
+    if (state.activeTab === "control" && cachedStore) {
+      const cSid = encodeURIComponent(cachedStore);
+      void client.apiFetchCached(`/api/stores/${cSid}/mission-control`).catch(() => {});
+      void client.apiFetchCached(`/api/stores/${cSid}/live-ops`).catch(() => {});
+    }
+    const [gateOk, me, storeRes] = await Promise.all([
+      gatePromise ?? Promise.resolve(true),
+      client.whoami(),
+      client.apiFetch("/api/stores"),
+    ]);
+    if (!gateOk) return;
     if (!me.is_admin) {
       openAuth("현재 토큰은 매장 픽업 전용입니다. 아래 버튼으로 /pickup으로 이동하세요.");
       return;
     }
     hud.setRoleBadge(me.label || "관리자", "admin");
-    const storeRes = await client.apiFetch("/api/stores");
     state.stores = storeRes.stores || [];
     if (state.stores.length && !state.stores.includes(state.activeStore)) {
       state.activeStore = state.stores[0];
+    }
+    try {
+      localStorage.setItem("nnos_last_store_admin", state.activeStore);
+    } catch {
+      // Ignore storage errors.
     }
     closeAuth();
     renderStoreTabs();
@@ -233,15 +265,28 @@ async function bootstrap() {
           updateLiveRotJob(p);
           updateMobileNavIndicators({ rotPublishRunning: true });
         } else if (evt === "rotation_publish_finished" || evt === "band_rotation_finished") {
+          const p = data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" };
           hud.setJob("");
-          updateLiveRotJob(data.payload || { status: "DONE", progress_pct: 100, result_summary: "예약 발행 완료" });
+          if (Array.isArray(p.failed) && p.failed.length > 0) {
+            p.failed.forEach((f) => {
+              const sid_f = String(f?.sku_id || "").trim();
+              if (sid_f) state.rotSelected.add(sid_f);
+            });
+          }
+          updateLiveRotJob(p);
           updateMobileNavIndicators({ rotPublishRunning: false });
-          showToast(toastHost, "로테이션 예약 발행이 완료되었습니다.", {
-            kind: "success",
-            durationMs: 4500,
-            actionLabel: "결과 보기",
-            onAction: () => switchTab("rotation"),
-          });
+          showToast(
+            toastHost,
+            Array.isArray(p.failed) && p.failed.length > 0
+              ? `예약 발행 완료 (실패 ${p.failed.length}건 자동 재선택됨)`
+              : "로테이션 예약 발행이 완료되었습니다.",
+            {
+              kind: Array.isArray(p.failed) && p.failed.length > 0 ? "warn" : "success",
+              durationMs: 4500,
+              actionLabel: "결과 보기",
+              onAction: () => switchTab("rotation"),
+            },
+          );
           invalidateStoreAndRefresh(data?.store_id, 150);
         } else if (evt === "bunjang_sync_progress") {
           const p = data.payload || {};
@@ -312,11 +357,12 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
   });
 });
 
-void enforceApkOrAllowedIpGate().then((allowed) => {
+const gatePromise = enforceApkOrAllowedIpGate();
+initBackNav({ toastHost });
+attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
+void bootstrap(gatePromise);
+void gatePromise.then((allowed) => {
   if (!allowed) return;
-  initBackNav({ toastHost });
-  attachPullToRefresh(document.querySelector(".page-body"), () => refreshActiveTab());
-  void bootstrap();
   const curUrl = new URL(window.location.href);
   if (curUrl.searchParams.get("auto_qr") === "1") {
     curUrl.searchParams.delete("auto_qr");

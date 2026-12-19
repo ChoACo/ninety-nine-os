@@ -339,11 +339,11 @@ def _extract_band_title_lookup_keys(title: str) -> list[str]:
     return keys
 
 
-def _load_title_to_sku_id_map(
+def _load_title_to_sku_info_map(
     conn: sqlite3.Connection,
     titles: list[str],
-) -> dict[str, str]:
-    """Resolve normalized Band post titles (exact or category-stripped) to SKU IDs."""
+) -> dict[str, tuple[str, str]]:
+    """Resolve normalized Band post titles (exact or category-stripped) to (sku_id, sku_code)."""
     lookup_keys: list[str] = []
     for raw in titles:
         for key in _extract_band_title_lookup_keys(raw):
@@ -352,10 +352,10 @@ def _load_title_to_sku_id_map(
     if not lookup_keys:
         return {}
     placeholders = ",".join("?" for _ in lookup_keys)
-    out: dict[str, str] = {}
+    out: dict[str, tuple[str, str]] = {}
     try:
         rows = conn.execute(
-            f"SELECT sku_id, LOWER(TRIM(title)) AS norm_title FROM skus "  # noqa: S608
+            f"SELECT sku_id, sku_code, LOWER(TRIM(title)) AS norm_title FROM skus "  # noqa: S608
             f"WHERE LOWER(TRIM(title)) IN ({placeholders});",
             lookup_keys,
         ).fetchall()
@@ -364,9 +364,31 @@ def _load_title_to_sku_id_map(
     for row in rows:
         nt = str(row["norm_title"] or "").strip()
         sid = str(row["sku_id"] or "").strip()
+        scode = str(row["sku_code"] or "").strip()
         if nt and sid and nt not in out:
-            out[nt] = sid
+            out[nt] = (sid, scode)
     return out
+
+
+def _resolve_title_fallback_sku_info(
+    title: str,
+    title_to_sku_info: dict[str, tuple[str, str]],
+) -> tuple[str, str]:
+    for key in _extract_band_title_lookup_keys(title):
+        info = title_to_sku_info.get(key)
+        if info:
+            return info
+    return ("", "")
+
+
+def _load_title_to_sku_id_map(
+    conn: sqlite3.Connection,
+    titles: list[str],
+) -> dict[str, str]:
+    """Resolve normalized Band post titles (exact or category-stripped) to SKU IDs."""
+    return {
+        k: v[0] for k, v in _load_title_to_sku_info_map(conn, titles).items()
+    }
 
 
 def _resolve_title_fallback_sku_id(
@@ -1034,13 +1056,13 @@ def _query_band_sold_items(
             str(row["buyer_name"] or ""),
         )
         sku_photos = sku_media_map.get(sku_id, []) if sku_id else []
-        local_band_paths, remote_band_urls = _split_band_paths(
-            str(row["thumbnail_path"] or ""),
-            row["photo_urls_json"],
-        )
         if sku_photos:
             photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))
         else:
+            local_band_paths, remote_band_urls = _split_band_paths(
+                str(row["thumbnail_path"] or ""),
+                row["photo_urls_json"],
+            )
             photos = _build_band_photo_entries(
                 store_id,
                 band_pid,

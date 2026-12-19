@@ -569,16 +569,74 @@ class HeadlessHubDaemon:
             self.emit_store_mutation(store_id, f"clockwork_{gear.gear_id}", payload=payload)
         return payload
 
+    def trigger_gear_async(self, store_id: str, gear_id: str | None = None) -> dict[str, Any]:
+        """Launch clockwork gear in background thread so HTTP POST returns immediately."""
+        with self._lock:
+            engine = self._engines.get(store_id)
+            if engine is None:
+                raise KeyError(f"Unknown store_id: {store_id}")
+            active_set = getattr(self, "_clockwork_running_stores", None)
+            if active_set is None:
+                active_set = set()
+                self._clockwork_running_stores = active_set
+            if store_id in active_set:
+                return {
+                    "accepted": True,
+                    "running": True,
+                    "already_running": True,
+                    "store_id": store_id,
+                    "gear_id": gear_id or "auto",
+                }
+            active_set.add(store_id)
+
+        def _bg() -> None:
+            try:
+                self.trigger_gear(store_id, gear_id=gear_id)
+            except Exception as exc:
+                logger.warning("Async clockwork run failed for %s (%s): %s", store_id, gear_id, exc)
+            finally:
+                with self._lock:
+                    getattr(self, "_clockwork_running_stores", set()).discard(store_id)
+                try:
+                    from nnos.v3_server.cache import get_hub_cache
+
+                    get_hub_cache().invalidate_store(store_id)
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_bg,
+            name=f"nnos-cw-{store_id}",
+            daemon=True,
+        ).start()
+        return {
+            "accepted": True,
+            "running": True,
+            "already_running": False,
+            "store_id": store_id,
+            "gear_id": gear_id or "auto",
+        }
+
     def health_snapshot(self) -> dict[str, Any]:
         with self._lock:
             engines_copy = dict(self._engines)
-            acct_cache = dict(getattr(self, "_band_accounts_cache", {}) or {})
+            probe_cache = dict(getattr(self, "_band_probe_cache", {}) or {})
         stores_info: dict[str, Any] = {}
         band_session_alerts: list[dict[str, Any]] = []
         for store_id, engine in engines_copy.items():
             info = dict(engine.telemetry_status())
-            cached_accts = acct_cache.get(store_id)
-            acct_list = list(cached_accts.get("accounts") or []) if isinstance(cached_accts, dict) else []
+            cached_entry = probe_cache.get(store_id)
+            if isinstance(cached_entry, tuple) and len(cached_entry) >= 2 and isinstance(cached_entry[1], list):
+                acct_list = list(cached_entry[1])
+            elif isinstance(cached_entry, dict):
+                acct_list = list(cached_entry.get("accounts") or [])
+            else:
+                acct_list = []
+            if not acct_list:
+                try:
+                    acct_list = list(self.probe_band_sessions(store_id, force_refresh=False))
+                except Exception:
+                    acct_list = []
             if acct_list:
                 band_total = len(acct_list)
                 band_connected = sum(1 for a in acct_list if bool(a.get("connected")))
@@ -1823,6 +1881,14 @@ class HeadlessHubDaemon:
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
         norm_kind = str(kind or "").strip().lower()
+        mem_key = (store_id, norm_kind, entity_id, int(index), str(size or "thumb"), bool(prefer_webp))
+        if str(size or "thumb").lower() == "thumb":
+            with self._lock:
+                mem_cache = getattr(self, "_entity_thumb_lru", None)
+                if mem_cache is not None and mem_key in mem_cache:
+                    val = mem_cache[mem_key]
+                    mem_cache.move_to_end(mem_key)
+                    return val
         allowed_roots = self._resolve_media_roots(runtime)
         candidate_paths: list[str] = []
         if norm_kind == "sku":
@@ -1938,12 +2004,25 @@ class HeadlessHubDaemon:
                     store_id=store_id,
                 )
             thumb_cache = (allowed_roots[0] / ".thumb_cache") if allowed_roots else None
-            return render_media_bytes(
+            rendered = render_media_bytes(
                 safe_path,
                 size=size,
                 cache_dir=thumb_cache,
                 prefer_webp=prefer_webp,
             )
+            if str(size or "thumb").lower() == "thumb":
+                from collections import OrderedDict
+
+                with self._lock:
+                    mem_cache = getattr(self, "_entity_thumb_lru", None)
+                    if mem_cache is None:
+                        mem_cache = OrderedDict()
+                        self._entity_thumb_lru = mem_cache
+                    mem_cache[mem_key] = rendered
+                    mem_cache.move_to_end(mem_key)
+                    while len(mem_cache) > 256:
+                        mem_cache.popitem(last=False)
+            return rendered
         finally:
             with self._lock:
                 mt["active_fetches"] = max(0, int(mt.get("active_fetches") or 0) - 1)
@@ -3130,8 +3209,8 @@ class HeadlessHubDaemon:
         self._event_bus.publish("band_rotation_progress", store_id, dict(job))
 
         def _on_progress(current: int, total: int, message: str) -> None:
-            tot = max(1, int(total or len(cleaned_ids)))
-            cur = max(0, int(current or 0))
+            tot = max(1, len(cleaned_ids))
+            cur = min(tot, max(0, int(current or 0)))
             pct = min(99, max(5, int(round((cur / tot) * 100))))
             with self._lock:
                 state = self._rotation_jobs.get(store_id)
@@ -3170,31 +3249,100 @@ class HeadlessHubDaemon:
 
                 from contextlib import ExitStack
 
-                with ExitStack() as lock_stack:
-                    for acct_id in band_accounts:
-                        lock_stack.enter_context(
-                            self._acquire_channel_session_lock(store_id, "band", acct_id)
+                def _run_wave(wave_sku_ids: list[str]) -> dict[str, Any]:
+                    with ExitStack() as lock_stack:
+                        for acct_id in band_accounts:
+                            lock_stack.enter_context(
+                                self._acquire_channel_session_lock(store_id, "band", acct_id)
+                            )
+                        res = enqueue_fn(
+                            wave_sku_ids,
+                            policy=policy,
+                            direct_shell=True,
+                            allow_excluded=True,
+                            progress_callback=_on_progress,
                         )
-                    result = enqueue_fn(
-                        cleaned_ids,
-                        policy=policy,
-                        direct_shell=True,
-                        allow_excluded=True,
-                        progress_callback=_on_progress,
-                    )
-                data = result if isinstance(result, dict) else {}
-                queued_cnt = int(data.get("queued_count", 0) or 0)
-                failed_cnt = int(data.get("failed_count", 0) or 0)
-                raw_failed = data.get("failed") or ()
-                failed_entries = [
+                    return res if isinstance(res, dict) else {}
+
+                data = _run_wave(cleaned_ids)
+                total_queued_entries: list[dict[str, str]] = [
                     {
-                        "sku_id": str(entry.get("sku_id") or ""),
-                        "error": str(entry.get("error") or entry.get("reason") or "").strip(),
+                        "sku_id": str(q.get("sku_id") or ""),
+                        "account_id": str(q.get("account_id") or "default"),
                     }
-                    if isinstance(entry, dict)
-                    else {"sku_id": "", "error": str(entry).strip()}
-                    for entry in (raw_failed if isinstance(raw_failed, (list, tuple)) else ())[:30]
+                    for q in (data.get("queued") or ())[:60]
+                    if isinstance(q, dict)
                 ]
+                succeeded_ids: set[str] = {
+                    q["sku_id"] for q in total_queued_entries if q["sku_id"]
+                }
+                latest_failed_map: dict[str, str] = {}
+                for entry in data.get("failed") or ():
+                    if isinstance(entry, dict):
+                        sid_f = str(entry.get("sku_id") or "").strip()
+                        err_f = str(entry.get("error") or entry.get("reason") or "").strip()
+                        if sid_f and sid_f not in succeeded_ids:
+                            latest_failed_map[sid_f] = err_f or "밴드 예약 실패"
+
+                def _is_retryable_failure(err_text: str) -> bool:
+                    low = str(err_text or "").lower()
+                    if any(
+                        tok in low
+                        for tok in (
+                            "로그인",
+                            "인증",
+                            "auth.band.us",
+                            "락아웃",
+                            "판매완료",
+                            "찾을 수 없",
+                        )
+                    ):
+                        return False
+                    return True
+
+                for wave_idx, backoff_sec in enumerate((3.0, 6.0), start=1):
+                    retry_ids = [
+                        sid_f
+                        for sid_f, err_f in latest_failed_map.items()
+                        if sid_f not in succeeded_ids and _is_retryable_failure(err_f)
+                    ]
+                    if not retry_ids:
+                        break
+                    if is_damine_lockout_now(store_id) or is_damine_lockout_window_kst():
+                        break
+                    _on_progress(
+                        len(succeeded_ids),
+                        len(cleaned_ids),
+                        f"실패 {len(retry_ids)}건 자동 재시도 준비 중 ({wave_idx}/2회차)...",
+                    )
+                    time.sleep(backoff_sec)
+                    wave_data = _run_wave(retry_ids)
+                    for q in (wave_data.get("queued") or ())[:60]:
+                        if isinstance(q, dict):
+                            q_sid = str(q.get("sku_id") or "").strip()
+                            if q_sid and q_sid not in succeeded_ids:
+                                succeeded_ids.add(q_sid)
+                                total_queued_entries.append(
+                                    {
+                                        "sku_id": q_sid,
+                                        "account_id": str(q.get("account_id") or "default"),
+                                    }
+                                )
+                                latest_failed_map.pop(q_sid, None)
+                    for entry in wave_data.get("failed") or ():
+                        if isinstance(entry, dict):
+                            sid_f = str(entry.get("sku_id") or "").strip()
+                            err_f = str(entry.get("error") or entry.get("reason") or "").strip()
+                            if sid_f and sid_f not in succeeded_ids:
+                                latest_failed_map[sid_f] = err_f or latest_failed_map.get(sid_f, "밴드 예약 실패")
+
+                queued_cnt = len(total_queued_entries)
+                failed_entries = [
+                    {"sku_id": sid_f, "error": err_f}
+                    for sid_f, err_f in latest_failed_map.items()
+                    if sid_f not in succeeded_ids
+                ]
+                failed_cnt = len(failed_entries)
                 raw_rejected = list(data.get("skipped_ineligible") or ()) + list(
                     data.get("blocked") or ()
                 )
@@ -3207,7 +3355,8 @@ class HeadlessHubDaemon:
                     }
                     if isinstance(entry, dict)
                     else {"sku_id": "", "error": str(entry).strip()}
-                    for entry in raw_rejected[:30]
+                    for entry in raw_rejected
+                    if not isinstance(entry, dict) or str(entry.get("sku_id") or "") not in succeeded_ids
                 ]
                 combined_failed = failed_entries + rejected_entries
                 raw_messages = data.get("messages") or ()
@@ -3216,15 +3365,7 @@ class HeadlessHubDaemon:
                     for m in (raw_messages if isinstance(raw_messages, (list, tuple)) else ())[:20]
                     if str(m).strip()
                 ]
-                raw_queued = data.get("queued") or ()
-                queued_entries = [
-                    {
-                        "sku_id": str(q.get("sku_id") or ""),
-                        "account_id": str(q.get("account_id") or "default"),
-                    }
-                    for q in (raw_queued if isinstance(raw_queued, (list, tuple)) else ())[:60]
-                    if isinstance(q, dict)
-                ]
+                queued_entries = total_queued_entries
                 first_reason = next(
                     (e["error"] for e in combined_failed if e.get("error")),
                     msg_entries[0] if msg_entries else "",

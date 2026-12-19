@@ -237,33 +237,39 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  padding: 10px max(16px, env(safe-area-inset-right)) 10px max(16px, env(safe-area-inset-left));
-  background: rgb(var(--theme-paper) / 0.92);
-  backdrop-filter: blur(12px);
+  gap: 8px;
+  padding: 8px max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+  background: var(--admin-bg, rgb(var(--theme-paper)));
   border-bottom: 1px solid rgb(var(--theme-line));
 }
 
 .store-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: var(--radius-md);
   background: rgb(var(--theme-surface));
   border: 1px solid rgb(var(--theme-line));
+}
+.store-tabs::-webkit-scrollbar {
+  display: none;
 }
 .store-tab {
   appearance: none;
   border: none;
   background: transparent;
   color: rgb(var(--theme-muted));
-  padding: 6px 12px;
+  padding: 6px 10px;
   border-radius: 9px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .store-tab.active {
   background: rgb(var(--theme-elevated));

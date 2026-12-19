@@ -1,9 +1,9 @@
 /**
  * Admin Command Center v3 — Tokens, Diagnostics & Server PC Control tab (Progressive Skeleton Hydration).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
-import { client, state, storeLabel } from "../core/context.js?v=340";
-import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=340";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=341";
+import { client, state, storeLabel } from "../core/context.js?v=341";
+import { bindSystemActionHandlers, bindTokenHandlers } from "./system_ops.js?v=341";
 
 function renderSkeletonTile(label, msg = "불러오는 중...") {
   return `
@@ -59,13 +59,14 @@ function renderTokensSectionHtml(tokData, origin) {
         tokens
           .map((t) => {
             const fullUrl = `${origin}${t.pairing_path}`;
+            const maskedUrl = fullUrl.replace(/([?&]token=)([^&]{4})[^&]*([^&]{4})/i, "$1$2••••$3");
             const scopeLabel = t.store_scope === "all" ? "전체 매장" : storeLabel(t.store_scope);
             return `<div class="kpi-tile" style="display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                 <strong>${escapeHtml(t.label)}</strong>
                 <span class="chip ok">${escapeHtml(scopeLabel)}</span>
               </div>
-              <div style="font-family:var(--font-mono);font-size:11px;color:rgb(var(--theme-muted));word-break:break-all;">${escapeHtml(fullUrl)}</div>
+              <div style="font-family:var(--font-mono);font-size:11px;color:rgb(var(--theme-muted));overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="보안상 토큰 일부가 가려져 있습니다. QR 보기 또는 복사를 사용하세요.">${escapeHtml(maskedUrl)}</div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-primary open-qr-btn"
                   data-id="${escapeHtml(t.token_id)}"
@@ -127,7 +128,7 @@ function renderDiagnosticsSectionHtml(diag) {
       </div>
       <div class="kpi-tile">
         <div style="font-size:11px;color:rgb(var(--theme-muted));">디스크 여유</div>
-        <div style="font-weight:800;font-family:var(--font-mono);">${escapeHtml(String(diag.disk_free_gb ?? "-"))} / ${escapeHtml(String(diag.disk_total_gb ?? "-"))} GB</div>
+        <div style="font-weight:800;font-family:var(--font-mono);font-size:clamp(13px,3.4vw,15px);white-space:nowrap;">${escapeHtml(String(diag.disk_free_gb ?? "-"))}/${escapeHtml(String(diag.disk_total_gb ?? "-"))} GB</div>
       </div>
       <div class="kpi-tile">
         <div style="font-size:11px;color:rgb(var(--theme-muted));">실시간 SSE / 푸시</div>
@@ -182,9 +183,9 @@ function renderAiUsageCardHtml(aiUsage) {
   const ai30d = aiUsage.last_30d || {};
   const aiCache = aiUsage.cache_stats || {};
   return `
-    <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
       <strong>🤖 서버 AI 토큰 · 비용 집계 (전체 스토어)</strong>
-      <span class="chip sky">캐시 ${Number(aiCache.vision_cache_entries || 0) + Number(aiCache.response_cache_entries || 0)}건</span>
+      <span class="chip sky" style="white-space:nowrap;flex-shrink:0;">캐시 ${Number(aiCache.vision_cache_entries || 0) + Number(aiCache.response_cache_entries || 0)}건</span>
     </div>
     <div style="font-size:12px;color:rgb(var(--theme-fg));">
       오늘 <strong>${Number(aiToday.calls || 0)}회</strong> · ${Number(aiToday.total_tokens || 0).toLocaleString()} tok · <strong>${formatKrw(aiToday.cost_krw || 0)}</strong>

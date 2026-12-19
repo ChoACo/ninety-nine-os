@@ -221,7 +221,7 @@ def list_bunjang_rotation_candidates(
     if norm_sort == "oldest":
         norm_sort = "age"
     now = captured_at or kst_now()
-    cap = max(1, min(300, int(limit)))
+    cap = max(1, min(1000, int(limit)))
     q = str(search or "").strip().lower()
     policy = CashflowPolicy()
 

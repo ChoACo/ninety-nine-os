@@ -158,25 +158,30 @@ def render_media_bytes(
 
     with _THUMB_RENDER_SEMAPHORE:
         with Image.open(file_path) as img:
+            try:
+                if getattr(img, "format", None) == "JPEG":
+                    img.draft("JPEG", (dim * 2, dim * 2))
+            except Exception:
+                pass
             img = ImageOps.exif_transpose(img)
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             elif img.mode == "L":
                 img = img.convert("RGB")
-            img.thumbnail((dim, dim), Image.Resampling.LANCZOS)
+            img.thumbnail((dim, dim), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
             if prefer_webp:
                 try:
-                    img.save(buf, format="WEBP", quality=76, method=4)
+                    img.save(buf, format="WEBP", quality=76, method=3)
                     result = (buf.getvalue(), "image/webp")
                 except Exception:
                     buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=82, optimize=True)
+                    img.save(buf, format="JPEG", quality=80, optimize=False)
                     result = (buf.getvalue(), "image/jpeg")
                     if disk_path is not None:
                         disk_path = disk_path.with_suffix(".jpg")
             else:
-                img.save(buf, format="JPEG", quality=82, optimize=True)
+                img.save(buf, format="JPEG", quality=80, optimize=False)
                 result = (buf.getvalue(), "image/jpeg")
 
     if disk_path is not None:

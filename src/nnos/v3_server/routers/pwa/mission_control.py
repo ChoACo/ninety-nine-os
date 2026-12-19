@@ -88,7 +88,8 @@ def pwa_clockwork_run(
 ) -> dict[str, Any]:
     d = require_daemon(request)
     gear_id = (body or {}).get("gear_id")
-    res = dict(call_daemon(d.trigger_gear, store_id, gear_id=gear_id))
+    fn = getattr(d, "trigger_gear_async", None) or d.trigger_gear
+    res = dict(call_daemon(fn, store_id, gear_id=gear_id))
     get_hub_cache().invalidate_store(store_id)
     return res
 

@@ -141,7 +141,8 @@ def read_store_snapshot(
                 WHERE UPPER(COALESCE(bp.post_status, '')) NOT IN (
                     'NOTICE', 'DELETED', 'ENDED', 'CANCELLED', 'DISMISSED', 'SUPERSEDED'
                 )
-                  AND COALESCE(ccl.sku_id, '') = '';
+                  AND COALESCE(ccl.sku_id, '') = ''
+                  AND date(substr(COALESCE(NULLIF(bp.posted_at, ''), bp.created_at), 1, 10)) >= date('now', '-14 days');
                 """
             ).fetchone()
             unlinked_band_posts = int(u_row["cnt"] or 0) if u_row is not None else 0

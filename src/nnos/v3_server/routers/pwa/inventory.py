@@ -50,7 +50,7 @@ def pwa_inventory(
     q: str = Query(default=""),
     state: str = Query(default="ALL"),
     channel: str = Query(default="ALL"),
-    limit: int = Query(default=120, ge=1, le=500),
+    limit: int = Query(default=1000, ge=1, le=1000),
 ) -> dict[str, Any]:
     d = require_daemon(request)
     return dict(

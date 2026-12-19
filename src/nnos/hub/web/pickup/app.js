@@ -1,11 +1,11 @@
 /**
  * Ninety-Nine OS Store Pickup Floor App v4.1 — Thin Modular Entry Point.
  */
-import { escapeHtml } from "/shared/api.js?v=340";
+import { escapeHtml } from "/shared/api.js?v=341";
 import { initBackNav } from "/shared/backnav.js";
-import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=340";
-import { openQrScanner } from "/shared/qr_scanner.js?v=340";
-import { attachPullToRefresh } from "/shared/gestures.js?v=340";
+import { enforceApkOrAllowedIpGate } from "/shared/access_gate.js?v=341";
+import { openQrScanner } from "/shared/qr_scanner.js?v=341";
+import { attachPullToRefresh } from "/shared/gestures.js?v=341";
 import { showToast } from "/shared/hud.js";
 
 import {
@@ -27,13 +27,13 @@ import {
   updateScopeKpi,
   VIEW_MODE_KEY,
   wakeLockBtn,
-} from "./core/context.js?v=340";
+} from "./core/context.js?v=341";
 import {
   bindOfflineQueueListeners,
   enqueueOfflineToggle,
   flushOfflineQueue,
   syncOfflineQueueBadge,
-} from "./modules/offline_queue.js?v=340";
+} from "./modules/offline_queue.js?v=341";
 import {
   batchTogglePickup,
   cancelSale,
@@ -41,7 +41,7 @@ import {
   renderList,
   schedulePickupReload,
   togglePickup,
-} from "./modules/pickup_actions.js?v=340";
+} from "./modules/pickup_actions.js?v=341";
 import {
   checkDamineUnconfirmedQueue,
   mountConsolidatedSessionIfAllowed,
@@ -50,7 +50,7 @@ import {
   refreshUnconfirmedIfActive,
   switchPickupSession,
   teardownConsolidatedSession,
-} from "./modules/sessions.js?v=340";
+} from "./modules/sessions.js?v=341";
 
 hooks.loadPickup = loadPickup;
 hooks.renderList = renderList;
@@ -101,17 +101,25 @@ function renderStoreTabs() {
   });
 }
 
-async function bootstrap() {
+async function bootstrap(gatePromise = null) {
   syncViewModeButtons();
   syncOfflineQueueBadge();
   client.captureUrlToken();
   if (!client.getToken()) {
+    if (gatePromise) {
+      const ok = await gatePromise;
+      if (!ok) return;
+    }
     openAuth();
     return;
   }
   try {
-    const me = await client.whoami();
-    const storeRes = await client.apiFetch("/api/stores");
+    const [gateOk, me, storeRes] = await Promise.all([
+      gatePromise ?? Promise.resolve(true),
+      client.whoami(),
+      client.apiFetch("/api/stores"),
+    ]);
+    if (!gateOk) return;
     state.stores = storeRes.stores || [];
     if (!state.stores.length) {
       openAuth("접근 가능한 매장이 없습니다. 관리자에게 토큰 권한을 확인하세요.");
@@ -247,13 +255,14 @@ document.getElementById("authScanQrBtn")?.addEventListener("click", () => {
   });
 });
 
-void enforceApkOrAllowedIpGate().then((allowed) => {
+const gatePromise = enforceApkOrAllowedIpGate();
+initBackNav({ toastHost });
+attachPullToRefresh(document.querySelector(".page-body"), () =>
+  refreshActiveSessionOrPickup(),
+);
+void bootstrap(gatePromise);
+void gatePromise.then((allowed) => {
   if (!allowed) return;
-  initBackNav({ toastHost });
-  attachPullToRefresh(document.querySelector(".page-body"), () =>
-    refreshActiveSessionOrPickup(),
-  );
-  void bootstrap();
   const curUrl = new URL(window.location.href);
   if (curUrl.searchParams.get("auto_qr") === "1") {
     curUrl.searchParams.delete("auto_qr");

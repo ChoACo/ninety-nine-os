@@ -35,7 +35,7 @@ def test_web_assets_version_340_no_cw_and_etag_304() -> None:
     for p in list(web_root.rglob("*.js")) + list(web_root.rglob("*.html")):
         txt = p.read_text(encoding="utf-8")
         for m in re.finditer(r"\?v=(\d+)", txt):
-            if m.group(1) != "340":
+            if m.group(1) != "341":
                 stale_refs.append(f"{p.name}:?v={m.group(1)}")
     assert not stale_refs, f"Stale asset versions found: {stale_refs}"
 

@@ -64,7 +64,7 @@ def test_phase1_frontend_sse_and_module_versions() -> None:
     ):
         txt = (web_root / rel).read_text(encoding="utf-8")
         versions.update(re.findall(r"live_ops\.js\?v=(\d+)", txt))
-    assert versions == {"340"}
+    assert versions == {"341"}
 
 
 def test_phase1_push_remote_login_apk_and_offline_sale(tmp_path: Path) -> None:

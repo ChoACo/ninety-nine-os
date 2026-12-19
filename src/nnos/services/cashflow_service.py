@@ -291,12 +291,10 @@ class CashflowService(CashflowCandidateMixin, CashflowChannelingMixin):
                 unresolved.append({"sku_id": "", "reason": "SKU 식별자가 없습니다."})
                 continue
             if by_id is None:
-                by_id = {
-                    candidate.sku_id: candidate
-                    for candidate in service.list_candidates(
-                        "ALL_EXISTING", policy, limit=10_000
-                    )
-                }
+                rotation_pool = service.list_band_rotation_pool(policy)
+                by_id = {candidate.sku_id: candidate for candidate in rotation_pool}
+                for candidate in service.list_candidates("ALL_EXISTING", policy, limit=10_000):
+                    by_id.setdefault(candidate.sku_id, candidate)
             candidate = by_id.get(sku_id)
             if candidate is None:
                 unresolved.append(

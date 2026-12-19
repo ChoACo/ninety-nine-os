@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -117,6 +118,32 @@ def create_app(
             push_manager.start_event_listener(event_bus)
         job_queue.start()
         scheduler.start()
+        if resolved.env != "test":
+            def _warm_initial_hub_cache() -> None:
+                try:
+                    from nnos.v3_server.cache import get_hub_cache
+
+                    hc = get_hub_cache()
+                    d = daemon_bridge.daemon
+                    if d is None:
+                        return
+                    for sid in ("ninety_nine", "damine"):
+                        try:
+                            hc.get_or_set_swr(f"mc:{sid}", 30.0, 300.0, lambda s=sid: dict(d.get_mission_control(s)))
+                        except Exception:
+                            pass
+                        try:
+                            hc.get_or_set_swr(f"live:{sid}", 15.0, 300.0, lambda s=sid: dict(d.get_live_ops_status(s)))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_warm_initial_hub_cache,
+                name="nnos-cache-warmup",
+                daemon=True,
+            ).start()
         app.state.system_guard.start()
         if resolved.env != "test":
             try:

@@ -1,7 +1,7 @@
 /**
  * Store Pickup Floor App v4.1 — Card templates (compact & large), photo carousels, detail sheet, and celebration FX.
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=341";
 import {
   buyerLabel,
   channelMeta,
@@ -14,7 +14,7 @@ import {
   sheet,
   state,
   storeLabel,
-} from "../core/context.js?v=340";
+} from "../core/context.js?v=341";
 
 export function triggerProgressCelebration(pct, isMilestone = false) {
   const wrap = document.getElementById("pickupProgressWrap");

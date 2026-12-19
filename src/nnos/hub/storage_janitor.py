@@ -64,19 +64,21 @@ class HubStorageJanitor:
             "backups": [],
         }
         for root in unique_roots:
-            for rel in ("hub_fetched", "media_cache/hub_fetched"):
+            for rel in ("hub_fetched", "media_cache/hub_fetched", "media_vault/hub_fetched", ".thumb_cache"):
                 p = root / rel
                 if p.is_dir():
                     buckets["hub_fetched"].append(p)
             p_ai = root / "ai_sha256_cache"
             if p_ai.is_dir():
                 buckets["ai_sha256_cache"].append(p_ai)
-            p_logs = root / "logs"
-            if p_logs.is_dir():
-                buckets["logs"].append(p_logs)
-            p_bak = root / "backups"
-            if p_bak.is_dir():
-                buckets["backups"].append(p_bak)
+            for rel in ("logs", "v3_state"):
+                p_logs = root / rel
+                if p_logs.is_dir():
+                    buckets["logs"].append(p_logs)
+            for rel in ("backups", "backups_v3"):
+                p_bak = root / rel
+                if p_bak.is_dir():
+                    buckets["backups"].append(p_bak)
         return buckets
 
     @staticmethod

@@ -55,15 +55,25 @@ def serve_media(
     entity_id: str,
     idx: int,
     size: str,
+    if_none_match: str = "",
 ) -> Response:
+    import hashlib as _hashlib
+
     try:
         res = d.get_media_image(store_id, kind=kind, entity_id=entity_id, index=idx, size=size)
         if res:
             data, content_type = res
+            etag = f'W/"{_hashlib.sha1(data).hexdigest()[:16]}"'
+            headers = {
+                "Cache-Control": "private, max-age=86400",
+                "ETag": etag,
+            }
+            if if_none_match and etag in if_none_match:
+                return Response(status_code=304, headers=headers)
             return Response(
                 content=data,
                 media_type=content_type,
-                headers={"Cache-Control": "private, max-age=86400"},
+                headers=headers,
             )
     except (FileNotFoundError, KeyError, ValueError):
         pass

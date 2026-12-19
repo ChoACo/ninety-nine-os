@@ -480,6 +480,24 @@ class CashflowChannelingMixin:
                     or not isinstance(price, int)
                     or price <= 0
                 ):
+                    from .cashflow_models import compute_band_ai_price_with_rationale
+
+                    fallback_price, _ = compute_band_ai_price_with_rationale(
+                        sku,
+                        tier=candidate.market_tier,
+                        current_price=candidate.current_price_krw,
+                        age_days=candidate.age_days,
+                        views=candidate.views,
+                        likes=candidate.likes,
+                        season_status=candidate.season_status,
+                        prev_band_price_krw=existing_sku_band_price,
+                    )
+                    price = int(fallback_price or max(1_000, candidate.band_floor_krw or 5_000))
+                if (
+                    isinstance(price, bool)
+                    or not isinstance(price, int)
+                    or price <= 0
+                ):
                     failed.append(
                         {
                             "sku_id": sku.sku_id,
@@ -492,25 +510,44 @@ class CashflowChannelingMixin:
                     if len(accounts) == 1:
                         account_id = str(accounts[0])
                     else:
-                        default_used = sum(
+                        if not account_slot_counts:
+                            try:
+                                existing_rows = self.db.read_connection().execute(
+                                    """
+                                    SELECT COALESCE(NULLIF(account_id, ''), 'default') AS acct, COUNT(*) AS cnt
+                                    FROM channel_listings
+                                    WHERE UPPER(channel_code) = 'BAND'
+                                      AND UPPER(listing_status) = 'RESERVED'
+                                    GROUP BY COALESCE(NULLIF(account_id, ''), 'default');
+                                    """
+                                ).fetchall()
+                                for er in existing_rows:
+                                    account_slot_counts[f"__existing_{er['acct']}"] = int(er["cnt"] or 0)
+                            except Exception:
+                                pass
+                        default_used = account_slot_counts.get("__existing_default", 0) + sum(
                             1 for q in queued if q.get("account_id") == "default"
                         )
-                        slot2_used = sum(
+                        slot2_used = account_slot_counts.get("__existing_slot2", 0) + sum(
                             1 for q in queued if q.get("account_id") == "slot2"
                         )
+                        default_rem = max(0, 30 - default_used)
+                        slot2_rem = max(0, 30 - slot2_used)
                         preferred = (
                             "slot2"
                             if candidate.band_planned_account == "계정2"
-                            else "default"
+                            else ("default" if len(queued) % 2 == 0 else "slot2")
                         )
-                        if preferred == "default" and default_used < 30:
+                        if preferred == "default" and default_rem > 0:
                             account_id = "default"
-                        elif preferred == "slot2" and slot2_used < 30:
+                        elif preferred == "slot2" and slot2_rem > 0:
                             account_id = "slot2"
-                        elif default_used < 30:
+                        elif default_rem >= slot2_rem and default_rem > 0:
                             account_id = "default"
+                        elif slot2_rem > 0:
+                            account_id = "slot2"
                         else:
-                            account_id = "slot2"
+                            account_id = "default" if default_used <= slot2_used else "slot2"
                     slot_idx = account_slot_counts.get(account_id, 0)
                     account_slot_counts[account_id] = slot_idx + 1
                     scheduled = base_start + timedelta(minutes=interval * slot_idx)

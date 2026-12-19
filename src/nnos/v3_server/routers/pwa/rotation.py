@@ -37,7 +37,7 @@ def pwa_rotation_candidates(
     store_id: str,
     request: Request,
     sort_by: str = Query(default="ai"),
-    limit: int = Query(default=200, ge=1, le=300),
+    limit: int = Query(default=1000, ge=1, le=1000),
     search: str = Query(default=""),
     q: str = Query(default=""),
     include_unlisted: bool = Query(default=True),

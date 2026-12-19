@@ -1,10 +1,10 @@
 /**
  * Admin Command Center v3 — Rotation scheduled publisher tab (High-End AI + Custom Start Price).
  */
-import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=340";
+import { escapeHtml, formatKrw, photoOrigUrls, photoThumbUrl } from "/shared/api.js?v=341";
 import { showToast } from "/shared/hud.js";
-import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=340";
-import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=340";
+import { client, hud, lightbox, sheet, state, storeLabel, toastHost } from "../core/context.js?v=341";
+import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "../core/live_ops.js?v=341";
 
 let rotSortBy = "tier";
 let rotIncludeUnlistedBunjang = true;
@@ -206,7 +206,7 @@ export async function renderRotationView(signal) {
   const host = document.getElementById("view-rotation");
   const sid = encodeURIComponent(state.activeStore);
   const data = await client.apiFetchCached(
-    `/api/stores/${sid}/rotation/candidates?limit=200&sort_by=${encodeURIComponent(rotSortBy)}&search=${encodeURIComponent(state.rotQuery)}&include_unlisted=${rotIncludeUnlistedBunjang ? "true" : "false"}`,
+    `/api/stores/${sid}/rotation/candidates?limit=1000&sort_by=${encodeURIComponent(rotSortBy)}&search=${encodeURIComponent(state.rotQuery)}&include_unlisted=${rotIncludeUnlistedBunjang ? "true" : "false"}`,
     signal ? { signal } : {},
   );
   if (data.publish_job) state.rotPublishJob = data.publish_job;
@@ -274,14 +274,18 @@ export async function renderRotationView(signal) {
     .map((m) => `<option value="${m}" ${rotScheduleState.minute === m ? "selected" : ""}>${m}분</option>`)
     .join("");
 
+  const totalPoolCount = Number(data.total_count ?? rawItems.length);
+  const selectablePoolCount = Number(data.tier_counts?.selectable ?? rawItems.filter((c) => c.selectable !== false).length);
+
   host.innerHTML = `
     <div id="rotJobHost">${renderJobCardHtml(state.rotPublishJob, "🚀 밴드 예약 발행 작업")}</div>
     ${data.damine_lockout ? `<div class="damine-closing-card lockout"><strong>🔒 다미네 21:00/21:30 마감 보호 모드 중 — 예약 발행 일시 차단</strong></div>` : ""}
 
     <div class="grid-kpi" style="margin-bottom:12px;">
-      <div class="kpi-tile"><div class="kpi-label">밴드 대상 풀</div><div class="kpi-val">${rawItems.length}건</div><div class="kpi-meta">5~7일+ 진입 · 기존노출 포함</div></div>
+      <div class="kpi-tile"><div class="kpi-label">밴드 대상 풀</div><div class="kpi-val">${totalPoolCount}건</div><div class="kpi-meta">선택가능 ${selectablePoolCount}건 · 기존노출 포함</div></div>
       <div class="kpi-tile"><div class="kpi-label">이번 회차 예약 예정</div><div id="rotPlannedCountVal" class="kpi-val" style="color:var(--accent-blue);">${state.rotSelected.size}건</div><div id="rotPlannedSumMeta" class="kpi-meta">시작가 합계 ${formatKrw(selectedSum)}</div></div>
-      <div class="kpi-tile"><div class="kpi-label">계정 예약 슬롯 잔여</div><div class="kpi-val" style="color:var(--accent-emerald);font-size:16px;">계정1 ${acctSlots.default?.used ?? 0}/30 · 계정2 ${acctSlots.slot2?.used ?? 0}/30</div><div class="kpi-meta">잔여 ${acctSlots.default?.remaining ?? 30} + ${acctSlots.slot2?.remaining ?? 30}건</div></div>
+      <div class="kpi-tile"><div class="kpi-label">계정 예약 슬롯 잔여</div><div class="kpi-val kpi-val--compact" style="color:var(--accent-emerald);">계정1 ${acctSlots.default?.used ?? 0}/30 · 계정2 ${acctSlots.slot2?.used ?? 0}/30</div><div class="kpi-meta">잔여 ${acctSlots.default?.remaining ?? 30} + ${acctSlots.slot2?.remaining ?? 30}건</div></div>
+      <div class="kpi-tile"><div class="kpi-label">예약예정 실원장</div><div class="kpi-val">${reservedSummary.count}건</div><div class="kpi-meta">합계 ${formatKrw(reservedSummary.price_sum_krw)}</div></div>
     </div>
 
     <div id="rotReservedLedgerCard" class="card" style="margin-bottom:12px;padding:10px 12px;">
@@ -325,7 +329,7 @@ export async function renderRotationView(signal) {
         <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
       </div>
       <div class="filter-chips-row">
-        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "all" ? "active" : ""}" data-pband="all">전체 (${rawItems.length})</button>
+        <button type="button" class="filter-chip-btn ${state.rotPriceBand === "all" ? "active" : ""}" data-pband="all">전체 (${totalPoolCount})</button>
         <button type="button" class="filter-chip-btn ${state.rotPriceBand === "under15" ? "active" : ""}" data-pband="under15">~1.5만원</button>
         <button type="button" class="filter-chip-btn ${state.rotPriceBand === "15to30" ? "active" : ""}" data-pband="15to30">1.5~3만원</button>
         <button type="button" class="filter-chip-btn ${state.rotPriceBand === "over30" ? "active" : ""}" data-pband="over30">3만원+</button>
@@ -420,10 +424,11 @@ export async function renderRotationView(signal) {
     <div class="float-bar rot-footer-bar">
       <div id="rotOptionsPanel" class="rot-options-panel" ${rotScheduleState.optionsOpen ? "" : "hidden"}>
         <div id="rotTimelinePreview" class="rot-preview-strip" style="display:${state.rotSelected.size > 0 ? "flex" : "none"};"></div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
           <button type="button" class="btn btn-sm rot-time-preset-btn" data-date="${todayKst}" data-h="10" data-m="00">오늘 10:00</button>
           <button type="button" class="btn btn-sm rot-time-preset-btn" data-date="${todayKst}" data-h="14" data-m="00">오늘 14:00</button>
           <button type="button" class="btn btn-sm rot-time-preset-btn" data-date="${tomorrowKst}" data-h="10" data-m="00">내일 10:00</button>
+          <button type="button" id="rotOptionsCloseBtn" class="btn btn-sm" style="margin-left:auto;">✕ 닫기</button>
         </div>
         <div class="rot-options-grid">
           <label class="rot-option-field">
@@ -509,13 +514,28 @@ export async function renderRotationView(signal) {
 
   const rotOptionsToggleBtn = document.getElementById("rotOptionsToggleBtn");
   const rotOptionsPanel = document.getElementById("rotOptionsPanel");
-  rotOptionsToggleBtn?.addEventListener("click", () => {
-    if (!rotOptionsPanel) return;
-    const willOpen = rotOptionsPanel.hidden;
+  const setOptionsOpen = (willOpen) => {
+    if (!rotOptionsPanel || !rotOptionsToggleBtn) return;
     rotOptionsPanel.hidden = !willOpen;
     rotScheduleState.optionsOpen = willOpen;
     rotOptionsToggleBtn.setAttribute("aria-expanded", String(willOpen));
     rotOptionsToggleBtn.classList.toggle("active", willOpen);
+  };
+  rotOptionsToggleBtn?.addEventListener("click", () => {
+    if (!rotOptionsPanel) return;
+    setOptionsOpen(rotOptionsPanel.hidden);
+  });
+  document.getElementById("rotOptionsCloseBtn")?.addEventListener("click", () => setOptionsOpen(false));
+  host.querySelector(".rot-retry-failed-btn")?.addEventListener("click", async () => {
+    const failedIds = (state.rotPublishJob?.failed || [])
+      .map((f) => String(f?.sku_id || "").trim())
+      .filter(Boolean)
+      .slice(0, 60);
+    if (!failedIds.length) return;
+    state.rotSelected.clear();
+    failedIds.forEach((id) => state.rotSelected.add(id));
+    syncRotSelUi();
+    document.getElementById("rotPublishBtn")?.click();
   });
 
   document.getElementById("rotBulkPriceBtn")?.addEventListener("click", () => {

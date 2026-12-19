@@ -1,8 +1,8 @@
 /**
  * Store Pickup Floor App v4.1 — Summary bar, list rendering, pickup toggles, and data loading.
  */
-import { escapeHtml, formatKrw, photoOrigUrls } from "/shared/api.js?v=340";
-import { renderSkeletonCards } from "/shared/gestures.js?v=340";
+import { escapeHtml, formatKrw, photoOrigUrls } from "/shared/api.js?v=341";
+import { renderSkeletonCards } from "/shared/gestures.js?v=341";
 import { showToast } from "/shared/hud.js";
 import {
   buyerLabel,
@@ -15,16 +15,16 @@ import {
   pickupListEl,
   state,
   toastHost,
-} from "../core/context.js?v=340";
-import { enqueueOfflineToggle, flushOfflineQueue, readOfflineQueue, syncOfflineQueueBadge } from "./offline_queue.js?v=340";
-import { getDateScopedItems, renderDateStrip } from "./date_strip.js?v=340";
+} from "../core/context.js?v=341";
+import { enqueueOfflineToggle, flushOfflineQueue, readOfflineQueue, syncOfflineQueueBadge } from "./offline_queue.js?v=341";
+import { getDateScopedItems, renderDateStrip } from "./date_strip.js?v=341";
 import {
   bindPhotoCarousels,
   buildItemCardHtml,
   bumpComboStreak,
   openItemDetailSheet,
   triggerProgressCelebration,
-} from "./cards.js?v=340";
+} from "./cards.js?v=341";
 
 export function updateSummaryBar({ celebrate = false } = {}) {
   const scopedItems = getDateScopedItems().filter(

@@ -217,6 +217,8 @@ def run_ssot_self_heal(
         ref = ref.astimezone(KST)
     now_iso = ref.isoformat(timespec="seconds")
 
+    retro_notices = 0
+    retro_titles = 0
     with db.write_transaction() as conn:
         sku_res = reconcile_sku_state_invariants(conn, now_iso=now_iso)
         bj_dedup = deduplicate_bunjang_listings(conn, now_iso=now_iso)
@@ -227,6 +229,53 @@ def run_ssot_self_heal(
         band_purged = purge_expired_archived_band_records(
             conn, retention_days=retention_days, now=ref
         )
+        try:
+            from nnos.channels.band.post_content import strip_category_breadcrumbs_from_title
+            from nnos.ledger.band_ledger_repo import _BAND_NOTICE_RE
+
+            for bp_row in conn.execute(
+                "SELECT band_pid, title, body, list_price_krw, post_status "
+                "FROM band_ledger_posts WHERE UPPER(COALESCE(post_status, '')) NOT IN ('NOTICE', 'DELETED', 'ENDED', 'CANCELLED');"
+            ).fetchall():
+                title_s = str(bp_row["title"] or "")
+                body_s = str(bp_row["body"] or "")
+                price_i = int(bp_row["list_price_krw"] or 0)
+                if price_i <= 0 and (_BAND_NOTICE_RE.search(title_s) or _BAND_NOTICE_RE.search(body_s)):
+                    conn.execute(
+                        "UPDATE band_ledger_posts SET post_status = 'NOTICE', updated_at = ? WHERE band_pid = ?;",
+                        (now_iso, bp_row["band_pid"]),
+                    )
+                    retro_notices += 1
+                    continue
+                cleaned_t = strip_category_breadcrumbs_from_title(title_s)
+                if cleaned_t and cleaned_t != title_s:
+                    conn.execute(
+                        "UPDATE band_ledger_posts SET title = ?, updated_at = ? WHERE band_pid = ?;",
+                        (cleaned_t, now_iso, bp_row["band_pid"]),
+                    )
+                    retro_titles += 1
+            for s_row in conn.execute("SELECT sku_id, title FROM skus WHERE COALESCE(title, '') != '';").fetchall():
+                st = str(s_row["title"] or "")
+                ct = strip_category_breadcrumbs_from_title(st)
+                if ct and ct != st:
+                    conn.execute(
+                        "UPDATE skus SET title = ?, updated_at = ? WHERE sku_id = ?;",
+                        (ct, now_iso, s_row["sku_id"]),
+                    )
+                    retro_titles += 1
+        except Exception:
+            pass
+
+    cross_linked = 0
+    try:
+        from nnos.intelligence.channel_cross_linker import ChannelCrossLinker
+
+        xlink_res = ChannelCrossLinker(db).reconcile_band_to_skus(
+            days=30, enable_visual_pass=False
+        )
+        cross_linked = int(xlink_res.get("newly_linked", 0) or 0)
+    except Exception:
+        cross_linked = 0
 
     stale_rot_reset = 0
     try:
@@ -242,6 +291,9 @@ def run_ssot_self_heal(
         + int(band_purged.get("purged_posts", 0))
         + int(band_purged.get("purged_listings", 0))
         + int(stale_rot_reset)
+        + retro_notices
+        + retro_titles
+        + cross_linked
     )
     post_diag = diagnose_store_drift(db, now=ref)
     return {
@@ -253,6 +305,9 @@ def run_ssot_self_heal(
         "band_30d_purged_posts": int(band_purged.get("purged_posts", 0)),
         "band_30d_purged_listings": int(band_purged.get("purged_listings", 0)),
         "stale_rotations_reset": int(stale_rot_reset),
+        "retro_notices_classified": retro_notices,
+        "retro_titles_cleaned": retro_titles,
+        "cross_links_healed": cross_linked,
         "total_changed": total_changed,
         "post_diagnosis": post_diag.as_dict(),
     }

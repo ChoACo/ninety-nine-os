@@ -361,11 +361,13 @@ class ChannelCrossLinker:
             for sku in self._sku_repo.list_by_state(state)
         ]
 
-        # Honor explicit user decisions (MANUAL, CONFIRMED, UNLINKED) from cross_channel_links
+        # Honor explicit user decisions (MANUAL, CONFIRMED, UNLINKED) from cross_channel_links.
+        # Note: N Band rotation posts can legitimately map to 1 SKU (UNIQUE(channel_code, remote_pid)),
+        # so we track locked_band_pids rather than blocking re-rotated posts from linking to their SKU.
         locked_band_pids: set[str] = set()
-        used_sku_ids: set[str] = set()
         locked_linked_count = 0
         url_to_sku: dict[str, str] = {}
+        bmp_pid_to_sku: dict[str, str] = {}
         with self._db.read_connection() as conn:
             for row in conn.execute(
                 "SELECT remote_pid, sku_id, match_status FROM cross_channel_links "
@@ -378,37 +380,50 @@ class ChannelCrossLinker:
                     locked_band_pids.add(pid)
                 elif status in {"MANUAL", "CONFIRMED"} and sid:
                     locked_band_pids.add(pid)
-                    used_sku_ids.add(sid)
                     locked_linked_count += 1
             for row in conn.execute(
                 "SELECT sku_id, remote_url FROM channel_listings "
                 "WHERE channel_code = 'band' AND COALESCE(remote_url, '') != '';"
             ).fetchall():
                 url_to_sku[normalize_band_url(row["remote_url"])] = str(row["sku_id"])
+            try:
+                for row in conn.execute(
+                    "SELECT post_uid, post_url, sku_id FROM band_market_posts "
+                    "WHERE COALESCE(sku_id, '') != '';"
+                ).fetchall():
+                    norm_u = normalize_band_url(row["post_url"])
+                    if norm_u:
+                        bmp_pid_to_sku[norm_u] = str(row["sku_id"])
+                    if row["post_uid"]:
+                        bmp_pid_to_sku[str(row["post_uid"])] = str(row["sku_id"])
+            except Exception:
+                pass
 
         post_by_pid = {p.band_pid: p for p in posts}
         used_band_pids: set[str] = set(locked_band_pids)
 
-        # Pass 1: Direct URL + strict text/brand/category/gender 1:1 scoring
+        # Pass 1: Direct URL / band_market_posts.sku_id + strict text/brand/category/gender scoring
         scored_pass1: list[CrossLinkCandidate] = []
         for post in posts:
             if post.band_pid in used_band_pids:
                 continue
-            direct_sku = url_to_sku.get(normalize_band_url(post.post_url))
-            if direct_sku and direct_sku not in used_sku_ids:
+            direct_sku = (
+                url_to_sku.get(normalize_band_url(post.post_url))
+                or bmp_pid_to_sku.get(normalize_band_url(post.post_url))
+                or (bmp_pid_to_sku.get(post.post_uid) if post.post_uid else None)
+            )
+            if direct_sku:
                 scored_pass1.append(
                     CrossLinkCandidate(
                         band_pid=post.band_pid,
                         sku_id=direct_sku,
                         confidence=1.0,
                         match_status="CONFIRMED",
-                        rationale="밴드 리스팅 URL 직접 연결",
+                        rationale="밴드 리스팅 URL/이력 직접 연결",
                     )
                 )
                 continue
             for sku in skus:
-                if sku.sku_id in used_sku_ids:
-                    continue
                 cand = score_band_to_sku(post, sku)
                 if cand is not None:
                     scored_pass1.append(cand)
@@ -416,27 +431,25 @@ class ChannelCrossLinker:
         scored_pass1.sort(key=lambda c: (-c.confidence, c.band_pid, c.sku_id))
         assigned: list[CrossLinkCandidate] = []
         for cand in scored_pass1:
-            if cand.band_pid in used_band_pids or cand.sku_id in used_sku_ids:
+            if cand.band_pid in used_band_pids:
                 continue
             used_band_pids.add(cand.band_pid)
-            used_sku_ids.add(cand.sku_id)
             assigned.append(cand)
 
         # Pass 2: Visual embedding cosine similarity for remaining unmatched posts
         visual_linked = 0
         if enable_visual_pass:
             remaining_posts = [p for p in posts if p.band_pid not in used_band_pids]
-            remaining_skus = [s for s in skus if s.sku_id not in used_sku_ids]
-            if remaining_posts and remaining_skus:
+            if remaining_posts and skus:
                 band_vecs = self._load_band_embeddings(remaining_posts)
                 if band_vecs:
-                    sku_vecs = self._load_sku_embeddings({s.sku_id for s in remaining_skus})
+                    sku_vecs = self._load_sku_embeddings({s.sku_id for s in skus})
                     scored_pass2: list[CrossLinkCandidate] = []
                     for post in remaining_posts:
                         pvec = band_vecs.get(post.band_pid)
                         if pvec is None:
                             continue
-                        for sku in remaining_skus:
+                        for sku in skus:
                             svec = sku_vecs.get(sku.sku_id)
                             if svec is None:
                                 continue
@@ -451,10 +464,9 @@ class ChannelCrossLinker:
                                 scored_pass2.append(cand)
                     scored_pass2.sort(key=lambda c: (-c.confidence, c.band_pid, c.sku_id))
                     for cand in scored_pass2:
-                        if cand.band_pid in used_band_pids or cand.sku_id in used_sku_ids:
+                        if cand.band_pid in used_band_pids:
                             continue
                         used_band_pids.add(cand.band_pid)
-                        used_sku_ids.add(cand.sku_id)
                         assigned.append(cand)
                         visual_linked += 1
 

@@ -43,7 +43,7 @@ def pwa_pickup_sold(
     require_store_access(store_id, principal)
     d = require_daemon(request)
     eff_date = date or target_date
-    return dict(
+    loader = lambda: dict(  # noqa: E731
         call_daemon(
             d.get_pickup_sold,
             store_id,
@@ -51,6 +51,14 @@ def pwa_pickup_sold(
             period=period,
             target_date=eff_date,
         )
+    )
+    if request.app.state.settings.env == "test":
+        return loader()
+    return get_hub_cache().get_or_set_swr(
+        f"pickup:{store_id}:{channel}:{period}:{eff_date}",
+        8.0,
+        180.0,
+        loader,
     )
 
 

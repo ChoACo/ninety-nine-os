@@ -1,8 +1,8 @@
 /**
  * Admin Command Center v3 — Live-Ops telemetry card, mobile nav badges, & job progress cards.
  */
-import { escapeHtml } from "/shared/api.js?v=340";
-import { client, state } from "./context.js?v=340";
+import { escapeHtml } from "/shared/api.js?v=341";
+import { client, state } from "./context.js?v=341";
 
 export function formatLiveSourceBadge(source) {
   const s = String(source || "hub");
@@ -272,6 +272,8 @@ export function renderJobCardHtml(job, titleLabel) {
         ? "락아웃 보호"
         : "완료";
   const msg = job.result_summary || job.error || job.message || "";
+  const failedCount = Array.isArray(job.failed) ? job.failed.length : Number(job.failed_count || 0);
+  const canRetry = !running && failedCount > 0 && String(titleLabel || "").includes("예약 발행");
   return `<div class="admin-job-card ${running ? "is-running" : ""}">
     <div class="admin-job-head">
       <span>${escapeHtml(titleLabel)}</span>
@@ -279,6 +281,7 @@ export function renderJobCardHtml(job, titleLabel) {
     </div>
     ${running ? `<div class="admin-job-track"><div class="admin-job-fill" style="width:${pct}%"></div></div>` : ""}
     ${msg ? `<div style="font-size:11px;color:rgb(var(--theme-muted));">${escapeHtml(msg)}</div>` : ""}
+    ${canRetry ? `<div style="display:flex;gap:6px;margin-top:4px;"><button type="button" class="btn btn-sm btn-primary rot-retry-failed-btn">🔄 실패 ${failedCount}건만 즉시 재시도</button></div>` : ""}
   </div>`;
 }
 

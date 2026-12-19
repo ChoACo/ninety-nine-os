@@ -110,26 +110,50 @@ class BandBatch:
         self.inventory_store.sync_from_jobs(jobs)
         if missing_uids:
             save_jobs(self.journal, jobs)
-        active_uids = {item.item_uid for item in self.inventory_store.all_items()
-                       if item.status == "ACTIVE"}
-        removed = [job for job in jobs if job.item_uid not in active_uids]
-        if removed:
-            jobs[:] = [job for job in jobs if job.item_uid in active_uids]
-            save_jobs(self.journal, jobs)
-            messages.append(f"판매완료/14일 폐기 상품 {len(removed)}벌을 예약 대기열에서 제외했습니다.")
-            if log_callback:
-                log_callback(messages[-1])
+        v3_ledger_jobs = any(
+            isinstance(getattr(job, "catalog_data", None), dict)
+            and bool(job.catalog_data.get("nnos_sku_id"))
+            for job in jobs
+        )
+        if not v3_ledger_jobs:
+            active_uids = {item.item_uid for item in self.inventory_store.all_items()
+                           if item.status == "ACTIVE"}
+            removed = [job for job in jobs if job.item_uid not in active_uids]
+            if removed:
+                jobs[:] = [job for job in jobs if job.item_uid in active_uids]
+                save_jobs(self.journal, jobs)
+                messages.append(f"판매완료/14일 폐기 상품 {len(removed)}벌을 예약 대기열에서 제외했습니다.")
+                if log_callback:
+                    log_callback(messages[-1])
         total = max(1, len(jobs))
+        account_ids = {account.id for account in self.accounts if account.enabled}
         for account in self.accounts:
             if not account.enabled or (cancel_token and cancel_token.is_cancelled):
                 continue
-            pending = [job for job in jobs if job.status == "대기" and not job.analysis_required
-                       and (submit or job.id == selected_id)]
+            eligible = [
+                job
+                for job in jobs
+                if job.status == "대기"
+                and not job.analysis_required
+                and (submit or job.id == selected_id)
+                and (not job.account_id or job.account_id == account.id or job.account_id not in account_ids)
+            ]
+            if not eligible:
+                continue
+            pending: list = []
+            for job in eligible:
+                if len(pending) >= (30 if submit else 1):
+                    break
+                try:
+                    job.validate()
+                    pending.append(job)
+                except Exception as exc:
+                    job.status = "실패"
+                    job.detail = str(exc)
+                    messages.append(f"{account.name}: {job.detail}")
             if not pending:
-                break
-            pending = pending[:30] if submit else pending[:1]
-            for job in pending:
-                job.validate()
+                save_jobs(self.journal, jobs)
+                continue
             session = self.store.session(account)
             with acquire_global_chrome_lock():
                 try:
@@ -170,6 +194,9 @@ class BandBatch:
                     if any(job.status == "확인 필요" for job in pending):
                         break
                     if result.get("capacity_full"):
+                        for job in pending:
+                            if job.status == "대기":
+                                job.account_id = ""
                         messages.append(f"{account.name}: 예약 한도 도달, 다음 계정으로 이동")
                 except Exception as exc:
                     account.detail = f"연결 확인 필요: {exc}"

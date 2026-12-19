@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .band_jobs import BandJob, KST, save_jobs
 from .band_session import DEFAULT_BAND_URL, BandSession, acquire_band_page
@@ -28,6 +28,34 @@ def _wait_for_band_write_button(page) -> None:
     except Exception:
         _assert_band_logged_in(page)
         raise
+
+
+def _ensure_future_10min_schedule(scheduled_at: str) -> str:
+    """Auto-bump imminent/past schedule to the next valid 10-minute slot (>= now+15m)."""
+    now_kst = datetime.now(KST)
+    min_when = now_kst + timedelta(minutes=15)
+    when = datetime.fromisoformat(scheduled_at).astimezone(KST)
+    if when >= min_when and when.minute % 10 == 0 and not when.second and not when.microsecond:
+        return when.isoformat(timespec="seconds")
+    rem = min_when.minute % 10
+    bumped = min_when.replace(second=0, microsecond=0) + timedelta(minutes=(10 - rem) if rem else 0)
+    return bumped.isoformat(timespec="seconds")
+
+
+def _reset_composer_state(page) -> None:
+    """Clear stray modals/dialogs and return cleanly to DEFAULT_BAND_URL."""
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+    for label in ("취소", "닫기"):
+        try:
+            btn = page.get_by_role("dialog").get_by_role("button", name=label, exact=True).last
+            if btn.is_visible():
+                btn.click(timeout=1500)
+        except Exception:
+            pass
+    page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
 
 
 class BandPublisher:
@@ -70,9 +98,10 @@ class BandPublisher:
                     saving = False
                     retrying = False
                     try:
+                        job.scheduled_at = _ensure_future_10min_schedule(job.scheduled_at)
                         job.validate()
                         # Count server-side pending posts before composing another.
-                        page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
+                        _reset_composer_state(page)
                         _wait_for_band_write_button(page)
                         reserved = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
                         previous_count = 0
@@ -191,12 +220,40 @@ class BandPublisher:
                         except Exception:
                             pass
                         if saving:
-                            record(job, "확인 필요", str(exc))
+                            # Idempotency check: verify whether Band already saved the post before retrying
+                            try:
+                                _reset_composer_state(page)
+                                _wait_for_band_write_button(page)
+                                reserved_chk = page.get_by_role("link", name=re.compile(r"예약된 게시글"))
+                                if reserved_chk.count():
+                                    reserved_chk.click()
+                                    page.get_by_role("main").get_by_role("heading", name=re.compile(r"예약글")).wait_for(timeout=10000)
+                                    rows_chk = page.get_by_role("main").get_by_role("list").locator("li")
+                                    first_line = (job.content.splitlines()[0] if job.content.splitlines() else "").strip()
+                                    when_chk = datetime.fromisoformat(job.scheduled_at).astimezone(KST)
+                                    ampm_chk = "오전" if when_chk.hour < 12 else "오후"
+                                    time_chk = f"{ampm_chk} {when_chk.hour % 12 or 12}:{when_chk.minute:02d}"
+                                    if first_line and rows_chk.filter(has_text=first_line).filter(has_text=f"{when_chk.month}월 {when_chk.day}일 {time_chk} 예약").count() > 0:
+                                        job.post_key = self._post_key(rows_chk.filter(has_text=first_line).first, job)
+                                        record(job, "완료", "멱등 검증 완료 (예약 목록 등록 확인)")
+                                        if on_completed:
+                                            on_completed(job)
+                                        completed += 1
+                                        break
+                            except Exception:
+                                pass
+                            if attempt < 2:
+                                retrying = True
+                                continue
+                            record(job, "실패", f"저장 후 확인 실패: {exc}")
+                            break
+                        if "auth.band.us" in str(getattr(page, "url", "") or "").lower() or "로그인이 만료" in str(exc):
+                            record(job, "실패", str(exc))
                             stop_batch = True
                             break
                         if attempt < 2:
                             try:
-                                page.goto(DEFAULT_BAND_URL, wait_until="domcontentloaded", timeout=30000)
+                                _reset_composer_state(page)
                             except Exception as reset_exc:
                                 record(job, "실패", str(reset_exc))
                                 break

@@ -404,7 +404,7 @@ class CashflowCandidateMixin:
         elif manual_override and existing_band_price > 0:
             recommended_band = existing_band_price
             band_rationale = f"수동 시작가 (이번 회차) · {recommended_band:,}원"
-        elif band_eligible:
+        else:
             from .cashflow_models import compute_band_ai_price_with_rationale
 
             recommended_band, band_rationale = compute_band_ai_price_with_rationale(
@@ -417,9 +417,6 @@ class CashflowCandidateMixin:
                 season_status=season_status,
                 prev_band_price_krw=existing_band_price,
             )
-        else:
-            recommended_band = None
-            band_rationale = ""
         auction_bp = max(
             0, min(10_000, int(round(float(policy.band_auction_ratio) * 10_000)))
         )

@@ -31,6 +31,7 @@ def pwa_media_proxy_indexed(
         entity_id=entity_id,
         idx=idx,
         size=size,
+        if_none_match=request.headers.get("if-none-match", ""),
     )
 
 
@@ -51,6 +52,7 @@ def pwa_media_proxy(
         entity_id=entity_id,
         idx=0,
         size=size,
+        if_none_match=request.headers.get("if-none-match", ""),
     )
 
 

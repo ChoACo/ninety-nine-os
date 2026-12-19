@@ -1,9 +1,9 @@
 /**
  * Admin Command Center v3 — Unified Multi-Channel Inventory Matrix (Main PC OS parity).
  */
-import { escapeHtml, formatKrw } from "/shared/api.js?v=340";
+import { escapeHtml, formatKrw } from "/shared/api.js?v=341";
 import { showToast } from "/shared/hud.js";
-import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=340";
+import { client, hooks, lightbox, sheet, state, toastHost } from "../core/context.js?v=341";
 
 let invSearchQuery = "";
 let invStateFilter = "ACTIVE";
@@ -64,7 +64,7 @@ export async function renderInventoryView(signal) {
     q: invSearchQuery,
     state: invStateFilter,
     channel: invChannelFilter,
-    limit: "300",
+    limit: "1000",
   });
   const data = await client.apiFetch(
     `/api/stores/${encodeURIComponent(sid)}/inventory?${qs.toString()}`,
@@ -128,11 +128,58 @@ export async function renderInventoryView(signal) {
         .join("")
     : `<tr><td colspan="7" style="padding:28px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 원장 상품이 없습니다.</td></tr>`;
 
+  const mobileCardsHtml = items.length
+    ? items
+        .map((it) => {
+          const isSold = String(it.state || "").toUpperCase() === "SOLD";
+          const priceLabel = formatKrw(
+            isSold && it.sold_price_krw > 0 ? it.sold_price_krw : it.price_krw,
+          );
+          const thumbUrl = it.thumbnail_url ? client.withTokenUrl(it.thumbnail_url) : "";
+          const thumbHtml = thumbUrl
+            ? `<button type="button" class="inv-photo-btn" data-url="${escapeHtml(thumbUrl)}" data-title="${escapeHtml(it.title || "")}" style="border:none;padding:0;background:none;cursor:pointer;flex-shrink:0;"><img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" style="width:52px;height:52px;object-fit:cover;border-radius:10px;background:rgb(var(--theme-surface));" /></button>`
+            : `<div style="width:52px;height:52px;border-radius:10px;background:rgb(var(--theme-surface));display:grid;place-items:center;font-size:20px;flex-shrink:0;">🧥</div>`;
+          const bjCtrlHtml = isSold
+            ? ""
+            : it.bunjang_pid
+              ? `<button type="button" class="btn btn-sm inv-bj-hide-btn" data-sku="${escapeHtml(it.sku_id)}" data-hidden="${it.bunjang_hidden ? "1" : "0"}">${it.bunjang_hidden ? "👁 재노출" : "🙈 숨김"}</button>`
+              : `<button type="button" class="btn btn-sm inv-bj-pub-btn" data-sku="${escapeHtml(it.sku_id)}">⚡ 발행</button>`;
+          const editBtnHtml = `<button type="button" class="btn btn-sm inv-edit-btn" data-sku="${escapeHtml(it.sku_id)}" data-title="${escapeHtml(it.title || "")}" data-brand="${escapeHtml(it.brand || "")}" data-size="${escapeHtml(it.size || "Free")}" data-price="${Number(it.price_krw || 0)}" data-cost="${Number(it.sourcing_cost_krw || 0)}">✏️ 편집</button>`;
+          const actionHtml = isSold
+            ? `<span class="chip ok">${escapeHtml(it.sold_channel || "판매완료")}</span>${editBtnHtml}`
+            : `<button type="button" class="btn btn-sm btn-primary inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="karrot" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🥕 당근</button>
+               <button type="button" class="btn btn-sm inv-sell-btn" data-sku="${escapeHtml(it.sku_id)}" data-ch="offline" data-price="${Number(it.price_krw || 0)}" data-title="${escapeHtml(it.title)}">🏪 매장</button>
+               ${bjCtrlHtml}${editBtnHtml}`;
+          return `<div class="admin-item-card">
+            <div class="rot-card-top">
+              ${thumbHtml}
+              <div class="rot-card-titlebox">
+                <div class="rot-card-title">${escapeHtml(it.title || it.sku_id)}</div>
+                <div class="rot-card-sku">${escapeHtml(it.sku_code || it.sku_id)} · ${escapeHtml(it.brand || "-")} · ${escapeHtml(it.size || "Free")}</div>
+              </div>
+              <div style="text-align:right;flex-shrink:0;">
+                <div style="font-weight:800;font-family:var(--font-mono);font-size:13px;">${priceLabel}</div>
+                <div style="margin-top:2px;">${it._ch.syncChip}</div>
+              </div>
+            </div>
+            <div class="rot-card-mid">
+              <span>⚡ ${escapeHtml(it._ch.bunjangBadge)}</span>
+              <span>📢 ${escapeHtml(it._ch.bandBadge)}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${actionHtml}</div>
+          </div>`;
+        })
+        .join("")
+    : `<div style="padding:28px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 원장 상품이 없습니다.</div>`;
+
+  const otherActiveCount = Math.max(0, Number(counts.active || 0) - Number(bothCount) - Number(bunjangOnlyCount));
+
   host.innerHTML = `
     <div class="grid-kpi" style="margin-bottom:12px;">
       <div class="kpi-tile"><div class="kpi-label">v3 원장 전체 SKU</div><div class="kpi-val">${counts.total || 0}</div><div class="kpi-meta">서버 PC 단일 원장 (SSOT)</div></div>
-      <div class="kpi-tile"><div class="kpi-label">판매중 (ACTIVE)</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">동시 ${bothCount} · 번장게시 ${bunjangOnlyCount} · 미매칭 ${unlinkedBandCount}</div></div>
+      <div class="kpi-tile"><div class="kpi-label">판매중 (ACTIVE)</div><div class="kpi-val" style="color:var(--accent-blue);">${counts.active || 0}</div><div class="kpi-meta">동시 ${bothCount} · 번장단독 ${bunjangOnlyCount}${otherActiveCount > 0 ? ` · 기타 ${otherActiveCount}` : ""}</div></div>
       <div class="kpi-tile"><div class="kpi-label">판매완료 (SOLD)</div><div class="kpi-val" style="color:var(--accent-emerald);">${counts.sold || 0}</div><div class="kpi-meta">당근 ${counts.karrot_sold || 0}건 포함</div></div>
+      <div class="kpi-tile"><div class="kpi-label">밴드 1:1 대조</div><div class="kpi-val" style="color:${unlinkedBandCount > 0 ? "var(--accent-amber)" : "var(--accent-emerald)"};">${unlinkedBandCount}</div><div class="kpi-meta">미매칭 활성 밴드글 (14일 이내)</div></div>
     </div>
 
     <div class="card" style="padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
@@ -148,12 +195,13 @@ export async function renderInventoryView(signal) {
       <div class="filter-chips-row">
         <button type="button" class="filter-chip-btn ${invChannelFilter === "ALL" ? "active" : ""}" data-chfilter="ALL">전체 채널 (${channelAllCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "BOTH" ? "active" : ""}" data-chfilter="BOTH">번장+밴드 동시 (${bothCount})</button>
-        <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 게시중 (${bunjangOnlyCount})</button>
+        <button type="button" class="filter-chip-btn ${invChannelFilter === "BUNJANG_ONLY" ? "active" : ""}" data-chfilter="BUNJANG_ONLY">번장 단독 (${bunjangOnlyCount})</button>
         <button type="button" class="filter-chip-btn ${invChannelFilter === "UNLISTED" ? "active" : ""}" data-chfilter="UNLISTED">대기(미발행) (${unlistedCount})</button>
       </div>
     </div>
 
-    <div class="card" style="padding:0;overflow-x:auto;">
+    <div class="inv-mobile-list">${mobileCardsHtml}</div>
+    <div class="card inv-desktop-table-wrap" style="padding:0;overflow-x:auto;">
       <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
         <thead>
           <tr style="border-bottom:1px solid rgb(var(--theme-line));text-align:left;color:rgb(var(--theme-muted));font-size:11px;">

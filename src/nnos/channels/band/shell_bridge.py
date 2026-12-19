@@ -143,6 +143,7 @@ class ShellBandBridge:
                 photos, folder = self._photos_for_sku(
                     sku_id, sku.attributes, listings, staging
                 )
+                photos = list(dict.fromkeys(photos))[:10]
                 staged_paths.extend(photos)
                 if progress_callback is not None:
                     title_hint = str(item.get("title") or sku_id)[:24]
@@ -160,6 +161,7 @@ class ShellBandBridge:
                     photos=[str(path) for path in photos],
                     content=str(item.get("body") or ""),
                     scheduled_at=str(item.get("scheduled_for_kst") or ""),
+                    account_id=str(item.get("account_id") or ""),
                     brand=sku.brand,
                     size=sku.size,
                     category=sku.category,
