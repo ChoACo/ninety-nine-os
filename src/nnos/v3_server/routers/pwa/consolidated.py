@@ -27,12 +27,30 @@ def pwa_consolidated_buyer_view(
     period: str = Query(default="7d"),
     date: str = Query(default=""),
     target_date: str = Query(default=""),
+    force: bool = Query(default=False),
     principal: Annotated[AuthPrincipal | None, Depends(verify_any_token)] = None,
 ) -> dict[str, Any]:
     require_consolidated_access(principal)
     d = require_daemon(request)
     eff_date = date or target_date
-    return dict(call_daemon(d.get_consolidated_buyer_view, period=period, target_date=eff_date))
+
+    def _load() -> dict[str, Any]:
+        return dict(
+            call_daemon(
+                d.get_consolidated_buyer_view,
+                period=period,
+                target_date=eff_date,
+            )
+        )
+
+    if force or request.app.state.settings.env == "test":
+        return _load()
+    return get_hub_cache().get_or_set_swr(
+        f"consolidated:{period}:{eff_date}",
+        10.0,
+        180.0,
+        _load,
+    )
 
 
 @router.post("/api/consolidated/toggle")

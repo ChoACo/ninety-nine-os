@@ -137,9 +137,9 @@ export async function checkDamineUnconfirmedQueue({ allowPopup = false, force = 
     if (force) {
       client.invalidateCache("/api/stores/damine/band/winner-mention/review-queue");
     }
-    const res = await client.apiFetch(
+    const res = await client.apiFetchCached(
       "/api/stores/damine/band/winner-mention/review-queue",
-      { cacheMs: force ? 0 : 4000 }
+      { force, ttlMs: 4000 },
     );
     syncUnconfirmedSessionUi(res, { allowPopup });
   } catch {
@@ -199,7 +199,10 @@ export async function switchPickupSession(mode) {
         client,
         lightbox,
         showToast: (msg, kind) =>
-          showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
+          showToast(toastHost, msg, {
+            kind: kind === "error" ? "error" : kind === "warning" ? "warning" : "success",
+            durationMs: kind === "error" ? 4000 : 2400,
+          }),
       });
     }
     await consolidatedCtrl?.load({ force: false });
@@ -218,7 +221,10 @@ export async function switchPickupSession(mode) {
         container: unconfirmedHostEl,
         client,
         showToast: (msg, kind) =>
-          showToast(toastHost, msg, { durationMs: kind === "error" ? 4000 : 2400 }),
+          showToast(toastHost, msg, {
+            kind: kind === "error" ? "error" : kind === "warning" ? "warning" : "success",
+            durationMs: kind === "error" ? 4000 : 2400,
+          }),
         onQueueChanged: (res) => syncUnconfirmedSessionUi(res, { allowPopup: false }),
       });
     }

@@ -162,6 +162,7 @@ export async function batchTogglePickup(itemsList, picked_up) {
   haptic([30, 35, 50]);
   const storeId = state.activeStore;
   let queued = 0;
+  let failed = 0;
   for (const it of itemsList) {
     it.picked_up = picked_up;
   }
@@ -175,18 +176,33 @@ export async function batchTogglePickup(itemsList, picked_up) {
         method: "POST",
         body: JSON.stringify({ channel_code: ch, item_key: it.item_key, picked_up }),
       });
-    } catch {
-      enqueueOfflineToggle({ store_id: storeId, channel_code: ch, item_key: it.item_key, picked_up });
-      queued += 1;
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        state.sse?.close();
+        state.sse = null;
+        openAuth("토큰이 만료되었습니다. 새 토큰을 입력하세요.");
+        return;
+      }
+      if (err?.status && err.status >= 400 && err.status < 500) {
+        it.picked_up = !picked_up;
+        failed += 1;
+      } else {
+        enqueueOfflineToggle({ store_id: storeId, channel_code: ch, item_key: it.item_key, picked_up });
+        queued += 1;
+      }
     }
   }
+  if (failed > 0) renderList();
   client.invalidateCache(`/api/stores/${encodeURIComponent(storeId)}`);
   client.invalidateCache("/api/consolidated/");
   showToast(
     toastHost,
-    queued > 0
-      ? `${itemsList.length}건 중 ${queued}건은 오프라인 대기열에 저장되었습니다.`
-      : `${itemsList.length}건을 일괄 픽업 완료했습니다.`,
+    failed > 0
+      ? `${itemsList.length}건 중 ${failed}건 처리 실패${queued > 0 ? `, ${queued}건 오프라인 저장` : ""}`
+      : queued > 0
+        ? `${itemsList.length}건 중 ${queued}건은 오프라인 대기열에 저장되었습니다.`
+        : `${itemsList.length}건을 일괄 픽업 완료했습니다.`,
+    { kind: failed > 0 ? "error" : queued > 0 ? "warning" : "success" },
   );
 }
 
@@ -228,13 +244,15 @@ export async function togglePickup(channel_code, item_key, picked_up) {
     });
   } catch (err) {
     if (err?.status === 401) {
+      state.sse?.close();
+      state.sse = null;
       openAuth("토큰이 만료되었습니다. 새 토큰을 입력하세요.");
       return;
     }
     if (err?.status && err.status < 500) {
       if (target) target.picked_up = !picked_up;
       renderList();
-      showToast(toastHost, `픽업 처리 오류: ${err?.message || err}`, "error");
+      showToast(toastHost, `픽업 처리 오류: ${err?.message || err}`, { kind: "error" });
       return;
     }
     enqueueOfflineToggle({ store_id: storeId, channel_code, item_key, picked_up });
@@ -264,7 +282,12 @@ export function schedulePickupReload(delayMs = 450) {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && client.getToken() && state.activeStore) {
     client.invalidateCache(`/api/stores/${encodeURIComponent(state.activeStore)}`);
-    void loadPickup();
+    client.invalidateCache("/api/consolidated/");
+    if (typeof hooks.refreshActiveSessionOrPickup === "function") {
+      hooks.refreshActiveSessionOrPickup();
+    } else {
+      void loadPickup();
+    }
   }
 });
 
@@ -325,6 +348,8 @@ export async function loadPickup() {
       return;
     }
     if (err?.status === 401) {
+      state.sse?.close();
+      state.sse = null;
       openAuth("토큰이 만료되었거나 폐기되었습니다. 새 토큰을 입력하세요.");
       return;
     }

@@ -63,6 +63,7 @@ hooks.batchTogglePickup = batchTogglePickup;
 hooks.schedulePickupReload = schedulePickupReload;
 hooks.checkDamineUnconfirmedQueue = checkDamineUnconfirmedQueue;
 hooks.switchPickupSession = switchPickupSession;
+hooks.refreshActiveSessionOrPickup = refreshActiveSessionOrPickup;
 hooks.mountConsolidatedSessionIfAllowed = mountConsolidatedSessionIfAllowed;
 hooks.teardownConsolidatedSession = teardownConsolidatedSession;
 
@@ -105,27 +106,31 @@ async function bootstrap(gatePromise = null) {
   syncViewModeButtons();
   syncOfflineQueueBadge();
   client.captureUrlToken();
+  const gateOk = await (gatePromise ?? Promise.resolve(true));
+  if (!gateOk) return;
   if (!client.getToken()) {
-    if (gatePromise) {
-      const ok = await gatePromise;
-      if (!ok) return;
-    }
     openAuth();
     return;
   }
   try {
-    const [gateOk, me, storeRes] = await Promise.all([
-      gatePromise ?? Promise.resolve(true),
+    const [me, storeRes] = await Promise.all([
       client.whoami(),
       client.apiFetch("/api/stores"),
     ]);
-    if (!gateOk) return;
     state.stores = storeRes.stores || [];
     if (!state.stores.length) {
       openAuth("접근 가능한 매장이 없습니다. 관리자에게 토큰 권한을 확인하세요.");
       return;
     }
-    state.activeStore = state.stores[0];
+    let handoffStore = "";
+    try {
+      handoffStore = (localStorage.getItem("nnos_handoff_store") || "").trim();
+      if (handoffStore) localStorage.removeItem("nnos_handoff_store");
+    } catch {
+      // Ignore storage errors.
+    }
+    state.activeStore =
+      handoffStore && state.stores.includes(handoffStore) ? handoffStore : state.stores[0];
     const scopeText =
       me.store_scope === "all" || state.stores.length > 1
         ? "전체 매장"
@@ -259,6 +264,7 @@ document.getElementById("logoutBtn")?.addEventListener("click", () => {
     }
     state.sse = null;
   }
+  teardownConsolidatedSession();
   client.setToken("");
   hud.setStatus("err", "미인증");
   openAuth("로그아웃되었습니다. 새 픽업 토큰을 입력하세요.");

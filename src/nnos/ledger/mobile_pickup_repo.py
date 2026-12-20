@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -464,6 +467,45 @@ def _build_band_photo_entries(
 _BAND_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"})
 
 
+_BAND_DIR_SCAN_LOCK = threading.Lock()
+_BAND_DIR_SCAN_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+_BAND_DIR_SCAN_TTL_SEC = 30.0
+
+
+def _scan_band_backup_dir(parent_str: str) -> tuple[str, ...]:
+    """Return sorted valid image file paths in ``parent_str`` using a 30s TTL scandir cache."""
+    now = time.monotonic()
+    with _BAND_DIR_SCAN_LOCK:
+        hit = _BAND_DIR_SCAN_CACHE.get(parent_str)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    found: list[tuple[int, str, str]] = []
+    try:
+        with os.scandir(parent_str) as it:
+            for entry in it:
+                name = entry.name
+                _, ext = os.path.splitext(name)
+                if ext.lower() not in _BAND_IMAGE_EXTS:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    if entry.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                found.append((0 if name.startswith("00_") else 1, name.lower(), entry.path))
+    except OSError:
+        found = []
+    found.sort(key=lambda item: (item[0], item[1]))
+    result = tuple(item[2] for item in found)
+    with _BAND_DIR_SCAN_LOCK:
+        if len(_BAND_DIR_SCAN_CACHE) > 2048:
+            _BAND_DIR_SCAN_CACHE.clear()
+        _BAND_DIR_SCAN_CACHE[parent_str] = (now + _BAND_DIR_SCAN_TTL_SEC, result)
+    return result
+
+
 def _expand_band_backup_siblings(raw_path: str) -> list[str]:
     """If ``raw_path`` is inside a ``band_backup/<date>/<pid>/`` folder, list all sibling photos."""
     cleaned = str(raw_path or "").strip()
@@ -472,31 +514,19 @@ def _expand_band_backup_siblings(raw_path: str) -> list[str]:
     norm = cleaned.replace("\\", "/")
     if "/band_backup/" not in norm.lower():
         return [cleaned]
-    try:
-        from pathlib import Path
-
-        p = Path(cleaned)
-        parent = p.parent
-        if parent.is_dir():
-            siblings = sorted(
-                (
-                    child
-                    for child in parent.iterdir()
-                    if child.is_file()
-                    and child.suffix.lower() in _BAND_IMAGE_EXTS
-                    and child.stat().st_size > 0
-                ),
-                key=lambda c: (0 if c.name.startswith("00_") else 1, c.name.lower()),
-            )
-            if siblings:
-                ordered = [str(p)] if p.is_file() else []
-                for child in siblings:
-                    s = str(child)
-                    if s not in ordered:
-                        ordered.append(s)
-                return ordered
-    except OSError:
-        pass
+    parent_str = os.path.dirname(cleaned)
+    if not parent_str:
+        return [cleaned]
+    siblings = _scan_band_backup_dir(parent_str)
+    if siblings:
+        cleaned_norm = os.path.normcase(os.path.normpath(cleaned))
+        ordered: list[str] = []
+        for s in siblings:
+            if os.path.normcase(os.path.normpath(s)) == cleaned_norm:
+                ordered.insert(0, s)
+            else:
+                ordered.append(s)
+        return ordered
     return [cleaned]
 
 
@@ -507,6 +537,7 @@ def _split_band_paths(thumbnail_path: str, photo_urls_json: Any) -> tuple[list[s
     remote_urls: list[str] = []
     seen_local: set[str] = set()
     seen_remote: set[str] = set()
+    scanned_parents: set[str] = set()
 
     def _add(raw: str) -> None:
         val = str(raw or "").strip()
@@ -520,6 +551,14 @@ def _split_band_paths(thumbnail_path: str, photo_urls_json: Any) -> tuple[list[s
                 seen_remote.add(val)
                 remote_urls.append(val)
         else:
+            parent_key = os.path.normcase(os.path.dirname(val))
+            if parent_key and parent_key in scanned_parents:
+                if val not in seen_local:
+                    seen_local.add(val)
+                    local_paths.append(val)
+                return
+            if parent_key and "/band_backup/" in val.replace("\\", "/").lower():
+                scanned_parents.add(parent_key)
             for expanded in _expand_band_backup_siblings(val):
                 if expanded not in seen_local:
                     seen_local.add(expanded)
