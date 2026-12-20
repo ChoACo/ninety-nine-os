@@ -73,7 +73,8 @@ export function initHudBar({
     if (countdownEl) {
       const secNow = kst.getUTCHours() * 3600 + kst.getUTCMinutes() * 60 + kst.getUTCSeconds();
       const target21 = 21 * 3600;
-      const target2130 = 21 * 3600 + 30 * 60;
+      const target2105 = 21 * 3600 + 5 * 60;
+      const target2200 = 22 * 3600;
       let label = "";
       let cls = "hud-countdown";
       if (secNow < target21) {
@@ -86,12 +87,20 @@ export function initHudBar({
           : `21시 마감 -${String(dh).padStart(2, "0")}:${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
         if (diff <= 300) cls = "hud-countdown urgent";
         else if (diff <= 900) cls = "hud-countdown soon";
-      } else if (secNow < target2130) {
-        const diff = target2130 - secNow;
+      } else if (secNow < target2105) {
+        const diff = target2105 - secNow;
         const dm = Math.floor(diff / 60);
         const ds = diff % 60;
-        label = `21:30 열기 -${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
+        label = `21:05 멘션 -${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
         cls = "hud-countdown urgent";
+      } else if (secNow < target2200) {
+        const diff = target2200 - secNow;
+        const dm = Math.floor(diff / 60);
+        const ds = diff % 60;
+        label = narrow
+          ? `비상열기 -${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`
+          : `22:00 비상 열기 -${String(dm).padStart(2, "0")}:${String(ds).padStart(2, "0")}`;
+        cls = "hud-countdown soon";
       } else {
         label = "금일 마감 완료";
       }

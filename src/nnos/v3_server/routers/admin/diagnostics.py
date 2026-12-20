@@ -45,7 +45,11 @@ def _detect_mirror_dir(settings: Any) -> tuple[str, bool]:
     return (env_dir, False) if env_dir else ("", False)
 
 
-def _build_fast_store_health(request: Request) -> dict[str, Any]:
+def _build_fast_store_health(
+    request: Request,
+    *,
+    daemon_snap: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     settings = request.app.state.settings
     sched = request.app.state.scheduler.status()
@@ -72,8 +76,15 @@ def _build_fast_store_health(request: Request) -> dict[str, Any]:
             wal_mb = 0.0
         bk_info = last_backups.get(sid) if isinstance(last_backups, dict) else None
         bk_ok: bool | None = None
+        bk_fk_ok = False
         if isinstance(bk_info, dict) and "ok" in bk_info:
             bk_ok = bool(bk_info["ok"])
+            if "fk_ok" in bk_info:
+                bk_fk_ok = bool(bk_info["fk_ok"])
+            elif "integrity_ok" in bk_info:
+                bk_fk_ok = bool(bk_info["integrity_ok"])
+            else:
+                bk_fk_ok = bk_ok is True
         else:
             backup_candidates = (
                 (cfg.data_dir / "backups_v3", f"{sid}_*.sqlite3"),
@@ -89,20 +100,15 @@ def _build_fast_store_health(request: Request) -> dict[str, Any]:
                     continue
         band_connected = 0
         band_total = 0
-        bridge = getattr(request.app.state, "daemon_bridge", None)
-        if bridge is not None and bridge.is_attached and hasattr(bridge.daemon, "health_snapshot"):
-            try:
-                snap = bridge.daemon.health_snapshot() or {}
-                store_snap = (snap.get("stores") or {}).get(sid, {})
-                band_connected = int(store_snap.get("band_connected", 0) or 0)
-                band_total = int(store_snap.get("band_total", 0) or 0)
-            except Exception:
-                band_connected, band_total = 0, 0
+        if isinstance(daemon_snap, dict):
+            store_snap = (daemon_snap.get("stores") or {}).get(sid, {})
+            band_connected = int(store_snap.get("band_connected", 0) or 0)
+            band_total = int(store_snap.get("band_total", 0) or 0)
         out[sid] = {
             "db_size_mb": db_mb,
             "wal_size_mb": wal_mb,
             "backup_ok": bk_ok,
-            "backup_fk_ok": bk_ok is True,
+            "backup_fk_ok": bk_fk_ok,
             "band_connected": band_connected,
             "band_total": band_total,
         }
@@ -136,13 +142,15 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
         v3_stores = request.app.state.db_registry.all_health()
     except Exception:
         v3_stores = []
+    daemon_snap: dict[str, Any] = {}
     band_alerts: list[dict[str, Any]] = []
     if bridge.is_attached and hasattr(bridge.daemon, "health_snapshot"):
         try:
-            snap = bridge.daemon.health_snapshot() or {}
-            if isinstance(snap.get("band_session_alerts"), list):
-                band_alerts = list(snap["band_session_alerts"])
+            daemon_snap = bridge.daemon.health_snapshot() or {}
+            if isinstance(daemon_snap.get("band_session_alerts"), list):
+                band_alerts = list(daemon_snap["band_session_alerts"])
         except Exception:
+            daemon_snap = {}
             band_alerts = []
     return {
         "ok": True,
@@ -159,7 +167,7 @@ def _compute_fast_diagnostics(request: Request) -> dict[str, Any]:
         "backup_mirror_exists": mirror_ok,
         "band_session_alerts": band_alerts,
         "stores": list(settings.stores.keys()),
-        "store_health": _build_fast_store_health(request),
+        "store_health": _build_fast_store_health(request, daemon_snap=daemon_snap),
         "sse_clients": sse_clients,
         "max_sse_clients": 32,
         "push_subscriptions_total": push_total,

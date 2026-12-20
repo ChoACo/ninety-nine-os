@@ -69,7 +69,8 @@ def pwa_storage_cleanup(
     d = require_daemon(request)
     dry_run = bool((body or {}).get("dry_run", False))
     res = dict(call_daemon(d.run_storage_cleanup, dry_run=dry_run))
-    get_hub_cache().invalidate("hub:storage")
+    get_hub_cache().invalidate("hub:storage", hard=True)
+    get_hub_cache().invalidate("diag:", hard=True)
     return res
 
 
@@ -122,7 +123,7 @@ def pwa_sessions_watchdog(
         res = dict(call_daemon(fn, notify_on_logout=bool(payload.get("notify_on_logout", True))))
     except TypeError:
         res = dict(call_daemon(fn))
-    get_hub_cache().invalidate("diag:")
+    get_hub_cache().invalidate("diag:", hard=True)
     return {"ok": True, **res}
 
 

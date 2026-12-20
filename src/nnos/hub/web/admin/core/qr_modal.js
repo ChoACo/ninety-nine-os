@@ -16,6 +16,7 @@ export function openQrModal({ tokenId, title, subtitle, rawToken = "", qrUrlOver
   const origin = window.location.origin;
   const copyVal = isApk ? displayValue || `${origin}/download/99-os.apk` : rawToken || displayValue;
   state.qrUrl = copyVal;
+  state.qrIsApk = Boolean(isApk);
   qrModalTitle.textContent = title;
   qrModalSub.textContent = subtitle;
   qrModalUrl.textContent = isApk ? copyVal : "앱 로그인 화면 → [📷 QR코드 스캔하기]로 스캔하세요";
@@ -35,9 +36,17 @@ document.getElementById("qrCloseBtn")?.addEventListener("click", () => { qrModal
 document.getElementById("qrCopyBtn")?.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(state.qrUrl);
-    showToast(toastHost, "페어링 링크를 복사했습니다.");
+    showToast(
+      toastHost,
+      state.qrIsApk ? "다운로드 링크를 복사했습니다." : "전용 토큰을 클립보드에 복사했습니다.",
+      { kind: "success" },
+    );
   } catch {
-    showToast(toastHost, state.qrUrl);
+    showToast(
+      toastHost,
+      "클립보드 복사가 차단되었습니다. QR 코드를 직접 스캔해 주세요.",
+      { kind: "warning" },
+    );
   }
 });
 qrShareBtn?.addEventListener("click", async () => {

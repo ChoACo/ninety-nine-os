@@ -65,4 +65,5 @@ def configure_autologon_and_reboot(request: Request) -> dict[str, Any]:
     guard = getattr(request.app.state, "system_guard", None)
     if guard is not None:
         guard.set_boot_config(cfg)
+    get_hub_cache().invalidate("diag:", hard=True)
     return cfg

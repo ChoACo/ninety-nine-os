@@ -27,7 +27,7 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
     e.preventDefault();
     const label = document.getElementById("tokLabel").value.trim();
     if (!label) {
-      showToast(toastHost, "토큰 이름을 입력하세요.", "error");
+      showToast(toastHost, "토큰 이름을 입력하세요.", { kind: "error" });
       return;
     }
     const store_scope = document.getElementById("tokScope").value;
@@ -42,7 +42,7 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
       client.invalidateCache("/api/hub/tokens");
       void renderSystemView();
     } catch (err) {
-      showToast(toastHost, `토큰 발급 실패: ${err?.message || err}`, "error");
+      showToast(toastHost, `토큰 발급 실패: ${err?.message || err}`, { kind: "error" });
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
@@ -87,6 +87,13 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
 
   host.querySelectorAll(".rot-tok-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (
+        !window.confirm(
+          "이 픽업 토큰을 재발급하시겠습니까?\n기존 토큰으로 연결된 픽업 기기는 새 QR을 다시 스캔해야 합니다.",
+        )
+      ) {
+        return;
+      }
       btn.disabled = true;
       try {
         await client.apiFetch(`/api/hub/tokens/${encodeURIComponent(btn.dataset.id)}/rotate`, {
@@ -97,7 +104,7 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
         client.invalidateCache("/api/hub/tokens");
         void renderSystemView();
       } catch (err) {
-        showToast(toastHost, `토큰 재발급 실패: ${err?.message || err}`, "error");
+        showToast(toastHost, `토큰 재발급 실패: ${err?.message || err}`, { kind: "error" });
         btn.disabled = false;
       }
     });
@@ -116,7 +123,7 @@ export function bindTokenHandlers({ host, tokens, origin, renderSystemView }) {
         client.invalidateCache("/api/hub/tokens");
         void renderSystemView();
       } catch (err) {
-        showToast(toastHost, `토큰 폐기 실패: ${err?.message || err}`, "error");
+        showToast(toastHost, `토큰 폐기 실패: ${err?.message || err}`, { kind: "error" });
         btn.disabled = false;
       }
     });
@@ -190,13 +197,62 @@ export function bindSystemActionHandlers({ renderSystemView }) {
   });
 
   document.getElementById("hubLogsBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("hubLogsBtn");
     const pre = document.getElementById("hubLogsPre");
     if (!pre) return;
+    if (btn) btn.disabled = true;
     pre.style.display = "block";
     pre.textContent = "최근 로그를 불러오는 중...";
-    const res = await client.apiFetch("/api/hub/logs/tail?lines=120");
-    pre.textContent = (res.lines || []).join("\n") || "로그가 비어 있습니다.";
-    pre.scrollTop = pre.scrollHeight;
+    try {
+      const res = await client.apiFetch("/api/hub/logs/tail?lines=120");
+      pre.textContent = (res.lines || []).join("\n") || "로그가 비어 있습니다.";
+      pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      pre.textContent = `로그 불러오기 실패: ${err?.message || err}`;
+      showToast(toastHost, `로그 불러오기 실패: ${err?.message || err}`, { kind: "error" });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("hubSessionWatchdogBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("hubSessionWatchdogBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/hub/sessions/watchdog", {
+        method: "POST",
+        body: JSON.stringify({ notify_on_logout: true }),
+      });
+      const alerts = Array.isArray(res.band_session_alerts) ? res.band_session_alerts.length : 0;
+      showToast(
+        toastHost,
+        alerts > 0 ? `세션 점검 완료: 주의 ${alerts}건 발견` : "세션 점검 완료: 모든 밴드 세션 정상",
+        { kind: alerts > 0 ? "warning" : "success" },
+      );
+      client.invalidateCache("/api/hub/diagnostics");
+      void renderSystemView();
+    } catch (err) {
+      showToast(toastHost, `세션 점검 실패: ${err?.message || err}`, { kind: "error", durationMs: 4500 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("hubChromeCleanupBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("hubChromeCleanupBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await client.apiFetch("/api/hub/chrome/cleanup", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const killed = Number(res.killed_count ?? res.killed ?? 0);
+      showToast(toastHost, `좀비 Chrome 정리 완료 (${killed}건 종료)`, { kind: "success" });
+    } catch (err) {
+      showToast(toastHost, `Chrome 정리 실패: ${err?.message || err}`, { kind: "error", durationMs: 4500 });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   const runSelfUpdate = async (forceRestart) => {

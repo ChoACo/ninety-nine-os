@@ -145,6 +145,21 @@ function renderDiagnosticsSectionHtml(diag) {
       </div>
     </div>
     <div style="display:flex;flex-direction:column;gap:6px;">
+      ${
+        Array.isArray(diag.band_session_alerts) && diag.band_session_alerts.length > 0
+          ? `<div class="kpi-tile" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);font-size:12px;">
+              <strong style="color:#fbbf24;">⚠ 밴드 세션 주의 알림 (${diag.band_session_alerts.length}건)</strong>
+              <div style="margin-top:4px;display:grid;gap:2px;font-size:11px;">
+                ${diag.band_session_alerts
+                  .map(
+                    (a) =>
+                      `<div>• ${escapeHtml(storeLabel(a.store_id || ""))} (${escapeHtml(a.account_id || "default")}): ${escapeHtml(a.reason || a.status || "재로그인 필요")}</div>`,
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
       ${Object.entries(diag.store_health || {})
         .map(([sid, sh]) => {
           const bkChip =
@@ -251,6 +266,8 @@ export async function renderSystemView(signal) {
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button type="button" class="btn" id="hubBackupBtn">💾 지금 DB 백업</button>
             <button type="button" class="btn" id="hubLogsBtn">📜 서버 로그 보기</button>
+            <button type="button" class="btn" id="hubSessionWatchdogBtn">🔍 세션 점검</button>
+            <button type="button" class="btn" id="hubChromeCleanupBtn">🧹 Chrome 정리</button>
             <button type="button" class="btn btn-primary" id="hubUpdateBtn">⬆ 업데이트 (v3)</button>
             <button type="button" class="btn" id="hubRestartBtn">🔄 v3 프로세스 재시작</button>
             <button type="button" class="btn btn-danger" id="hubRebootPcBtn">🔌 서버 PC 재부팅</button>
@@ -279,28 +296,45 @@ export async function renderSystemView(signal) {
   bindSystemActionHandlers({ renderSystemView });
 
   // 2. Progressive hydration in fastest -> slowest order (never blocking each other)
-  client
-    .apiFetchCached("/api/hub/tokens", reqOpts)
-    .then((tokData) => {
-      if (signal?.aborted) return;
-      const tokCard = document.getElementById("sysTokensCard");
-      if (tokCard) {
-        tokCard.innerHTML = renderTokensSectionHtml(tokData, origin);
-        bindTokenHandlers({ host: tokCard, tokens: tokData.tokens || [], origin, renderSystemView });
-      }
-      const targetSel = document.getElementById("customPushTarget");
-      if (targetSel && Array.isArray(tokData.tokens)) {
-        const extra = tokData.tokens
-          .map((t) => `<option value="${escapeHtml(t.token_id)}">${escapeHtml(t.label)} (${t.store_scope === "all" ? "전체" : storeLabel(t.store_scope)})</option>`)
-          .join("");
-        targetSel.innerHTML = `
-          <option value="admin_self">관리자 폰 (내 기기 테스트)</option>
-          <option value="all_pickup">전체 매장 픽업 기기</option>
-          ${extra}
-        `;
-      }
-    })
-    .catch(() => {});
+  const loadTokens = () =>
+    client
+      .apiFetchCached("/api/hub/tokens", reqOpts)
+      .then((tokData) => {
+        if (signal?.aborted) return;
+        const tokCard = document.getElementById("sysTokensCard");
+        if (tokCard) {
+          tokCard.innerHTML = renderTokensSectionHtml(tokData, origin);
+          bindTokenHandlers({ host: tokCard, tokens: tokData.tokens || [], origin, renderSystemView });
+        }
+        const targetSel = document.getElementById("customPushTarget");
+        if (targetSel && Array.isArray(tokData.tokens)) {
+          const prevVal = targetSel.value;
+          const extra = tokData.tokens
+            .map((t) => `<option value="${escapeHtml(t.token_id)}">${escapeHtml(t.label)} (${t.store_scope === "all" ? "전체" : storeLabel(t.store_scope)})</option>`)
+            .join("");
+          targetSel.innerHTML = `
+            <option value="admin_self">관리자 폰 (내 기기 테스트)</option>
+            <option value="all_pickup">전체 매장 픽업 기기</option>
+            ${extra}
+          `;
+          if (prevVal && Array.from(targetSel.options).some((o) => o.value === prevVal)) {
+            targetSel.value = prevVal;
+          }
+        }
+      })
+      .catch((err) => {
+        if (signal?.aborted) return;
+        const tokCard = document.getElementById("sysTokensCard");
+        if (tokCard) {
+          tokCard.innerHTML = `
+            <div class="card-title"><span>🔐 관리자 마스터 토큰 &amp; 매장 픽업 토큰 (QR 포함)</span></div>
+            <div style="font-size:12px;color:#fb7185;margin-bottom:8px;">토큰 목록을 불러오지 못했습니다: ${escapeHtml(err?.message || "오류")}</div>
+            <button type="button" class="btn btn-sm" id="sysRetryTokensBtn">🔄 다시 불러오기</button>
+          `;
+          document.getElementById("sysRetryTokensBtn")?.addEventListener("click", () => void loadTokens());
+        }
+      });
+  void loadTokens();
 
   const loadDiag = async (attempt = 0) => {
     try {
@@ -319,8 +353,20 @@ export async function renderSystemView(signal) {
       }
       const diagCard = document.getElementById("sysDiagCard");
       if (diagCard) diagCard.innerHTML = renderDiagnosticsSectionHtml(diag);
-    } catch {
-      // Ignore transient errors.
+    } catch (err) {
+      if (signal?.aborted) return;
+      const diagCard = document.getElementById("sysDiagCard");
+      if (diagCard) {
+        diagCard.innerHTML = `
+          <div class="card-title" style="margin-bottom:0;">
+            <span>🩺 24시간 허브 헬스 대시보드</span>
+            <span class="chip err">연결 지연</span>
+          </div>
+          <div style="font-size:12px;color:#fb7185;">진단 정보를 불러오지 못했습니다: ${escapeHtml(err?.message || "오류")}</div>
+          <div><button type="button" class="btn btn-sm" id="sysRetryDiagBtn">🔄 다시 조회</button></div>
+        `;
+        document.getElementById("sysRetryDiagBtn")?.addEventListener("click", () => void loadDiag(1));
+      }
     }
   };
   void loadDiag(0);
