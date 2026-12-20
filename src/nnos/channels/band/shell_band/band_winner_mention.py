@@ -210,8 +210,9 @@ def resolve_live_damine_winner(
     seller_identities: Sequence[str] = (),
     allow_seller_bids: bool = False,
     starting_price_krw: int = 5_000,
+    expected_comment_count: int = 0,
 ) -> dict[str, Any]:
-    """Resolve highest valid bidder, or flag ambiguous simple-bid posts for manual review."""
+    """Resolve highest valid bidder (first-come on tie), or flag ambiguous posts for review."""
     seller_keys = {
         str(identity or "").strip().casefold()
         for identity in seller_identities
@@ -222,6 +223,7 @@ def resolve_live_damine_winner(
     active_bids: list[tuple[str, int, int, str, bool]] = []
     candidates: list[dict[str, Any]] = []
     seller_comments: list[str] = []
+    non_seller_comment_count = 0
     max_numeric_seen = 0
     simple_after_numeric = False
 
@@ -236,6 +238,7 @@ def resolve_live_damine_winner(
                 continue
         if not author or not body:
             continue
+        non_seller_comment_count += 1
         if any(word in body for word in _CANCEL_WORDS):
             for rev_i in range(len(active_bids) - 1, -1, -1):
                 if active_bids[rev_i][0] == author:
@@ -275,36 +278,81 @@ def resolve_live_damine_winner(
                 }
             )
 
+    expected_cnt = max(0, int(expected_comment_count or 0))
+    comments_incomplete = expected_cnt > len(comments)
+
     if not active_bids:
+        seller_already_mentioned = any("@" in text for text in seller_comments)
+        needs_review = False
+        review_reason = ""
+        if not seller_already_mentioned:
+            if expected_cnt > 0 and len(comments) == 0:
+                needs_review = True
+                review_reason = (
+                    f"댓글 배지({expected_cnt}건)가 있으나 댓글 본문을 추출하지 못해 "
+                    "수동 낙찰 확인이 필요합니다."
+                )
+            elif non_seller_comment_count > 0:
+                needs_review = True
+                review_reason = (
+                    f"고객 댓글 {non_seller_comment_count}건이 있으나 입찰 금액을 "
+                    "자동 판별하지 못해 수동 낙찰 확인이 필요합니다."
+                )
         return {
             "has_winner": False,
             "buyer_nickname": "",
             "winning_price_krw": 0,
             "amount_token": "",
-            "already_posted": False,
-            "needs_review": False,
-            "review_reason": "",
+            "already_posted": seller_already_mentioned,
+            "needs_review": needs_review,
+            "review_reason": review_reason,
             "starting_price_krw": start_price,
             "candidates": candidates,
             "comment_count": len(comments),
+            "non_seller_comment_count": non_seller_comment_count,
             "bid_count": 0,
+            "tie_detected": False,
+            "tied_bidders": [],
+            "tie_rule_applied": "",
+            "tie_summary": "",
         }
 
+    # Explicit tie-breaking rule: highest bid wins; on equal highest bid,
+    # FIRST_COME_FIRST_SERVED (earliest sequence index wins).
     best_author, best_krw, _best_seq, best_body, best_is_simple = max(
         active_bids,
         key=lambda item: (item[1], -item[2]),
     )
     amount_token = format_bid_amount_token(best_krw)
+    tied_bidders: list[str] = []
+    for bidder_author, bidder_krw, _seq, _b, _s in active_bids:
+        if bidder_krw == best_krw and bidder_author not in tied_bidders:
+            tied_bidders.append(bidder_author)
+    tie_detected = len(tied_bidders) >= 2
+    tie_rule_applied = "FIRST_COME_FIRST_SERVED" if tie_detected else ""
+    tie_summary = (
+        f"동일 최고가({amount_token}) {len(tied_bidders)}명 경합"
+        f"({', '.join(tied_bidders)}) → 선착순 1순위 @{best_author} 낙찰"
+        if tie_detected
+        else ""
+    )
+
     already_posted = any(
         f"@{best_author}" in text or (best_author in text and amount_token in text)
         for text in seller_comments
     )
     # Require manual confirmation whenever a simple-bid token ('ㄱ','1','ㅈㅇ','저','ㅁ')
-    # would win OR appeared after a numeric bid so the operator can choose the exact winner.
+    # would win OR appeared after a numeric bid, OR when a tie occurs with incomplete comments.
     needs_review = False
     review_reason = ""
     if not already_posted:
-        if simple_after_numeric:
+        if tie_detected and comments_incomplete:
+            needs_review = True
+            review_reason = (
+                f"동일 최고가({amount_token}) 경합이나 댓글 {len(comments)}/{expected_cnt}건만 "
+                "불러와 선착순 수동 확인이 필요합니다."
+            )
+        elif simple_after_numeric:
             needs_review = True
             review_reason = (
                 "숫자 입찰 이후 단순 표기(ㄱ/1/ㅈㅇ/저/ㅁ 등) 댓글이 있어 "
@@ -329,7 +377,12 @@ def resolve_live_damine_winner(
         "starting_price_krw": start_price,
         "candidates": candidates,
         "comment_count": len(comments),
+        "non_seller_comment_count": non_seller_comment_count,
         "bid_count": len(active_bids),
+        "tie_detected": tie_detected,
+        "tied_bidders": tied_bidders,
+        "tie_rule_applied": tie_rule_applied,
+        "tie_summary": tie_summary,
     }
 
 
@@ -407,7 +460,7 @@ def _extract_comment_from_container(
     )
 
 
-def expand_all_card_comments(page: Any, card: Any, *, max_clicks: int = 10) -> int:
+def expand_all_card_comments(page: Any, card: Any, *, max_clicks: int = 25) -> int:
     """Expand compact '-commentSimple' previews and '이전 댓글 더보기' buttons inside a feed card."""
     clicks = 0
     try:
@@ -601,6 +654,7 @@ def extract_live_winner_from_scope(
     seller_identities: Sequence[str] = (),
     allow_seller_bids: bool = False,
     starting_price_krw: int = 5_000,
+    expected_comment_count: int = 0,
 ) -> dict[str, Any]:
     """Read the expanded comment collection from a BAND post card or page and resolve winner."""
     html = ""
@@ -640,6 +694,7 @@ def extract_live_winner_from_scope(
         seller_identities=seller_identities,
         allow_seller_bids=allow_seller_bids,
         starting_price_krw=starting_price_krw,
+        expected_comment_count=expected_comment_count,
     )
     result["extracted_comments"] = [
         {"author": c.author, "body": c.body} for c in comments[:12]
@@ -1221,11 +1276,56 @@ def _submit_mention_within_scope(
                 comment_text=comment_text,
             )
 
-        _comment_submit_button(page, editor, scope=scope).click()
+        submit_btn = _comment_submit_button(page, editor, scope=scope)
+        submit_btn.click()
         try:
             page.wait_for_timeout(900)
         except Exception:
             pass
+
+        # Verify submission actually cleared the editor (or appeared in DOM) on real
+        # Playwright pages; prevents false "POSTED" when a click is swallowed by BAND UI.
+        if hasattr(page, "main_frame"):
+            def _is_submitted() -> bool:
+                try:
+                    remaining = _editor_text_value(editor).strip()
+                    if not remaining:
+                        return True
+                except Exception:
+                    return True
+                try:
+                    live_after = extract_live_winner_from_scope(
+                        scope, seller_identities=seller_identities
+                    )
+                    if live_after.get("already_posted"):
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            if not _is_submitted():
+                logger.warning(
+                    "BAND winner comment editor still non-empty after first submit click "
+                    "(%s); retrying submit once.",
+                    target.post_url,
+                )
+                try:
+                    _comment_submit_button(page, editor, scope=scope).click()
+                    page.wait_for_timeout(900)
+                except Exception:
+                    pass
+                if not _is_submitted():
+                    return WinnerMentionResult(
+                        target.post_url,
+                        target.buyer_nickname,
+                        target.winning_price_krw,
+                        mention_selected,
+                        "FAILED",
+                        "댓글 등록 버튼 클릭 후 전송 완료가 확인되지 않아 수동 확인으로 전환했습니다.",
+                        amount_token=amount_token,
+                        comment_text=comment_text,
+                    )
+
         return WinnerMentionResult(
             target.post_url,
             target.buyer_nickname,

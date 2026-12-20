@@ -73,6 +73,28 @@ def acquire_global_chrome_lock() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def acquire_priority_chrome_lock(*, timeout_sec: float = 8.0) -> Iterator[bool]:
+    """Acquire global Chrome lock with bounded wait; bypass on timeout for 21:00 closing.
+
+    Damine account 1 runs in its own isolated Chrome user-data-dir & debug port, so
+    21:00:00 comment closing must NEVER miss exact-second firing behind another store's
+    background sync job.
+    """
+    acquired = _GLOBAL_CHROME_LOCK.acquire(timeout=max(0.1, float(timeout_sec)))
+    if not acquired:
+        logger.warning(
+            "[damine-priority-lock] _GLOBAL_CHROME_LOCK held >%.1fs; bypassing for "
+            "isolated Damine 21:00/22:00 closing session.",
+            timeout_sec,
+        )
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _GLOBAL_CHROME_LOCK.release()
+
+
 def block_heavy_resources(target: Any) -> None:
     """Block image/media/font network requests on a Playwright Page or BrowserContext."""
     route_fn = getattr(target, "route", None)

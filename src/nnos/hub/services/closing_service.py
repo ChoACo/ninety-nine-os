@@ -223,13 +223,38 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
             )
             completed_scan = True
             logger.info(
-                "[damine-2105] scan finished: scanned=%s posted=%s skipped=%s review=%s failed=%s",
+                "[damine-2105] scan finished: scanned=%s posted=%s skipped=%s "
+                "review=%s failed=%s ties=%s",
                 summary.get("scanned_today_posts"),
                 summary.get("posted"),
                 summary.get("skipped"),
                 summary.get("queued_review"),
                 summary.get("failed"),
+                summary.get("tie_count", 0),
             )
+            tie_events = list(summary.get("tie_events") or ())
+            if tie_events:
+                tie_lines = [
+                    str(ev.get("tie_summary") or "")
+                    for ev in tie_events[:5]
+                    if ev.get("tie_summary")
+                ]
+                tie_msg = " / ".join(tie_lines) or f"동일 최고가 선착순 처리 {len(tie_events)}건"
+                daemon._append_live_op(
+                    source="band",
+                    kind="damine_tie_break",
+                    message=f"[동가 선착순 적용] {tie_msg}",
+                    store_id="damine",
+                )
+                daemon._event_bus.publish(
+                    "damine_tie_break_applied",
+                    "damine",
+                    {
+                        "count": len(tie_events),
+                        "events": tie_events,
+                        "message": tie_msg,
+                    },
+                )
             if int(summary.get("failed") or 0) > 0:
                 for item in summary.get("details") or ():
                     if str(item.get("status") or "") == "FAILED":
@@ -350,13 +375,24 @@ def maybe_run_damine_comment_permission(daemon: Any) -> bool:
         now = kst_now()
         succeeded = False
         detail: dict[str, Any] = {"permission": target_label, "owner": "hub_server"}
+        ch_lock = None
+        ch_acquired = False
         try:
-            with daemon._acquire_channel_session_lock("damine", "band", "default"):
-                res = command(
-                    target_label,
-                    background=True,
-                    execute_at_kst=execute_at_kst,
-                )
+            get_lock = getattr(daemon, "_get_channel_session_lock", None)
+            if callable(get_lock):
+                ch_lock = get_lock("damine", "band", "default")
+                ch_acquired = bool(ch_lock.acquire(timeout=8.0))
+                if not ch_acquired:
+                    logger.warning(
+                        "[damine-2100] channel lock busy >8s; proceeding with "
+                        "priority bypass for '%s'",
+                        target_label,
+                    )
+            res = command(
+                target_label,
+                background=True,
+                execute_at_kst=execute_at_kst,
+            )
             succeeded = True
             if isinstance(res, dict):
                 detail["changed"] = bool(res.get("changed"))
@@ -370,9 +406,14 @@ def maybe_run_damine_comment_permission(daemon: Any) -> bool:
         except Exception as exc:
             detail["error"] = f"{type(exc).__name__}: {exc}"
             with daemon._lock:
-                daemon._damine_permission_retry_after = time.monotonic() + 15.0
+                daemon._damine_permission_retry_after = time.monotonic() + 5.0
             logger.warning("Server Damine 21:00/22:00 permission failed: %s", exc)
         finally:
+            if ch_lock is not None and ch_acquired:
+                try:
+                    ch_lock.release()
+                except Exception:
+                    pass
             try:
                 cp_repo = CheckpointRepository(runtime.db)
                 prev_cp = cp_repo.get_checkpoint(checkpoint_key)

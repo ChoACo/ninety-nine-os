@@ -74,18 +74,10 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         channel_scope="ledger",
     ),
     ClockworkGear(
-        gear_id="band_reservation_live_sync",
-        label="밴드 예약글 실시간 상태 대조",
-        interval_sec=600,
-        priority=4,
-        uses_band_cdp=True,
-        channel_scope="band",
-    ),
-    ClockworkGear(
         gear_id="band_incremental_sync",
         label="밴드 최근 3일 증분 동기화",
         interval_sec=600,
-        priority=5,
+        priority=4,
         uses_band_cdp=True,
         channel_scope="band",
     ),
@@ -93,9 +85,17 @@ DEFAULT_CLOCKWORK_GEARS: tuple[ClockworkGear, ...] = (
         gear_id="bunjang_sold_sync",
         label="번장 실시간 · 판매완료 통합 동기화",
         interval_sec=900,
-        priority=6,
+        priority=5,
         uses_band_cdp=False,
         channel_scope="both",
+    ),
+    ClockworkGear(
+        gear_id="band_reservation_live_sync",
+        label="밴드 예약글 실시간 상태 대조",
+        interval_sec=600,
+        priority=6,
+        uses_band_cdp=True,
+        channel_scope="band",
     ),
     ClockworkGear(
         gear_id="band_30d_full_reconcile",
@@ -427,12 +427,13 @@ class AutonomousClockworkEngine:
                     self.last_result = result
                     return result
                 status, summary, mutated = self._dispatch_gear(gear.gear_id)
-            self._last_run_at[gear.gear_id] = current
+            finished_now = now if now is not None else self._now_provider()
+            self._last_run_at[gear.gear_id] = finished_now
             self._last_error_until.pop(gear.gear_id, None)
-            self._next_due[gear.gear_id] = current + timedelta(seconds=gear.interval_sec)
+            self._next_due[gear.gear_id] = finished_now + timedelta(seconds=gear.interval_sec)
             # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
             if gear.gear_id == "band_incremental_sync" and mutated:
-                self._next_due["band_sold_bunjang_hide"] = current
+                self._next_due["band_sold_bunjang_hide"] = finished_now
             if status == "OK":
                 logger.info(
                     "자율 톱니바퀴 [%s/%s] 완료: %s",

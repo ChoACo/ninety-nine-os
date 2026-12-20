@@ -44,6 +44,11 @@ def inspect_account_reservations(session, *, background: bool = False) -> dict:
                         "button", name="글쓰기", exact=True
                     ).wait_for(timeout=10000)
                 except Exception:
+                    import logging as _logging
+
+                    _logging.getLogger(__name__).warning(
+                        "Band reservation inspect: '글쓰기' button timeout (logged_in=False)"
+                    )
                     return {"logged_in": False, "reserved_count": None, "remaining": None,
                             "reserved_posts": [], "checked_at": checked_at}
                 reserved = page.get_by_role("link", name=re.compile("예약된 게시글"))
@@ -58,19 +63,39 @@ def inspect_account_reservations(session, *, background: bool = False) -> dict:
                         reserved.click()
                         page.get_by_role("main").get_by_role(
                             "heading", name=re.compile(r"예약글")
-                        ).wait_for()
+                        ).wait_for(timeout=15000)
                         rows = page.get_by_role("main").get_by_role("list").locator("li")
                         rows.first.wait_for(timeout=15000)
-                        for row in rows.all()[:30]:
-                            try:
-                                scheduled_at = row.locator(".title").inner_text().strip()
-                            except Exception:
-                                scheduled_at = ""
-                            try:
-                                summary = row.locator(".contentWrap .text").inner_text().strip()
-                            except Exception:
-                                summary = row.inner_text().strip().replace(scheduled_at, "", 1).strip()
-                            posts.append({"scheduled_at": scheduled_at, "summary": summary[:300]})
+                        extracted = page.evaluate(
+                            """() => {
+                                const main = document.querySelector('main, [role="main"]') || document;
+                                const list = main.querySelector('ul, ol, [role="list"]');
+                                const items = list ? Array.from(list.querySelectorAll(':scope > li')) : [];
+                                return items.slice(0, 30).map(row => {
+                                    const titleEl = row.querySelector('.title, time, .date, .schedule');
+                                    const scheduled_at = titleEl ? (titleEl.innerText || '').trim() : '';
+                                    const textEl = row.querySelector('.contentWrap .text, .content, .body, p');
+                                    let summary = textEl ? (textEl.innerText || '').trim() : '';
+                                    if (!summary) {
+                                        const full = (row.innerText || '').trim();
+                                        summary = scheduled_at ? full.replace(scheduled_at, '').trim() : full;
+                                    }
+                                    return {
+                                        scheduled_at: scheduled_at.slice(0, 120),
+                                        summary: summary.replace(/\\s+/g, ' ').trim().slice(0, 300),
+                                    };
+                                });
+                            }"""
+                        )
+                        if isinstance(extracted, list):
+                            posts = [
+                                {
+                                    "scheduled_at": str(it.get("scheduled_at") or ""),
+                                    "summary": str(it.get("summary") or "")[:300],
+                                }
+                                for it in extracted
+                                if isinstance(it, dict)
+                            ]
                 return {"logged_in": True, "reserved_count": count,
                         "remaining": max(0, 30 - count), "reserved_posts": posts,
                         "checked_at": checked_at}

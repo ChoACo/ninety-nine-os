@@ -467,7 +467,13 @@ class HeadlessHubDaemon:
                     logger.warning(
                         "Damine 21:05 winner mention watcher failed: %s", exc, exc_info=True
                     )
-            self._stop_event.wait(5.0)
+            now_w = kst_now()
+            fast_window = (
+                (now_w.hour == 20 and now_w.minute >= 55)
+                or (now_w.hour == 21 and (now_w.minute <= 2 or now_w.minute >= 55))
+                or (now_w.hour == 22 and now_w.minute <= 2)
+            )
+            self._stop_event.wait(1.0 if fast_window else 5.0)
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2336,9 +2342,12 @@ class HeadlessHubDaemon:
         with self._lock:
             runtimes = list(self._runtimes.values())
         for rt in runtimes:
-            db_path = getattr(getattr(rt, "db", None), "path", None)
+            db_obj = getattr(rt, "db", None)
+            db_path = getattr(db_obj, "db_path", None) or getattr(db_obj, "path", None)
             if db_path is not None and str(db_path) != ":memory:":
-                store_roots.append(Path(db_path).parent)
+                p = Path(db_path)
+                store_root = p.parent.parent if p.parent.name.lower() == "ledger" else p.parent
+                store_roots.append(store_root)
         data_root = getattr(self, "_data_root", None)
         if data_root is None:
             data_root = store_roots[0].parent if store_roots else Path.cwd()
@@ -4950,6 +4959,8 @@ class HeadlessHubDaemon:
         skipped = 0
         queued_review = 0
         failed = 0
+        tie_count = 0
+        tie_events: list[dict[str, Any]] = []
         cutoff_hit = False
         global_seen_urls: set[str] = set()
         details: list[dict[str, Any]] = []
@@ -5187,7 +5198,7 @@ class HeadlessHubDaemon:
                                 continue
 
                             card = page.locator(f'[data-nnos-batch-idx="{meta["idx"]}"]').first
-                            expand_all_card_comments(page, card)
+                            expand_all_card_comments(page, card, max_clicks=25)
                             start_price = parse_post_starting_price_krw(
                                 card_text, default_krw=5_000
                             )
@@ -5196,25 +5207,29 @@ class HeadlessHubDaemon:
                                 seller_identities=seller_identities,
                                 allow_seller_bids=False,
                                 starting_price_krw=start_price,
+                                expected_comment_count=badge_cnt,
                             )
                             used_post_fallback = False
                             if (
                                 url
-                                and badge_cnt > 0
-                                and int(live.get("comment_count") or 0) == 0
+                                and badge_cnt > int(live.get("comment_count") or 0)
                             ):
                                 fb_page = ctx.new_page()
                                 try:
-                                    fb_page.set_default_timeout(6_000)
+                                    fb_page.set_default_timeout(8_000)
                                     fb_page.goto(url, wait_until="domcontentloaded")
-                                    fb_page.wait_for_timeout(500)
+                                    fb_page.wait_for_timeout(600)
+                                    expand_all_card_comments(fb_page, fb_page, max_clicks=25)
                                     fb_live = extract_live_winner_from_scope(
                                         fb_page,
                                         seller_identities=seller_identities,
                                         allow_seller_bids=False,
                                         starting_price_krw=start_price,
+                                        expected_comment_count=badge_cnt,
                                     )
-                                    if int(fb_live.get("comment_count") or 0) > 0:
+                                    if int(fb_live.get("comment_count") or 0) >= int(
+                                        live.get("comment_count") or 0
+                                    ):
                                         live = fb_live
                                         used_post_fallback = True
                                 except Exception as fb_exc:
@@ -5224,29 +5239,18 @@ class HeadlessHubDaemon:
                                         fb_page.close()
                                     except Exception:
                                         pass
-                            if not live.get("has_winner") or live.get("already_posted"):
+                            if live.get("already_posted"):
                                 skipped += 1
                                 slot["skipped"] += 1
-                                skip_item: dict[str, Any] = {
-                                    "post_url": url,
-                                    "status": "SKIPPED",
-                                    "comment_count": int(live.get("comment_count") or 0),
-                                    "badge_comment_count": badge_cnt,
-                                    "reason": (
-                                        "이미 낙찰 댓글 완료"
-                                        if live.get("already_posted")
-                                        else "유효 입찰 없음"
-                                    ),
-                                }
-                                if dry_run:
-                                    skip_item["extracted_comments"] = (
-                                        live.get("extracted_comments") or []
-                                    )[:4]
-                                    if live.get("debug_comment_html"):
-                                        skip_item["debug_html"] = str(
-                                            live["debug_comment_html"]
-                                        )[:220]
-                                details.append(skip_item)
+                                details.append(
+                                    {
+                                        "post_url": url,
+                                        "status": "SKIPPED",
+                                        "comment_count": int(live.get("comment_count") or 0),
+                                        "badge_comment_count": badge_cnt,
+                                        "reason": "이미 낙찰 댓글 완료",
+                                    }
+                                )
                                 continue
 
                             if live.get("needs_review"):
@@ -5285,6 +5289,45 @@ class HeadlessHubDaemon:
                                     }
                                 )
                                 continue
+
+                            if not live.get("has_winner"):
+                                skipped += 1
+                                slot["skipped"] += 1
+                                skip_item: dict[str, Any] = {
+                                    "post_url": url,
+                                    "status": "SKIPPED",
+                                    "comment_count": int(live.get("comment_count") or 0),
+                                    "badge_comment_count": badge_cnt,
+                                    "reason": "유효 입찰 없음",
+                                }
+                                if dry_run:
+                                    skip_item["extracted_comments"] = (
+                                        live.get("extracted_comments") or []
+                                    )[:4]
+                                    if live.get("debug_comment_html"):
+                                        skip_item["debug_html"] = str(
+                                            live["debug_comment_html"]
+                                        )[:220]
+                                details.append(skip_item)
+                                continue
+
+                            if live.get("tie_detected"):
+                                tie_count += 1
+                                tie_info = {
+                                    "post_url": url,
+                                    "title": card_text[:80],
+                                    "buyer_nickname": str(live.get("buyer_nickname") or ""),
+                                    "winning_price_krw": int(live.get("winning_price_krw") or 0),
+                                    "tied_bidders": list(live.get("tied_bidders") or []),
+                                    "tie_rule_applied": str(live.get("tie_rule_applied") or ""),
+                                    "tie_summary": str(live.get("tie_summary") or ""),
+                                }
+                                tie_events.append(tie_info)
+                                logger.info(
+                                    "[damine-2105] tie-break applied (%s): %s",
+                                    url,
+                                    tie_info["tie_summary"],
+                                )
 
                             target = WinnerMentionTarget(
                                 post_uid=url.rstrip("/").rsplit("/", 1)[-1] if url else "",
@@ -5421,6 +5464,8 @@ class HeadlessHubDaemon:
             "skipped": skipped,
             "queued_review": queued_review,
             "failed": failed,
+            "tie_count": tie_count,
+            "tie_events": tie_events,
             "cutoff_hit": cutoff_hit,
             "uploader_summaries": uploader_summaries,
             "details": details[:600],

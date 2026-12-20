@@ -16,6 +16,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from nnos.transports.chrome_guard import (
     acquire_global_chrome_lock,
+    acquire_priority_chrome_lock,
     automation_chrome_flags,
     get_band_chrome_idle_sec,
 )
@@ -561,10 +562,21 @@ class BandSession:
         except Exception as _exc:
             logger.debug("band_session ignored error: %s", _exc)
 
-    def open(self, *, background: bool = False) -> dict:
-        with acquire_global_chrome_lock():
+    def open(
+        self,
+        *,
+        background: bool = False,
+        priority_bypass_global_lock: bool = False,
+    ) -> dict:
+        lock_ctx = (
+            acquire_priority_chrome_lock(timeout_sec=8.0)
+            if priority_bypass_global_lock
+            else acquire_global_chrome_lock()
+        )
+        with lock_ctx as acquired:
             self._dismiss_idle_for_profile(self._profile_key)
-            self._dismiss_other_idle_sessions()
+            if not priority_bypass_global_lock or acquired:
+                self._dismiss_other_idle_sessions()
             current = self.status()
             running_background = (
                 self._last_background
@@ -612,12 +624,30 @@ class BandSession:
             raise RuntimeError("전용 크롬 연결을 확인하지 못했습니다. 밴드 전용 창을 닫고 다시 시도해 주세요.")
 
     @contextmanager
-    def on_demand(self, *, background: bool = True):
+    def on_demand(
+        self,
+        *,
+        background: bool = True,
+        priority_bypass_global_lock: bool = False,
+    ):
         """Serialize Chrome access, launch on demand, and idle-close background mode."""
-        with acquire_global_chrome_lock():
+        lock_ctx = (
+            acquire_priority_chrome_lock(timeout_sec=8.0)
+            if priority_bypass_global_lock
+            else acquire_global_chrome_lock()
+        )
+        with lock_ctx as acquired:
             self._dismiss_idle_for_profile(self._profile_key)
-            self._dismiss_other_idle_sessions()
-            state = self.open(background=background)
+            if not priority_bypass_global_lock or acquired:
+                self._dismiss_other_idle_sessions()
+            state = (
+                self.open(
+                    background=background,
+                    priority_bypass_global_lock=True,
+                )
+                if priority_bypass_global_lock
+                else self.open(background=background)
+            )
             failed = False
             try:
                 yield state

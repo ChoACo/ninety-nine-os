@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -13,6 +14,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from nnos.domain.entities import KST
 
 from .band_session import BandSession, acquire_band_page
+
+logger = logging.getLogger(__name__)
 
 MEMBER_PERMISSION_URL = "https://www.band.us/band/72376285/setting/member-permission"
 LEADER_ONLY_PERMISSION = "리더와 공동리더"
@@ -198,7 +201,7 @@ def measure_band_server_clock_offset_sec(
         local_utc = datetime.now(timezone.utc)
         # HTTP Date has 1-second resolution (midpoint ~ +0.5s); compensate half RTT.
         offset = (server_dt - local_utc).total_seconds() + 0.5 - (rtt / 2.0)
-        if abs(offset) > 30.0:
+        if abs(offset) > 10.0:
             return 0.0
         return offset
     except Exception:
@@ -296,7 +299,10 @@ def set_band_comment_permission(
         )
     from playwright.sync_api import sync_playwright
 
-    with session.on_demand(background=background) as state:
+    with session.on_demand(
+        background=background,
+        priority_bypass_global_lock=True,
+    ) as state:
         if not state.get("connected"):
             raise RuntimeError("밴드 전용 크롬 연결을 확인하지 못했습니다.")
         with sync_playwright() as playwright:
@@ -305,6 +311,12 @@ def set_band_comment_permission(
                 context = browser.contexts[0]
                 page = acquire_band_page(context, MEMBER_PERMISSION_URL)
                 page.set_default_timeout(15_000)
+                if execute_at_kst is not None:
+                    logger.info(
+                        "[damine-2100] pre-arm started for '%s' (target=%s)",
+                        target_label,
+                        execute_at_kst.isoformat(timespec="seconds"),
+                    )
                 if progress_callback is not None and execute_at_kst is not None:
                     progress_callback(0, 0, f"밴드 권한 설정 탭 장전 중… ({target_label})")
                 confirm, cancel, enabled = _arm_permission_modal(page, target_label)
@@ -321,8 +333,51 @@ def set_band_comment_permission(
                 clock_offset_sec = 0.0
                 if execute_at_kst is not None:
                     clock_offset_sec = measure_band_server_clock_offset_sec()
+                    target_kst = (
+                        execute_at_kst.replace(tzinfo=KST)
+                        if execute_at_kst.tzinfo is None
+                        else execute_at_kst.astimezone(KST)
+                    )
+                    logger.info(
+                        "[damine-2100] modal armed for '%s' (offset=%dms, remaining=%.1fs)",
+                        target_label,
+                        int(round(clock_offset_sec * 1_000)),
+                        (target_kst - datetime.now(KST)).total_seconds(),
+                    )
+                    # Stage 1: wait until T-12s, verify modal is still armed, re-arm if needed.
+                    from datetime import timedelta
+
+                    check_at = target_kst - timedelta(seconds=12)
+                    if (check_at - datetime.now(KST)).total_seconds() > 1.0:
+                        _wait_until_exact_kst(
+                            check_at,
+                            clock_offset_sec=clock_offset_sec,
+                            progress_callback=progress_callback,
+                            target_label=target_label,
+                        )
+                        try:
+                            still_ready = confirm.is_visible() and confirm.is_enabled()
+                        except Exception:
+                            still_ready = False
+                        if not still_ready:
+                            logger.warning(
+                                "[damine-2100] modal lost before T-12s; re-arming immediately"
+                            )
+                            confirm, cancel, enabled = _arm_permission_modal(
+                                page, target_label
+                            )
+                            if not enabled:
+                                cancel.click()
+                                confirm.wait_for(state="hidden", timeout=10_000)
+                                return {
+                                    "changed": False,
+                                    "already_set": True,
+                                    "permission": target_label,
+                                    "armed": True,
+                                }
+                    # Stage 2: precision countdown to exact 00.000s.
                     _wait_until_exact_kst(
-                        execute_at_kst,
+                        target_kst,
                         clock_offset_sec=clock_offset_sec,
                         progress_callback=progress_callback,
                         target_label=target_label,
@@ -349,6 +404,13 @@ def set_band_comment_permission(
                 confirm.wait_for(state="hidden", timeout=10_000)
                 _wait_for_row_permission(page, target_label)
                 verified_at = datetime.now(KST)
+                logger.info(
+                    "[damine-2100] '%s' FIRED=%s VERIFIED=%s (offset=%dms)",
+                    target_label,
+                    fired_at.isoformat(timespec="milliseconds"),
+                    verified_at.isoformat(timespec="milliseconds"),
+                    int(round(clock_offset_sec * 1_000)),
+                )
                 return {
                     "changed": True,
                     "already_set": False,

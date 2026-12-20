@@ -42,7 +42,7 @@ def _aggregate_window(
                 0
             ) AS micro_usd
         FROM api_usage_log
-        WHERE substr(created_at, 1, 10) >= ?
+        WHERE created_at >= ?
         """,
         (start_date_iso,),
     ).fetchone()
@@ -124,7 +124,7 @@ def read_ai_usage_summary(
                 0
             ) AS micro_usd
         FROM api_usage_log
-        WHERE substr(created_at, 1, 10) >= ?
+        WHERE created_at >= ?
         GROUP BY model
         ORDER BY micro_usd DESC, calls DESC
         LIMIT 5
@@ -159,7 +159,7 @@ def read_ai_usage_summary(
                 0
             ) AS micro_usd
         FROM api_usage_log
-        WHERE substr(created_at, 1, 10) >= ?
+        WHERE created_at >= ?
         GROUP BY day
         ORDER BY day ASC
         """,
