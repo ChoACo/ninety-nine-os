@@ -269,6 +269,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
         auto_linked_count = 0
         unconfirmed_count = 0
         sold_detected_count = 0
+        remote_absent_count = 0
         scanned_pages = 0
         scanned_rows = 0
         synced_sku_ids: set[str] = set()
@@ -533,7 +534,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                     fetch_sold = getattr(adapter, "fetch_recent_sold_pids", None)
                     if not callable(fetch_sold):
                         raise RuntimeError("최근 판매완료 PID 조회 기능이 연결되지 않았습니다.")
-                    fetched_pids = fetch_sold(days=7)
+                    fetched_pids = fetch_sold(days=30)
                     if not isinstance(fetched_pids, (set, frozenset, list, tuple)):
                         raise RuntimeError("최근 판매완료 PID 조회 결과 형식이 올바르지 않습니다.")
                     recent_sold_pids = {
@@ -631,13 +632,14 @@ class BunjangSyncMixin(RuntimeServiceMixin):
                 from nnos.ledger.bunjang_head import mark_remote_absent_listings
 
                 with self.db.write_transaction() as conn:
-                    mark_remote_absent_listings(
+                    absent_res = mark_remote_absent_listings(
                         conn,
                         account_id=adapter.account_id,
                         live_remote_pids=remote_pids,
                         recent_sold_pids=recent_sold_pids,
                         now_iso=kst_now().isoformat(timespec="seconds"),
                     )
+                    remote_absent_count += int(absent_res.get("archived_count") or 0)
             if progress_callback is not None:
                 progress_callback(
                     adapter_index,
@@ -652,6 +654,7 @@ class BunjangSyncMixin(RuntimeServiceMixin):
             "hidden_count": hidden_count,
             "scanned_visible_count": scanned_visible_count,
             "scanned_hidden_count": scanned_hidden_count,
+            "remote_absent_count": remote_absent_count,
             "unregistered_count": unregistered_count,
             "auto_linked_count": auto_linked_count,
             "unconfirmed_count": unconfirmed_count,

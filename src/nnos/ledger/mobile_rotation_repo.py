@@ -262,6 +262,9 @@ def list_bunjang_rotation_candidates(
                   ON cl.sku_id = s.sku_id
                  AND LOWER(cl.channel_code) = 'bunjang'
                  AND cl.listing_status = 'ACTIVE'
+                 AND COALESCE(
+                     json_extract(cl.channel_payload_json, '$.bunjang_remote_absent'), 0
+                 ) = 0
                 LEFT JOIN band_rotation_state AS brs
                   ON brs.sku_id = s.sku_id
                 WHERE s.state IN ('LISTED', 'ROTATING', 'ANALYZED')

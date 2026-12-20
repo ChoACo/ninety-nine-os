@@ -94,3 +94,44 @@ def pwa_bunjang_action(
     )
     get_hub_cache().invalidate_store(store_id, hard=True)
     return res
+
+
+@router.post(
+    "/api/stores/{store_id}/bunjang/reconcile-from-remote",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_bunjang_reconcile_from_remote(
+    store_id: str,
+    request: Request,
+    body: Annotated[dict[str, Any] | None, Body()] = None,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    sku_ids = list((body or {}).get("sku_ids") or []) or None
+    res = dict(call_daemon(d.reconcile_bunjang_from_remote, store_id, sku_ids=sku_ids))
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res
+
+
+@router.post(
+    "/api/stores/{store_id}/bunjang/archive-absent",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_bunjang_archive_absent(
+    store_id: str,
+    request: Request,
+    body: Annotated[dict[str, Any] | None, Body()] = None,
+) -> dict[str, Any]:
+    d = require_daemon(request)
+    payload = body or {}
+    sku_ids = list(payload.get("sku_ids") or []) or None
+    include_pending = bool(payload.get("include_pending", False))
+    res = dict(
+        call_daemon(
+            d.archive_absent_or_pending_skus,
+            store_id,
+            sku_ids=sku_ids,
+            include_pending=include_pending,
+        )
+    )
+    get_hub_cache().invalidate_store(store_id, hard=True)
+    return res

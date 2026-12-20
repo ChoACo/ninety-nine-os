@@ -191,7 +191,7 @@ def mark_remote_absent_listings(
         JOIN skus AS s ON s.sku_id = l.sku_id
         WHERE LOWER(l.channel_code) = 'bunjang'
           AND COALESCE(l.account_id, 'default') = ?
-          AND l.listing_status IN ('DELISTED', 'SOLD_HERE', 'RECONCILE_REQUIRED');
+          AND l.listing_status IN ('ACTIVE', 'DELISTED', 'SOLD_HERE', 'RECONCILE_REQUIRED');
         """,
         (str(account_id or "default"),),
     ).fetchall()
@@ -216,20 +216,29 @@ def mark_remote_absent_listings(
         payload.setdefault("archived_at", ts)
         payload["bunjang_remote_absent_checked_at"] = ts
 
+        cur_status = str(row["listing_status"] or "").upper()
+        new_status = "RECONCILE_REQUIRED" if cur_status == "ACTIVE" else cur_status
         new_error_detail = (
             str(row["error_detail"] or "")
-            if str(row["listing_status"] or "").upper() == "SOLD_HERE"
+            if cur_status == "SOLD_HERE"
             else _REMOTE_ABSENT_ERROR_TAG
         )
         conn.execute(
             """
             UPDATE channel_listings
-            SET channel_payload_json = ?,
+            SET listing_status = ?,
+                channel_payload_json = ?,
                 error_detail = ?,
                 updated_at = ?
             WHERE listing_id = ?;
             """,
-            (json.dumps(payload, ensure_ascii=False), new_error_detail, ts, str(row["listing_id"])),
+            (
+                new_status,
+                json.dumps(payload, ensure_ascii=False),
+                new_error_detail,
+                ts,
+                str(row["listing_id"]),
+            ),
         )
         archived += 1
 

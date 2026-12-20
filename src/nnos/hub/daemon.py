@@ -1166,9 +1166,27 @@ class HeadlessHubDaemon:
             except Exception:
                 attrs_dict = {}
             bunjang_sync_dirty = bool(attrs_dict.get("bunjang_sync_dirty"))
+            bunjang_remote_absent = bool(attrs_dict.get("bunjang_remote_absent"))
+            bunjang_remote_title = str(attrs_dict.get("bunjang_remote_title") or "").strip()
+            try:
+                bunjang_remote_price_krw = int(attrs_dict.get("bunjang_remote_price_krw") or 0)
+            except (TypeError, ValueError):
+                bunjang_remote_price_krw = 0
+            bunjang_metrics_synced_at = str(attrs_dict.get("bunjang_metrics_synced_at") or "")
+            title_val = str(r["title"] or "상품명 미상")
+            price_val = int(r["base_list_price_krw"] or 0)
             band_url = str(r["band_listing_url"] or r["band_link_url"] or "")
             band_exp = int(r["band_exposure_count"] or 0)
             is_terminal = str(r["state"] or "").upper() in {"SOLD", "LIQUIDATED"}
+            bunjang_drift = bool(
+                not is_terminal
+                and not bunjang_sync_dirty
+                and not bunjang_remote_absent
+                and (
+                    (bunjang_remote_title and bunjang_remote_title != title_val)
+                    or (bunjang_remote_price_krw > 0 and bunjang_remote_price_krw != price_val)
+                )
+            )
             band_active = bool(
                 not is_terminal and (r["band_listing_active"] or r["band_ledger_active"])
             )
@@ -1176,12 +1194,12 @@ class HeadlessHubDaemon:
                 {
                     "sku_id": sid_val,
                     "sku_code": str(r["sku_code"] or ""),
-                    "title": str(r["title"] or "상품명 미상"),
+                    "title": title_val,
                     "brand": str(r["brand"] or ""),
                     "size": str(r["size"] or "Free"),
                     "category": str(r["category"] or ""),
                     "state": str(r["state"] or ""),
-                    "price_krw": int(r["base_list_price_krw"] or 0),
+                    "price_krw": price_val,
                     "sourcing_cost_krw": int(r["sourcing_cost_krw"] or 0),
                     "sold_price_krw": int(r["final_sold_price"] or 0),
                     "sold_channel": str(r["sold_channel"] or "").lower(),
@@ -1191,6 +1209,11 @@ class HeadlessHubDaemon:
                     "bunjang_pid": str(r["bunjang_pid"] or ""),
                     "bunjang_hidden": bool(r["bunjang_hidden"]),
                     "bunjang_sync_dirty": bunjang_sync_dirty,
+                    "bunjang_remote_absent": bunjang_remote_absent,
+                    "bunjang_remote_title": bunjang_remote_title,
+                    "bunjang_remote_price_krw": bunjang_remote_price_krw,
+                    "bunjang_drift": bunjang_drift,
+                    "bunjang_metrics_synced_at": bunjang_metrics_synced_at,
                     "band_active": band_active,
                     "band_post_url": band_url,
                     "band_exposure_count": band_exp,
@@ -1222,6 +1245,20 @@ class HeadlessHubDaemon:
                 "bunjang_active": ssot.bunjang_active,
                 "bunjang_hidden": ssot.bunjang_hidden,
                 "bunjang_last_synced_at": ssot.bunjang_last_synced_at,
+                "remote_absent": sum(1 for it in items if it.get("bunjang_remote_absent")),
+                "bunjang_drift": sum(1 for it in items if it.get("bunjang_drift")),
+                "bunjang_dirty": sum(
+                    1
+                    for it in items
+                    if it.get("bunjang_sync_dirty")
+                    and str(it.get("state") or "").upper() not in {"SOLD", "LIQUIDATED"}
+                ),
+                "pending_analyzed": sum(
+                    1
+                    for it in items
+                    if str(it.get("state") or "").upper()
+                    in {"SOURCED", "PHOTOGRAPHED", "ANALYZED", "DRAFT"}
+                ),
             },
             "items": items,
         }
@@ -3769,6 +3806,188 @@ class HeadlessHubDaemon:
             payload={"action": act, "count": len(sku_ids)},
         )
         return {"ok": True, "action": act, "result": res}
+
+    def reconcile_bunjang_from_remote(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Align non-dirty SKU title/price with live Bunjang remote metadata."""
+        from nnos.domain.entities import generate_id
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        clean_filter = {str(s).strip() for s in (sku_ids or []) if str(s or "").strip()}
+        ts = kst_now().isoformat()
+        updated_ids: list[str] = []
+        with runtime.db.write_transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT sku_id, state, title, base_list_price_krw, attributes_json
+                FROM skus
+                WHERE state NOT IN ('SOLD', 'LIQUIDATED');
+                """
+            ).fetchall()
+            for r in rows:
+                sid = str(r["sku_id"])
+                if clean_filter and sid not in clean_filter:
+                    continue
+                try:
+                    attrs = json.loads(str(r["attributes_json"] or "{}"))
+                    if not isinstance(attrs, dict):
+                        attrs = {}
+                except Exception:
+                    attrs = {}
+                if attrs.get("bunjang_sync_dirty") or attrs.get("bunjang_remote_absent"):
+                    continue
+                r_title = str(attrs.get("bunjang_remote_title") or "").strip()
+                try:
+                    r_price = int(attrs.get("bunjang_remote_price_krw") or 0)
+                except (TypeError, ValueError):
+                    r_price = 0
+                cur_title = str(r["title"] or "")
+                cur_price = int(r["base_list_price_krw"] or 0)
+                new_title = r_title if r_title and r_title != cur_title else cur_title
+                new_price = r_price if r_price > 0 and r_price != cur_price else cur_price
+                if new_title == cur_title and new_price == cur_price:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE skus
+                    SET title = ?,
+                        base_list_price_krw = ?,
+                        lock_version = lock_version + 1,
+                        updated_at = ?
+                    WHERE sku_id = ?;
+                    """,
+                    (new_title, new_price, ts, sid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO sku_events (
+                        event_id, sku_id, from_state, to_state,
+                        event_type, actor, correlation_id, payload_json, created_at
+                    ) VALUES (?, ?, ?, ?, 'SKU_EDITED', 'bunjang_reconcile', ?, ?, ?);
+                    """,
+                    (
+                        generate_id("evt"),
+                        sid,
+                        str(r["state"]),
+                        str(r["state"]),
+                        generate_id("bjrec"),
+                        json.dumps(
+                            {
+                                "source": "bunjang_remote",
+                                "old_title": cur_title,
+                                "new_title": new_title,
+                                "old_price_krw": cur_price,
+                                "new_price_krw": new_price,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        ts,
+                    ),
+                )
+                updated_ids.append(sid)
+        if updated_ids:
+            self.emit_store_mutation(
+                store_id,
+                "ledger_changed",
+                payload={"action": "bunjang_reconcile_from_remote", "count": len(updated_ids)},
+            )
+        return {"ok": True, "store_id": store_id, "updated_count": len(updated_ids)}
+
+    def archive_absent_or_pending_skus(
+        self,
+        store_id: str,
+        *,
+        sku_ids: list[str] | None = None,
+        include_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Archive remote-absent ghost SKUs or stale ANALYZED pending SKUs as LIQUIDATED."""
+        from nnos.domain.entities import generate_id
+
+        with self._lock:
+            runtime = self._runtimes.get(store_id)
+        if runtime is None:
+            raise KeyError(f"Unknown store_id: {store_id}")
+        clean_filter = {str(s).strip() for s in (sku_ids or []) if str(s or "").strip()}
+        ts = kst_now().isoformat()
+        archived_ids: list[str] = []
+        with runtime.db.write_transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT sku_id, state, attributes_json
+                FROM skus
+                WHERE state NOT IN ('SOLD', 'LIQUIDATED');
+                """
+            ).fetchall()
+            for r in rows:
+                sid = str(r["sku_id"])
+                st = str(r["state"] or "").upper()
+                try:
+                    attrs = json.loads(str(r["attributes_json"] or "{}"))
+                    if not isinstance(attrs, dict):
+                        attrs = {}
+                except Exception:
+                    attrs = {}
+                is_absent = bool(attrs.get("bunjang_remote_absent"))
+                is_pending = st in {"SOURCED", "PHOTOGRAPHED", "ANALYZED", "DRAFT"}
+                if clean_filter:
+                    if sid not in clean_filter:
+                        continue
+                elif not (is_absent or (include_pending and is_pending)):
+                    continue
+                conn.execute(
+                    """
+                    UPDATE skus
+                    SET state = 'LIQUIDATED',
+                        lock_version = lock_version + 1,
+                        updated_at = ?
+                    WHERE sku_id = ?;
+                    """,
+                    (ts, sid),
+                )
+                conn.execute(
+                    """
+                    UPDATE channel_listings
+                    SET listing_status = 'DELISTED',
+                        updated_at = ?
+                    WHERE sku_id = ?
+                      AND listing_status IN ('ACTIVE', 'DRAFT', 'RECONCILE_REQUIRED', 'RESERVED');
+                    """,
+                    (ts, sid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO sku_events (
+                        event_id, sku_id, from_state, to_state,
+                        event_type, actor, correlation_id, payload_json, created_at
+                    ) VALUES (?, ?, ?, 'LIQUIDATED', 'SKU_LIQUIDATED', 'bunjang_reconcile', ?, ?, ?);
+                    """,
+                    (
+                        generate_id("evt"),
+                        sid,
+                        st,
+                        generate_id("bjarch"),
+                        json.dumps(
+                            {"reason": "bunjang_absent_or_pending_archive", "was_absent": is_absent},
+                            ensure_ascii=False,
+                        ),
+                        ts,
+                    ),
+                )
+                archived_ids.append(sid)
+        if archived_ids:
+            self.emit_store_mutation(
+                store_id,
+                "ledger_changed",
+                payload={"action": "bunjang_archive_absent", "count": len(archived_ids)},
+            )
+        return {"ok": True, "store_id": store_id, "archived_count": len(archived_ids)}
 
 
     def get_bunjang_publish_status(self, store_id: str) -> dict[str, Any]:
