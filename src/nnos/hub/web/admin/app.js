@@ -138,6 +138,19 @@ function scheduleLiveOpsRefresh(delayMs = 450) {
   }, delayMs);
 }
 
+function handleSessionExpired(msg) {
+  if (state.sse) {
+    try {
+      state.sse.close();
+    } catch {
+      // Ignore SSE close errors.
+    }
+    state.sse = null;
+  }
+  hud.setStatus("err", "미인증");
+  openAuth(msg);
+}
+
 async function refreshActiveTab({ force = false } = {}) {
   const tab = state.activeTab;
   const store = state.activeStore;
@@ -166,11 +179,11 @@ async function refreshActiveTab({ force = false } = {}) {
       return;
     }
     if (err.status === 401) {
-      openAuth("토큰이 유효하지 않습니다. 다시 입력하세요.");
+      handleSessionExpired("토큰이 유효하지 않습니다. 다시 입력하세요.");
     } else if (err.status === 403) {
-      openAuth("관리자 권한이 없는 토큰입니다. 픽업 전용 토큰은 /pickup을 이용해 주세요.");
+      handleSessionExpired("관리자 권한이 없는 토큰입니다. 픽업 전용 토큰은 /pickup을 이용해 주세요.");
     } else if (force || !state.tabRenderedStore[tab]) {
-      showToast(toastHost, `불러오기 실패: ${err.message}`);
+      showToast(toastHost, `불러오기 실패: ${err.message}`, { kind: "error" });
     }
   } finally {
     if (state.tabAbort === ac) state.tabAbort = null;
@@ -179,11 +192,9 @@ async function refreshActiveTab({ force = false } = {}) {
 
 async function bootstrap(gatePromise = null) {
   client.captureUrlToken();
+  const gateOk = await (gatePromise ?? Promise.resolve(true));
+  if (!gateOk) return;
   if (!client.getToken()) {
-    if (gatePromise) {
-      const ok = await gatePromise;
-      if (!ok) return;
-    }
     openAuth();
     return;
   }
@@ -200,14 +211,12 @@ async function bootstrap(gatePromise = null) {
       void client.apiFetchCached(`/api/stores/${cSid}/mission-control`).catch(() => {});
       void client.apiFetchCached(`/api/stores/${cSid}/live-ops`).catch(() => {});
     }
-    const [gateOk, me, storeRes] = await Promise.all([
-      gatePromise ?? Promise.resolve(true),
+    const [me, storeRes] = await Promise.all([
       client.whoami(),
       client.apiFetch("/api/stores"),
     ]);
-    if (!gateOk) return;
     if (!me.is_admin) {
-      openAuth("현재 토큰은 매장 픽업 전용입니다. 아래 버튼으로 /pickup으로 이동하세요.");
+      handleSessionExpired("현재 토큰은 매장 픽업 전용입니다. 아래 버튼으로 /pickup으로 이동하세요.");
       return;
     }
     hud.setRoleBadge(me.label || "관리자", "admin");
@@ -239,6 +248,7 @@ async function bootstrap(gatePromise = null) {
     state.sse?.close();
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
+      onAuthError: (msg) => handleSessionExpired(msg),
       onEvent: (evt, data) => {
         if (evt === "band_scan_progress") {
           const p = data.payload || {};
@@ -288,7 +298,7 @@ async function bootstrap(gatePromise = null) {
               ? `예약 발행 완료 (실패 ${p.failed.length}건 자동 재선택됨)`
               : "로테이션 예약 발행이 완료되었습니다.",
             {
-              kind: Array.isArray(p.failed) && p.failed.length > 0 ? "warn" : "success",
+              kind: Array.isArray(p.failed) && p.failed.length > 0 ? "warning" : "success",
               durationMs: 4500,
               actionLabel: "결과 보기",
               onAction: () => switchTab("rotation"),
@@ -321,7 +331,7 @@ async function bootstrap(gatePromise = null) {
         } else if (evt === "damine_unconfirmed_winner_alert") {
           const p = data.payload || {};
           showToast(toastHost, p.message || "다미네 미확인 낙찰자 확인이 필요합니다.", {
-            kind: "warn",
+            kind: "warning",
             durationMs: 6500,
           });
           invalidateStoreAndRefresh(data?.store_id, 250);
@@ -335,12 +345,27 @@ async function bootstrap(gatePromise = null) {
           const p = data.payload || {};
           if (p.message) {
             showToast(toastHost, p.message, {
-              kind: evt === "band_session_alert" ? "warn" : "info",
+              kind: evt === "band_session_alert" ? "warning" : "info",
               durationMs: 5000,
             });
           }
           scheduleLiveOpsRefresh(300);
           invalidateStoreAndRefresh(data?.store_id, 300);
+        } else if (evt === "token_rotated") {
+          void client.whoami().catch((err) => {
+            if (err?.status === 401 || err?.status === 403) {
+              handleSessionExpired("마스터 토큰이 회전되었습니다. 새 토큰으로 다시 인증하세요.");
+            }
+          });
+        } else if (
+          evt === "hub_token_created" ||
+          evt === "hub_token_rotated" ||
+          evt === "hub_token_revoked"
+        ) {
+          client.invalidateCache("/api/hub/tokens");
+          if (state.activeTab === "system") {
+            void refreshActiveTab({ force: true });
+          }
         } else if (
           evt === "ledger_changed" ||
           evt === "pickup_updated" ||
@@ -362,6 +387,14 @@ async function bootstrap(gatePromise = null) {
     openAuth(err.status === 401 ? "인증에 실패했습니다. 관리자 토큰을 확인하세요." : err.message);
   }
 }
+
+document.getElementById("adminLogoutBtn")?.addEventListener("click", () => {
+  if (!window.confirm("현재 기기에서 관리자 세션을 로그아웃할까요?")) return;
+  client.setToken("");
+  state.tabRenderedStore = {};
+  state.tabLastFetchedAt = {};
+  handleSessionExpired("로그아웃되었습니다. 관리자 토큰을 입력해 다시 연결하세요.");
+});
 
 document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));

@@ -29,10 +29,15 @@ export function createHubClient(surface = "admin") {
         }
       } else {
         localStorage.removeItem(tokenKey);
+        if (surface === "admin") {
+          localStorage.removeItem(LEGACY_TOKEN_KEY);
+        }
       }
     } catch {
       // Ignore storage errors.
     }
+    responseCache.clear();
+    inflightGets.clear();
   }
 
   function captureUrlToken() {
@@ -118,11 +123,13 @@ export function createHubClient(surface = "admin") {
     throw lastErr || new Error("요청에 실패했습니다.");
   }
 
-  function connectSse({ onStatus, onEvent } = {}) {
+  function connectSse({ onStatus, onEvent, onAuthError } = {}) {
     let es = null;
     let retryTimer = null;
     const retryDelaysMs = [2000, 5000, 15000, 30000];
     let retryIndex = 0;
+    let consecutiveErrors = 0;
+    let authProbeInFlight = false;
     let closed = false;
 
     const cleanup = () => {
@@ -133,6 +140,17 @@ export function createHubClient(surface = "admin") {
       if (es) {
         es.close();
         es = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (!closed && document.visibilityState === "visible" && !retryTimer) {
+        const delay = retryDelaysMs[Math.min(retryIndex, retryDelaysMs.length - 1)];
+        retryIndex = Math.min(retryIndex + 1, retryDelaysMs.length - 1);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          open();
+        }, delay);
       }
     };
 
@@ -148,22 +166,43 @@ export function createHubClient(surface = "admin") {
       es = new EventSource(withTokenUrl("/api/events"));
       es.onopen = () => {
         retryIndex = 0;
+        consecutiveErrors = 0;
         onStatus?.("live", "실시간");
       };
+      es.addEventListener("auth_revoked", () => {
+        closed = true;
+        cleanup();
+        onStatus?.("err", "인증 만료");
+        onAuthError?.("토큰이 변경되거나 폐기되었습니다. 다시 인증해 주세요.");
+      });
       es.onerror = () => {
+        consecutiveErrors += 1;
         onStatus?.("warn", "재연결");
         if (es) {
           es.close();
           es = null;
         }
-        if (!closed && document.visibilityState === "visible" && !retryTimer) {
-          const delay = retryDelaysMs[Math.min(retryIndex, retryDelaysMs.length - 1)];
-          retryIndex = Math.min(retryIndex + 1, retryDelaysMs.length - 1);
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            open();
-          }, delay);
+        if (consecutiveErrors >= 2 && !authProbeInFlight && !closed) {
+          authProbeInFlight = true;
+          void apiFetch("/api/auth/whoami")
+            .then(() => {
+              authProbeInFlight = false;
+              scheduleReconnect();
+            })
+            .catch((err) => {
+              authProbeInFlight = false;
+              if (err?.status === 401 || err?.status === 403) {
+                closed = true;
+                cleanup();
+                onStatus?.("err", "인증 만료");
+                onAuthError?.("세션 인증이 만료되었습니다. 다시 로그인해 주세요.");
+                return;
+              }
+              scheduleReconnect();
+            });
+          return;
         }
+        scheduleReconnect();
       };
       const eventTypes = Array.from(
         new Set([

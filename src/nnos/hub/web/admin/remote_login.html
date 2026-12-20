@@ -141,9 +141,22 @@
     const qs = new URLSearchParams(location.search);
     const urlToken = (qs.get("token") || "").trim();
     if (urlToken) {
-      try { localStorage.setItem("nnos_hub_token", urlToken); } catch {}
+      try {
+        localStorage.setItem("nnos_token_admin", urlToken);
+        localStorage.setItem("nnos_hub_token", urlToken);
+      } catch {}
+      try {
+        qs.delete("token");
+        const cleanQs = qs.toString();
+        history.replaceState({}, "", location.pathname + (cleanQs ? "?" + cleanQs : "") + location.hash);
+      } catch {}
     }
-    const token = urlToken || localStorage.getItem("nnos_hub_token") || "";
+    const token =
+      urlToken ||
+      localStorage.getItem("nnos_token_admin") ||
+      localStorage.getItem("nnos_mobile_api_token") ||
+      localStorage.getItem("nnos_hub_token") ||
+      "";
     let sessionId = (qs.get("session_id") || "").trim();
     let viewport = { width: 1280, height: 800 };
     let pollTimer = null;

@@ -30,10 +30,17 @@ def list_tokens(request: Request, include_revoked: bool = False) -> dict[str, An
     }
 
 
+def _publish_token_event(request: Request, event_type: str, token_id: str) -> None:
+    bus = getattr(request.app.state, "event_bus", None)
+    if bus is not None and hasattr(bus, "publish"):
+        bus.publish(event_type, "system", {"token_id": token_id})
+
+
 @router.post("/api/hub/tokens", dependencies=[Depends(verify_admin_token)])
 def create_sub_token(body: CreateTokenRequest, request: Request) -> dict[str, Any]:
     reg = request.app.state.token_registry
     created = reg.create_token(label=body.label, role=body.role, store_scope=body.store_scope)
+    _publish_token_event(request, "hub_token_created", str(created.get("token_id") or ""))
     return {"ok": True, "token": created}
 
 
@@ -58,6 +65,7 @@ def rotate_sub_token(token_id: str, request: Request) -> dict[str, Any]:
         updated = reg.rotate_sub_token(token_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _publish_token_event(request, "hub_token_rotated", token_id)
     return {"ok": True, "token": updated}
 
 
@@ -68,6 +76,7 @@ def revoke_sub_token(token_id: str, request: Request) -> dict[str, Any]:
         revoked = reg.revoke_token(token_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _publish_token_event(request, "hub_token_revoked", token_id)
     return {"ok": True, "token": revoked}
 
 
