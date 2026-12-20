@@ -314,6 +314,10 @@ async function bootstrap(gatePromise = null) {
           invalidateStoreAndRefresh(data?.store_id, 150);
         } else if (evt === "sku_synced" || evt === "media_synced" || evt === "live_ops_refreshed") {
           scheduleLiveOpsRefresh(350);
+        } else if (evt === "band_overview_refreshed") {
+          if (state.activeTab === "band") {
+            invalidateStoreAndRefresh(data?.store_id, 150);
+          }
         } else if (evt === "damine_unconfirmed_winner_alert") {
           const p = data.payload || {};
           showToast(toastHost, p.message || "다미네 미확인 낙찰자 확인이 필요합니다.", {

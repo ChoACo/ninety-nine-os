@@ -2505,7 +2505,12 @@ class HeadlessHubDaemon:
             captured_at=kst_now(),
             limit_per_bucket=limit,
         )
-        snapshot["accounts"] = self._probe_band_accounts(runtime, store_id=store_id)
+        accounts = self._probe_band_accounts(runtime, store_id=store_id)
+        if any(str(acc.get("status") or "") == "warming" for acc in accounts):
+            accounts = self._probe_band_accounts_uncached(runtime)
+            with self._lock:
+                self._band_probe_cache[store_id] = (time.monotonic(), list(accounts))
+        snapshot["accounts"] = accounts
         snapshot["scan_job"] = self.get_band_scan_status(store_id)
         from nnos.ledger.store_snapshot import read_store_snapshot
 

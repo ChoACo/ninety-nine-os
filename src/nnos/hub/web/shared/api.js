@@ -178,6 +178,7 @@ export function createHubClient(surface = "admin") {
           "rotation_start_price_updated",
           "cache_warmed",
           "live_ops_refreshed",
+          "band_overview_refreshed",
           "band_scan_progress",
           "band_scan_finished",
           "rotation_publish_progress",

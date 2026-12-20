@@ -420,6 +420,7 @@ def maybe_run_damine_comment_permission(daemon: Any) -> bool:
                 prev_date = (
                     str(prev_cp.last_planned_for_date or "") if prev_cp is not None else ""
                 )
+                finished_now = kst_now().isoformat(timespec="seconds")
                 cp_repo.upsert_checkpoint(
                     checkpoint_key,
                     status=(
@@ -429,9 +430,7 @@ def maybe_run_damine_comment_permission(daemon: Any) -> bool:
                     ),
                     last_planned_for_date=now.date().isoformat() if succeeded else prev_date,
                     last_started_at=now.isoformat(timespec="seconds"),
-                    last_succeeded_at=(
-                        now.isoformat(timespec="seconds") if succeeded else None
-                    ),
+                    last_succeeded_at=(finished_now if succeeded else None),
                     detail=detail,
                 )
             except Exception:

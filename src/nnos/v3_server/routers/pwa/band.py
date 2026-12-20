@@ -22,7 +22,7 @@ router = APIRouter()
 def pwa_band_overview(
     store_id: str,
     request: Request,
-    limit: int = Query(default=200, ge=1, le=1000),
+    limit: int = Query(default=500, ge=1, le=1000),
     refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
     d = require_daemon(request)
@@ -79,7 +79,7 @@ def pwa_band_scan_start(
     eff_mode = str((body or {}).get("mode") or mode or "incremental")
     eff_days = max(1, min(30, int((body or {}).get("days") or days or 3)))
     res = dict(call_daemon(d.start_band_scan, store_id, mode=eff_mode, days=eff_days))
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -99,7 +99,7 @@ def pwa_band_permission(
             target_label=str(body.get("target_label") or ""),
         )
     )
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -142,7 +142,7 @@ def pwa_winner_review_resolve(
             dry_run=bool(body.get("dry_run", False)),
         )
     )
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -171,7 +171,7 @@ def pwa_winner_auto_close(
             **kwargs,
         )
     )
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -187,7 +187,7 @@ def pwa_winner_batch(
     d = require_daemon(request)
     rows = list(body.get("rows") or [])
     res = dict(call_daemon(d.post_damine_winner_mentions_batch, store_id, rows=rows))
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 

@@ -8,6 +8,7 @@ import sqlite3
 from datetime import datetime, time, timedelta
 from typing import Any
 
+from nnos.domain.band_nickname import extract_winner_nickname
 from nnos.domain.damine_lockout import is_damine_lockout_window_kst
 from nnos.domain.entities import kst_now, kst_now_iso
 from nnos.ledger.mobile_pickup_repo import (
@@ -19,7 +20,6 @@ from nnos.ledger.mobile_pickup_repo import (
     _split_band_paths,
     is_non_product_band_notice,
 )
-from nnos.services.band_settlement_service import extract_winner_nickname
 
 _NOISE_NICKNAME_TOKENS = frozenset(
     {
@@ -217,6 +217,7 @@ def _safe_json_dict(raw: Any) -> dict[str, Any]:
 
 def _extract_scheduled_at(payload: dict[str, Any], fallback_a: str, fallback_b: str) -> str:
     for key in (
+        "scheduled_for_kst",
         "scheduled_at",
         "scheduled_kst",
         "publish_at",
@@ -246,9 +247,9 @@ def _read_damine_closing_status(
             window_label = "21:00 마감 락아웃 보호 중"
         else:
             window_label = "22:00 비상 재오픈 락아웃 보호 중"
-    elif now_t < time(20, 57, 30):
+    elif now_t < time(20, 55, 0):
         window_label = "21:00 마감 대기 중"
-    elif now_t < time(21, 57, 30):
+    elif now_t < time(21, 55, 0):
         window_label = "21:00 마감 완료 · 21:05 멘션/재오픈 구간"
     else:
         window_label = "오늘 마감·정산 완료 구간"
@@ -268,6 +269,13 @@ def _read_damine_closing_status(
             """
         ).fetchall()
         for row in rows:
+            raw_detail = _safe_json_dict(row["detail_json"])
+            if "details" in raw_detail and isinstance(raw_detail["details"], list):
+                raw_detail = {
+                    k: v
+                    for k, v in raw_detail.items()
+                    if k not in {"details", "uploader_summaries"}
+                }
             checkpoints.append(
                 {
                     "task_key": str(row["task_key"] or ""),
@@ -276,7 +284,7 @@ def _read_damine_closing_status(
                     "last_started_at": str(row["last_started_at"] or ""),
                     "last_succeeded_at": str(row["last_succeeded_at"] or ""),
                     "updated_at": str(row["updated_at"] or ""),
-                    "detail": _safe_json_dict(row["detail_json"]),
+                    "detail": raw_detail,
                 }
             )
     except sqlite3.OperationalError:
@@ -304,7 +312,7 @@ def read_band_monitor_snapshot(
 ) -> dict[str, Any]:
     """Return active Band posts, reserved queue, recent confirmed sales, and Damine 9pm status."""
     now = captured_at or kst_now()
-    limit = max(1, min(120, int(limit_per_bucket)))
+    limit = max(1, min(500, int(limit_per_bucket)))
     sold_start = (now.date() - timedelta(days=13)).isoformat()
 
     with db.read_connection() as conn:
