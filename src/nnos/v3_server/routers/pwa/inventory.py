@@ -51,18 +51,30 @@ def pwa_inventory(
     state: str = Query(default="ALL"),
     channel: str = Query(default="ALL"),
     limit: int = Query(default=1000, ge=1, le=1000),
+    include_photos: bool = Query(default=False),
 ) -> dict[str, Any]:
     d = require_daemon(request)
-    return dict(
-        call_daemon(
-            d.get_inventory_catalog,
-            store_id,
-            query=q,
-            state=state,
-            channel=channel,
-            limit=limit,
+
+    def _load() -> dict[str, Any]:
+        return dict(
+            call_daemon(
+                d.get_inventory_catalog,
+                store_id,
+                query=q,
+                state=state,
+                channel=channel,
+                limit=limit,
+                include_photos=include_photos,
+            )
         )
+
+    if request.app.state.settings.env == "test" or q.strip():
+        return _load()
+    cache_key = (
+        f"inventory:{store_id}:{state.upper()}:{channel.upper()}"
+        f":{limit}:{int(include_photos)}"
     )
+    return get_hub_cache().get_or_set_swr(cache_key, 5.0, 120.0, _load)
 
 
 @router.patch("/api/stores/{store_id}/skus/{sku_id}", dependencies=[Depends(verify_admin_token)])
@@ -76,6 +88,8 @@ def pwa_edit_sku(
     body: SkuEditRequest,
     request: Request,
 ) -> dict[str, Any]:
+    import json
+    import uuid
     from datetime import datetime, timedelta, timezone
 
     db_registry = request.app.state.db_registry
@@ -109,10 +123,9 @@ def pwa_edit_sku(
     params.extend([now_iso, sku_id])
 
     def _apply(conn: Any) -> dict[str, Any]:
-        import json
-
         cur_row = conn.execute(
-            "SELECT attributes_json FROM skus WHERE sku_id = ?;",
+            "SELECT state, title, brand, size, base_list_price_krw, "
+            "sourcing_cost_krw, attributes_json FROM skus WHERE sku_id = ?;",
             (sku_id,),
         ).fetchone()
         if cur_row is None:
@@ -123,17 +136,41 @@ def pwa_edit_sku(
                 attrs = {}
         except Exception:
             attrs = {}
-        dirty_fields = list(attrs.get("bunjang_dirty_fields") or [])
-        for field_flag, val in (
-            ("title", body.title),
-            ("brand", body.brand),
-            ("size", body.size),
-            ("price", body.base_list_price_krw),
-        ):
-            if val is not None and field_flag not in dirty_fields:
-                dirty_fields.append(field_flag)
-        attrs["bunjang_sync_dirty"] = True
-        attrs["bunjang_dirty_fields"] = dirty_fields
+
+        cur_state = str(cur_row["state"] or "").upper()
+        changed_fields: dict[str, dict[str, Any]] = {}
+        dirty_candidates: list[str] = []
+        checks = (
+            ("title", "title", body.title.strip() if body.title is not None else None),
+            ("brand", "brand", body.brand.strip() if body.brand is not None else None),
+            ("size", "size", (body.size.strip() or "Free") if body.size is not None else None),
+            (
+                "price",
+                "base_list_price_krw",
+                int(body.base_list_price_krw) if body.base_list_price_krw is not None else None,
+            ),
+            (
+                "sourcing_cost_krw",
+                "sourcing_cost_krw",
+                int(body.sourcing_cost_krw) if body.sourcing_cost_krw is not None else None,
+            ),
+        )
+        for flag_name, col_name, new_val in checks:
+            if new_val is None:
+                continue
+            old_val = cur_row[col_name]
+            if old_val != new_val:
+                changed_fields[col_name] = {"from": old_val, "to": new_val}
+                if flag_name in {"title", "brand", "size", "price"}:
+                    dirty_candidates.append(flag_name)
+
+        if cur_state not in {"SOLD", "LIQUIDATED"} and dirty_candidates:
+            dirty_fields = list(attrs.get("bunjang_dirty_fields") or [])
+            for field_flag in dirty_candidates:
+                if field_flag not in dirty_fields:
+                    dirty_fields.append(field_flag)
+            attrs["bunjang_sync_dirty"] = True
+            attrs["bunjang_dirty_fields"] = dirty_fields
 
         cur = conn.execute(
             f"UPDATE skus SET {', '.join(updates)}, attributes_json = ? WHERE sku_id = ?;",
@@ -141,6 +178,26 @@ def pwa_edit_sku(
         )
         if int(cur.rowcount or 0) == 0:
             raise KeyError(f"SKU not found: {sku_id}")
+
+        if cur_state:
+            conn.execute(
+                """
+                INSERT INTO sku_events (
+                    event_id, sku_id, from_state, to_state,
+                    event_type, actor, correlation_id, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, 'SKU_EDITED', 'admin_pwa', ?, ?, ?);
+                """,
+                (
+                    f"evt_{uuid.uuid4().hex[:16]}",
+                    sku_id,
+                    cur_state,
+                    cur_state,
+                    f"edit_{uuid.uuid4().hex[:12]}",
+                    json.dumps({"changed": changed_fields}, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+
         row = conn.execute(
             "SELECT sku_id, sku_code, title, brand, size, base_list_price_krw, "
             "sourcing_cost_krw, state, updated_at FROM skus WHERE sku_id = ?;",
@@ -167,11 +224,12 @@ def pwa_edit_sku(
             pass
 
     get_hub_cache().invalidate_store(store_id, hard=True)
-    bus = getattr(request.app.state, "event_bus", None)
-    if bus is not None and hasattr(bus, "publish"):
-        bus.publish(
-            "ledger_changed",
-            store_id,
-            {"store_id": store_id, "action": "sku_edited", "sku_id": sku_id},
-        )
+    app_bus = getattr(request.app.state, "event_bus", None)
+    daemon_bus = getattr(daemon, "_event_bus", None) if daemon is not None else None
+    payload = {"store_id": store_id, "action": "sku_edited", "sku_id": sku_id}
+    for bus in (daemon_bus, app_bus):
+        if bus is not None and hasattr(bus, "publish"):
+            bus.publish("ledger_changed", store_id, payload)
+            if bus is daemon_bus and app_bus is daemon_bus:
+                break
     return {"ok": True, "store_id": store_id, "sku": updated}

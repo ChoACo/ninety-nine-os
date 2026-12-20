@@ -900,6 +900,7 @@ class HeadlessHubDaemon:
         sold_price_krw = effective_price
         channel_code = norm_ch.lower()
         hide_summary: dict[str, Any] = {}
+        bunjang_hide_failed = False
         if hide_bunjang and str(channel_code).lower() != "bunjang":
             hide_fn = getattr(runtime, "hide_bunjang_skus", None)
             if callable(hide_fn):
@@ -907,14 +908,18 @@ class HeadlessHubDaemon:
                     raw_hide = hide_fn([sku_id])
                     if isinstance(raw_hide, dict):
                         hide_summary = dict(raw_hide)
+                        if hide_summary.get("error") or hide_summary.get("ok") is False:
+                            bunjang_hide_failed = True
                 except Exception as exc:
                     hide_summary = {"error": str(exc)}
+                    bunjang_hide_failed = True
 
         payload = {
             "sku_id": sku_id,
             "sold_price_krw": sold_price_krw,
             "channel_code": channel_code,
             "bunjang_hide": hide_summary,
+            "bunjang_hide_failed": bunjang_hide_failed,
             "recorded": bool(result is not None),
         }
         self._event_bus.publish("sale_confirmed", store_id, payload)
@@ -930,6 +935,7 @@ class HeadlessHubDaemon:
         state: str = "ALL",
         channel: str = "ALL",
         limit: int = 120,
+        include_photos: bool = True,
     ) -> dict[str, Any]:
         """Return Server-PC authoritative unified inventory list for 24/7 Web management."""
         with self._lock:
@@ -941,7 +947,7 @@ class HeadlessHubDaemon:
         ch = str(channel or "ALL").strip().upper()
         if ch not in {"ALL", "BOTH", "BUNJANG_ONLY", "BAND_ONLY", "UNLISTED"}:
             ch = "ALL"
-        cap = max(1, min(int(limit or 120), 300))
+        cap = max(1, min(int(limit or 120), 1000))
 
         where_clauses = ["s.state != 'LIQUIDATED'"]
         params: list[Any] = []
@@ -1030,8 +1036,8 @@ class HeadlessHubDaemon:
                 f"""
                 WITH scoped_items AS (
                     SELECT s.sku_id, s.sku_code, s.title, s.brand, s.size, s.category,
-                           s.state, s.base_list_price_krw, s.final_sold_price,
-                           s.sold_channel, s.sold_at, s.updated_at,
+                           s.state, s.base_list_price_krw, s.sourcing_cost_krw,
+                           s.final_sold_price, s.sold_channel, s.sold_at, s.updated_at,
                            s.attributes_json,
                            {has_bunjang_sql_expr} AS has_bunjang,
                            {has_band_sql_expr} AS has_band,
@@ -1150,9 +1156,16 @@ class HeadlessHubDaemon:
                     }
                     for idx in range(effective_photo_count)
                 ]
-                if has_photo and sid_val
+                if include_photos and has_photo and sid_val
                 else []
             )
+            try:
+                attrs_dict = json.loads(str(r["attributes_json"] or "{}"))
+                if not isinstance(attrs_dict, dict):
+                    attrs_dict = {}
+            except Exception:
+                attrs_dict = {}
+            bunjang_sync_dirty = bool(attrs_dict.get("bunjang_sync_dirty"))
             band_url = str(r["band_listing_url"] or r["band_link_url"] or "")
             band_exp = int(r["band_exposure_count"] or 0)
             is_terminal = str(r["state"] or "").upper() in {"SOLD", "LIQUIDATED"}
@@ -1169,6 +1182,7 @@ class HeadlessHubDaemon:
                     "category": str(r["category"] or ""),
                     "state": str(r["state"] or ""),
                     "price_krw": int(r["base_list_price_krw"] or 0),
+                    "sourcing_cost_krw": int(r["sourcing_cost_krw"] or 0),
                     "sold_price_krw": int(r["final_sold_price"] or 0),
                     "sold_channel": str(r["sold_channel"] or "").lower(),
                     "sold_at": str(r["sold_at"] or ""),
@@ -1176,10 +1190,11 @@ class HeadlessHubDaemon:
                     "bunjang_active": bool(r["bunjang_active"]),
                     "bunjang_pid": str(r["bunjang_pid"] or ""),
                     "bunjang_hidden": bool(r["bunjang_hidden"]),
+                    "bunjang_sync_dirty": bunjang_sync_dirty,
                     "band_active": band_active,
                     "band_post_url": band_url,
                     "band_exposure_count": band_exp,
-                    "photo_count": len(photos),
+                    "photo_count": effective_photo_count if has_photo and sid_val else 0,
                     "photos": photos,
                     "thumbnail_url": (
                         f"/api/stores/{store_id}/media/sku/{sid_val}/0?thumb=1"
