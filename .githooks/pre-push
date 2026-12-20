@@ -1,0 +1,23 @@
+#!/bin/sh
+# Ninety-Nine OS Server Freeze Lock (pre-push)
+# Runs lock guardrails + 21:00 closing + single-brain coherence tests before allowing push.
+
+PY_BIN="./.venv-hub/Scripts/python.exe"
+if [ ! -x "$PY_BIN" ]; then
+  echo "[SERVER FREEZE LOCK] .venv-hub python not found; skipping pytest pre-push check."
+  exit 0
+fi
+
+echo "[SERVER FREEZE LOCK] Running pre-push 0-priority guardrails..."
+TMP_DIR=".pytest_tmp_prepush"
+"$PY_BIN" -m pytest -o addopts="" --basetemp="$TMP_DIR" \
+  tests/v3_server/test_server_lock_guardrails.py \
+  tests/v3_server/test_closing_2100_priority_and_tie_rules.py \
+  tests/v3_server/test_single_brain_coherence.py -q
+RC=$?
+rm -rf "$TMP_DIR" 2>/dev/null || true
+if [ $RC -ne 0 ]; then
+  echo "[SERVER FREEZE LOCK] 핵심 불변량 테스트 실패로 push가 차단되었습니다."
+  exit $RC
+fi
+exit 0

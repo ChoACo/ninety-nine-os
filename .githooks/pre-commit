@@ -1,0 +1,54 @@
+#!/bin/sh
+# Ninety-Nine OS Server Freeze Lock (pre-commit)
+# Blocks accidental modifications to protected server files unless NNOS_UNLOCK_SERVER=1.
+
+if [ "${NNOS_UNLOCK_SERVER:-0}" = "1" ]; then
+  exit 0
+fi
+
+PY_BIN="./.venv-hub/Scripts/python.exe"
+if [ ! -x "$PY_BIN" ]; then
+  PY_BIN="python"
+fi
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACMRD)"
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+"$PY_BIN" - <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+manifest_path = Path("PROTECTED_SERVER_MANIFEST.json")
+if not manifest_path.is_file():
+    sys.exit(0)
+
+data = json.loads(manifest_path.read_text(encoding="utf-8"))
+protected = set((data.get("protected_files") or {}).keys())
+protected.update({
+    "PROTECTED_SERVER_MANIFEST.json",
+    "tests/v3_server/test_server_lock_guardrails.py",
+    ".githooks/pre-commit",
+    ".githooks/pre-push",
+})
+
+res = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRD"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+staged = [line.strip().replace("\\", "/") for line in res.stdout.splitlines() if line.strip()]
+blocked = [f for f in staged if f in protected]
+if blocked:
+    print("\n[SERVER FREEZE LOCK] 보호된 v3 서버 파일 수정이 차단되었습니다:")
+    for f in blocked:
+        print(f"  - {f}")
+    print("\n의도적인 서버 개편인 경우에만 잠금 해제 후 커밋하세요:")
+    print("  PowerShell: $env:NNOS_UNLOCK_SERVER='1'; git commit ...")
+    print("  Bash:       NNOS_UNLOCK_SERVER=1 git commit ...")
+    sys.exit(1)
+PY

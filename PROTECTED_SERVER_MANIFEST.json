@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "freeze_policy": "FROZEN_SERVER_GUARDRAILS",
+  "unlock_env": "NNOS_UNLOCK_SERVER=1",
+  "shrink_threshold_ratio": 0.85,
+  "protected_files": {
+    "src/nnos/hub/services/closing_service.py": {
+      "baseline_lines": 494,
+      "min_lines": 419,
+      "required_symbols": [
+        "maybe_run_damine_comment_permission",
+        "maybe_run_damine_2105_winner_mentions",
+        "check_damine_unconfirmed_and_maybe_reopen",
+        "is_damine_2105_priority_window",
+        "max_posts_per_account=120"
+      ]
+    },
+    "src/nnos/channels/band/shell_band/band_permission.py": {
+      "baseline_lines": 459,
+      "min_lines": 390,
+      "required_symbols": [
+        "set_band_comment_permission",
+        "_arm_permission_modal",
+        "_wait_until_exact_kst",
+        "_assert_already_set_or_raise",
+        "priority_bypass_global_lock=True"
+      ]
+    },
+    "src/nnos/channels/band/shell_band/band_winner_mention.py": {
+      "baseline_lines": 1513,
+      "min_lines": 1286,
+      "required_symbols": [
+        "resolve_live_damine_winner",
+        "FIRST_COME_FIRST_SERVED",
+        "DAMINE_MAX_POSTS_PER_UPLOADER = 120",
+        "format_winner_mention_comment"
+      ]
+    },
+    "src/nnos/domain/damine_lockout.py": {
+      "baseline_lines": 134,
+      "min_lines": 113,
+      "required_symbols": [
+        "damine_band_comment_plan",
+        "damine_band_lockout_reason",
+        "is_damine_lockout_window_kst",
+        "DAMINE_EMERGENCY_OPEN_TIME"
+      ]
+    },
+    "src/nnos/v3_server/app.py": {
+      "baseline_lines": 245,
+      "min_lines": 208,
+      "required_symbols": [
+        "_CACHE_INVALIDATING_EVENTS",
+        "_start_cache_invalidation_listener",
+        "create_app"
+      ]
+    },
+    "src/nnos/v3_server/daemon_bridge.py": {
+      "baseline_lines": 274,
+      "min_lines": 232,
+      "required_symbols": [
+        "_validate_runtime_database_path",
+        "_spawn_cache_prewarm",
+        "band:{sid}:500"
+      ]
+    },
+    "src/nnos/v3_server/security.py": {
+      "baseline_lines": 290,
+      "min_lines": 246,
+      "required_symbols": [
+        "AuthRateLimiter",
+        "SecurityHeadersMiddleware",
+        "resolve_principal"
+      ]
+    },
+    "src/nnos/hub/auth_tokens.py": {
+      "baseline_lines": 419,
+      "min_lines": 356,
+      "required_symbols": [
+        "HubTokenRegistry",
+        "AuthPrincipal",
+        "PICKUP_SAFE_EVENT_TYPES"
+      ]
+    },
+    "src/nnos/v3_server/routers/events.py": {
+      "baseline_lines": 133,
+      "min_lines": 113,
+      "required_symbols": [
+        "_TOKEN_LIFECYCLE_EVENTS",
+        "auth_revoked",
+        "sse_events"
+      ]
+    },
+    "src/nnos/v3_server/cache.py": {
+      "baseline_lines": 220,
+      "min_lines": 187,
+      "required_symbols": [
+        "TtlCache",
+        "invalidate_store",
+        "get_hub_cache"
+      ]
+    },
+    "src/nnos/ledger/mobile_rotation_repo.py": {
+      "baseline_lines": 852,
+      "min_lines": 724,
+      "required_symbols": [
+        "list_bunjang_rotation_candidates",
+        "update_skus_band_start_price",
+        "_append_rotation_price_audit_event"
+      ]
+    },
+    "src/nnos/ledger/mobile_pickup_repo.py": {
+      "baseline_lines": 1505,
+      "min_lines": 1279,
+      "required_symbols": [
+        "_scan_band_backup_dir",
+        "list_sold_pickup_items",
+        "from nnos.domain.band_nickname import extract_winner_nickname"
+      ]
+    },
+    "src/nnos/ledger/mobile_band_repo.py": {
+      "baseline_lines": 799,
+      "min_lines": 679,
+      "required_symbols": [
+        "read_band_monitor_snapshot",
+        "from nnos.domain.band_nickname import extract_winner_nickname"
+      ]
+    },
+    "src/nnos/ledger/mission_control_repo.py": {
+      "baseline_lines": 943,
+      "min_lines": 801,
+      "required_symbols": [
+        "MissionControlReadRepository",
+        "BusinessKpiSnapshot",
+        "InventorySnapshot"
+      ]
+    },
+    "src/nnos/hub/web/shared/api.js": {
+      "baseline_lines": 487,
+      "min_lines": 413,
+      "required_symbols": [
+        "localStorage.removeItem(LEGACY_TOKEN_KEY)",
+        "onAuthError",
+        "auth_revoked"
+      ]
+    },
+    "src/nnos/hub/web/admin/app.js": {
+      "baseline_lines": 457,
+      "min_lines": 388,
+      "required_symbols": [
+        "handleSessionExpired",
+        "adminLogoutBtn",
+        "hub_token_revoked"
+      ]
+    },
+    "src/nnos/hub/web/admin/tabs/rotation.js": {
+      "baseline_lines": 850,
+      "min_lines": 722,
+      "required_symbols": [
+        "include_photos=false",
+        "/media/sku/",
+        "rotResultsHost"
+      ]
+    },
+    "src/nnos/hub/web/pickup/app.js": {
+      "baseline_lines": 304,
+      "min_lines": 258,
+      "required_symbols": [
+        "nnos_handoff_store",
+        "teardownConsolidatedSession",
+        "onAuthError:"
+      ]
+    }
+  }
+}
