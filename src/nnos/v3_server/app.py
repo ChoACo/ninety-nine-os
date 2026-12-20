@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from nnos.hub.auth_tokens import HubTokenRegistry
 from nnos.hub.event_bus import HubEventBus
 from nnos.hub.web_push import HubWebPushManager
 from nnos.v3_server import __version__
+from nnos.v3_server.cache import get_hub_cache
 from nnos.v3_server.config import ServerSettings
 from nnos.v3_server.daemon_bridge import DaemonBridge
 from nnos.v3_server.db import DatabaseRegistry
@@ -43,6 +45,61 @@ from nnos.v3_server.system_guard import (
     ensure_windows_autologon_and_daily_reboot,
     inspect_windows_boot_config,
 )
+
+_CACHE_INVALIDATING_EVENTS: frozenset[str] = frozenset(
+    {
+        "ledger_changed",
+        "pickup_updated",
+        "sale_confirmed",
+        "band_sold_detected",
+        "bunjang_sold_detected",
+        "band_posts_synced",
+        "band_updated",
+        "rotation_start_price_updated",
+        "rotation_publish_finished",
+        "band_rotation_finished",
+        "bunjang_sync_finished",
+        "clockwork_finished",
+        "clockwork_state_changed",
+        "damine_winner_mention_finished",
+        "damine_comment_permission",
+        "closing_result",
+        "exception_resolved",
+        "sku_synced",
+        "sku_ingested",
+        "media_synced",
+    }
+)
+
+
+def _start_cache_invalidation_listener(
+    event_bus: HubEventBus,
+    stop_event: threading.Event,
+) -> threading.Thread:
+    """Keep TtlCache synchronized with every daemon/clockwork/router mutation event."""
+
+    def _run() -> None:
+        cache = get_hub_cache()
+        with event_bus.subscribe() as q:
+            while not stop_event.is_set():
+                try:
+                    ev = q.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if ev.event_type in _CACHE_INVALIDATING_EVENTS:
+                    sid = str(ev.store_id or "").strip()
+                    if sid in {"", "all", "system", "hub"}:
+                        cache.invalidate("", hard=True)
+                    else:
+                        cache.invalidate_store(sid, hard=True)
+
+    t = threading.Thread(
+        target=_run,
+        name="nnos-cache-invalidator",
+        daemon=True,
+    )
+    t.start()
+    return t
 
 
 def _resolve_master_data_dir(settings: ServerSettings) -> Path:
@@ -113,37 +170,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        cache_sync_stop = threading.Event()
+        _start_cache_invalidation_listener(event_bus, cache_sync_stop)
         daemon_bridge.start()
         if hasattr(push_manager, "start_event_listener"):
             push_manager.start_event_listener(event_bus)
         job_queue.start()
         scheduler.start()
-        if resolved.env != "test":
-            def _warm_initial_hub_cache() -> None:
-                try:
-                    from nnos.v3_server.cache import get_hub_cache
-
-                    hc = get_hub_cache()
-                    d = daemon_bridge.daemon
-                    if d is None:
-                        return
-                    for sid in ("ninety_nine", "damine"):
-                        try:
-                            hc.get_or_set_swr(f"mc:{sid}", 30.0, 300.0, lambda s=sid: dict(d.get_mission_control(s)))
-                        except Exception:
-                            pass
-                        try:
-                            hc.get_or_set_swr(f"live:{sid}", 15.0, 300.0, lambda s=sid: dict(d.get_live_ops_status(s)))
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-            threading.Thread(
-                target=_warm_initial_hub_cache,
-                name="nnos-cache-warmup",
-                daemon=True,
-            ).start()
         app.state.system_guard.start()
         if resolved.env != "test":
             try:
@@ -159,6 +192,7 @@ def create_app(
         try:
             yield
         finally:
+            cache_sync_stop.set()
             app.state.system_guard.stop()
             scheduler.stop()
             job_queue.stop()

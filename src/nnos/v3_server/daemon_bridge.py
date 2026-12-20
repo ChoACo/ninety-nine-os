@@ -152,10 +152,10 @@ class DaemonBridge:
                         f"live:{sid}", 5.0, 300.0, lambda s=sid: dict(daemon.get_live_ops_status(s))
                     )
                     cache.get_or_set_swr(
-                        f"band:{sid}:40",
+                        f"band:{sid}:500",
                         10.0,
                         300.0,
-                        lambda s=sid: dict(daemon.get_band_overview(s, limit=40)),
+                        lambda s=sid: dict(daemon.get_band_overview(s, limit=500)),
                     )
                 except Exception as exc:
                     logger.debug("Cache prewarm skipped for %s: %s", sid, exc)

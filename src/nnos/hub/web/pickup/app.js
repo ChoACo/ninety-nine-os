@@ -139,8 +139,21 @@ async function bootstrap(gatePromise = null) {
     renderStoreTabs();
     void loadPickup();
     state.sse?.close();
+    const handlePickupSessionExpired = (msg) => {
+      if (state.sse) {
+        try {
+          state.sse.close();
+        } catch {
+          // Ignore close errors.
+        }
+        state.sse = null;
+      }
+      hud.setStatus("err", "미인증");
+      openAuth(msg);
+    };
     state.sse = client.connectSse({
       onStatus: (lvl, txt) => hud.setStatus(lvl, txt),
+      onAuthError: (msg) => handlePickupSessionExpired(msg),
       onEvent: (evt, data) => {
         if (evt === "damine_unconfirmed_winner_alert") {
           void checkDamineUnconfirmedQueue({ allowPopup: true, force: true });
@@ -236,7 +249,20 @@ document.getElementById("refreshBtn")?.addEventListener("click", () => {
     void checkDamineUnconfirmedQueue({ allowPopup: false, force: true });
   }
 });
-document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 픽업 토큰을 입력하세요."));
+document.getElementById("logoutBtn")?.addEventListener("click", () => {
+  if (!window.confirm("현재 기기에서 픽업 토큰을 로그아웃할까요?")) return;
+  if (state.sse) {
+    try {
+      state.sse.close();
+    } catch {
+      // Ignore close errors.
+    }
+    state.sse = null;
+  }
+  client.setToken("");
+  hud.setStatus("err", "미인증");
+  openAuth("로그아웃되었습니다. 새 픽업 토큰을 입력하세요.");
+});
 authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);

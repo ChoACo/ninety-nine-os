@@ -138,6 +138,7 @@ def pwa_pickup_cancel_sale(
                 reason=body.reason,
             )
         )
+        get_hub_cache().invalidate_store(store_id, hard=True)
     else:
         result = _fallback_cancel_sale_in_db(
             request,

@@ -256,7 +256,7 @@ def ingest_sku(body: SkuIngestPayload, request: Request) -> dict[str, Any]:
     sku_id, action = store_db.run_write(
         lambda conn: _upsert_sku(conn, body, data_dir=store_db.store.data_dir)
     )
-    get_hub_cache().invalidate_store(body.store_id)
+    get_hub_cache().invalidate_store(body.store_id, hard=True)
     event_bus.publish(
         "sku_ingested",
         body.store_id,

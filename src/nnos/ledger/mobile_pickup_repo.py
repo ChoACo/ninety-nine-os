@@ -9,8 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
+from nnos.domain.band_nickname import extract_winner_nickname
 from nnos.domain.entities import kst_now
-from nnos.services.band_settlement_service import extract_winner_nickname
 
 VALID_PICKUP_CHANNELS = frozenset({"all", "band", "bunjang", "karrot"})
 _MARK_CHANNELS = frozenset({"band", "bunjang", "karrot"})
