@@ -3097,12 +3097,23 @@ class HeadlessHubDaemon:
         limit: int = 200,
         search: str = "",
         include_unlisted: bool = True,
+        include_photos: bool = True,
     ) -> dict[str, Any]:
         """Return Band rotation candidates using Legacy OS tiering, sold guards, and pricing."""
         with self._lock:
             runtime = self._runtimes.get(store_id)
         if runtime is None:
             raise KeyError(f"Unknown store_id: {store_id}")
+        pricers = getattr(self, "_band_pricers", None)
+        if pricers is None:
+            pricers = {}
+            self._band_pricers = pricers
+        pricer = pricers.get(store_id)
+        if pricer is None:
+            from nnos.intelligence.band_market_pricer import BandLearnedPricer
+
+            pricer = BandLearnedPricer(runtime.db)
+            pricers[store_id] = pricer
         data = list_bunjang_rotation_candidates(
             runtime.db,
             store_id=store_id,
@@ -3110,6 +3121,8 @@ class HeadlessHubDaemon:
             limit=limit,
             search=search,
             include_unlisted=include_unlisted,
+            include_photos=include_photos,
+            pricer=pricer,
             captured_at=kst_now(),
         )
         data["damine_lockout"] = is_damine_lockout_now(store_id)
@@ -3209,7 +3222,7 @@ class HeadlessHubDaemon:
                     **self._default_rotation_job(store_id),
                     "status": "SKIPPED_LOCKOUT",
                     "requested_count": len(cleaned_ids),
-                    "message": "다미네 21:00/21:30 마감 락아웃 보호 구간입니다.",
+                    "message": "다미네 21:00 마감 / 22:00 비상 열기 락아웃 보호 구간입니다.",
                     "finished_at": kst_now().isoformat(timespec="seconds"),
                 }
                 self._rotation_jobs[store_id] = job

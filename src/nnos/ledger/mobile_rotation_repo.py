@@ -12,10 +12,9 @@ from nnos.domain.band_rotation_planner import (
     inspect_band_listings_for_rotation,
     interleave_rotation_batch,
 )
-from nnos.domain.entities import Sku, kst_now
-from nnos.domain.enums import ChannelCode, GenderTarget, SkuState
-from nnos.intelligence.band_market_pricer import BandLearnedPricer
-from nnos.ledger.listing_repo import ListingRepository
+from nnos.domain.entities import Sku, generate_id, kst_now
+from nnos.domain.enums import GenderTarget, SkuState
+from nnos.ledger.mappers import row_to_listing
 from nnos.ledger.mobile_pickup_repo import _build_sku_photo_entries, _load_sku_media_map
 from nnos.services.band_rotation_queries import (
     load_band_ledger_exposure_history,
@@ -68,7 +67,7 @@ def _suggest_band_price(
     exposure_count: int = 0,
     tier: str = "NON_MAINSTREAM",
     season_status: str = "SHOULDER",
-    learned_pricer: BandLearnedPricer | None = None,
+    learned_pricer: Any | None = None,
     policy: CashflowPolicy | None = None,
     manual_override: bool = False,
 ) -> tuple[int, str]:
@@ -212,6 +211,8 @@ def list_bunjang_rotation_candidates(
     limit: int = 80,
     search: str = "",
     include_unlisted: bool = True,
+    include_photos: bool = True,
+    pricer: Any | None = None,
     captured_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Return Band rotation candidates with Legacy OS tiering, sold guards, and 30+30 slots."""
@@ -273,17 +274,27 @@ def list_bunjang_rotation_candidates(
             str(r["sku_id"]) for r in rows if str(r["sku_id"]) not in sold_ids
         ]
         media_map = _load_sku_media_map(conn, candidate_ids)
+        band_listings_by_sku: dict[str, list[Any]] = {sid: [] for sid in candidate_ids}
+        if candidate_ids:
+            candidate_set = set(candidate_ids)
+            band_rows = conn.execute(
+                """
+                SELECT *
+                FROM channel_listings
+                WHERE LOWER(channel_code) = 'band';
+                """
+            ).fetchall()
+            for br in band_rows:
+                sid = str(br["sku_id"] or "")
+                if sid in candidate_set:
+                    band_listings_by_sku[sid].append(row_to_listing(br))
 
-    listing_repo = ListingRepository(db)
-    band_listings_by_sku: dict[str, list[Any]] = {}
-    for sku_id in candidate_ids:
-        band_listings_by_sku[sku_id] = [
-            lst
-            for lst in listing_repo.list_for_sku(sku_id)
-            if lst.channel_code is ChannelCode.BAND
-        ]
+    if pricer is not None:
+        learned_pricer = pricer
+    else:
+        from nnos.intelligence.band_market_pricer import BandLearnedPricer
 
-    learned_pricer = BandLearnedPricer(db)
+        learned_pricer = BandLearnedPricer(db)
     try:
         learned_pricer.prepare(
             [
@@ -407,7 +418,9 @@ def list_bunjang_rotation_candidates(
             and raw_band_list_price == base_price_val
         )
         manual_override = bool(sku_attrs.get("band_price_manual_override") is True)
-        is_custom_band_price = manual_override and raw_band_list_price >= 1_000 and not is_synced_copy
+        is_custom_band_price = (
+            manual_override and raw_band_list_price >= 1_000 and not is_synced_copy
+        )
 
         sku_obj = Sku(
             sku_id=sku_id,
@@ -449,7 +462,17 @@ def list_bunjang_rotation_candidates(
         combined_reason = f"{eff_status_label} · {price_reason} · {ai_reason}"
 
         sku_photos = media_map.get(sku_id, [])
-        photos = _build_sku_photo_entries(store_id, sku_id, len(sku_photos))
+        photo_count = len(sku_photos)
+        if include_photos:
+            photos = _build_sku_photo_entries(store_id, sku_id, photo_count)
+            thumb_url = photos[0]["thumb_url"] if photos else ""
+        else:
+            photos = []
+            thumb_url = (
+                f"/api/stores/{store_id}/media/{sku_id}/0?size=thumb"
+                if photo_count > 0
+                else ""
+            )
         preferred_slot = (
             "slot2" if str(row["next_account_slot"] or "") == "slot2" else "default"
         )
@@ -489,8 +512,8 @@ def list_bunjang_rotation_candidates(
                 "ai_recommend_score": ai_score,
                 "ai_reason": combined_reason,
                 "reason": combined_reason,
-                "thumbnail_url": photos[0]["thumb_url"] if photos else "",
-                "photo_count": len(photos),
+                "thumbnail_url": thumb_url,
+                "photo_count": photo_count,
                 "photos": photos,
             }
         )
@@ -582,14 +605,20 @@ def list_bunjang_rotation_candidates(
                    COALESCE(s.title, '') AS title,
                    COALESCE(cl.account_id, 'default') AS account_id,
                    COALESCE(cl.listed_price_krw, 0) AS listed_price_krw,
-                   COALESCE(json_extract(cl.channel_payload_json, '$.scheduled_for_kst'), '') AS scheduled_for_kst,
+                   COALESCE(
+                       json_extract(cl.channel_payload_json, '$.scheduled_for_kst'),
+                       ''
+                   ) AS scheduled_for_kst,
                    COALESCE(cl.updated_at, '') AS updated_at
             FROM channel_listings AS cl
             LEFT JOIN skus AS s
               ON s.sku_id = cl.sku_id
             WHERE LOWER(cl.channel_code) = 'band'
               AND cl.listing_status = 'RESERVED'
-            ORDER BY COALESCE(json_extract(cl.channel_payload_json, '$.scheduled_for_kst'), cl.updated_at) ASC;
+            ORDER BY COALESCE(
+                json_extract(cl.channel_payload_json, '$.scheduled_for_kst'),
+                cl.updated_at
+            ) ASC;
             """
         ).fetchall()
         for rlr in res_ledger_rows:
@@ -641,6 +670,33 @@ def list_bunjang_rotation_candidates(
     }
 
 
+def _append_rotation_price_audit_event(
+    conn: Any,
+    *,
+    sku_id: str,
+    state_str: str,
+    ts: str,
+    payload: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO sku_events (
+            event_id, sku_id, from_state, to_state,
+            event_type, actor, correlation_id, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, 'SKU_EDITED', 'admin_rotation', ?, ?, ?);
+        """,
+        (
+            generate_id("evt"),
+            sku_id,
+            state_str,
+            state_str,
+            generate_id("rotprice"),
+            json.dumps(payload, ensure_ascii=False),
+            ts,
+        ),
+    )
+
+
 def update_skus_band_start_price(
     db: Any,
     sku_ids: list[str],
@@ -662,6 +718,7 @@ def update_skus_band_start_price(
             rows = conn.execute(
                 f"""
                 SELECT s.sku_id,
+                       s.state,
                        COALESCE(cl.listed_price_krw, s.base_list_price_krw, 0) AS ref_price
                 FROM skus AS s
                 LEFT JOIN channel_listings AS cl
@@ -682,7 +739,11 @@ def update_skus_band_start_price(
                     """
                     UPDATE skus
                     SET band_list_price_krw = ?,
-                        attributes_json = json_set(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override', json('true')),
+                        attributes_json = json_set(
+                            COALESCE(NULLIF(attributes_json, ''), '{}'),
+                            '$.band_price_manual_override',
+                            json('true')
+                        ),
                         lock_version = lock_version + 1,
                         updated_at = ?
                     WHERE sku_id = ?
@@ -690,16 +751,41 @@ def update_skus_band_start_price(
                     """,
                     (target, ts, str(r["sku_id"])),
                 )
-                updated += int(cur.rowcount or 0)
+                if int(cur.rowcount or 0) > 0:
+                    updated += int(cur.rowcount or 0)
+                    _append_rotation_price_audit_event(
+                        conn,
+                        sku_id=str(r["sku_id"]),
+                        state_str=str(r["state"] or "LISTED"),
+                        ts=ts,
+                        payload={
+                            "field": "band_list_price_krw",
+                            "mode": "discount_pct",
+                            "discount_pct": pct,
+                            "band_list_price_krw": target,
+                        },
+                    )
         return updated
 
     if start_price_krw is None or int(start_price_krw) <= 0:
         with db.write_transaction() as conn:
+            target_rows = conn.execute(
+                f"""
+                SELECT sku_id, state
+                FROM skus
+                WHERE sku_id IN ({placeholders})
+                  AND state NOT IN ('SOLD', 'LIQUIDATED');
+                """,
+                tuple(clean_ids),
+            ).fetchall()
             cur = conn.execute(
                 f"""
                 UPDATE skus
                 SET band_list_price_krw = 0,
-                    attributes_json = json_remove(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override'),
+                    attributes_json = json_remove(
+                        COALESCE(NULLIF(attributes_json, ''), '{{}}'),
+                        '$.band_price_manual_override'
+                    ),
                     lock_version = lock_version + 1,
                     updated_at = ?
                 WHERE sku_id IN ({placeholders})
@@ -707,15 +793,36 @@ def update_skus_band_start_price(
                 """,
                 (ts, *clean_ids),
             )
+            for tr in target_rows:
+                _append_rotation_price_audit_event(
+                    conn,
+                    sku_id=str(tr["sku_id"]),
+                    state_str=str(tr["state"] or "LISTED"),
+                    ts=ts,
+                    payload={"field": "band_list_price_krw", "mode": "reset_ai"},
+                )
             return int(cur.rowcount or 0)
 
     snapped = max(1_000, int(round(int(start_price_krw) / 1_000.0)) * 1_000)
     with db.write_transaction() as conn:
+        target_rows = conn.execute(
+            f"""
+            SELECT sku_id, state
+            FROM skus
+            WHERE sku_id IN ({placeholders})
+              AND state NOT IN ('SOLD', 'LIQUIDATED');
+            """,
+            tuple(clean_ids),
+        ).fetchall()
         cur = conn.execute(
             f"""
             UPDATE skus
             SET band_list_price_krw = ?,
-                attributes_json = json_set(COALESCE(NULLIF(attributes_json, ''), '{{}}'), '$.band_price_manual_override', json('true')),
+                attributes_json = json_set(
+                    COALESCE(NULLIF(attributes_json, ''), '{{}}'),
+                    '$.band_price_manual_override',
+                    json('true')
+                ),
                 lock_version = lock_version + 1,
                 updated_at = ?
             WHERE sku_id IN ({placeholders})
@@ -723,6 +830,18 @@ def update_skus_band_start_price(
             """,
             (snapped, ts, *clean_ids),
         )
+        for tr in target_rows:
+            _append_rotation_price_audit_event(
+                conn,
+                sku_id=str(tr["sku_id"]),
+                state_str=str(tr["state"] or "LISTED"),
+                ts=ts,
+                payload={
+                    "field": "band_list_price_krw",
+                    "mode": "manual",
+                    "band_list_price_krw": snapped,
+                },
+            )
         return int(cur.rowcount or 0)
 
 

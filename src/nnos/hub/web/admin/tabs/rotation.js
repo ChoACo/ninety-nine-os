@@ -8,6 +8,34 @@ import { renderJobCardHtml, updateLiveRotJob, updateMobileNavIndicators } from "
 
 let rotSortBy = "tier";
 let rotIncludeUnlistedBunjang = true;
+let rotRenderedStore = "";
+
+function getRotationPhotoUrls(c) {
+  const existing = photoOrigUrls(c, client);
+  if (Array.isArray(c?.photos) && c.photos.length > 0) return existing;
+  const count = Math.max(0, Number(c?.photo_count || 0));
+  if (count <= 0 || !c?.sku_id) return existing;
+  const sid = encodeURIComponent(state.activeStore);
+  const skuId = encodeURIComponent(c.sku_id);
+  const urls = [];
+  for (let i = 0; i < count; i += 1) {
+    urls.push(client.withTokenUrl(`/api/stores/${sid}/media/${skuId}/${i}?size=orig`));
+  }
+  return urls;
+}
+
+function getMaxSelectableForMode(acctSlots) {
+  const mode = rotScheduleState.accountMode || "both";
+  const defRem = Math.max(0, Number(acctSlots?.default?.remaining ?? 30));
+  const slot2Rem = Math.max(0, Number(acctSlots?.slot2?.remaining ?? 30));
+  if (mode === "default") return Math.min(30, defRem);
+  if (mode === "slot2") return Math.min(30, slot2Rem);
+  return Math.min(60, defRem + slot2Rem);
+}
+
+function kstNowIsoMinute() {
+  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 16).replace("T", " ");
+}
 
 function kstDateOffset(daysOffset = 0) {
   return new Date(Date.now() + (9 * 3600 + daysOffset * 86400) * 1000).toISOString().slice(0, 10);
@@ -154,8 +182,9 @@ export function openStartPriceSheet(skuIds, sampleItem = null) {
 
 export function openRotationDetailSheet(c) {
   if (!c) return;
-  const urls = photoOrigUrls(c, client);
-  const selected = state.rotSelected.has(c.sku_id);
+  const urls = getRotationPhotoUrls(c);
+  const selectable = c.selectable !== false;
+  const selected = selectable && state.rotSelected.has(c.sku_id);
   const galleryHtml = urls.length
     ? `<div class="pickup-gallery-strip">${urls
         .map(
@@ -182,7 +211,7 @@ export function openRotationDetailSheet(c) {
     </div>`,
     footerHtml: `
       <button type="button" id="rotSheetEditPriceBtn" class="btn" style="height:42px;white-space:nowrap;">✏️ 시작가 수정</button>
-      <button type="button" id="rotSheetSelectBtn" class="btn ${selected ? "" : "btn-primary"}" style="flex:1;height:42px;">${selected ? "선택 해제" : "✓ 로테이션 대상에 담기"}</button>
+      <button type="button" id="rotSheetSelectBtn" class="btn ${selected ? "" : "btn-primary"}" style="flex:1;height:42px;" ${selectable ? "" : "disabled"}>${!selectable ? "선택 불가 (쿨다운/보호)" : selected ? "선택 해제" : "✓ 로테이션 대상에 담기"}</button>
     `,
     onMount: ({ bodyEl, footerEl, close }) => {
       bodyEl.querySelectorAll(".sheet-gallery-thumb").forEach((b) => {
@@ -193,6 +222,7 @@ export function openRotationDetailSheet(c) {
         openStartPriceSheet([c.sku_id], c);
       });
       footerEl.querySelector("#rotSheetSelectBtn")?.addEventListener("click", () => {
+        if (!selectable) return;
         if (state.rotSelected.has(c.sku_id)) state.rotSelected.delete(c.sku_id);
         else state.rotSelected.add(c.sku_id);
         close(false);
@@ -204,9 +234,16 @@ export function openRotationDetailSheet(c) {
 
 export async function renderRotationView(signal) {
   const host = document.getElementById("view-rotation");
+  if (rotRenderedStore && rotRenderedStore !== state.activeStore) {
+    state.rotQuery = "";
+    state.rotPriceBand = "all";
+    state.rotSelected.clear();
+  }
+  rotRenderedStore = state.activeStore;
+
   const sid = encodeURIComponent(state.activeStore);
   const data = await client.apiFetchCached(
-    `/api/stores/${sid}/rotation/candidates?limit=1000&sort_by=${encodeURIComponent(rotSortBy)}&search=${encodeURIComponent(state.rotQuery)}&include_unlisted=${rotIncludeUnlistedBunjang ? "true" : "false"}`,
+    `/api/stores/${sid}/rotation/candidates?limit=1000&sort_by=${encodeURIComponent(rotSortBy)}&search=&include_unlisted=${rotIncludeUnlistedBunjang ? "true" : "false"}&include_photos=false`,
     signal ? { signal } : {},
   );
   if (data.publish_job) state.rotPublishJob = data.publish_job;
@@ -219,15 +256,24 @@ export async function renderRotationView(signal) {
   if (!rotScheduleState.date) rotScheduleState.date = todayKst;
 
   const rawItems = data.items || [];
-  const items = rawItems.filter((c) => {
-    if (!rotIncludeUnlistedBunjang && !c.bunjang_pid && !c.bj_pid && !c.bunjang_active) return false;
-    const price = Number(c.current_price_krw || 0);
-    if (state.rotPriceBand === "under15") return price > 0 && price <= 15000;
-    if (state.rotPriceBand === "15to30") return price > 15000 && price <= 30000;
-    if (state.rotPriceBand === "over30") return price > 30000;
-    if (state.rotPriceBand === "over40") return price >= 40000;
-    return true;
-  });
+  const rawItemById = new Map(rawItems.map((it) => [String(it.sku_id), it]));
+  const filterItems = () => {
+    const q = String(state.rotQuery || "").trim().toLowerCase();
+    return rawItems.filter((c) => {
+      if (!rotIncludeUnlistedBunjang && !c.bunjang_pid && !c.bj_pid && !c.bunjang_active) return false;
+      if (q) {
+        const hay = `${c.title || ""} ${c.brand || ""} ${c.size || ""} ${c.sku_code || ""} ${c.sku_id || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      const price = Number(c.current_price_krw || 0);
+      if (state.rotPriceBand === "under15") return price > 0 && price <= 15000;
+      if (state.rotPriceBand === "15to30") return price > 15000 && price <= 30000;
+      if (state.rotPriceBand === "over30") return price > 30000;
+      if (state.rotPriceBand === "over40") return price >= 40000;
+      return true;
+    });
+  };
+  let items = filterItems();
 
   const over40Count = rawItems.filter((c) => Number(c.current_price_krw || 0) >= 40000).length;
   const acctSlots = data.account_slots || {
@@ -239,32 +285,122 @@ export async function renderRotationView(signal) {
     count: reservedLedger.length,
     price_sum_krw: reservedLedger.reduce((acc, r) => acc + Number(r.listed_price_krw || 0), 0),
   };
-  const selectedSum = items
+  const selectedSum = rawItems
     .filter((c) => state.rotSelected.has(c.sku_id))
     .reduce((acc, c) => acc + Number(c.suggested_band_price_krw || 0), 0);
 
-  const rotRows = items.map((c, idx) => {
-    const exp = Number(c.exposure_count || 0);
-    const selectable = c.selectable !== false;
-    const rotState = c.rotation_status_label || (exp > 0 ? `노출 ${exp}회` : "신규 대기");
-    const acctBadge = c.planned_account ? ` · ${c.planned_account}` : "";
-    const priceTag = c.is_custom_band_price
-      ? "✏️ 지정"
-      : Number(c.current_price_krw || 0) >= 40000
-        ? "🤖 감가"
-        : "기본";
-    return {
-      c,
-      idx,
-      selectable,
-      checked: selectable && state.rotSelected.has(c.sku_id),
-      thumb: photoThumbUrl(c, client),
-      exp,
-      priceTag,
-      rotState: `${rotState}${acctBadge}`,
-      reasonText: c.reason || c.ai_reason || "-",
-    };
-  });
+  const buildRotRows = (list) =>
+    list.map((c) => {
+      const exp = Number(c.exposure_count || 0);
+      const selectable = c.selectable !== false;
+      const rotState = c.rotation_status_label || (exp > 0 ? `노출 ${exp}회` : "신규 대기");
+      const acctBadge = c.planned_account ? ` · ${c.planned_account}` : "";
+      const priceTag = c.is_custom_band_price
+        ? "✏️ 지정"
+        : Number(c.current_price_krw || 0) >= 40000
+          ? "🤖 감가"
+          : "기본";
+      return {
+        c,
+        selectable,
+        checked: selectable && state.rotSelected.has(c.sku_id),
+        thumb: photoThumbUrl(c, client),
+        exp,
+        priceTag,
+        rotState: `${rotState}${acctBadge}`,
+        reasonText: c.reason || c.ai_reason || "-",
+      };
+    });
+
+  const renderResultsHtml = (list) => {
+    const rotRows = buildRotRows(list);
+    return `
+    <div class="card rot-table-wrap" style="padding:0;overflow-x:auto;margin-bottom:76px;">
+      <table class="rot-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+        <thead>
+          <tr style="border-bottom:1px solid rgb(var(--theme-line));text-align:left;color:rgb(var(--theme-muted));font-size:11px;">
+            <th style="padding:10px 8px;">선택</th>
+            <th style="padding:10px 8px;">사진</th>
+            <th style="padding:10px 8px;">SKU / 상품 · AI 점수</th>
+            <th style="padding:10px 8px;">브랜드</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:64px;">사이즈</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:92px;">번개 현재가</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:128px;">밴드 시작가 (수정)</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:88px;">로테이션 상태</th>
+            <th style="padding:10px 8px;white-space:nowrap;min-width:56px;">상세</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            rotRows
+              .map(({ c, selectable, checked, thumb, exp, priceTag, rotState, reasonText }) => {
+                const sidAttr = escapeHtml(c.sku_id);
+                return `<tr style="border-bottom:1px solid rgb(var(--theme-line));${selectable ? "" : "opacity:0.55;"}">
+                  <td style="padding:8px;"><input type="checkbox" class="rot-chk" data-sku="${sidAttr}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:17px;height:17px;accent-color:var(--accent-emerald);" /></td>
+                  <td style="padding:8px;">
+                    <button type="button" class="rot-photo-btn" data-sku="${sidAttr}" style="border:none;padding:0;background:none;cursor:pointer;">
+                      ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:8px;" />` : `<div style="width:44px;height:44px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🏷️</div>`}
+                    </button>
+                  </td>
+                  <td class="rot-col-product" style="padding:8px;min-width:190px;cursor:${selectable ? "pointer" : "not-allowed"};" data-sku-label="${sidAttr}">
+                    <div style="font-weight:700;">${escapeHtml(c.title || c.sku_code || "")}</div>
+                    <div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(c.sku_code || c.sku_id)} · AI ${Number(c.ai_recommend_score || 0)}점 · ${Number(c.age_days || 0)}일</div>
+                    <div class="rot-reason-row" style="margin-top:4px;">
+                      <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
+                    </div>
+                  </td>
+                  <td style="padding:8px;white-space:nowrap;">${escapeHtml(c.brand || "-")}</td>
+                  <td class="rot-col-size" style="padding:8px;white-space:nowrap;min-width:64px;">${escapeHtml(c.size || "-")}</td>
+                  <td class="rot-col-price" style="padding:8px;font-family:var(--font-mono);white-space:nowrap;min-width:92px;">${formatKrw(c.current_price_krw)}</td>
+                  <td class="rot-col-band-price" style="padding:8px;white-space:nowrap;min-width:128px;">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span style="font-family:var(--font-mono);font-weight:800;color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</span>
+                      <button type="button" class="btn btn-sm rot-edit-price-btn" data-sku="${sidAttr}" title="시작가 수정" style="padding:2px 6px;font-size:11px;">${priceTag}</button>
+                    </div>
+                  </td>
+                  <td class="rot-col-state" style="padding:8px;white-space:nowrap;min-width:88px;"><span class="chip ${exp > 0 ? "sky" : "ok"}">${escapeHtml(rotState)}</span></td>
+                  <td style="padding:8px;"><button type="button" class="btn btn-sm rot-detail-btn" data-sku="${sidAttr}" style="white-space:nowrap;min-width:56px;">상세</button></td>
+                </tr>`;
+              })
+              .join("") || `<tr><td colspan="9" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</td></tr>`
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <div class="admin-item-grid rot-mobile-list">
+      ${
+        rotRows
+          .map(({ c, selectable, checked, thumb, exp, priceTag, rotState, reasonText }) => {
+            const sidAttr = escapeHtml(c.sku_id);
+            return `<div class="admin-item-card rot-mobile-card ${checked ? "selected" : ""}" data-sku="${sidAttr}" style="${selectable ? "" : "opacity:0.55;"}">
+              <div class="rot-card-top">
+                <input type="checkbox" class="rot-chk" data-sku="${sidAttr}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
+                <button type="button" class="rot-photo-btn rot-card-thumb-btn" data-sku="${sidAttr}">
+                  ${thumb ? `<img class="rot-card-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" />` : `<div class="rot-card-thumb-empty">🏷️</div>`}
+                </button>
+                <div class="rot-card-title-wrap" data-sku-label="${sidAttr}">
+                  <div class="rot-card-title">${escapeHtml(c.title || c.sku_code || "")}</div>
+                  <div class="rot-card-sku">${escapeHtml(c.sku_code || c.sku_id)} · AI ${Number(c.ai_recommend_score || 0)}점 · ${Number(c.age_days || 0)}일</div>
+                </div>
+                <span class="chip ${exp > 0 ? "sky" : "ok"} rot-card-state">${escapeHtml(rotState)}</span>
+              </div>
+              <div class="rot-card-mid">
+                <span>브랜드 <strong>${escapeHtml(c.brand || "-")}</strong></span>
+                <span>사이즈 <strong>${escapeHtml(c.size || "-")}</strong></span>
+                <span>번개 <strong>${formatKrw(c.current_price_krw)}</strong></span>
+                <span>밴드 <strong style="color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</strong> <button type="button" class="btn btn-sm rot-edit-price-btn" data-sku="${sidAttr}" style="padding:1px 6px;font-size:11px;margin-left:4px;">${priceTag}</button></span>
+              </div>
+              <div class="rot-card-bottom">
+                <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
+                <button type="button" class="btn btn-sm rot-detail-btn" data-sku="${sidAttr}" style="white-space:nowrap;min-width:56px;">상세</button>
+              </div>
+            </div>`;
+          })
+          .join("") || `<div style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</div>`
+      }
+    </div>`;
+  };
 
   const hourOptions = Array.from({ length: 24 }, (_, h) => {
     const val = String(h).padStart(2, "0");
@@ -276,10 +412,11 @@ export async function renderRotationView(signal) {
 
   const totalPoolCount = Number(data.total_count ?? rawItems.length);
   const selectablePoolCount = Number(data.tier_counts?.selectable ?? rawItems.filter((c) => c.selectable !== false).length);
+  const initialCap = getMaxSelectableForMode(acctSlots);
 
   host.innerHTML = `
     <div id="rotJobHost">${renderJobCardHtml(state.rotPublishJob, "🚀 밴드 예약 발행 작업")}</div>
-    ${data.damine_lockout ? `<div class="damine-closing-card lockout"><strong>🔒 다미네 21:00/21:30 마감 보호 모드 중 — 예약 발행 일시 차단</strong></div>` : ""}
+    ${data.damine_lockout ? `<div class="damine-closing-card lockout"><strong>🔒 다미네 21:00 마감 / 22:00 비상 열기 보호 모드 중 — 예약 발행 일시 차단</strong></div>` : ""}
 
     <div class="grid-kpi" style="margin-bottom:12px;">
       <div class="kpi-tile"><div class="kpi-label">밴드 대상 풀</div><div class="kpi-val">${totalPoolCount}건</div><div class="kpi-meta">선택가능 ${selectablePoolCount}건 · 기존노출 포함</div></div>
@@ -324,8 +461,8 @@ export async function renderRotationView(signal) {
           <input type="checkbox" id="rotUnlistedChk" ${rotIncludeUnlistedBunjang ? "checked" : ""} />
           <span>번장 미등록 포함</span>
         </label>
-        <button type="button" class="btn btn-primary" id="rotAuto60Btn">🎯 오늘 60벌 자동 편성</button>
-        <button type="button" class="btn" id="rotSelectAllBtn">현재 목록 선택 (${Math.min(60, items.filter((c) => c.selectable !== false).length)})</button>
+        <button type="button" class="btn btn-primary" id="rotAuto60Btn">🎯 오늘 ${initialCap}벌 자동 편성</button>
+        <button type="button" class="btn" id="rotSelectAllBtn">현재 목록 선택 (${Math.min(initialCap, items.filter((c) => c.selectable !== false).length)})</button>
         <button type="button" class="btn" id="rotClearSelBtn">선택 해제 (${state.rotSelected.size})</button>
       </div>
       <div class="filter-chips-row">
@@ -337,89 +474,7 @@ export async function renderRotationView(signal) {
       </div>
     </div>
 
-    <div class="card rot-table-wrap" style="padding:0;overflow-x:auto;margin-bottom:76px;">
-      <table class="rot-table" style="width:100%;border-collapse:collapse;font-size:12px;">
-        <thead>
-          <tr style="border-bottom:1px solid rgb(var(--theme-line));text-align:left;color:rgb(var(--theme-muted));font-size:11px;">
-            <th style="padding:10px 8px;">선택</th>
-            <th style="padding:10px 8px;">사진</th>
-            <th style="padding:10px 8px;">SKU / 상품 · AI 점수</th>
-            <th style="padding:10px 8px;">브랜드</th>
-            <th style="padding:10px 8px;white-space:nowrap;min-width:64px;">사이즈</th>
-            <th style="padding:10px 8px;white-space:nowrap;min-width:92px;">번개 현재가</th>
-            <th style="padding:10px 8px;white-space:nowrap;min-width:128px;">밴드 시작가 (수정)</th>
-            <th style="padding:10px 8px;white-space:nowrap;min-width:88px;">로테이션 상태</th>
-            <th style="padding:10px 8px;white-space:nowrap;min-width:56px;">상세</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${
-            rotRows
-              .map(({ c, idx, selectable, checked, thumb, exp, priceTag, rotState, reasonText }) => {
-                return `<tr style="border-bottom:1px solid rgb(var(--theme-line));${selectable ? "" : "opacity:0.55;"}">
-                  <td style="padding:8px;"><input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:17px;height:17px;accent-color:var(--accent-emerald);" /></td>
-                  <td style="padding:8px;">
-                    <button type="button" class="rot-photo-btn" data-idx="${idx}" style="border:none;padding:0;background:none;cursor:pointer;">
-                      ${thumb ? `<img src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" style="width:44px;height:44px;object-fit:cover;border-radius:8px;" />` : `<div style="width:44px;height:44px;border-radius:8px;background:rgb(var(--theme-surface));display:grid;place-items:center;">🏷️</div>`}
-                    </button>
-                  </td>
-                  <td class="rot-col-product" style="padding:8px;min-width:190px;cursor:pointer;" data-sku-label="${escapeHtml(c.sku_id)}">
-                    <div style="font-weight:700;">${escapeHtml(c.title || c.sku_code || "")}</div>
-                    <div style="font-size:11px;color:rgb(var(--theme-muted));font-family:var(--font-mono);">${escapeHtml(c.sku_code || c.sku_id)} · AI ${Number(c.ai_recommend_score || 0)}점 · ${Number(c.age_days || 0)}일</div>
-                    <div class="rot-reason-row" style="margin-top:4px;">
-                      <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
-                    </div>
-                  </td>
-                  <td style="padding:8px;white-space:nowrap;">${escapeHtml(c.brand || "-")}</td>
-                  <td class="rot-col-size" style="padding:8px;white-space:nowrap;min-width:64px;">${escapeHtml(c.size || "-")}</td>
-                  <td class="rot-col-price" style="padding:8px;font-family:var(--font-mono);white-space:nowrap;min-width:92px;">${formatKrw(c.current_price_krw)}</td>
-                  <td class="rot-col-band-price" style="padding:8px;white-space:nowrap;min-width:128px;">
-                    <div style="display:flex;align-items:center;gap:6px;">
-                      <span style="font-family:var(--font-mono);font-weight:800;color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</span>
-                      <button type="button" class="btn btn-sm rot-edit-price-btn" data-idx="${idx}" title="시작가 수정" style="padding:2px 6px;font-size:11px;">${priceTag}</button>
-                    </div>
-                  </td>
-                  <td class="rot-col-state" style="padding:8px;white-space:nowrap;min-width:88px;"><span class="chip ${exp > 0 ? "sky" : "ok"}">${escapeHtml(rotState)}</span></td>
-                  <td style="padding:8px;"><button type="button" class="btn btn-sm rot-detail-btn" data-idx="${idx}" style="white-space:nowrap;min-width:56px;">상세</button></td>
-                </tr>`;
-              })
-              .join("") || `<tr><td colspan="9" style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</td></tr>`
-          }
-        </tbody>
-      </table>
-    </div>
-
-    <div class="admin-item-grid rot-mobile-list">
-      ${
-        rotRows
-          .map(({ c, idx, selectable, checked, thumb, exp, priceTag, rotState, reasonText }) => {
-            return `<div class="admin-item-card rot-mobile-card ${checked ? "selected" : ""}" data-sku="${escapeHtml(c.sku_id)}" style="${selectable ? "" : "opacity:0.55;"}">
-              <div class="rot-card-top">
-                <input type="checkbox" class="rot-chk" data-sku="${escapeHtml(c.sku_id)}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} style="width:18px;height:18px;flex-shrink:0;accent-color:var(--accent-emerald);" />
-                <button type="button" class="rot-photo-btn rot-card-thumb-btn" data-idx="${idx}">
-                  ${thumb ? `<img class="rot-card-thumb" src="${escapeHtml(thumb)}" referrerpolicy="no-referrer" loading="lazy" />` : `<div class="rot-card-thumb-empty">🏷️</div>`}
-                </button>
-                <div class="rot-card-title-wrap" data-sku-label="${escapeHtml(c.sku_id)}">
-                  <div class="rot-card-title">${escapeHtml(c.title || c.sku_code || "")}</div>
-                  <div class="rot-card-sku">${escapeHtml(c.sku_code || c.sku_id)} · AI ${Number(c.ai_recommend_score || 0)}점 · ${Number(c.age_days || 0)}일</div>
-                </div>
-                <span class="chip ${exp > 0 ? "sky" : "ok"} rot-card-state">${escapeHtml(rotState)}</span>
-              </div>
-              <div class="rot-card-mid">
-                <span>브랜드 <strong>${escapeHtml(c.brand || "-")}</strong></span>
-                <span>사이즈 <strong>${escapeHtml(c.size || "-")}</strong></span>
-                <span>번개 <strong>${formatKrw(c.current_price_krw)}</strong></span>
-                <span>밴드 <strong style="color:var(--accent-emerald);">${formatKrw(c.suggested_band_price_krw)}</strong> <button type="button" class="btn btn-sm rot-edit-price-btn" data-idx="${idx}" style="padding:1px 6px;font-size:11px;margin-left:4px;">${priceTag}</button></span>
-              </div>
-              <div class="rot-card-bottom">
-                <span class="chip rot-reason-chip" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
-                <button type="button" class="btn btn-sm rot-detail-btn" data-idx="${idx}" style="white-space:nowrap;min-width:56px;">상세</button>
-              </div>
-            </div>`;
-          })
-          .join("") || `<div style="padding:24px;text-align:center;color:rgb(var(--theme-muted));">조건에 맞는 로테이션 후보가 없습니다.</div>`
-      }
-    </div>
+    <div id="rotResultsHost">${renderResultsHtml(items)}</div>
 
     <div class="float-bar rot-footer-bar">
       <div id="rotOptionsPanel" class="rot-options-panel" ${rotScheduleState.optionsOpen ? "" : "hidden"}>
@@ -473,7 +528,7 @@ export async function renderRotationView(signal) {
   const syncRotSelUi = () => {
     const count = state.rotSelected.size;
     const batchOverride = Number(rotScheduleState.startPrice || 0);
-    const liveSelectedSum = items
+    const liveSelectedSum = rawItems
       .filter((c) => state.rotSelected.has(c.sku_id))
       .reduce(
         (acc, c) =>
@@ -492,6 +547,14 @@ export async function renderRotationView(signal) {
     if (clr) clr.textContent = `선택 해제 (${count})`;
     const cnt = document.getElementById("rotSelCount");
     if (cnt) cnt.textContent = `선택 ${count}건`;
+    const capNow = getMaxSelectableForMode(acctSlots);
+    const autoBtn = document.getElementById("rotAuto60Btn");
+    if (autoBtn) autoBtn.textContent = `🎯 오늘 ${capNow}벌 자동 편성`;
+    const selAllBtn = document.getElementById("rotSelectAllBtn");
+    if (selAllBtn) {
+      const avail = items.filter((c) => c.selectable !== false).length;
+      selAllBtn.textContent = `현재 목록 선택 (${Math.min(capNow, avail)})`;
+    }
     const preview = document.getElementById("rotTimelinePreview");
     if (preview) {
       if (count > 0) {
@@ -510,6 +573,13 @@ export async function renderRotationView(signal) {
     }
   };
 
+  const resultsHost = document.getElementById("rotResultsHost");
+  const renderResultsOnly = () => {
+    items = filterItems();
+    if (resultsHost) resultsHost.innerHTML = renderResultsHtml(items);
+    syncRotSelUi();
+  };
+
   syncRotSelUi();
 
   const rotOptionsToggleBtn = document.getElementById("rotOptionsToggleBtn");
@@ -526,31 +596,29 @@ export async function renderRotationView(signal) {
     setOptionsOpen(rotOptionsPanel.hidden);
   });
   document.getElementById("rotOptionsCloseBtn")?.addEventListener("click", () => setOptionsOpen(false));
-  host.querySelector(".rot-retry-failed-btn")?.addEventListener("click", async () => {
+
+  host.querySelector("#rotJobHost")?.addEventListener("click", (e) => {
+    const retryBtn = e.target.closest(".rot-retry-failed-btn");
+    if (!retryBtn) return;
     const failedIds = (state.rotPublishJob?.failed || [])
       .map((f) => String(f?.sku_id || "").trim())
-      .filter(Boolean)
+      .filter((id) => {
+        const item = rawItemById.get(id);
+        return Boolean(id) && (!item || item.selectable !== false);
+      })
       .slice(0, 60);
     if (!failedIds.length) return;
     state.rotSelected.clear();
     failedIds.forEach((id) => state.rotSelected.add(id));
-    syncRotSelUi();
+    renderResultsOnly();
     document.getElementById("rotPublishBtn")?.click();
   });
 
   document.getElementById("rotBulkPriceBtn")?.addEventListener("click", () => {
     const ids = Array.from(state.rotSelected);
     if (!ids.length) return;
-    const firstItem = items.find((it) => it.sku_id === ids[0]) || null;
+    const firstItem = rawItemById.get(ids[0]) || items.find((it) => it.sku_id === ids[0]) || null;
     openStartPriceSheet(ids, firstItem);
-  });
-
-  host.querySelectorAll(".rot-edit-price-btn").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const c = items[Number(btn.dataset.idx)];
-      if (c) openStartPriceSheet([c.sku_id], c);
-    });
   });
 
   host.querySelectorAll(".rot-time-preset-btn").forEach((btn) => {
@@ -582,10 +650,11 @@ export async function renderRotationView(signal) {
   });
 
   const syncRotCheckboxes = (sku, checked) => {
-    host.querySelectorAll(".rot-chk").forEach((box) => {
+    if (!resultsHost) return;
+    resultsHost.querySelectorAll(".rot-chk").forEach((box) => {
       if (box.dataset.sku === sku) box.checked = checked;
     });
-    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+    resultsHost.querySelectorAll(".rot-mobile-card").forEach((card) => {
       if (card.dataset.sku === sku) card.classList.toggle("selected", checked);
     });
   };
@@ -596,17 +665,19 @@ export async function renderRotationView(signal) {
     rotSearchEl.addEventListener("input", (e) => {
       state.rotQuery = e.target.value;
       clearTimeout(rotSearchTimer);
-      rotSearchTimer = setTimeout(() => void renderRotationView(), 240);
+      rotSearchTimer = setTimeout(renderResultsOnly, 120);
     });
     rotSearchEl.addEventListener("change", (e) => {
       state.rotQuery = e.target.value;
-      void renderRotationView();
+      clearTimeout(rotSearchTimer);
+      renderResultsOnly();
     });
   }
   host.querySelectorAll("[data-pband]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.rotPriceBand = btn.dataset.pband;
-      void renderRotationView();
+      host.querySelectorAll("[data-pband]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderResultsOnly();
     });
   });
   document.getElementById("rotSortSelect")?.addEventListener("change", (e) => {
@@ -618,77 +689,125 @@ export async function renderRotationView(signal) {
     void renderRotationView();
   });
   document.getElementById("rotAuto60Btn")?.addEventListener("click", () => {
+    const cap = getMaxSelectableForMode(acctSlots);
+    if (cap <= 0) {
+      showToast(toastHost, "선택한 계정의 오늘 예약 슬롯이 모두 찼습니다.", { kind: "error" });
+      return;
+    }
     state.rotSelected.clear();
     const autoBatch = items.filter((c) => c.selectable !== false && c.in_auto_batch);
-    const chosen = (autoBatch.length ? autoBatch : items.filter((c) => c.selectable !== false)).slice(0, 60);
+    const chosen = (autoBatch.length ? autoBatch : items.filter((c) => c.selectable !== false)).slice(0, cap);
     chosen.forEach((c) => state.rotSelected.add(c.sku_id));
-    host.querySelectorAll(".rot-chk").forEach((chk) => {
+    resultsHost?.querySelectorAll(".rot-chk").forEach((chk) => {
       chk.checked = !chk.disabled && state.rotSelected.has(chk.dataset.sku);
     });
-    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+    resultsHost?.querySelectorAll(".rot-mobile-card").forEach((card) => {
       card.classList.toggle("selected", state.rotSelected.has(card.dataset.sku));
     });
     syncRotSelUi();
-    showToast(toastHost, `오늘 ${chosen.length}벌 자동 편성 완료 (계정1·2 교차)`, { kind: "success" });
+    showToast(toastHost, `오늘 ${chosen.length}벌 자동 편성 완료 (슬롯 상한 ${cap}건)`, { kind: "success" });
   });
   document.getElementById("rotSelectAllBtn")?.addEventListener("click", () => {
-    items.filter((c) => c.selectable !== false).slice(0, 60).forEach((c) => state.rotSelected.add(c.sku_id));
-    host.querySelectorAll(".rot-chk").forEach((chk) => {
+    const cap = getMaxSelectableForMode(acctSlots);
+    if (cap <= 0) {
+      showToast(toastHost, "선택한 계정의 오늘 예약 슬롯이 모두 찼습니다.", { kind: "error" });
+      return;
+    }
+    const remainingCap = Math.max(0, cap - state.rotSelected.size);
+    const toAdd = items.filter((c) => c.selectable !== false && !state.rotSelected.has(c.sku_id)).slice(0, remainingCap);
+    toAdd.forEach((c) => state.rotSelected.add(c.sku_id));
+    resultsHost?.querySelectorAll(".rot-chk").forEach((chk) => {
       chk.checked = !chk.disabled && state.rotSelected.has(chk.dataset.sku);
     });
-    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+    resultsHost?.querySelectorAll(".rot-mobile-card").forEach((card) => {
       card.classList.toggle("selected", state.rotSelected.has(card.dataset.sku));
     });
     syncRotSelUi();
+    if (remainingCap === 0 && items.some((c) => c.selectable !== false && !state.rotSelected.has(c.sku_id))) {
+      showToast(toastHost, `최대 선택 가능 수량(${cap}건)에 도달했습니다.`, { kind: "error" });
+    }
   });
   document.getElementById("rotClearSelBtn")?.addEventListener("click", () => {
     state.rotSelected.clear();
-    host.querySelectorAll(".rot-chk").forEach((chk) => {
+    resultsHost?.querySelectorAll(".rot-chk").forEach((chk) => {
       chk.checked = false;
     });
-    host.querySelectorAll(".rot-mobile-card").forEach((card) => {
+    resultsHost?.querySelectorAll(".rot-mobile-card").forEach((card) => {
       card.classList.remove("selected");
     });
     syncRotSelUi();
   });
-  host.querySelectorAll(".rot-chk").forEach((chk) => {
-    chk.addEventListener("change", () => {
-      if (chk.checked) state.rotSelected.add(chk.dataset.sku);
-      else state.rotSelected.delete(chk.dataset.sku);
-      syncRotCheckboxes(chk.dataset.sku, chk.checked);
-      syncRotSelUi();
-    });
-  });
-  host.querySelectorAll("[data-sku-label]").forEach((lbl) => {
-    lbl.addEventListener("click", () => {
-      const sku = lbl.dataset.skuLabel;
-      const nextChecked = !state.rotSelected.has(sku);
-      if (nextChecked) state.rotSelected.add(sku);
+
+  if (resultsHost) {
+    resultsHost.addEventListener("change", (e) => {
+      const chk = e.target.closest(".rot-chk");
+      if (!chk) return;
+      const sku = chk.dataset.sku;
+      const item = rawItemById.get(sku);
+      if (!item || item.selectable === false) {
+        chk.checked = false;
+        return;
+      }
+      if (chk.checked) state.rotSelected.add(sku);
       else state.rotSelected.delete(sku);
-      syncRotCheckboxes(sku, nextChecked);
+      syncRotCheckboxes(sku, chk.checked);
       syncRotSelUi();
     });
-  });
-  host.querySelectorAll(".rot-photo-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const c = items[Number(btn.dataset.idx)];
-      const urls = photoOrigUrls(c, client);
-      if (urls.length) lightbox.open(urls, c?.title || "");
+    resultsHost.addEventListener("click", (e) => {
+      const editBtn = e.target.closest(".rot-edit-price-btn");
+      if (editBtn) {
+        e.stopPropagation();
+        const c = rawItemById.get(editBtn.dataset.sku);
+        if (c) openStartPriceSheet([c.sku_id], c);
+        return;
+      }
+      const photoBtn = e.target.closest(".rot-photo-btn");
+      if (photoBtn) {
+        const c = rawItemById.get(photoBtn.dataset.sku);
+        const urls = getRotationPhotoUrls(c);
+        if (urls.length) lightbox.open(urls, c?.title || "");
+        return;
+      }
+      const detailBtn = e.target.closest(".rot-detail-btn");
+      if (detailBtn) {
+        e.stopPropagation();
+        openRotationDetailSheet(rawItemById.get(detailBtn.dataset.sku));
+        return;
+      }
+      const lbl = e.target.closest("[data-sku-label]");
+      if (lbl) {
+        const sku = lbl.dataset.skuLabel;
+        const item = rawItemById.get(sku);
+        if (!item || item.selectable === false) {
+          showToast(toastHost, "쿨다운/신상보호/예약중 상품은 선택할 수 없습니다.", { kind: "error" });
+          return;
+        }
+        const nextChecked = !state.rotSelected.has(sku);
+        if (nextChecked) state.rotSelected.add(sku);
+        else state.rotSelected.delete(sku);
+        syncRotCheckboxes(sku, nextChecked);
+        syncRotSelUi();
+      }
     });
-  });
-  host.querySelectorAll(".rot-detail-btn").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openRotationDetailSheet(items[Number(btn.dataset.idx)]);
-    });
-  });
+  }
+
   document.getElementById("rotPublishBtn")?.addEventListener("click", async () => {
-    const skuIds = Array.from(state.rotSelected).slice(0, 60);
-    if (!skuIds.length) return;
+    const allSelected = Array.from(state.rotSelected);
+    if (!allSelected.length) return;
+    if (allSelected.length > 60) {
+      showToast(toastHost, `선택 ${allSelected.length}건 중 상위 60건만 예약 발행합니다.`, { kind: "error" });
+    }
+    const skuIds = allSelected.slice(0, 60);
+    bindScheduleSync();
+    const schedStr = `${rotScheduleState.date} ${currentScheduleTimeStr()}`;
+    if (schedStr < kstNowIsoMinute()) {
+      if (!window.confirm(`예약 일시(${schedStr})가 현재 시각 이전입니다. 계속 진행할까요?`)) {
+        return;
+      }
+    }
     const btn = document.getElementById("rotPublishBtn");
     if (btn) btn.disabled = true;
     try {
-      bindScheduleSync();
       const rawPrice = Number(rotScheduleState.startPrice || 0);
       const body = {
         sku_ids: skuIds,
@@ -713,6 +832,8 @@ export async function renderRotationView(signal) {
         if (btn) btn.disabled = false;
         return;
       }
+      client.invalidateCache(`/api/stores/${sid}/rotation/`);
+      client.invalidateCache(`/api/stores/${sid}/band/`);
       hud.setJob(`로테이션 예약 시작 (${skuIds.length}건 · ${body.schedule_date} ${body.start_time})...`);
       showToast(
         toastHost,

@@ -41,19 +41,32 @@ def pwa_rotation_candidates(
     search: str = Query(default=""),
     q: str = Query(default=""),
     include_unlisted: bool = Query(default=True),
+    include_photos: bool = Query(default=True),
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
     d = require_daemon(request)
     eff_search = (search or q).strip()
-    return dict(
-        call_daemon(
-            d.get_rotation_candidates,
-            store_id,
-            sort_by=sort_by,
-            limit=limit,
-            search=eff_search,
-            include_unlisted=include_unlisted,
+
+    def _load() -> dict[str, Any]:
+        return dict(
+            call_daemon(
+                d.get_rotation_candidates,
+                store_id,
+                sort_by=sort_by,
+                limit=limit,
+                search=eff_search,
+                include_unlisted=include_unlisted,
+                include_photos=include_photos,
+            )
         )
+
+    if force or request.app.state.settings.env == "test":
+        return _load()
+    cache_key = (
+        f"rotation:{store_id}:{sort_by}:{limit}:{int(include_unlisted)}"
+        f":{int(include_photos)}:{eff_search}"
     )
+    return get_hub_cache().get_or_set_swr(cache_key, 30.0, 180.0, _load)
 
 
 @router.get(

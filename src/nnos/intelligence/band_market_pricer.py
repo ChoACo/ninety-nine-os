@@ -162,6 +162,8 @@ class BandLearnedPricer:
         self._cache_days = 0
         self._cache_posts: list[BandMarketPost] = []
         self._cache_vectors: dict[str, np.ndarray] = {}
+        self._cache_vector_matrix: np.ndarray | None = None
+        self._cache_vector_dim: int = 0
         self._sku_vectors: dict[str, np.ndarray] = {}
         self._loaded_sku_ids: set[str] = set()
 
@@ -172,6 +174,8 @@ class BandLearnedPricer:
         self._cache_at = None
         self._cache_posts = []
         self._cache_vectors = {}
+        self._cache_vector_matrix = None
+        self._cache_vector_dim = 0
         self._sku_vectors = {}
         self._loaded_sku_ids = set()
 
@@ -190,10 +194,25 @@ class BandLearnedPricer:
                 days, now=now
             )
         }
+        matrix: np.ndarray | None = None
+        dim = 0
+        for vec in vectors.values():
+            if vec is not None and vec.ndim == 1 and vec.size > 0:
+                dim = int(vec.size)
+                break
+        if dim > 0 and posts:
+            mat = np.zeros((len(posts), dim), dtype=np.float32)
+            for idx, post in enumerate(posts):
+                vec = vectors.get(post.post_uid)
+                if vec is not None and vec.size == dim:
+                    mat[idx] = vec
+            matrix = mat
         self._cache_at = now
         self._cache_days = days
         self._cache_posts = posts
         self._cache_vectors = vectors
+        self._cache_vector_matrix = matrix
+        self._cache_vector_dim = dim
         return posts, vectors
 
     def _load_sku_vectors(self, sku_ids: Iterable[str]) -> None:
@@ -268,17 +287,70 @@ class BandLearnedPricer:
             self._load_sku_vectors((sku.sku_id,))
         sku_vector = self._sku_vectors.get(sku.sku_id)
 
+        # Precompute SKU invariants once outside the O(M) posts loop
+        sku_brand = sku.brand
+        sku_category = sku.category
+        sku_gender = getattr(sku.gender_target, "value", sku.gender_target)
+        sku_norm_size = normalize_size(sku.size)
+        sku_text = " ".join(
+            (
+                sku.title,
+                sku.description,
+                sku.condition_grade,
+                str(sku.attributes.get("condition") or ""),
+                str(sku.attributes.get("material") or ""),
+            )
+        )
+        sku_features = set(_band_feature_tags(sku_text))
+        sku_total_weight = (
+            sum(_BAND_FEATURE_WEIGHTS[tag] for tag in sku_features)
+            if sku_features
+            else 0.0
+        )
+
+        visual_scores: np.ndarray | None = None
+        if (
+            sku_vector is not None
+            and self._cache_vector_matrix is not None
+            and sku_vector.size == self._cache_vector_dim
+        ):
+            visual_scores = np.clip(
+                self._cache_vector_matrix @ sku_vector, -1.0, 1.0
+            )
+
         scored: list[tuple[float, BandMarketPost]] = []
-        for post in posts:
-            vector = vectors.get(post.post_uid)
-            visual = 0.0
-            if (
-                vector is not None
-                and sku_vector is not None
-                and vector.size == sku_vector.size
-            ):
-                visual = float(np.clip(np.dot(vector, sku_vector), -1.0, 1.0))
-            similarity = 0.60 * visual + 0.40 * _metadata_score(post, sku)
+        for idx, post in enumerate(posts):
+            if visual_scores is not None:
+                visual = float(visual_scores[idx])
+            else:
+                vector = vectors.get(post.post_uid)
+                visual = 0.0
+                if (
+                    vector is not None
+                    and sku_vector is not None
+                    and vector.size == sku_vector.size
+                ):
+                    visual = float(np.clip(np.dot(vector, sku_vector), -1.0, 1.0))
+
+            brand_m = 1.0 if brands_match(post.brand, sku_brand) else 0.0
+            cat_m = 1.0 if post.category and post.category == sku_category else 0.0
+            gen_m = 1.0 if post.gender_target == sku_gender else 0.0
+            size_m = (
+                1.0
+                if post.size and normalize_size(post.size) == sku_norm_size
+                else 0.0
+            )
+            base_m = 0.40 * brand_m + 0.25 * cat_m + 0.20 * gen_m + 0.15 * size_m
+            if sku_features and sku_total_weight > 0.0:
+                matched_w = sum(
+                    _BAND_FEATURE_WEIGHTS[tag]
+                    for tag in sku_features.intersection(post.feature_tags)
+                )
+                meta_score = 0.85 * base_m + 0.15 * (matched_w / sku_total_weight)
+            else:
+                meta_score = base_m
+
+            similarity = 0.60 * visual + 0.40 * meta_score
             if similarity > 0:
                 scored.append((similarity, post))
         sold_samples = [
