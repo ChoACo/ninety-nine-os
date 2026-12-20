@@ -981,7 +981,17 @@ class BunjangPublishMixin(RuntimeServiceMixin):
                 applied_set = {str(sid) for sid in applied}
                 for prop in opt_repo.list_proposals("APPROVED"):
                     if prop.sku_id in applied_set:
-                        opt_repo.mark_applied(prop.proposal_id)
+                        sku_now = skus.get_sku(prop.sku_id)
+                        baseline = (
+                            {
+                                "views": sku_now.attributes.get("bunjang_views", 0),
+                                "likes": sku_now.attributes.get("bunjang_likes", 0),
+                                "price_krw": sku_now.base_list_price_krw,
+                            }
+                            if sku_now is not None
+                            else None
+                        )
+                        opt_repo.mark_applied(prop.proposal_id, baseline=baseline)
             except Exception:
                 pass
         if applied and not failed:

@@ -65,6 +65,7 @@ _CACHE_INVALIDATING_EVENTS: frozenset[str] = frozenset(
         "damine_comment_permission",
         "closing_result",
         "exception_resolved",
+        "optimization_updated",
         "sku_synced",
         "sku_ingested",
         "media_synced",

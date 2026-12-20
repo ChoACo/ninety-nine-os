@@ -756,12 +756,21 @@ class AutonomousClockworkEngine:
             return "OK", f"7일 경과 번장 자동 삭제 {deleted}건", deleted > 0
 
         if gear_id == "ai_optimization_diagnose":
+            from nnos.intelligence.auto_markdown import run_guardrailed_auto_markdown
             from nnos.intelligence.optimization_advisor import OptimizationAdvisor
 
-            advisor = OptimizationAdvisor(self._db)
+            now_kst = self._now_provider()
+            advisor = OptimizationAdvisor(self._db, now=now_kst)
             proposals = advisor.diagnose()
-            if not proposals:
+            auto_res = run_guardrailed_auto_markdown(
+                self._db, self._runtime, now=now_kst
+            )
+            auto_approved = int(auto_res.get("approved_count") or 0)
+            if auto_approved > 0:
+                self._next_due["bunjang_dirty_push"] = now_kst
+            if not proposals and auto_approved == 0:
                 return "NOOP", "신규 AI 최적화 제안 없음", False
-            return "OK", f"학습 AI 진단 완료 (신규 제안 {len(proposals)}건)", True
+            auto_note = f" · 가드레일 자동인하 {auto_approved}건" if auto_approved > 0 else ""
+            return "OK", f"학습 AI 진단 완료 (신규 제안 {len(proposals)}건{auto_note})", True
 
         return "NOOP", f"알 수 없는 기어: {gear_id}", False

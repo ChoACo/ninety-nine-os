@@ -199,6 +199,43 @@
         "run_all_backups_now",
         "_last_backup_attempt_mono"
       ]
+    },
+    "src/nnos/v3_server/routers/pwa/ai_learning.py": {
+      "baseline_lines": 788,
+      "min_lines": 669,
+      "required_symbols": [
+        "pwa_ai_recommendations",
+        "pwa_ai_list_proposals",
+        "pwa_ai_impact_summary",
+        "pwa_ai_update_auto_markdown"
+      ]
+    },
+    "src/nnos/intelligence/auto_markdown.py": {
+      "baseline_lines": 224,
+      "min_lines": 190,
+      "required_symbols": [
+        "get_auto_markdown_policy",
+        "update_auto_markdown_policy",
+        "run_guardrailed_auto_markdown"
+      ]
+    },
+    "src/nnos/intelligence/optimization_advisor.py": {
+      "baseline_lines": 630,
+      "min_lines": 535,
+      "required_symbols": [
+        "OptimizationAdvisor",
+        "_query_warehouse_price_signal",
+        "_set_price_proposal"
+      ]
+    },
+    "src/nnos/intelligence/pricing_engine_v2.py": {
+      "baseline_lines": 861,
+      "min_lines": 731,
+      "required_symbols": [
+        "calculate_price_v2",
+        "season_status_for_month",
+        "resolve_market_tier"
+      ]
     }
   }
 }

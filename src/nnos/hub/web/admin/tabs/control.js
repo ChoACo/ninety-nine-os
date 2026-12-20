@@ -17,11 +17,21 @@ export async function renderControlView(signal) {
   const reqOpts = signal ? { signal } : {};
   const mcPath = `/api/stores/${sid}/mission-control`;
   const livePath = `/api/stores/${sid}/live-ops`;
-  const [mc, liveOps] = await Promise.all([
+  const aiPropPath = `/api/stores/${sid}/ai/proposals?limit=12`;
+  const aiImpactPath = `/api/stores/${sid}/ai/impact?limit=8`;
+  const [mc, liveOps, aiProps, aiImpact] = await Promise.all([
     client.apiFetchCached(mcPath, reqOpts),
     client.apiFetchCached(livePath, reqOpts).catch((e) => {
       if (e?.name === "AbortError") throw e;
       return client.getCached(livePath, 60000);
+    }),
+    client.apiFetchCached(aiPropPath, reqOpts).catch((e) => {
+      if (e?.name === "AbortError") throw e;
+      return null;
+    }),
+    client.apiFetchCached(aiImpactPath, reqOpts).catch((e) => {
+      if (e?.name === "AbortError") throw e;
+      return null;
     }),
   ]);
   const bj = mc.bunjang || {};
@@ -173,6 +183,69 @@ export async function renderControlView(signal) {
           : `<div style="font-size:12px;color:rgb(var(--theme-muted));">최근 판매 정산 내역이 없습니다.</div>`
       }
     </div>
+    ${(() => {
+      const propCounts = aiProps?.status_counts || {};
+      const pendingCnt = Number(propCounts.PENDING ?? mc.business?.optimization_pending_count ?? 0);
+      const approvedCnt = Number(propCounts.APPROVED ?? 0);
+      const appliedCnt = Number(propCounts.APPLIED ?? aiImpact?.total_applied ?? 0);
+      const propItems = Array.isArray(aiProps?.items) ? aiProps.items : [];
+      const autoPolicy = aiProps?.auto_markdown || {};
+      const autoOn = Boolean(autoPolicy.enabled);
+      const diagKo = {
+        PRICE_RESISTANCE: "가격저항",
+        LOW_EXPOSURE: "노출부족",
+        LOW_CONVERSION: "전환부족",
+        SEASON_READY: "제철도래",
+      };
+      const impactHtml = aiImpact && Number(aiImpact.total_applied || 0) > 0
+        ? `<div style="font-size:11px;color:rgb(var(--theme-muted));margin-bottom:10px;padding:8px 10px;border-radius:10px;border:1px solid rgb(var(--theme-line));background:rgba(255,255,255,0.02);display:flex;gap:12px;flex-wrap:wrap;">
+            <span>📊 <strong>7일 노출 임팩트</strong> (${Number(aiImpact.total_applied)}건 적용)</span>
+            <span>🎉 판매완료 <strong>${Number(aiImpact.sold_count || 0)}건</strong> (${Number(aiImpact.conversion_rate_pct || 0)}%)</span>
+            <span>📈 반응상승 <strong>${Number(aiImpact.improved_count || 0)}건</strong></span>
+            <span>👁 평균 조회 <strong>+${Number(aiImpact.avg_view_delta || 0)}</strong> · 찜 <strong>${Number(aiImpact.avg_like_delta || 0) >= 0 ? "+" : ""}${Number(aiImpact.avg_like_delta || 0)}</strong></span>
+          </div>`
+        : `<div style="font-size:11px;color:rgb(var(--theme-muted));margin-bottom:10px;">📊 적용 완료 ${appliedCnt}건 · 승인된 제안이 번장에 반영되면 7일 전후 조회·찜·판매전환율이 자동 추적됩니다.</div>`;
+      return `<div class="card" style="margin-top:14px;">
+        <div class="card-title">
+          <span>🧠 학습 AI 최적화 · 번장 자동 인하 (대기 ${pendingCnt} · 승인 ${approvedCnt} · 적용 ${appliedCnt})</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn ${autoOn ? "btn-emerald" : ""}" id="aiAutoMdToggleBtn" data-enabled="${autoOn ? "1" : "0"}">${autoOn ? "🟢 가드레일 자동인하 ON" : "⚪ 가드레일 자동인하 OFF"}</button>
+            <button type="button" class="btn" id="aiDiagnoseBtn">🔎 재진단</button>
+            <button type="button" class="btn btn-primary" id="aiBatchApprovePriceBtn" ${pendingCnt === 0 ? "disabled" : ""}>✓ 가격저항 일괄승인</button>
+            <button type="button" class="btn btn-emerald" id="aiApplyApprovedBtn" ${approvedCnt === 0 ? "disabled" : ""}>🚀 승인분 번장 반영 (${approvedCnt})</button>
+          </div>
+        </div>
+        <div style="font-size:11px;color:rgb(var(--theme-muted));margin-bottom:8px;">
+          가드레일 규칙: 가격저항 전용 · 고가/역시즌 제외 · 1회 최대 -${Number(autoPolicy.max_discount_pct || 15)}% · 금일 ${Number(autoPolicy.today_approved_count || 0)}/${Number(autoPolicy.max_daily_count || 10)}건${autoPolicy.last_summary ? ` · ${escapeHtml(autoPolicy.last_summary)}` : ""}
+        </div>
+        ${impactHtml}
+        ${
+          propItems.length === 0
+            ? `<div style="font-size:12px;color:rgb(var(--theme-muted));">대기 중인 AI 최적화 제안이 없습니다.</div>`
+            : `<div class="grid-cards">${propItems
+                .map((p) => {
+                  const hasDrop = Number(p.proposed_price_krw || 0) < Number(p.current_price_krw || 0);
+                  const priceLine = hasDrop
+                    ? `${formatKrw(p.current_price_krw)} → <strong>${formatKrw(p.proposed_price_krw)}</strong> <span style="color:var(--accent-amber);">(-${Number(p.discount_pct || 0)}%)</span>`
+                    : `${formatKrw(p.current_price_krw)}`;
+                  return `<div class="kpi-tile" style="display:flex;flex-direction:column;gap:5px;">
+                    <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                      <strong style="font-size:12px;">${escapeHtml(p.title || p.sku_code || p.sku_id)}</strong>
+                      <span class="chip" style="font-size:10px;padding:2px 6px;">${escapeHtml(diagKo[p.diagnosis_code] || p.diagnosis_code)}</span>
+                    </div>
+                    <div style="font-size:12px;">${priceLine}</div>
+                    <div style="font-size:11px;color:rgb(var(--theme-muted));line-height:1.35;">${escapeHtml(p.reason_text || "")}</div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:3px;">
+                      <button type="button" class="btn btn-emerald ai-prop-act-btn" data-id="${escapeHtml(p.proposal_id)}" data-act="approve">✓ 승인</button>
+                      <button type="button" class="btn ai-prop-act-btn" data-id="${escapeHtml(p.proposal_id)}" data-act="rewrite">✨ AI문구</button>
+                      <button type="button" class="btn btn-danger ai-prop-act-btn" data-id="${escapeHtml(p.proposal_id)}" data-act="reject">✕ 거절</button>
+                    </div>
+                  </div>`;
+                })
+                .join("")}</div>`
+        }
+      </div>`;
+    })()}
   `;
   document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly({ force: true }));
   ensureLiveOpsPolling();
@@ -260,6 +333,131 @@ export async function renderControlView(signal) {
         await hooks.refreshActiveTab();
       } catch (err) {
         showToast(toastHost, `예외 처리 실패: ${err?.message || err}`, "error");
+        cardBtns.forEach((b) => {
+          b.disabled = false;
+        });
+      }
+    });
+  });
+
+  const invalidateAiCaches = () => {
+    client.invalidateCache?.(mcPath);
+    client.invalidateCache?.(aiPropPath);
+    client.invalidateCache?.(aiImpactPath);
+  };
+  document.getElementById("aiAutoMdToggleBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const nextEnabled = btn.dataset.enabled !== "1";
+    btn.disabled = true;
+    try {
+      await client.apiFetch(`/api/stores/${sid}/ai/auto-markdown`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      invalidateAiCaches();
+      showToast(
+        toastHost,
+        nextEnabled
+          ? "가드레일 번장 자동 인하를 활성화했습니다."
+          : "가드레일 번장 자동 인하를 중지했습니다.",
+      );
+      await hooks.refreshActiveTab({ force: true });
+    } catch (err) {
+      showToast(toastHost, `자동 인하 설정 실패: ${err?.message || err}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("aiDiagnoseBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await client.apiFetch(`/api/stores/${sid}/ai/proposals/diagnose`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      invalidateAiCaches();
+      showToast(toastHost, `AI 재진단 완료 (신규/갱신 ${Number(res?.created_count || 0)}건)`);
+      await hooks.refreshActiveTab({ force: true });
+    } catch (err) {
+      showToast(toastHost, `AI 재진단 실패: ${err?.message || err}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("aiBatchApprovePriceBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await client.apiFetch(`/api/stores/${sid}/ai/proposals/approve-batch`, {
+        method: "POST",
+        body: JSON.stringify({ diagnosis_code: "PRICE_RESISTANCE", limit: 20 }),
+      });
+      invalidateAiCaches();
+      showToast(
+        toastHost,
+        `가격저항 ${Number(res?.approved_count || 0)}건 일괄 승인 완료 (번장 자동 반영 대기)`,
+      );
+      await hooks.refreshActiveTab({ force: true });
+    } catch (err) {
+      showToast(toastHost, `일괄 승인 실패: ${err?.message || err}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("aiApplyApprovedBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await client.apiFetch(`/api/stores/${sid}/ai/proposals/apply`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      invalidateAiCaches();
+      showToast(
+        toastHost,
+        `번장 반영 완료 (성공 ${Number(res?.applied_count || 0)}건 / 실패 ${Number(res?.failed_count || 0)}건)`,
+      );
+      await hooks.refreshActiveTab({ force: true });
+    } catch (err) {
+      showToast(toastHost, `번장 반영 실패: ${err?.message || err}`, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  host.querySelectorAll(".ai-prop-act-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = encodeURIComponent(btn.dataset.id || "");
+      const act = btn.dataset.act;
+      const card = btn.closest(".kpi-tile");
+      const cardBtns = card ? Array.from(card.querySelectorAll(".ai-prop-act-btn")) : [btn];
+      cardBtns.forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        if (act === "approve") {
+          await client.apiFetch(`/api/stores/${sid}/ai/proposals/${pid}/approve`, {
+            method: "POST",
+            body: JSON.stringify({ apply_immediately: false }),
+          });
+          showToast(toastHost, "최적화 제안을 승인했습니다 (번장 자동 푸시 대기).");
+        } else if (act === "rewrite") {
+          const res = await client.apiFetch(`/api/stores/${sid}/ai/proposals/${pid}/rewrite`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          showToast(toastHost, res?.summary || "AI 문구 리라이팅을 반영했습니다.");
+        } else if (act === "reject") {
+          await client.apiFetch(`/api/stores/${sid}/ai/proposals/${pid}/reject`, {
+            method: "POST",
+            body: JSON.stringify({ reason: "어드민 거절" }),
+          });
+          showToast(toastHost, "최적화 제안을 거절했습니다 (14일 재제안 보류).");
+        }
+        invalidateAiCaches();
+        await hooks.refreshActiveTab({ force: true });
+      } catch (err) {
+        showToast(toastHost, `제안 처리 실패: ${err?.message || err}`, "error");
         cardBtns.forEach((b) => {
           b.disabled = false;
         });
