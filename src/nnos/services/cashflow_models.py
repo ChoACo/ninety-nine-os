@@ -15,6 +15,7 @@ from typing import Any
 
 from nnos.domain.entities import KST, Sku
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
+from nnos.domain.garment_weight import estimate_garment_weight_kg
 
 
 def emit_progress(
@@ -174,25 +175,7 @@ def _ceil_1000(amount: int, *, min_krw: int = 0) -> int:
     return max(int(min_krw), ((int(amount) + 999) // 1_000) * 1_000)
 
 
-def _estimate_garment_weight_kg(category: str, title: str) -> float:
-    """Estimate shipping weight from garment category/title keywords.
-
-    The Bunjang loss floor prices clothing at 1kg=5,000 KRW, so a heavy padded
-    coat (1.2kg) must defend 6,000 KRW before margin and fees while a t-shirt
-    (0.3kg) only needs 1,500 KRW.
-    """
-    text = f"{category} {title}".casefold()
-    if any(token in text for token in _HEAVY_OUTERWEAR_TOKENS):
-        return 1.2
-    if any(token in text for token in _LIGHT_OUTERWEAR_TOKENS):
-        return 0.7
-    if any(token in text for token in _BOTTOM_TOKENS):
-        return 0.6
-    if any(token in text for token in _MID_TOP_TOKENS):
-        return 0.55
-    if any(token in text for token in _LIGHT_TOP_TOKENS):
-        return 0.3
-    return 0.5
+_estimate_garment_weight_kg = estimate_garment_weight_kg
 
 
 def _round_ratio_krw(amount: int, numerator: int, denominator: int) -> int:

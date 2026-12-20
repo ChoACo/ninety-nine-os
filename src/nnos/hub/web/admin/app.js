@@ -46,6 +46,11 @@ function renderStoreTabs() {
     btn.addEventListener("click", () => {
       if (state.activeStore === btn.dataset.store) return;
       state.activeStore = btn.dataset.store;
+      try {
+        localStorage.setItem("nnos_last_store_admin", state.activeStore);
+      } catch {
+        // Ignore storage errors.
+      }
       state.rotSelected.clear();
       renderStoreTabs();
       void refreshActiveTab({ force: true });
@@ -207,7 +212,9 @@ async function bootstrap(gatePromise = null) {
     }
     hud.setRoleBadge(me.label || "관리자", "admin");
     state.stores = storeRes.stores || [];
-    if (state.stores.length && !state.stores.includes(state.activeStore)) {
+    if (state.stores.includes(cachedStore)) {
+      state.activeStore = cachedStore;
+    } else if (state.stores.length && !state.stores.includes(state.activeStore)) {
       state.activeStore = state.stores[0];
     }
     try {
@@ -305,8 +312,31 @@ async function bootstrap(gatePromise = null) {
           );
           scheduleLiveOpsRefresh(450);
           invalidateStoreAndRefresh(data?.store_id, 150);
-        } else if (evt === "sku_synced" || evt === "media_synced") {
-          scheduleLiveOpsRefresh(450);
+        } else if (evt === "sku_synced" || evt === "media_synced" || evt === "live_ops_refreshed") {
+          scheduleLiveOpsRefresh(350);
+        } else if (evt === "damine_unconfirmed_winner_alert") {
+          const p = data.payload || {};
+          showToast(toastHost, p.message || "다미네 미확인 낙찰자 확인이 필요합니다.", {
+            kind: "warn",
+            durationMs: 6500,
+          });
+          invalidateStoreAndRefresh(data?.store_id, 250);
+        } else if (
+          evt === "damine_comment_permission" ||
+          evt === "damine_winner_mention_finished" ||
+          evt === "damine_tie_break_applied" ||
+          evt === "closing_result" ||
+          evt === "band_session_alert"
+        ) {
+          const p = data.payload || {};
+          if (p.message) {
+            showToast(toastHost, p.message, {
+              kind: evt === "band_session_alert" ? "warn" : "info",
+              durationMs: 5000,
+            });
+          }
+          scheduleLiveOpsRefresh(300);
+          invalidateStoreAndRefresh(data?.store_id, 300);
         } else if (
           evt === "ledger_changed" ||
           evt === "pickup_updated" ||
@@ -315,6 +345,8 @@ async function bootstrap(gatePromise = null) {
           evt === "band_updated" ||
           evt === "rotation_start_price_updated" ||
           evt === "clockwork_finished" ||
+          evt === "clockwork_state_changed" ||
+          evt === "exception_resolved" ||
           evt === "band_sold_detected" ||
           evt === "bunjang_sold_detected"
         ) {
@@ -334,11 +366,23 @@ document.querySelectorAll("[data-open-pickup='1']").forEach((link) => {
   link.addEventListener("click", (e) => {
     e.preventDefault();
     const tok = client.getToken();
-    window.location.href = tok ? `/pickup?token=${encodeURIComponent(tok)}` : "/pickup";
+    if (!tok) {
+      window.location.href = "/pickup";
+      return;
+    }
+    try {
+      const payload = btoa(
+        unescape(encodeURIComponent(JSON.stringify({ t: tok, s: state.activeStore }))),
+      )
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+      window.location.href = `/pickup#nnos_handoff=${payload}`;
+    } catch {
+      window.location.href = "/pickup";
+    }
   });
 });
-document.getElementById("refreshBtn")?.addEventListener("click", () => void refreshActiveTab());
-document.getElementById("logoutBtn")?.addEventListener("click", () => openAuth("새 토큰을 입력하세요."));
 authForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   client.setToken(authTokenInput.value);

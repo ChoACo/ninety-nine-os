@@ -167,14 +167,16 @@ export function renderLiveOpsCardHtml(live) {
   `;
 }
 
-export async function refreshLiveOpsCardOnly() {
+export async function refreshLiveOpsCardOnly({ force = false } = {}) {
   const card = document.getElementById("liveOpsBoardCard");
   if (!card || state.activeTab !== "control" || document.hidden || state.liveOpsInFlight) return;
   state.liveOpsInFlight = true;
   try {
     const sid = encodeURIComponent(state.activeStore);
     const livePath = `/api/stores/${sid}/live-ops`;
-    const live = await client.apiFetchCached(livePath);
+    const fetchUrl = force ? `${livePath}?refresh=true` : livePath;
+    if (force) client.invalidateCache?.(livePath);
+    const live = await client.apiFetchCached(fetchUrl, { force });
     if (live?.status === "warming") {
       client.invalidateCache?.(livePath);
       if (card.dataset.ready !== "1") {
@@ -194,7 +196,7 @@ export async function refreshLiveOpsCardOnly() {
     }
     card.dataset.ready = "1";
     card.innerHTML = renderLiveOpsCardHtml(live);
-    document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
+    document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly({ force: true }));
   } catch {
     // Ignore transient background poll errors.
   } finally {
@@ -214,9 +216,15 @@ export function updateMobileNavIndicators({ exceptionCount, bandScanRunning, rot
           btn.style.position = "relative";
           btn.appendChild(badge);
         }
+        badge.style.display = "";
         badge.textContent = n > 99 ? "99+" : String(n);
       } else if (badge) {
-        badge.remove();
+        if (badge.id === "excBadgeSide") {
+          badge.style.display = "none";
+          badge.textContent = "0";
+        } else {
+          badge.remove();
+        }
       }
     });
   };

@@ -4128,6 +4128,15 @@ class HeadlessHubDaemon:
         bj_session_logged_in, bj_session_status = self._probe_bunjang_status(
             runtime, store_id=store_id
         )
+        if bj_session_status == "warming":
+            bj_session_logged_in, bj_session_status = self._probe_bunjang_status_uncached(
+                runtime
+            )
+            with self._lock:
+                self._bunjang_probe_cache[store_id] = (
+                    time.monotonic(),
+                    (bj_session_logged_in, bj_session_status),
+                )
         bj_job = self._bunjang_sync_jobs.get(store_id) or {}
         if str(bj_job.get("status") or "").upper() == "COMPLETED":
             job_fin = str(bj_job.get("finished_at") or "")
@@ -4135,6 +4144,10 @@ class HeadlessHubDaemon:
                 bj_last_sync = job_fin
 
         band_accounts = self._probe_band_accounts(runtime, store_id=store_id)
+        if any(str(acc.get("status") or "") == "warming" for acc in band_accounts):
+            band_accounts = self._probe_band_accounts_uncached(runtime)
+            with self._lock:
+                self._band_probe_cache[store_id] = (time.monotonic(), list(band_accounts))
 
         # Media vault inventory + live serving telemetry (90s SWR cached — zero rglob on hot path)
         roots = self._resolve_media_roots(runtime)

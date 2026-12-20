@@ -206,6 +206,8 @@ class MissionControlReadRepository:
                 "SELECT state, COUNT(*) AS count FROM skus GROUP BY state;"
             ).fetchall()
             counts_by_state = {str(row["state"]): int(row["count"]) for row in rows}
+            from nnos.domain.garment_weight import estimate_garment_weight_kg
+
             sold_rows = conn.execute(
                 """
                 SELECT category, title, final_sold_price, sourcing_cost_krw
@@ -214,20 +216,49 @@ class MissionControlReadRepository:
             ).fetchall()
             sold_revenue = 0
             sold_cost = 0
-            try:
-                from nnos.services.cashflow_models import _estimate_garment_weight_kg
-            except Exception:
-                _estimate_garment_weight_kg = None
             for s_row in sold_rows:
                 sold_revenue += int(s_row["final_sold_price"] or 0)
                 explicit_cost = int(s_row["sourcing_cost_krw"] or 0)
                 if explicit_cost > 0:
                     sold_cost += explicit_cost
-                elif _estimate_garment_weight_kg is not None:
-                    w_kg = _estimate_garment_weight_kg(
+                else:
+                    w_kg = estimate_garment_weight_kg(
                         str(s_row["category"] or ""), str(s_row["title"] or "")
                     )
                     sold_cost += int(round(w_kg * 5_000))
+
+            # Include standalone Band SOLD posts not linked to a SOLD SKU
+            try:
+                band_sold_rows = conn.execute(
+                    """
+                    SELECT category, title,
+                           COALESCE(NULLIF(sold_price_krw, 0), list_price_krw, 0) AS price_krw
+                    FROM band_ledger_posts
+                    WHERE UPPER(post_status) = 'SOLD'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM cross_channel_links AS ccl
+                          JOIN skus AS s ON s.sku_id = ccl.sku_id
+                          WHERE ccl.remote_pid = band_ledger_posts.band_pid
+                            AND UPPER(ccl.channel_code) = 'BAND'
+                            AND s.state = 'SOLD'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM channel_listings AS cl
+                          JOIN skus AS s ON s.sku_id = cl.sku_id
+                          WHERE UPPER(cl.channel_code) = 'BAND'
+                            AND cl.remote_listing_id = band_ledger_posts.band_pid
+                            AND s.state = 'SOLD'
+                      );
+                    """
+                ).fetchall()
+                for b_row in band_sold_rows:
+                    sold_revenue += int(b_row["price_krw"] or 0)
+                    w_kg = estimate_garment_weight_kg(
+                        str(b_row["category"] or ""), str(b_row["title"] or "")
+                    )
+                    sold_cost += int(round(w_kg * 5_000))
+            except sqlite3.OperationalError:
+                pass
             inventory = InventorySnapshot(
                 counts=tuple(
                     (state.value, counts_by_state.get(state.value, 0)) for state in INVENTORY_STATES

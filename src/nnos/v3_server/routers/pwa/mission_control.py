@@ -90,7 +90,7 @@ def pwa_clockwork_run(
     gear_id = (body or {}).get("gear_id")
     fn = getattr(d, "trigger_gear_async", None) or d.trigger_gear
     res = dict(call_daemon(fn, store_id, gear_id=gear_id))
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -98,7 +98,7 @@ def pwa_clockwork_run(
 def pwa_clockwork_pause(store_id: str, request: Request) -> dict[str, Any]:
     d = require_daemon(request)
     res = dict(call_daemon(d.set_clockwork_paused, store_id, paused=True))
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 
@@ -106,7 +106,7 @@ def pwa_clockwork_pause(store_id: str, request: Request) -> dict[str, Any]:
 def pwa_clockwork_resume(store_id: str, request: Request) -> dict[str, Any]:
     d = require_daemon(request)
     res = dict(call_daemon(d.set_clockwork_paused, store_id, paused=False))
-    get_hub_cache().invalidate_store(store_id)
+    get_hub_cache().invalidate_store(store_id, hard=True)
     return res
 
 

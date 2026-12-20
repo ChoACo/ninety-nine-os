@@ -35,14 +35,15 @@ export async function renderControlView(signal) {
   const gears = Array.isArray(mcCw.gears) ? mcCw.gears : [];
   const recentActivity = Array.isArray(mcCw.recent_activity) ? mcCw.recent_activity : [];
   const exceptions = Array.isArray(mc.exceptions_preview) ? mc.exceptions_preview : [];
+  const totalExceptions = Number(mc.exception_count ?? exceptions.length ?? 0);
   updateMobileNavIndicators({
-    exceptionCount: Number(mc.exception_count ?? exceptions.length ?? 0),
+    exceptionCount: totalExceptions,
   });
 
   const badge = document.getElementById("excBadgeSide");
   if (badge) {
-    badge.style.display = exceptions.length > 0 ? "" : "none";
-    badge.textContent = String(exceptions.length);
+    badge.style.display = totalExceptions > 0 ? "" : "none";
+    badge.textContent = totalExceptions > 99 ? "99+" : String(totalExceptions);
   }
 
   host.innerHTML = `
@@ -64,7 +65,7 @@ export async function renderControlView(signal) {
       </div>
       <div class="kpi-tile">
         <div class="kpi-label">예외 · 운영경고</div>
-        <div class="kpi-val" style="color:${exceptions.length || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${exceptions.length}</div>
+        <div class="kpi-val" style="color:${totalExceptions || ops.double_sale_warning_count ? "var(--accent-rose)" : "inherit"};">${totalExceptions}</div>
         <div class="kpi-meta">숨김필요 ${ops.need_hide_count || 0} · 이중경고 ${ops.double_sale_warning_count || 0}</div>
       </div>
     </div>
@@ -74,7 +75,7 @@ export async function renderControlView(signal) {
     <div class="grid-split">
       <div class="card">
         <div class="card-title">
-          <span>예외 승인함 (${exceptions.length})</span>
+          <span>예외 승인함 (${totalExceptions})</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn" id="cwToggleBtn">${paused ? "▶ 자율 재개" : "⏸ 일시정지"}</button>
             <button type="button" class="btn btn-primary" id="cwRunBtn">⚡ 지금 1회 실행</button>
@@ -173,14 +174,14 @@ export async function renderControlView(signal) {
       }
     </div>
   `;
-  document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly());
+  document.getElementById("liveOpsRefreshBtn")?.addEventListener("click", () => void refreshLiveOpsCardOnly({ force: true }));
   ensureLiveOpsPolling();
   if (liveOps?.status === "warming") {
     client.invalidateCache?.(livePath);
     if (!state.liveOpsWarmTimer) {
       state.liveOpsWarmTimer = window.setTimeout(() => {
         state.liveOpsWarmTimer = null;
-        void refreshLiveOpsCardOnly();
+        void refreshLiveOpsCardOnly({ force: true });
       }, 1200);
     }
   }
@@ -192,8 +193,10 @@ export async function renderControlView(signal) {
         method: "POST",
         body: JSON.stringify({}),
       });
+      client.invalidateCache?.(mcPath);
+      client.invalidateCache?.(livePath);
       showToast(toastHost, paused ? "자율 엔진을 재개했습니다." : "자율 엔진을 일시정지했습니다.");
-      void hooks.refreshActiveTab();
+      await hooks.refreshActiveTab({ force: true });
     } catch (err) {
       showToast(toastHost, `자율 엔진 전환 실패: ${err?.message || err}`, "error");
     } finally {
@@ -208,7 +211,10 @@ export async function renderControlView(signal) {
         method: "POST",
         body: JSON.stringify({}),
       });
+      client.invalidateCache?.(mcPath);
+      client.invalidateCache?.(livePath);
       showToast(toastHost, "자율 1회 실행을 요청했습니다.");
+      await hooks.refreshActiveTab({ force: true });
     } catch (err) {
       showToast(toastHost, `자율 실행 요청 실패: ${err?.message || err}`, "error");
     } finally {
@@ -223,8 +229,10 @@ export async function renderControlView(signal) {
           method: "POST",
           body: JSON.stringify({ gear_id: btn.dataset.gear }),
         });
+        client.invalidateCache?.(mcPath);
+        client.invalidateCache?.(livePath);
         showToast(toastHost, `${btn.textContent.replace("▶ ", "")} 실행 요청 완료`);
-        void hooks.refreshActiveTab();
+        await hooks.refreshActiveTab({ force: true });
       } catch (err) {
         showToast(toastHost, `기어 실행 실패: ${err?.message || err}`, "error");
       } finally {
